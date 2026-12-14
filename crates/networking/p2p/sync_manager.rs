@@ -10,10 +10,9 @@ use arc_swap::ArcSwap;
 use ethrex_blockchain::Blockchain;
 use ethrex_common::{H256, types::ChainConfig};
 use ethrex_storage::Store;
-use tokio::{
-    sync::Mutex,
-    time::{Duration, sleep},
-};
+use spawned_rt::tasks::sleep;
+use std::time::Duration;
+use tokio::sync::Mutex;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{info, warn};
 
@@ -63,7 +62,7 @@ pub struct SyncManager {
     diagnostics: Arc<tokio::sync::RwLock<SyncDiagnostics>>,
     /// The runtime the manager was created on. Sync cycles are spawned there whatever
     /// runtime the forkchoice update that starts them is served on.
-    runtime: tokio::runtime::Handle,
+    runtime: spawned_rt::tasks::Handle,
 }
 
 impl SyncManager {
@@ -152,22 +151,24 @@ impl SyncManager {
         if backfill_config.mode != HistoryChain::Off {
             // Tracked like every other long-lived task, so shutdown waits for it
             // rather than dropping it mid-batch.
-            tracker.spawn(run_history_backfill(
+            spawned_rt::tasks::spawn(tracker.track_future(run_history_backfill(
                 backfill_peers,
                 store.clone(),
                 backfill_blockchain,
                 backfill_config,
                 backfill_cancel,
                 diagnostics.clone(),
-            ));
+            )));
         } else {
-            tracker.spawn(reconcile_history_bounds_when_synced(
+            spawned_rt::tasks::spawn(tracker.track_future(reconcile_history_bounds_when_synced(
                 store.clone(),
                 backfill_blockchain,
                 backfill_cancel,
-            ));
+            )));
         }
         let fcu_head = Arc::new(ArcSwap::from_pointee(*last_fcu_head.lock().await));
+        // See `self.runtime.spawn` below: sync cycles run on this runtime.
+        let runtime = spawned_rt::tasks::Handle::current();
         let sync_manager = Self {
             snap_enabled,
             blockchain: blockchain_for_manager,
@@ -176,7 +177,7 @@ impl SyncManager {
             fcu_head,
             store: store.clone(),
             diagnostics,
-            runtime: tokio::runtime::Handle::current(),
+            runtime,
         };
         // If the node was in the middle of a sync and then re-started we must resume syncing
         // Otherwise we will incorreclty assume the node is already synced and work on invalid state
@@ -289,6 +290,10 @@ impl SyncManager {
         let fcu_head = self.fcu_head.clone();
         let diagnostics = self.diagnostics.clone();
 
+        // The sync runs on the runtime the manager was created on, not on whichever
+        // runtime serves the forkchoice update (Engine API traffic has its own). It is a
+        // `spawned_rt` handle, a Tokio one in release builds, so under the simulator the
+        // sync is scheduled by it too instead of escaping it.
         self.runtime.spawn(async move {
             // If we can't get hold of the syncer, then it means that there is an active sync in process
             let Ok(mut syncer) = syncer.try_lock() else {
@@ -373,8 +378,10 @@ async fn was_recently_at_tip(store: &Store) -> bool {
 /// sync cycle would be wasted work. Re-reads the head on every poll so newer FCUs arriving
 /// during the wait are accounted for.
 async fn wait_for_newpayload_heal(store: &Store, fcu_head: &ArcSwap<H256>) -> bool {
-    let deadline = tokio::time::Instant::now() + NEWPAYLOAD_HEAL_WAIT;
-    while tokio::time::Instant::now() < deadline {
+    // `RtInstant` is Tokio's clock in release builds and the simulator's under spawned_sim,
+    // the clock `sleep` runs on.
+    let deadline = ethrex_blockchain::RtInstant::now() + NEWPAYLOAD_HEAL_WAIT;
+    while ethrex_blockchain::RtInstant::now() < deadline {
         let head = **fcu_head.load();
         if !head.is_zero() {
             match sync_head_executed(store, head) {

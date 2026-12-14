@@ -3999,7 +3999,7 @@ impl WarmStartHandle {
     /// Waits up to `timeout` for any in-flight warm-start DB read to release its [`Store`] handle.
     /// Returns `true` iff no warm-start DB read remains active (or the worker has already exited).
     pub async fn wait_for_db_reads_idle(&self, timeout: Duration) -> bool {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = crate::RtInstant::now() + timeout;
         loop {
             let notified = self.db_reads_idle.notified();
             if self.active_db_reads.load(Ordering::SeqCst) == 0
@@ -4007,7 +4007,7 @@ impl WarmStartHandle {
             {
                 return true;
             }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            if crate::timeout_at(deadline, notified).await.is_err() {
                 return self.active_db_reads.load(Ordering::SeqCst) == 0
                     || self.terminal.load(Ordering::Acquire);
             }
@@ -5414,7 +5414,7 @@ mod tests {
         store.generate_flatkeyvalue().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !store.flat_key_values_complete() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            spawned_rt::tasks::sleep(Duration::from_millis(5)).await;
         }
         assert!(store.flat_key_values_complete());
 
@@ -5970,14 +5970,14 @@ mod tests {
 
         // Initiate shutdown without calling `checkpoint_warm_start_keys_until`, then drop `bc`.
         bc.begin_warm_start_shutdown();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        spawned_rt::tasks::sleep(Duration::from_millis(20)).await;
         drop(bc);
 
         let deadline = Instant::now() + Duration::from_secs(3);
         while (!handle_terminal.load(Ordering::Acquire) || weak_bc.strong_count() > 0)
             && Instant::now() < deadline
         {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            spawned_rt::tasks::sleep(Duration::from_millis(5)).await;
         }
         assert!(
             handle_terminal.load(Ordering::Acquire),
@@ -6464,7 +6464,7 @@ mod tests {
         store.generate_flatkeyvalue().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !store.flat_key_values_complete() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            spawned_rt::tasks::sleep(Duration::from_millis(5)).await;
         }
         assert!(store.flat_key_values_complete());
         assert!(store.storage_flat_reads_wipe_safe());

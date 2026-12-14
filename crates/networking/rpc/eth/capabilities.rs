@@ -56,7 +56,7 @@ impl RpcHandler for CapabilitiesRequest {
         // A block count: forkchoice keeps the state of the blocks down to `head - retention`.
         let retention = storage.reorg_retention()?;
         let state_storage = storage.clone();
-        let oldest_state = tokio::task::spawn_blocking(move || {
+        let oldest_state = spawned_rt::tasks::spawn_blocking(move || {
             oldest_block_with_state(&state_storage, &head, retention)
         })
         .await

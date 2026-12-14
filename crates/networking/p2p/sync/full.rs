@@ -7,6 +7,7 @@ use std::cmp::min;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ethrex_blockchain::RtInstant as Instant;
 use ethrex_blockchain::{BatchBlockProcessingFailure, Blockchain, error::ChainError};
 use ethrex_common::{
     H256,
@@ -14,7 +15,6 @@ use ethrex_common::{
 };
 use ethrex_storage::{DB_COMMIT_THRESHOLD, Store};
 use tokio::sync::RwLock;
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -84,7 +84,7 @@ async fn request_bodies_with_retry(
             to,
             "Failed to fetch block bodies (attempt {attempt}/{MAX_BODY_FETCH_ATTEMPTS}), retrying in 2s"
         );
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        spawned_rt::tasks::sleep(Duration::from_secs(2)).await;
     }
     Ok(None)
 }
@@ -306,7 +306,7 @@ pub async fn sync_cycle_full(
                     reason,
                     "Failed to fetch headers for sync head (attempt {attempts}/{MAX_HEADER_FETCH_ATTEMPTS}), retrying in 2s"
                 );
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                spawned_rt::tasks::sleep(Duration::from_secs(2)).await;
                 continue;
             }
         };
@@ -481,7 +481,7 @@ pub async fn sync_cycle_full(
     let mut download_peers = peers.clone();
     let download_store = store.clone();
 
-    let download_task = tokio::spawn(async move {
+    let download_task = spawned_rt::tasks::spawn(async move {
         // If single_batch, we already have headers in memory — send them as the one and only batch.
         if single_batch {
             let final_batch = true;
@@ -810,7 +810,7 @@ async fn run_blocks_pipeline(
     blocks: Vec<Block>,
     bals: Vec<Option<BlockAccessList>>,
 ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
-    tokio::task::spawn_blocking(move || {
+    spawned_rt::tasks::spawn_blocking(move || {
         let mut last_valid_hash = blocks
             .first()
             .map(|block| block.header.parent_hash)

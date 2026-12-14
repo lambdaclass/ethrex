@@ -234,7 +234,7 @@ impl SubscriptionManager {
     /// Spawn the actor and return a handle.
     pub fn spawn(store: Store) -> ActorRef<SubscriptionManager> {
         let (logs, commands) = mpsc::unbounded_channel();
-        tokio::spawn(serve_log_subscriptions(store, commands));
+        spawned_rt::tasks::spawn(serve_log_subscriptions(store, commands));
         SubscriptionManager {
             subscribers: HashMap::new(),
             syncing_subscribers: HashMap::new(),
@@ -781,7 +781,7 @@ pub fn spawn_pending_transactions_feed(
     manager: ActorRef<SubscriptionManager>,
     cancel_token: CancellationToken,
 ) {
-    tokio::spawn(async move {
+    spawned_rt::tasks::spawn(async move {
         let Ok(subscribers) = manager.pending_transaction_subscribers().await else {
             return;
         };
@@ -824,7 +824,7 @@ pub fn spawn_syncing_feed(
     let storage = context.storage.clone();
     let blockchain = context.blockchain.clone();
     let mut changes = storage.sync_status_changes();
-    tokio::spawn(async move {
+    spawned_rt::tasks::spawn(async move {
         let mut synced = false;
         let mut failing = false;
         loop {

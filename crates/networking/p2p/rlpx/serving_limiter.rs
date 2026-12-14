@@ -104,7 +104,7 @@ impl BlockingServingLimiter {
                 notified.await;
             }
         };
-        tokio::time::timeout(timeout, wait_zero).await.is_ok()
+        spawned_rt::tasks::timeout(timeout, wait_zero).await.is_ok()
     }
 
     /// Acquires a permit (FIFO) unless `cancel` fires first or the limiter is closed, then
@@ -141,7 +141,7 @@ impl BlockingServingLimiter {
         let task_job = Arc::clone(&job_slot);
         let cancel_for_blocking = cancel.clone();
         let handle = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            tokio::task::spawn_blocking(move || {
+            spawned_rt::tasks::spawn_blocking(move || {
                 let Some((_active_guard, _permit, work)) =
                     task_job.lock().unwrap_or_else(|e| e.into_inner()).take()
                 else {

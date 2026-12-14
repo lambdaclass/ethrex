@@ -391,7 +391,7 @@ pub async fn download_state(
         let scheduled = schedule(peers, &mut tasks, &pivot, &tx).await?;
         if !scheduled && !progressed {
             // Everything is out with a peer, or no peer is free.
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            spawned_rt::tasks::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -459,7 +459,7 @@ async fn schedule(
                 .map(|(_, work)| work.next_slot)
                 .unwrap_or_default();
             let requested = batch;
-            tokio::spawn(async move {
+            spawned_rt::tasks::spawn(async move {
                 let outcome = request_storage_ranges(
                     peer_id, connection, permit, &pivot, accounts, roots, start,
                 )
@@ -493,7 +493,7 @@ async fn schedule(
         let tx = tx.clone();
         let pivot = pivot.clone();
         let (start, end) = (task.next, task.last);
-        tokio::spawn(async move {
+        spawned_rt::tasks::spawn(async move {
             let outcome =
                 request_account_range(peer_id, connection, permit, &pivot, start, end).await;
             let _ = tx

@@ -208,7 +208,7 @@ pub async fn request_account_range(
     let mut completed_tasks = 0;
     let mut chunk_file = 0;
     let mut last_update: SystemTime = SystemTime::now();
-    let mut write_set = tokio::task::JoinSet::new();
+    let mut write_set = spawned_rt::tasks::JoinSet::new();
 
     let mut logged_no_free_peers_count = 0;
 
@@ -290,7 +290,7 @@ pub async fn request_account_range(
             }
             logged_no_free_peers_count -= 1;
             // Sleep a bit to avoid busy polling
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            spawned_rt::tasks::sleep(Duration::from_millis(10)).await;
             continue;
         };
 
@@ -317,7 +317,7 @@ pub async fn request_account_range(
             .expect("Should be able to update pivot")
         }
 
-        tokio::spawn(request_account_range_worker(
+        spawned_rt::tasks::spawn(request_account_range_worker(
             peer_id,
             connection,
             chunk_start,
@@ -472,7 +472,7 @@ pub async fn request_bytecodes(
             }
             logged_no_free_peers_count -= 1;
             // Sleep a bit to avoid busy polling
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            spawned_rt::tasks::sleep(Duration::from_millis(10)).await;
             continue;
         };
 
@@ -493,7 +493,7 @@ pub async fn request_bytecodes(
             .copied()
             .collect();
 
-        tokio::spawn(async move {
+        spawned_rt::tasks::spawn(async move {
             debug!(
                 "Requesting bytecode from peer {peer_id}, chunk: {chunk_start:?} - {chunk_end:?}"
             );
@@ -670,7 +670,8 @@ pub async fn request_storage_ranges(
     let (task_sender, mut task_receiver) = tokio::sync::mpsc::channel::<StorageTaskResult>(1000);
 
     // channel to send the result of dumping storages
-    let mut disk_joinset: tokio::task::JoinSet<Result<(), DumpError>> = tokio::task::JoinSet::new();
+    let mut disk_joinset: spawned_rt::tasks::JoinSet<Result<(), DumpError>> =
+        spawned_rt::tasks::JoinSet::new();
 
     let mut task_count = tasks_queue_not_started.len();
     let mut completed_tasks = 0;
@@ -1046,7 +1047,7 @@ pub async fn request_storage_ranges(
             }
             logged_no_free_peers_count -= 1;
             // Sleep a bit to avoid busy polling
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            spawned_rt::tasks::sleep(Duration::from_millis(10)).await;
             continue;
         };
 
@@ -1073,7 +1074,7 @@ pub async fn request_storage_ranges(
                 chunk_storage_roots.first().unwrap_or(&H256::zero()),
             );
         }
-        tokio::spawn(request_storage_ranges_worker(
+        spawned_rt::tasks::spawn(request_storage_ranges_worker(
             task,
             peer_id,
             connection,

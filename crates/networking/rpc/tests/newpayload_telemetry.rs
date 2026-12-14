@@ -441,10 +441,10 @@ async fn new_payload_telemetry_records_exact_deltas_across_all_http_paths() {
         let before = MetricCounts::snapshot();
         let sums_before = MetricSums::snapshot();
         let mut stream = send_request_head(server.addr, auth.as_ref(), Some(body.len())).await;
-        tokio::time::timeout(Duration::from_secs(5), ingress_notify.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(5), ingress_notify.notified())
             .await
             .expect("fixed-length request must enter reserve_body_budget within 5s");
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        spawned_rt::tasks::sleep(Duration::from_millis(40)).await;
         stream
             .write_all(body.as_bytes())
             .await
@@ -492,10 +492,10 @@ async fn new_payload_telemetry_records_exact_deltas_across_all_http_paths() {
         let before = MetricCounts::snapshot();
         let sums_before = MetricSums::snapshot();
         let mut stream = send_request_head(server.addr, auth.as_ref(), None).await;
-        tokio::time::timeout(Duration::from_secs(5), ingress_notify.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(5), ingress_notify.notified())
             .await
             .expect("chunked request must enter reserve_body_budget within 5s");
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        spawned_rt::tasks::sleep(Duration::from_millis(40)).await;
         let chunked_payload = format!("{:x}\r\n{body}\r\n0\r\n\r\n", body.len());
         stream
             .write_all(chunked_payload.as_bytes())
@@ -541,16 +541,17 @@ async fn new_payload_telemetry_records_exact_deltas_across_all_http_paths() {
         let follower_ctx = RpcApiContext::clone(&ctx);
 
         let before = MetricCounts::snapshot();
-        let follower = tokio::spawn(async move { call_authrpc(&follower_ctx, auth, body).await });
-        tokio::time::timeout(Duration::from_secs(5), async {
+        let follower =
+            spawned_rt::tasks::spawn(async move { call_authrpc(&follower_ctx, auth, body).await });
+        spawned_rt::tasks::timeout(Duration::from_secs(5), async {
             while hold.receiver_count() == baseline_receivers {
-                tokio::task::yield_now().await;
+                spawned_rt::tasks::yield_now().await;
             }
         })
         .await
         .expect("follower must join in-flight slot within 5s");
         hold.publish_valid(hash);
-        let resp = tokio::time::timeout(Duration::from_secs(5), follower)
+        let resp = spawned_rt::tasks::timeout(Duration::from_secs(5), follower)
             .await
             .expect("follower response within 5s")
             .expect("join follower task");
@@ -660,10 +661,10 @@ async fn new_payload_telemetry_records_exact_deltas_across_all_http_paths() {
         let sums_before = MetricSums::snapshot();
         let v5_fast_before = v5_raw_fast_path_hits();
         let mut stream = send_request_head(server.addr, auth.as_ref(), Some(body.len())).await;
-        tokio::time::timeout(Duration::from_secs(5), ingress_notify.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(5), ingress_notify.notified())
             .await
             .expect("v5 request must enter reserve_body_budget within 5s");
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        spawned_rt::tasks::sleep(Duration::from_millis(40)).await;
         stream
             .write_all(body.as_bytes())
             .await
@@ -800,18 +801,19 @@ async fn new_payload_telemetry_records_exact_deltas_across_all_http_paths() {
         // write is still pending, then release both.
         let ctx_b2 = RpcApiContext::clone(&ctx);
         let b2_body = new_payload_v4_body(&block2, 82);
-        let b2_task = tokio::spawn(async move { call_authrpc(&ctx_b2, auth, b2_body).await });
-        tokio::time::timeout(Duration::from_secs(5), async {
+        let b2_task =
+            spawned_rt::tasks::spawn(async move { call_authrpc(&ctx_b2, auth, b2_body).await });
+        spawned_rt::tasks::timeout(Duration::from_secs(5), async {
             while MetricCounts::snapshot().pre_enqueue == before.pre_enqueue {
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                spawned_rt::tasks::sleep(Duration::from_millis(2)).await;
             }
         })
         .await
         .expect("block2 must be enqueued into block_worker_channel within 5s");
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        spawned_rt::tasks::sleep(Duration::from_millis(40)).await;
         executor_gate.release();
 
-        let resp2 = tokio::time::timeout(Duration::from_secs(5), b2_task)
+        let resp2 = spawned_rt::tasks::timeout(Duration::from_secs(5), b2_task)
             .await
             .expect("block2 HTTP response within 5s")
             .expect("join block2 task");
@@ -827,7 +829,7 @@ async fn new_payload_telemetry_records_exact_deltas_across_all_http_paths() {
             2,
             "block1 (in flight) + block2 (queued) must both be pending in persist worker"
         );
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        spawned_rt::tasks::sleep(Duration::from_millis(40)).await;
 
         let (b2_persist_entered_tx, b2_persist_entered_rx) = std::sync::mpsc::sync_channel(1);
         let (b2_persist_release_tx, b2_persist_release_rx) = std::sync::mpsc::sync_channel(1);

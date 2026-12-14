@@ -325,7 +325,7 @@ impl TxAdmissionLimiter {
                 notified.await;
             }
         };
-        tokio::time::timeout(timeout, wait_zero).await.is_ok()
+        spawned_rt::tasks::timeout(timeout, wait_zero).await.is_ok()
     }
 
     /// Synchronously attempts to reserve queue capacity for an unsolicited detached
@@ -461,7 +461,7 @@ impl TxAdmissionLimiter {
         let quantum_cancel = cancel.child_token();
         let cancel_for_blocking = quantum_cancel.clone();
         let handle = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            tokio::task::spawn_blocking(move || {
+            spawned_rt::tasks::spawn_blocking(move || {
                 let Some((_done_tx, _active_guard, _permit, _reservation_guard, work)) =
                     task_job.lock().unwrap_or_else(|e| e.into_inner()).take()
                 else {
@@ -583,7 +583,7 @@ mod tests {
             let active = Arc::clone(&active);
             let high_water = Arc::clone(&high_water);
             let barrier = Arc::clone(&barrier);
-            handles.push(tokio::spawn(async move {
+            handles.push(spawned_rt::tasks::spawn(async move {
                 let res = limiter.try_reserve_pooled(256).expect("reserve");
                 limiter
                     .run_quantum(&res, &cancel, move |_| {
@@ -628,7 +628,7 @@ mod tests {
         let e_clone = Arc::clone(&exited);
         let l_clone = limiter.clone();
         let c_clone = cancel.clone();
-        let inflight = tokio::spawn(async move {
+        let inflight = spawned_rt::tasks::spawn(async move {
             let res = l_clone.try_reserve_pooled(128).expect("reserve");
             l_clone
                 .run_quantum(&res, &c_clone, move |c| {
@@ -721,7 +721,7 @@ mod tests {
         let release_w = Arc::clone(&release_worker);
         let limiter_t = limiter.clone();
         let cancel_t = cancel.clone();
-        let handle = tokio::spawn(async move {
+        let handle = spawned_rt::tasks::spawn(async move {
             let res = limiter_t.try_reserve_pooled(4096).expect("reserve");
             let _ = limiter_t
                 .run_quantum(&res, &cancel_t, move |_| {

@@ -227,3 +227,19 @@ pub fn distance(node_id_1: &H256, node_id_2: &H256) -> usize {
     let distance = U256::from_big_endian(xor.as_bytes());
     distance.bits()
 }
+
+/// Completes on Ctrl+C, or at once if installing the handler fails: what the
+/// actors' shutdown listeners (`send_message_on(.., Shutdown)`) have always
+/// done with `tokio::signal::ctrl_c()`, whose error they treat as a reason to
+/// shut down.
+///
+/// Under Spawned's simulator there are no signals and it never completes.
+/// It stands in for a fallible `spawned_rt::tasks::ctrl_c`, which Spawned 0.8
+/// does not have: its `ctrl_c` panics on the install error instead.
+pub(crate) async fn shutdown_signal() {
+    #[cfg(not(spawned_sim))]
+    #[allow(clippy::disallowed_methods)]
+    let _ = tokio::signal::ctrl_c().await;
+    #[cfg(spawned_sim)]
+    spawned_rt::tasks::ctrl_c().await;
+}

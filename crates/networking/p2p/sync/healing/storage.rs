@@ -26,17 +26,15 @@ use ethrex_storage::{Store, error::StoreError};
 use ethrex_trie::{EMPTY_TRIE_HASH, Nibbles, Node};
 use rand::random;
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+use spawned_rt::tasks::{JoinSet, yield_now};
 use std::{
     cmp::Ordering as CmpOrdering,
     collections::{BinaryHeap, HashMap},
     sync::atomic::Ordering,
     time::Instant,
 };
-use tokio::{sync::mpsc::error::TryRecvError, task::JoinSet};
-use tokio::{
-    sync::mpsc::{Sender, error::TrySendError},
-    task::yield_now,
-};
+use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::mpsc::{Sender, error::TrySendError};
 use tracing::{debug, trace, warn};
 
 /// This struct stores the metadata we need when we request a node
@@ -203,7 +201,7 @@ pub async fn heal_storage_trie(
     > = JoinSet::new();
 
     let mut nodes_to_write: HashMap<H256, Vec<(Nibbles, Node)>> = HashMap::new();
-    let mut db_joinset = tokio::task::JoinSet::new();
+    let mut db_joinset = spawned_rt::tasks::JoinSet::new();
 
     // channel to send the tasks to the peers
     let (task_sender, mut task_receiver) =
@@ -261,20 +259,21 @@ pub async fn heal_storage_trie(
             if !db_joinset.is_empty() {
                 db_joinset.join_next().await;
             }
+            #[cfg(not(spawned_sim))]
             db_joinset.spawn_blocking(move || {
-                let mut encoded_to_write = vec![];
-                for (hashed_account, nodes) in to_write {
-                    let mut account_nodes = vec![];
-                    for (path, node) in nodes {
-                        for i in 0..path.len() {
-                            account_nodes.push((path.slice(0, i), vec![]));
-                        }
-                        account_nodes.push((path, node.encode_to_vec()));
-                    }
-                    encoded_to_write.push((hashed_account, account_nodes));
-                }
+                let encoded_to_write = encode_storage_nodes(to_write);
                 // PERF: use put_batch_no_alloc? (it needs to remove parent nodes too)
                 spawned_rt::tasks::block_on(store.write_storage_trie_nodes_batch(encoded_to_write))
+                    .expect("db write failed");
+            });
+            // The simulator runs blocking jobs on its own thread, where `block_on` would
+            // nest: write from a task instead, still one at a time.
+            #[cfg(spawned_sim)]
+            db_joinset.spawn(async move {
+                let encoded_to_write = encode_storage_nodes(to_write);
+                store
+                    .write_storage_trie_nodes_batch(encoded_to_write)
+                    .await
                     .expect("db write failed");
             });
         }
@@ -380,6 +379,26 @@ pub async fn heal_storage_trie(
     }
 }
 
+/// Encodes healed storage nodes for `write_storage_trie_nodes_batch`, with an empty entry
+/// for every prefix of each path so the write also deletes the nodes they replace.
+#[allow(clippy::type_complexity)]
+fn encode_storage_nodes(
+    to_write: Vec<(H256, Vec<(Nibbles, Node)>)>,
+) -> Vec<(H256, Vec<(Nibbles, Vec<u8>)>)> {
+    let mut encoded_to_write = vec![];
+    for (hashed_account, nodes) in to_write {
+        let mut account_nodes = vec![];
+        for (path, node) in nodes {
+            for i in 0..path.len() {
+                account_nodes.push((path.slice(0, i), vec![]));
+            }
+            account_nodes.push((path, node.encode_to_vec()));
+        }
+        encoded_to_write.push((hashed_account, account_nodes));
+    }
+    encoded_to_write
+}
+
 /// it grabs N peers to ask for data
 async fn ask_peers_for_nodes(
     download_queue: &mut BinaryHeap<DepthOrderedRequest>,
@@ -407,7 +426,7 @@ async fn ask_peers_for_nodes(
             }
             *logged_no_free_peers_count -= 1;
             // Sleep for a bit to avoid busy polling
-            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+            spawned_rt::tasks::sleep(std::time::Duration::from_millis(10)).await;
             return;
         };
         // Pop the deepest STORAGE_BATCH_SIZE items from the heap.

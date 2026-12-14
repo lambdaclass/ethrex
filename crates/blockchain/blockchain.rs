@@ -58,6 +58,74 @@ pub mod tracing;
 pub mod vm;
 pub mod warm_start;
 
+/// The instant type of the Tokio-timer deadlines in the actor crates. Outside Spawned's
+/// simulator it is Tokio's, exactly what these deadlines used before (so paused-clock tests
+/// keep driving them); under it, `spawned_rt`'s virtual instant.
+#[cfg(not(spawned_sim))]
+#[allow(clippy::disallowed_types)]
+pub type RtInstant = tokio::time::Instant;
+/// See the non-simulator definition.
+#[cfg(spawned_sim)]
+pub type RtInstant = spawned_rt::time::Instant;
+
+/// `tokio::time::timeout_at`, run on virtual time under Spawned's simulator. Outside it
+/// this is `tokio::time::timeout_at` itself, the same future.
+#[cfg(not(spawned_sim))]
+#[inline(always)]
+#[allow(clippy::disallowed_methods)]
+pub fn timeout_at<F: std::future::IntoFuture>(
+    deadline: RtInstant,
+    future: F,
+) -> tokio::time::Timeout<F::IntoFuture> {
+    tokio::time::timeout_at(deadline, future)
+}
+
+/// See the non-simulator definition. Like `timeout_at`, it polls the future before the
+/// timer, so a future ready at the deadline still wins.
+#[cfg(spawned_sim)]
+pub async fn timeout_at<F: std::future::IntoFuture>(
+    deadline: RtInstant,
+    future: F,
+) -> Result<F::Output, TimeoutElapsed> {
+    tokio::select! {
+        biased;
+        output = future => Ok(output),
+        () = spawned_rt::tasks::sleep_until(deadline) => Err(TimeoutElapsed),
+    }
+}
+
+/// The error of the simulator's [`timeout_at`]: the deadline passed first.
+#[cfg(spawned_sim)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeoutElapsed;
+
+/// `tokio::time::sleep_until`, on virtual time under Spawned's simulator. Outside it this
+/// is `tokio::time::sleep_until` itself.
+#[cfg(not(spawned_sim))]
+#[inline(always)]
+#[allow(clippy::disallowed_methods)]
+pub fn sleep_until(deadline: RtInstant) -> tokio::time::Sleep {
+    tokio::time::sleep_until(deadline)
+}
+
+/// See the non-simulator definition.
+#[cfg(spawned_sim)]
+#[inline(always)]
+pub fn sleep_until(deadline: RtInstant) -> impl std::future::Future<Output = ()> {
+    spawned_rt::tasks::sleep_until(deadline)
+}
+
+/// `deadline` as an [`RtInstant`]: `tokio::time::Instant::from_std` outside the simulator.
+/// Under it the deadline becomes the virtual instant as far ahead as `deadline` is.
+#[inline]
+pub fn rt_instant(deadline: std::time::Instant) -> RtInstant {
+    #[cfg(not(spawned_sim))]
+    return tokio::time::Instant::from_std(deadline);
+    #[cfg(spawned_sim)]
+    return spawned_rt::time::Instant::now()
+        + deadline.saturating_duration_since(std::time::Instant::now());
+}
+
 use ::tracing::{info, instrument, warn};
 // Every `debug!` call site lives in the rayon warmer path, so the import is
 // unused in any configuration that compiles that path out.
@@ -280,7 +348,7 @@ pub enum KzgVerifyRunError {
     #[error("failed to spawn blocking worker thread for KZG verification")]
     SpawnFailed,
     #[error("KZG verification task failed: {0}")]
-    Join(#[from] tokio::task::JoinError),
+    Join(#[from] spawned_rt::tasks::JoinError),
 }
 
 #[cfg(feature = "c-kzg")]
@@ -333,7 +401,7 @@ impl KzgVerifyLimiter {
         let job_slot = Arc::new(std::sync::Mutex::new(Some((permit, f))));
         let task_job = Arc::clone(&job_slot);
         let handle = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            tokio::task::spawn_blocking(move || {
+            spawned_rt::tasks::spawn_blocking(move || {
                 let (_permit, f) = task_job.lock().unwrap_or_else(|e| e.into_inner()).take()?;
                 Some(f())
             })
@@ -2761,7 +2829,7 @@ impl DeferredLogDrainHandle {
         // `inner` and entering `std::thread::park()`, it will immediately wake and inspect
         // `ring`, `amsterdam_banner`, and `dropped`.
         self.queue.wake_worker();
-        let tokio_deadline = tokio::time::Instant::from_std(deadline);
+        let tokio_deadline = crate::rt_instant(deadline);
         loop {
             let notified = self.queue.idle_notify.notified();
             tokio::pin!(notified);
@@ -2782,10 +2850,7 @@ impl DeferredLogDrainHandle {
                 return drained;
             }
             self.queue.wake_worker();
-            if tokio::time::timeout_at(tokio_deadline, notified)
-                .await
-                .is_err()
-            {
+            if crate::timeout_at(tokio_deadline, notified).await.is_err() {
                 let drained = self.queue.is_drained();
                 if !drained {
                     self.queue.abandoned.store(true, Ordering::Release);
@@ -4585,8 +4650,8 @@ impl Blockchain {
         else {
             return false;
         };
-        let tokio_cutoff = tokio::time::Instant::from_std(commit_cutoff);
-        match tokio::time::timeout_at(tokio_cutoff, &mut rx).await {
+        let tokio_cutoff = crate::rt_instant(commit_cutoff);
+        match crate::timeout_at(tokio_cutoff, &mut rx).await {
             Ok(Ok(wrote)) => wrote,
             Ok(Err(_)) => false,
             Err(_) => {
@@ -4600,8 +4665,8 @@ impl Blockchain {
                 } else {
                     // Worker already entered atomic `renameat` + dir `fsync` before `commit_cutoff`;
                     // wait strictly up to the remaining advertised `deadline` (never past it).
-                    let tokio_deadline = tokio::time::Instant::from_std(deadline);
-                    tokio::time::timeout_at(tokio_deadline, rx)
+                    let tokio_deadline = crate::rt_instant(deadline);
+                    crate::timeout_at(tokio_deadline, rx)
                         .await
                         .ok()
                         .and_then(Result::ok)
@@ -8770,7 +8835,7 @@ impl Blockchain {
             transactions_count += block_tx_count;
 
             log_batch_progress(blocks_len as u32, i as u32);
-            tokio::task::yield_now().await;
+            spawned_rt::tasks::yield_now().await;
         }
 
         let elapsed_seconds = interval.elapsed().as_secs_f64();
@@ -9216,7 +9281,7 @@ impl Blockchain {
         };
         if should_spawn {
             let blockchain = Arc::clone(self);
-            tokio::task::spawn_blocking(move || blockchain.run_fcu_pool_maintenance_loop());
+            spawned_rt::tasks::spawn_blocking(move || blockchain.run_fcu_pool_maintenance_loop());
         }
     }
 
@@ -22453,12 +22518,12 @@ mod reorg_guard_tests {
 
         // 2nd caller takes the 2/2 pending slot and waits for the active slot.
         let limiter_wait = Arc::clone(&limiter);
-        let waiter = tokio::spawn(async move { limiter_wait.acquire().await });
+        let waiter = spawned_rt::tasks::spawn(async move { limiter_wait.acquire().await });
         for _ in 0..32 {
             if limiter.queued.available_permits() == 0 {
                 break;
             }
-            tokio::task::yield_now().await;
+            spawned_rt::tasks::yield_now().await;
         }
         assert_eq!(limiter.queued.available_permits(), 0);
 
@@ -22475,12 +22540,12 @@ mod reorg_guard_tests {
 
         // Now a new waiter can occupy the freed pending slot and acquire once `first` drops.
         let limiter_next = Arc::clone(&limiter);
-        let next_waiter = tokio::spawn(async move { limiter_next.acquire().await });
+        let next_waiter = spawned_rt::tasks::spawn(async move { limiter_next.acquire().await });
         for _ in 0..32 {
             if limiter.queued.available_permits() == 0 {
                 break;
             }
-            tokio::task::yield_now().await;
+            spawned_rt::tasks::yield_now().await;
         }
         drop(first);
         let second = next_waiter
@@ -22507,7 +22572,7 @@ mod reorg_guard_tests {
         // The first job reports that it is running, then blocks until released.
         let (first_started_tx, first_started_rx) = oneshot::channel::<()>();
         let (release_first_tx, release_first_rx) = std::sync::mpsc::channel::<()>();
-        let first_caller = tokio::spawn({
+        let first_caller = spawned_rt::tasks::spawn({
             let limiter = Arc::clone(&limiter);
             let exited = Arc::clone(&first_exited);
             async move {
@@ -22537,7 +22602,7 @@ mod reorg_guard_tests {
         // The second job records whether the first had exited when it started.
         let queued_before_second = limiter.queued.available_permits();
         let (second_started_tx, mut second_started_rx) = oneshot::channel::<bool>();
-        let second_caller = tokio::spawn({
+        let second_caller = spawned_rt::tasks::spawn({
             let limiter = Arc::clone(&limiter);
             let exited = Arc::clone(&first_exited);
             async move {
@@ -22551,7 +22616,7 @@ mod reorg_guard_tests {
         // Once the second caller holds its queued slot it is waiting for the CPU slot,
         // which the running first job still owns.
         while limiter.queued.available_permits() == queued_before_second {
-            tokio::task::yield_now().await;
+            spawned_rt::tasks::yield_now().await;
         }
         assert!(
             matches!(
@@ -22740,7 +22805,7 @@ mod fcu_pool_maintenance_tests {
         blockchain.enqueue_fcu_pool_maintenance_by_hash(generation, block.hash());
         let deadline = Instant::now() + Duration::from_secs(10);
         while pooled(&blockchain, &hashes) > 0 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            spawned_rt::tasks::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(pooled(&blockchain, &hashes), 0);
         assert_eq!(blockchain.mempool.settled_txs(&hashes).unwrap(), hashes);
@@ -23681,7 +23746,7 @@ mod fcu_pool_maintenance_tests {
             correlation: None,
         };
         async fn wait_started(queue: &DeferredLogQueue) {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let deadline = crate::RtInstant::now() + Duration::from_secs(5);
             while !queue.started.load(Ordering::Acquire) {
                 let notified = queue.idle_notify.notified();
                 tokio::pin!(notified);
@@ -23689,7 +23754,7 @@ mod fcu_pool_maintenance_tests {
                 if queue.started.load(Ordering::Acquire) {
                     break;
                 }
-                tokio::time::timeout_at(deadline, notified)
+                crate::timeout_at(deadline, notified)
                     .await
                     .expect("worker did not finish startup within 5s");
             }
@@ -24326,7 +24391,7 @@ mod fcu_pool_maintenance_tests {
             drop_emit_gate.1.notify_all();
         }
         assert!(
-            tokio::time::timeout(Duration::from_secs(5), drain_fut)
+            spawned_rt::tasks::timeout(Duration::from_secs(5), drain_fut)
                 .await
                 .expect("drain_bounded did not complete after releasing drop emitter")
         );

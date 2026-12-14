@@ -374,7 +374,7 @@ fn refresh_journal_length_metric(store: &Store) {
         return;
     }
     let refreshing = Refreshing;
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+    let Ok(runtime) = spawned_rt::tasks::Handle::try_current() else {
         return;
     };
     let store = store.clone();
@@ -727,7 +727,7 @@ async fn reorg_apply_deep(
                 side_chain_len = replay_iter.len(),
                 "replaying stashed ACCEPTED branch directly from extendable pivot"
             );
-            let handle = tokio::runtime::Handle::current();
+            let handle = spawned_rt::tasks::Handle::current();
             std::thread::scope(|scope| {
                 std::thread::Builder::new()
                     .name("stashed-branch-replay".to_string())
@@ -844,7 +844,7 @@ async fn reorg_apply_deep(
     // (marginal and layout-dependent in debug builds). The thread is scoped, so
     // borrows stay local; the FCU task blocks on it exactly as it did on the
     // inline loop.
-    let handle = tokio::runtime::Handle::current();
+    let handle = spawned_rt::tasks::Handle::current();
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("deep-reorg-replay".to_string())
@@ -960,9 +960,11 @@ const DEEP_REORG_REPLAY_STACK_SIZE: usize = 16 * 1024 * 1024;
 /// Executes the side-chain replay loop for [`reorg_apply_deep`] on the calling
 /// (dedicated, large-stack) thread. The loop body is synchronous except for the
 /// per-block fetch, which is driven via `handle.block_on` — legal here because
-/// this runs outside the async runtime's worker threads.
+/// this runs outside the async runtime's worker threads. Under the simulator, where
+/// `block_on` only works on the thread that owns the simulation, it reads each
+/// block with `get_block_by_hash_sync` instead.
 fn run_reorg_replay(
-    handle: &tokio::runtime::Handle,
+    handle: &spawned_rt::tasks::Handle,
     blockchain: &Blockchain,
     store: &Store,
     replay_iter: Vec<(BlockNumber, H256)>,
@@ -971,7 +973,16 @@ fn run_reorg_replay(
     #[cfg(feature = "metrics")]
     let mut first_block = true;
     for (number, block_hash) in replay_iter {
-        let block = match handle.block_on(store.get_block_by_hash(block_hash))? {
+        // Under the simulator `block_on` only works on the thread that owns the
+        // simulation, not on this replay thread: read the block synchronously there.
+        #[cfg(not(spawned_sim))]
+        let fetched = handle.block_on(store.get_block_by_hash(block_hash));
+        #[cfg(spawned_sim)]
+        let fetched = {
+            let _ = handle;
+            store.get_block_by_hash_sync(block_hash)
+        };
+        let block = match fetched? {
             Some(b) => b,
             None => {
                 warn!(%number, %block_hash, "deep-reorg: side-chain block body missing");

@@ -3,6 +3,7 @@ use crate::rlpx::l2::messages::{BatchSealed, L2Message, NewBlock};
 use crate::rlpx::{connection::server::Established, error::PeerConnectionError, message::Message};
 use ethereum_types::Address;
 use ethereum_types::Signature;
+use ethrex_blockchain::RtInstant as Instant;
 use ethrex_common::H256;
 use ethrex_common::types::Block;
 use ethrex_common::types::batch::Batch;
@@ -12,7 +13,6 @@ use ethrex_storage_rollup::StoreRollup;
 use secp256k1::{Message as SecpMessage, SecretKey};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
 use super::block_importer::L2BlockImporter;
@@ -227,7 +227,7 @@ pub(crate) fn broadcast_l2_message(
 ) -> Result<(), PeerConnectionError> {
     match l2_msg {
         msg @ Message::L2(L2Message::BatchSealed(_)) => {
-            let task_id = tokio::task::id();
+            let task_id = spawned_rt::tasks::task_id();
             state
                 .connection_broadcast_send
                 .send((task_id, msg.into()))
@@ -246,7 +246,7 @@ pub(crate) fn broadcast_l2_message(
             Ok(())
         }
         msg @ Message::L2(L2Message::NewBlock(_)) => {
-            let task_id = tokio::task::id();
+            let task_id = spawned_rt::tasks::task_id();
             state
                 .connection_broadcast_send
                 .send((task_id, msg.into()))
@@ -394,7 +394,7 @@ async fn should_process_new_block(
     let block_hash = msg.block.hash();
 
     let msg_signature = msg.signature;
-    let recovered_lead_sequencer = tokio::task::spawn_blocking(move || {
+    let recovered_lead_sequencer = spawned_rt::tasks::spawn_blocking(move || {
         NativeCrypto.recover_signer(
             &msg_signature.to_fixed_bytes(),
             &block_hash.to_fixed_bytes(),

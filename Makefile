@@ -30,6 +30,19 @@ lint-gpu:
 		--workspace --exclude ethrex-prover --exclude ethrex-guest-program \
 		--release -- -D warnings
 
+# Direct Tokio task and timer calls in the crates actors use, which escape
+# Spawned's deterministic simulator. Checked in a simulator build, where
+# `spawned_rt::tasks` items are distinct from Tokio's; see
+# .config/clippy-sim/clippy.toml.
+SIM_RUSTFLAGS := --cfg spawned_sim --cfg tokio_unstable
+SIM_CRATES := -p ethrex-p2p -p ethrex-rpc -p ethrex-blockchain -p ethrex-storage -p ethrex-dev
+
+lint-sim: ## 🧹 Check that actor crates route Tokio calls through spawned_rt
+	CLIPPY_CONF_DIR=$(CURDIR)/.config/clippy-sim CARGO_TARGET_DIR=target/sim \
+		RUSTFLAGS="$(SIM_RUSTFLAGS)" \
+		cargo clippy $(SIM_CRATES) -F ethrex-p2p/l2 --all-targets -- \
+		-A clippy::all -D clippy::disallowed_methods -D clippy::disallowed_types
+
 lint: lint-l1 lint-l2 ## 🧹 Linter check
 
 CRATE ?= *

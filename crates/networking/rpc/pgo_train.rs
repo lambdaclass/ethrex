@@ -133,6 +133,9 @@ pub async fn run_engine_api_pgo_training(
         AUTHRPC_BODY_READ_TIMEOUT,
     );
     let stopped = stop.clone();
+    // A Tokio task, not a `spawned_rt` one: teardown below needs its `abort_handle`, which the
+    // simulator's join handles lack. PGO training is offline tooling the simulator never runs.
+    #[allow(clippy::disallowed_methods)]
     let server_task = tokio::spawn(async move {
         crate::server::serve(
             listener,
@@ -159,7 +162,7 @@ pub async fn run_engine_api_pgo_training(
                 let bc = blockchain.clone();
                 let next_hdr = block.header.clone();
                 let txs = block.body.transactions.clone();
-                let _ = tokio::task::spawn_blocking(move || {
+                let _ = spawned_rt::tasks::spawn_blocking(move || {
                     ethrex_blockchain::prewarm::prewarm_block_for_pgo_training(
                         &bc,
                         &parent_header,
@@ -356,7 +359,7 @@ pub async fn run_engine_api_pgo_training(
     stop.cancel();
     drop(context);
     let server_abort = server_task.abort_handle();
-    let server_err = match tokio::time::timeout(Duration::from_secs(10), server_task).await {
+    let server_err = match spawned_rt::tasks::timeout(Duration::from_secs(10), server_task).await {
         Ok(Ok(Ok(()))) => None,
         Ok(Ok(Err(serve_err))) => Some(serve_err),
         Ok(Err(join_err)) => Some(format!("server task failed: {join_err}")),
@@ -372,7 +375,7 @@ pub async fn run_engine_api_pgo_training(
             .map_err(|_| "block executor thread panicked".to_string());
         let _ = join_tx.send(res);
     });
-    let executor_err = match tokio::time::timeout(Duration::from_secs(10), join_rx).await {
+    let executor_err = match spawned_rt::tasks::timeout(Duration::from_secs(10), join_rx).await {
         Ok(Ok(Ok(()))) => None,
         Ok(Ok(Err(msg))) => Some(msg),
         Ok(Err(_)) => Some("executor join channel closed unexpectedly".to_string()),
