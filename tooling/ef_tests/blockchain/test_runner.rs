@@ -16,7 +16,7 @@ use ethrex_common::types::block_execution_witness::ExecutionWitness;
 use ethrex_common::types::block_execution_witness::RpcExecutionWitness;
 use ethrex_common::{
     H256,
-    constants::EMPTY_KECCAK_HASH,
+    constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH},
     types::{
         Account as CoreAccount, Block as CoreBlock, BlockHeader as CoreBlockHeader,
         InvalidBlockHeaderError,
@@ -73,8 +73,10 @@ pub enum StoreMode {
     /// tables at startup: reads go through the layer cache and the flat tables.
     #[default]
     Flat,
-    /// The generator stopped part-way, at the median genesis account, so reads mix
-    /// the flat tables and the trie, as on a node that is still generating.
+    /// The generator stopped part-way, at the median genesis account, as on a node that
+    /// is still generating: account reads up to the frontier take the flat tables, and
+    /// the accounts past it walk the trie. Storage reads walk the trie throughout, since
+    /// the node trusts the flat storage rows only once generation has finished.
     FlatPartial,
     /// As [`StoreMode::Flat`], and every block's layer is committed to disk once the
     /// next block is canonical, so reads cross from the layer cache to the flat
@@ -672,12 +674,24 @@ fn check_flat_state_cache_applied(
 /// In [`StoreMode::FlatCommit`], waits until the persist worker has committed the layer
 /// the forkchoice update made committable, so the next block and the post-state check
 /// read the flat rows that commit wrote. The forkchoice update only queues the commit.
+///
+/// A fixture with an empty genesis has no flat tables to generate at setup; its first
+/// commit wakes the generator, which builds them from that state. Wait for it too, so
+/// the later blocks read the flat tables rather than racing the generator.
 async fn settle_forkchoice(store: &Store, mode: StoreMode) {
-    if mode == StoreMode::FlatCommit {
-        store
-            .wait_for_persistence_idle()
-            .await
-            .expect("Failed to wait for the persist worker");
+    if mode != StoreMode::FlatCommit {
+        return;
+    }
+    store
+        .wait_for_persistence_idle()
+        .await
+        .expect("Failed to wait for the persist worker");
+    let committed = store
+        .disk_state_root_for_test()
+        .expect("Failed to read the disk state root")
+        != *EMPTY_TRIE_HASH;
+    if committed {
+        wait_for_flat_tables(store).await;
     }
 }
 
@@ -823,6 +837,7 @@ async fn run_two_pass_parallel(
             .map_err(|e| {
                 format!("Two-pass pass-1 fork choice failed for test {test_key}: {e:?}")
             })?;
+        settle_forkchoice(&store1, options.store_mode).await;
 
         // If execution produced no BAL (non-Amsterdam block in a transition test), skip pass 2.
         match produced_bal {
@@ -1099,10 +1114,16 @@ async fn generate_flat_tables(store: &Store) {
     store
         .generate_flatkeyvalue()
         .expect("Failed to start the flat key-value generator");
+    wait_for_flat_tables(store).await;
+}
+
+/// Waits until the read paths trust the flat tables: for accounts and, through the
+/// wipe-clean flag, for storage slots.
+async fn wait_for_flat_tables(store: &Store) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    // The in-memory flag, not the durable marker: the generator raises it last,
+    // The in-memory flags, not the durable marker: the generator raises them last,
     // after it has published its final frontier to the read paths.
-    while !store.flatkeyvalue_reads_complete_for_test() {
+    while !store.flatkeyvalue_reads_complete_for_test() || !store.storage_flat_reads_wipe_safe() {
         assert!(
             std::time::Instant::now() < deadline,
             "flat key-value generation did not finish within 60s"
@@ -1114,8 +1135,8 @@ async fn generate_flat_tables(store: &Store) {
 /// The frontier a [`StoreMode::FlatPartial`] store is rewound to: the leaf path of the
 /// median genesis account in hashed order, as the generator records it when it stops
 /// right after writing that account (64 nibbles and the leaf terminator). The accounts
-/// up to and including it are read through the flat tables; its storage and the
-/// accounts after it, with theirs, walk the trie.
+/// up to and including it are read through the flat tables, and the accounts after it
+/// walk the trie. Storage walks the trie in every account until generation finishes.
 pub fn genesis_frontier(genesis: &ethrex_common::types::Genesis) -> Vec<u8> {
     let mut hashes: Vec<H256> = genesis.alloc.keys().map(|a| keccak(a.as_bytes())).collect();
     hashes.sort_unstable();
@@ -1340,6 +1361,14 @@ fn check_dropped_state_reads_unset(
         .get_block_header(head_number)
         .expect("Failed to read from DB")
         .expect("the head header is stored");
+    // Block execution reads through a state view pinned at its parent; other callers
+    // (RPC simulation, payload building) open one that is not. Read through both.
+    let state_view = db
+        .state_view(head.state_root)
+        .expect("Failed to open the head state view")
+        .expect("the head state is stored");
+    let pinned_db =
+        StoreVmDatabase::from_state_view(db.clone(), head.clone(), Arc::new(state_view));
     let vm_db = StoreVmDatabase::new(db.clone(), head).expect("Failed to open the head state");
     for (addr, pre_account) in &test.pre {
         let pre_account: CoreAccount = pre_account.clone().into();
@@ -1348,13 +1377,16 @@ fn check_dropped_state_reads_unset(
             account.storage
         });
         if post_storage.is_none() {
-            let info = vm_db
-                .get_account_state(*addr)
-                .expect("Failed to read from DB");
-            assert!(
-                info.is_none(),
-                "Account {addr:#x} is not in the post-state but reads {info:?} test:{test_key}"
-            );
+            for (path, vm_db) in [("execution", &vm_db), ("pinned execution", &pinned_db)] {
+                let info = vm_db
+                    .get_account_state(*addr)
+                    .expect("Failed to read from DB");
+                assert!(
+                    info.is_none(),
+                    "Account {addr:#x} is not in the post-state but the {path} read path \
+                     returns {info:?} test:{test_key}"
+                );
+            }
         }
         for key in pre_account.storage.keys() {
             if post_storage
@@ -1369,7 +1401,14 @@ fn check_dropped_state_reads_unset(
             let execution = vm_db
                 .get_storage_slot(*addr, *key)
                 .expect("Failed to read from DB");
-            for (path, value) in [("RPC", rpc), ("execution", execution)] {
+            let pinned = pinned_db
+                .get_storage_slot(*addr, *key)
+                .expect("Failed to read from DB");
+            for (path, value) in [
+                ("RPC", rpc),
+                ("execution", execution),
+                ("pinned execution", pinned),
+            ] {
                 assert!(
                     value.is_none_or(|v| v.is_zero()),
                     "Slot {key:#x} of {addr:#x} is not in the post-state but the {path} read \

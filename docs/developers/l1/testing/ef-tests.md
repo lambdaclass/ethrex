@@ -65,7 +65,7 @@ A node reads state through its in-memory layer cache and then the flat key-value
 | Mode | Store before the first block | What it exercises |
 |---|---|---|
 | `flat` (default) | The node's generator has built the flat tables from the genesis state | Layer cache, then flat tables, as on a synced node |
-| `flat-partial` | The generator stopped at the median genesis account | Flat reads below the frontier, trie walks past it |
+| `flat-partial` | The generator stopped at the median genesis account | Flat account reads up to the frontier, trie walks past it; storage walks the trie until generation finishes, as on the node |
 | `flat-commit` | As `flat`, and each block's layer is committed to disk once the next block is canonical | Layer cache over the flat rows that commits write |
 | `trie` | No flat tables | Every read walks the trie |
 
