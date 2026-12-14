@@ -3330,12 +3330,10 @@ impl Blockchain {
 
         let account_updates = context.vm.get_state_transitions()?;
 
-        let ret_acount_updates_list = self
+        let state_root = self
             .storage
-            .apply_account_updates_batch(context.parent_hash(), &account_updates)?
+            .preview_account_updates_state_root(context.parent_hash(), &account_updates)?
             .ok_or(ChainError::ParentStateNotFound)?;
-
-        let state_root = ret_acount_updates_list.state_trie_hash;
 
         context.payload.header.state_root = state_root;
         context.payload.header.transactions_root =
@@ -6539,6 +6537,178 @@ mod payload_lifecycle_tests {
             blockchain
                 .cancel_and_drain_payload_builds_with_tracker(&tracker, Duration::from_secs(2))
                 .await
+        );
+    }
+
+    /// P1-11 end-to-end test on Format v6 (`EngineType::EthrexDb`):
+    /// (1) Build candidate payload #1 on parent `P` (non-publishing) -> exact Yellow Paper state_root.
+    /// (2) Build competing candidate payload #2 on same parent `P` -> distinct exact state_root.
+    /// (3) Canonical `ethrexdb` DB is completely untouched at `P`.
+    /// (4) Execute & commit canonical block `B` (= candidate #2) on `P` via `add_block` ->
+    ///     100% bit-identical state_root, followed by clean build & commit of follow-up block `B+1`!
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn ethrexdb_v6_build_payload_preview_is_non_publishing_and_canonical_commit_matches() {
+        use ethrex_common::types::{Genesis, Withdrawal};
+        use std::path::Path;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let genesis_path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        ));
+        let genesis = Genesis::try_from(genesis_path).expect("load execution-api genesis fixture");
+        use ethrex_storage::StoreConfig;
+        let mut store = Store::new_with_config(
+            dir.path(),
+            EngineType::EthrexDbHybrid,
+            StoreConfig {
+                rocksdb_block_cache_size: 32 * 1024 * 1024,
+                ..Default::default()
+            },
+        )
+        .expect("open EthrexDbHybrid store");
+        assert!(store.is_inline_merkle_v2());
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("add_initial_state on EthrexDb");
+        let blockchain = Blockchain::default_with_store(store.clone());
+
+        let genesis_header = store
+            .get_block_header(0)
+            .expect("read genesis header")
+            .expect("genesis header exists");
+        let parent_hash = genesis_header.hash();
+        let parent_root = genesis_header.state_root;
+        assert_eq!(
+            store.inline_merkle_v2_head_block(),
+            Some((0, parent_hash, parent_root))
+        );
+
+        // (1) Build candidate payload #1 on parent P (non-publishing) with withdrawal to 0x11..11
+        let args_1 = BuildPayloadArgs {
+            parent: parent_hash,
+            timestamp: genesis_header.timestamp + 12,
+            fee_recipient: Address::from_slice(&[0x11; 20]),
+            random: H256::from([0x01; 32]),
+            withdrawals: Some(vec![Withdrawal {
+                index: 0,
+                validator_index: 1,
+                address: Address::from_slice(&[0x11; 20]),
+                amount: 1_000_000,
+            }]),
+            beacon_root: Some(H256::from([0xAA; 32])),
+            slot_number: None,
+            version: 1,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+        };
+        let tpl_1 = create_payload(&args_1, &store, Bytes::new()).expect("create_payload #1");
+        let cand_1 = blockchain
+            .build_payload(tpl_1)
+            .expect("build_payload #1 on EthrexDb v6")
+            .payload;
+        assert_ne!(cand_1.header.state_root, parent_root);
+
+        // (2) Build competing candidate payload #2 on the exact SAME parent P with withdrawal to 0x22..22
+        let args_2 = BuildPayloadArgs {
+            parent: parent_hash,
+            timestamp: genesis_header.timestamp + 12,
+            fee_recipient: Address::from_slice(&[0x22; 20]),
+            random: H256::from([0x02; 32]),
+            withdrawals: Some(vec![Withdrawal {
+                index: 0,
+                validator_index: 2,
+                address: Address::from_slice(&[0x22; 20]),
+                amount: 2_500_000,
+            }]),
+            beacon_root: Some(H256::from([0xBB; 32])),
+            slot_number: None,
+            version: 1,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+        };
+        let tpl_2 = create_payload(&args_2, &store, Bytes::new()).expect("create_payload #2");
+        let cand_2 = blockchain
+            .build_payload(tpl_2)
+            .expect("build_payload #2 on EthrexDb v6")
+            .payload;
+        assert_ne!(cand_2.header.state_root, parent_root);
+        assert_ne!(cand_2.header.state_root, cand_1.header.state_root);
+
+        // (3) Canonical EthrexDb state MUST remain completely untouched at parent P!
+        assert_eq!(
+            store.inline_merkle_v2_head_block(),
+            Some((0, parent_hash, parent_root))
+        );
+        assert!(
+            store
+                .get_account_state_by_root(parent_root, Address::from_slice(&[0x11; 20]))
+                .expect("read candidate 1 recipient at parent")
+                .is_none(),
+            "unpicked candidate #1 must not pollute canonical DB"
+        );
+        assert!(
+            store
+                .get_account_state_by_root(parent_root, Address::from_slice(&[0x22; 20]))
+                .expect("read candidate 2 recipient at parent")
+                .is_none(),
+            "unpicked candidate #2 must not pollute canonical DB"
+        );
+
+        // (4) Execute & commit canonical block B (= candidate #2) via `add_block` -> bit-identical state_root!
+        let block_b_hash = cand_2.hash();
+        let block_b_root = cand_2.header.state_root;
+        blockchain
+            .add_block(cand_2.clone())
+            .expect("add_block canonical B must match build_payload state_root bit-identically");
+        store
+            .forkchoice_update(vec![], 1, block_b_hash, None, None)
+            .await
+            .expect("FCU to B");
+        assert_eq!(
+            store.inline_merkle_v2_head_block(),
+            Some((1, block_b_hash, block_b_root))
+        );
+
+        // (5) Build & commit follow-up block B+1 on top of B -> succeeds cleanly!
+        let args_3 = BuildPayloadArgs {
+            parent: block_b_hash,
+            timestamp: cand_2.header.timestamp + 12,
+            fee_recipient: Address::from_slice(&[0x33; 20]),
+            random: H256::from([0x03; 32]),
+            withdrawals: Some(vec![Withdrawal {
+                index: 1,
+                validator_index: 3,
+                address: Address::from_slice(&[0x33; 20]),
+                amount: 3_000_000,
+            }]),
+            beacon_root: Some(H256::from([0xCC; 32])),
+            slot_number: None,
+            version: 1,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+        };
+        let tpl_3 = create_payload(&args_3, &store, Bytes::new()).expect("create_payload B+1");
+        let block_b1 = blockchain
+            .build_payload(tpl_3)
+            .expect("build_payload B+1 on EthrexDb v6")
+            .payload;
+        let block_b1_hash = block_b1.hash();
+        let block_b1_root = block_b1.header.state_root;
+        assert_ne!(block_b1_root, block_b_root);
+        // Canonical head is still B before add_block(B+1)!
+        assert_eq!(
+            store.inline_merkle_v2_head_block(),
+            Some((1, block_b_hash, block_b_root))
+        );
+        blockchain
+            .add_block(block_b1)
+            .expect("add_block B+1 must succeed with bit-identical state_root");
+        assert_eq!(
+            store.inline_merkle_v2_head_block(),
+            Some((2, block_b1_hash, block_b1_root))
         );
     }
 }

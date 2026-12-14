@@ -412,6 +412,25 @@ pub trait StorageBackend: Debug + Send + Sync {
         ))
     }
 
+    /// Compute the exact Yellow Paper `state_root` for `updates` on top of `(parent_block_number,
+    /// parent_block_hash, parent_state_root)` in a Format v2/v6 inline-Merkle backend WITHOUT
+    /// mutating or publishing to the canonical database ring or disk (used by `build_payload` /
+    /// `apply_account_updates_batch`).
+    ///
+    /// Returns `Ok(None)` when the requested parent block/state is not currently held in the
+    /// backend's readable snapshot window.
+    fn preview_flat_v2_state_root(
+        &self,
+        _parent_block_number: u64,
+        _parent_block_hash: ethrex_common::H256,
+        _parent_state_root: ethrex_common::H256,
+        _updates: &[ethrex_common::types::AccountUpdate],
+    ) -> Result<Option<ethrex_common::H256>, StoreError> {
+        Err(StoreError::Custom(
+            "preview_flat_v2_state_root not supported by backend".to_string(),
+        ))
+    }
+
     /// Begin a streaming Format v2 Unified Inline-Merkle block commit session overlapping page
     /// prefetching and speculative per-contract `storage_root` hashing with EVM execution.
     /// When `expected_generation` is `Some(gen)`, the backend verifies under its publication

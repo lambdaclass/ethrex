@@ -204,14 +204,19 @@ impl BlockProducer {
             precomputed_receipts_root_and_bloom: None,
         };
 
+        let block_number = block.header.number;
+        let block_hash = block.hash();
         let account_updates_list = self
             .store
-            .apply_account_updates_batch(block.header.parent_hash, &account_updates)?
+            .apply_account_updates_for_block(
+                block.header.parent_hash,
+                block_number,
+                block_hash,
+                &account_updates,
+            )?
             .ok_or(ChainError::ParentStateNotFound)?;
 
         let transactions_count = block.body.transactions.len();
-        let block_number = block.header.number;
-        let block_hash = block.hash();
         // Save the header for newHeads notifications before block is moved into store_block.
         let block_header = block.header.clone();
         self.store_fee_config_by_block(block.header.number).await?;

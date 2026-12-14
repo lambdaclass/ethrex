@@ -921,8 +921,10 @@ impl L1Committer {
                 // account updates of each block as we go, to be able to continue
                 // re-executing the next blocks in the batch.
                 let account_updates_list = checkpoint_store
-                    .apply_account_updates_batch(
+                    .apply_account_updates_for_block(
                         potential_batch_block.header.parent_hash,
+                        potential_batch_block.header.number,
+                        potential_batch_block.hash(),
                         &account_updates,
                     )?
                     .ok_or(CommitterError::FailedToGetInformationFromStorage(

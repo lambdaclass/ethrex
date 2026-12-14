@@ -7465,6 +7465,78 @@ impl Store {
         Ok(Some(account_state.nonce))
     }
 
+    /// Compute the candidate `state_root` resulting from applying `account_updates` on top of
+    /// `block_hash` WITHOUT publishing or mutating canonical storage (used by `build_payload` /
+    /// `finalize_payload`).
+    ///
+    /// On Format v2/v6 inline-Merkle backends (`ethrexdb`), this evaluates inside an isolated
+    /// `StateBranch` snapshot and leaves the canonical ring and disk completely untouched.
+    pub fn preview_account_updates_state_root(
+        &self,
+        block_hash: BlockHash,
+        account_updates: &[AccountUpdate],
+    ) -> Result<Option<H256>, StoreError> {
+        let Some(header) = self.get_block_header_by_hash(block_hash)? else {
+            return Ok(None);
+        };
+        if self.backend.is_inline_merkle_v2() {
+            return self.backend.preview_flat_v2_state_root(
+                header.number,
+                block_hash,
+                header.state_root,
+                account_updates,
+            );
+        }
+        Ok(self
+            .apply_account_updates_batch(block_hash, account_updates)?
+            .map(|applied| applied.state_trie_hash))
+    }
+
+    /// Apply `account_updates` for a block being committed (`block_number`, `block_hash`) on top
+    /// of `parent_hash`, returning the [`AccountUpdatesList`] expected by `Blockchain::store_block`.
+    ///
+    /// On Format v2/v6 inline-Merkle backends (`ethrexdb`), commits the flat block update directly
+    /// via [`Self::commit_flat_v2_block`] and collects any deployed `code_updates`. On legacy trie
+    /// backends, delegates to [`Self::apply_account_updates_batch`].
+    pub fn apply_account_updates_for_block(
+        &self,
+        parent_hash: BlockHash,
+        block_number: BlockNumber,
+        block_hash: BlockHash,
+        account_updates: &[AccountUpdate],
+    ) -> Result<Option<AccountUpdatesList>, StoreError> {
+        if self.backend.is_inline_merkle_v2() {
+            let Some(parent_header) = self.get_block_header_by_hash(parent_hash)? else {
+                return Ok(None);
+            };
+            let (state_trie_hash, _, _) = self.commit_flat_v2_block(
+                parent_header.number,
+                parent_hash,
+                parent_header.state_root,
+                block_number,
+                block_hash,
+                None,
+                account_updates,
+            )?;
+            let mut code_updates = Vec::new();
+            for update in account_updates {
+                if let Some(info) = &update.info
+                    && let Some(code) = &update.code
+                {
+                    code_updates.push((info.code_hash, code.clone()));
+                }
+            }
+            return Ok(Some(AccountUpdatesList {
+                state_trie_hash,
+                state_updates: Vec::new(),
+                storage_updates: Vec::new(),
+                wiped_storages: Vec::new(),
+                code_updates,
+            }));
+        }
+        self.apply_account_updates_batch(parent_hash, account_updates)
+    }
+
     /// Applies account updates based on the block's latest storage state
     /// and returns the new state root after the updates have been applied.
     pub fn apply_account_updates_batch(
@@ -7472,6 +7544,12 @@ impl Store {
         block_hash: BlockHash,
         account_updates: &[AccountUpdate],
     ) -> Result<Option<AccountUpdatesList>, StoreError> {
+        if self.backend.is_inline_merkle_v2() {
+            return Err(StoreError::Custom(
+                "apply_account_updates_batch produces legacy trie diffs unsupported on inline-Merkle v2; use commit_flat_v2_block to commit or preview_account_updates_state_root for non-publishing preview"
+                    .to_string(),
+            ));
+        }
         let Some(header) = self.get_block_header_by_hash(block_hash)? else {
             return Ok(None);
         };

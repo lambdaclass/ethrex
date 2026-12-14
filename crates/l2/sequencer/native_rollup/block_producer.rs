@@ -202,9 +202,15 @@ impl NativeBlockProducer {
         let block = context.payload;
         let account_updates = context.account_updates;
 
+        let block_hash = block.hash();
         let account_updates_list = self
             .store
-            .apply_account_updates_batch(block.header.parent_hash, &account_updates)?
+            .apply_account_updates_for_block(
+                block.header.parent_hash,
+                block.header.number,
+                block_hash,
+                &account_updates,
+            )?
             .ok_or(NativeBlockProducerError::Chain(
                 ethrex_blockchain::error::ChainError::ParentStateNotFound,
             ))?;
@@ -219,7 +225,6 @@ impl NativeBlockProducer {
         };
 
         let transactions_count = block.body.transactions.len();
-        let block_hash = block.hash();
 
         self.blockchain
             .store_block(block, account_updates_list, execution_result)?;
