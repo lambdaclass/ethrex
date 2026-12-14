@@ -3327,8 +3327,9 @@ async fn payload_status_for_existing_block(
 }
 
 /// Returns `Ok(Some(encoded_witness))` for an already-known block (serving a cached witness or
-/// generating one), or `Ok(None)` when a cache miss cannot be regenerated because the parent's
-/// state root is unavailable/pruned (callers translate `Ok(None)` to `PayloadStatus::syncing()`).
+/// generating one), or `Ok(None)` when a cache miss cannot be regenerated now: the parent's
+/// state root is unavailable/pruned, or a deep reorg is being applied (callers translate
+/// `Ok(None)` to `PayloadStatus::syncing()`).
 /// Storage/decode failures always propagate as `Err(RpcErr::Internal(..))`.
 async fn witness_for_existing_block_or_syncing(
     block: &Block,
