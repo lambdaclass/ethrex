@@ -203,13 +203,16 @@ impl CodeHashCollector {
 
 /// Download a stream of required contract code hashes concurrently across all healthy snap
 /// peers with incremental bounded writes and zero per-batch tail barriers.
+/// Pass `check_store_presence = false` when the upstream scanner already filtered out
+/// hashes present in `store`, avoiding redundant blocking DB reads on the consumer path.
 pub(crate) async fn download_required_codes_stream(
     peers: &mut PeerHandler,
     store: &Store,
     first_batch: Vec<H256>,
     rx: mpsc::Receiver<Vec<H256>>,
+    check_store_presence: bool,
 ) -> Result<u64, SyncError> {
-    request_bytecodes_streaming(peers, store, first_batch, rx).await
+    request_bytecodes_streaming(peers, store, first_batch, rx, check_store_presence).await
 }
 
 async fn download_batch(

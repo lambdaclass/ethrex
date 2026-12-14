@@ -1966,6 +1966,7 @@ impl PeerTableServer {
                     // Filtered here, before the mutable borrow, and only when
                     // the record is newer than the one we already hold.
                     let passes_filter = should_update.then(|| self.filter.accepts(&node_record));
+                    let mut updated_node_for_pool = None;
                     if let Some(contact) = self.get_contact_or_replacement_mut(&node_id) {
                         contact.add_protocol(DiscoveryProtocol::Discv5);
                         if should_update {
@@ -1974,10 +1975,16 @@ impl PeerTableServer {
                                 contact.validation_timestamp = None;
                                 contact.ping_id = None;
                             }
+                            updated_node_for_pool = Some(node.clone());
                             contact.node = node;
                             contact.record = Some(node_record);
                             contact.passes_filter = passes_filter;
                         }
+                    }
+                    if let Some(updated_node) = updated_node_for_pool {
+                        // Refresh endpoint in `connection_pool` so evicted snap candidates never
+                        // fall back to stale pre-update IP/port pairs on requeue.
+                        self.connection_pool.insert(node_id, updated_node);
                     }
                     let (retained_has_snap, effective_passes, is_unwanted) = self
                         .get_contact_or_replacement(&node_id)

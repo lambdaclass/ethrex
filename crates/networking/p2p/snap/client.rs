@@ -1763,6 +1763,7 @@ async fn filter_missing_streaming_hashes(
     batch: Vec<H256>,
     in_flight_or_queued: &rustc_hash::FxHashSet<H256>,
     persisted_this_run: &rustc_hash::FxHashSet<H256>,
+    check_store_presence: bool,
 ) -> Result<Vec<H256>, crate::sync::SyncError> {
     let mut candidates = Vec::new();
     let mut batch_seen = rustc_hash::FxHashSet::default();
@@ -1774,8 +1775,8 @@ async fn filter_missing_streaming_hashes(
             candidates.push(hash);
         }
     }
-    if candidates.is_empty() {
-        return Ok(Vec::new());
+    if candidates.is_empty() || !check_store_presence {
+        return Ok(candidates);
     }
     let store_bg = store.clone();
     tokio::task::spawn_blocking(
@@ -1802,6 +1803,7 @@ pub(crate) async fn request_bytecodes_streaming(
     store: &Store,
     first_batch: Vec<H256>,
     rx: tokio::sync::mpsc::Receiver<Vec<H256>>,
+    check_store_presence: bool,
 ) -> Result<u64, crate::sync::SyncError> {
     const MAX_STREAM_NO_PROGRESS_RESULTS: u32 = 128;
     const STREAM_NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(180);
@@ -1810,6 +1812,7 @@ pub(crate) async fn request_bytecodes_streaming(
         store,
         first_batch,
         rx,
+        check_store_presence,
         MAX_STREAM_NO_PROGRESS_RESULTS,
         STREAM_NO_PROGRESS_TIMEOUT,
     )
@@ -1821,12 +1824,14 @@ async fn request_bytecodes_streaming_with_limits(
     store: &Store,
     first_batch: Vec<H256>,
     mut rx: tokio::sync::mpsc::Receiver<Vec<H256>>,
+    check_store_presence: bool,
     max_no_progress_results: u32,
     no_progress_timeout: Duration,
 ) -> Result<u64, crate::sync::SyncError> {
     const WIRE_BATCH_SIZE: usize = 100;
     const MAX_STREAM_INFLIGHT: usize = 128;
     const MAX_QUEUED_WIRE_TASKS: usize = 512;
+    const MAX_SCANNER_BATCHES_PER_ITER: usize = 8;
     const CODE_WRITE_FLUSH_COUNT: usize = 1_000;
     const CODE_WRITE_FLUSH_BYTES: usize = 16 * 1024 * 1024;
 
@@ -1874,6 +1879,7 @@ async fn request_bytecodes_streaming_with_limits(
         first_batch,
         &in_flight_or_queued,
         &persisted_this_run,
+        check_store_presence,
     )
     .await?;
     enqueue_missing(
@@ -1893,15 +1899,23 @@ async fn request_bytecodes_streaming_with_limits(
     let mut last_progress = Instant::now();
 
     loop {
-        // 1. Pull available batches from the scanner while the wire queue has headroom.
-        while !rx_closed && tasks_queue.len() < MAX_QUEUED_WIRE_TASKS {
+        // 1. Pull up to a bounded slice of batches from the scanner while the wire queue has
+        // headroom, so completed workers and peer dispatch are never starved behind ingestion.
+        let was_idle = tasks_queue.is_empty() && pending_hashes.is_empty() && workers.is_empty();
+        let mut ingested_batches = 0usize;
+        while !rx_closed
+            && tasks_queue.len() < MAX_QUEUED_WIRE_TASKS
+            && ingested_batches < MAX_SCANNER_BATCHES_PER_ITER
+        {
             match rx.try_recv() {
                 Ok(batch) => {
+                    ingested_batches += 1;
                     let missing = filter_missing_streaming_hashes(
                         store,
                         batch,
                         &in_flight_or_queued,
                         &persisted_this_run,
+                        check_store_presence,
                     )
                     .await?;
                     enqueue_missing(
@@ -1928,6 +1942,10 @@ async fn request_bytecodes_streaming_with_limits(
             ));
         }
 
+        if was_idle && (!tasks_queue.is_empty() || !pending_hashes.is_empty()) {
+            last_progress = Instant::now();
+        }
+
         if rx_closed && tasks_queue.is_empty() && pending_hashes.is_empty() && workers.is_empty() {
             break;
         }
@@ -1941,14 +1959,14 @@ async fn request_bytecodes_streaming_with_limits(
         {
             workers.abort_all();
             while workers.join_next().await.is_some() {}
-            let _ = flush_streaming_code_batch(
+            flush_streaming_code_batch(
                 store,
                 &mut write_buf,
                 &mut write_buf_bytes,
                 &mut in_flight_or_queued,
                 &mut persisted_this_run,
             )
-            .await;
+            .await?;
             return Err(crate::sync::SyncError::PeerHandler(
                 crate::peer_handler::PeerHandlerError::NoResponseFromPeer,
             ));
@@ -2158,6 +2176,7 @@ async fn request_bytecodes_streaming_with_limits(
                         batch,
                         &in_flight_or_queued,
                         &persisted_this_run,
+                        check_store_presence,
                     )
                     .await?;
                     enqueue_missing(
@@ -2217,6 +2236,7 @@ async fn request_bytecodes_streaming_with_limits(
                     batch,
                     &in_flight_or_queued,
                     &persisted_this_run,
+                    check_store_presence,
                 )
                 .await?;
                 enqueue_missing(
@@ -4070,7 +4090,7 @@ mod tests {
         tx.send(vec![code_hash, code_hash]).await.expect("send");
         drop(tx);
 
-        let downloaded = request_bytecodes_streaming(&mut peers, &store, vec![code_hash], rx)
+        let downloaded = request_bytecodes_streaming(&mut peers, &store, vec![code_hash], rx, true)
             .await
             .expect("streaming should complete without peers when all hashes already exist");
         assert_eq!(downloaded, 0);
@@ -4085,6 +4105,7 @@ mod tests {
             &store,
             vec![missing_hash],
             rx2,
+            false,
             4,
             Duration::from_millis(50),
         )

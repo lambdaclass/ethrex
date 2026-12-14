@@ -2086,11 +2086,16 @@ async fn reconcile_required_flat_bytecodes(
             .lock()
             .await
             .get_or_insert_with(SystemTime::now);
-        match download_required_codes_stream(peers, store, first_batch, rx).await {
+        let dl_res = download_required_codes_stream(peers, store, first_batch, rx, false).await;
+        match dl_res {
             Ok(n) => n,
             Err(err) => {
                 cancel_scan.store(true, Ordering::Release);
-                let _ = scan_handle.await;
+                if let Ok(Err(scan_err)) = scan_handle.await
+                    && !scan_err.is_recoverable()
+                {
+                    return Err(scan_err);
+                }
                 return Err(err);
             }
         }
@@ -2190,11 +2195,16 @@ async fn reconcile_required_trie_bytecodes(
             .lock()
             .await
             .get_or_insert_with(SystemTime::now);
-        match download_required_codes_stream(peers, store, first_batch, rx).await {
+        let dl_res = download_required_codes_stream(peers, store, first_batch, rx, false).await;
+        match dl_res {
             Ok(n) => n,
             Err(err) => {
                 cancel_scan.store(true, Ordering::Release);
-                let _ = scan_handle.await;
+                if let Ok(Err(scan_err)) = scan_handle.await
+                    && !scan_err.is_recoverable()
+                {
+                    return Err(scan_err);
+                }
                 return Err(err);
             }
         }
@@ -3195,6 +3205,39 @@ pub async fn update_pivot(
     /// each pass tries every eligible peer once; the budget scales naturally
     /// with network size. Between rotations we back off exponentially.
     const MAX_ROTATIONS: u64 = 5;
+    let (peer_id, pivot, validated_headers) = fetch_pivot_update_candidate(
+        block_number,
+        block_timestamp,
+        peers,
+        block_sync_state,
+        diagnostics,
+        MAX_ROTATIONS,
+    )
+    .await?;
+    commit_pivot_update(
+        peer_id,
+        pivot,
+        validated_headers,
+        block_number,
+        peers,
+        block_sync_state,
+        diagnostics,
+    )
+    .await
+}
+
+/// Network-only candidate discovery + validated header range fetch for pivot rotation.
+/// Does NOT mutate `block_sync_state` or `store`, so callers may bound this step with an
+/// independent timeout (e.g., best-effort proactive pre-storage refresh) without risking
+/// partial checkpoint commits.
+async fn fetch_pivot_update_candidate(
+    block_number: u64,
+    block_timestamp: u64,
+    peers: &mut PeerHandler,
+    block_sync_state: &SnapBlockSyncState,
+    diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+    max_rotations: u64,
+) -> Result<(H256, BlockHeader, Vec<BlockHeader>), SyncError> {
     const INITIAL_RETRY_DELAY: Duration = Duration::from_secs(1);
     const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
@@ -3238,7 +3281,7 @@ pub async fn update_pivot(
     let mut excluded_peers: Vec<H256> = Vec::new();
 
     loop {
-        if rotation_count >= MAX_ROTATIONS {
+        if rotation_count >= max_rotations {
             #[cfg(feature = "metrics")]
             ethrex_metrics::sync::METRICS_SYNC.inc_pivot_update("max_failures");
             diagnostics
@@ -3249,7 +3292,7 @@ pub async fn update_pivot(
                     old_pivot_number: block_number,
                     new_pivot_number: new_pivot_block_number,
                     outcome: "max_failures".to_string(),
-                    failure_reason: Some(format!("Exhausted {MAX_ROTATIONS} full rotations")),
+                    failure_reason: Some(format!("Exhausted {max_rotations} full rotations")),
                 });
             return Err(SyncError::PeerHandler(
                 crate::peer_handler::PeerHandlerError::BlockHeaders,
@@ -3379,34 +3422,7 @@ pub async fn update_pivot(
                     excluded_peers.push(peer_id);
                     continue;
                 };
-                block_sync_state
-                    .process_incoming_headers(validated_headers.into_iter())
-                    .await?;
-
-                peers.peer_table.record_success(peer_id)?;
-                #[cfg(feature = "metrics")]
-                ethrex_metrics::sync::METRICS_SYNC.inc_pivot_update("success");
-                info!("Snap sync pivot updated to block {}", pivot.number);
-
-                {
-                    let mut diag = diagnostics.write().await;
-                    diag.push_pivot_change(super::PivotChangeEvent {
-                        timestamp: current_unix_time(),
-                        old_pivot_number: block_number,
-                        new_pivot_number: pivot.number,
-                        outcome: "success".to_string(),
-                        failure_reason: None,
-                    });
-                    diag.pivot_block_number = Some(pivot.number);
-                    diag.pivot_timestamp = Some(pivot.timestamp);
-                    let pivot_age = current_unix_time().saturating_sub(pivot.timestamp);
-                    diag.pivot_age_seconds = Some(pivot_age);
-                    METRICS
-                        .pivot_timestamp
-                        .store(pivot.timestamp, std::sync::atomic::Ordering::Relaxed);
-                }
-                *METRICS.sync_head_hash.lock().await = pivot.hash();
-                return Ok(pivot);
+                return Ok((peer_id, pivot, validated_headers));
             }
             Ok(None) => {
                 peers.peer_table.record_failure(peer_id)?;
@@ -3432,6 +3448,48 @@ pub async fn update_pivot(
             }
         }
     }
+}
+
+/// Atomically persists a validated pivot header range and updates diagnostics/metrics.
+/// Always called outside any cancellable timeout so checkpoint publication cannot be
+/// interrupted mid-write.
+async fn commit_pivot_update(
+    peer_id: H256,
+    pivot: BlockHeader,
+    validated_headers: Vec<BlockHeader>,
+    old_block_number: u64,
+    peers: &mut PeerHandler,
+    block_sync_state: &mut SnapBlockSyncState,
+    diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+) -> Result<BlockHeader, SyncError> {
+    block_sync_state
+        .process_incoming_headers(validated_headers.into_iter())
+        .await?;
+
+    peers.peer_table.record_success(peer_id)?;
+    #[cfg(feature = "metrics")]
+    ethrex_metrics::sync::METRICS_SYNC.inc_pivot_update("success");
+    info!("Snap sync pivot updated to block {}", pivot.number);
+
+    {
+        let mut diag = diagnostics.write().await;
+        diag.push_pivot_change(super::PivotChangeEvent {
+            timestamp: current_unix_time(),
+            old_pivot_number: old_block_number,
+            new_pivot_number: pivot.number,
+            outcome: "success".to_string(),
+            failure_reason: None,
+        });
+        diag.pivot_block_number = Some(pivot.number);
+        diag.pivot_timestamp = Some(pivot.timestamp);
+        let pivot_age = current_unix_time().saturating_sub(pivot.timestamp);
+        diag.pivot_age_seconds = Some(pivot_age);
+        METRICS
+            .pivot_timestamp
+            .store(pivot.timestamp, std::sync::atomic::Ordering::Relaxed);
+    }
+    *METRICS.sync_head_hash.lock().await = pivot.hash();
+    Ok(pivot)
 }
 
 fn headers_form_contiguous_chain(headers: &[BlockHeader]) -> bool {
@@ -3535,11 +3593,17 @@ fn pivot_needs_proactive_storage_refresh(pivot_header: &BlockHeader, now: u64) -
     max_age > 0 && now.saturating_sub(pivot_header.timestamp) >= max_age
 }
 
+/// Short independent deadline for best-effort proactive pre-storage pivot discovery so a
+/// sluggish or unadvanced consensus head can never stall bulk storage download or expire the
+/// existing fresh pivot.
+const PROACTIVE_PIVOT_REFRESH_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Best-effort proactive pivot refresh before entering bulk storage download.
-/// When the current pivot is still fresh (`!block_is_stale`), a peer/candidate failure (e.g.
-/// FCU head has not yet advanced `>= PIVOT_DISTANCE` blocks beyond the pivot) logs a warning
-/// and continues with the current fresh pivot instead of aborting the sync cycle. Storage and
-/// fatal actor errors are always propagated.
+/// Candidate discovery + header fetching runs under [`PROACTIVE_PIVOT_REFRESH_TIMEOUT`] with
+/// zero checkpoint mutations; checkpoint publication (`commit_pivot_update`) runs strictly
+/// outside the timeout. If the deadline expires or peers cannot advance the pivot while the
+/// existing pivot is still fresh (`!block_is_stale`), logs a warning and continues on the
+/// current fresh pivot. Storage and fatal actor errors are always propagated.
 async fn try_proactive_pre_storage_pivot_refresh(
     pivot_header: &mut BlockHeader,
     peers: &mut PeerHandler,
@@ -3547,6 +3611,27 @@ async fn try_proactive_pre_storage_pivot_refresh(
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
     pending_storage_accounts: usize,
     reused_storage_accounts: u64,
+) -> Result<bool, SyncError> {
+    try_proactive_pre_storage_pivot_refresh_with_timeout(
+        pivot_header,
+        peers,
+        block_sync_state,
+        diagnostics,
+        pending_storage_accounts,
+        reused_storage_accounts,
+        PROACTIVE_PIVOT_REFRESH_TIMEOUT,
+    )
+    .await
+}
+
+async fn try_proactive_pre_storage_pivot_refresh_with_timeout(
+    pivot_header: &mut BlockHeader,
+    peers: &mut PeerHandler,
+    block_sync_state: &mut SnapBlockSyncState,
+    diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+    pending_storage_accounts: usize,
+    reused_storage_accounts: u64,
+    timeout: Duration,
 ) -> Result<bool, SyncError> {
     let old_pivot = pivot_header.number;
     let pivot_age_s = current_unix_time().saturating_sub(pivot_header.timestamp);
@@ -3556,22 +3641,49 @@ async fn try_proactive_pre_storage_pivot_refresh(
         pivot_age_s,
         pending_storage_accounts,
         reused_storage_accounts,
+        timeout_secs = timeout.as_secs(),
         "Proactively refreshing aging snap pivot before entering bulk storage"
     );
-    match update_pivot(
-        pivot_header.number,
-        pivot_header.timestamp,
-        peers,
-        block_sync_state,
-        diagnostics,
+    let candidate = tokio::time::timeout(
+        timeout,
+        fetch_pivot_update_candidate(
+            pivot_header.number,
+            pivot_header.timestamp,
+            peers,
+            block_sync_state,
+            diagnostics,
+            1,
+        ),
     )
-    .await
-    {
-        Ok(new_pivot) => {
-            *pivot_header = new_pivot;
+    .await;
+
+    match candidate {
+        Ok(Ok((peer_id, new_pivot, validated_headers))) => {
+            *pivot_header = commit_pivot_update(
+                peer_id,
+                new_pivot,
+                validated_headers,
+                old_pivot,
+                peers,
+                block_sync_state,
+                diagnostics,
+            )
+            .await?;
             Ok(true)
         }
-        Err(err) if is_benign_proactive_refresh_error(&err, pivot_header) => {
+        Err(_elapsed) if !block_is_stale(pivot_header) => {
+            warn!(
+                old_pivot,
+                pivot_age_s,
+                timeout_secs = timeout.as_secs(),
+                "Proactive pre-storage pivot refresh timed out; continuing with current fresh pivot"
+            );
+            Ok(false)
+        }
+        Err(_elapsed) => Err(SyncError::PeerHandler(
+            crate::peer_handler::PeerHandlerError::BlockHeaders,
+        )),
+        Ok(Err(err)) if is_benign_proactive_refresh_error(&err, pivot_header) => {
             warn!(
                 error = %err,
                 old_pivot,
@@ -3580,7 +3692,7 @@ async fn try_proactive_pre_storage_pivot_refresh(
             );
             Ok(false)
         }
-        Err(err) => Err(err),
+        Ok(Err(err)) => Err(err),
     }
 }
 
@@ -4693,5 +4805,65 @@ mod block_sync_state_tests {
             &SyncError::PeerHandler(crate::peer_handler::PeerHandlerError::BlockHeaders),
             &stale_live
         ));
+    }
+
+    #[tokio::test]
+    async fn proactive_pivot_refresh_times_out_cleanly_without_blocking_fresh_pivot() {
+        use crate::network::P2PContext;
+        use crate::peer_table::PeerTableServer;
+        use crate::rlpx::initiator::RLPxInitiator;
+        use crate::sync::SyncDiagnostics;
+        use crate::types::{NetworkConfig, Node};
+        use crate::utils::public_key_from_signing_key;
+        use std::net::Ipv4Addr;
+        use tokio_util::task::TaskTracker;
+
+        let store = Store::new("", EngineType::InMemory).expect("store");
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let node = Node::new(
+            Ipv4Addr::LOCALHOST.into(),
+            30303,
+            30303,
+            public_key_from_signing_key(&signer),
+        );
+        let table = PeerTableServer::spawn(node.node_id(), 10, store.clone());
+        let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
+        let ctx = P2PContext::new(
+            node.clone(),
+            NetworkConfig::from_node(&node),
+            TaskTracker::new(),
+            signer,
+            table.clone(),
+            store.clone(),
+            blockchain,
+            "ethrex/proactive-timeout-test".into(),
+            None,
+            1000,
+            100.0,
+        )
+        .expect("ctx");
+        let initiator = RLPxInitiator::spawn(ctx);
+        let mut peers = PeerHandler::new(table, initiator);
+        let mut sync_state = SnapBlockSyncState::new(store);
+        let diagnostics = Arc::new(tokio::sync::RwLock::new(SyncDiagnostics::default()));
+
+        let mut pivot_header = BlockHeader {
+            number: 100,
+            timestamp: current_unix_time().saturating_sub(500),
+            ..Default::default()
+        };
+        let refreshed = try_proactive_pre_storage_pivot_refresh_with_timeout(
+            &mut pivot_header,
+            &mut peers,
+            &mut sync_state,
+            &diagnostics,
+            10,
+            0,
+            Duration::from_millis(50),
+        )
+        .await
+        .expect("proactive refresh timeout on a fresh pivot must fall back cleanly");
+        assert!(!refreshed);
+        assert_eq!(pivot_header.number, 100);
     }
 }
