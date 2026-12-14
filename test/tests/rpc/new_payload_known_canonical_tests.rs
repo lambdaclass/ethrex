@@ -813,7 +813,8 @@ async fn forkchoice_executes_a_stored_unexecuted_head_claiming_a_reachable_root(
     let ctx = default_context_with_storage(store.clone()).await;
     let status = forkchoice_updated(&ctx, claimant.hash()).await;
     assert_eq!(status["status"], "INVALID", "{status}");
-    assert_eq!(status["latestValidHash"], json!(genesis.hash()), "{status}");
+    // Genesis (difficulty 1) is a proof-of-work block: the zero hash.
+    assert_eq!(status["latestValidHash"], json!(H256::zero()), "{status}");
     assert!(!is_canonical(&store, &claimant));
 }
 
@@ -935,12 +936,12 @@ async fn forkchoice_rejects_a_stored_head_without_the_withdrawals_root_its_fork_
     block.body.withdrawals = None;
     block.header.hash = Default::default();
     let store = store_with_unexecuted_block_1(&block, false).await;
-    let genesis = store.get_block_header(0).unwrap().unwrap();
 
     let ctx = default_context_with_storage(store.clone()).await;
     let status = forkchoice_updated(&ctx, block.hash()).await;
     assert_eq!(status["status"], "INVALID", "{status}");
-    assert_eq!(status["latestValidHash"], json!(genesis.hash()), "{status}");
+    // Genesis (difficulty 1) is a proof-of-work block: the zero hash.
+    assert_eq!(status["latestValidHash"], json!(H256::zero()), "{status}");
     assert!(!is_canonical(&store, &block));
 }
 
@@ -955,7 +956,6 @@ async fn an_execution_witness_rejects_a_stored_head_without_the_withdrawals_root
     block.body.withdrawals = None;
     block.header.hash = Default::default();
     let store = store_with_unexecuted_block_1(&block, false).await;
-    let genesis = store.get_block_header(0).unwrap().unwrap();
     let ctx = default_context_with_storage(store.clone()).await;
 
     let request =
@@ -976,7 +976,8 @@ async fn an_execution_witness_rejects_a_stored_head_without_the_withdrawals_root
 
     let status = forkchoice_updated(&ctx, block.hash()).await;
     assert_eq!(status["status"], "INVALID", "{status}");
-    assert_eq!(status["latestValidHash"], json!(genesis.hash()), "{status}");
+    // Genesis (difficulty 1) is a proof-of-work block: the zero hash.
+    assert_eq!(status["latestValidHash"], json!(H256::zero()), "{status}");
     assert!(!is_canonical(&store, &block));
 }
 
@@ -1096,4 +1097,55 @@ async fn a_head_whose_unvalidated_parent_is_at_the_wrong_height_has_no_latest_va
     assert_eq!(status["status"], "INVALID", "{status}");
     assert_eq!(status["latestValidHash"], Value::Null, "{status}");
     assert!(!is_canonical(&store, &block));
+}
+
+/// A stored head whose parent at the wrong height is a proof-of-work block (this
+/// chain's genesis, difficulty 1): the latest valid ancestor is PoW, which the engine
+/// API names as the zero hash.
+#[tokio::test]
+async fn a_head_whose_pow_parent_is_at_the_wrong_height_answers_the_zero_hash() {
+    let (built_1, _, _) = blocks_1_and_2().await;
+    let store = setup_store().await;
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    assert!(
+        !genesis.difficulty.is_zero(),
+        "the fixture's genesis is a PoW block"
+    );
+    let mut block = built_1.payload.clone();
+    block.header.number = 7;
+    block.header.hash = Default::default();
+    store
+        .add_block(block.clone())
+        .await
+        .expect("store the block");
+
+    let ctx = default_context_with_storage(store.clone()).await;
+    let status = forkchoice_updated(&ctx, block.hash()).await;
+    assert_eq!(status["status"], "INVALID", "{status}");
+    assert_eq!(status["latestValidHash"], json!(H256::zero()), "{status}");
+    assert!(!is_canonical(&store, &block));
+}
+
+/// A forkchoice that executes a stored branch directly from its canonical pivot (no
+/// journal overlay, no layer-cache swap) does not wait for an execution-witness request
+/// in flight: it answers VALID while the request still holds deep reorgs off.
+#[tokio::test]
+async fn a_direct_branch_replay_does_not_wait_for_a_witness_request() {
+    let (built_1, _, _) = blocks_1_and_2().await;
+    let block_1 = built_1.payload.clone();
+    let store = store_with_unexecuted_block_1(&block_1, false).await;
+    let ctx = default_context_with_storage(store.clone()).await;
+
+    let _hold = ctx
+        .blockchain
+        .try_hold_off_deep_reorgs()
+        .expect("no reorg pass in flight");
+    let status = tokio::time::timeout(
+        std::time::Duration::from_millis(400),
+        forkchoice_updated(&ctx, block_1.hash()),
+    )
+    .await
+    .expect("the update does not wait for the hold");
+    assert_eq!(status["status"], "VALID", "{status}");
+    assert!(is_canonical(&store, &block_1));
 }

@@ -483,7 +483,9 @@ async fn find_link_with_canonical_chain(
                 )
                 .await?
             {
-                return Err(InvalidForkChoice::InvalidAncestor(parent_hash));
+                return Err(InvalidForkChoice::InvalidAncestor(
+                    engine_latest_valid_hash(store, parent_hash),
+                ));
             }
             return Err(InvalidForkChoice::InvalidHead);
         }
@@ -738,28 +740,6 @@ async fn reorg_apply_deep(
         return Err(InvalidForkChoice::MissingBodies(missing));
     }
 
-    // Work outside the Engine API that writes block state (an execution-witness request
-    // executing a block) must not straddle the layer-cache swap below, nor run while the
-    // journal edge the overlay is built from is read. Such work refuses to start while
-    // a reorg pass is in flight, so only work that began before this pass can still be
-    // running: wait for it, for a bounded time, and keep new work out until the pass
-    // ends. If it does not finish in time, put the reorg off (answered SYNCING,
-    // without starting a sync: no data is missing) and let the consensus client retry,
-    // rather than hold the Engine API up.
-    let Ok(_no_state_writers) = tokio::time::timeout(
-        DEEP_REORG_STATE_WRITER_WAIT,
-        blockchain.exclude_deep_reorg_holds(),
-    )
-    .await
-    else {
-        info!(%head_hash, "deferring deep-reorg apply: an execution-witness request is executing a block");
-        return Err(InvalidForkChoice::ReorgDeferred);
-    };
-    // A witness request that executed a block before the hold was taken handed its writes
-    // to the persist worker, which advances the journal when it commits them: let every
-    // write queued so far land, so the edge read below is the one the overlay is built on.
-    store.wait_for_persistence_idle().await?;
-
     // Overlay range is `[pivot+1, edge]` where `edge` is the highest committed
     // block (= highest journal entry).
     let edge_opt = store.highest_state_history_block_number()?;
@@ -859,6 +839,33 @@ async fn reorg_apply_deep(
         return Err(InvalidForkChoice::StateNotReachable);
     }
     let edge = edge_opt.expect("edge_opt is Some after is_none_or check");
+
+    // Work outside the Engine API that writes block state (an execution-witness request
+    // executing a block) must not straddle the layer-cache swap below, nor run while the
+    // journal edge the overlay is built from is read. (The direct replay above swaps no
+    // cache and builds no overlay, so it does not wait.) Such work refuses to start while
+    // a reorg pass is in flight, so only work that began before this pass can still be
+    // running: wait for it, for a bounded time, and keep new work out until the pass
+    // ends. If it does not finish in time, put the reorg off (answered SYNCING,
+    // without starting a sync: no data is missing) and let the consensus client retry,
+    // rather than hold the Engine API up.
+    let Ok(_no_state_writers) = tokio::time::timeout(
+        DEEP_REORG_STATE_WRITER_WAIT,
+        blockchain.exclude_deep_reorg_holds(),
+    )
+    .await
+    else {
+        info!(%head_hash, "deferring deep-reorg apply: an execution-witness request is executing a block");
+        return Err(InvalidForkChoice::ReorgDeferred);
+    };
+    // A witness request that executed a block before the hold was taken handed its writes
+    // to the persist worker, which advances the journal when it commits them: let every
+    // write queued so far land, then read the edge again (it only grows), so the edge the
+    // overlay is built on is final.
+    store.wait_for_persistence_idle().await?;
+    let edge = store
+        .highest_state_history_block_number()?
+        .map_or(edge, |settled| settled.max(edge));
 
     // Defer journal-backed deep reorgs while the flat-KV generator is still running.
     // `commit_to_disk` skips journaling flat-KV leaves past the generator frontier, so
@@ -1085,14 +1092,22 @@ fn run_reorg_replay(
                     ChainError::RLPDecodeError(err) => {
                         return Err(InvalidForkChoice::StoreError(StoreError::RLPDecode(err)));
                     }
-                    other => return Err(map_chain_error_for_fcu(other, parent_hash)),
+                    other => {
+                        return Err(map_chain_error_for_fcu(
+                            other,
+                            engine_latest_valid_hash(store, parent_hash),
+                        ));
+                    }
                 }
             }
             // `parent_hash` is the last block we replayed successfully (or the
             // pivot for the first iteration), i.e. the deepest still-valid head
             // on the new chain ; the correct `latestValidHash` for an INVALID
             // response.
-            return Err(map_chain_error_for_fcu(e, parent_hash));
+            return Err(map_chain_error_for_fcu(
+                e,
+                engine_latest_valid_hash(store, parent_hash),
+            ));
         }
         #[cfg(feature = "metrics")]
         if let Some(start) = reconcile_start {
@@ -1162,6 +1177,16 @@ fn map_overlay_install_error(error: InstallOverlayError) -> InvalidForkChoice {
     match error {
         InstallOverlayError::Store(error) => InvalidForkChoice::StoreError(error),
         InstallOverlayError::Unreachable(_) => InvalidForkChoice::StateNotReachable,
+    }
+}
+
+/// The `latestValidHash` the engine API answers for `hash`, the latest valid ancestor of
+/// a rejected block: the zero hash when that ancestor is a proof-of-work block (nonzero
+/// difficulty; paris.md, payload validation), `hash` otherwise.
+fn engine_latest_valid_hash(store: &Store, hash: H256) -> H256 {
+    match store.get_block_header_by_hash(hash) {
+        Ok(Some(header)) if !header.difficulty.is_zero() => H256::zero(),
+        _ => hash,
     }
 }
 
