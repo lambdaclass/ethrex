@@ -1090,12 +1090,16 @@ fn map_overlay_install_error(error: InstallOverlayError) -> InvalidForkChoice {
 /// FCU is retried rather than the branch wrongly rejected. A failed database read
 /// (`ChainError::StoreError` or `EvmError::DB`) is not missing state either: it
 /// stays `InvalidForkChoice::StoreError`, which the engine API answers with an
-/// internal error instead of starting a sync. Every other `EvmError` is
-/// treated as infrastructure here, which is conservative: transaction-level faults
-/// are already reclassified into `ChainError::InvalidBlock` by `From<EvmError>`, and
-/// although some remaining ones do prove the block invalid (see
-/// [`ChainError::is_invalid_block`]), the blocks replayed here were accepted when they
-/// were first executed, so a failure is far more likely to be this node's.
+/// internal error instead of starting a sync.
+///
+/// An `EvmError` that is not a failure of this node ([`EvmError::is_local_failure`],
+/// the same split [`ChainError::is_invalid_block`] makes for `engine_newPayload`)
+/// proves the block invalid, `EvmError::SystemContractCallFailed` for instance. The
+/// branch replayed here need not have been executed before: `engine_newPayload`
+/// stores a payload whose parent state is missing without executing it (ACCEPTED),
+/// so this replay can be its first execution, and answering SYNCING would have the
+/// consensus client retry an invalid branch forever. Only the local failures
+/// (`Internal`, `InvalidEVM`, `MissingState`) stay `StateNotReachable`.
 ///
 /// `last_valid_hash` is the failing block's parent ; the deepest block on the
 /// new chain that replayed successfully.
@@ -1107,6 +1111,9 @@ fn map_chain_error_for_fcu(err: ChainError, last_valid_hash: H256) -> InvalidFor
         ChainError::StoreError(error) => InvalidForkChoice::StoreError(error),
         ChainError::EvmError(EvmError::DB(message)) => {
             InvalidForkChoice::StoreError(StoreError::Custom(message))
+        }
+        ChainError::EvmError(error) if !error.is_local_failure() => {
+            InvalidForkChoice::InvalidAncestor(last_valid_hash)
         }
         ChainError::ParentNotFound
         | ChainError::ParentStateNotFound
@@ -1166,6 +1173,34 @@ mod tests {
             ),
             InvalidForkChoice::InvalidAncestor(hash) if hash == parent
         ));
+        // A replayed block may be executing for the first time (a payload stashed as
+        // ACCEPTED), so an EVM error that proves it invalid is answered INVALID, not
+        // SYNCING: the consensus client would otherwise retry the branch forever.
+        for error in [
+            EvmError::SystemContractCallFailed("withdrawal request predeploy has no code".into()),
+            EvmError::Custom("BAL validation failed for tx 0".to_string()),
+            EvmError::Header("bad header".to_string()),
+            EvmError::Precompile("bad precompile".to_string()),
+            EvmError::InvalidDepositRequest,
+        ] {
+            assert!(!error.is_local_failure(), "{error:?}");
+            let mapped = map_chain_error_for_fcu(ChainError::EvmError(error), parent);
+            assert!(
+                matches!(mapped, InvalidForkChoice::InvalidAncestor(hash) if hash == parent),
+                "{mapped:?}"
+            );
+        }
+        // A failure of this node's own machinery says nothing about the block.
+        for error in [
+            EvmError::Internal("merkleizer send failed".to_string()),
+            EvmError::InvalidEVM("evm misconfigured".to_string()),
+        ] {
+            let mapped = map_chain_error_for_fcu(ChainError::EvmError(error), parent);
+            assert!(
+                matches!(mapped, InvalidForkChoice::StateNotReachable),
+                "{mapped:?}"
+            );
+        }
     }
 
     /// A failed journal read while building the deep-reorg overlay is answered as a
