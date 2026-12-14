@@ -861,10 +861,13 @@ pub mod duration {
 /// The acceptable format is a concatentation of positive numeric values (with decimals allowed) followed by a time unit of measurement.
 /// The units accepted are: Hours(h), Minutes(m), Senconds(s), Milliseconds(ms), Microseconds (us|µs) and Nanoseconds(ns)
 /// For example, a duration such as "1h30m" or "1.6m" will be accepted but "-1s" or "30mh" will not
-/// Some imprecision can be expected when using milliseconds/microseconds/nanoseconds with significant decimal components
+/// Each value is converted exactly and rounded to whole nanoseconds
 /// If the format is incorrect, or the duration does not fit a `Duration`, this function
 /// returns None
 pub fn parse_duration(input: String) -> Option<Duration> {
+    const NANOS_PER_MICRO: u128 = 1_000;
+    const NANOS_PER_MILLI: u128 = 1_000_000;
+    const NANOS_PER_SEC: u128 = 1_000_000_000;
     let mut res = Duration::ZERO;
     let mut integer_buffer = String::new();
     let mut chars = input.chars().peekable();
@@ -874,28 +877,28 @@ pub fn parse_duration(input: String) -> Option<Duration> {
             char @ '0'..='9' | char @ '.' => integer_buffer.push(char),
             // Unit of Measurement
             char => {
-                // Parse the numeric value we collected
-                let integer: f64 = integer_buffer.parse().ok()?;
-                // Obtain the duration component based off of the unit of measurement
-                let duration_component = match char {
+                // The numeric value we collected must be a number (one `.` at most).
+                let _: f64 = integer_buffer.parse().ok()?;
+                // The length of the unit of measurement, in nanoseconds
+                let unit = match char {
                     // Hour
-                    'h' => Duration::try_from_secs_f64(60_f64 * 60_f64 * integer).ok()?,
+                    'h' => 3600 * NANOS_PER_SEC,
                     'm' => {
                         if chars.peek().is_some_and(|c| *c == 's') {
                             chars.next();
                             // Millisecond
-                            Duration::from_micros(subsecond_count(&integer_buffer, 3)?)
+                            NANOS_PER_MILLI
                         } else {
                             // Minute
-                            Duration::try_from_secs_f64(60_f64 * integer).ok()?
+                            60 * NANOS_PER_SEC
                         }
                     }
                     // Second
-                    's' => Duration::try_from_secs_f64(integer).ok()?,
+                    's' => NANOS_PER_SEC,
                     // Microsecond
                     'u' | 'µ' => {
                         if chars.next().is_some_and(|c| c == 's') {
-                            Duration::from_nanos(subsecond_count(&integer_buffer, 3)?)
+                            NANOS_PER_MICRO
                         } else {
                             return None;
                         }
@@ -903,7 +906,7 @@ pub fn parse_duration(input: String) -> Option<Duration> {
                     // Nanosecond
                     'n' => {
                         if chars.next().is_some_and(|c| c == 's') {
-                            Duration::from_nanos(subsecond_count(&integer_buffer, 0)?)
+                            1
                         } else {
                             return None;
                         }
@@ -912,7 +915,7 @@ pub fn parse_duration(input: String) -> Option<Duration> {
                 };
                 // Add duration component to result. A client sends this string: a
                 // duration too large for `Duration` is rejected rather than panicking.
-                res = res.checked_add(duration_component)?;
+                res = res.checked_add(duration_component(&integer_buffer, unit)?)?;
                 // Clear state so we can parse the next value
                 integer_buffer.clear();
             }
@@ -921,28 +924,30 @@ pub fn parse_duration(input: String) -> Option<Duration> {
     Some(res)
 }
 
-/// `value`, a decimal number of a sub-second unit, as a whole number of a unit
-/// `10^shift` times smaller (`shift` 3 for ms in µs and for µs in ns, 0 for ns), rounded
-/// half up, or `None` when that does not fit a `u64`: a cast would saturate, turning an
-/// out-of-range duration into a wrong finite one. The digits are converted exactly, without
-/// going through `f64`. `value` holds only digits and at most one `.`, as the caller has
-/// already parsed it as a number.
-fn subsecond_count(value: &str, shift: usize) -> Option<u64> {
+/// `value` (decimal digits with at most one `.`) times `unit` nanoseconds, rounded half up
+/// to whole nanoseconds, or `None` when that does not fit a `Duration`. The digits are
+/// converted exactly, without going through `f64`, so a value near the limit is neither
+/// rounded across it nor saturated. Fraction digits past the 24th cannot change the
+/// result and are ignored.
+fn duration_component(value: &str, unit: u128) -> Option<Duration> {
+    const NANOS_PER_SEC: u128 = 1_000_000_000;
     let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
-    let mut count: u128 = if whole.is_empty() {
+    let whole: u128 = if whole.is_empty() {
         0
     } else {
         whole.parse().ok()?
     };
-    let mut fraction = fraction.bytes();
-    for _ in 0..shift {
-        let digit = fraction.next().map_or(0, |digit| digit.wrapping_sub(b'0'));
-        count = count.checked_mul(10)?.checked_add(u128::from(digit))?;
+    let mut nanos = whole.checked_mul(unit)?;
+    let fraction = fraction.get(..fraction.len().min(24))?;
+    if !fraction.is_empty() {
+        // `fraction < 10^24` and `unit <= 3.6 * 10^12`, so the product fits a `u128`.
+        let scale = 10u128.pow(u32::try_from(fraction.len()).ok()?);
+        let fraction: u128 = fraction.parse().ok()?;
+        nanos = nanos.checked_add((fraction * unit + scale / 2) / scale)?;
     }
-    if fraction.next().is_some_and(|digit| digit >= b'5') {
-        count = count.checked_add(1)?;
-    }
-    u64::try_from(count).ok()
+    let secs = u64::try_from(nanos / NANOS_PER_SEC).ok()?;
+    let subsec = u32::try_from(nanos % NANOS_PER_SEC).ok()?;
+    Some(Duration::new(secs, subsec))
 }
 
 pub mod block_access_list {
