@@ -116,14 +116,28 @@ fn parse_duration_rejects_durations_that_do_not_fit() {
     assert_eq!(parse_duration(format!("{}us", "9".repeat(20))), None);
     assert_eq!(parse_duration(format!("{}µs", "9".repeat(20))), None);
     assert_eq!(parse_duration(format!("{}ns", "9".repeat(20))), None);
-    // The first count past `u64::MAX` (2^64), and `u64::MAX` itself, which parses to
-    // 2^64 as an `f64`, are rejected rather than saturated.
-    assert_eq!(parse_duration("18446744073709551616ns".to_string()), None);
-    assert_eq!(parse_duration(format!("{}ns", u64::MAX)), None);
-    assert_eq!(parse_duration(format!("{}us", u64::MAX / 1000 + 1)), None);
-    // The largest count an `f64` holds below 2^64 still fits.
+    // A whole count converts exactly: `u64::MAX` nanoseconds is the largest, and the
+    // first count past it (2^64) is rejected rather than saturated.
     assert_eq!(
-        parse_duration("18446744073709549568ns".to_string()),
+        parse_duration(format!("{}ns", u64::MAX)),
+        Some(Duration::from_nanos(u64::MAX))
+    );
+    assert_eq!(parse_duration("18446744073709551616ns".to_string()), None);
+    assert_eq!(
+        parse_duration(format!("{}us", u64::MAX / 1000)),
+        Some(Duration::from_nanos(u64::MAX / 1000 * 1000))
+    );
+    assert_eq!(parse_duration(format!("{}us", u64::MAX / 1000 + 1)), None);
+    assert_eq!(
+        parse_duration(format!("{}ms", u64::MAX / 1000)),
+        Some(Duration::from_micros(u64::MAX / 1000 * 1000))
+    );
+    assert_eq!(parse_duration(format!("{}ms", u64::MAX / 1000 + 1)), None);
+    // A count with decimals goes through an `f64`: 2^64 itself is rejected, the largest
+    // `f64` below it still fits.
+    assert_eq!(parse_duration("18446744073709551616.0ns".to_string()), None);
+    assert_eq!(
+        parse_duration("18446744073709549568.0ns".to_string()),
         Some(Duration::from_nanos(18_446_744_073_709_549_568))
     );
     assert_eq!(

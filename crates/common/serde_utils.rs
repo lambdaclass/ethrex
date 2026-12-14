@@ -884,7 +884,7 @@ pub fn parse_duration(input: String) -> Option<Duration> {
                         if chars.peek().is_some_and(|c| *c == 's') {
                             chars.next();
                             // Millisecond
-                            Duration::from_micros(round_to_u64(integer * 1000_f64)?)
+                            Duration::from_micros(subsecond_count(&integer_buffer, 1000)?)
                         } else {
                             // Minute
                             Duration::try_from_secs_f64(60_f64 * integer).ok()?
@@ -895,7 +895,7 @@ pub fn parse_duration(input: String) -> Option<Duration> {
                     // Microsecond
                     'u' | 'µ' => {
                         if chars.next().is_some_and(|c| c == 's') {
-                            Duration::from_nanos(round_to_u64(integer * 1000_f64)?)
+                            Duration::from_nanos(subsecond_count(&integer_buffer, 1000)?)
                         } else {
                             return None;
                         }
@@ -903,7 +903,7 @@ pub fn parse_duration(input: String) -> Option<Duration> {
                     // Nanosecond
                     'n' => {
                         if chars.next().is_some_and(|c| c == 's') {
-                            Duration::from_nanos(round_to_u64(integer)?)
+                            Duration::from_nanos(subsecond_count(&integer_buffer, 1)?)
                         } else {
                             return None;
                         }
@@ -921,13 +921,19 @@ pub fn parse_duration(input: String) -> Option<Duration> {
     Some(res)
 }
 
-/// `value` rounded to the nearest whole number, or `None` when that does not fit a `u64`
-/// (a cast would saturate, turning an out-of-range duration into a wrong finite one).
-fn round_to_u64(value: f64) -> Option<u64> {
-    let rounded = value.round();
-    // 2^64 is exactly representable, and every `f64` below it fits a `u64` exactly. 2^64
-    // itself does not: it is excluded, so the cast never saturates. (`u64::MAX` and the
-    // integers just below it parse to 2^64 as an `f64`, so they are rejected too.)
+/// The whole number of the next smaller unit in `value` of a sub-second unit, `value`
+/// times `scale` (1000 for ms in µs and for µs in ns, 1 for ns), or `None` when that does
+/// not fit a `u64`: a cast would saturate, turning an out-of-range duration into a wrong
+/// finite one. A whole number is converted exactly; one with decimals goes through `f64`,
+/// rounded to the nearest whole count.
+fn subsecond_count(value: &str, scale: u64) -> Option<u64> {
+    if !value.contains('.') {
+        let count = value.parse::<u128>().ok()?.checked_mul(u128::from(scale))?;
+        return u64::try_from(count).ok();
+    }
+    let rounded = (value.parse::<f64>().ok()? * scale as f64).round();
+    // 2^64 is exactly representable, and every `f64` below it converts to a `u64` exactly;
+    // 2^64 itself would saturate, so it is excluded.
     (0.0..18_446_744_073_709_551_616.0)
         .contains(&rounded)
         .then_some(rounded as u64)
