@@ -587,7 +587,7 @@ pub fn sample_messages() -> Vec<Message> {
 /// Number of headers in the chain [`HeadersHarness`] serves from.
 pub const HEADER_CHAIN_LEN: u64 = 16;
 
-/// Answers `GetBlockHeaders` the way a connection does (`GetBlockHeaders::fetch_headers`),
+/// Answers `GetBlockHeaders` the way a connection does (`GetBlockHeaders::fetch_headers_sync`),
 /// from an in-memory chain of [`HEADER_CHAIN_LEN`] linked, canonical headers.
 pub struct HeadersHarness {
     store: ethrex_storage::Store,
@@ -624,11 +624,21 @@ impl HeadersHarness {
         })
     }
 
-    /// The headers the node sends back for `request`.
+    /// The headers the node sends back for `request`: those of `fetch_headers_sync`, the
+    /// path a peer's request takes, checked against the async `fetch_headers` so the two
+    /// implementations cannot drift apart unnoticed.
     pub fn serve(
         &self,
         request: &crate::rlpx::eth::blocks::GetBlockHeaders,
     ) -> Vec<ethrex_common::types::BlockHeader> {
-        self.runtime.block_on(request.fetch_headers(&self.store))
+        let served = request
+            .fetch_headers_sync(&self.store, &tokio_util::sync::CancellationToken::new())
+            .expect("an uncancelled token never cancels the request");
+        let fetched = self.runtime.block_on(request.fetch_headers(&self.store));
+        assert!(
+            served == fetched,
+            "fetch_headers_sync and fetch_headers disagree on {request:?}"
+        );
+        served
     }
 }

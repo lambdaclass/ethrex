@@ -120,6 +120,10 @@ workflows:
         - 'actions/checkout@v6.1.0'
         - 'dtolnay/rust-toolchain@master'
         - 'swatinem/rust-cache@v2.9.3'
+    '.github/workflows/pr-soundness-sync.yaml':
+        - 'actions/checkout@v6.1.0'
+        - 'dtolnay/rust-toolchain@master'
+        - 'swatinem/rust-cache@v2.9.3'
     '.github/workflows/pr-weekly_docs_link_check.yaml':
         - 'actions/cache@v4.3.0'
         - 'actions/checkout@v6.1.0'
