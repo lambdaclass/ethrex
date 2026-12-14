@@ -615,3 +615,86 @@ async fn execution_witness_by_hash_refuses_a_block_that_was_not_executed() {
         "and no state layer for it"
     );
 }
+
+/// `debug_executionWitness` by hash for a valid block this node holds but has no record
+/// of executing, as after a restart drops the in-memory validation record of an executed
+/// side block, on a parent that is canonical: the block is executed with full validation
+/// first, then the witness is built, and the block is now known to be validated.
+#[tokio::test]
+async fn execution_witness_by_hash_executes_a_stored_block_on_a_validated_parent() {
+    let (built_1, _, _) = blocks_1_and_2().await;
+    let block_1 = built_1.payload.clone();
+    let store = store_with_unexecuted_block_1(&block_1, false).await;
+
+    let ctx = default_context_with_storage(store.clone()).await;
+    let request =
+        ethrex_rpc::debug::execution_witness_by_hash::ExecutionWitnessByBlockHashRequest {
+            block_hash: block_1.hash(),
+        };
+    let witness = request
+        .handle(RpcApiContext::clone(&ctx))
+        .await
+        .expect("a witness for a valid block on a canonical parent");
+    assert!(witness.get("state").is_some(), "{witness}");
+    assert!(
+        store
+            .is_block_validated_async(
+                block_1.header.number,
+                block_1.hash(),
+                block_1.header.state_root
+            )
+            .await
+            .unwrap(),
+        "the block was executed and validated on the way"
+    );
+}
+
+/// The same for a block that is invalid (its header claims a state root execution cannot
+/// produce): no witness, and nothing of the block is recorded as executed.
+#[tokio::test]
+async fn execution_witness_by_hash_refuses_an_invalid_block_on_a_validated_parent() {
+    let (built_1, _, _) = blocks_1_and_2().await;
+    let invalid = with_state_root(built_1.payload.clone(), H256::repeat_byte(0x42));
+    let store = store_with_unexecuted_block_1(&invalid, false).await;
+
+    let ctx = default_context_with_storage(store.clone()).await;
+    let request =
+        ethrex_rpc::debug::execution_witness_by_hash::ExecutionWitnessByBlockHashRequest {
+            block_hash: invalid.hash(),
+        };
+    assert!(
+        request.handle(RpcApiContext::clone(&ctx)).await.is_err(),
+        "no witness for an invalid block"
+    );
+    assert!(
+        !store
+            .is_block_state_in_layer_cache(invalid.header.state_root, invalid.hash())
+            .unwrap(),
+        "and no state layer for it"
+    );
+}
+
+/// A forkchoice update to a head whose parent header this node does not hold cannot link
+/// the head to the canonical chain. That is missing data, not an invalid branch: SYNCING,
+/// not INVALID with our own head as the latest valid hash.
+#[tokio::test]
+async fn forkchoice_to_a_head_with_a_missing_ancestor_is_syncing() {
+    let (built_1, block_2, _) = blocks_1_and_2().await;
+    let block_1 = built_1.payload.clone();
+    let store = setup_store().await;
+    store
+        .add_block(block_2.clone())
+        .await
+        .expect("store block 2 without block 1");
+    assert!(
+        store
+            .get_block_header_by_hash(block_1.hash())
+            .unwrap()
+            .is_none()
+    );
+
+    let ctx = default_context_with_storage(store.clone()).await;
+    let status = forkchoice_updated(&ctx, block_2.hash()).await;
+    assert_eq!(status["status"], "SYNCING", "{status}");
+    assert!(!is_canonical(&store, &block_2));
+}

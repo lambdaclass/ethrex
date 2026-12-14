@@ -49,19 +49,45 @@ impl RpcHandler for ExecutionWitnessByBlockHashRequest {
         }
 
         // Witness generation re-executes the block on its parent's state and stores the
-        // result without checking it against the header (it cannot assume the state is
-        // held). For a block this node has not executed, a stored-but-unexecuted
-        // `ACCEPTED` stash or a header claiming a state it never produced, that would
-        // build a witness over unproven state and install the block's state as if it had
-        // been validated. Only a block that is canonical or was executed here qualifies.
+        // result. It checks the computed state root against the header, but none of the
+        // rest of block validation, and it trusts the parent's state. A block this node
+        // has not executed, a stored-but-unexecuted `ACCEPTED` stash or an executed side
+        // block whose in-memory validation record a restart dropped, is first executed
+        // with full validation, as `newPayload` would, on a parent that is itself
+        // canonical or executed here; an invalid block is refused, and nothing of it is
+        // persisted.
         if !context
             .storage
             .is_block_validated_async(block.header.number, block.hash(), block.header.state_root)
             .await?
         {
-            return Err(RpcErr::Internal(
-                "Block was not executed by this node".to_string(),
-            ));
+            let parent_validated = match context
+                .storage
+                .get_block_header_by_hash(block.header.parent_hash)?
+            {
+                Some(parent) => {
+                    context
+                        .storage
+                        .is_block_validated_async(
+                            parent.number,
+                            block.header.parent_hash,
+                            parent.state_root,
+                        )
+                        .await?
+                }
+                None => false,
+            };
+            if !parent_validated {
+                return Err(RpcErr::Internal(
+                    "Block was not executed by this node, and neither was its parent".to_string(),
+                ));
+            }
+            let blockchain = context.blockchain.clone();
+            let to_execute = block.clone();
+            tokio::task::spawn_blocking(move || blockchain.add_block(to_execute))
+                .await
+                .map_err(|e| RpcErr::Internal(format!("Block execution task failed: {e}")))?
+                .map_err(|e| RpcErr::Internal(format!("Block failed validation: {e}")))?;
         }
 
         let execution_witness = context

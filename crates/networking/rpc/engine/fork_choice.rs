@@ -882,7 +882,11 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
                         )),
                     ));
                 }
-                InvalidForkChoice::Syncing => {
+                // An ancestor of the head this node does not hold (`UnlinkedHead`: the
+                // walk back to the canonical chain met a header it lacks) is missing data,
+                // not proof the branch is invalid: SYNCING, as for an unknown head
+                // (paris.md, `engine_forkchoiceUpdatedV1`).
+                InvalidForkChoice::Syncing | InvalidForkChoice::UnlinkedHead => {
                     // Start sync
                     syncer.sync_to_head(fork_choice_state.head_block_hash);
                     ForkChoiceResponse::from(PayloadStatus::syncing())

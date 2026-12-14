@@ -994,10 +994,9 @@ fn run_reorg_replay(
         let block = match handle.block_on(store.get_block_by_hash(block_hash))? {
             Some(b) => b,
             // A body this node does not hold is missing data, not proof that the branch
-            // is invalid or unlinked: the engine API answers `UnlinkedHead` INVALID, which
-            // would make the consensus client drop a branch that may well be valid. Like
-            // a missing state, it is SYNCING (paris.md, `engine_forkchoiceUpdatedV1`:
-            // SYNCING "if the payload ... or any of its ancestors is missing").
+            // is invalid: like a missing state, it is SYNCING (paris.md,
+            // `engine_forkchoiceUpdatedV1`). `reorg_apply_deep` checks every body before
+            // it installs the overlay, so this is reached only if one went missing since.
             None => {
                 warn!(%number, %block_hash, "deep-reorg: side-chain block body missing");
                 return Err(InvalidForkChoice::StateNotReachable);
