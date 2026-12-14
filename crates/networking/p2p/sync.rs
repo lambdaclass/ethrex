@@ -554,6 +554,11 @@ pub struct AccountStorageRoots {
     /// Number of contract storage fetches/heals skipped because their `storage_root`
     /// remained unchanged across a pivot move.
     pub reused_storage_accounts: u64,
+    /// Accounts whose bulk `GetStorageRanges` download was deferred or interrupted before
+    /// completion (0 local slots or incomplete partial intervals). Routed back to fast
+    /// `GetStorageRanges` after State Healing refreshes their pivot `storage_root` instead
+    /// of downloading millions of slots via `GetTrieNodes`.
+    pub incomplete_bulk_accounts: HashSet<H256>,
 }
 
 impl AccountStorageRoots {
@@ -566,6 +571,7 @@ impl AccountStorageRoots {
     /// Record that `account_hash`'s full storage has been verified against `storage_root`.
     #[inline]
     pub fn record_verified_storage_root(&mut self, account_hash: H256, storage_root: H256) {
+        self.incomplete_bulk_accounts.remove(&account_hash);
         self.verified_storage_roots
             .insert(account_hash, storage_root);
     }
@@ -580,12 +586,14 @@ impl AccountStorageRoots {
     pub fn remove_deleted_account(&mut self, account_hash: H256) {
         self.accounts_with_storage_root.remove(&account_hash);
         self.healed_accounts.remove(&account_hash);
+        self.incomplete_bulk_accounts.remove(&account_hash);
         self.verified_storage_roots.remove(&account_hash);
     }
 
     /// Mark an account whose healed `storage_root` is now empty.
     pub fn mark_empty_storage(&mut self, account_hash: H256) {
         self.accounts_with_storage_root.remove(&account_hash);
+        self.incomplete_bulk_accounts.remove(&account_hash);
         self.verified_storage_roots.remove(&account_hash);
         // P0-1: Keep `account_hash` tracked in `healed_accounts` instead of dropping it: if a
         // later pivot restores an identical prior leaf on disk (which trie state healing skips

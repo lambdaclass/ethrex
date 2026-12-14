@@ -887,23 +887,58 @@ impl SnapFlatStaging {
     }
 
     /// Point lookup of a live account across overlay and on-disk runs.
+    #[cfg(test)]
     pub fn get_account(&self, account_hash: H256) -> Result<Option<AccountState>, SyncError> {
+        let mut cache = AccountShardReaderCache::new();
+        self.get_account_cached(&mut cache, account_hash)
+    }
+
+    /// Fast point lookup of a live account reusing open shard readers from `cache` (zero
+    /// per-account `File::open` overhead).
+    pub fn get_account_cached(
+        &self,
+        cache: &mut AccountShardReaderCache,
+        account_hash: H256,
+    ) -> Result<Option<AccountState>, SyncError> {
         let shard = shard_for_account(account_hash);
-        let guard = self.account_shards[shard]
-            .read()
-            .map_err(|_| SyncError::FlatStatePoisoned)?;
-        if let Some(entry) = guard.overlay.get(&account_hash) {
-            return Ok(*entry);
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, account_hash, account_hash)?;
+        let mut iter =
+            CachedAccountMergeIter::new(runs, overlay_slice, account_hash, account_hash)?;
+        match iter.next() {
+            Some(Ok((_, state))) => Ok(Some(state)),
+            Some(Err(e)) => Err(e),
+            None => Ok(None),
         }
-        for run in guard.runs.iter().rev() {
-            if account_hash < run.min_key || account_hash > run.max_key {
-                continue;
-            }
-            if let Some(found) = lookup_account_in_run(run, account_hash)? {
-                return Ok(found);
+    }
+
+    /// O(1)-seek existence check returning `true` iff `account_hash` currently has at least one
+    /// live staged storage slot on disk or in overlay, reusing open shard readers from `cache`
+    /// without scanning the account's full storage or building a hash index.
+    pub fn account_has_any_storage_cached(
+        &self,
+        cache: &mut StorageShardReaderCache,
+        account_hash: H256,
+    ) -> Result<bool, SyncError> {
+        let shard = shard_for_account(account_hash);
+        let lo = (account_hash, H256::zero());
+        let hi = (account_hash, H256::repeat_byte(0xff));
+        // Fast path: if the in-memory overlay already holds any live slot for `account_hash`,
+        // return `true` immediately without copying overlay entries or touching disk runs.
+        {
+            let guard = self.storage_shards[shard]
+                .read()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            if guard.overlay.range(lo..=hi).any(|(_, v)| v.is_some()) {
+                return Ok(true);
             }
         }
-        Ok(None)
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let mut iter = CachedStorageMergeIter::new(runs, overlay_slice, lo, hi)?;
+        match iter.next() {
+            Some(Ok(_)) => Ok(true),
+            Some(Err(e)) => Err(e),
+            None => Ok(false),
+        }
     }
 
     /// Upsert a healed account into the shard overlay (flushing to disk if oversized).
@@ -4623,32 +4658,6 @@ fn index_account_run_file(
         sparse_index,
         pending_sync_file: None,
     }))
-}
-
-fn lookup_account_in_run(
-    run: &AccountRunMeta,
-    target: H256,
-) -> Result<Option<Option<AccountState>>, SyncError> {
-    let mut file = File::open(&run.path).map_err(|e| io_err(format!("open account run: {e}")))?;
-    let data_end = file
-        .metadata()
-        .map_err(|e| io_err(format!("stat account run: {e}")))?
-        .len()
-        .saturating_sub(SEG_FOOTER_LEN);
-    let start_offset = seek_offset_for_account(&run.sparse_index, target);
-    file.seek(SeekFrom::Start(start_offset))
-        .map_err(|e| io_err(format!("seek account run: {e}")))?;
-    let mut reader = BufReader::with_capacity(16 * 1024, file);
-    let mut pos = start_offset;
-    while let Some((key, val)) = read_account_record(&mut reader, &mut pos, data_end)? {
-        if key == target {
-            return Ok(Some(val));
-        }
-        if key > target {
-            break;
-        }
-    }
-    Ok(None)
 }
 
 fn seek_offset_for_account(index: &[(H256, u64)], target: H256) -> u64 {

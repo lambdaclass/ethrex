@@ -14,7 +14,7 @@
 //!   skipped with zero redundant storage downloads or storage healing.
 
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -28,6 +28,7 @@ use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_trie::{Nibbles, Node, NodeHash, NodeRef};
 use rand::random;
+use rayon::prelude::*;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::task::JoinSet;
 use tracing::{debug, info, trace};
@@ -46,8 +47,8 @@ use crate::snap::{RequestStorageTrieNodesError, SnapError};
 use crate::sync::code_collector::CodeHashCollector;
 use crate::sync::flat_staging::{
     AccountShardReaderCache, BranchChildAction, FlatAccountHashIndex, FlatStorageHashIndex,
-    STORAGE_HASH_CACHE_DEPTH, SnapFlatStaging, StorageIndexBuildOutcome, StorageShardReaderCache,
-    nibble_prefix_range,
+    SHARD_COUNT, STORAGE_HASH_CACHE_DEPTH, SnapFlatStaging, StorageIndexBuildOutcome,
+    StorageShardReaderCache, nibble_prefix_range, shard_for_account,
 };
 use crate::sync::{AccountStorageRoots, SyncError};
 use crate::utils::current_unix_time;
@@ -192,6 +193,7 @@ pub async fn heal_flat_state_wrap(
         *hash_index = returned_idx;
         storage_accounts.accounts_with_storage_root.clear();
         storage_accounts.healed_accounts.clear();
+        storage_accounts.incomplete_bulk_accounts.clear();
         storage_accounts.verified_storage_roots.clear();
         timings.healing_ms += pass_start.elapsed().as_millis() as u64;
         return Ok(true);
@@ -885,6 +887,269 @@ const STORAGE_HEAL_WAVE_SIZE: usize = 64;
 /// is ready to dispatch, ensuring network healing begins promptly even on huge contracts.
 const STORAGE_HEAL_PREP_BUDGET: Duration = Duration::from_secs(2);
 
+/// Maximum number of shards scanned concurrently in [`partition_healed_storage_for_bulk_redownload`],
+/// keeping peak open segment FDs strictly bounded (<= 4 * 64 = 256 FDs even under `ulimit -n 1024`).
+const PARTITION_SHARD_CONCURRENCY: usize = 4;
+
+/// Yield cadence on Tokio async loops over large candidate cohorts so `PeerTable` / RPC stay responsive.
+const ASYNC_YIELD_CADENCE: usize = 4_096;
+
+/// Outcome of classifying `storage_accounts.healed_accounts` after State Healing.
+pub struct HealedStoragePartition {
+    /// Accounts with non-empty `storage_root` and either zero local staged storage slots OR
+    /// incomplete prior bulk downloads — routed to fast `GetStorageRanges` (`stream_storage_ranges_flat`)
+    /// at 430k+ slots/s instead of slow `GetTrieNodes`!
+    pub bulk_range_redownload: Vec<(H256, H256)>,
+    /// EOAs / deleted accounts pruned from `healed_accounts` in O(1).
+    pub pruned_empty_or_missing: usize,
+    /// Unchanged verified contracts reused in O(1).
+    pub reused_verified: usize,
+    /// `true` if `deadline` was reached before all shards finished scanning (already-classified
+    /// results are still returned and applied so progress is strictly preserved).
+    pub timed_out: bool,
+}
+
+/// Partition `storage_accounts.healed_accounts` across shards in bounded parallel chunks inside a
+/// cycle-barrier-guarded blocking task:
+/// - Prunes EOAs / deleted accounts (`storage_root == EMPTY_TRIE_HASH` or missing) and clears
+///   any stale slots they may hold.
+/// - Reuses accounts whose current `storage_root` already matches `verified_storage_roots`.
+/// - Extracts accounts with ZERO local staged storage (or marked `incomplete_bulk_accounts`,
+///   unless listed in `bulk_exhausted`) into `bulk_range_redownload` for high-throughput
+///   `GetStorageRanges` download.
+/// - Leaves ONLY contracts with complete prior local storage in `storage_accounts.healed_accounts`
+///   for fast incremental `GetTrieNodes` delta healing.
+/// - Respects `deadline` (pivot staleness timestamp) and caps concurrent open shard reader caches
+///   to avoid FD exhaustion (`EMFILE`) and pivot starvation.
+pub async fn partition_healed_storage_for_bulk_redownload(
+    staging: &Arc<SnapFlatStaging>,
+    storage_accounts: &mut AccountStorageRoots,
+    bulk_exhausted: &HashSet<H256>,
+    deadline: u64,
+    start_shard: &mut usize,
+    timings: &mut FlatHealingTimings,
+) -> Result<HealedStoragePartition, SyncError> {
+    if storage_accounts.healed_accounts.is_empty() {
+        return Ok(HealedStoragePartition {
+            bulk_range_redownload: Vec::new(),
+            pruned_empty_or_missing: 0,
+            reused_verified: 0,
+            timed_out: false,
+        });
+    }
+    if current_unix_time() >= deadline {
+        return Ok(HealedStoragePartition {
+            bulk_range_redownload: Vec::new(),
+            pruned_empty_or_missing: 0,
+            reused_verified: 0,
+            timed_out: true,
+        });
+    }
+
+    let t0 = Instant::now();
+    // Snapshot only the per-candidate metadata (never cloning the 29M-entry verified map!),
+    // yielding periodically so large cohorts never stall Tokio worker threads.
+    type CandidateMeta = (H256, Option<H256>, bool, bool);
+    let mut per_shard: Vec<Vec<CandidateMeta>> = vec![Vec::new(); SHARD_COUNT];
+    for (idx, &acct) in storage_accounts.healed_accounts.iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(ASYNC_YIELD_CADENCE) {
+            tokio::task::yield_now().await;
+        }
+        let verified_root = storage_accounts.verified_storage_roots.get(&acct).copied();
+        let is_incomplete_bulk = storage_accounts.incomplete_bulk_accounts.contains(&acct);
+        let is_exhausted = bulk_exhausted.contains(&acct);
+        per_shard[shard_for_account(acct)].push((
+            acct,
+            verified_root,
+            is_incomplete_bulk,
+            is_exhausted,
+        ));
+    }
+
+    // Rotate shard order from `*start_shard` so a heavy early shard can never starve later shards
+    // across repeated deadline-bounded passes.
+    let rotation = *start_shard % SHARD_COUNT;
+    per_shard.rotate_left(rotation);
+
+    type ShardPartitionOut = (Vec<H256>, Vec<H256>, Vec<(H256, H256)>, bool);
+    let (shard_results, completed_shards): (Vec<Result<ShardPartitionOut, SyncError>>, usize) =
+        staging
+            .spawn_blocking_guarded(move |st| {
+                let mut all_results = Vec::with_capacity(SHARD_COUNT);
+                let mut completed_shards = 0usize;
+                // Process at most `PARTITION_SHARD_CONCURRENCY` (4) shards in parallel, and within
+                // each shard drop `AccountShardReaderCache` BEFORE opening `StorageShardReaderCache`
+                // so peak open segment FDs stay <= 4 * 64 = 256 (safe under `ulimit -n 1024`).
+                for chunk in per_shard.chunks_mut(PARTITION_SHARD_CONCURRENCY) {
+                    if current_unix_time() >= deadline {
+                        all_results.push(Ok((Vec::new(), Vec::new(), Vec::new(), true)));
+                        break;
+                    }
+                    let chunk_len = chunk.len();
+                    let chunk_results: Vec<Result<ShardPartitionOut, SyncError>> = chunk
+                        .par_iter_mut()
+                        .map(|shard_candidates| {
+                            if shard_candidates.is_empty() {
+                                return Ok((Vec::new(), Vec::new(), Vec::new(), false));
+                            }
+                            shard_candidates.sort_unstable_by_key(|(acct, _, _, _)| *acct);
+
+                            let mut empty_or_missing_check: Vec<H256> = Vec::new();
+                            let mut reused: Vec<H256> = Vec::new();
+                            let mut bulk_redownload: Vec<(H256, H256)> = Vec::new();
+                            let mut need_storage_existence_check: Vec<(H256, H256)> = Vec::new();
+                            let mut timed_out = false;
+
+                            // Phase A: Account lookups only (holds `AccountShardReaderCache`, then drops it).
+                            {
+                                let mut acct_cache = AccountShardReaderCache::new();
+                                for (i, &(acct, verified_root, is_incomplete_bulk, is_exhausted)) in
+                                    shard_candidates.iter().enumerate()
+                                {
+                                    if i > 0
+                                        && i.is_multiple_of(256)
+                                        && current_unix_time() >= deadline
+                                    {
+                                        timed_out = true;
+                                        break;
+                                    }
+                                    let Some(account) =
+                                        st.get_account_cached(&mut acct_cache, acct)?
+                                    else {
+                                        empty_or_missing_check.push(acct);
+                                        continue;
+                                    };
+                                    if account.storage_root == *EMPTY_TRIE_HASH {
+                                        empty_or_missing_check.push(acct);
+                                        continue;
+                                    }
+                                    if verified_root == Some(account.storage_root) {
+                                        reused.push(acct);
+                                        continue;
+                                    }
+                                    if !is_exhausted {
+                                        if is_incomplete_bulk {
+                                            bulk_redownload.push((acct, account.storage_root));
+                                        } else {
+                                            need_storage_existence_check
+                                                .push((acct, account.storage_root));
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Phase B: Storage existence checks & stale-slot cleanup only
+                            // (holds `StorageShardReaderCache` after `acct_cache` is dropped;
+                            // skipped immediately if Phase A already hit `deadline`).
+                            let mut empty_or_missing: Vec<H256> =
+                                Vec::with_capacity(empty_or_missing_check.len());
+                            if !timed_out
+                                && (!empty_or_missing_check.is_empty()
+                                    || !need_storage_existence_check.is_empty())
+                            {
+                                let mut stor_cache = StorageShardReaderCache::new();
+                                for (i, acct) in empty_or_missing_check.into_iter().enumerate() {
+                                    if i > 0
+                                        && i.is_multiple_of(256)
+                                        && current_unix_time() >= deadline
+                                    {
+                                        timed_out = true;
+                                        break;
+                                    }
+                                    if st.account_has_any_storage_cached(&mut stor_cache, acct)? {
+                                        st.delete_slot_range_cached(
+                                            &mut stor_cache,
+                                            acct,
+                                            H256::zero(),
+                                            H256::repeat_byte(0xff),
+                                            None,
+                                        )?;
+                                    }
+                                    empty_or_missing.push(acct);
+                                }
+                                if !timed_out {
+                                    for (i, (acct, storage_root)) in
+                                        need_storage_existence_check.into_iter().enumerate()
+                                    {
+                                        if i > 0
+                                            && i.is_multiple_of(256)
+                                            && current_unix_time() >= deadline
+                                        {
+                                            timed_out = true;
+                                            break;
+                                        }
+                                        if !st
+                                            .account_has_any_storage_cached(&mut stor_cache, acct)?
+                                        {
+                                            bulk_redownload.push((acct, storage_root));
+                                        }
+                                    }
+                                }
+                            }
+
+                            Ok((empty_or_missing, reused, bulk_redownload, timed_out))
+                        })
+                        .collect();
+                    let any_timeout = chunk_results
+                        .iter()
+                        .any(|r| matches!(r, Ok((_, _, _, true))));
+                    all_results.extend(chunk_results);
+                    if any_timeout {
+                        break;
+                    }
+                    completed_shards += chunk_len;
+                }
+                Ok((all_results, completed_shards))
+            })
+            .await?;
+
+    *start_shard = (*start_shard + completed_shards) % SHARD_COUNT;
+
+    let mut pruned_empty_or_missing = 0usize;
+    let mut reused_verified = 0usize;
+    let mut bulk_range_redownload = Vec::new();
+    let mut timed_out = false;
+    let mut processed = 0usize;
+
+    for res in shard_results {
+        let (empty_or_missing, reused, bulk, shard_timed_out) = res?;
+        timed_out |= shard_timed_out;
+        for acct in empty_or_missing {
+            storage_accounts.healed_accounts.remove(&acct);
+            storage_accounts.incomplete_bulk_accounts.remove(&acct);
+            storage_accounts.verified_storage_roots.remove(&acct);
+            pruned_empty_or_missing += 1;
+            processed += 1;
+            if processed.is_multiple_of(ASYNC_YIELD_CADENCE) {
+                tokio::task::yield_now().await;
+            }
+        }
+        for acct in reused {
+            storage_accounts.healed_accounts.remove(&acct);
+            storage_accounts.incomplete_bulk_accounts.remove(&acct);
+            storage_accounts.record_reused_storage();
+            timings.storage_accounts_reused += 1;
+            reused_verified += 1;
+            processed += 1;
+            if processed.is_multiple_of(ASYNC_YIELD_CADENCE) {
+                tokio::task::yield_now().await;
+            }
+        }
+        bulk_range_redownload.extend(bulk);
+    }
+
+    let elapsed = t0.elapsed();
+    timings.verify_cpu_ms += elapsed.as_millis() as u64;
+    SNAP_TELEMETRY.record_verify_cpu(elapsed);
+
+    Ok(HealedStoragePartition {
+        bulk_range_redownload,
+        pruned_empty_or_missing,
+        reused_verified,
+        timed_out,
+    })
+}
+
 enum StoragePrepAction {
     RemoveMissingOrEmpty(H256),
     VerifiedMatch(H256, H256),
@@ -994,6 +1259,7 @@ pub async fn heal_flat_storage(
             let prep_deadline = verify_t0 + STORAGE_HEAL_PREP_BUDGET;
             let prep_out = staging
                 .spawn_blocking_guarded(move |st| -> Result<StoragePrepBatchOutput, SyncError> {
+                    let mut acct_cache = AccountShardReaderCache::new();
                     let mut stor_cache = StorageShardReaderCache::new();
                     let mut actions = Vec::new();
                     let mut unprocessed = Vec::new();
@@ -1022,7 +1288,8 @@ pub async fn heal_flat_storage(
                             break;
                         }
 
-                        let Some(account) = st.get_account(account_hash)? else {
+                        let Some(account) = st.get_account_cached(&mut acct_cache, account_hash)?
+                        else {
                             st.delete_slot_range_cached(
                                 &mut stor_cache,
                                 account_hash,

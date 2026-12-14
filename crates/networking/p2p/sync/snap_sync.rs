@@ -42,7 +42,10 @@ use crate::snap::{
 use crate::sync::backfill::reconcile_frontier;
 use crate::sync::bal_healing::advance_state_via_bals;
 use crate::sync::code_collector::{CodeHashCollector, download_required_codes};
-use crate::sync::flat_healing::{FlatHealingTimings, heal_flat_state_wrap, heal_flat_storage};
+use crate::sync::flat_healing::{
+    FlatHealingTimings, heal_flat_state_wrap, heal_flat_storage,
+    partition_healed_storage_for_bulk_redownload,
+};
 use crate::sync::flat_staging::{
     ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, SHARD_COUNT, SnapFlatStaging,
     log_staging_summary,
@@ -52,7 +55,8 @@ use crate::sync::snap2::{
     DownloadCursor, FlatState, download_state, generate::reconstruct_and_verify_staged_pivot,
 };
 use crate::sync::storage_ingest::{
-    EarlyFlatStoragePipeline, ParallelFlatAccountWriters, stream_storage_ranges_flat,
+    EarlyFlatStoragePipeline, ParallelFlatAccountWriters, StorageRangeDeferralMode,
+    stream_storage_ranges_flat,
 };
 use crate::utils::{
     current_unix_time, get_account_state_snapshots_dir, get_account_storages_snapshots_dir,
@@ -94,60 +98,65 @@ impl SnapBlockSyncState {
         if checkpoint == canonical_hash {
             return Ok(canonical_hash);
         }
-        let mut reversed = Vec::new();
-        let mut cursor = checkpoint;
-        let mut expected_num: Option<u64> = None;
-        while cursor != canonical_hash {
-            let Some(header) = self.store.get_block_header_by_hash(cursor)? else {
-                warn!(
-                    checkpoint = %checkpoint,
-                    missing = %cursor,
-                    "Header download checkpoint chain is incomplete; restarting from canonical head"
-                );
-                self.block_hashes.clear();
-                return Ok(canonical_hash);
-            };
-            if header.number <= canonical_num {
-                warn!(
-                    checkpoint = %checkpoint,
-                    header_number = header.number,
-                    canonical_num,
-                    "Header download checkpoint does not link to canonical head; restarting from canonical head"
-                );
-                self.block_hashes.clear();
-                return Ok(canonical_hash);
-            }
-            if let Some(exp) = expected_num
-                && header.number != exp
-            {
-                warn!(
-                    checkpoint = %checkpoint,
-                    header_number = header.number,
-                    expected = exp,
-                    "Header download checkpoint has non-contiguous block numbers; restarting from canonical head"
-                );
-                self.block_hashes.clear();
-                return Ok(canonical_hash);
-            }
-            reversed.push(cursor);
-            expected_num = Some(header.number - 1);
-            cursor = header.parent_hash;
-        }
-        if let Some(exp) = expected_num
-            && exp != canonical_num
-        {
-            warn!(
-                checkpoint = %checkpoint,
-                expected = exp,
-                canonical_num,
-                "Header download checkpoint parent height mismatch; restarting from canonical head"
-            );
-            self.block_hashes.clear();
-            return Ok(canonical_hash);
-        }
-        reversed.reverse();
-        self.block_hashes = reversed;
-        Ok(checkpoint)
+        // Offload the persisted header chain walk (up to ~27M RocksDB lookups on Mainnet) to
+        // `spawn_blocking` so Tokio workers, PeerTable, discovery, and RPC stay responsive.
+        let store = self.store.clone();
+        let (resumed_head, block_hashes) = tokio::task::spawn_blocking(
+            move || -> Result<(H256, Vec<H256>), SyncError> {
+                let mut reversed = Vec::new();
+                let mut cursor = checkpoint;
+                let mut expected_num: Option<u64> = None;
+                while cursor != canonical_hash {
+                    let Some(header) = store.get_block_header_by_hash(cursor)? else {
+                        warn!(
+                            checkpoint = %checkpoint,
+                            missing = %cursor,
+                            "Header download checkpoint chain is incomplete; restarting from canonical head"
+                        );
+                        return Ok((canonical_hash, Vec::new()));
+                    };
+                    if header.number <= canonical_num {
+                        warn!(
+                            checkpoint = %checkpoint,
+                            header_number = header.number,
+                            canonical_num,
+                            "Header download checkpoint does not link to canonical head; restarting from canonical head"
+                        );
+                        return Ok((canonical_hash, Vec::new()));
+                    }
+                    if let Some(exp) = expected_num
+                        && header.number != exp
+                    {
+                        warn!(
+                            checkpoint = %checkpoint,
+                            header_number = header.number,
+                            expected = exp,
+                            "Header download checkpoint has non-contiguous block numbers; restarting from canonical head"
+                        );
+                        return Ok((canonical_hash, Vec::new()));
+                    }
+                    reversed.push(cursor);
+                    expected_num = Some(header.number - 1);
+                    cursor = header.parent_hash;
+                }
+                if let Some(exp) = expected_num
+                    && exp != canonical_num
+                {
+                    warn!(
+                        checkpoint = %checkpoint,
+                        expected = exp,
+                        canonical_num,
+                        "Header download checkpoint parent height mismatch; restarting from canonical head"
+                    );
+                    return Ok((canonical_hash, Vec::new()));
+                }
+                reversed.reverse();
+                Ok((checkpoint, reversed))
+            },
+        )
+        .await??;
+        self.block_hashes = block_hashes;
+        Ok(resumed_head)
     }
 
     /// Obtain the current head from where to start or resume block sync
@@ -1194,18 +1203,24 @@ async fn snap1_ethrexdb_direct_sync(
             );
             for &acc_hash in storage_accounts.accounts_with_storage_root.keys() {
                 storage_accounts.healed_accounts.insert(acc_hash);
+                storage_accounts.incomplete_bulk_accounts.insert(acc_hash);
             }
             storage_accounts.accounts_with_storage_root.clear();
             break;
         }
 
         let replace_existing = resumed_accounts || pivot_refreshed;
+        let deferral_mode = if pivot_refreshed {
+            StorageRangeDeferralMode::StalePivotRoots
+        } else {
+            StorageRangeDeferralMode::StrictFreshRoots
+        };
         match stream_storage_ranges_flat(
             peers,
             &mut storage_accounts,
             pivot_header,
             &staging,
-            pivot_refreshed,
+            deferral_mode,
             replace_existing,
         )
         .await
@@ -1251,6 +1266,7 @@ async fn snap1_ethrexdb_direct_sync(
                         );
                         for &acc_hash in storage_accounts.accounts_with_storage_root.keys() {
                             storage_accounts.healed_accounts.insert(acc_hash);
+                            storage_accounts.incomplete_bulk_accounts.insert(acc_hash);
                         }
                         storage_accounts.accounts_with_storage_root.clear();
                         break;
@@ -1292,6 +1308,9 @@ async fn snap1_ethrexdb_direct_sync(
 
     if !fast_path_clean {
         let mut healing_done = false;
+        let mut bulk_redownload_attempts: HashMap<H256, (u8, u8)> = HashMap::new();
+        let mut bulk_exhausted: HashSet<H256> = HashSet::new();
+        let mut partition_start_shard: usize = 0;
         while !healing_done {
             if block_is_stale(pivot_header) {
                 let old_pivot = pivot_header.number;
@@ -1348,6 +1367,185 @@ async fn snap1_ethrexdb_direct_sync(
 
             if !state_done {
                 continue;
+            }
+
+            // Route empty-local-storage and incomplete-bulk accounts in `healed_accounts` through
+            // fast `GetStorageRanges` (`stream_storage_ranges_flat`, 430k+ slots/s) with their
+            // freshly healed pivot storage roots instead of downloading millions of slots via
+            // slow `GetTrieNodes` (~20k slots/s)!
+            let heal_deadline = calculate_staleness_timestamp(pivot_header.timestamp);
+            let partition = match partition_healed_storage_for_bulk_redownload(
+                &staging,
+                &mut storage_accounts,
+                &bulk_exhausted,
+                heal_deadline,
+                &mut partition_start_shard,
+                &mut heal_timings,
+            )
+            .await
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    return Err(err);
+                }
+            };
+
+            if !partition.bulk_range_redownload.is_empty() {
+                const YIELD_CADENCE: usize = 4_096;
+                let bulk_contracts = partition.bulk_range_redownload.len();
+                let mut attempted_accounts = Vec::with_capacity(bulk_contracts);
+                for (i, (acct, storage_root)) in
+                    partition.bulk_range_redownload.into_iter().enumerate()
+                {
+                    if i > 0 && i.is_multiple_of(YIELD_CADENCE) {
+                        tokio::task::yield_now().await;
+                    }
+                    storage_accounts.healed_accounts.remove(&acct);
+                    storage_accounts
+                        .accounts_with_storage_root
+                        .insert(acct, (Some(storage_root), Vec::new()));
+                    attempted_accounts.push(acct);
+                }
+                info!(
+                    bulk_contracts,
+                    delta_heal_contracts = storage_accounts.healed_accounts.len(),
+                    pruned_empty_or_missing = partition.pruned_empty_or_missing,
+                    reused_verified = partition.reused_verified,
+                    partition_timed_out = partition.timed_out,
+                    "Routing empty/incomplete healed storage accounts to bulk GetStorageRanges"
+                );
+
+                // Roots were freshly verified against `pivot_header.state_root` by State Healing,
+                // so use `FreshRootsBoundedDeferral`: invalid proofs penalize misbehaving peers
+                // (`VerifyFailure::InvalidProof`) and mass-stale sweeps are disabled, while
+                // individual failing contracts still defer cleanly with `dispatched_failed_accounts`.
+                let bulk_res = {
+                    let _heal_timer = SNAP_TELEMETRY.time_healing();
+                    stream_storage_ranges_flat(
+                        peers,
+                        &mut storage_accounts,
+                        pivot_header,
+                        &staging,
+                        StorageRangeDeferralMode::FreshRootsBoundedDeferral,
+                        true,
+                    )
+                    .await
+                };
+                let round_stats = match bulk_res {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let _ = bg_codes.cancel_and_drain().await;
+                        return Err(err);
+                    }
+                };
+                wait_peer_ms += round_stats.wait_peer_ms;
+                verify_cpu_ms += round_stats.verify_cpu_ms;
+                disk_write_ms += round_stats.disk_write_ms;
+                downloaded_storage_accounts += round_stats.accounts_completed;
+                downloaded_storage_slots += round_stats.slots_downloaded;
+
+                // Return any contracts that didn't finish this bulk round to `healed_accounts` +
+                // `incomplete_bulk_accounts` so the next pivot refresh + state heal retries them.
+                // Track which leftover contracts were actively interrupted mid-download
+                // (`!intervals.is_empty()`) vs completely untouched (`intervals.is_empty()`).
+                let leftover: Vec<(H256, bool)> = storage_accounts
+                    .accounts_with_storage_root
+                    .iter()
+                    .map(|(&acct, (_, intervals))| (acct, !intervals.is_empty()))
+                    .collect();
+                let mut interrupted_in_progress: HashSet<H256> = HashSet::new();
+                for (i, (acct, was_in_progress)) in leftover.into_iter().enumerate() {
+                    if i > 0 && i.is_multiple_of(YIELD_CADENCE) {
+                        tokio::task::yield_now().await;
+                    }
+                    storage_accounts.accounts_with_storage_root.remove(&acct);
+                    storage_accounts.healed_accounts.insert(acct);
+                    storage_accounts.incomplete_bulk_accounts.insert(acct);
+                    if was_in_progress {
+                        interrupted_in_progress.insert(acct);
+                    }
+                }
+
+                // Track failed bulk redownloads cleanly:
+                // - Accounts explicitly dispatched & deferred (`dispatched_failed_accounts`)
+                //   increment both fresh & total failure budgets (exhaust after 2 fresh or 4 total).
+                // - Multi-interval contracts actively interrupted mid-download by pivot expiration
+                //   (`interrupted_in_progress`) increment `total_tries` (exhaust after 4 pivot
+                //   windows so a huge contract on slow peers never loops forever from zero while
+                //   keeping all slots already downloaded for fast `GetTrieNodes` delta completion).
+                // - Untouched leftover accounts (`intervals.is_empty()`) consume ZERO retry budget!
+                // - Completed multi-interval contracts are removed from `incomplete_bulk_accounts`
+                //   (even if still in `healed_accounts` for a fast local-root check), clearing their
+                //   retry budget so they are NOT redundantly redownloaded.
+                let pivot_fresh = !round_stats.pivot_went_stale && !block_is_stale(pivot_header);
+                let mut any_retryable_bulk = false;
+                for (i, acct) in attempted_accounts.into_iter().enumerate() {
+                    if i > 0 && i.is_multiple_of(YIELD_CADENCE) {
+                        tokio::task::yield_now().await;
+                    }
+                    if round_stats.dispatched_failed_accounts.contains(&acct) {
+                        let (fresh_tries, total_tries) =
+                            bulk_redownload_attempts.entry(acct).or_insert((0, 0));
+                        *total_tries = total_tries.saturating_add(1);
+                        if pivot_fresh {
+                            *fresh_tries = fresh_tries.saturating_add(1);
+                        }
+                        if *fresh_tries >= 2 || *total_tries >= 4 {
+                            bulk_exhausted.insert(acct);
+                            storage_accounts.incomplete_bulk_accounts.remove(&acct);
+                        } else if pivot_fresh {
+                            any_retryable_bulk = true;
+                        }
+                    } else if interrupted_in_progress.contains(&acct) {
+                        let (_, total_tries) =
+                            bulk_redownload_attempts.entry(acct).or_insert((0, 0));
+                        *total_tries = total_tries.saturating_add(1);
+                        if *total_tries >= 4 {
+                            bulk_exhausted.insert(acct);
+                            storage_accounts.incomplete_bulk_accounts.remove(&acct);
+                        }
+                    } else if !storage_accounts.incomplete_bulk_accounts.contains(&acct) {
+                        bulk_redownload_attempts.remove(&acct);
+                    }
+                }
+
+                if (round_stats.accounts_completed >= 100
+                    || round_stats.slots_downloaded >= 100_000)
+                    && let Err(err) = save_flat_staging_progress(
+                        &staging,
+                        datadir,
+                        genesis_hash,
+                        pivot_header,
+                        &mut storage_accounts,
+                        true,
+                    )
+                    .await
+                {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    return Err(err);
+                }
+
+                if round_stats.pivot_went_stale
+                    || block_is_stale(pivot_header)
+                    || partition.timed_out
+                    || any_retryable_bulk
+                {
+                    continue;
+                }
+            } else {
+                if partition.pruned_empty_or_missing > 0 || partition.reused_verified > 0 {
+                    info!(
+                        delta_heal_contracts = storage_accounts.healed_accounts.len(),
+                        pruned_empty_or_missing = partition.pruned_empty_or_missing,
+                        reused_verified = partition.reused_verified,
+                        partition_timed_out = partition.timed_out,
+                        "Classified healed storage accounts for incremental delta healing"
+                    );
+                }
+                if partition.timed_out {
+                    continue;
+                }
             }
 
             healing_done = {
