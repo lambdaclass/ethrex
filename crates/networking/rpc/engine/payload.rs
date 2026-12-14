@@ -2516,9 +2516,17 @@ async fn try_execute_payload(
     if let Some(known_header) = claimed_header.into_header(block_hash, storage)? {
         let is_canonical = storage.get_canonical_block_hash_sync(block_number)? == Some(block_hash);
         let state_materialized = measure_trie_wait(&mut || {
-            storage
-                .has_state_root(known_header.state_root)
-                .map_err(Into::into)
+            if storage.is_inline_merkle_v2() {
+                Ok(storage.inline_merkle_v2_has_block(
+                    block_number,
+                    block_hash,
+                    known_header.state_root,
+                ))
+            } else {
+                storage
+                    .has_state_root(known_header.state_root)
+                    .map_err(Into::into)
+            }
         })?;
         // State availability alone does not prove *this* block hash was executed and validated:
         // a stashed ACCEPTED payload can declare `EMPTY_TRIE_HASH` or a state root already
@@ -2550,9 +2558,24 @@ async fn try_execute_payload(
         let parent_reachable = match storage.get_block_header_by_hash(block.header.parent_hash)? {
             Some(parent) => {
                 measure_trie_wait(&mut || {
-                    storage
-                        .can_extend_state_root(parent.state_root)
-                        .map_err(Into::into)
+                    if storage.is_inline_merkle_v2() {
+                        let direct = storage.inline_merkle_v2_can_extend_block(
+                            parent.number,
+                            block.header.parent_hash,
+                            parent.state_root,
+                        );
+                        if direct {
+                            Ok(true)
+                        } else {
+                            storage
+                                .can_reconcile_inline_merkle_v2_block(&parent)
+                                .map_err(Into::into)
+                        }
+                    } else {
+                        storage
+                            .can_extend_state_root(parent.state_root)
+                            .map_err(Into::into)
+                    }
                 })? && storage
                     .is_block_validated_async(
                         parent.number,
@@ -2574,8 +2597,9 @@ async fn try_execute_payload(
                 )
                 .await;
             }
-            if storage.get_block_body_by_hash(block_hash).await?.is_none()
-                || !storage.is_block_stashed_accepted_async(block_hash).await?
+            if !block_validated
+                && (storage.get_block_body_by_hash(block_hash).await?.is_none()
+                    || !storage.is_block_stashed_accepted_async(block_hash).await?)
             {
                 stash_accepted_block(
                     context.block_worker_channel.classifier_gate(),
@@ -2619,9 +2643,24 @@ async fn try_execute_payload(
     let parent_header = storage.get_block_header_by_hash(block.header.parent_hash)?;
     let parent_can_extend = match &parent_header {
         Some(parent_header) => measure_trie_wait(&mut || {
-            storage
-                .can_extend_state_root(parent_header.state_root)
-                .map_err(Into::into)
+            if storage.is_inline_merkle_v2() {
+                let direct = storage.inline_merkle_v2_can_extend_block(
+                    parent_header.number,
+                    block.header.parent_hash,
+                    parent_header.state_root,
+                );
+                if direct {
+                    Ok(true)
+                } else {
+                    storage
+                        .can_reconcile_inline_merkle_v2_block(parent_header)
+                        .map_err(Into::into)
+                }
+            } else {
+                storage
+                    .can_extend_state_root(parent_header.state_root)
+                    .map_err(Into::into)
+            }
         })?,
         None => true,
     };

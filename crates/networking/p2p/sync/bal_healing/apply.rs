@@ -47,6 +47,19 @@ pub fn apply_bal(
     bal: &BlockAccessList,
     block_header: &BlockHeader,
 ) -> Result<H256, SyncError> {
+    apply_bal_with_code_store(store, store, parent_state_root, bal, block_header)
+}
+
+/// Like [`apply_bal`], but writes newly introduced contract bytecodes to `code_store` while
+/// reading and writing state/storage trie nodes in `state_store` (used when snap/1 heals into
+/// an isolated scratch trie store before bulk-loading into EthrexDB).
+pub fn apply_bal_with_code_store(
+    code_store: &Store,
+    store: &Store,
+    parent_state_root: H256,
+    bal: &BlockAccessList,
+    block_header: &BlockHeader,
+) -> Result<H256, SyncError> {
     // Empty BAL: the block made no state changes, so its state root must equal the parent's.
     // The non-empty path enforces this via the per-block check below; do the same here so the
     // contract holds for any caller that bypasses `try_apply_bal_block`'s BAL-hash guard
@@ -93,7 +106,7 @@ pub fn apply_bal(
             } else {
                 let code_hash = keccak(&last_cc.new_code);
                 let code = Code::from_bytecode_unchecked(last_cc.new_code.clone(), code_hash);
-                store_code_sync(store, code)?;
+                store_code_sync(code_store, code)?;
                 account_state.code_hash = code_hash;
             }
         }

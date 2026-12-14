@@ -200,9 +200,48 @@ pub trait StorageBackend: Debug + Send + Sync {
         self.inline_merkle_v2_has_root(state_root)
     }
 
+    /// Returns `true` iff the exact block `(block_number, block_hash, state_root)` is currently
+    /// readable in this Format v2 inline-Merkle backend (immune to equal-state-root siblings).
+    fn inline_merkle_v2_has_block(
+        &self,
+        _block_number: u64,
+        _block_hash: ethrex_common::H256,
+        state_root: ethrex_common::H256,
+    ) -> bool {
+        self.inline_merkle_v2_has_root(state_root)
+    }
+
+    /// Returns `true` iff the exact block `(block_number, block_hash, state_root)` is either the
+    /// active head or an unsealed ancestor that can be rolled back to and extended immediately.
+    fn inline_merkle_v2_can_extend_block(
+        &self,
+        _block_number: u64,
+        _block_hash: ethrex_common::H256,
+        state_root: ethrex_common::H256,
+    ) -> bool {
+        self.inline_merkle_v2_can_extend_root(state_root)
+    }
+
+    /// Configured unsealed rollback window (in blocks) for Format v2 inline-Merkle storage.
+    fn inline_merkle_v2_rollback_window(&self) -> usize {
+        usize::MAX
+    }
+
     /// Current head `state_root` of this Format v2 inline-Merkle backend.
     fn inline_merkle_v2_head_root(&self) -> Option<ethrex_common::H256> {
         None
+    }
+
+    /// Current head `(block_number, block_hash, state_root)` of this Format v2 inline-Merkle backend.
+    fn inline_merkle_v2_head_block(
+        &self,
+    ) -> Option<(u64, ethrex_common::H256, ethrex_common::H256)> {
+        None
+    }
+
+    /// Monotonic database generation counter bumped on every bulk activation.
+    fn inline_merkle_v2_generation(&self) -> u64 {
+        0
     }
 
     /// Atomically roll back 1 block iff the current Format v2 head matches `(block_number,
@@ -217,9 +256,35 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(false)
     }
 
+    /// Roll back the Format v2 active head to an ancestor `(block_number, block_hash, state_root)`
+    /// inside the unsealed reorg window under the backend writer fence.
+    fn rollback_inline_merkle_v2_to_block(
+        &self,
+        _block_number: u64,
+        _block_hash: ethrex_common::H256,
+        _state_root: ethrex_common::H256,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Advance the Format v2 durable checkpoint boundary up to a validated, durable canonical
+    /// `block_hash` (if present above the current durable head). Never checkpoints speculative
+    /// blocks past `block_hash`.
+    fn checkpoint_inline_merkle_v2_through(
+        &self,
+        _block_hash: ethrex_common::H256,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Flush any attached bytecode slab (`CodeSlab`) durably to disk before publishing dependent state.
+    fn flush_code_slab(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Atomically bulk-load a complete sorted flat-state snapshot at `(block_number, block_hash)`
     /// into an inline-Merkle v2 backend via staging file, exact root + optional full Merkle
-    /// verification, fsync, atomic rename, and hot-swap activation.
+    /// verification, runtime-mode open validation, fsync, atomic rename, and hot-swap activation.
     ///
     /// On ANY error (including `expected_state_root` mismatch), the staging file is deleted and
     /// the previously active database remains completely untouched.
@@ -237,6 +302,39 @@ pub trait StorageBackend: Debug + Send + Sync {
         ))
     }
 
+    /// Like [`Self::bulk_load_inline_merkle_v2`], but retains the durable pivot-installation
+    /// manifest and previous database generation backup (`.prev`) until the caller finishes
+    /// persisting canonical metadata in RocksDB and invokes [`Self::complete_pivot_installation`].
+    fn bulk_load_inline_merkle_v2_staged_pivot(
+        &self,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_state_root: Option<ethrex_common::H256>,
+        verify_merkle_after_load: bool,
+        accounts: BulkAccountIter<'_>,
+        slot_opener: &dyn FlatStateSlotOpener,
+    ) -> Result<ethrex_common::H256, StoreError> {
+        self.bulk_load_inline_merkle_v2(
+            block_number,
+            block_hash,
+            expected_state_root,
+            verify_merkle_after_load,
+            accounts,
+            slot_opener,
+        )
+    }
+
+    /// Mark an active pivot installation complete after RocksDB canonical head and `flushed_upto`
+    /// are durable, removing the pivot-installation manifest and previous database backup.
+    fn complete_pivot_installation(
+        &self,
+        _block_number: u64,
+        _block_hash: ethrex_common::H256,
+        _state_root: ethrex_common::H256,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Visit every durable flat account in an inline-Merkle v2 backend (used for post-sync
     /// bytecode completeness checks without scanning legacy trie tables).
     fn visit_inline_merkle_v2_accounts(
@@ -251,6 +349,9 @@ pub trait StorageBackend: Debug + Send + Sync {
 
     /// Commit flat `AccountUpdate`s directly to Format v2 Unified Inline-Merkle storage,
     /// returning `(new_state_root, updated_storage_roots, dirty_state_buckets)`.
+    /// When `expected_generation` is `Some(gen)`, the backend verifies under its publication
+    /// fence that the active generation still matches `gen` before rolling back or committing.
+    #[allow(clippy::too_many_arguments)]
     fn commit_flat_v2_block(
         &self,
         _parent_block_number: u64,
@@ -258,6 +359,7 @@ pub trait StorageBackend: Debug + Send + Sync {
         _parent_state_root: ethrex_common::H256,
         _block_number: u64,
         _block_hash: ethrex_common::H256,
+        _expected_generation: Option<u64>,
         _updates: &[ethrex_common::types::AccountUpdate],
     ) -> Result<V2CommitOutput, StoreError> {
         Err(StoreError::Custom(
@@ -267,6 +369,8 @@ pub trait StorageBackend: Debug + Send + Sync {
 
     /// Begin a streaming Format v2 Unified Inline-Merkle block commit session overlapping page
     /// prefetching and speculative per-contract `storage_root` hashing with EVM execution.
+    /// When `expected_generation` is `Some(gen)`, the backend verifies under its publication
+    /// fence that the active generation still matches `gen` before opening the session.
     fn begin_inline_merkle_v2_session(
         &self,
         _parent_block_number: u64,
@@ -274,6 +378,7 @@ pub trait StorageBackend: Debug + Send + Sync {
         _parent_state_root: ethrex_common::H256,
         _block_number: u64,
         _block_hash: ethrex_common::H256,
+        _expected_generation: Option<u64>,
     ) -> Result<Box<dyn InlineMerkleV2Session + '_>, StoreError> {
         Err(StoreError::Custom(
             "begin_inline_merkle_v2_session not supported by backend".to_string(),

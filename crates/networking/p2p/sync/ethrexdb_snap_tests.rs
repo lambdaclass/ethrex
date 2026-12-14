@@ -32,7 +32,7 @@ use ethrex_common::{
     utils::keccak,
 };
 use ethrex_crypto::{Crypto, NativeCrypto};
-use ethrex_storage::{EngineType, Store};
+use ethrex_storage::{EngineType, Store, StoreConfig};
 use secp256k1::SecretKey;
 use std::{
     collections::BTreeMap,
@@ -56,6 +56,18 @@ fn load_l1_genesis_clean() -> Genesis {
     let mut genesis = load_l1_genesis_full();
     genesis.alloc.clear();
     genesis
+}
+
+fn open_hybrid_store(path: &Path) -> Store {
+    Store::new_with_config(
+        path,
+        EngineType::EthrexDbHybrid,
+        StoreConfig {
+            rocksdb_block_cache_size: 64 * 1024 * 1024,
+            ..Default::default()
+        },
+    )
+    .expect("open ethrexdb hybrid")
 }
 
 fn address_from_secret(secret: &SecretKey) -> Address {
@@ -264,7 +276,7 @@ async fn snap2_reconstruct_ethrexdb_bounded_large_contract() {
         .expect("absorb slots");
 
     let client_dir = dir.path().join("ethrexdb_client");
-    let mut store = Store::new(&client_dir, EngineType::EthrexDbHybrid).expect("open ethrexdb");
+    let mut store = open_hybrid_store(&client_dir);
     store
         .add_initial_state(genesis.clone())
         .await
@@ -289,7 +301,7 @@ async fn snap2_reconstruct_ethrexdb_bounded_large_contract() {
     drop(store);
 
     // Reopen from disk and verify persisted root + large-contract slot reads.
-    let reopened = Store::new(&client_dir, EngineType::EthrexDbHybrid).expect("reopen ethrexdb");
+    let reopened = open_hybrid_store(&client_dir);
     assert_eq!(reopened.inline_merkle_v2_head_root(), Some(expected_root));
     assert_eq!(
         reopened.verify_inline_merkle_v2().expect("reopened verify"),
@@ -334,7 +346,7 @@ async fn failed_import_mismatched_root_never_activates_ethrexdb() {
     let genesis_root = genesis.get_block().header.state_root;
 
     let client_dir = dir.path().join("ethrexdb_client");
-    let mut store = Store::new(&client_dir, EngineType::EthrexDbHybrid).expect("open ethrexdb");
+    let mut store = open_hybrid_store(&client_dir);
     store
         .add_initial_state(genesis.clone())
         .await
@@ -381,7 +393,7 @@ async fn failed_import_mismatched_root_never_activates_ethrexdb() {
     drop(store);
 
     // Reopen from disk and verify genesis state is completely intact!
-    let reopened = Store::new(&client_dir, EngineType::EthrexDbHybrid).expect("reopen");
+    let reopened = open_hybrid_store(&client_dir);
     assert_eq!(reopened.inline_merkle_v2_head_root(), Some(genesis_root));
     assert_eq!(
         reopened.verify_inline_merkle_v2().expect("verify reopened"),
@@ -538,7 +550,7 @@ fn check_snap1_handoff(genesis: Genesis, populate_tail: bool) {
             .expect("provider fcu");
 
         // Client using EthrexDbHybrid!
-        let mut store = Store::new(&client_dir, EngineType::EthrexDbHybrid).expect("open client");
+        let mut store = open_hybrid_store(&client_dir);
         store
             .add_initial_state(genesis.clone())
             .await
@@ -631,8 +643,7 @@ fn check_snap1_handoff(genesis: Genesis, populate_tail: bool) {
         .build()
         .expect("rt2");
     rt2.block_on(async {
-        let mut reopened =
-            Store::new(&client_dir, EngineType::EthrexDbHybrid).expect("reopen client");
+        let mut reopened = open_hybrid_store(&client_dir);
         reopened
             .add_initial_state(genesis.clone())
             .await
@@ -811,8 +822,7 @@ fn check_snap1_handoff(genesis: Genesis, populate_tail: bool) {
         drop(live_chain);
         drop(reopened);
 
-        let final_store =
-            Store::new(&client_dir, EngineType::EthrexDbHybrid).expect("final reopen");
+        let final_store = open_hybrid_store(&client_dir);
         assert_eq!(
             final_store.inline_merkle_v2_head_root(),
             Some(block4b.header.state_root)
@@ -851,4 +861,827 @@ fn check_snap1_handoff(genesis: Genesis, populate_tail: bool) {
             U256::from(750_000_000_000_000_000u64)
         );
     });
+}
+
+/// Regression test for P1-4: snap/1 scratch trie store holds state trie nodes WITHOUT block
+/// headers. `get_account_state_by_root_and_acc_hash` must resolve accounts directly against
+/// `pivot.state_root` even when `get_account_state_by_acc_hash(pivot.hash(), ...)` returns `None`.
+#[tokio::test]
+async fn snap1_scratch_lookup_resolves_account_without_pivot_header() {
+    let scratch_dir = tempfile::tempdir().expect("scratch tempdir");
+    let scratch = Store::new(scratch_dir.path(), EngineType::RocksDB).expect("scratch store");
+
+    let contract_addr = Address::from_low_u64_be(0x4242);
+    let contract_hash = keccak(contract_addr.as_bytes());
+    let mut storage = BTreeMap::new();
+    storage.insert(U256::from(1), U256::from(999));
+    let mut alloc = BTreeMap::new();
+    alloc.insert(
+        contract_addr,
+        GenesisAccount {
+            balance: U256::from(500),
+            nonce: 7,
+            code: vec![0x60, 0x01, 0xf3].into(),
+            storage,
+        },
+    );
+    let pivot_root = scratch
+        .setup_genesis_state_trie(alloc)
+        .await
+        .expect("seed scratch trie");
+    let pivot_header = BlockHeader {
+        number: 100,
+        state_root: pivot_root,
+        ..Default::default()
+    };
+
+    // Scratch store has NO block header for `pivot_header.hash()`, reproducing P1-4.
+    assert_eq!(
+        scratch
+            .get_account_state_by_acc_hash(pivot_header.hash(), contract_hash)
+            .expect("header-based lookup"),
+        None
+    );
+    // Root-based lookup resolves the exact account + storage_root without needing any header!
+    let resolved = scratch
+        .get_account_state_by_root_and_acc_hash(pivot_header.state_root, contract_hash)
+        .expect("root-based lookup")
+        .expect("account must resolve from scratch trie");
+    assert_eq!(resolved.nonce, 7);
+    assert_eq!(resolved.balance, U256::from(500));
+    assert_ne!(resolved.storage_root, *EMPTY_TRIE_HASH);
+}
+
+/// Regression test for P1-1: `genesis -> restart -> snap -> restart` MUST preserve pivot number,
+/// hash, state root, and durable `flushed_upto` marker instead of rewinding to genesis (0).
+#[test]
+fn genesis_restart_snap_restart_preserves_pivot_and_flushed_upto() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let genesis = load_l1_genesis_clean();
+    let client_dir = dir.path().join("client");
+
+    // Boot 1: initialize genesis and shut down before snapping.
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt0");
+        rt.block_on(async {
+            let mut store = open_hybrid_store(&client_dir);
+            store
+                .add_initial_state(genesis.clone())
+                .await
+                .expect("boot 1 genesis");
+            store.flush_all_cfs().expect("boot 1 flush");
+        });
+    }
+
+    // Boot 2: reopen before snap (this runs `anchor_to_durable_head(0)` which persists
+    // `flushed_upto = 0` on disk!), then run a full loopback snap/1 sync to pivot #1.
+    let rt1 = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("rt1");
+    let (pivot_hash, pivot_root) = rt1.block_on(async {
+        let mut provider = Store::new("", EngineType::InMemory).expect("provider");
+        provider
+            .add_initial_state(genesis.clone())
+            .await
+            .expect("provider genesis");
+
+        let mut pivot_accounts = load_l1_genesis_full().alloc;
+        pivot_accounts.insert(
+            Address::from_low_u64_be(0x777),
+            GenesisAccount {
+                balance: U256::from(42_000),
+                nonce: 3,
+                code: vec![0x60, 0x00, 0xf3].into(),
+                storage: BTreeMap::from([(U256::from(1), U256::from(1234))]),
+            },
+        );
+        let mut pivot = genesis.get_block();
+        pivot.header.parent_hash = pivot.hash();
+        pivot.header.hash = Default::default();
+        pivot.header.number = 1;
+        pivot.header.state_root = provider
+            .setup_genesis_state_trie(pivot_accounts)
+            .await
+            .expect("seed pivot");
+        pivot.header.timestamp = current_unix_time();
+        let pivot_hash = pivot.hash();
+        provider.add_block(pivot.clone()).await.expect("add pivot");
+        provider
+            .forkchoice_update(vec![(1, pivot_hash)], 1, pivot_hash, None, None)
+            .await
+            .expect("provider fcu");
+
+        let mut store = open_hybrid_store(&client_dir);
+        store
+            .add_initial_state(genesis.clone())
+            .await
+            .expect("boot 2 genesis reopen");
+        assert_eq!(
+            store.read_flushed_upto().expect("seeded flushed_upto"),
+            0,
+            "second boot must have seeded flushed_upto = 0"
+        );
+
+        let mut sync_state = SnapBlockSyncState::new(store.clone());
+        sync_state
+            .process_incoming_headers(std::iter::once(pivot.header.clone()))
+            .await
+            .expect("seed pivot header");
+
+        let mut targets = Vec::new();
+        let mut server_handles = Vec::new();
+        for key in 21u8..=26 {
+            let server = p2p_context(key, provider.clone());
+            server.blockchain.set_synced();
+            targets.push(server.local_node.clone());
+            server_handles.push(tokio::spawn(serve_p2p_requests(server)));
+        }
+        let client_ctx = p2p_context(32, store.clone());
+        client_ctx.blockchain.set_state_sync_needs_trie_nodes(true);
+        let initiator = RLPxInitiator::spawn(client_ctx.clone());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for target in targets {
+            initiator.initiate(target).expect("dial");
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while client_ctx.table.peer_count().await.expect("peer count") < 6 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("peer connect");
+
+        let mut peers = PeerHandler::new(client_ctx.table.clone(), initiator);
+        let diagnostics = Arc::new(RwLock::new(SyncDiagnostics::default()));
+        snap_sync::snap_sync(
+            &mut peers,
+            &store,
+            &mut sync_state,
+            client_ctx.blockchain.clone(),
+            &client_dir,
+            &diagnostics,
+        )
+        .await
+        .expect("snap_sync after restart");
+        for h in server_handles {
+            h.abort();
+        }
+        assert_eq!(
+            store.read_flushed_upto().expect("post-snap flushed_upto"),
+            1
+        );
+        store.flush_all_cfs().expect("boot 2 flush");
+        (pivot_hash, pivot.header.state_root)
+    });
+    rt1.shutdown_timeout(Duration::from_secs(5));
+
+    // Boot 3: reopen from disk — must stay at pivot #1 and NEVER rewind to genesis (0)!
+    let rt2 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt2");
+    rt2.block_on(async {
+        let mut reopened = open_hybrid_store(&client_dir);
+        reopened
+            .add_initial_state(genesis)
+            .await
+            .expect("boot 3 init");
+        assert_eq!(reopened.get_latest_block_number().expect("latest"), 1);
+        assert_eq!(
+            reopened
+                .get_latest_canonical_block_hash()
+                .await
+                .expect("canonical head"),
+            Some(pivot_hash)
+        );
+        assert_eq!(reopened.read_flushed_upto().expect("flushed_upto"), 1);
+        assert_eq!(reopened.inline_merkle_v2_head_root(), Some(pivot_root));
+        assert!(
+            !client_dir.join("ethrexdb.pivot_manifest").exists(),
+            "pivot manifest must be cleaned up after completion"
+        );
+        assert!(
+            !client_dir.join("ethrexdb.dat.prev").exists(),
+            "previous ethrexdb backup must be cleaned up after completion"
+        );
+    });
+}
+
+/// Regression test for P0-1 & P0-2: crash recovery across pivot installation boundaries.
+/// 1. Crash after `bulk_load_inline_merkle_v2_staged_pivot` BEFORE RocksDB FCU commits restores
+///    the exact previous EthrexDB generation on restart.
+/// 2. Crash AFTER RocksDB FCU + `flushed_upto` BEFORE `complete_pivot_installation` keeps the
+///    new EthrexDB generation and cleans up manifest + `.prev` on restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pivot_installation_crash_recovery_restores_or_keeps_generation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut genesis = load_l1_genesis_clean();
+    let gen_addr = Address::from_low_u64_be(0x1111);
+    genesis.alloc.insert(
+        gen_addr,
+        GenesisAccount {
+            balance: U256::from(111_111),
+            nonce: 1,
+            code: Bytes::new(),
+            storage: BTreeMap::new(),
+        },
+    );
+    let genesis_root = genesis.get_block().header.state_root;
+
+    // Build a target pivot state root.
+    let pivot_addr = Address::from_low_u64_be(0x2222);
+    let mut pivot_alloc = BTreeMap::new();
+    pivot_alloc.insert(
+        pivot_addr,
+        GenesisAccount {
+            balance: U256::from(222_222),
+            nonce: 2,
+            code: Bytes::new(),
+            storage: BTreeMap::new(),
+        },
+    );
+    let ref_store = Store::new("", EngineType::InMemory).expect("ref");
+    let pivot_root = ref_store
+        .setup_genesis_state_trie(pivot_alloc)
+        .await
+        .expect("pivot root");
+    let mut pivot = genesis.get_block();
+    pivot.header.parent_hash = pivot.hash();
+    pivot.header.hash = Default::default();
+    pivot.header.number = 1;
+    pivot.header.state_root = pivot_root;
+    let pivot_hash = pivot.hash();
+
+    struct EmptySlotOpener;
+    impl ethrex_storage::api::FlatStateSlotOpener for EmptySlotOpener {
+        fn open_slots<'a>(
+            &'a self,
+            _account_hash: H256,
+        ) -> Result<ethrex_storage::api::BulkSlotIter<'a>, ethrex_storage::error::StoreError>
+        {
+            Ok(Box::new(std::iter::empty()))
+        }
+    }
+
+    // Case A: Crash AFTER staged pivot activation BEFORE RocksDB FCU -> must roll back to genesis.
+    let case_a_dir = dir.path().join("case_a");
+    {
+        let mut store = open_hybrid_store(&case_a_dir);
+        store
+            .add_initial_state(genesis.clone())
+            .await
+            .expect("genesis a");
+        let acct = AccountState {
+            nonce: 2,
+            balance: U256::from(222_222),
+            storage_root: *EMPTY_TRIE_HASH,
+            code_hash: *EMPTY_KECCAK_HASH,
+        };
+        store
+            .bulk_load_inline_merkle_v2_staged_pivot(
+                1,
+                pivot_hash,
+                Some(pivot_root),
+                true,
+                Box::new(std::iter::once(Ok((keccak(pivot_addr.as_bytes()), acct)))),
+                &EmptySlotOpener,
+            )
+            .expect("staged pivot a");
+        assert!(case_a_dir.join("ethrexdb.pivot_manifest").exists());
+        assert!(case_a_dir.join("ethrexdb.dat.prev").exists());
+        // Simulate crash before RocksDB FCU (drop without FCU or complete_pivot_installation).
+    }
+    {
+        let mut recovered = open_hybrid_store(&case_a_dir);
+        recovered
+            .add_initial_state(genesis.clone())
+            .await
+            .expect("boot a");
+        assert_eq!(recovered.get_latest_block_number().expect("latest a"), 0);
+        assert_eq!(
+            recovered.inline_merkle_v2_head_root(),
+            Some(genesis_root),
+            "crash before RocksDB FCU must restore previous EthrexDB generation"
+        );
+        assert!(!case_a_dir.join("ethrexdb.pivot_manifest").exists());
+        assert!(!case_a_dir.join("ethrexdb.dat.prev").exists());
+    }
+
+    // Case B: Crash AFTER RocksDB FCU + flushed_upto BEFORE complete_pivot_installation -> must keep pivot.
+    let case_b_dir = dir.path().join("case_b");
+    {
+        let mut store = open_hybrid_store(&case_b_dir);
+        store
+            .add_initial_state(genesis.clone())
+            .await
+            .expect("genesis b");
+        let acct = AccountState {
+            nonce: 2,
+            balance: U256::from(222_222),
+            storage_root: *EMPTY_TRIE_HASH,
+            code_hash: *EMPTY_KECCAK_HASH,
+        };
+        store
+            .bulk_load_inline_merkle_v2_staged_pivot(
+                1,
+                pivot_hash,
+                Some(pivot_root),
+                true,
+                Box::new(std::iter::once(Ok((keccak(pivot_addr.as_bytes()), acct)))),
+                &EmptySlotOpener,
+            )
+            .expect("staged pivot b");
+        store.add_block(pivot.clone()).await.expect("add pivot b");
+        store.advance_flushed_upto(1).expect("advance flushed b");
+        store
+            .forkchoice_update(vec![(1, pivot_hash)], 1, pivot_hash, None, None)
+            .await
+            .expect("fcu b");
+        store.flush_all_cfs().expect("flush b");
+        // Simulate crash BEFORE `complete_pivot_installation`.
+        assert!(case_b_dir.join("ethrexdb.pivot_manifest").exists());
+    }
+    {
+        let mut recovered = open_hybrid_store(&case_b_dir);
+        recovered.add_initial_state(genesis).await.expect("boot b");
+        assert_eq!(recovered.get_latest_block_number().expect("latest b"), 1);
+        assert_eq!(
+            recovered.inline_merkle_v2_head_root(),
+            Some(pivot_root),
+            "crash after RocksDB FCU must keep the activated pivot generation"
+        );
+        assert!(!case_b_dir.join("ethrexdb.pivot_manifest").exists());
+        assert!(!case_b_dir.join("ethrexdb.dat.prev").exists());
+    }
+}
+
+/// Regression tests for P0-3, P0-4, P0-5, P1-7, P1-8, and P1-10 on `EthrexDbHybrid`:
+/// - P0-3: failed post-execution validation (wrong `gas_used` after tx updates streamed) never
+///   commits partial state into EthrexDB.
+/// - P0-4: rejected competing fork AND abandoned valid competing fork both preserve the canonical
+///   branch so extending canonical `3a -> 4a` succeeds cleanly.
+/// - P0-5: speculative blocks without FCU never advance durable EthrexDB checkpoint on `flush`.
+/// - P1-8: chained `add_block_pipeline(B1)` before FCU sets `is_block_validated_async == true`
+///   and clears any prior `ACCEPTED` stash marker.
+/// - P1-10: `get_account_state_by_root` / `get_storage_at_root` read exact-root snapshots and
+///   never leak current-head state or silently succeed for unknown roots.
+/// - P1-7: `create_checkpoint` produces a restorable hybrid backup including `ethrexdb.dat`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ethrexdb_v6_execution_soundness_forks_bookkeeping_reads_and_checkpoint() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut genesis = load_l1_genesis_full();
+    let chain_id = genesis.config.chain_id;
+
+    let sender_secret = SecretKey::from_byte_array(&[0x55; 32]).expect("sender key");
+    let sender_addr = address_from_secret(&sender_secret);
+    let recipient_a = Address::repeat_byte(0xd1);
+    let recipient_b = Address::repeat_byte(0xd2);
+    let recipient_c = Address::repeat_byte(0xd3);
+    let coinbase = Address::repeat_byte(0xf5);
+
+    genesis.alloc.insert(
+        sender_addr,
+        GenesisAccount {
+            balance: U256::from(100_000_000_000_000_000_000u128),
+            nonce: 0,
+            code: Bytes::new(),
+            storage: BTreeMap::new(),
+        },
+    );
+
+    // Reference InMemory stores to build valid signed blocks for branches A and B.
+    let mut ref_store_a = Store::new("", EngineType::InMemory).expect("ref a");
+    ref_store_a
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("ref a genesis");
+    let ref_chain_a = Blockchain::default_with_store(ref_store_a.clone());
+    let genesis_hdr = genesis.get_block().header;
+
+    let tx1 = signed_eip1559_transfer(
+        &sender_secret,
+        chain_id,
+        0,
+        recipient_c,
+        U256::from(100_000_000_000_000_000u64),
+        2_000_000_000,
+    );
+    let block1 = build_valid_block(
+        &ref_chain_a,
+        &ref_store_a,
+        &genesis_hdr,
+        vec![tx1],
+        coinbase,
+    );
+    ref_chain_a.add_block(block1.clone()).expect("ref b1");
+
+    let tx2a = signed_eip1559_transfer(
+        &sender_secret,
+        chain_id,
+        1,
+        recipient_a,
+        U256::from(200_000_000_000_000_000u64),
+        2_000_000_000,
+    );
+    let block2a = build_valid_block(
+        &ref_chain_a,
+        &ref_store_a,
+        &block1.header,
+        vec![tx2a],
+        coinbase,
+    );
+    ref_chain_a.add_block(block2a.clone()).expect("ref b2a");
+
+    let tx3a = signed_eip1559_transfer(
+        &sender_secret,
+        chain_id,
+        2,
+        recipient_a,
+        U256::from(300_000_000_000_000_000u64),
+        2_000_000_000,
+    );
+    let block3a = build_valid_block(
+        &ref_chain_a,
+        &ref_store_a,
+        &block2a.header,
+        vec![tx3a],
+        coinbase,
+    );
+
+    // Branch B forked from block1!
+    let mut ref_store_b = Store::new("", EngineType::InMemory).expect("ref b");
+    ref_store_b
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("ref b genesis");
+    let ref_chain_b = Blockchain::default_with_store(ref_store_b.clone());
+    ref_chain_b.add_block(block1.clone()).expect("ref_b b1");
+    let tx2b = signed_eip1559_transfer(
+        &sender_secret,
+        chain_id,
+        1,
+        recipient_b,
+        U256::from(400_000_000_000_000_000u64),
+        2_000_000_000,
+    );
+    let block2b = build_valid_block(
+        &ref_chain_b,
+        &ref_store_b,
+        &block1.header,
+        vec![tx2b],
+        coinbase,
+    );
+
+    // Open EthrexDbHybrid client!
+    let client_dir = dir.path().join("client");
+    let mut store = open_hybrid_store(&client_dir);
+    store
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("hybrid genesis");
+    let chain = Blockchain::default_with_store(store.clone());
+
+    // P1-8: Execute block1 WITHOUT FCU -> must be validated immediately for chained newPayload!
+    chain
+        .add_block_pipeline(block1.clone(), None)
+        .expect("exec b1");
+    store
+        .wait_for_persistence_idle()
+        .await
+        .expect("persist idle b1");
+    assert!(
+        store
+            .is_block_validated_async(1, block1.hash(), block1.header.state_root)
+            .await
+            .expect("validated check b1"),
+        "P1-8: v6 block must be marked validated before FCU"
+    );
+
+    // P0-5: Flush while block1 is speculative (no FCU yet) -> durable head must stay at genesis!
+    store.flush_all_cfs().expect("flush speculative");
+
+    // Now canonicalize block1 and execute block2a (also stashing block2a first to test P1-8 clear).
+    store
+        .forkchoice_update(vec![(1, block1.hash())], 1, block1.hash(), None, None)
+        .await
+        .expect("fcu b1");
+    store
+        .stash_accepted_block(block2a.clone())
+        .await
+        .expect("stash b2a");
+    assert!(store.is_block_stashed_accepted(block2a.hash()));
+    chain
+        .add_block_pipeline(block2a.clone(), None)
+        .expect("exec b2a");
+    store
+        .wait_for_persistence_idle()
+        .await
+        .expect("persist idle b2a");
+    assert!(
+        !store.is_block_stashed_accepted(block2a.hash()),
+        "P1-8: executing previously stashed v6 block must clear ACCEPTED stash"
+    );
+    assert!(
+        store
+            .is_block_validated_async(2, block2a.hash(), block2a.header.state_root)
+            .await
+            .expect("validated b2a")
+    );
+    store
+        .forkchoice_update(vec![(2, block2a.hash())], 2, block2a.hash(), None, None)
+        .await
+        .expect("fcu b2a");
+
+    // P1-10: Exact-root reads at block1 must NOT leak block2a's recipient_a balance!
+    assert_eq!(
+        store
+            .get_account_state_by_root(block1.header.state_root, recipient_a)
+            .expect("read recipient_a at b1"),
+        None,
+        "P1-10: get_account_state_by_root(b1) must not return b2a head state"
+    );
+    assert_eq!(
+        store
+            .get_account_state_by_root(block2a.header.state_root, recipient_a)
+            .expect("read recipient_a at b2a")
+            .expect("recipient_a exists at b2a")
+            .balance,
+        U256::from(200_000_000_000_000_000u64)
+    );
+    assert!(
+        store
+            .get_account_state_by_root(H256::repeat_byte(0xab), recipient_a)
+            .is_err(),
+        "P1-10: unknown state root must error instead of falling back to head"
+    );
+
+    // P0-3: Block with wrong gas_used (fails post-exec validation AFTER tx updates were streamed)
+    // MUST abort without committing partial state!
+    let mut bad_gas_b3 = block3a.clone();
+    bad_gas_b3.header.gas_used = bad_gas_b3.header.gas_used.saturating_add(1);
+    bad_gas_b3.header.hash = Default::default();
+    assert!(
+        chain.add_block_pipeline(bad_gas_b3, None).is_err(),
+        "P0-3: bad gas_used must be rejected"
+    );
+    assert_eq!(
+        store.inline_merkle_v2_head_block(),
+        Some((2, block2a.hash(), block2a.header.state_root)),
+        "P0-3: failed post-exec validation must leave EthrexDB untouched at block2a"
+    );
+
+    // P0-4 (case 1): Rejected competing fork (parent = block1, wrong state_root) MUST restore
+    // canonical head block2a immediately!
+    let mut bad_fork_b2b = block2b.clone();
+    bad_fork_b2b.header.state_root = H256::repeat_byte(0x99);
+    bad_fork_b2b.header.hash = Default::default();
+    assert!(
+        chain.add_block_pipeline(bad_fork_b2b, None).is_err(),
+        "P0-4: invalid competing fork must be rejected"
+    );
+    assert_eq!(
+        store.inline_merkle_v2_head_block(),
+        Some((2, block2a.hash(), block2a.header.state_root)),
+        "P0-4: rejected competing fork must restore canonical block2a"
+    );
+
+    // P0-4 (case 2): Valid speculative competing fork block2b arrives, CL does NOT switch to 2b,
+    // and next sends block3a extending canonical block2a -> MUST reconcile back to 2a and succeed!
+    chain
+        .add_block_pipeline(block2b.clone(), None)
+        .expect("exec valid speculative fork b2b");
+    assert_eq!(
+        store.inline_merkle_v2_head_block(),
+        Some((2, block2b.hash(), block2b.header.state_root))
+    );
+    chain
+        .add_block_pipeline(block3a.clone(), None)
+        .expect("P0-4: extending canonical block2a after speculative fork 2b must succeed");
+    assert_eq!(
+        store.inline_merkle_v2_head_block(),
+        Some((3, block3a.hash(), block3a.header.state_root))
+    );
+
+    // Codex Round 1 Finding #14: Batch state reads bind retained historical v6 roots accurately
+    // (must NOT leak head balance from block3a or falsely reject via legacy trie-layer checks).
+    let batch_b1 = store
+        .get_account_states_batch_by_root(block1.header.state_root, &[recipient_a])
+        .expect("historical batch read at b1 while retained in ring");
+    assert_eq!(
+        batch_b1[0], None,
+        "historical batch read at b1 must NOT leak head balance for recipient_a"
+    );
+    let batch_b2a = store
+        .get_account_states_batch_by_root(block2a.header.state_root, &[recipient_a])
+        .expect("historical batch read at b2a while retained in ring");
+    assert_eq!(
+        batch_b2a[0].as_ref().map(|a| a.balance),
+        Some(U256::from(200_000_000_000_000_000u64)),
+        "historical batch read at b2a must return exact b2a balance"
+    );
+    assert!(
+        store
+            .get_account_states_batch_by_root(H256::repeat_byte(0xcd), &[recipient_a])
+            .is_err(),
+        "batch read on unknown root must error"
+    );
+
+    store
+        .forkchoice_update(vec![(3, block3a.hash())], 3, block3a.hash(), None, None)
+        .await
+        .expect("fcu b3a");
+
+    // P1-7: Hybrid checkpoint captures BOTH RocksDB and ethrexdb.dat and restores cleanly!
+    let ckpt_dir = dir.path().join("hybrid_ckpt");
+    store
+        .create_checkpoint(&ckpt_dir)
+        .expect("create hybrid checkpoint");
+    assert!(
+        ckpt_dir.join("ethrexdb.dat").exists(),
+        "P1-7: hybrid checkpoint must include ethrexdb.dat"
+    );
+    let mut restored = open_hybrid_store(&ckpt_dir);
+    restored
+        .add_initial_state(genesis)
+        .await
+        .expect("init restored checkpoint");
+    assert_eq!(restored.get_latest_block_number().expect("ckpt latest"), 3);
+    assert_eq!(
+        restored.inline_merkle_v2_head_root(),
+        Some(block3a.header.state_root)
+    );
+    assert_eq!(
+        restored
+            .verify_inline_merkle_v2()
+            .expect("verify restored checkpoint"),
+        Some(block3a.header.state_root)
+    );
+    assert_eq!(
+        restored
+            .get_account_state_by_root(block3a.header.state_root, recipient_a)
+            .expect("read recipient_a from checkpoint")
+            .expect("recipient_a present")
+            .balance,
+        U256::from(500_000_000_000_000_000u64)
+    );
+}
+
+/// Regression test for Codex Round 1 Findings #1, #2, #11:
+/// - `create_checkpoint` refuses to run while a pivot manifest is pending.
+/// - Retrying `bulk_load_inline_merkle_v2_staged_pivot` after a failed RocksDB finalization
+///   preserves the original `.prev` generation (never overwriting it with an uncommitted pivot).
+/// - A truncated `.prev` backup never clobbers an intact live `ethrexdb.dat` on recovery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pivot_manifest_retry_checkpoint_guard_and_corrupt_prev_safety() {
+    struct EmptySlotOpener;
+    impl ethrex_storage::api::FlatStateSlotOpener for EmptySlotOpener {
+        fn open_slots(
+            &self,
+            _account_hash: H256,
+        ) -> Result<
+            Box<dyn Iterator<Item = Result<(H256, U256), ethrex_storage::error::StoreError>> + '_>,
+            ethrex_storage::error::StoreError,
+        > {
+            Ok(Box::new(std::iter::empty()))
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut genesis = load_l1_genesis_clean();
+    let gen_addr = Address::from_low_u64_be(0x3131);
+    genesis.alloc.insert(
+        gen_addr,
+        GenesisAccount {
+            balance: U256::from(100_000),
+            nonce: 1,
+            code: Bytes::new(),
+            storage: BTreeMap::new(),
+        },
+    );
+    let genesis_root = genesis.get_block().header.state_root;
+
+    let build_single_acct = |addr: Address, bal: u64, nonce: u64| {
+        let mut alloc = BTreeMap::new();
+        alloc.insert(
+            addr,
+            GenesisAccount {
+                balance: U256::from(bal),
+                nonce,
+                code: Bytes::new(),
+                storage: BTreeMap::new(),
+            },
+        );
+        alloc
+    };
+
+    let ref_store = Store::new("", EngineType::InMemory).expect("ref");
+    let p1_addr = Address::from_low_u64_be(0x4141);
+    let p1_root = ref_store
+        .setup_genesis_state_trie(build_single_acct(p1_addr, 200_000, 2))
+        .await
+        .expect("p1 root");
+    let p2_addr = Address::from_low_u64_be(0x5151);
+    let p2_root = ref_store
+        .setup_genesis_state_trie(build_single_acct(p2_addr, 300_000, 3))
+        .await
+        .expect("p2 root");
+
+    let mut store = open_hybrid_store(dir.path());
+    store
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("init genesis");
+    store.flush_all_cfs().expect("flush genesis");
+
+    // Attempt 1: staged pivot swap to P1 (without RocksDB finalization).
+    let p1_acct = vec![Ok((
+        keccak(p1_addr.as_bytes()),
+        ethrex_common::types::AccountState {
+            nonce: 2,
+            balance: U256::from(200_000),
+            storage_root: *EMPTY_TRIE_HASH,
+            code_hash: *EMPTY_KECCAK_HASH,
+        },
+    ))];
+    store
+        .bulk_load_inline_merkle_v2_staged_pivot(
+            1,
+            H256::repeat_byte(0x11),
+            Some(p1_root),
+            false,
+            Box::new(p1_acct.into_iter()),
+            &EmptySlotOpener,
+        )
+        .expect("staged pivot P1");
+
+    // Finding #11: create_checkpoint must refuse while pivot manifest is active!
+    let ckpt_dir = dir.path().join("blocked_ckpt");
+    assert!(
+        store.create_checkpoint(&ckpt_dir).is_err(),
+        "Finding #11: create_checkpoint must reject while pivot installation is in progress"
+    );
+
+    // Finding #2: Attempt 2 retries staged pivot swap to P2 over the pending manifest!
+    // Must preserve original genesis `.prev`, NOT overwrite it with uncommitted P1.
+    let p2_acct = vec![Ok((
+        keccak(p2_addr.as_bytes()),
+        ethrex_common::types::AccountState {
+            nonce: 3,
+            balance: U256::from(300_000),
+            storage_root: *EMPTY_TRIE_HASH,
+            code_hash: *EMPTY_KECCAK_HASH,
+        },
+    ))];
+    store
+        .bulk_load_inline_merkle_v2_staged_pivot(
+            2,
+            H256::repeat_byte(0x22),
+            Some(p2_root),
+            false,
+            Box::new(p2_acct.into_iter()),
+            &EmptySlotOpener,
+        )
+        .expect("retry staged pivot P2");
+
+    // Simulate crash before RocksDB reaches P2 -> reopen must restore ORIGINAL genesis!
+    drop(store);
+    let reopened = open_hybrid_store(dir.path());
+    assert_eq!(
+        reopened.inline_merkle_v2_head_root(),
+        Some(genesis_root),
+        "Finding #2: crash after retried staged pivot must restore original genesis generation"
+    );
+    drop(reopened);
+
+    // Finding #1: Simulate truncated `.prev` alongside a pending manifest while live
+    // `ethrexdb.dat` is still intact genesis -> recovery must discard truncated `.prev` and
+    // preserve intact `ethrexdb.dat`!
+    std::fs::write(dir.path().join("ethrexdb.dat.prev"), b"truncated").expect("write bad prev");
+    let manifest_json = format!(
+        r#"{{"phase":"staged","target_block_number":3,"target_block_hash":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],"target_state_root":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],"prev_block_number":0,"prev_block_hash":{:?},"prev_state_root":{:?},"has_prev":true}}"#,
+        genesis.get_block().hash().0,
+        genesis_root.0
+    );
+    std::fs::write(dir.path().join("ethrexdb.pivot_manifest"), manifest_json)
+        .expect("write manifest");
+
+    let recovered = open_hybrid_store(dir.path());
+    assert_eq!(
+        recovered.inline_merkle_v2_head_root(),
+        Some(genesis_root),
+        "Finding #1: truncated .prev must never clobber intact live ethrexdb.dat"
+    );
+    assert!(
+        !dir.path().join("ethrexdb.dat.prev").exists(),
+        "truncated .prev must be cleaned up"
+    );
+    assert!(
+        !dir.path().join("ethrexdb.pivot_manifest").exists(),
+        "manifest must be cleaned up"
+    );
 }

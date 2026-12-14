@@ -1184,7 +1184,8 @@ mod tests {
     /// proofs, point-at-infinity, `>= BLS_MODULUS` scalars, bad encodings, and non-subgroup G1.
     #[test]
     fn kzg_verify_blst_matches_official_vectors_and_reference_backends() {
-        let mut vectors: Vec<(String, [u8; 48], [u8; 32], [u8; 32], [u8; 48], bool)> = Vec::new();
+        type KzgVector = (String, [u8; 48], [u8; 32], [u8; 32], [u8; 48], bool);
+        let mut vectors: Vec<KzgVector> = Vec::new();
 
         // Load the full 114-vector EIP-4844 suite from the workspace.
         let tsv_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

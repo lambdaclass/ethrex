@@ -83,8 +83,14 @@ async fn lookup(resolver: &TokioResolver, name: String) -> Vec<String> {
         return Vec::new();
     };
     records
+        .answers()
         .iter()
-        .filter_map(|r| String::from_utf8(r.txt_data().concat()).ok())
+        .filter_map(|r| {
+            let hickory_resolver::proto::rr::RData::TXT(txt) = &r.data else {
+                return None;
+            };
+            String::from_utf8(txt.txt_data.concat()).ok()
+        })
         .collect()
 }
 
@@ -92,7 +98,9 @@ async fn walk(mut emit: impl FnMut(NodeRecord) -> bool) -> usize {
     let Ok(builder) = TokioResolver::builder_tokio() else {
         return 0;
     };
-    let resolver = builder.build();
+    let Ok(resolver) = builder.build() else {
+        return 0;
+    };
     let roots = lookup(&resolver, DOMAIN.into()).await;
     let Some(root) = roots.iter().find_map(|s| root_label(s, KEY)) else {
         return 0;

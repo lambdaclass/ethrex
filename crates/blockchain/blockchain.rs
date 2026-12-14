@@ -873,8 +873,7 @@ impl DropQueue {
                 let est = h
                     .nodes_used()
                     .saturating_mul(2048)
-                    .min(MAX_SPECULATIVE_TRIE_HANDOFF_BYTES)
-                    .max(1);
+                    .clamp(1, MAX_SPECULATIVE_TRIE_HANDOFF_BYTES);
                 (est <= limit).then_some(est)
             },
             DeferredDropPayload::SpeculativeTrieHandoff,
@@ -1799,6 +1798,8 @@ enum MerkleCoordWork {
     },
     Streaming {
         rx: Receiver<Vec<AccountUpdate>>,
+        v2_commit_gate: Option<std::sync::mpsc::Receiver<bool>>,
+        v2_aborted_by_gate: Arc<AtomicBool>,
         streaming_trie_handoff: Option<Arc<ethrex_storage::PrewarmedTrieHandoff>>,
         signals: Arc<PipelineSignals>,
         collect_witness: bool,
@@ -1816,6 +1817,7 @@ struct MerkleCoordJob {
     block_hash: H256,
     parent_state_root: H256,
     parent_trie_ctx: TrieReadContext,
+    v2_expected_generation: Option<u64>,
     work: MerkleCoordWork,
     flat_state_active: bool,
     block_cache: Arc<CachingDatabase>,
@@ -1838,6 +1840,7 @@ fn run_merkle_coord_job(job: MerkleCoordJob) -> MerkleCoordOutput {
         block_hash,
         parent_state_root,
         parent_trie_ctx,
+        v2_expected_generation,
         work,
         flat_state_active,
         block_cache,
@@ -1862,6 +1865,12 @@ fn run_merkle_coord_job(job: MerkleCoordJob) -> MerkleCoordOutput {
             flat_write_batches,
         ) = match work {
             MerkleCoordWork::SynthesizedBal { prepared } => {
+                if storage.is_inline_merkle_v2() {
+                    return Err(StoreError::Custom(
+                        "SynthesizedBal merkleization is not supported on inline-Merkle v2"
+                            .to_string(),
+                    ));
+                }
                 // Resolve/lazily initialize the merkle pool INSIDE the job's panic boundary while this
                 // coordinator thread is on its un-narrowed baseline affinity mask, so pool-creation
                 // errors become a `StoreError` at join rather than unwinding the pipeline caller.
@@ -1882,17 +1891,22 @@ fn run_merkle_coord_job(job: MerkleCoordJob) -> MerkleCoordOutput {
             }
             MerkleCoordWork::Streaming {
                 rx,
+                v2_commit_gate,
+                v2_aborted_by_gate,
                 streaming_trie_handoff: _,
                 signals,
                 collect_witness,
             } if storage.is_inline_merkle_v2() => Blockchain::run_merkleization_v2(
                 &storage,
                 rx,
+                v2_commit_gate,
+                &v2_aborted_by_gate,
                 parent_block_number,
                 parent_block_hash,
                 block_number,
                 block_hash,
                 parent_trie_ctx,
+                v2_expected_generation,
                 &signals.queue_length,
                 &mut max_queue_length,
                 collect_witness,
@@ -1902,6 +1916,8 @@ fn run_merkle_coord_job(job: MerkleCoordJob) -> MerkleCoordOutput {
             )?,
             MerkleCoordWork::Streaming {
                 rx,
+                v2_commit_gate: _,
+                v2_aborted_by_gate: _,
                 streaming_trie_handoff,
                 signals,
                 collect_witness,
@@ -4952,6 +4968,7 @@ impl Blockchain {
         block: &Arc<Block>,
         parent_header: &BlockHeader,
         parent_trie_ctx: TrieReadContext,
+        v2_expected_generation: Option<u64>,
         mut vm: Evm,
         bal: Option<Arc<BlockAccessList>>,
         collect_witness: bool,
@@ -5204,8 +5221,13 @@ impl Blockchain {
         // executor (see `bal_parallel_exec_enabled` below) streams per-tx
         // updates over the channel, which only the streaming merkleizer
         // consumes — the synthesized path would leave the receiver dropped.
+        // Format v6 inline-Merkle disables the legacy `SynthesizedBal` trie branch so parallel
+        // Amsterdam BAL execution routes BAL-derived updates through the native v2 streaming path.
         let optimistic_updates: Option<SeededHashMap<Address, BalSynthesisItem>> =
-            if self.options.bal_parallel_trie_enabled && !collect_witness {
+            if self.options.bal_parallel_trie_enabled
+                && !collect_witness
+                && !self.storage.is_inline_merkle_v2()
+            {
                 bal.as_deref().map(synthesize_bal_updates)
             } else {
                 None
@@ -5394,7 +5416,7 @@ impl Blockchain {
         let mut core0_isolation = (runs_sequential && baseline_ready)
             .then(ethrex_common::utils::Core0IsolationSession::start);
 
-        let (execution_result, merkleization_result, warmer_timing) =
+        let (execution_result, merkleization_result, warmer_timing, v2_aborted_by_gate) =
             (|| -> Result<_, ChainError> {
                 // Dispatch warmer job onto the persistent `warmer-coord` thread (falling back cleanly
                 // to a one-shot OS thread on rare concurrent contention, retirement, or failed restore).
@@ -5504,17 +5526,30 @@ impl Blockchain {
 
                 // Channel is needed whenever the merkleizer takes the streaming branch OR LEVM falls
                 // into the sequential path (see comment above `merkleizes_synthesized_updates`).
-                let (tx, merkle_work) = if merkleizes_synthesized_updates {
+                // On Format v2 inline-Merkle, pair the streaming channel with an explicit commit
+                // gate so dropping `tx` on execution/validation error or panic NEVER commits
+                // partial or invalid state.
+                let v2_aborted_by_gate = Arc::new(AtomicBool::new(false));
+                let (tx, v2_commit_gate_tx, merkle_work) = if merkleizes_synthesized_updates {
                     let prepared = optimistic_updates.expect(
                         "optimistic updates are present when the streaming channel is absent",
                     );
-                    (None, MerkleCoordWork::SynthesizedBal { prepared })
+                    (None, None, MerkleCoordWork::SynthesizedBal { prepared })
                 } else {
                     let (tx, rx) = channel();
+                    let (gate_tx, gate_rx) = if self.storage.is_inline_merkle_v2() {
+                        let (gtx, grx) = std::sync::mpsc::sync_channel(1);
+                        (Some(gtx), Some(grx))
+                    } else {
+                        (None, None)
+                    };
                     (
                         Some(tx),
+                        gate_tx,
                         MerkleCoordWork::Streaming {
                             rx,
+                            v2_commit_gate: gate_rx,
+                            v2_aborted_by_gate: Arc::clone(&v2_aborted_by_gate),
                             streaming_trie_handoff,
                             signals: Arc::clone(&signals),
                             collect_witness,
@@ -5537,6 +5572,7 @@ impl Blockchain {
                         block_hash: block.hash(),
                         parent_state_root: parent_trie_ctx.state_root(),
                         parent_trie_ctx,
+                        v2_expected_generation,
                         work: merkle_work,
                         flat_state_active,
                         block_cache: Arc::clone(&block_cache),
@@ -5590,6 +5626,7 @@ impl Blockchain {
                 let core0_isolation = core0_isolation.take();
                 let execution_result: Result<_, ChainError> =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let v2_commit_gate_tx = v2_commit_gate_tx;
                         let mut core0_session = core0_isolation;
                         let _exec_cancel_guard = WarmCancelGuard {
                             cancelled: &signals.cancelled,
@@ -5698,6 +5735,11 @@ impl Blockchain {
                         }
 
                         let exec_end_instant = Instant::now();
+                        // All execution and post-execution header/gas/receipts/bloom/requests/BAL
+                        // validations succeeded: explicitly authorize the v2 merkleizer to finalize.
+                        if let Some(gate_tx) = v2_commit_gate_tx {
+                            let _ = gate_tx.send(true);
+                        }
                         Ok((
                             execution_result,
                             produced_bal,
@@ -5729,7 +5771,12 @@ impl Blockchain {
                 }
                 #[cfg(not(feature = "rayon"))]
                 let warmer_timing = None;
-                Ok((execution_result, merkleization_result, warmer_timing))
+                Ok((
+                    execution_result,
+                    merkleization_result,
+                    warmer_timing,
+                    v2_aborted_by_gate,
+                ))
             })()?;
         // Release all backing database, snapshot, and flat-state handles synchronously on this
         // thread BEFORE propagating execution/merkleization errors, and offload only the owned
@@ -5750,18 +5797,29 @@ impl Blockchain {
         #[cfg(feature = "rayon")]
         drop(_handoff_guard);
 
+        // If merkleization failed independently (not merely because execution/validation dropped
+        // the commit gate), surface the true StoreError FIRST: an independent merkleizer error
+        // drops the update channel receiver and causes LEVM to return a spurious send error
+        // (`EvmError::Custom`) that must NEVER poison a valid payload as INVALID in Engine API.
         let (
-            account_updates_list,
-            streaming_witness,
-            storage_roots,
-            prior_storage_roots,
-            flat_write_batches,
-            max_queue_length,
-            merkle_start_instant,
-            merkle_end_instant,
-            merkle_trie_wait_us,
-        ) = merkleization_result?;
-        let (execution_result, produced_bal, vm_exec_bounds, exec_end_instant) = execution_result?;
+            (execution_result, produced_bal, vm_exec_bounds, exec_end_instant),
+            (
+                account_updates_list,
+                streaming_witness,
+                storage_roots,
+                prior_storage_roots,
+                flat_write_batches,
+                max_queue_length,
+                merkle_start_instant,
+                merkle_end_instant,
+                merkle_trie_wait_us,
+            ),
+        ) = if v2_aborted_by_gate.load(Ordering::Acquire) {
+            (execution_result?, merkleization_result?)
+        } else {
+            let merkle_ok = merkleization_result?;
+            (execution_result?, merkle_ok)
+        };
 
         // What the block changed, for the flat state cache once the block is stored.
         // `prior_storage_roots` came straight from the parent state trie during merkleization,
@@ -7768,11 +7826,14 @@ impl Blockchain {
     fn run_merkleization_v2(
         storage: &Store,
         rx: Receiver<Vec<AccountUpdate>>,
+        v2_commit_gate: Option<std::sync::mpsc::Receiver<bool>>,
+        v2_aborted_by_gate: &AtomicBool,
         parent_block_number: u64,
         parent_block_hash: H256,
         block_number: u64,
         block_hash: H256,
         parent_trie_ctx: TrieReadContext,
+        v2_expected_generation: Option<u64>,
         queue_length: &AtomicUsize,
         max_queue_length: &mut usize,
         collect_witness: bool,
@@ -7790,15 +7851,33 @@ impl Blockchain {
     > {
         #[cfg(feature = "rayon")]
         let _bridge_close_guard = V2Wave1BridgeCloseGuard(v2_prefetch_bridge.clone());
-        let overlap_enabled = v2_overlap_enabled();
+        let parent_state_root = parent_trie_ctx.state_root();
+        // Only start an overlapped v2 session when the active EthrexDB head ALREADY matches the
+        // parent block. For a competing fork (`parent != current_head`), keep `v2_session = None`
+        // so execution and validation run against the pinned parent snapshot WITHOUT rolling back
+        // the canonical branch before execution succeeds.
+        let head_matches_parent =
+            storage
+                .inline_merkle_v2_head_block()
+                .is_some_and(|(num, hash, root)| {
+                    (num == parent_block_number
+                        && hash == parent_block_hash
+                        && root == parent_state_root)
+                        || (num == 0
+                            && parent_block_number == 0
+                            && hash == H256::zero()
+                            && root == parent_state_root)
+                });
+        let overlap_enabled = v2_overlap_enabled() && head_matches_parent;
 
         let mut v2_session = if overlap_enabled {
             let session = storage.begin_inline_merkle_v2_session(
                 parent_block_number,
                 parent_block_hash,
-                parent_trie_ctx.state_root(),
+                parent_state_root,
                 block_number,
                 block_hash,
+                v2_expected_generation,
             )?;
             #[cfg(feature = "rayon")]
             if let Some(ref bridge) = v2_prefetch_bridge
@@ -7865,9 +7944,9 @@ impl Blockchain {
                     && (update.removed || update.removed_storage)
                     && recorded_prior.insert(update.address)
                 {
-                    let prev_root = match storage.get_flat_account_typed_head(update.address) {
-                        Ok(Some(st)) => st.storage_root,
-                        _ => *EMPTY_TRIE_HASH,
+                    let prev_root = match parent_trie_ctx.get_flat_account_typed(update.address)? {
+                        Some(st) => st.storage_root,
+                        None => *EMPTY_TRIE_HASH,
                     };
                     prior_storage_roots.push((update.address, prev_root));
                 }
@@ -7882,15 +7961,32 @@ impl Blockchain {
             }
         }
 
+        // Require an explicit completion signal before committing. If execution or post-execution
+        // validation failed or panicked, drop the session WITHOUT publishing partial state.
+        if let Some(gate_rx) = v2_commit_gate {
+            match gate_rx.recv() {
+                Ok(true) => {}
+                Ok(false) | Err(_) => {
+                    drop(v2_session);
+                    v2_aborted_by_gate.store(true, Ordering::Release);
+                    return Err(StoreError::Custom(
+                        "aborted v2 merkleization: block execution or validation failed"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+
         let (state_trie_hash, storage_roots, _dirty_buckets) = if let Some(session) = v2_session {
             session.finish()?
         } else {
             storage.commit_flat_v2_block(
                 parent_block_number,
                 parent_block_hash,
-                parent_trie_ctx.state_root(),
+                parent_state_root,
                 block_number,
                 block_hash,
+                v2_expected_generation,
                 &all_updates,
             )?
         };
@@ -7954,6 +8050,120 @@ impl Blockchain {
             None => self.storage.store_block_updates(update_batch),
         }
         .map_err(|e| e.into())
+    }
+
+    /// Reconcile Format v2 inline-Merkle (`EthrexDB`) to a previously validated `target_header`
+    /// by rolling back to the nearest common ancestor inside the unsealed reorg window and
+    /// replaying the validated branch blocks stored in RocksDB. Used both to restore the
+    /// canonical branch after a rejected competing fork and to switch back to a validated sibling
+    /// branch on `newPayload` or `forkchoiceUpdated`.
+    pub fn reconcile_v2_state_to_block(
+        &self,
+        target_header: &BlockHeader,
+    ) -> Result<(), ChainError> {
+        if !self.storage.is_inline_merkle_v2() {
+            return Ok(());
+        }
+        let target_hash = target_header.hash();
+        if self.storage.inline_merkle_v2_head_block()
+            == Some((target_header.number, target_hash, target_header.state_root))
+        {
+            return Ok(());
+        }
+        if self.storage.inline_merkle_v2_can_extend_block(
+            target_header.number,
+            target_hash,
+            target_header.state_root,
+        ) {
+            self.storage.rollback_inline_merkle_v2_to_block(
+                target_header.number,
+                target_hash,
+                target_header.state_root,
+            )?;
+            return Ok(());
+        }
+
+        // Walk backward along validated ancestors in RocksDB until we reach a common ancestor
+        // inside EthrexDB's unsealed reorg window (matching exact `(number, hash, state_root)` so
+        // equal-state-root siblings can never alias each other).
+        let mut to_replay: Vec<BlockHeader> = Vec::new();
+        let mut cursor = target_header.clone();
+        let ancestor = loop {
+            if to_replay.len() >= 256 || cursor.number == 0 {
+                return Err(ChainError::ParentStateNotFound);
+            }
+            let cur_hash = cursor.hash();
+            if !self
+                .storage
+                .is_block_validated(cursor.number, cur_hash, cursor.state_root)?
+            {
+                return Err(ChainError::ParentStateNotFound);
+            }
+            to_replay.push(cursor.clone());
+            let Some(parent) = self.storage.get_block_header_by_hash(cursor.parent_hash)? else {
+                return Err(ChainError::ParentStateNotFound);
+            };
+            if self.storage.inline_merkle_v2_can_extend_block(
+                parent.number,
+                cursor.parent_hash,
+                parent.state_root,
+            ) {
+                break parent;
+            }
+            cursor = parent;
+        };
+
+        let v2_gen = self.storage.inline_merkle_v2_generation();
+        self.storage.rollback_inline_merkle_v2_to_block(
+            ancestor.number,
+            ancestor.hash(),
+            ancestor.state_root,
+        )?;
+        to_replay.reverse();
+        let mut prev = ancestor;
+        for hdr in to_replay {
+            let hdr_hash = hdr.hash();
+            // Every error during replay of a previously validated ancestor is a local
+            // reconciliation/storage error (NEVER an invalid child payload in Engine API).
+            let map_replay_err = |err: ChainError| {
+                ChainError::StoreError(StoreError::Custom(format!(
+                    "v2 ancestor replay failed at block {} ({hdr_hash}): {err}",
+                    hdr.number
+                )))
+            };
+            let block = self
+                .storage
+                .get_block_by_hash_sync(hdr_hash)?
+                .ok_or_else(|| {
+                    ChainError::StoreError(StoreError::Custom(format!(
+                        "v2 ancestor replay missing stored block {} ({hdr_hash})",
+                        hdr.number
+                    )))
+                })?;
+            let (_exec_res, updates) = self.execute_block(&block).map_err(map_replay_err)?;
+            let (computed_root, _, _) = self.storage.commit_flat_v2_block(
+                prev.number,
+                prev.hash(),
+                prev.state_root,
+                hdr.number,
+                hdr_hash,
+                Some(v2_gen),
+                &updates,
+            )?;
+            if computed_root != hdr.state_root {
+                self.storage.rollback_inline_merkle_v2_if_head(
+                    hdr.number,
+                    hdr_hash,
+                    computed_root,
+                )?;
+                return Err(ChainError::StoreError(StoreError::Custom(format!(
+                    "v2 ancestor replay state root mismatch at block {} ({hdr_hash}): expected {}, got {computed_root}",
+                    hdr.number, hdr.state_root
+                ))));
+            }
+            prev = hdr;
+        }
+        Ok(())
     }
 
     pub fn add_block(&self, block: Block) -> Result<(), ChainError> {
@@ -8321,17 +8531,111 @@ impl Blockchain {
         let should_store_witness = self.options.precompute_witnesses && self.is_synced();
         let collect_witness = should_store_witness || force_witness;
 
+        // On Format v2 inline-Merkle, serialize branch mutations (reconciliation, execution/commit,
+        // rollback, and failure restoration) under `v2_branch_lock` so concurrent writers can
+        // never interleave between ownership checks and restoration.
+        let _v2_branch_guard = self.storage.lock_v2_branch_mutation()?;
+        let v2_gen_before = self.storage.inline_merkle_v2_generation();
+        let prev_v2_head = if self.storage.is_inline_merkle_v2() {
+            self.storage.inline_merkle_v2_head_block()
+        } else {
+            None
+        };
+        let parent_block_id = (parent_header.number, parent_hash, parent_state_root);
+        let mut displaced_to_parent = false;
+        if self.storage.is_inline_merkle_v2()
+            && !self.storage.inline_merkle_v2_can_extend_block(
+                parent_header.number,
+                parent_hash,
+                parent_state_root,
+            )
+            && self.storage.is_block_validated(
+                parent_header.number,
+                parent_hash,
+                parent_state_root,
+            )?
+        {
+            if let Err(err) = self.reconcile_v2_state_to_block(&parent_header) {
+                if self.storage.inline_merkle_v2_generation() == v2_gen_before
+                    && let Some((prev_num, prev_hash, prev_root)) = prev_v2_head
+                    && prev_hash != H256::zero()
+                    && self.storage.inline_merkle_v2_head_block()
+                        != Some((prev_num, prev_hash, prev_root))
+                    && let Ok(Some(prev_header)) = self.storage.get_block_header_by_hash(prev_hash)
+                    && let Err(restore_err) = self.reconcile_v2_state_to_block(&prev_header)
+                {
+                    warn!(
+                        prev_num,
+                        prev_hash = %prev_hash,
+                        error = %restore_err,
+                        "Failed to restore previous EthrexDB v2 head after reconciliation error"
+                    );
+                }
+                return Err(err);
+            }
+            displaced_to_parent = true;
+        }
+        let restore_v2_prev = |committed: Option<(u64, H256, H256)>| -> Result<(), ChainError> {
+            if !self.storage.is_inline_merkle_v2()
+                || self.storage.inline_merkle_v2_generation() != v2_gen_before
+            {
+                return Ok(());
+            }
+            match committed {
+                Some((num, hash, root)) => {
+                    let rolled_back = self
+                        .storage
+                        .rollback_inline_merkle_v2_if_head(num, hash, root)?;
+                    if !rolled_back {
+                        // Another writer already moved EthrexDB past our speculative commit;
+                        // do not displace its work.
+                        return Ok(());
+                    }
+                }
+                None => {
+                    // Only restore if this call displaced head to `parent_block_id` AND no
+                    // other writer has moved EthrexDB off `parent_block_id`.
+                    if !displaced_to_parent
+                        || self.storage.inline_merkle_v2_head_block() != Some(parent_block_id)
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+            if let Some((prev_num, prev_hash, prev_root)) = prev_v2_head
+                && prev_hash != H256::zero()
+                && self.storage.inline_merkle_v2_head_block()
+                    != Some((prev_num, prev_hash, prev_root))
+                && let Ok(Some(prev_header)) = self.storage.get_block_header_by_hash(prev_hash)
+                && let Err(restore_err) = self.reconcile_v2_state_to_block(&prev_header)
+            {
+                warn!(
+                    prev_num,
+                    prev_hash = %prev_hash,
+                    error = %restore_err,
+                    "Failed to restore previous EthrexDB v2 head after block rejection"
+                );
+            }
+            Ok(())
+        };
+
         // Pin an extendable parent state snapshot ONCE before execution and share it across
         // execution (`StoreVmDatabase::from_state_view`), merkleization (`TrieReadContext`), and
         // witness generation. If the parent state is absent, orphaned, or an unextendable
         // empty-root fork over non-empty disk, return `ChainError::ParentStateNotFound`; once
         // pinned, every pipeline stage reads the exact same consistent snapshot regardless of
         // subsequent flushes.
-        let parent_state_view = Arc::new(
-            self.storage
-                .extendable_state_view(parent_state_root)?
-                .ok_or(ChainError::ParentStateNotFound)?,
-        );
+        let parent_state_view = match self.storage.extendable_state_view(parent_state_root) {
+            Ok(Some(view)) => Arc::new(view),
+            Ok(None) => {
+                restore_v2_prev(None)?;
+                return Err(ChainError::ParentStateNotFound);
+            }
+            Err(err) => {
+                restore_v2_prev(None)?;
+                return Err(err.into());
+            }
+        };
         let parent_trie_ctx = parent_state_view.trie_read_context();
         let witness_trie_ctx = collect_witness.then(|| parent_trie_ctx.clone());
 
@@ -8351,13 +8655,23 @@ impl Blockchain {
                 BlockchainType::L1 => {
                     Evm::new_from_db_for_l1(logger.clone(), ethrex_crypto::native_crypto_arc())
                 }
-                BlockchainType::L2(l2_config) => Evm::new_from_db_for_l2(
-                    logger.clone(),
-                    *l2_config.fee_config.read().map_err(|_| {
-                        EvmError::Custom("Fee config lock was poisoned".to_string())
-                    })?,
-                    ethrex_crypto::native_crypto_arc(),
-                ),
+                BlockchainType::L2(l2_config) => {
+                    let fee_config = match l2_config.fee_config.read() {
+                        Ok(cfg) => *cfg,
+                        Err(_) => {
+                            restore_v2_prev(None)?;
+                            return Err(EvmError::Custom(
+                                "Fee config lock was poisoned".to_string(),
+                            )
+                            .into());
+                        }
+                    };
+                    Evm::new_from_db_for_l2(
+                        logger.clone(),
+                        fee_config,
+                        ethrex_crypto::native_crypto_arc(),
+                    )
+                }
             };
             attach_stateless_validator(&mut vm);
             (vm, Some(logger))
@@ -8367,7 +8681,13 @@ impl Blockchain {
                 parent_header.clone(),
                 parent_state_view,
             );
-            let vm = self.new_evm_pooled(vm_db)?;
+            let vm = match self.new_evm_pooled(vm_db) {
+                Ok(vm) => vm,
+                Err(err) => {
+                    restore_v2_prev(None)?;
+                    return Err(err.into());
+                }
+            };
             (vm, None)
         };
 
@@ -8389,16 +8709,21 @@ impl Blockchain {
             warmer_timing,
             merkle_trie_wait_us,
             flat_state_changes,
-        ) = {
-            self.execute_block_pipeline(
-                &block,
-                &parent_header,
-                parent_trie_ctx,
-                vm,
-                bal,
-                collect_witness,
-                body_check,
-            )?
+        ) = match self.execute_block_pipeline(
+            &block,
+            &parent_header,
+            parent_trie_ctx,
+            self.storage.is_inline_merkle_v2().then_some(v2_gen_before),
+            vm,
+            bal,
+            collect_witness,
+            body_check,
+        ) {
+            Ok(out) => out,
+            Err(err) => {
+                restore_v2_prev(None)?;
+                return Err(err);
+            }
         };
 
         let (gas_used, gas_limit, block_number, transactions_count) = (
@@ -8408,26 +8733,30 @@ impl Blockchain {
             block.body.transactions.len(),
         );
         let block_hash = block.hash();
+        let computed_state_root = account_updates_list.state_trie_hash;
+
+        // Helper to unwind a v2 commit on any post-execution rejection or storage failure and
+        // restore any previously active canonical branch that was displaced to test a competing
+        // fork candidate.
+        let rollback_v2_and_restore_prev = || -> Result<(), ChainError> {
+            restore_v2_prev(Some((block_number, block_hash, computed_state_root)))
+        };
 
         // Validate the computed state root and re-check parent extendability BEFORE generating or
         // persisting any witness/BAL artifacts so neither an invalid block nor a block whose parent
         // detached mid-flight (including layer eviction without a commit-generation advance) can
         // ever publish cached artifacts into storage. `can_extend_state_root` takes a snapshot-free
         // in-memory fast path under a cached even generation.
-        if let Err(err) = validate_state_root(&block.header, account_updates_list.state_trie_hash) {
-            if self.storage.is_inline_merkle_v2() {
-                self.storage.rollback_inline_merkle_v2_if_head(
-                    block_number,
-                    block_hash,
-                    account_updates_list.state_trie_hash,
-                )?;
-            }
+        if let Err(err) = validate_state_root(&block.header, computed_state_root) {
+            rollback_v2_and_restore_prev()?;
             return Err(err);
         }
         if self.storage.is_inline_merkle_v2() {
-            if self.storage.inline_merkle_v2_head_root()
-                != Some(account_updates_list.state_trie_hash)
+            if self.storage.inline_merkle_v2_generation() != v2_gen_before
+                || self.storage.inline_merkle_v2_head_block()
+                    != Some((block_number, block_hash, computed_state_root))
             {
+                rollback_v2_and_restore_prev()?;
                 return Err(ChainError::ParentStateNotFound);
             }
         } else if !self.storage.can_extend_state_root(parent_state_root)? {
@@ -8439,22 +8768,30 @@ impl Blockchain {
         if let Some(logger) = logger
             && let Some(account_updates) = accumulated_updates
         {
-            let generated_witness = self.generate_witness_from_account_updates_inner(
+            let generated_witness = match self.generate_witness_from_account_updates_inner(
                 account_updates,
                 &block,
                 parent_header,
                 &logger,
                 witness_trie_ctx.as_ref(),
-            )?;
+            ) {
+                Ok(w) => w,
+                Err(err) => {
+                    rollback_v2_and_restore_prev()?;
+                    return Err(err);
+                }
+            };
             // Release the witness logger's pinned storage snapshot before checking extendability
             // or persisting the witness/block.
             drop(logger);
             // Re-check parent extendability after witness generation before persisting any
             // artifact or staging the block.
             if self.storage.is_inline_merkle_v2() {
-                if self.storage.inline_merkle_v2_head_root()
-                    != Some(account_updates_list.state_trie_hash)
+                if self.storage.inline_merkle_v2_generation() != v2_gen_before
+                    || self.storage.inline_merkle_v2_head_block()
+                        != Some((block_number, block_hash, computed_state_root))
                 {
+                    rollback_v2_and_restore_prev()?;
                     return Err(ChainError::ParentStateNotFound);
                 }
             } else if !self.storage.can_extend_state_root(parent_state_root)? {
@@ -8478,8 +8815,11 @@ impl Blockchain {
         // Store any validated witness BEFORE staging the block (matching baseline error timing so
         // a witness serialization/DB failure fails before staging block data or queuing trie
         // updates).
-        if let Some(w) = generated_witness_to_store {
-            self.storage.store_witness(block_hash, block_number, w)?;
+        if let Some(w) = generated_witness_to_store
+            && let Err(err) = self.storage.store_witness(block_hash, block_number, w)
+        {
+            rollback_v2_and_restore_prev()?;
+            return Err(err.into());
         }
 
         // Pre-compute and persist the validated BAL before `block` is moved into storage.
@@ -8507,6 +8847,9 @@ impl Blockchain {
             commit_depth,
             Some(parent_state_root),
         );
+        if result.is_err() {
+            rollback_v2_and_restore_prev()?;
+        }
         // Only a block whose state root checked out moves the flat state cache.
         if result.is_ok()
             && let Some(changes) = flat_state_changes
@@ -24528,7 +24871,7 @@ mod fcu_pool_maintenance_tests {
         };
 
         // First push two updates for the SAME prefix: only 1 distinct prefix -> no batch mark.
-        let mut shard = ShardState::new_with_handoff(0, trie_ctx.clone(), None, false, true);
+        let mut shard = ShardState::new_with_handoff(0, trie_ctx, None, false, true);
         shard
             .inbox_carryover
             .push_back(WorkerRequest::ProcessAccount {
@@ -24870,7 +25213,6 @@ mod fcu_pool_maintenance_tests {
 
         let h1 = coord
             .try_dispatch(41)
-            .ok()
             .expect("first job dispatches before restore failure");
         assert_eq!(h1.join(), Some(42));
 

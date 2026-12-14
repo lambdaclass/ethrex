@@ -6394,17 +6394,15 @@ pub(crate) fn timed_store_read<T>(read: impl FnOnce() -> T) -> T {
             position,
             slow_reads,
             posted,
-        }) => {
-            if cold && !posted.get() {
-                let n = slow_reads.get().saturating_add(1);
-                slow_reads.set(n);
-                if n == READ_AHEAD_AFTER_COLD_READS {
-                    posted.set(true);
-                    read_ahead.post_wave1(*position);
-                }
+        }) if cold && !posted.get() => {
+            let n = slow_reads.get().saturating_add(1);
+            slow_reads.set(n);
+            if n == READ_AHEAD_AFTER_COLD_READS {
+                posted.set(true);
+                read_ahead.post_wave1(*position);
             }
         }
-        None => {}
+        Some(ReadAheadWatcher::Wave1 { .. }) | None => {}
     });
     value
 }
@@ -22400,7 +22398,7 @@ mod reuse_tests {
         assert!(!w.prewarm_env_compatible(&hdr, blob_fee, &tx(4), Some(Fork::Osaka)));
 
         // Sibling parent_hash fails both `prewarm_env_compatible` and `holds`.
-        let mut sibling = hdr.clone();
+        let mut sibling = hdr;
         sibling.parent_hash = H256::repeat_byte(0x22);
         assert!(!w.prewarm_env_compatible(&sibling, blob_fee, &tx(4), Some(Fork::Prague)));
         assert!(!w.holds(&db(), &tx(4), &sibling, blob_fee, true).unwrap());
@@ -23248,7 +23246,7 @@ mod reuse_tests {
                 ..Default::default()
             },
             BlockBody {
-                transactions: vec![tx.clone()],
+                transactions: vec![tx],
                 ommers: Vec::new(),
                 withdrawals: Some(vec![Withdrawal {
                     index: 0,
@@ -24350,7 +24348,7 @@ mod reuse_tests {
                 let w = cap_predep.expect(
                     "Cancun+ EIP-6780 non-deleting SELFDESTRUCT of pre-existing contract should capture",
                 );
-                let mut replay_predep_db = GeneralizedDatabase::new(store.clone());
+                let mut replay_predep_db = GeneralizedDatabase::new(store);
                 assert!(
                     w.holds(&replay_predep_db, &tx_predep, &hdr, blob_fee, true)
                         .unwrap()
@@ -28971,7 +28969,7 @@ mod read_ahead_retry_tests {
             wait_for_chain: false,
             hold_suffix_until_batched: false,
         });
-        let cache: Arc<dyn Database> = Arc::new(CachingDatabase::new(store.clone(), false));
+        let cache: Arc<dyn Database> = Arc::new(CachingDatabase::new(store, false));
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(4)
             .build()

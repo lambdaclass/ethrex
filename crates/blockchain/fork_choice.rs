@@ -292,12 +292,37 @@ async fn apply_fork_choice_with_hook(
         || new_canonical_blocks
             .iter()
             .any(|&(_, h)| store.is_block_stashed_accepted(h));
-    let state_and_blocks_ready = if any_stashed {
-        false
-    } else if require_extendable_link {
-        store.can_extend_state_root(link_header.state_root)?
-    } else {
-        store.has_state_root_memoized(link_header.state_root)?
+    // On Format v2 inline-Merkle, serialize reconciliation and exact-block reachability checks
+    // against concurrent execution/restoration under `v2_branch_lock`.
+    let state_and_blocks_ready = {
+        let _v2_branch_guard = store.lock_v2_branch_mutation()?;
+        if !any_stashed
+            && store.is_inline_merkle_v2()
+            && let Some(blockchain) = before_commit
+            && !store.inline_merkle_v2_can_extend_block(head.number, head_hash, head.state_root)
+            && store.is_block_validated(head.number, head_hash, head.state_root)?
+            && let Err(err) = blockchain.reconcile_v2_state_to_block(&head)
+        {
+            warn!(
+                head_block = %head_hash,
+                head_number = head.number,
+                error = %err,
+                "Failed to reconcile EthrexDB v2 branch to forkchoice target head"
+            );
+        }
+        if any_stashed {
+            false
+        } else if store.is_inline_merkle_v2() {
+            if require_extendable_link {
+                store.inline_merkle_v2_can_extend_block(head.number, head_hash, head.state_root)
+            } else {
+                store.inline_merkle_v2_has_block(head.number, head_hash, head.state_root)
+            }
+        } else if require_extendable_link {
+            store.can_extend_state_root(link_header.state_root)?
+        } else {
+            store.has_state_root_memoized(link_header.state_root)?
+        }
     };
     if !state_and_blocks_ready {
         warn!(
@@ -703,7 +728,7 @@ async fn reorg_apply_deep(
         {
             match store.get_canonical_block_hash_sync(pivot_number)? {
                 Some(pivot_hash) => match store.get_block_header_by_hash(pivot_hash)? {
-                    Some(pivot_header) => store.can_extend_state_root(pivot_header.state_root)?,
+                    Some(pivot_header) => store.can_extend_block_state(&pivot_header)?,
                     None => false,
                 },
                 None => false,

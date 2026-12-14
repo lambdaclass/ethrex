@@ -1881,7 +1881,7 @@ pub(crate) const FLUSHED_UPTO_KEY: &[u8] = b"bodies_flushed_upto";
 /// treat an unexecuted stashed block as validated.
 const STASHED_ACCEPTED_PREFIX: &[u8] = b"stashed_accepted:";
 
-fn stashed_accepted_key(block_hash: BlockHash) -> [u8; 49] {
+pub(crate) fn stashed_accepted_key(block_hash: BlockHash) -> [u8; 49] {
     let mut key = [0u8; 49];
     key[..17].copy_from_slice(STASHED_ACCEPTED_PREFIX);
     key[17..].copy_from_slice(block_hash.as_bytes());
@@ -2655,6 +2655,53 @@ type StashedAcceptedBlocks = Arc<
 >;
 
 const MAX_STASHED_TRACKED: usize = 16_384;
+const MAX_V2_VALIDATED_TRACKED: usize = 4_096;
+
+/// Bounded validated-block registry for Format v2 inline-Merkle blocks, keyed by full
+/// `(block_number, block_hash, state_root)` identity so Engine API validation checks work
+/// independently of legacy `TrieLayerCache`.
+#[derive(Debug, Default)]
+struct V2ValidatedBlocks {
+    by_identity: SeededHashSet<(BlockNumber, BlockHash, H256)>,
+    by_hash: SeededHashMap<BlockHash, usize>,
+    order: std::collections::VecDeque<(BlockNumber, BlockHash, H256)>,
+}
+
+impl V2ValidatedBlocks {
+    fn record(&mut self, block_number: BlockNumber, block_hash: BlockHash, state_root: H256) {
+        let key = (block_number, block_hash, state_root);
+        if self.by_identity.insert(key) {
+            *self.by_hash.entry(block_hash).or_insert(0) += 1;
+            self.order.push_back(key);
+            while self.order.len() > MAX_V2_VALIDATED_TRACKED {
+                if let Some(evicted) = self.order.pop_front()
+                    && self.by_identity.remove(&evicted)
+                    && let Some(cnt) = self.by_hash.get_mut(&evicted.1)
+                {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        self.by_hash.remove(&evicted.1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn contains(&self, block_number: BlockNumber, block_hash: BlockHash, state_root: H256) -> bool {
+        self.by_identity
+            .contains(&(block_number, block_hash, state_root))
+    }
+
+    fn contains_hash(&self, block_hash: BlockHash) -> bool {
+        self.by_hash.contains_key(&block_hash)
+    }
+
+    fn clear(&mut self) {
+        self.by_identity.clear();
+        self.by_hash.clear();
+        self.order.clear();
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -2735,6 +2782,14 @@ pub struct Store {
     /// Block hashes stashed via the Engine API `ACCEPTED` path without execution (with FIFO
     /// eviction order). Cleared once the block is executed and persisted via `apply_trie_phase1`.
     stashed_accepted_blocks: StashedAcceptedBlocks,
+    /// Explicit validated-block bookkeeping for Format v2 inline-Merkle blocks (keyed by full
+    /// `(block_number, block_hash, state_root)` identity with bounded FIFO eviction), independent
+    /// of legacy `TrieLayerCache`.
+    v2_validated_blocks: Arc<RwLock<V2ValidatedBlocks>>,
+    /// Serializes Format v2 inline-Merkle branch mutations (reconciliation, execution/commit,
+    /// rollback, and failure restoration) so concurrent writers can never interleave between
+    /// ownership checks and restoration.
+    v2_branch_lock: Arc<Mutex<()>>,
 
     /// Cache for account bytecodes, keyed by the bytecode hash.
     /// Note that we don't remove entries on account code changes, since
@@ -4052,21 +4107,18 @@ impl Store {
 
         let mut decoded: Option<Result<Code, StoreError>> = None;
         if let Some(raw_res) = self.backend.get_raw_code_typed(&code_hash.0) {
-            match raw_res.map_err(|e| (e, true))? {
-                Some(raw_bytes) => {
-                    let rebuilt = Code::from_bytecode(raw_bytes, &ethrex_crypto::NativeCrypto);
-                    if rebuilt.hash != code_hash {
-                        return Err((
-                            StoreError::Custom(format!(
-                                "speculative code hash mismatch: expected {code_hash:#x}, got {:#x}",
-                                rebuilt.hash
-                            )),
-                            true,
-                        ));
-                    }
-                    decoded = Some(Ok(rebuilt));
+            if let Some(raw_bytes) = raw_res.map_err(|e| (e, true))? {
+                let rebuilt = Code::from_bytecode(raw_bytes, &ethrex_crypto::NativeCrypto);
+                if rebuilt.hash != code_hash {
+                    return Err((
+                        StoreError::Custom(format!(
+                            "speculative code hash mismatch: expected {code_hash:#x}, got {:#x}",
+                            rebuilt.hash
+                        )),
+                        true,
+                    ));
                 }
-                None => {}
+                decoded = Some(Ok(rebuilt));
             }
         } else {
             self.backend
@@ -5944,6 +5996,7 @@ impl Store {
     }
 
     /// Commit flat `AccountUpdate`s directly to Format v2 Unified Inline-Merkle storage.
+    #[allow(clippy::too_many_arguments)]
     pub fn commit_flat_v2_block(
         &self,
         parent_block_number: u64,
@@ -5951,6 +6004,7 @@ impl Store {
         parent_state_root: H256,
         block_number: u64,
         block_hash: H256,
+        expected_generation: Option<u64>,
         updates: &[AccountUpdate],
     ) -> Result<V2CommitOutput, StoreError> {
         self.backend.commit_flat_v2_block(
@@ -5959,6 +6013,7 @@ impl Store {
             parent_state_root,
             block_number,
             block_hash,
+            expected_generation,
             updates,
         )
     }
@@ -5972,6 +6027,7 @@ impl Store {
         parent_state_root: H256,
         block_number: u64,
         block_hash: H256,
+        expected_generation: Option<u64>,
     ) -> Result<Box<dyn InlineMerkleV2Session + '_>, StoreError> {
         self.backend.begin_inline_merkle_v2_session(
             parent_block_number,
@@ -5979,7 +6035,102 @@ impl Store {
             parent_state_root,
             block_number,
             block_hash,
+            expected_generation,
         )
+    }
+
+    /// Current head `(block_number, block_hash, state_root)` of this Format v2 inline-Merkle backend.
+    pub fn inline_merkle_v2_head_block(&self) -> Option<(u64, H256, H256)> {
+        self.backend.inline_merkle_v2_head_block()
+    }
+
+    /// Monotonic generation counter bumped on every Format v2 bulk activation.
+    pub fn inline_merkle_v2_generation(&self) -> u64 {
+        self.backend.inline_merkle_v2_generation()
+    }
+
+    /// Returns `true` iff the exact block `(block_number, block_hash, state_root)` is currently
+    /// readable in Format v2 inline-Merkle storage (immune to equal-state-root sibling collisions).
+    pub fn inline_merkle_v2_has_block(
+        &self,
+        block_number: u64,
+        block_hash: H256,
+        state_root: H256,
+    ) -> bool {
+        self.backend
+            .inline_merkle_v2_has_block(block_number, block_hash, state_root)
+    }
+
+    /// Returns `true` iff the exact block `(block_number, block_hash, state_root)` is the active
+    /// head or an unsealed ancestor that can be extended immediately in Format v2 storage.
+    pub fn inline_merkle_v2_can_extend_block(
+        &self,
+        block_number: u64,
+        block_hash: H256,
+        state_root: H256,
+    ) -> bool {
+        self.backend
+            .inline_merkle_v2_can_extend_block(block_number, block_hash, state_root)
+    }
+
+    /// Configured unsealed rollback window (in blocks) for Format v2 inline-Merkle storage.
+    pub fn inline_merkle_v2_rollback_window(&self) -> usize {
+        self.backend.inline_merkle_v2_rollback_window()
+    }
+
+    /// Configured FCU durable checkpoint lag (in blocks) behind `min(head, flushed_upto)`,
+    /// strictly bounded below `inline_merkle_v2_rollback_window` so FCU always advances durable
+    /// checkpoints before speculative execution can exhaust the rollback window.
+    pub fn inline_merkle_v2_fcu_checkpoint_lag(&self) -> u64 {
+        let max_fcu_lag = self.inline_merkle_v2_rollback_window().saturating_sub(1) as u64;
+        std::env::var("ETHREXDB_FCU_CHECKPOINT_LAG")
+            .or_else(|_| std::env::var("ETHREXDB_CHECKPOINT_LAG"))
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(16)
+            .min(max_fcu_lag)
+    }
+
+    /// Acquire the exclusive Format v2 branch-mutation lock when running on inline-Merkle v2
+    /// storage (returns `Ok(None)` on legacy backends). Serializes branch reconciliation,
+    /// execution/commit, rollback, and failure restoration across concurrent writers.
+    pub fn lock_v2_branch_mutation(
+        &self,
+    ) -> Result<Option<std::sync::MutexGuard<'_, ()>>, StoreError> {
+        if !self.backend.is_inline_merkle_v2() {
+            return Ok(None);
+        }
+        self.v2_branch_lock
+            .lock()
+            .map(Some)
+            .map_err(|_| StoreError::LockError)
+    }
+
+    /// Returns `true` iff the post-state for `header` is present locally. On Format v2
+    /// inline-Merkle storage this enforces exact `(number, hash, state_root)` identity so
+    /// equal-state-root siblings can never alias each other.
+    pub fn has_block_state(&self, header: &BlockHeader) -> Result<bool, StoreError> {
+        if self.backend.is_inline_merkle_v2() {
+            return Ok(self.inline_merkle_v2_has_block(
+                header.number,
+                header.hash(),
+                header.state_root,
+            ));
+        }
+        self.has_state_root(header.state_root)
+    }
+
+    /// Returns `true` iff the post-state for `header` can be extended immediately. On Format v2
+    /// inline-Merkle storage this enforces exact `(number, hash, state_root)` identity.
+    pub fn can_extend_block_state(&self, header: &BlockHeader) -> Result<bool, StoreError> {
+        if self.backend.is_inline_merkle_v2() {
+            return Ok(self.inline_merkle_v2_can_extend_block(
+                header.number,
+                header.hash(),
+                header.state_root,
+            ));
+        }
+        self.can_extend_state_root(header.state_root)
     }
 
     /// Independently recompute and verify the durable Format v2 inline-Merkle state root.
@@ -5999,6 +6150,82 @@ impl Store {
             .rollback_inline_merkle_v2_if_head(block_number, block_hash, state_root)
     }
 
+    /// Roll back the Format v2 active head to an ancestor `(block_number, block_hash, state_root)`
+    /// inside the unsealed reorg window.
+    pub fn rollback_inline_merkle_v2_to_block(
+        &self,
+        block_number: u64,
+        block_hash: H256,
+        state_root: H256,
+    ) -> Result<(), StoreError> {
+        self.backend
+            .rollback_inline_merkle_v2_to_block(block_number, block_hash, state_root)
+    }
+
+    /// Returns `true` iff `header` is a validated block whose ancestor chain reaches an
+    /// extendable root inside EthrexDB's unsealed reorg window (allowing transparent replay
+    /// if a prior speculative competing fork moved EthrexDB onto a sibling branch).
+    pub fn can_reconcile_inline_merkle_v2_block(
+        &self,
+        header: &BlockHeader,
+    ) -> Result<bool, StoreError> {
+        if !self.backend.is_inline_merkle_v2() {
+            return Ok(false);
+        }
+        let header_hash = header.hash();
+        if self.backend.inline_merkle_v2_can_extend_block(
+            header.number,
+            header_hash,
+            header.state_root,
+        ) {
+            return Ok(true);
+        }
+        let mut cursor = header.clone();
+        for _ in 0..256 {
+            let hash = cursor.hash();
+            if !self.is_block_validated(cursor.number, hash, cursor.state_root)? {
+                return Ok(false);
+            }
+            if cursor.number == 0 {
+                return Ok(false);
+            }
+            let Some(parent) = self.get_block_header_by_hash(cursor.parent_hash)? else {
+                return Ok(false);
+            };
+            if self.backend.inline_merkle_v2_can_extend_block(
+                parent.number,
+                cursor.parent_hash,
+                parent.state_root,
+            ) {
+                return Ok(true);
+            }
+            cursor = parent;
+        }
+        Ok(false)
+    }
+
+    /// Advance Format v2 durable checkpoint through a validated, durable canonical `block_hash`.
+    pub fn checkpoint_inline_merkle_v2_through(&self, block_hash: H256) -> Result<(), StoreError> {
+        self.backend.checkpoint_inline_merkle_v2_through(block_hash)
+    }
+
+    /// Flush attached `CodeSlab` durably to disk.
+    pub fn flush_code_slab(&self) -> Result<(), StoreError> {
+        self.backend.flush_code_slab()
+    }
+
+    /// Fast existence check for an account bytecode by `code_hash` (checks `CodeSlab` in O(1)
+    /// when enabled, otherwise checks code cache and RocksDB).
+    pub fn has_account_code(&self, code_hash: H256) -> Result<bool, StoreError> {
+        if code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH {
+            return Ok(true);
+        }
+        if let Some(present) = self.backend.contains_raw_code_typed(&code_hash.0) {
+            return Ok(present);
+        }
+        Ok(self.get_account_code(code_hash)?.is_some())
+    }
+
     /// Atomically bulk-load a sorted flat state at `(block_number, block_hash)` into an
     /// inline-Merkle v2 backend via staging, verification, fsync, atomic rename, and hot-swap.
     pub fn bulk_load_inline_merkle_v2(
@@ -6011,14 +6238,56 @@ impl Store {
         slot_opener: &dyn FlatStateSlotOpener,
     ) -> Result<H256, StoreError> {
         let _gen_guard = FkvTableGenGuard::enter(&self.fkv_table_gen);
-        self.backend.bulk_load_inline_merkle_v2(
+        let root = self.backend.bulk_load_inline_merkle_v2(
             block_number,
             block_hash,
             expected_state_root,
             verify_merkle_after_load,
             accounts,
             slot_opener,
-        )
+        )?;
+        if let Ok(mut guard) = self.v2_validated_blocks.write() {
+            guard.clear();
+        }
+        Ok(root)
+    }
+
+    /// Like [`Self::bulk_load_inline_merkle_v2`], but retains the durable pivot-installation
+    /// manifest and previous generation backup until [`Self::complete_pivot_installation`] runs.
+    pub fn bulk_load_inline_merkle_v2_staged_pivot(
+        &self,
+        block_number: u64,
+        block_hash: H256,
+        expected_state_root: Option<H256>,
+        verify_merkle_after_load: bool,
+        accounts: BulkAccountIter<'_>,
+        slot_opener: &dyn FlatStateSlotOpener,
+    ) -> Result<H256, StoreError> {
+        let _gen_guard = FkvTableGenGuard::enter(&self.fkv_table_gen);
+        let root = self.backend.bulk_load_inline_merkle_v2_staged_pivot(
+            block_number,
+            block_hash,
+            expected_state_root,
+            verify_merkle_after_load,
+            accounts,
+            slot_opener,
+        )?;
+        if let Ok(mut guard) = self.v2_validated_blocks.write() {
+            guard.clear();
+        }
+        Ok(root)
+    }
+
+    /// Mark an active pivot installation complete after RocksDB canonical metadata and
+    /// `flushed_upto` are durable, cleaning up the pivot manifest and `.prev` backup.
+    pub fn complete_pivot_installation(
+        &self,
+        block_number: u64,
+        block_hash: H256,
+        state_root: H256,
+    ) -> Result<(), StoreError> {
+        self.backend
+            .complete_pivot_installation(block_number, block_hash, state_root)
     }
 
     /// Visit every durable flat account in an inline-Merkle v2 backend.
@@ -6605,6 +6874,8 @@ impl Store {
                 std::collections::VecDeque::new(),
                 false,
             ))),
+            v2_validated_blocks: Arc::new(RwLock::new(V2ValidatedBlocks::default())),
+            v2_branch_lock: Arc::new(Mutex::new(())),
             account_code_cache: Arc::new(ShardedCodeCache::new(CODE_CACHE_MAX_SIZE)),
             flat_state_cache_budget: FlatStateCacheBudget::default(),
             code_metadata_cache: Arc::new(ShardedCodeMetadataCache::default()),
@@ -6676,6 +6947,7 @@ impl Store {
         let persist_trie_cache = store.trie_cache.clone();
         let persist_trie_commits = store.trie_commits.clone();
         let persist_pending_roots = store.pending_trie_roots.clone();
+        let persist_v2_validated = store.v2_validated_blocks.clone();
         let persist_stashed_accepted = store.stashed_accepted_blocks.clone();
         let persist_fkv_ctl = store.flatkeyvalue_control_tx.clone();
         let persist_last_fkv = store.last_computed_flatkeyvalue.clone();
@@ -6718,8 +6990,33 @@ impl Store {
                         // `commit_flat_v2_block`, so skip trie diff-layer construction & flush!
                         let is_v2 = persist_backend.is_inline_merkle_v2();
                         let needs_durable_stash_clear = if is_v2 {
+                            // Record explicit validated-block identity and clear any in-memory
+                            // ACCEPTED stash BEFORE releasing `persist_pending_roots` so chained
+                            // `newPayload(B1) -> newPayload(B2)` before forkchoice sees B1 as
+                            // validated immediately.
+                            if let Ok(mut validated) = persist_v2_validated.write() {
+                                validated.record(
+                                    bp.block_number,
+                                    bp.block_hash,
+                                    bp.child_state_root,
+                                );
+                            }
+                            let needs_clear = if let Ok(mut stashed) =
+                                persist_stashed_accepted.write()
+                            {
+                                let (set, order, overflowed) = &mut *stashed;
+                                let removed = set.remove(&bp.block_hash);
+                                if removed
+                                    && order.len() > set.len().saturating_mul(2).saturating_add(256)
+                                {
+                                    order.retain(|h| set.contains(h));
+                                }
+                                removed || *overflowed
+                            } else {
+                                true
+                            };
                             persist_pending_roots.clear(bp.child_state_root);
-                            false
+                            needs_clear
                         } else {
                             match apply_trie_phase1(
                                 persist_backend.as_ref(),
@@ -7035,6 +7332,34 @@ impl Store {
         let Some(state_trie) = self.state_trie(block_hash)? else {
             return Ok(None);
         };
+        let Some(encoded_state) = state_trie.get(account_hash.as_bytes())? else {
+            return Ok(None);
+        };
+        let account_state = AccountState::decode(&encoded_state)?;
+        Ok(Some(account_state))
+    }
+
+    /// Look up an account by its pre-hashed key directly against `state_root` without requiring
+    /// a block header to exist in this store (used by snap/1 scratch trie storage recovery).
+    pub fn get_account_state_by_root_and_acc_hash(
+        &self,
+        state_root: H256,
+        account_hash: H256,
+    ) -> Result<Option<AccountState>, StoreError> {
+        if state_root == EMPTY_TRIE_HASH {
+            return Ok(None);
+        }
+        if self.backend.is_inline_merkle_v2() {
+            if !self.backend.inline_merkle_v2_has_root(state_root) {
+                return Ok(None);
+            }
+            let view = self.backend.begin_snapshot_read_at_state_root(state_root)?;
+            return view
+                .get_flat_account_typed(account_hash.as_fixed_bytes())
+                .transpose()
+                .map(Option::flatten);
+        }
+        let state_trie = self.open_state_trie(state_root)?;
         let Some(encoded_state) = state_trie.get(account_hash.as_bytes())? else {
             return Ok(None);
         };
@@ -8003,6 +8328,18 @@ impl Store {
         address: Address,
         storage_key: H256,
     ) -> Result<Option<U256>, StoreError> {
+        if self.backend.is_inline_merkle_v2() {
+            if state_root == EMPTY_TRIE_HASH {
+                return Ok(None);
+            }
+            let view = self.backend.begin_snapshot_read_at_state_root(state_root)?;
+            let hashed_address = hash_address_fixed(&address);
+            let hashed_key = hash_key_fixed(&storage_key);
+            return view
+                .get_flat_storage_typed(hashed_address.as_fixed_bytes(), &hashed_key)
+                .transpose()
+                .map(Option::flatten);
+        }
         // Bind a snapshot-consistent read context under `fkv_table_gen` so flat-KV reads can
         // never observe a concurrent flat-table clear; fall back to trie-only when unreachable.
         if let Ok(ctx) = self.open_trie_read_context(state_root) {
@@ -8281,6 +8618,85 @@ impl Store {
     ///
     /// An update that would write nothing new (see [`Self::forkchoice_update_is_noop`])
     /// skips the write, only signalling the sync status as every update does.
+    /// Best-effort durable checkpoint advancement for Format v2 inline-Merkle storage behind
+    /// RocksDB's durable canonical head (`min(head_number, flushed_upto) - lag`). Never fails an
+    /// already-committed FCU: a transient checkpoint error is logged and retried on the next FCU
+    /// (including noop FCU retries) or explicit `flush_all_cfs()`.
+    async fn maybe_checkpoint_inline_merkle_v2(&self, head_number: BlockNumber) {
+        if !self.backend.is_inline_merkle_v2() {
+            return;
+        }
+        let durable_num = match self.read_flushed_upto_opt() {
+            Ok(Some(flushed)) => head_number.min(flushed),
+            Ok(None) => head_number,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    head_number,
+                    "Failed to read flushed_upto for EthrexDB v2 checkpoint; skipping"
+                );
+                return;
+            }
+        };
+        let lag = self.inline_merkle_v2_fcu_checkpoint_lag();
+        let Some(ckpt_num) = durable_num.checked_sub(lag) else {
+            return;
+        };
+        let ckpt_hash = match self.get_canonical_block_hash_sync(ckpt_num) {
+            Ok(Some(hash)) => hash,
+            Ok(None) => return,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    ckpt_num,
+                    "Failed to read canonical hash for EthrexDB v2 checkpoint; skipping"
+                );
+                return;
+            }
+        };
+        let store = self.clone();
+        match tokio::task::spawn_blocking(move || -> Result<(), StoreError> {
+            // Drain pending async persist work and flush the write buffer (including any buffered
+            // bytecodes for replacement siblings) BEFORE checking exact-block presence and
+            // advancing EthrexDB's durable checkpoint.
+            store.drain_persist_worker_sync()?;
+            if store.get_canonical_block_hash_sync(ckpt_num)? != Some(ckpt_hash) {
+                return Ok(());
+            }
+            let view = store.backend.begin_read()?;
+            let header_key = ckpt_hash.encode_to_vec();
+            if view.get(HEADERS, &header_key)?.is_none()
+                || view
+                    .get(MISC_VALUES, &stashed_accepted_key(ckpt_hash))?
+                    .is_some()
+            {
+                return Ok(());
+            }
+            drop(view);
+            store.backend.checkpoint_inline_merkle_v2_through(ckpt_hash)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                warn!(
+                    error = %err,
+                    ckpt_num,
+                    ckpt_hash = %ckpt_hash,
+                    "Failed to advance EthrexDB durable checkpoint after FCU; will retry on next FCU or flush"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    ckpt_num,
+                    ckpt_hash = %ckpt_hash,
+                    "EthrexDB durable checkpoint task panicked after FCU"
+                );
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn forkchoice_update_locked_with_head(
         &self,
@@ -8303,6 +8719,7 @@ impl Store {
             )
         {
             self.notify_sync_status_changed();
+            self.maybe_checkpoint_inline_merkle_v2(head_number).await;
             return Ok(());
         }
         // Updates first the latest_block_header to avoid nonce inconsistencies #3927.
@@ -8334,6 +8751,8 @@ impl Store {
         self.canonical
             .set_committed_head(head_number, head_hash, epoch);
         self.notify_sync_status_changed();
+
+        self.maybe_checkpoint_inline_merkle_v2(head_number).await;
 
         // Refresh the canonical safe-commit root now that the canonical tables reflect the new
         // head. `None` (chain shorter than the threshold, e.g. genesis init at head 0) leaves the
@@ -8504,6 +8923,17 @@ impl Store {
         state_root: H256,
         address: Address,
     ) -> Result<Option<AccountState>, StoreError> {
+        if self.backend.is_inline_merkle_v2() {
+            if state_root == EMPTY_TRIE_HASH {
+                return Ok(None);
+            }
+            let view = self.backend.begin_snapshot_read_at_state_root(state_root)?;
+            let hashed_address = hash_address_fixed(&address);
+            return view
+                .get_flat_account_typed(hashed_address.as_fixed_bytes())
+                .transpose()
+                .map(Option::flatten);
+        }
         // Zero-allocation direct FlatKeyValue fast path when FKV generation is complete,
         // no table clear/invalidation overlaps (`fkv_table_gen` seqlock), and no deep-reorg
         // overlay serves `state_root`.
@@ -10983,6 +11413,26 @@ impl Store {
                 live_reads_safe: false,
             });
         }
+        if self.backend.is_inline_merkle_v2() {
+            let read_view = self.backend.begin_snapshot_read_at_state_root(state_root)?;
+            let cache = self
+                .trie_cache
+                .read()
+                .map_err(|_| StoreError::LockError)?
+                .clone();
+            let pinned_root = cache.pin_root(state_root);
+            return Ok(TrieReadContext {
+                store: self.clone(),
+                state_root,
+                read_view,
+                cache,
+                pinned_root,
+                last_written: vec![0xff; 64],
+                storage_flat_trusted: true,
+                commit_generation: 0,
+                live_reads_safe: false,
+            });
+        }
         let FlatReadView {
             last_written,
             fkv_complete: _,
@@ -11453,7 +11903,7 @@ impl Store {
                     storage_flat_trusted: true,
                     fkv_table_gen: self.fkv_table_gen.load(Ordering::Acquire),
                     commit_generation: 0,
-                    live_reads_safe: true,
+                    live_reads_safe: false,
                     state_trie,
                     reads: None,
                 })));
@@ -11668,6 +12118,11 @@ impl Store {
                 .trie_cache
                 .read()
                 .is_ok_and(|t| t.has_validated_block(block_hash))
+            || (self.backend.is_inline_merkle_v2()
+                && self
+                    .v2_validated_blocks
+                    .read()
+                    .is_ok_and(|v| v.contains_hash(block_hash)))
         {
             return false;
         }
@@ -11721,7 +12176,12 @@ impl Store {
                 || store
                     .trie_cache
                     .read()
-                    .is_ok_and(|t| t.has_validated_block(block_hash));
+                    .is_ok_and(|t| t.has_validated_block(block_hash))
+                || (store.backend.is_inline_merkle_v2()
+                    && store
+                        .v2_validated_blocks
+                        .read()
+                        .is_ok_and(|v| v.contains_hash(block_hash)));
             let mut tx = store.backend.begin_write()?;
             write_block_data(
                 tx.as_mut(),
@@ -11775,6 +12235,11 @@ impl Store {
                 .trie_cache
                 .read()
                 .is_ok_and(|t| t.has_validated_block(block_hash))
+            || (self.backend.is_inline_merkle_v2()
+                && self
+                    .v2_validated_blocks
+                    .read()
+                    .is_ok_and(|v| v.contains_hash(block_hash)))
         {
             return false;
         }
@@ -11821,6 +12286,14 @@ impl Store {
         if self.is_block_stashed_accepted(block_hash) {
             return Ok(false);
         }
+        if self.backend.is_inline_merkle_v2() {
+            self.wait_for_pending_trie_root(state_root)?;
+            return Ok(self
+                .v2_validated_blocks
+                .read()
+                .map_err(|_| StoreError::LockError)?
+                .contains(block_number, block_hash, state_root));
+        }
         self.is_block_state_in_layer_cache(state_root, block_hash)
     }
 
@@ -11838,6 +12311,24 @@ impl Store {
         }
         if self.is_block_stashed_accepted_async(block_hash).await? {
             return Ok(false);
+        }
+        if self.backend.is_inline_merkle_v2() {
+            if self.pending_trie_roots.count.load(Ordering::Acquire) == 0
+                && let Ok(validated) = self.v2_validated_blocks.try_read()
+            {
+                return Ok(validated.contains(block_number, block_hash, state_root));
+            }
+            let store = self.clone();
+            return tokio::task::spawn_blocking(move || {
+                store.wait_for_pending_trie_root(state_root)?;
+                Ok(store
+                    .v2_validated_blocks
+                    .read()
+                    .map_err(|_| StoreError::LockError)?
+                    .contains(block_number, block_hash, state_root))
+            })
+            .await
+            .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?;
         }
         // Non-blocking fast path: observing `count == 0` with `Acquire` synchronizes-with every
         // prior `pending_trie_roots.clear()` (`Release`, after `*trie_cache.write()`), so a
@@ -12137,8 +12628,37 @@ impl Store {
             .map_err(|_| StoreError::Custom("FlatKeyValue thread disconnected.".to_string()))
     }
 
+    fn drain_persist_worker_sync(&self) -> Result<(), StoreError> {
+        let (ack_tx, ack_rx) = sync_channel::<Result<(), StoreError>>(1);
+        let sent = {
+            let guard = self.persist_tx.lock().map_err(|_| StoreError::LockError)?;
+            if let Some(tx) = guard.as_ref() {
+                tx.send(PersistMessage::Ping(ack_tx)).map_err(|e| {
+                    StoreError::Custom(format!("drain_persist_worker_sync send: {e}"))
+                })?;
+                true
+            } else {
+                false
+            }
+        };
+        if sent {
+            ack_rx.recv().map_err(|e| {
+                StoreError::Custom(format!("drain_persist_worker_sync recv: {e}"))
+            })??;
+        }
+        flush_block_data(
+            self.backend.as_ref(),
+            &self.block_data_buffer,
+            &self.recent_headers,
+        )?;
+        Ok(())
+    }
+
     /// Flushes all column families' memtables to SST files without compacting them.
     pub fn flush_all_cfs(&self) -> Result<(), StoreError> {
+        if self.backend.is_inline_merkle_v2() {
+            self.drain_persist_worker_sync()?;
+        }
         self.backend.flush()
     }
 
@@ -12178,6 +12698,9 @@ impl Store {
     }
 
     pub fn create_checkpoint(&self, path: impl AsRef<Path>) -> Result<(), StoreError> {
+        if self.backend.is_inline_merkle_v2() {
+            self.drain_persist_worker_sync()?;
+        }
         self.backend.create_checkpoint(path.as_ref())?;
         init_metadata_file(path.as_ref())?;
         Ok(())
@@ -12389,6 +12912,62 @@ impl Store {
             }
         } else {
             self.wait_for_pending_trie_root(state_root)?;
+        }
+        // On Format v2 inline-Merkle (`EthrexDB`), bind directly to an exact-root MVCC snapshot
+        // (`At::StateRoot(state_root)`) rather than `At::Head` + legacy `ACCOUNT_TRIE_NODES`
+        // reachability so retained historical roots are served accurately without head leakage.
+        if self.backend.is_inline_merkle_v2() {
+            if should_stop.is_some_and(|f| f()) {
+                return Ok(BindFlatReadsOutcome::Cancelled);
+            }
+            let trie_cache = if non_blocking {
+                match self.trie_cache.try_read() {
+                    Ok(guard) => guard.clone(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        return Ok(BindFlatReadsOutcome::Contended);
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        return Err(StoreError::LockError);
+                    }
+                }
+            } else {
+                self.trie_cache
+                    .read()
+                    .map_err(|_| StoreError::LockError)?
+                    .clone()
+            };
+            let marker = if non_blocking {
+                let Some(marker) = self.trie_commits.try_marker() else {
+                    return Ok(BindFlatReadsOutcome::Contended);
+                };
+                marker
+            } else {
+                self.trie_commits.marker()
+            };
+            return match self.backend.begin_snapshot_read_at_state_root(state_root) {
+                Ok(snap) => {
+                    let disk = wrap_read_view(snap, view_mode);
+                    Ok(BindFlatReadsOutcome::Ready(FlatReadView {
+                        last_written: Vec::new(),
+                        fkv_complete: true,
+                        storage_flat_trusted: true,
+                        fkv_table_gen: self.fkv_table_gen.load(Ordering::SeqCst),
+                        trie_cache,
+                        disk,
+                        commit_generation: marker.generation,
+                        reaches_disk_root: true,
+                        disk_root: state_root,
+                    }))
+                }
+                Err(_) => match unreachable {
+                    UnreachableState::Reject => Err(StoreError::Custom(format!(
+                        "cannot read state {state_root:#x}: state root is not retained in ethrexdb"
+                    ))),
+                    UnreachableState::Skip | UnreachableState::TrieOnly => {
+                        Ok(BindFlatReadsOutcome::Unavailable)
+                    }
+                },
+            };
         }
         let mut attempts = 0u32;
         loop {
@@ -13501,6 +14080,25 @@ impl TrieReadContext {
     /// The state root this context reads.
     pub fn state_root(&self) -> H256 {
         self.state_root
+    }
+
+    /// Read an account state directly from this context's pinned exact-root snapshot without
+    /// consulting the active head.
+    pub fn get_flat_account_typed(
+        &self,
+        address: Address,
+    ) -> Result<Option<AccountState>, StoreError> {
+        if self.state_root == EMPTY_TRIE_HASH {
+            return Ok(None);
+        }
+        let hashed = hash_address_fixed(&address);
+        if let Some(res) = self.read_view.get_flat_account_typed(&hashed.0) {
+            return res;
+        }
+        let Some(rlp) = self.open_state_trie()?.get(hashed.as_bytes())? else {
+            return Ok(None);
+        };
+        Ok(Some(AccountState::decode(&rlp)?))
     }
 
     pub fn iter_accounts_from(
@@ -16998,7 +17596,7 @@ fn commit_to_disk_with_fkv_trust(
         let (top, detail) = {
             let prev_root = disk_state_root(read_view.as_ref()).unwrap_or_default();
             let top = committed_layers.last().map(|layer| layer.block_number);
-            let journaled = top.is_some_and(&journals_layer);
+            let journaled = top.is_some_and(journals_layer);
             let first = committed_layers.first().map(|layer| layer.block_number);
             let detail = move || {
                 format!(
@@ -22433,7 +23031,7 @@ mod trie_commit_tests {
                 child,
                 1,
                 H256::repeat_byte(1),
-                vec![(Nibbles::default(), child_node.clone())],
+                vec![(Nibbles::default(), child_node)],
             );
             *store.trie_cache.write().unwrap() = Arc::new(cache);
         }
@@ -25764,7 +26362,7 @@ mod sync_read_tests {
             storage_updates: applied.storage_updates,
             wiped_storages: applied.wiped_storages,
             receipts: vec![(b1_hash, vec![])],
-            blocks: vec![b1.clone()],
+            blocks: vec![b1],
             code_updates: applied.code_updates,
             commit_depth: Some(0),
             wait_for_flush: true,
@@ -27428,7 +28026,7 @@ mod sync_read_tests {
                     Nibbles::from_hex(
                         account_leaf_key(&hash_address_fixed(&stale_cache_addr)).to_vec(),
                     ),
-                    stale_acct_rlp.clone(),
+                    stale_acct_rlp,
                 ),
                 (
                     Nibbles::from_hex(
@@ -27438,7 +28036,7 @@ mod sync_read_tests {
                         )
                         .to_vec(),
                     ),
-                    stale_slot_rlp.clone(),
+                    stale_slot_rlp,
                 ),
             ];
             cache_mut.put_batch(
@@ -28130,7 +28728,10 @@ mod sync_read_tests {
         };
         let mut expected_trie = ctx.open_state_trie().unwrap();
         let expected_wipe = store
-            .apply_account_updates_from_trie_batch(&mut expected_trie, &[wipe_update.clone()])
+            .apply_account_updates_from_trie_batch(
+                &mut expected_trie,
+                std::slice::from_ref(&wipe_update),
+            )
             .unwrap();
         let (_out_tries, witness_wipe) = store
             .apply_account_updates_from_trie_with_witness_in_ctx(
@@ -30250,8 +30851,10 @@ mod canonical_cache_tests {
                 nonce: 1,
             },
         );
-        let mut genesis = ethrex_common::types::Genesis::default();
-        genesis.alloc = alloc;
+        let genesis = ethrex_common::types::Genesis {
+            alloc,
+            ..Default::default()
+        };
         store.add_initial_state(genesis).await.unwrap();
         store.generate_flatkeyvalue().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -30506,8 +31109,10 @@ mod canonical_cache_tests {
                 nonce: 1,
             },
         );
-        let mut genesis = ethrex_common::types::Genesis::default();
-        genesis.alloc = alloc;
+        let genesis = ethrex_common::types::Genesis {
+            alloc,
+            ..Default::default()
+        };
         let mut store = Store::new("", EngineType::InMemory).unwrap();
         store.add_initial_state(genesis).await.unwrap();
         let h0 = store.get_block_header(0).unwrap().unwrap();
@@ -30612,8 +31217,10 @@ mod canonical_cache_tests {
                 nonce: 1,
             },
         );
-        let mut genesis = ethrex_common::types::Genesis::default();
-        genesis.alloc = alloc;
+        let genesis = ethrex_common::types::Genesis {
+            alloc,
+            ..Default::default()
+        };
         store.add_initial_state(genesis).await.unwrap();
         let h0 = store.get_block_header(0).unwrap().unwrap();
 

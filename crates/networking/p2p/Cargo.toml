@@ -42,7 +42,7 @@ rustc-hash.workspace = true
 rocksdb = { workspace = true, optional = true }
 prometheus = "0.14.0"
 data-encoding = { version = "2", optional = true }
-hickory-resolver = { version = "0.25.2", optional = true }
+hickory-resolver = { version = "0.26.4", optional = true }
 
 tokio-stream = "0.1.17"
 

@@ -4002,7 +4002,7 @@ mod tests {
                 &cache,
                 block(number, parent, vec![write(1, 0..KEYS, number)], hash(1)),
             );
-            if number % 7 == 0 {
+            if number.is_multiple_of(7) {
                 // A sibling of `number`, then a child of the sibling: the cache moves to it.
                 let sibling = 1_000_000 + number;
                 apply(

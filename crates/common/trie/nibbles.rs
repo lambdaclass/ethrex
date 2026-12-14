@@ -1321,7 +1321,9 @@ mod tests {
     /// Scalar reference for pack_nibble_pairs (no SIMD).
     fn pack_nibble_pairs_scalar_ref(nibbles: &[u8]) -> Vec<u8> {
         nibbles
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| (pair[0] << 4) | pair[1])
             .collect()
     }

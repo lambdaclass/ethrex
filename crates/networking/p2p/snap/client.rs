@@ -884,7 +884,7 @@ async fn download_storage_ranges(
     debug!("Starting request_storage_ranges function");
     let (groups, has_intervals) = group_storage_accounts(account_storage_roots, |account| {
         store
-            .get_account_state_by_acc_hash(pivot_header.hash(), account)?
+            .get_account_state_by_root_and_acc_hash(pivot_header.state_root, account)?
             .map(|state| state.storage_root)
             .ok_or_else(|| {
                 SnapError::InternalError(
