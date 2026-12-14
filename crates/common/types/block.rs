@@ -2180,4 +2180,90 @@ mod test {
         }));
         assert!(res.is_err());
     }
+
+    #[test]
+    fn ordered_trie_transactions_root_matches_reference_mpt_at_exact_boundaries() {
+        let crypto = NativeCrypto;
+        let build_txs = |count: usize| -> Vec<Transaction> {
+            (0..count)
+                .map(|i| {
+                    let payload_len = match i % 6 {
+                        0 => 0,
+                        1 => 1,
+                        2 => 31,
+                        3 => 64,
+                        4 => 257,
+                        _ => 600, // exceeds 512-byte rlp_buf / leaf_buf scratch capacity
+                    };
+                    let data = Bytes::from(
+                        (0usize..payload_len)
+                            .map(|j| ((i.wrapping_mul(31) ^ j.wrapping_mul(17)) & 0xFF) as u8)
+                            .collect::<Vec<u8>>(),
+                    );
+                    match i % 3 {
+                        0 => Transaction::LegacyTransaction(crate::types::LegacyTransaction {
+                            nonce: i as u64,
+                            gas_price: U256::from(1_000_000_000u64 + i as u64),
+                            gas: 21_000 + (i as u64) * 100,
+                            to: crate::types::TxKind::Call(Address::from_low_u64_be(
+                                (i as u64) + 1,
+                            )),
+                            value: U256::from(i as u64),
+                            data,
+                            ..Default::default()
+                        }),
+                        1 => Transaction::EIP2930Transaction(crate::types::EIP2930Transaction {
+                            chain_id: 1,
+                            nonce: i as u64,
+                            gas_price: U256::from(2_000_000_000u64 + i as u64),
+                            gas_limit: 50_000,
+                            to: crate::types::TxKind::Call(Address::from_low_u64_be(
+                                (i as u64) + 0x100,
+                            )),
+                            value: U256::from((i as u64) * 7),
+                            data,
+                            ..Default::default()
+                        }),
+                        _ => Transaction::EIP1559Transaction(crate::types::EIP1559Transaction {
+                            chain_id: 1,
+                            nonce: i as u64,
+                            max_priority_fee_per_gas: 1_000,
+                            max_fee_per_gas: 3_000_000_000 + i as u64,
+                            gas_limit: 100_000,
+                            to: crate::types::TxKind::Call(Address::from_low_u64_be(
+                                (i as u64) + 0x200,
+                            )),
+                            value: U256::from((i as u64) * 13),
+                            data,
+                            ..Default::default()
+                        }),
+                    }
+                })
+                .collect()
+        };
+
+        // Exact RLP index length boundaries: 0, 1, 2, parallel cutoff (15/16/17),
+        // 1-byte->2-byte RLP key transition (127/128/129), 2-byte->3-byte (255/256/257), and 500.
+        // Under Miri keep the upper bound compact (up to 129) so the test stays fast while still
+        // covering sequential, parallel Rayon (>=16), and 127/128/129 multi-byte RLP index edges.
+        let counts: &[usize] = if cfg!(miri) {
+            &[0, 1, 2, 15, 16, 17, 127, 128, 129]
+        } else {
+            &[0, 1, 2, 15, 16, 17, 127, 128, 129, 255, 256, 257, 500]
+        };
+        for &count in counts {
+            let txs = build_txs(count);
+            let got = compute_transactions_root(&txs, &crypto);
+            let expected = Trie::compute_hash_from_unsorted_iter(
+                txs.iter()
+                    .enumerate()
+                    .map(|(idx, tx)| (idx.encode_to_vec(), tx.encode_canonical_to_vec())),
+                &crypto,
+            );
+            assert_eq!(
+                got, expected,
+                "OrderedTrie compute_transactions_root diverged from reference MPT at count={count}"
+            );
+        }
+    }
 }

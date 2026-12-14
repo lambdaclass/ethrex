@@ -5346,4 +5346,176 @@ mod seeded_map_tests {
             "empty storage slices with parent == state_root must not insert an empty layer"
         );
     }
+
+    #[test]
+    fn arena_layer_nodes_torture_dedup_tombstones_and_chain_parity() {
+        let hasher = SeededState::default();
+        let make_nibbles = |bytes: &[u8]| Nibbles::from_raw(bytes, false);
+
+        // 1. Empty inputs produce an empty arena and empty hashes.
+        let (empty_nodes, empty_hashes) =
+            LayerNodes::from_trie_updates(Vec::new(), Vec::new(), &hasher);
+        assert!(empty_hashes.is_empty());
+        assert_eq!(empty_nodes.keys().count(), 0);
+        assert!(empty_nodes.into_vec().is_empty());
+
+        // 2. Duplicate storage keys, empty storage lists, tombstones (empty Vec<u8>),
+        //    overwrite tombstone -> value and value -> tombstone, and storage-then-account
+        //    last-write-wins deduplication verified against a reference BTreeMap.
+        let acct1 = H256::from_low_u64_be(0x1111);
+        let acct2 = H256::from_low_u64_be(0x2222);
+        let acct_empty = H256::from_low_u64_be(0x3333);
+
+        let storage_updates: StorageTrieUpdates = vec![
+            (acct_empty, Vec::new()),
+            (
+                acct1,
+                vec![
+                    (make_nibbles(&[1, 2]), vec![0xAA]),
+                    (make_nibbles(&[1, 2]), Vec::new()), // overwrite with tombstone
+                    (make_nibbles(&[3, 4]), Vec::new()), // tombstone first
+                    (make_nibbles(&[3, 4]), vec![0xBB, 0xCC]), // resurrect with value
+                    (make_nibbles(&[5]), vec![0x01]),
+                    (make_nibbles(&[5]), vec![0x02]),
+                ],
+            ),
+            (
+                acct2,
+                (0u8..32)
+                    .map(|i| {
+                        (
+                            make_nibbles(&[i & 0x0F, (i >> 4) & 0x0F]),
+                            vec![i, i ^ 0xFF],
+                        )
+                    })
+                    .collect(),
+            ),
+        ];
+
+        // Also craft an account key that collides verbatim with the already-nibble-encoded
+        // composite storage key `(account_leaf_key(acct1) || [17] || make_nibbles(&[5]))` to
+        // test strict storage-then-account precedence (`account_updates` wins over `storage_updates`).
+        let mut colliding_storage_key = Vec::with_capacity(68);
+        colliding_storage_key.extend_from_slice(&account_leaf_key(&acct1));
+        colliding_storage_key.push(17);
+        colliding_storage_key.extend_from_slice(make_nibbles(&[5]).as_ref());
+
+        let account_updates: TrieNodeUpdates = vec![
+            (make_nibbles(&[0x0A, 0x0B]), vec![0x10]),
+            (make_nibbles(&[0x0A, 0x0B]), vec![0x20, 0x21]),
+            (make_nibbles(&[0x0C]), vec![0x30]),
+            (make_nibbles(&[0x0C]), Vec::new()), // tombstone
+            (Nibbles::from_slice(&colliding_storage_key), vec![0x99]),
+        ];
+
+        // Build reference map with identical storage-then-account last-write-wins order.
+        let mut expected_map: std::collections::BTreeMap<Vec<u8>, Vec<u8>> =
+            std::collections::BTreeMap::new();
+        for (acct, nodes) in &storage_updates {
+            if nodes.is_empty() {
+                continue;
+            }
+            let head = account_leaf_key(acct);
+            for (path, val) in nodes {
+                let mut key = Vec::with_capacity(66 + path.len());
+                key.extend_from_slice(&head);
+                key.push(17);
+                key.extend_from_slice(path.as_ref());
+                expected_map.insert(key, val.clone());
+            }
+        }
+        assert_eq!(
+            expected_map.get(&colliding_storage_key),
+            Some(&vec![0x02]),
+            "fixture must actually collide with the storage composite key"
+        );
+        for (path, val) in &account_updates {
+            expected_map.insert(path.as_ref().to_vec(), val.clone());
+        }
+
+        let (arena_nodes, hashes) =
+            LayerNodes::from_trie_updates(account_updates, storage_updates, &hasher);
+        assert_eq!(hashes.len(), expected_map.len());
+        assert_eq!(arena_nodes.keys().count(), expected_map.len());
+        assert_eq!(
+            arena_nodes.get_with_hash(
+                hasher.hash_one(colliding_storage_key.as_slice()),
+                &colliding_storage_key,
+            ),
+            Some(&vec![0x99]),
+            "account_updates must override colliding storage_updates"
+        );
+        for (key, &raw_hash) in arena_nodes.keys().zip(&hashes) {
+            assert_eq!(raw_hash, hasher.hash_one(key));
+        }
+
+        for (k, expected_val) in &expected_map {
+            let h = hasher.hash_one(k.as_slice());
+            assert_eq!(
+                arena_nodes.get_with_hash(h, k.as_slice()),
+                Some(expected_val)
+            );
+        }
+        // Missing key probe must return None.
+        let missing = vec![0x0F, 0x0E, 0x0D, 0x0C, 0x0B];
+        assert_eq!(
+            arena_nodes.get_with_hash(hasher.hash_one(missing.as_slice()), &missing),
+            None
+        );
+
+        let materialized: std::collections::BTreeMap<Vec<u8>, Vec<u8>> =
+            arena_nodes.clone().into_vec().into_iter().collect();
+        assert_eq!(materialized, expected_map);
+
+        // 3. `ResolvedChain::prepend` must match `ResolvedChain::new` across monotonic,
+        //    wiped-storage, and non-monotonic layer chains.
+        let make_layer = |id: usize, parent: H256, wiped: Vec<H256>| -> Arc<TrieLayer> {
+            Arc::new(TrieLayer {
+                nodes: arena_nodes.clone(),
+                parent,
+                id,
+                block_number: id as u64,
+                block_hash: H256::from_low_u64_be(id as u64),
+                wiped_storages: wiped,
+            })
+        };
+        let l1 = make_layer(1, H256::zero(), Vec::new());
+        let l2 = make_layer(2, H256::from_low_u64_be(1), vec![acct1]);
+        let l3 = make_layer(5, H256::from_low_u64_be(2), vec![acct2]);
+        let l4_non_mono = make_layer(3, H256::from_low_u64_be(5), Vec::new());
+
+        let c1 = ResolvedChain::new(vec![Arc::clone(&l1)], false);
+        let c2_prep = ResolvedChain::prepend(Arc::clone(&l2), &c1);
+        let c2_new = ResolvedChain::new(vec![Arc::clone(&l2), Arc::clone(&l1)], false);
+        assert_eq!(c2_prep.monotonic, c2_new.monotonic);
+        assert_eq!(c2_prep.min_id, c2_new.min_id);
+        assert_eq!(c2_prep.positions, c2_new.positions);
+        assert_eq!(c2_prep.wiped_accounts, c2_new.wiped_accounts);
+
+        let c3_prep = ResolvedChain::prepend(Arc::clone(&l3), &c2_prep);
+        let c3_new = ResolvedChain::new(
+            vec![Arc::clone(&l3), Arc::clone(&l2), Arc::clone(&l1)],
+            false,
+        );
+        assert_eq!(c3_prep.monotonic, c3_new.monotonic);
+        assert_eq!(c3_prep.min_id, c3_new.min_id);
+        assert_eq!(c3_prep.positions, c3_new.positions);
+        assert_eq!(c3_prep.wiped_accounts, c3_new.wiped_accounts);
+
+        let c4_prep = ResolvedChain::prepend(Arc::clone(&l4_non_mono), &c3_prep);
+        let c4_new = ResolvedChain::new(
+            vec![
+                Arc::clone(&l4_non_mono),
+                Arc::clone(&l3),
+                Arc::clone(&l2),
+                Arc::clone(&l1),
+            ],
+            false,
+        );
+        assert!(!c4_prep.monotonic);
+        assert_eq!(c4_prep.monotonic, c4_new.monotonic);
+        assert_eq!(c4_prep.min_id, c4_new.min_id);
+        assert_eq!(c4_prep.positions, c4_new.positions);
+        assert_eq!(c4_prep.wiped_accounts, c4_new.wiped_accounts);
+    }
 }
