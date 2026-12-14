@@ -954,9 +954,7 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
                 }
                 reason @ (InvalidForkChoice::InvalidHeadHash
                 | InvalidForkChoice::PreMergeBlock
-                | InvalidForkChoice::Unordered
-                | InvalidForkChoice::InvalidHead
-                | InvalidForkChoice::UnlinkedHead) => {
+                | InvalidForkChoice::Unordered) => {
                     warn!(
                         "Invalid fork choice payload. Reason: {}",
                         reason.to_string()
