@@ -86,7 +86,8 @@ use ethrex_levm::{
 };
 #[cfg(feature = "rayon")]
 use rayon::iter::{
-    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
+    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator,
+    IntoParallelRefMutIterator, ParallelIterator,
 };
 #[cfg(feature = "rayon")]
 use rayon::slice::ParallelSlice;
@@ -8046,7 +8047,7 @@ impl WarmedTxs {
         // (e.g. `16..80`) become available to Core 0 immediately instead of waiting for the entire
         // block tail to finish scanning, while stopping promptly on cancellation or map drain.
         const SEED_LOCK_BATCH: usize = 64;
-        let mut batch_hashes: Vec<H256> = Vec::with_capacity((end - start).min(SEED_LOCK_BATCH));
+        let mut batch_hashes = [H256::zero(); SEED_LOCK_BATCH];
         let mut batch_matched: Vec<(usize, &Transaction, WarmedTx, Option<Arc<PrewarmDirtyKeys>>)> =
             Vec::new();
         let mut seeded = 0usize;
@@ -8060,14 +8061,18 @@ impl WarmedTxs {
             }
             let batch_end = (batch_start + SEED_LOCK_BATCH).min(end);
             let chunk = &txs[batch_start..batch_end];
-            batch_hashes.clear();
+            let chunk_hashes = &mut batch_hashes[..chunk.len()];
             if parallel && chunk.len() >= 32 {
                 chunk
                     .par_iter()
-                    .map(|tx| tx.hash(crypto))
-                    .collect_into_vec(&mut batch_hashes);
+                    .zip(chunk_hashes.par_iter_mut())
+                    .for_each(|(tx, slot)| {
+                        *slot = tx.hash(crypto);
+                    });
             } else {
-                batch_hashes.extend(chunk.iter().map(|tx| tx.hash(crypto)));
+                for (tx, slot) in chunk.iter().zip(chunk_hashes.iter_mut()) {
+                    *slot = tx.hash(crypto);
+                }
             }
             if is_cancelled() {
                 break;
@@ -8081,7 +8086,7 @@ impl WarmedTxs {
                 if inner.map.is_empty() {
                     true
                 } else {
-                    for (offset, tx_hash) in batch_hashes.iter().enumerate() {
+                    for (offset, tx_hash) in chunk_hashes.iter().enumerate() {
                         let pos = batch_start + offset;
                         if let Some(entry) = inner.map.remove(tx_hash) {
                             inner.tx_bytes = inner.tx_bytes.saturating_sub(entry.tx_bytes);
@@ -8099,21 +8104,28 @@ impl WarmedTxs {
                 }
             };
             if !batch_matched.is_empty() && !is_cancelled() {
-                let drained = std::mem::take(&mut batch_matched);
-                let installed_items: Vec<InstalledSeedItem> = if parallel && drained.len() >= 16 {
-                    drained.into_par_iter().filter_map(install_one).collect()
-                } else {
-                    drained.into_iter().filter_map(install_one).collect()
-                };
-                seeded += installed_items.len();
-                for (dirty, unhinted_view, deferred_spec) in installed_items {
-                    if let Some(hint) = dirty {
-                        hints.push(hint);
-                    } else if let Some(view) = unhinted_view {
-                        unhinted_views.push(view);
+                let mut record_installed =
+                    |(dirty, unhinted_view, deferred_spec): InstalledSeedItem| {
+                        seeded += 1;
+                        if let Some(hint) = dirty {
+                            hints.push(hint);
+                        } else if let Some(view) = unhinted_view {
+                            unhinted_views.push(view);
+                        }
+                        if let Some(spec) = deferred_spec {
+                            deferred_entries.push(spec);
+                        }
+                    };
+                if parallel && batch_matched.len() >= 16 {
+                    let drained = std::mem::take(&mut batch_matched);
+                    let installed_items: Vec<InstalledSeedItem> =
+                        drained.into_par_iter().filter_map(install_one).collect();
+                    for item in installed_items {
+                        record_installed(item);
                     }
-                    if let Some(spec) = deferred_spec {
-                        deferred_entries.push(spec);
+                } else {
+                    for item in batch_matched.drain(..).filter_map(install_one) {
+                        record_installed(item);
                     }
                 }
             }

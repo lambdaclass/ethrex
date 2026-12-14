@@ -61,7 +61,7 @@ use crate::{
 };
 use bytes::Bytes;
 use ethrex_common::{
-    H256, U256,
+    U256,
     constants::EMPTY_KECCAK_HASH,
     types::{AccountInfo, BYTECODE_PADDING, Fork, Log},
     utils::{u256_from_big_endian_const, u256_to_h256},
@@ -4626,7 +4626,9 @@ extern "rust-preserve-none" fn op_tstore(
 #[inline(never)]
 unsafe fn push_log_in_bounds(
     vm: *mut VM<'_>,
-    topics: &[H256],
+    stack_end: *mut U256,
+    sp_bytes: isize,
+    num_topics: usize,
     data_ptr: *const u8,
     data_len: usize,
 ) {
@@ -4636,9 +4638,16 @@ unsafe fn push_log_in_bounds(
         } else {
             Bytes::copy_from_slice(core::slice::from_raw_parts(data_ptr, data_len))
         };
+        let mut topics = Vec::with_capacity(num_topics);
+        for i in 0..num_topics {
+            topics.push(u256_to_h256(*slot_ptr(
+                stack_end,
+                sp_bytes + ((2 + i) as isize) * WORD_BYTES,
+            )));
+        }
         let log = Log {
             address: *addr_of!((*vm).current_call_frame.to),
-            topics: topics.to_vec(),
+            topics,
             data,
         };
         (*addr_of_mut!((*vm).substate)).add_log(log);
@@ -4665,14 +4674,7 @@ extern "rust-preserve-none" fn op_log<const N: usize>(
                     (gas_cost::LOGN_STATIC + (N as u64) * gas_cost::LOGN_DYNAMIC_BASE) as i64;
                 if len_u256.is_zero() {
                     if gas_rem >= base_cost {
-                        let mut topics = [H256::zero(); N];
-                        for (i, topic) in topics.iter_mut().enumerate() {
-                            *topic = u256_to_h256(*slot_ptr(
-                                stack_end,
-                                sp_bytes + ((2 + i) as isize) * WORD_BYTES,
-                            ));
-                        }
-                        push_log_in_bounds(vm, &topics, core::ptr::null(), 0);
+                        push_log_in_bounds(vm, stack_end, sp_bytes, N, core::ptr::null(), 0);
                         dispatch_next!(
                             vm,
                             code_ptr,
@@ -4699,16 +4701,11 @@ extern "rust-preserve-none" fn op_log<const N: usize>(
                     {
                         let cost = base_cost + (len * gas_cost::LOGN_DYNAMIC_BYTE_BASE) as i64;
                         if gas_rem >= cost {
-                            let mut topics = [H256::zero(); N];
-                            for (i, topic) in topics.iter_mut().enumerate() {
-                                *topic = u256_to_h256(*slot_ptr(
-                                    stack_end,
-                                    sp_bytes + ((2 + i) as isize) * WORD_BYTES,
-                                ));
-                            }
                             push_log_in_bounds(
                                 vm,
-                                &topics,
+                                stack_end,
+                                sp_bytes,
+                                N,
                                 mem.cached_base.add(off_usize),
                                 len_usize,
                             );
