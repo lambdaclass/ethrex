@@ -4246,6 +4246,49 @@ mod tests {
         (built.payload, built.block_access_list, requests)
     }
 
+    /// An empty block on `fork`'s genesis, then a block of `tx_count` transfers on top of
+    /// it, built on a store that executed the first; with the second's requests.
+    async fn fork_block_on_a_child(
+        fork: GenesisFork,
+        tx_count: u64,
+    ) -> (Block, Block, Vec<EncodedRequests>) {
+        use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
+        use ethrex_common::types::{DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER};
+
+        let store = fork.store().await;
+        let blockchain = Blockchain::for_test_harness(store.clone());
+        let args = |parent: &BlockHeader, slot: u64| BuildPayloadArgs {
+            parent: parent.hash(),
+            timestamp: parent.timestamp + 12,
+            fee_recipient: Default::default(),
+            random: H256::zero(),
+            withdrawals: Some(Vec::new()),
+            beacon_root: Some(H256::zero()),
+            slot_number: matches!(fork, GenesisFork::Amsterdam).then_some(slot),
+            version: 5,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+        };
+        let genesis_header = store.get_block_header(0).unwrap().unwrap();
+        let template = create_payload(&args(&genesis_header, 1), &store, Bytes::new()).unwrap();
+        let first = blockchain.build_payload(template).unwrap().payload;
+        blockchain.add_block(first.clone()).unwrap();
+
+        let chain_id = store.get_chain_config().chain_id;
+        for tx in signed_transfers(tx_count, chain_id) {
+            blockchain.add_transaction_to_pool(tx).await.unwrap();
+        }
+        let template = create_payload(&args(&first.header, 2), &store, Bytes::new()).unwrap();
+        let built = blockchain.build_payload(template).unwrap();
+        assert_eq!(built.payload.body.transactions.len() as u64, tx_count);
+        let requests = built
+            .requests
+            .into_iter()
+            .filter(|requests| !requests.is_empty())
+            .collect();
+        (first, built.payload, requests)
+    }
+
     /// An `engine_newPayloadV5` request body with `payload` and the other parameters of
     /// `block`, written compactly, and the byte range of each parameter in it.
     fn new_payload_v5_body(
@@ -6240,25 +6283,62 @@ mod tests {
         /// the `engine_newPayload` fast path does. The test keeps a handle on the slot, so
         /// the budget is free again after the request exactly when the permit was taken.
         took_permit: bool,
+        /// Whether the single-pass streaming parser ran: it parsed the request
+        /// (`single_pass_hits`) or rejected it and handed it to the raw retry
+        /// (`fallback_retries`). Only a single V3/V4 request reaches it.
+        streamed: bool,
     }
 
-    /// The Auth-RPC answer to `body` on a fresh store for `store`, given the request
-    /// body's budget permit (which a single newPayload request needs to take the fast path).
-    async fn auth_value(store: GenesisFork, body: String, permit: bool) -> AuthAnswer {
-        let ctx = default_context_with_storage(store.store().await).await;
+    /// The Auth-RPC answer to `body` on a fresh store for `store`, holding `canonical` (stored
+    /// without being executed, and made the canonical chain above genesis), given the
+    /// request body's budget permit (which a single newPayload request needs to take the
+    /// fast path).
+    async fn auth_value(
+        store: GenesisFork,
+        canonical: &[Block],
+        body: String,
+        permit: bool,
+    ) -> AuthAnswer {
+        let storage = store.store().await;
+        for block in canonical {
+            storage.add_block(block.clone()).await.unwrap();
+        }
+        if let Some(head) = canonical.last() {
+            let chain = canonical
+                .iter()
+                .map(|b| (b.header.number, b.hash()))
+                .collect();
+            storage
+                .forkchoice_update(chain, head.header.number, head.hash(), None, None)
+                .await
+                .unwrap();
+        }
+        let ctx = default_context_with_storage(storage).await;
         let budget = Arc::new(tokio::sync::Semaphore::new(1));
         let slot = permit.then(|| {
             crate::rpc::BodyBudgetPermit::holding(budget.clone().try_acquire_owned().unwrap())
         });
         let kept_slot = slot.clone();
-        let response = crate::rpc::handle_authrpc_request(
-            axum::extract::State(RpcApiContext::clone(&ctx)),
-            body,
-            slot,
-            None,
-        )
-        .await
-        .unwrap();
+        let counters = Arc::new(crate::rpc::StreamingParseCounters::default());
+        let response = crate::rpc::STREAMING_PARSE_COUNTERS
+            .scope(
+                Arc::clone(&counters),
+                crate::rpc::handle_authrpc_request(
+                    axum::extract::State(RpcApiContext::clone(&ctx)),
+                    body,
+                    slot,
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+        let streamed = counters
+            .single_pass_hits
+            .load(std::sync::atomic::Ordering::Relaxed)
+            + counters
+                .fallback_retries
+                .load(std::sync::atomic::Ordering::Relaxed)
+            > 0;
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -6269,6 +6349,7 @@ mod tests {
             response: serde_json::from_slice(&bytes).unwrap(),
             bad_blocks: bad_blocks.iter().map(Block::hash).collect(),
             took_permit,
+            streamed,
         }
     }
 
@@ -6291,6 +6372,18 @@ mod tests {
         case: &str,
         params: Vec<Value>,
     ) -> (Value, Vec<H256>) {
+        fast_slow_parity_with(method, store, &[], case, params).await
+    }
+
+    /// [`fast_slow_parity_on`] on stores that hold `canonical` as the canonical chain,
+    /// stored without being executed.
+    async fn fast_slow_parity_with(
+        method: Version,
+        store: GenesisFork,
+        canonical: &[Block],
+        case: &str,
+        params: Vec<Value>,
+    ) -> (Value, Vec<H256>) {
         let single = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 7,
@@ -6299,8 +6392,8 @@ mod tests {
         })
         .to_string();
         let batch = format!("[{single}]");
-        let fast = auth_value(store, single, true).await;
-        let slow = auth_value(store, batch, true).await;
+        let fast = auth_value(store, canonical, single, true).await;
+        let slow = auth_value(store, canonical, batch, true).await;
         assert!(
             fast.took_permit,
             "{method:?} on a {store:?} store, {case}: the single request missed the fast path"
@@ -6308,6 +6401,17 @@ mod tests {
         assert!(
             !slow.took_permit,
             "{method:?} on a {store:?} store, {case}: the batch took the fast path"
+        );
+        // V3 and V4 singles go through the streaming parser, which parses them or hands
+        // them to the raw retry; V5 has no streaming parser. A batch never streams.
+        assert_eq!(
+            fast.streamed,
+            !matches!(method, Version::V5),
+            "{method:?} on a {store:?} store, {case}: the streaming parser did not run as expected"
+        );
+        assert!(
+            !slow.streamed,
+            "{method:?} on a {store:?} store, {case}: the batch went through the streaming parser"
         );
         assert_eq!(
             slow.response,
@@ -6836,11 +6940,29 @@ mod tests {
                 serde_json::json!(ExecutionPayload::from_block(pooled.clone(), None));
             let response = fast_slow_parity(
                 version,
-                "a block with a header lookup",
+                "a block with a header lookup that misses",
                 version.params(pooled_object, &pooled_requests),
             )
             .await;
             assert_valid(&response, &pooled);
+
+            // The same lookup finding the header. The block and its parent are canonical
+            // but were never executed here, so the parent's state is missing: a node that
+            // finds the header answers VALID, as for a block below a snap-sync pivot,
+            // while one that misses it can only store the block and answer SYNCING. A fast
+            // path that dropped or misdirected its lookup would disagree.
+            let (parent, known, known_requests) =
+                fork_block_on_a_child(version.genesis(), pooled_count).await;
+            let known_object = serde_json::json!(ExecutionPayload::from_block(known.clone(), None));
+            let (response, _) = fast_slow_parity_with(
+                version,
+                version.genesis(),
+                &[parent, known.clone()],
+                "a block with a header lookup that finds it",
+                version.params(known_object, &known_requests),
+            )
+            .await;
+            assert_valid(&response, &known);
 
             // A block found invalid only by executing it, which both paths record as bad.
             let bad = with_wrong_state_root(&block);
@@ -6962,13 +7084,12 @@ mod tests {
         }
     }
 
-    /// A request with two invalid parameters gets a different -32602 message from each
-    /// path: the standard handler decodes the payload's transactions when it parses the
-    /// payload, so it names `payload`, while the fast path parses the later parameters
-    /// before it decodes the transactions, so it names the first bad one of those. The
-    /// error code is the same; the message is not.
+    /// A request with two invalid parameters, a non-hex transaction and null blob hashes,
+    /// gets the same -32602 answer from both paths: the standard handler decodes the
+    /// payload's transactions when it parses the payload, and the fast path's raw retry,
+    /// which the streaming parser hands the request to, gives a bad transaction the same
+    /// precedence, so both name `payload`.
     #[tokio::test]
-    #[ignore = "known disagreement: the fast path reports a later bad parameter before a non-hex transaction"]
     async fn new_payload_v3_v4_paths_agree_on_which_bad_param_they_report() {
         for version in [Version::V3, Version::V4] {
             let (block, _, requests) = version_block(version, 2).await;
@@ -6976,7 +7097,15 @@ mod tests {
             object["transactions"][0] = "0xzz".into();
             let mut params = version.params(object, &requests);
             params[1] = Value::Null;
-            fast_slow_parity(version, "non-hex transaction and null hashes", params).await;
+            let response =
+                fast_slow_parity(version, "non-hex transaction and null hashes", params).await;
+            assert_eq!(response["error"]["code"], -32602, "{version:?}: {response}");
+            assert!(
+                response["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("payload")),
+                "{version:?}: {response}"
+            );
         }
     }
 }
