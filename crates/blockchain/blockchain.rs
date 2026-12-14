@@ -15841,7 +15841,7 @@ mod tests {
     #[tokio::test]
     async fn post_valid_cleanup_runs_after_storage_and_via_drop_fallback() {
         let (blockchain, blocks) = build_test_blockchain_with_one_block().await;
-        let store = blockchain.storage.clone();
+        let store = blockchain.storage;
         // Enable a non-zero flat state cache so the test actively proves `enqueue_internal` is
         // deferred until `PostValidCleanup::finish` / `Drop` (not trivially `None`).
         let blockchain = Blockchain::default_with_store(store.clone()).with_flat_state_cache(
@@ -15954,8 +15954,10 @@ mod tests {
 
         // Verify COW in-memory witness persistence releases execution teardown/snapshots BEFORE
         // synchronous `store_witness`, leaving `deferred_teardown.inner` already drained on return.
-        let mut witness_opts = BlockchainOptions::default();
-        witness_opts.precompute_witnesses = true;
+        let witness_opts = BlockchainOptions {
+            precompute_witnesses: true,
+            ..Default::default()
+        };
         let witness_blockchain = Blockchain::new(store.clone(), witness_opts);
         witness_blockchain.set_synced();
         let block3 = build_next(&block2.header);
