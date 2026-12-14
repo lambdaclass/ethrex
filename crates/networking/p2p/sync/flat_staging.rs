@@ -67,7 +67,7 @@ const STORAGE_SPARSE_INDEX_STRIDE: usize = 1024;
 const MAX_RUNS_PER_SHARD: usize = 48;
 
 /// Hard FD safety ceiling for runs per shard during healing before forcing heavy compaction.
-const MAX_HEALING_RUNS_PER_SHARD: usize = 64;
+pub(crate) const MAX_HEALING_RUNS_PER_SHARD: usize = 64;
 
 /// Maximum individual run size compacted inline during healing overlay flushes so tiny
 /// healing writes never stall behind multi-GiB shard rewrites.
@@ -212,6 +212,8 @@ struct AccountShard {
     overlay: BTreeMap<H256, Option<AccountState>>,
 }
 
+type StorageOverlaySnapshot = Arc<Vec<((H256, H256), Option<U256>)>>;
+
 #[derive(Default)]
 struct StorageShard {
     next_file_id: u64,
@@ -222,6 +224,59 @@ struct StorageShard {
     /// Compaction MUST NOT unlink any file in this set until a newer manifest is durable.
     committed_file_ids: HashSet<u64>,
     overlay: BTreeMap<(H256, H256), Option<U256>>,
+    /// Sorted snapshot of entries currently being flushed to disk by `flush_storage_overlay`.
+    /// Kept visible to concurrent readers until the new run is published into `runs` so
+    /// pipelined storage healing prep never observes a visibility gap.
+    flushing_overlay: Option<StorageOverlaySnapshot>,
+}
+
+fn merge_storage_overlays(
+    guard: &StorageShard,
+    lo: (H256, H256),
+    hi: (H256, H256),
+) -> Vec<(H256, H256, Option<U256>)> {
+    let Some(flushing) = guard.flushing_overlay.as_deref() else {
+        return guard
+            .overlay
+            .range(lo..=hi)
+            .map(|((a, s), v)| (*a, *s, *v))
+            .collect();
+    };
+    let start = flushing.partition_point(|(k, _)| *k < lo);
+    let end = flushing.partition_point(|(k, _)| *k <= hi);
+    let mut f_iter = flushing[start..end].iter().peekable();
+    let mut o_iter = guard.overlay.range(lo..=hi).peekable();
+    let mut merged = Vec::with_capacity((end - start).saturating_add(8));
+    loop {
+        match (f_iter.peek(), o_iter.peek()) {
+            (Some(&&(fk, fv)), Some(&(&ok, &ov))) => match fk.cmp(&ok) {
+                std::cmp::Ordering::Less => {
+                    merged.push((fk.0, fk.1, fv));
+                    f_iter.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    merged.push((ok.0, ok.1, ov));
+                    o_iter.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    // Newer `overlay` wins on duplicate keys.
+                    merged.push((ok.0, ok.1, ov));
+                    f_iter.next();
+                    o_iter.next();
+                }
+            },
+            (Some(&&(fk, fv)), None) => {
+                merged.push((fk.0, fk.1, fv));
+                f_iter.next();
+            }
+            (None, Some(&(&ok, &ov))) => {
+                merged.push((ok.0, ok.1, ov));
+                o_iter.next();
+            }
+            (None, None) => break,
+        }
+    }
+    merged
 }
 
 /// Thread-safe, 16-shard sorted flat-state staging store for EthrexDB Snap/1 sync.
@@ -499,6 +554,20 @@ impl SnapFlatStaging {
         F: FnOnce(&SnapFlatStaging) -> Result<T, SyncError> + Send + 'static,
         T: Send + 'static,
     {
+        self.spawn_blocking_guarded_handle(f).await.await?
+    }
+
+    /// Spawn a blocking task on `SnapFlatStaging` while holding the cycle barrier read guard and
+    /// return its [`tokio::task::JoinHandle`] so callers can overlap background index preparation
+    /// with concurrent network I/O and still deterministically drain/join on every exit path.
+    pub async fn spawn_blocking_guarded_handle<F, T>(
+        self: &Arc<Self>,
+        f: F,
+    ) -> tokio::task::JoinHandle<Result<T, SyncError>>
+    where
+        F: FnOnce(&SnapFlatStaging) -> Result<T, SyncError> + Send + 'static,
+        T: Send + 'static,
+    {
         let barrier =
             crate::sync::snap_cycle_barrier(self.root_dir.parent().unwrap_or(&self.root_dir));
         let cycle_guard = barrier.read_owned().await;
@@ -507,7 +576,21 @@ impl SnapFlatStaging {
             let _guard = cycle_guard;
             f(&staging)
         })
-        .await?
+    }
+
+    /// Maximum number of on-disk sorted run files currently openable across any account or
+    /// storage shard (minimum 1), used to bound parallel reader-cache file descriptors.
+    pub fn max_shard_runs(&self) -> usize {
+        let mut max_runs = 1usize;
+        for shard in 0..SHARD_COUNT {
+            if let Ok(guard) = self.account_shards[shard].read() {
+                max_runs = max_runs.max(guard.runs.len());
+            }
+            if let Ok(guard) = self.storage_shards[shard].read() {
+                max_runs = max_runs.max(guard.runs.len());
+            }
+        }
+        max_runs
     }
 
     /// Commit a crash-consistent generation manifest (`manifest.bin`) referencing the exact
@@ -806,6 +889,9 @@ impl SnapFlatStaging {
         let _io_guard = self.account_io_locks[shard]
             .lock()
             .map_err(|_| SyncError::FlatStatePoisoned)?;
+        // Flush any pending overlay entries first so prior healing tombstones receive a strictly
+        // lower `seq` than this batch and can never shadow newly written accounts.
+        self.flush_account_overlay_locked(shard)?;
         entries.sort_by_key(|a| a.0);
         dedup_keep_last(&mut entries, |a, b| a.0 == b.0);
 
@@ -856,6 +942,10 @@ impl SnapFlatStaging {
         let _io_guard = self.storage_io_locks[shard]
             .lock()
             .map_err(|_| SyncError::FlatStatePoisoned)?;
+        // Flush any pending overlay entries (e.g. healing tombstones from deleted/cleared slots)
+        // FIRST so they receive a strictly lower `seq` than this bulk run and can NEVER shadow
+        // newly downloaded storage values.
+        self.flush_storage_overlay_locked(shard)?;
         entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         dedup_keep_last(&mut entries, |a, b| a.0 == b.0 && a.1 == b.1);
 
@@ -1191,6 +1281,10 @@ impl SnapFlatStaging {
         let _io_guard = self.account_io_locks[shard]
             .lock()
             .map_err(|_| SyncError::FlatStatePoisoned)?;
+        self.flush_account_overlay_locked(shard)
+    }
+
+    fn flush_account_overlay_locked(&self, shard: usize) -> Result<(), SyncError> {
         let (overlay, file_id, seq) = {
             let mut guard = self.account_shards[shard]
                 .write()
@@ -1229,31 +1323,50 @@ impl SnapFlatStaging {
         let _io_guard = self.storage_io_locks[shard]
             .lock()
             .map_err(|_| SyncError::FlatStatePoisoned)?;
-        let (overlay, file_id, seq) = {
+        self.flush_storage_overlay_locked(shard)
+    }
+
+    fn flush_storage_overlay_locked(&self, shard: usize) -> Result<(), SyncError> {
+        let (flushing, file_id, seq) = {
             let mut guard = self.storage_shards[shard]
                 .write()
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
             if guard.overlay.is_empty() {
                 return Ok(());
             }
-            let overlay = std::mem::take(&mut guard.overlay);
+            let entries: Vec<((H256, H256), Option<U256>)> =
+                std::mem::take(&mut guard.overlay).into_iter().collect();
+            let flushing = Arc::new(entries);
+            guard.flushing_overlay = Some(Arc::clone(&flushing));
             let file_id = guard.next_file_id;
             let seq = guard.next_seq;
             guard.next_file_id += 1;
             guard.next_seq += 1;
-            (overlay, file_id, seq)
+            (flushing, file_id, seq)
         };
         let dir = storage_shard_dir(&self.root_dir, shard);
-        let meta = write_storage_run_file(
+        let meta = match write_storage_run_file(
             &dir,
             file_id,
             seq,
-            overlay.into_iter().map(|((a, s), v)| (a, s, v)),
-        )?;
+            flushing.iter().map(|&((a, s), v)| (a, s, v)),
+        ) {
+            Ok(meta) => meta,
+            Err(err) => {
+                if let Ok(mut guard) = self.storage_shards[shard].write() {
+                    guard.flushing_overlay = None;
+                    for &((a, s), v) in flushing.iter() {
+                        guard.overlay.entry((a, s)).or_insert(v);
+                    }
+                }
+                return Err(err);
+            }
+        };
         let should_compact = {
             let mut guard = self.storage_shards[shard]
                 .write()
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
+            guard.flushing_overlay = None;
             guard.runs.push(meta);
             guard.runs.sort_by_key(|r| r.seq);
             guard.runs_epoch = guard.runs_epoch.wrapping_add(1);
@@ -1957,17 +2070,19 @@ impl SnapFlatStaging {
             max_cache_depth,
             u64::MAX,
             None,
+            None,
         )? {
             StorageIndexBuildOutcome::Ready(root, idx) => Ok((root, idx)),
             _ => Err(io_err("unbounded storage hash index build interrupted")),
         }
     }
 
-    /// Build a per-contract storage MPT hash index, checking both `staleness_timestamp` and
-    /// optional `(prep_deadline, has_ready)` every 4,096 raw merge steps (including tombstones
-    /// and shadowed duplicates) while reusing open shard file handles from `cache` (P1-3 / P1-6 / P1-9).
-    /// When `has_ready` transitions to `true` from any concurrent worker, the deadline activates
-    /// dynamically so a huge contract on one shard never starves ready contracts on other shards.
+    /// Build a per-contract storage MPT hash index, checking `staleness_timestamp`,
+    /// optional `(prep_deadline, has_ready)`, and optional `cancel_flag` every 4,096 raw merge
+    /// steps (including tombstones and shadowed duplicates) while reusing open shard file handles
+    /// from `cache` (P1-3 / P1-6 / P1-9). When `has_ready` transitions to `true` from any
+    /// concurrent worker, the deadline activates dynamically so a huge contract on one shard
+    /// never starves ready contracts on other shards.
     pub fn build_storage_hash_index_until_cached(
         &self,
         cache: &mut StorageShardReaderCache,
@@ -1975,7 +2090,11 @@ impl SnapFlatStaging {
         max_cache_depth: usize,
         staleness_timestamp: u64,
         prep_deadline: Option<(Instant, &AtomicBool)>,
+        cancel_flag: Option<&AtomicBool>,
     ) -> Result<StorageIndexBuildOutcome, SyncError> {
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(StorageIndexBuildOutcome::PrepBudgetExceeded);
+        }
         let depth = max_cache_depth.min(STORAGE_HASH_CACHE_DEPTH);
         let shard = shard_for_account(account_hash);
         let lo = (account_hash, H256::zero());
@@ -1987,7 +2106,7 @@ impl SnapFlatStaging {
         let hit_prep_budget = Cell::new(false);
 
         let mut step_iter = std::iter::from_fn(|| {
-            match raw_iter.next_until(staleness_timestamp, prep_deadline, &mut ops)? {
+            match raw_iter.next_until(staleness_timestamp, prep_deadline, cancel_flag, &mut ops)? {
                 Ok(StorageStep::Item(slot_hash, val)) => Some(Ok((slot_hash, val))),
                 Ok(StorageStep::Stale) => {
                     hit_stale.set(true);
@@ -2272,7 +2391,10 @@ impl SnapFlatStaging {
                 bucket_lo: u8,
                 bucket_hi: u8,
             ) -> Result<
-                (BulkAccountIter<'a>, Box<dyn ShardedFlatStateSlotOpener<'a> + 'a>),
+                (
+                    BulkAccountIter<'a>,
+                    Box<dyn ShardedFlatStateSlotOpener<'a> + 'a>,
+                ),
                 StoreError,
             > {
                 let mut lo_bytes = [0u8; 32];
@@ -3460,34 +3582,28 @@ impl StorageShardReaderCache {
         lo: (H256, H256),
         hi: (H256, H256),
     ) -> Result<PreparedStorageShard<'_>, SyncError> {
-        let (runs_epoch, overlay_slice, metas_opt) = {
+        let overlay_slice = {
             let guard = staging.storage_shards[shard]
                 .read()
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
-            let overlay_slice: Vec<(H256, H256, Option<U256>)> = guard
-                .overlay
-                .range(lo..=hi)
-                .map(|((a, s), v)| (*a, *s, *v))
-                .collect();
+            let overlay_slice = merge_storage_overlays(&guard, lo, hi);
             let cache_hit = self
                 .active
                 .as_ref()
                 .is_some_and(|(s, ep, _)| *s == shard && *ep == guard.runs_epoch);
-            let metas = if cache_hit {
-                None
-            } else {
-                Some(guard.runs.clone())
-            };
-            (guard.runs_epoch, overlay_slice, metas)
-        };
-        if let Some(metas) = metas_opt {
-            self.active = None;
-            let mut opened = Vec::with_capacity(metas.len());
-            for meta in &metas {
-                opened.push(CachedStorageRun::open(meta)?);
+            if !cache_hit {
+                // Open replacement run descriptors WHILE holding `storage_shards[shard].read()`
+                // so concurrent compaction on this shard cannot unlink any segment path before
+                // `File::open` succeeds.
+                self.active = None;
+                let mut opened = Vec::with_capacity(guard.runs.len());
+                for meta in &guard.runs {
+                    opened.push(CachedStorageRun::open(meta)?);
+                }
+                self.active = Some((shard, guard.runs_epoch, opened));
             }
-            self.active = Some((shard, runs_epoch, opened));
-        }
+            overlay_slice
+        };
         let (_, _, runs) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
         Ok((runs.as_mut_slice(), overlay_slice))
     }
@@ -3573,6 +3689,7 @@ impl<'a> CachedStorageMergeIter<'a> {
         &mut self,
         staleness_timestamp: u64,
         prep_deadline: Option<(Instant, &AtomicBool)>,
+        cancel_flag: Option<&AtomicBool>,
         ops: &mut usize,
     ) -> Option<Result<StorageStep, SyncError>> {
         if self.failed {
@@ -3584,6 +3701,9 @@ impl<'a> CachedStorageMergeIter<'a> {
                     && crate::utils::current_unix_time() > staleness_timestamp
                 {
                     return Some(Ok(StorageStep::Stale));
+                }
+                if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Some(Ok(StorageStep::PrepBudgetExceeded));
                 }
                 if let Some((dl, has_ready)) = prep_deadline
                     && has_ready.load(Ordering::Acquire)
@@ -3604,6 +3724,9 @@ impl<'a> CachedStorageMergeIter<'a> {
                         && crate::utils::current_unix_time() > staleness_timestamp
                     {
                         return Some(Ok(StorageStep::Stale));
+                    }
+                    if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        return Some(Ok(StorageStep::PrepBudgetExceeded));
                     }
                     if let Some((dl, has_ready)) = prep_deadline
                         && has_ready.load(Ordering::Acquire)
@@ -3851,13 +3974,12 @@ impl<'a> StagingSlotOpener<'a> {
             let guard = self.staging.storage_shards[shard]
                 .read()
                 .map_err(|_| store_io_err("storage shard lock poisoned"))?;
-            if guard.overlay.is_empty() {
+            if guard.overlay.is_empty() && guard.flushing_overlay.is_none() {
                 Vec::new()
             } else {
-                guard
-                    .overlay
-                    .range(lo..=hi)
-                    .map(|((_, s), v)| (*s, *v))
+                merge_storage_overlays(&guard, lo, hi)
+                    .into_iter()
+                    .map(|(_, s, v)| (s, v))
                     .collect()
             }
         };

@@ -55,8 +55,8 @@ use crate::sync::snap2::{
     DownloadCursor, FlatState, download_state, generate::reconstruct_and_verify_staged_pivot,
 };
 use crate::sync::storage_ingest::{
-    EarlyFlatStoragePipeline, ParallelFlatAccountWriters, StorageRangeDeferralMode,
-    stream_storage_ranges_flat,
+    CleanEmptyScope, EarlyFlatStoragePipeline, ParallelFlatAccountWriters,
+    StorageRangeDeferralMode, stream_storage_ranges_flat,
 };
 use crate::utils::{
     current_unix_time, get_account_state_snapshots_dir, get_account_storages_snapshots_dir,
@@ -220,42 +220,111 @@ async fn anchored_history(
     head: &BlockHeader,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
 ) -> Result<Vec<H256>, SyncError> {
+    /// Maximum duration `request_headers_at_height` may make zero header progress before we cancel
+    /// the stalled fetch and retry (prevents unbounded livelock while completed flat accounts wait
+    /// on the oneshot barrier, without falsely aborting slow-but-making-progress 500k batches).
+    const ANCHORED_HEADER_STALL_TIMEOUT: Duration = Duration::from_secs(90);
+    const ANCHORED_HEADER_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
     let mut state = SnapBlockSyncState::new(store.clone());
     let mut parent = store
         .get_canonical_block_hash(0)
         .await?
         .ok_or(SyncError::NoLatestCanonical)?;
-    let mut next = 1;
+    let mut next = 1u64;
     let target = head.hash();
+    let mut attempts = 0u64;
+    let mut invalid_batches = 0u64;
     while next <= head.number {
         let _ = peers.peer_table.prune_table();
-        let batch = peers
-            .request_headers_at_height(next, target, head.number, SystemTime::now())
-            .await?
-            .ok_or(SyncError::NoBlockHeaders)?;
-        let first = batch.first().ok_or(SyncError::NoBlockHeaders)?;
-        let last = batch.last().ok_or(SyncError::NoBlockHeaders)?;
-        if first.parent_hash != parent
-            || first.number != next
-            || last.number > head.number
-            || last.number.checked_sub(next) != Some(batch.len() as u64 - 1)
-        {
-            return Err(SyncError::InvalidRangeReceived);
-        }
-        parent = last.hash();
-        next = last
-            .number
-            .checked_add(1)
-            .ok_or(SyncError::InvalidRangeReceived)?;
+        let batch_opt = {
+            let mut req_fut = Box::pin(peers.request_headers_at_height(
+                next,
+                target,
+                head.number,
+                SystemTime::now(),
+            ));
+            let mut last_downloaded = METRICS.downloaded_headers.get();
+            let mut last_progress = Instant::now();
+            loop {
+                tokio::select! {
+                    res = &mut req_fut => break res?,
+                    _ = tokio::time::sleep(ANCHORED_HEADER_POLL_INTERVAL) => {
+                        let cur = METRICS.downloaded_headers.get();
+                        if cur > last_downloaded {
+                            last_downloaded = cur;
+                            last_progress = Instant::now();
+                        } else if last_progress.elapsed() >= ANCHORED_HEADER_STALL_TIMEOUT {
+                            warn!(
+                                next,
+                                target = %target,
+                                stalled_secs = last_progress.elapsed().as_secs(),
+                                "Anchored header download made zero progress; cancelling stalled fetch"
+                            );
+                            break None;
+                        }
+                    }
+                }
+            }
+        };
+        let Some(batch) = batch_opt else {
+            attempts += 1;
+            if attempts >= MAX_HEADER_FETCH_ATTEMPTS {
+                warn!(
+                    next,
+                    target = %target,
+                    attempts,
+                    "Anchored header download failed to fetch headers after {attempts} attempts"
+                );
+                return Err(SyncError::NoBlockHeaders);
+            }
+            debug!(
+                next,
+                attempts,
+                max_attempts = MAX_HEADER_FETCH_ATTEMPTS,
+                "Anchored header batch returned empty; retrying"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        };
+        let Some((retained, new_parent, new_next, reached)) =
+            validate_header_batch_toward_target(batch, parent, next, head)
+        else {
+            invalid_batches += 1;
+            if invalid_batches >= MAX_HEADER_FETCH_ATTEMPTS {
+                warn!(
+                    next,
+                    target = %target,
+                    invalid_batches,
+                    "Anchored header download received {invalid_batches} invalid/unlinked batches"
+                );
+                return Err(SyncError::InvalidRangeReceived);
+            }
+            warn!(
+                next,
+                expected_parent = %parent,
+                invalid_batches,
+                "Anchored header batch failed contiguous parent-hash validation; retrying"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
+        };
+        attempts = 0;
+        invalid_batches = 0;
+        parent = new_parent;
+        next = new_next;
         // Save the same durable checkpoints as a sequential sync.
-        state.process_incoming_headers(batch.into_iter()).await?;
+        state.process_incoming_headers(retained.into_iter()).await?;
         diagnostics
             .write()
             .await
             .phase_progress
             .insert("headers_downloaded".into(), next - 1);
+        if reached {
+            break;
+        }
     }
-    if parent != target {
+    if parent != target || next != head.number + 1 {
         return Err(SyncError::InvalidRangeReceived);
     }
     info!(
@@ -270,6 +339,56 @@ fn eligible_probe(header: &BlockHeader, target: H256) -> bool {
         && header.number >= *MIN_FULL_BLOCKS
         && header.block_access_list_hash.is_none()
         && !block_is_stale(header)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_overlapped_snap_cycle(
+    peers: &mut PeerHandler,
+    blockchain: Arc<Blockchain>,
+    head: BlockHeader,
+    store: &Store,
+    datadir: &Path,
+    diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+) -> Result<(), SyncError> {
+    let (tx, hashes) = tokio::sync::oneshot::channel();
+    let mut history_peers = peers.clone();
+    let mut state = SnapBlockSyncState::new(store.clone());
+    let pending = PendingHistory {
+        head: head.clone(),
+        hashes,
+    };
+    info!(
+        height = head.number,
+        "Downloading snap/1 accounts alongside historical headers"
+    );
+    let history = async {
+        // Stop the history walk if a local failure ends account download.
+        let mut tx = tx;
+        tokio::select! {
+            _ = tx.closed() => {},
+            result = anchored_history(&mut history_peers, store, &head, diagnostics) => {
+                let _ = tx.send(result?);
+            }
+        }
+        Ok::<_, SyncError>(())
+    };
+    // History errors close the sender. Drain account file writers before
+    // returning, so a new cycle cannot race the previous cycle's writes.
+    let (history, accounts) = tokio::join!(
+        history,
+        snap_sync_with_history(
+            peers,
+            store,
+            &mut state,
+            blockchain,
+            datadir,
+            diagnostics,
+            Some(pending),
+        )
+    );
+    history?;
+    accounts?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -292,51 +411,33 @@ pub async fn sync_cycle_snap(
         crate::utils::current_unix_time(),
     ));
 
-    if std::env::var("ETHREXDB_SNAP_OVERLAP").is_ok_and(|v| v == "1")
+    // Default-enable concurrent anchored header + flat account download on cold EthrexDB snap
+    // sync (opt out via `ETHREXDB_SNAP_OVERLAP=0`). Never overlaps if a persisted header
+    // checkpoint or flat staging manifest already exists so resumes always use sequential resume.
+    // Use `try_exists()` so filesystem/permission errors fail closed instead of selecting `open_fresh`.
+    let overlap_enabled = !std::env::var("ETHREXDB_SNAP_OVERLAP").is_ok_and(|v| v == "0");
+    let manifest_exists = datadir
+        .join(FLAT_STAGING_DIR_NAME)
+        .join("manifest.bin")
+        .try_exists()
+        .map_err(|e| SyncError::FileSystem(format!("check flat staging manifest: {e}")))?;
+    if overlap_enabled
         && let Some(head) = probe.filter(|h| eligible_probe(h, sync_head))
         && store.is_inline_merkle_v2()
         && store.get_latest_block_number()? == 0
         && store.get_header_download_checkpoint().await?.is_none()
+        && !manifest_exists
         && !std::env::var("SKIP_START_SNAP_SYNC").is_ok_and(|v| !v.is_empty())
     {
-        let (tx, hashes) = tokio::sync::oneshot::channel();
-        let mut history_peers = peers.clone();
-        let mut state = SnapBlockSyncState::new(store.clone());
-        let pending = PendingHistory {
-            head: head.clone(),
-            hashes,
-        };
-        info!(
-            height = head.number,
-            "Downloading snap/1 accounts alongside historical headers"
-        );
-        let history = async {
-            // Stop the history walk if a local failure ends account download.
-            let mut tx = tx;
-            tokio::select! {
-                _ = tx.closed() => {},
-                result = anchored_history(&mut history_peers, &store, &head, diagnostics) => {
-                    let _ = tx.send(result?);
-                }
-            }
-            Ok::<_, SyncError>(())
-        };
-        // History errors close the sender. Drain account file writers before
-        // returning, so a new cycle cannot race the previous cycle's writes.
-        let (history, accounts) = tokio::join!(
-            history,
-            snap_sync_with_history(
-                peers,
-                &store,
-                &mut state,
-                blockchain.clone(),
-                datadir,
-                diagnostics,
-                Some(pending),
-            )
-        );
-        history?;
-        accounts?;
+        run_overlapped_snap_cycle(
+            peers,
+            blockchain.clone(),
+            head,
+            &store,
+            datadir,
+            diagnostics,
+        )
+        .await?;
     } else if !sequential_snap(
         peers,
         blockchain.clone(),
@@ -936,7 +1037,9 @@ async fn snap1_ethrexdb_direct_sync(
     let mut verify_cpu_ms = 0u64;
     let mut disk_write_ms = 0u64;
     let mut single_pivot = true;
+    let mut early_storage_touched: HashSet<H256> = HashSet::new();
 
+    let has_resumed_manifest = resumed_progress.is_some();
     let resumed_accounts = resumed_progress
         .as_ref()
         .is_some_and(|p| p.accounts_complete);
@@ -1097,7 +1200,15 @@ async fn snap1_ethrexdb_direct_sync(
                 return Err(SyncError::Snap(err));
             }
         };
-        disk_write_ms += writers_res?;
+        disk_write_ms += match writers_res {
+            Ok(ms) => ms,
+            Err(err) => {
+                if has_pending_history && let Ok(st) = Arc::try_unwrap(staging) {
+                    let _ = st.destroy().await;
+                }
+                return Err(err);
+            }
+        };
 
         if let Some(early_out) = early_res {
             let early_out = early_out?;
@@ -1105,6 +1216,7 @@ async fn snap1_ethrexdb_direct_sync(
             verify_cpu_ms += early_out.stats.verify_cpu_ms;
             disk_write_ms += early_out.stats.disk_write_ms;
             for (acct, verified_root) in early_out.verified_roots {
+                early_storage_touched.insert(acct);
                 storage_accounts.record_verified_storage_root(acct, verified_root);
                 if let Some((Some(pending_root), ivs)) =
                     storage_accounts.accounts_with_storage_root.get(&acct)
@@ -1215,6 +1327,16 @@ async fn snap1_ethrexdb_direct_sync(
         } else {
             StorageRangeDeferralMode::StrictFreshRoots
         };
+        let initial_clean_empty =
+            if !has_resumed_manifest && !pivot_refreshed && storage_attempts == 1 {
+                if early_storage_touched.is_empty() {
+                    CleanEmptyScope::All
+                } else {
+                    CleanEmptyScope::AllExcept(&early_storage_touched)
+                }
+            } else {
+                CleanEmptyScope::None
+            };
         match stream_storage_ranges_flat(
             peers,
             &mut storage_accounts,
@@ -1222,6 +1344,7 @@ async fn snap1_ethrexdb_direct_sync(
             &staging,
             deferral_mode,
             replace_existing,
+            initial_clean_empty,
         )
         .await
         {
@@ -1312,6 +1435,7 @@ async fn snap1_ethrexdb_direct_sync(
         let mut bulk_exhausted: HashSet<H256> = HashSet::new();
         let mut heavy_escalation_count: HashMap<H256, u8> = HashMap::new();
         let mut escalated_on_current_pivot: HashSet<H256> = HashSet::new();
+        let mut cleared_empty_accounts: HashSet<H256> = HashSet::new();
         let mut partition_start_shard: usize = 0;
         let mut heal_group_cursor: usize = 0;
         while !healing_done {
@@ -1399,10 +1523,15 @@ async fn snap1_ethrexdb_direct_sync(
                 }
             };
 
+            // Prune any accounts no longer in `healed_accounts` (e.g., deleted/EOA/reused) so
+            // `cleared_empty_accounts` stays strictly scoped to active cleared contracts.
+            cleared_empty_accounts.retain(|acct| storage_accounts.healed_accounts.contains(acct));
+
             if !partition.bulk_range_redownload.is_empty() {
                 const YIELD_CADENCE: usize = 4_096;
                 let bulk_contracts = partition.bulk_range_redownload.len();
                 let mut attempted_accounts = Vec::with_capacity(bulk_contracts);
+                let mut bulk_clean_empty = partition.proven_empty_bulk;
                 for (i, (acct, storage_root)) in
                     partition.bulk_range_redownload.into_iter().enumerate()
                 {
@@ -1413,10 +1542,16 @@ async fn snap1_ethrexdb_direct_sync(
                     storage_accounts
                         .accounts_with_storage_root
                         .insert(acct, (Some(storage_root), Vec::new()));
+                    // Consume cleared-empty provenance on dispatch so an interrupted or retried
+                    // attempt is NEVER mistakenly treated as clean-empty on a subsequent round.
+                    if cleared_empty_accounts.remove(&acct) {
+                        bulk_clean_empty.insert(acct);
+                    }
                     attempted_accounts.push(acct);
                 }
                 info!(
                     bulk_contracts,
+                    proven_empty_bulk = bulk_clean_empty.len(),
                     delta_heal_contracts = storage_accounts.healed_accounts.len(),
                     pruned_empty_or_missing = partition.pruned_empty_or_missing,
                     reused_verified = partition.reused_verified,
@@ -1437,6 +1572,7 @@ async fn snap1_ethrexdb_direct_sync(
                         &staging,
                         StorageRangeDeferralMode::FreshRootsBoundedDeferral,
                         true,
+                        CleanEmptyScope::Only(&bulk_clean_empty),
                     )
                     .await
                 };
@@ -1569,6 +1705,10 @@ async fn snap1_ethrexdb_direct_sync(
                 }
             }
 
+            // Any remaining cleared-empty account that was not dispatched to bulk could be written
+            // by `heal_flat_storage`, so clear provenance before entering delta healing.
+            cleared_empty_accounts.clear();
+
             let storage_outcome = {
                 let _heal_timer = SNAP_TELEMETRY.time_healing();
                 match heal_flat_storage(
@@ -1615,7 +1755,7 @@ async fn snap1_ethrexdb_direct_sync(
                         // mega-contracts) and crash-recovers cleanly if interrupted.
                         if let Err(err) = clear_escalated_storage_accounts(
                             &staging,
-                            escalated_to_clear,
+                            escalated_to_clear.clone(),
                             &mut heal_timings,
                         )
                         .await
@@ -1623,6 +1763,7 @@ async fn snap1_ethrexdb_direct_sync(
                             let _ = bg_codes.cancel_and_drain().await;
                             return Err(err);
                         }
+                        cleared_empty_accounts.extend(escalated_to_clear);
                     }
                     healing_done = false;
                 }
