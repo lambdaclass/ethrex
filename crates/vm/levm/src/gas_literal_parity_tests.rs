@@ -214,15 +214,6 @@ struct Run {
 
 impl Run {
     /// Whether the TCO path handed `op` to the opcode table.
-    #[cfg_attr(
-        not(all(
-            feature = "nightly-tco",
-            not(feature = "perf_opcode_timings"),
-            not(target_os = "zkvm"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )),
-        allow(dead_code)
-    )]
     fn went_slow(&self, op: u8) -> bool {
         self.slow_ops[usize::from(op >> 6)] & (1 << (op & 63)) != 0
     }
@@ -1277,6 +1268,20 @@ fn all_dispatch_paths_charge_gas_cost_for_every_opcode_and_fork() {
                                     failures.push(format!(
                                         "{ctx}: {path:?} refunded {}, expected {refund}",
                                         r.refunded
+                                    ));
+                                }
+                            }
+                        }
+
+                        // Before Amsterdam a resident slot is cleared by the TCO handler
+                        // itself (from Amsterdam on it hands every SSTORE to the opcode table):
+                        // the opcode handler charges and refunds the same, so only this shows
+                        // the TCO refund arm ran.
+                        if case.label == "SSTORE clear resident" && fork < Fork::Amsterdam {
+                            for (path, r) in &runs {
+                                if *path == Path::Tco && r.went_slow(0x55) {
+                                    failures.push(format!(
+                                        "{ctx}: the TCO handler handed SSTORE to the opcode table"
                                     ));
                                 }
                             }

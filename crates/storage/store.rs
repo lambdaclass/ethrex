@@ -2656,6 +2656,48 @@ type StashedAcceptedBlocks = Arc<
 
 const MAX_STASHED_TRACKED: usize = 16_384;
 
+/// Test-only hook the persist worker runs when it is about to publish a layer cache it
+/// built from the snapshot `trie` (a block's layer install or a commit), keyed by the
+/// address of the store's `trie_cache` so parallel tests do not see each other's hooks.
+/// Race tests use it to observe the worker's snapshot and to hold its publication.
+#[cfg(test)]
+pub(crate) mod publish_hook {
+    use super::{Arc, RwLock, TrieLayerCache};
+    use std::collections::HashMap;
+    use std::sync::{Mutex, PoisonError};
+
+    type Hook = Box<dyn FnOnce(&RwLock<Arc<TrieLayerCache>>, &Arc<TrieLayerCache>) + Send>;
+
+    static HOOKS: Mutex<Option<HashMap<usize, Hook>>> = Mutex::new(None);
+
+    fn key(trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>) -> usize {
+        Arc::as_ptr(trie_cache) as usize
+    }
+
+    /// Runs `hook` at the next publication by the worker of the store owning `trie_cache`.
+    pub(crate) fn set(
+        trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>,
+        hook: impl FnOnce(&RwLock<Arc<TrieLayerCache>>, &Arc<TrieLayerCache>) + Send + 'static,
+    ) {
+        HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(HashMap::new)
+            .insert(key(trie_cache), Box::new(hook));
+    }
+
+    pub(super) fn run(trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>, trie: &Arc<TrieLayerCache>) {
+        let hook = HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            .and_then(|hooks| hooks.remove(&key(trie_cache)));
+        if let Some(hook) = hook {
+            hook(trie_cache, trie);
+        }
+    }
+}
+
 /// See `Store::overlay_swap_hook`.
 #[cfg(test)]
 #[derive(Default)]
@@ -16018,6 +16060,8 @@ fn apply_trie_phase1(
             storage_updates,
             wiped_storages,
         );
+        #[cfg(test)]
+        publish_hook::run(trie_cache, &trie);
         *trie_cache.write().map_err(|_| StoreError::LockError)? = Arc::new(trie_mut);
         let needs_durable_clear = if let Ok(mut stashed) = stashed_accepted_blocks.write() {
             let (set, order, overflowed) = &mut *stashed;
@@ -16964,6 +17008,8 @@ fn commit_to_disk_with_fkv_trust(
     // SAFETY: `install_overlay_for_reorg` rendezvous-pings this worker before
     // swapping `trie_cache`, so no concurrent RCU can race the write-back here.
     // See the Ping comment in `install_overlay_for_reorg`.
+    #[cfg(test)]
+    publish_hook::run(trie_cache, trie);
     *trie_cache.write().map_err(|_| StoreError::LockError)? = Arc::new(trie_mut);
     let committed_disk_root = last_account_root_row.and_then(|row| {
         if row.is_some_and(|bytes| bytes.len() > MAX_TRIE_NODE_RLP_BYTES) {
