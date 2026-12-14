@@ -361,7 +361,7 @@ pub async fn run_ef_test(
 
 /// With a flat state cache, checks after a fixture's blocks that the cache followed them
 /// and holds the store's values. A fixture with a block it expects to import must leave
-/// the cache at a block the store has (so blocks were applied to it, not skipped), and
+/// the cache at the last such block (so blocks were applied to it, not skipped), and
 /// every account and storage slot the cache holds must equal the store's at that block.
 /// The fixture's own post-state check reads through the store, so without this a cache
 /// that was never attached, or held a stale entry no later block read, would go unseen.
@@ -388,6 +388,24 @@ fn check_flat_state_cache(
         }
         return Ok(());
     };
+    // The cache adopts a block's parent when it attaches, so a tip that is merely a stored
+    // block (the genesis, or the parent of the last block) is reached even when no block was
+    // ever applied to it. Applying the fixture's blocks leaves it at the last one imported.
+    let last_imported = test
+        .blocks
+        .iter()
+        .rev()
+        .filter(|b| b.expect_exception.is_none())
+        .find_map(|b| CoreBlock::decode(b.rlp.as_ref()).ok())
+        .map(|b| b.hash());
+    if let Some(last) = last_imported
+        && tip != last
+    {
+        return Err(format!(
+            "{test_key}: the flat state cache is at {tip:#x}, not at the fixture's last \
+             imported block {last:#x}, so it did not apply the fixture's blocks"
+        ));
+    }
     let root = store
         .get_block_header_by_hash(tip)
         .map_err(|e| format!("{test_key}: reading the cache tip's header: {e}"))?

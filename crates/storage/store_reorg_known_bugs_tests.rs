@@ -25,6 +25,11 @@
 //! that lock or a commit already queued past it; U4 needs a block past `newPayload`'s
 //! deep-reorg guard. Both show that `install_overlay_for_reorg`'s own claim, that a
 //! rendezvous before the swap makes it safe, does not hold.
+//!
+//! Each of U2 and U4 also counts the rounds that sent their message inside the swap
+//! window, read from the test-only probe `Store::overlay_swap_window`, and fails if none
+//! did. Without that, a fixed store and a delay sweep that never reached the window would
+//! both pass.
 
 use super::*;
 use crate::api::tables::STATE_HISTORY;
@@ -252,6 +257,16 @@ fn send(store: &Store, message: PersistMessage) {
     guard.as_ref().unwrap().send(message).unwrap();
 }
 
+/// Sends `message` and reports whether the send landed inside `install_overlay_for_reorg`'s
+/// swap window, between its last persist-worker rendezvous and its layer-cache swap: the
+/// window probe is odd and unchanged on both sides of the send.
+fn send_in_window(store: &Store, message: PersistMessage) -> bool {
+    let before = store.overlay_swap_window.load(Ordering::SeqCst);
+    send(store, message);
+    let after = store.overlay_swap_window.load(Ordering::SeqCst);
+    before == after && before % 2 == 1
+}
+
 fn overlay_installed(store: &Store) -> bool {
     store.trie_cache.read().unwrap().overlay().is_some()
 }
@@ -283,6 +298,7 @@ fn reorg_known_bugs_u4_block_layer_install_does_not_drop_a_concurrent_overlay() 
 
     const ROUNDS: u32 = 5_000;
     let mut lost = 0u32;
+    let mut in_window = 0u32;
     for round in 0..ROUNDS {
         // Start each round from a cache without an overlay.
         store.abort_reorg().unwrap();
@@ -294,20 +310,28 @@ fn reorg_known_bugs_u4_block_layer_install_does_not_drop_a_concurrent_overlay() 
             let job = block_job(u64::from(round), 2_000);
             std::thread::spawn(move || {
                 spin_for(delay);
-                send(&store, PersistMessage::Block(job));
+                send_in_window(&store, PersistMessage::Block(job))
             })
         };
         store.install_overlay_for_reorg(11, 10, |_| None).unwrap();
-        sender.join().unwrap();
+        if sender.join().unwrap() {
+            in_window += 1;
+        }
         store.rendezvous_persist_worker("u4").unwrap();
         if !overlay_installed(&store) {
             lost += 1;
         }
     }
+    // Without this a fixed store and a sweep that never reaches the window look the same.
+    assert!(
+        in_window > 0,
+        "no round sent its block between the install's last rendezvous and its swap, so no \
+         round raced the install"
+    );
     assert_eq!(
         lost, 0,
         "{lost} of {ROUNDS} overlay installs were overwritten by a concurrent block's layer \
-         install"
+         install ({in_window} rounds sent the block inside the swap window)"
     );
 }
 
@@ -358,6 +382,7 @@ fn reorg_known_bugs_u2_forkchoice_reconciliation_does_not_drop_a_concurrent_over
     const ROUNDS: u32 = 5_000;
     let mut lost = 0u32;
     let mut reconciled = 0u32;
+    let mut in_window = 0u32;
     for round in 0..ROUNDS {
         // Overlay A, and T, the first new-chain block on it, as a layer.
         write_overlay_journal(&backend, pivot_a, 10);
@@ -381,11 +406,13 @@ fn reorg_known_bugs_u2_forkchoice_reconciliation_does_not_drop_a_concurrent_over
             let store = store.clone();
             std::thread::spawn(move || {
                 spin_for(delay);
-                send(&store, PersistMessage::Commit(t_root));
+                send_in_window(&store, PersistMessage::Commit(t_root))
             })
         };
         store.install_overlay_for_reorg(21, 20, |_| None).unwrap();
-        committer.join().unwrap();
+        if committer.join().unwrap() {
+            in_window += 1;
+        }
         store.rendezvous_persist_worker("u2").unwrap();
         if !overlay_installed(&store) {
             lost += 1;
@@ -407,9 +434,14 @@ fn reorg_known_bugs_u2_forkchoice_reconciliation_does_not_drop_a_concurrent_over
         reconciled > 0,
         "no round's commit reconciled overlay A, so no round could race the install"
     );
+    assert!(
+        in_window > 0,
+        "no round sent its commit between the install's last rendezvous and its swap, so no \
+         round raced the install"
+    );
     assert_eq!(
         lost, 0,
         "{lost} of {ROUNDS} overlay installs were overwritten by a concurrent forkchoice \
-         reconciliation commit"
+         reconciliation commit ({in_window} rounds sent the commit inside the swap window)"
     );
 }

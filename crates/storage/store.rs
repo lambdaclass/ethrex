@@ -2721,6 +2721,11 @@ pub struct Store {
     /// deletion in `commit_to_disk_with_fkv_trust` so `deep_reorg_marker_active` never diverges
     /// from durable disk state. Only acquired on deep-reorg marker transitions.
     deep_reorg_marker_lock: Arc<Mutex<()>>,
+    /// Test-only probe of `install_overlay_for_reorg`'s swap window: odd from the return of
+    /// its last persist-worker rendezvous until the layer cache is swapped, even otherwise.
+    /// Race tests read it around a send to prove the send landed inside the window.
+    #[cfg(test)]
+    overlay_swap_window: Arc<AtomicU64>,
     /// Seqlock-style generation counter for flat-KV table clears/invalidations: even while
     /// quiescent, odd while a clear or deep-reorg invalidation is in flight. Snapshot binders
     /// and live flat reads check this counter across reads so no reader ever trusts stale
@@ -6471,6 +6476,8 @@ impl Store {
                 has_deep_reorg_marker,
             )),
             deep_reorg_marker_lock: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            overlay_swap_window: Arc::new(AtomicU64::new(0)),
             fkv_table_gen: Arc::new(AtomicU64::new(0)),
             fkv_rebuild_required: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             has_invalid_chains: Arc::new(std::sync::atomic::AtomicBool::new(
@@ -11701,9 +11708,15 @@ impl Store {
         // Rendezvous a second time after scanning STATE_HISTORY so any block enqueued during
         // the journal scan drains before swapping `trie_cache`.
         self.rendezvous_persist_worker("install_overlay_for_reorg")?;
+        #[cfg(test)]
+        self.overlay_swap_window
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
         *guard = Arc::new(fresh);
+        #[cfg(test)]
+        self.overlay_swap_window
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.trie_commits.bump_epoch();
         Ok(())
     }
