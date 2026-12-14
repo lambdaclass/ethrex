@@ -5356,12 +5356,27 @@ impl Store {
     where
         F: FnMut(Receipt) -> std::ops::ControlFlow<()>,
     {
+        self.visit_indexed_receipts_sync(block_hash, start_index, |_, receipt| visit(receipt))
+    }
+
+    /// [`Self::visit_receipts_for_block_from_index_sync`], with the index each receipt is
+    /// stored at in its block, so a caller can tell a receipt missing between two stored
+    /// ones from the end of the block's receipts.
+    pub fn visit_indexed_receipts_sync<F>(
+        &self,
+        block_hash: &BlockHash,
+        start_index: u64,
+        mut visit: F,
+    ) -> Result<(), StoreError>
+    where
+        F: FnMut(u64, Receipt) -> std::ops::ControlFlow<()>,
+    {
         let buffered = self.buffer()?.get_buffered_block(block_hash);
         if let Some(b) = buffered {
             let start = usize::try_from(start_index).unwrap_or(usize::MAX);
             if start < b.receipts.len() {
-                for receipt in &b.receipts[start..] {
-                    if visit(receipt.clone()).is_break() {
+                for (index, receipt) in (start_index..).zip(&b.receipts[start..]) {
+                    if visit(index, receipt.clone()).is_break() {
                         break;
                     }
                 }
@@ -17736,7 +17751,7 @@ fn read_receipts_from_index(
     max_count: Option<usize>,
 ) -> Result<Vec<Receipt>, StoreError> {
     let mut receipts = Vec::new();
-    visit_receipts_from_index(backend, block_hash, start_index, |receipt| {
+    visit_receipts_from_index(backend, block_hash, start_index, |_, receipt| {
         receipts.push(receipt);
         if let Some(max) = max_count
             && receipts.len() >= max
@@ -17749,8 +17764,8 @@ fn read_receipts_from_index(
     Ok(receipts)
 }
 
-/// Prefix-iterates receipts for `block_hash` from `start_index`, stopping early when `visit`
-/// returns `ControlFlow::Break(())`.
+/// Prefix-iterates receipts for `block_hash` from `start_index`, each with the index its key
+/// holds, stopping early when `visit` returns `ControlFlow::Break(())`.
 fn visit_receipts_from_index<F>(
     backend: &dyn StorageBackend,
     block_hash: &BlockHash,
@@ -17758,7 +17773,7 @@ fn visit_receipts_from_index<F>(
     mut visit: F,
 ) -> Result<(), StoreError>
 where
-    F: FnMut(Receipt) -> std::ops::ControlFlow<()>,
+    F: FnMut(u64, Receipt) -> std::ops::ControlFlow<()>,
 {
     let txn = backend.begin_read()?;
     let prefix = block_hash.as_bytes().to_vec();
@@ -17772,10 +17787,14 @@ where
         if !k.starts_with(&prefix) {
             break;
         }
-        if k.len() != 40 {
+        let Some(index) = k
+            .get(32..)
+            .and_then(|index| <[u8; 8]>::try_from(index).ok())
+            .map(u64::from_be_bytes)
+        else {
             continue;
-        }
-        if visit(Receipt::decode_storage(v.as_ref())?).is_break() {
+        };
+        if visit(index, Receipt::decode_storage(v.as_ref())?).is_break() {
             break;
         }
     }
