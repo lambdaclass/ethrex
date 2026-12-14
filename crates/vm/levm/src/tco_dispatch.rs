@@ -4485,6 +4485,10 @@ extern "rust-preserve-none" fn op_tload(
                 store_u64(top, 0);
                 dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
             }
+            if inline_len == crate::environment::TRANSIENT_SPILLED_EMPTY {
+                store_u64(top, 0);
+                dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
+            }
             become op_tload_lookup(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
         }
     }
@@ -4989,6 +4993,8 @@ impl VM<'_> {
             CANCEL_NONE
         };
         let tco_table = select_tco_table(self.env.config.fork, cancel_mode);
+        let cold_sload_cost = gas_cost::cold_storage_access_cost(self.env.config.fork) as i64;
+        let warm_extcodesize_cost = gas_cost::extcodesize(false, self.env.config.fork)? as i64;
         self.tco_cache.is_native_keccak = self.crypto.is_native_keccak256();
         self.tco_cache.clear_pointers();
 
@@ -5012,12 +5018,11 @@ impl VM<'_> {
                 .len()
                 .saturating_sub(BYTECODE_PADDING)
                 .div_ceil(8);
-            let warm_extcodesize_cost = gas_cost::extcodesize(false, self.env.config.fork)? as i64;
             self.tco_cache.enter_chain(
                 self.db,
                 &jumpdests[..jumpdests.len().min(max_jd_bytes)],
                 self.tx_epoch,
-                gas_cost::cold_storage_access_cost(self.env.config.fork) as i64,
+                cold_sload_cost,
                 warm_extcodesize_cost,
                 self.substate.has_access_list_slots,
             );
@@ -10165,7 +10170,7 @@ mod tests {
             let hb_slot = Arc::new(AtomicU64::new(7u64 << 32));
             let hb_cb = hb_slot.clone();
             let call_idx = Arc::new(AtomicUsize::new(0));
-            let idx_cb = call_idx.clone();
+            let idx_cb = call_idx;
             let sampled_jumps = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
             let jumps_cb = sampled_jumps.clone();
             let mut db = GeneralizedDatabase::new(Arc::new(HookedBlockHashDb {
@@ -11901,10 +11906,7 @@ mod tests {
                 let len = bc.len();
                 if suffix.len() == 6 && suffix[2] == 0x60 {
                     bc[len - 5] = (dest & 0xFF) as u8;
-                } else if suffix.len() == 7 {
-                    bc[len - 6] = ((dest >> 8) & 0xFF) as u8;
-                    bc[len - 5] = (dest & 0xFF) as u8;
-                } else if suffix.len() == 6 {
+                } else if suffix.len() == 7 || suffix.len() == 6 {
                     bc[len - 6] = ((dest >> 8) & 0xFF) as u8;
                     bc[len - 5] = (dest & 0xFF) as u8;
                 }
@@ -12310,9 +12312,11 @@ mod tests {
         }
     }
 
+    type RichAccountEntry = (u64, U256, Option<Code>, BTreeMap<H256, U256>);
+
     struct RichEnvDb {
         sender: Address,
-        accounts: BTreeMap<Address, (u64, U256, Option<Code>, BTreeMap<H256, U256>)>,
+        accounts: BTreeMap<Address, RichAccountEntry>,
     }
 
     impl Database for RichEnvDb {
@@ -12386,8 +12390,9 @@ mod tests {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_rich_three_way(
-        accounts: &BTreeMap<Address, (u64, U256, Option<Code>, BTreeMap<H256, U256>)>,
+        accounts: &BTreeMap<Address, RichAccountEntry>,
         target: Address,
         fork: Fork,
         gas_limit: u64,
@@ -13090,7 +13095,7 @@ mod tests {
                     // SELFBALANCE
                     4 => bc.push(0x47),
                     // BALANCE / EXTCODESIZE / EXTCODEHASH on self, origin, precompile, callee, eoa_nonempty, eoa_empty
-                    5 | 6 | 7 => {
+                    5..=7 => {
                         match rng.range(6) {
                             0 => bc.push(0x30),                             // ADDRESS (self)
                             1 => bc.push(0x32),                             // ORIGIN (warm)
@@ -13103,7 +13108,7 @@ mod tests {
                         bc.push(q);
                     }
                     // 4-slot + 5th-slot SLOAD/SSTORE
-                    8 | 9 | 10 => {
+                    8..=10 => {
                         let slot = rng.range(6) as u8;
                         if rng.range(2) == 0 {
                             bc.extend_from_slice(&[0x60, slot, 0x54]);

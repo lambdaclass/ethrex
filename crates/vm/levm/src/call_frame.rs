@@ -1383,6 +1383,7 @@ impl<'a> VM<'a> {
 
     /// Restores the cache state to the state before changes made during the current callframe,
     /// preserving the checkpoint's BAL snapshot for `BackupHook::finalize_execution`.
+    #[inline]
     pub fn restore_cache_state(&mut self) -> Result<(), VMError> {
         let checkpoint = self.current_call_frame.journal_checkpoint;
         self.state_journal
@@ -1391,6 +1392,7 @@ impl<'a> VM<'a> {
 
     /// Consuming alias for [`Self::restore_cache_state`]; with the flat [`StateJournal`],
     /// rollback always drains the frame's journal tail in place with zero cloning.
+    #[inline]
     pub fn restore_cache_state_consuming(&mut self) -> Result<(), VMError> {
         let checkpoint = std::mem::take(&mut self.current_call_frame.journal_checkpoint);
         self.state_journal.rollback(checkpoint, self.db)

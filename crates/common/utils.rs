@@ -261,18 +261,28 @@ fn cpu_affinity_disabled() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn current_thread_affinity() -> Option<libc::cpu_set_t> {
-    // SAFETY: `cpu_set_t` is a plain bitmask POD struct; `sched_getaffinity(0, ...)`
-    // populates it for the calling thread and returns `0` on success.
+type CpuSetBytes = [u8; std::mem::size_of::<libc::cpu_set_t>()];
+
+#[cfg(target_os = "linux")]
+fn current_thread_affinity_with_bytes() -> Option<(libc::cpu_set_t, CpuSetBytes)> {
+    // SAFETY: `cpu_set_t` is a plain bitmask POD struct of `c_ulong` words with no
+    // uninitialized padding once zero-initialized via `std::mem::zeroed()` and populated by
+    // `sched_getaffinity(0, ...)`.
     #[allow(unsafe_code)]
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
-            Some(set)
+            let bytes: CpuSetBytes = std::mem::transmute_copy(&set);
+            Some((set, bytes))
         } else {
             None
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn current_thread_affinity() -> Option<libc::cpu_set_t> {
+    current_thread_affinity_with_bytes().map(|(set, _)| set)
 }
 
 #[cfg(target_os = "linux")]
@@ -300,9 +310,10 @@ fn affinity_cpus(set: &libc::cpu_set_t) -> Vec<usize> {
 }
 
 #[cfg(target_os = "linux")]
-fn build_cpu_set(cpus: &[usize]) -> libc::cpu_set_t {
+fn build_cpu_set_with_bytes(cpus: &[usize]) -> (libc::cpu_set_t, CpuSetBytes) {
     // SAFETY: `CPU_ZERO` and `CPU_SET` operate on a stack-local `cpu_set_t` with bounds-checked
-    // `cpu < libc::CPU_SETSIZE as usize`.
+    // `cpu < libc::CPU_SETSIZE as usize`, and `cpu_set_t` is a zero-initialized POD bitmask with
+    // no uninitialized padding bytes.
     #[allow(unsafe_code)]
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
@@ -312,8 +323,14 @@ fn build_cpu_set(cpus: &[usize]) -> libc::cpu_set_t {
                 libc::CPU_SET(cpu, &mut set);
             }
         }
-        set
+        let bytes: CpuSetBytes = std::mem::transmute_copy(&set);
+        (set, bytes)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn build_cpu_set(cpus: &[usize]) -> libc::cpu_set_t {
+    build_cpu_set_with_bytes(cpus).0
 }
 
 /// Reads SMT sibling CPU IDs for a single Linux CPU from sysfs topology.
@@ -529,6 +546,21 @@ fn core0_isolation_global() -> &'static std::sync::Mutex<Core0IsolationGlobal> {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct CachedCore0PlanData {
+    core0_cpu: usize,
+    single_cpu_set: libc::cpu_set_t,
+    warmer_bits: [u64; CPU_MASK_WORDS],
+    merkle_bits: [u64; CPU_MASK_WORDS],
+}
+
+#[cfg(target_os = "linux")]
+struct CachedCore0Plan {
+    affinity_bytes: CpuSetBytes,
+    plan: Option<CachedCore0PlanData>,
+}
+
+#[cfg(target_os = "linux")]
 thread_local! {
     /// Original un-narrowed affinity mask of this OS thread while narrowed by
     /// [`WorkerCore0YieldGuard`] or [`HybridPCorePinGuard`]. Preserved across failed restore
@@ -538,6 +570,55 @@ thread_local! {
     /// [`try_with_unpinned_thread_affinity`] before spawning lazy persistent thread pools.
     static THREAD_BASELINE_AFFINITY: std::cell::Cell<Option<libc::cpu_set_t>> =
         const { std::cell::Cell::new(None) };
+
+    /// Thread-local cache of `(Core0IsolationPlan, single_cpu_set_t)` keyed by exact raw
+    /// `cpu_set_t` byte-equality so steady-state `block_executor` iterations skip repeated
+    /// 1024-bit scans, `Vec` allocations, and SMT sibling mutex+clone lookups.
+    static TLS_CORE0_ISOLATION_PLAN: std::cell::RefCell<Option<CachedCore0Plan>> =
+        const { std::cell::RefCell::new(None) };
+
+    #[cfg(test)]
+    static TLS_CORE0_PLAN_COMPUTE_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_cached_core0_plan(
+    saved: &libc::cpu_set_t,
+    affinity_bytes: CpuSetBytes,
+) -> Option<CachedCore0PlanData> {
+    if let Some(cached) = TLS_CORE0_ISOLATION_PLAN.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .filter(|entry| entry.affinity_bytes == affinity_bytes)
+            .map(|entry| entry.plan)
+    }) {
+        return cached;
+    }
+    #[cfg(test)]
+    TLS_CORE0_PLAN_COMPUTE_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+    let allowed = affinity_cpus(saved);
+    // Do not cache `None` when sysfs topology read fails transiently (e.g. CPU hotplug).
+    let siblings = cached_smt_siblings_for_cpus(&allowed)?;
+    let plan =
+        select_core0_isolation_plan(&allowed, hybrid_p_core_ranges(), &siblings).map(|plan| {
+            let mut warmer_bits = [0u64; CPU_MASK_WORDS];
+            let mut merkle_bits = [0u64; CPU_MASK_WORDS];
+            Core0IsolationGlobal::set_bits(&mut warmer_bits, &plan.warmer_excluded);
+            Core0IsolationGlobal::set_bits(&mut merkle_bits, &plan.merkle_excluded);
+            CachedCore0PlanData {
+                core0_cpu: plan.core0_cpu,
+                single_cpu_set: build_cpu_set(&[plan.core0_cpu]),
+                warmer_bits,
+                merkle_bits,
+            }
+        });
+    TLS_CORE0_ISOLATION_PLAN.with(|cell| {
+        *cell.borrow_mut() = Some(CachedCore0Plan {
+            affinity_bytes,
+            plan,
+        });
+    });
+    plan
 }
 
 /// Opaque snapshot of an unrestored baseline CPU affinity mask carried from a parent thread to a
@@ -642,6 +723,10 @@ pub struct Core0IsolationSession {
     #[cfg(target_os = "linux")]
     core0_cpu: Option<usize>,
     #[cfg(target_os = "linux")]
+    single_cpu_set: Option<libc::cpu_set_t>,
+    #[cfg(target_os = "linux")]
+    cached_affinity_bytes: Option<CpuSetBytes>,
+    #[cfg(target_os = "linux")]
     owns_lease: bool,
     #[cfg(target_os = "linux")]
     lease_contended: bool,
@@ -658,6 +743,8 @@ impl Core0IsolationSession {
             if cpu_affinity_disabled() {
                 return Self {
                     core0_cpu: None,
+                    single_cpu_set: None,
+                    cached_affinity_bytes: None,
                     owns_lease: false,
                     lease_contended: false,
                     _not_send: std::marker::PhantomData,
@@ -670,6 +757,8 @@ impl Core0IsolationSession {
             if !restore_pending_thread_affinity() {
                 return Self {
                     core0_cpu: None,
+                    single_cpu_set: None,
+                    cached_affinity_bytes: None,
                     owns_lease: false,
                     lease_contended: false,
                     _not_send: std::marker::PhantomData,
@@ -678,30 +767,32 @@ impl Core0IsolationSession {
             if CORE0_ISOLATION_GEN.load(std::sync::atomic::Ordering::Acquire) != 0 {
                 return Self {
                     core0_cpu: None,
+                    single_cpu_set: None,
+                    cached_affinity_bytes: None,
                     owns_lease: false,
                     lease_contended: true,
                     _not_send: std::marker::PhantomData,
                 };
             }
-            let plan = (|| {
-                let saved = current_thread_affinity()?;
-                let allowed = affinity_cpus(&saved);
-                let siblings = cached_smt_siblings_for_cpus(&allowed)?;
-                select_core0_isolation_plan(&allowed, hybrid_p_core_ranges(), &siblings)
-            })();
-            if let Some(plan) = plan {
+            let saved_and_plan =
+                current_thread_affinity_with_bytes().and_then(|(saved, saved_bytes)| {
+                    resolve_cached_core0_plan(&saved, saved_bytes).map(|plan| (saved_bytes, plan))
+                });
+            if let Some((saved_bytes, plan)) = saved_and_plan {
                 let mut state = core0_isolation_global()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if !state.active && state.hybrid_fallback_pins == 0 {
                     state.active = true;
-                    Core0IsolationGlobal::set_bits(&mut state.warmer_bits, &plan.warmer_excluded);
-                    Core0IsolationGlobal::set_bits(&mut state.merkle_bits, &plan.merkle_excluded);
+                    state.warmer_bits = plan.warmer_bits;
+                    state.merkle_bits = plan.merkle_bits;
                     let epoch = state.next_gen;
                     state.next_gen = state.next_gen.wrapping_add(1).max(1);
                     CORE0_ISOLATION_GEN.store(epoch, std::sync::atomic::Ordering::Release);
                     return Self {
                         core0_cpu: Some(plan.core0_cpu),
+                        single_cpu_set: Some(plan.single_cpu_set),
+                        cached_affinity_bytes: Some(saved_bytes),
                         owns_lease: true,
                         lease_contended: false,
                         _not_send: std::marker::PhantomData,
@@ -709,6 +800,8 @@ impl Core0IsolationSession {
                 }
                 return Self {
                     core0_cpu: None,
+                    single_cpu_set: None,
+                    cached_affinity_bytes: None,
                     owns_lease: false,
                     lease_contended: true,
                     _not_send: std::marker::PhantomData,
@@ -716,6 +809,8 @@ impl Core0IsolationSession {
             }
             Self {
                 core0_cpu: None,
+                single_cpu_set: None,
+                cached_affinity_bytes: None,
                 owns_lease: false,
                 lease_contended: false,
                 _not_send: std::marker::PhantomData,
@@ -734,6 +829,8 @@ impl Core0IsolationSession {
         if self.owns_lease {
             self.owns_lease = false;
             self.core0_cpu = None;
+            self.single_cpu_set = None;
+            self.cached_affinity_bytes = None;
             let mut state = core0_isolation_global()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -762,10 +859,14 @@ impl Core0IsolationSession {
                 };
             }
             if let Some(core0_cpu) = self.core0_cpu {
-                if let Some(current) = current_thread_affinity() {
+                if let Some((current, current_bytes)) = current_thread_affinity_with_bytes() {
                     let baseline = THREAD_BASELINE_AFFINITY.get().unwrap_or(current);
-                    if affinity_cpus(&current).binary_search(&core0_cpu).is_ok() {
-                        let single = build_cpu_set(&[core0_cpu]);
+                    let contains_core0 = self.cached_affinity_bytes == Some(current_bytes)
+                        || affinity_cpus(&current).contains(&core0_cpu);
+                    if contains_core0 {
+                        let single = self
+                            .single_cpu_set
+                            .unwrap_or_else(|| build_cpu_set(&[core0_cpu]));
                         if set_thread_affinity(&single) {
                             THREAD_BASELINE_AFFINITY.set(Some(baseline));
                             return HybridPCorePinGuard {
@@ -1468,8 +1569,8 @@ mod tests {
             hybrid20[2 * p] = Some(vec![2 * p, 2 * p + 1]);
             hybrid20[2 * p + 1] = Some(vec![2 * p, 2 * p + 1]);
         }
-        for e in 12..20 {
-            hybrid20[e] = Some(vec![e]);
+        for (e, slot) in hybrid20.iter_mut().enumerate().skip(12) {
+            *slot = Some(vec![e]);
         }
         let all20: Vec<usize> = (0..20).collect();
         assert_eq!(
@@ -1733,5 +1834,62 @@ mod tests {
             });
             recover.join().expect("recovery thread completed");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tls_core0_isolation_plan_caches_by_cpu_set_bytes() {
+        let handle = std::thread::spawn(|| {
+            let Some((orig, orig_bytes)) = super::current_thread_affinity_with_bytes() else {
+                return;
+            };
+            let orig_cpus = super::affinity_cpus(&orig);
+            // Production intentionally skips caching on sysfs topology discovery failures; only
+            // assert TLS hit behavior when sysfs topology is accessible in this environment.
+            if super::cached_smt_siblings_for_cpus(&orig_cpus).is_none() {
+                return;
+            }
+            super::TLS_CORE0_PLAN_COMPUTE_COUNT.with(|c| c.set(0));
+            super::TLS_CORE0_ISOLATION_PLAN.with(|cell| *cell.borrow_mut() = None);
+
+            let first = super::resolve_cached_core0_plan(&orig, orig_bytes);
+            let after_first = super::TLS_CORE0_PLAN_COMPUTE_COUNT.with(|c| c.get());
+            assert_eq!(after_first, 1, "first call must compute the plan once");
+
+            // Second call with identical raw `cpu_set_t` bytes must hit TLS without recomputing.
+            let second = super::resolve_cached_core0_plan(&orig, orig_bytes);
+            let after_second = super::TLS_CORE0_PLAN_COMPUTE_COUNT.with(|c| c.get());
+            assert_eq!(
+                after_second, 1,
+                "second call with identical cpu_set_t must hit TLS cache"
+            );
+            assert_eq!(first.map(|p| p.core0_cpu), second.map(|p| p.core0_cpu));
+
+            // Changing the `cpu_set_t` bytes (e.g. restricting to 1 CPU) must miss and recompute.
+            if orig_cpus.len() >= 2 {
+                let (single, single_bytes) = super::build_cpu_set_with_bytes(&[orig_cpus[0]]);
+                let narrowed = super::resolve_cached_core0_plan(&single, single_bytes);
+                assert!(
+                    narrowed.is_none(),
+                    "single-CPU mask must yield no Core-0 isolation plan"
+                );
+                let after_third = super::TLS_CORE0_PLAN_COMPUTE_COUNT.with(|c| c.get());
+                assert_eq!(
+                    after_third, 2,
+                    "different cpu_set_t bytes must invalidate TLS entry and recompute"
+                );
+                // Repeated lookup on the same narrowed mask hits TLS too (caching `None`).
+                let narrowed_again = super::resolve_cached_core0_plan(&single, single_bytes);
+                assert!(narrowed_again.is_none());
+                assert_eq!(
+                    super::TLS_CORE0_PLAN_COMPUTE_COUNT.with(|c| c.get()),
+                    2,
+                    "cached None plan for same cpu_set_t must hit TLS"
+                );
+            }
+        });
+        handle
+            .join()
+            .expect("tls core0 cache test thread completed");
     }
 }

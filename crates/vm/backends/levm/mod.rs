@@ -20,8 +20,6 @@ use ethrex_common::constants::EMPTY_TRIE_HASH;
 #[cfg(feature = "rayon")]
 use ethrex_common::seeded_hash::{SeededHashMap, SeededHashSet};
 use ethrex_common::types::Code;
-#[cfg(feature = "rayon")]
-use ethrex_common::types::TxType;
 use ethrex_common::types::block_access_list::BlockAccessList;
 #[cfg(feature = "rayon")]
 use ethrex_common::types::block_access_list::{
@@ -32,15 +30,17 @@ use ethrex_common::types::block_access_list::{
 use ethrex_common::types::fee_config::FeeConfig;
 use ethrex_common::types::{AuthorizationTuple, EIP7702Transaction};
 #[cfg(feature = "rayon")]
+use ethrex_common::types::{CompactAccountUpdate, TxType};
+#[cfg(feature = "rayon")]
 use ethrex_common::types::{ReceiptsTrieBuilder, bloom_from_logs};
 #[cfg(feature = "rayon")]
 use ethrex_common::utils::u256_from_big_endian_const;
 use ethrex_common::{
     Address, Bloom, U256,
     types::{
-        AccessList, AccountUpdate, Block, BlockHeader, EIP1559Transaction, Fork, FrameReceipt,
-        GWEI_TO_WEI, GenericTransaction, INITIAL_BASE_FEE, Log, Receipt, Transaction, TxKind,
-        Withdrawal, requests::Requests,
+        AccessList, AccountUpdate, Block, BlockHeader, CompactAccountUpdateBatch,
+        EIP1559Transaction, Fork, FrameReceipt, GWEI_TO_WEI, GenericTransaction, INITIAL_BASE_FEE,
+        Log, Receipt, Transaction, TxKind, Withdrawal, requests::Requests,
     },
 };
 #[cfg(feature = "rayon")]
@@ -3493,25 +3493,37 @@ impl CommittedOverlay {
         (raw, cid, through)
     }
 
-    /// Advances `published_through_tx` (and the packed `commit_snapshot`) when Core 0 finishes a
-    /// transaction with empty pending buffers without needing a new log mutation, waking any
-    /// sleeping Wave-2 workers whose forwarded dependencies may have just retired.
+    /// Advances `published_through_tx` (and the packed `commit_snapshot`) lock-free when Core 0
+    /// finishes a transaction with empty pending buffers without needing `log.write()`, waking
+    /// any sleeping Wave-2 workers whose forwarded dependencies may have just retired.
     fn advance_published_through(&self, through: usize) {
         if self.published_through_tx.load(Ordering::Acquire) >= through {
             return;
         }
-        let Ok(mut log) = self.log.write() else {
-            return;
-        };
-        if through <= log.published_through_tx {
-            return;
+        self.published_through_tx
+            .fetch_max(through, Ordering::Release);
+        let mut advanced = false;
+        let mut cur = self.commit_snapshot.load(Ordering::Acquire);
+        loop {
+            let (cid, cur_through) = unpack_commit_snapshot(cur);
+            if cur_through >= through {
+                break;
+            }
+            let next = pack_commit_snapshot(cid, through);
+            match self.commit_snapshot.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    advanced = true;
+                    break;
+                }
+                Err(observed) => cur = observed,
+            }
         }
-        log.published_through_tx = through;
-        let snap = pack_commit_snapshot(log.commit_id, through);
-        self.published_through_tx.store(through, Ordering::Release);
-        self.commit_snapshot.store(snap, Ordering::Release);
-        drop(log);
-        if self.waiters.load(Ordering::Acquire) > 0 {
+        if advanced && self.waiters.load(Ordering::SeqCst) > 0 {
             self.wake_waiters();
         }
     }
@@ -3592,7 +3604,11 @@ impl CommittedOverlay {
         };
         let cid = log.commit_id + 1;
         log.commit_id = cid;
-        let prev_through = log.published_through_tx;
+        let prev_through = self
+            .published_through_tx
+            .load(Ordering::Acquire)
+            .max(log.published_through_tx);
+        log.published_through_tx = prev_through;
         if let Some(through) = flush_through_tx
             && through > log.published_through_tx
         {
@@ -3636,15 +3652,32 @@ impl CommittedOverlay {
         if any_clear {
             self.has_clears.store(true, Ordering::Release);
         }
-        let snap = pack_commit_snapshot(cid, log.published_through_tx);
-        self.published_through_tx
-            .store(log.published_through_tx, Ordering::Release);
+        let final_through = self
+            .published_through_tx
+            .fetch_max(log.published_through_tx, Ordering::AcqRel)
+            .max(log.published_through_tx);
+        log.published_through_tx = final_through;
         self.commit_id.store(cid, Ordering::Release);
-        self.commit_snapshot.store(snap, Ordering::Release);
+        // Monotonic CAS matching `advance_published_through` so `commit_snapshot` never regresses
+        // either half even if a concurrent watermark advance interleaves.
+        let mut cur_snap = self.commit_snapshot.load(Ordering::Acquire);
+        loop {
+            let (cur_cid, cur_through) = unpack_commit_snapshot(cur_snap);
+            let next_snap = pack_commit_snapshot(cur_cid.max(cid), cur_through.max(final_through));
+            match self.commit_snapshot.compare_exchange_weak(
+                cur_snap,
+                next_snap,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => cur_snap = observed,
+            }
+        }
         drop(log);
         // Wake sleeping Wave-2 workers when slots/codes changed or when a flush boundary advanced
         // (which may retire a speculative dependency), keeping core-0 overhead near zero.
-        if (has_slot_or_code || through_advanced) && self.waiters.load(Ordering::Acquire) > 0 {
+        if (has_slot_or_code || through_advanced) && self.waiters.load(Ordering::SeqCst) > 0 {
             let _guard = self
                 .notify_lock
                 .lock()
@@ -3655,7 +3688,7 @@ impl CommittedOverlay {
     }
 
     fn finish(&self) {
-        self.done.store(true, Ordering::Release);
+        self.done.store(true, Ordering::SeqCst);
         self.wake_waiters();
     }
 
@@ -3674,28 +3707,28 @@ impl CommittedOverlay {
         seen_spec_ver: usize,
         should_stop: &(dyn Fn() -> bool + Sync),
     ) {
-        if self.done.load(Ordering::Acquire)
+        if self.done.load(Ordering::SeqCst)
             || should_stop()
-            || self.commit_snapshot.load(Ordering::Acquire) != seen_commit_snap
+            || self.commit_snapshot.load(Ordering::SeqCst) != seen_commit_snap
             || spec_index.version() != seen_spec_ver
         {
             return;
         }
-        self.waiters.fetch_add(1, Ordering::AcqRel);
+        self.waiters.fetch_add(1, Ordering::SeqCst);
         let guard = self
             .notify_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if !self.done.load(Ordering::Acquire)
+        if !self.done.load(Ordering::SeqCst)
             && !should_stop()
-            && self.commit_snapshot.load(Ordering::Acquire) == seen_commit_snap
+            && self.commit_snapshot.load(Ordering::SeqCst) == seen_commit_snap
             && spec_index.version() == seen_spec_ver
         {
             let _ = self
                 .notify_cvar
                 .wait_timeout(guard, std::time::Duration::from_millis(1));
         }
-        self.waiters.fetch_sub(1, Ordering::AcqRel);
+        self.waiters.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -6700,6 +6733,10 @@ impl Database for WarmingStore {
 
     fn record_block_writes(&self, updates: &[AccountUpdate]) {
         self.inner.record_block_writes(updates);
+    }
+
+    fn record_block_writes_compact(&self, batch: &CompactAccountUpdateBatch) {
+        self.inner.record_block_writes_compact(batch);
     }
 
     fn peek_account_code(&self, code_hash: H256) -> Option<Code> {
@@ -10050,6 +10087,46 @@ fn receipts_hasher_queue() -> Option<&'static std::sync::mpsc::SyncSender<Receip
     .as_ref()
 }
 
+/// Dedicated 2-thread pool for parallelizing mega-log bursts (`>= 512` logs across `>= 2`
+/// receipts) inside [`StreamingReceiptsHasher`]. Lazily created ONLY on genuine mega-log bursts
+/// (so ordinary blocks incur zero persistent Rayon spin-wait threads), strictly independent from
+/// the global Rayon pool (zero circular deadlock even when a caller invokes VM execution from a
+/// global Rayon worker while `finish()` blocks on `recv()`), and never invokes
+/// `PERSISTENT_WORKER_START_HOOK` (consuming zero storage I/O registration slots).
+#[cfg(feature = "rayon")]
+fn receipts_parallel_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    if let Some(pool) = POOL.get() {
+        return pool.as_ref();
+    }
+    ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
+        POOL.get_or_init(|| {
+            match rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .thread_name(|i| format!("receipts-par-{i}"))
+                .build()
+            {
+                Ok(pool) => Some(pool),
+                Err(err) => {
+                    warn_contained(|| {
+                        ::tracing::warn!(
+                            "Failed to create streaming receipts parallel thread pool: {err}"
+                        );
+                    });
+                    None
+                }
+            }
+        })
+    })?
+    .as_ref()
+}
+
+#[cfg(all(test, feature = "rayon"))]
+static STREAMING_RECEIPTS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(all(test, feature = "rayon"))]
+static TEST_RECEIPTS_PARALLEL_BURSTS: AtomicUsize = AtomicUsize::new(0);
+
 #[cfg(feature = "rayon")]
 static RECEIPTS_HASHER_BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -10078,6 +10155,12 @@ struct StreamingReceiptsHasher {
 #[cfg(feature = "rayon")]
 impl StreamingReceiptsHasher {
     const BATCH_SIZE: usize = 8;
+    /// Flush immediately when a receipt carries this many logs so heavy tail receipts begin
+    /// hashing on the background worker without sitting buffered on Core 0.
+    const HEAVY_RECEIPT_LOGS: usize = 96;
+    /// Minimum total logs across `>= 2` coalesced receipts before dispatching onto
+    /// [`receipts_parallel_pool`], avoiding spin-wait worker overhead on ordinary blocks.
+    const PARALLEL_BURST_MIN_LOGS: usize = 512;
 
     /// Claims the dedicated single-thread receipts hasher worker if idle; returns `None` when
     /// another block is concurrently streaming so independent imports fall back to batch hashing
@@ -10099,13 +10182,31 @@ impl StreamingReceiptsHasher {
             let _lease = lease;
             let _worker_pin = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
             let mut receipts = Vec::with_capacity(capacity);
-            let mut builder = ReceiptsTrieBuilder::new();
-            while let Ok(batch) = batch_rx.recv() {
+            let mut builder = ReceiptsTrieBuilder::with_len(capacity);
+            while let Ok(mut batch) = batch_rx.recv() {
                 if worker_aborted.load(Ordering::Relaxed) {
                     return;
                 }
-                for (idx, receipt, precomputed_bloom) in batch {
-                    builder.push(idx, &receipt, precomputed_bloom, &NativeCrypto);
+                // Coalesce any additional already-queued batches (e.g. a burst of heavy tail
+                // receipts reused rapidly by Core 0) so `push_batch` can hash mega-log bursts
+                // in parallel without blocking Core 0.
+                while let Ok(more) = batch_rx.try_recv() {
+                    batch.extend(more);
+                }
+                if worker_aborted.load(Ordering::Relaxed) {
+                    return;
+                }
+                let parallel_burst = batch.len() >= 2
+                    && batch.iter().map(|(_, r, _)| r.logs.len()).sum::<usize>()
+                        >= Self::PARALLEL_BURST_MIN_LOGS;
+                if parallel_burst && let Some(pool) = receipts_parallel_pool() {
+                    #[cfg(test)]
+                    TEST_RECEIPTS_PARALLEL_BURSTS.fetch_add(1, Ordering::Relaxed);
+                    pool.install(|| builder.push_batch(&batch, &NativeCrypto));
+                } else {
+                    builder.push_batch_sequential(&batch, &NativeCrypto);
+                }
+                for (_, receipt, _) in batch {
                     receipts.push(receipt);
                 }
             }
@@ -10113,6 +10214,8 @@ impl StreamingReceiptsHasher {
                 return;
             }
             let (root, bloom) = builder.finish(&NativeCrypto);
+            drop(_worker_pin);
+            drop(_lease);
             let _ = done_tx.send((receipts, root, bloom));
         });
         if queue.try_send(job).is_err() {
@@ -10128,8 +10231,9 @@ impl StreamingReceiptsHasher {
     }
 
     fn push(&mut self, idx: usize, receipt: Receipt, precomputed_bloom: Option<Bloom>) {
+        let flush_now = receipt.logs.len() >= Self::HEAVY_RECEIPT_LOGS;
         self.batch.push((idx, receipt, precomputed_bloom));
-        if self.batch.len() >= Self::BATCH_SIZE
+        if (flush_now || self.batch.len() >= Self::BATCH_SIZE)
             && let Some(tx) = self.tx.as_ref()
         {
             let batch = std::mem::replace(&mut self.batch, Vec::with_capacity(Self::BATCH_SIZE));
@@ -10150,6 +10254,24 @@ impl StreamingReceiptsHasher {
         self.close_input();
         self.finished = true;
         self.rx.recv().ok()
+    }
+
+    #[cfg(test)]
+    fn finish_timeout(
+        mut self,
+        timeout: std::time::Duration,
+    ) -> Option<(Vec<Receipt>, H256, Bloom)> {
+        self.close_input();
+        match self.rx.recv_timeout(timeout) {
+            Ok(res) => {
+                self.finished = true;
+                Some(res)
+            }
+            Err(_) => {
+                self.aborted.store(true, Ordering::Relaxed);
+                None
+            }
+        }
     }
 }
 
@@ -11940,6 +12062,27 @@ fn fetch_misses(
     }
 }
 
+/// Non-generic merkleizer channel sink allowing [`LEVM::execute_block_pipeline`] (legacy
+/// `Sender<Vec<AccountUpdate>>`) and [`LEVM::execute_block_pipeline_compact`] (zero-HashMap
+/// `Sender<CompactAccountUpdateBatch>`) to share a single compiled implementation without
+/// doubling the hot execution loop's instruction-cache footprint via monomorphization.
+enum MerkleizerSender {
+    Compact(Sender<CompactAccountUpdateBatch>),
+    Legacy(Sender<Vec<AccountUpdate>>),
+}
+
+impl MerkleizerSender {
+    #[inline]
+    fn send_compact(&self, batch: CompactAccountUpdateBatch) -> Result<(), String> {
+        match self {
+            Self::Compact(tx) => tx.send(batch).map_err(|e| e.to_string()),
+            Self::Legacy(tx) => tx
+                .send(batch.into_account_updates())
+                .map_err(|e| e.to_string()),
+        }
+    }
+}
+
 impl LEVM {
     /// Execute a block and return the execution result.
     ///
@@ -12200,6 +12343,62 @@ impl LEVM {
         stateless_validator: Option<&dyn StatelessValidator>,
         warmed: Option<&WarmedTxs>,
     ) -> Result<(BlockExecutionResult, Option<BlockAccessList>), EvmError> {
+        Self::execute_block_pipeline_inner(
+            block,
+            db,
+            vm_type,
+            merkleizer.map(MerkleizerSender::Legacy),
+            queue_length,
+            crypto,
+            header_bal,
+            bal_parallel_exec_enabled,
+            stateless_validator,
+            warmed,
+        )
+    }
+
+    /// Streaming pipeline entry point that emits flat-arena [`CompactAccountUpdateBatch`]
+    /// messages without intermediate per-account `SeededHashMap` allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_block_pipeline_compact(
+        block: &Block,
+        db: &mut GeneralizedDatabase,
+        vm_type: VMType,
+        merkleizer: Option<Sender<CompactAccountUpdateBatch>>,
+        queue_length: &AtomicUsize,
+        crypto: &dyn Crypto,
+        header_bal: Option<Arc<BlockAccessList>>,
+        bal_parallel_exec_enabled: bool,
+        stateless_validator: Option<&dyn StatelessValidator>,
+        warmed: Option<&WarmedTxs>,
+    ) -> Result<(BlockExecutionResult, Option<BlockAccessList>), EvmError> {
+        Self::execute_block_pipeline_inner(
+            block,
+            db,
+            vm_type,
+            merkleizer.map(MerkleizerSender::Compact),
+            queue_length,
+            crypto,
+            header_bal,
+            bal_parallel_exec_enabled,
+            stateless_validator,
+            warmed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_block_pipeline_inner(
+        block: &Block,
+        db: &mut GeneralizedDatabase,
+        vm_type: VMType,
+        merkleizer: Option<MerkleizerSender>,
+        queue_length: &AtomicUsize,
+        crypto: &dyn Crypto,
+        header_bal: Option<Arc<BlockAccessList>>,
+        bal_parallel_exec_enabled: bool,
+        stateless_validator: Option<&dyn StatelessValidator>,
+        warmed: Option<&WarmedTxs>,
+    ) -> Result<(BlockExecutionResult, Option<BlockAccessList>), EvmError> {
         let chain_config = db.store.get_chain_config()?;
         let is_amsterdam = chain_config.is_amsterdam_activated(block.header.timestamp);
         let is_lstar = chain_config.is_lstar_activated(block.header.timestamp);
@@ -12289,7 +12488,7 @@ impl LEVM {
             // truth for storage slots); merge any removed/destroyed entries from
             // `initial_accounts_state` and scrub all tx-local `SlotEntry` metadata so
             // BAL-parallel worker DBs import pure committed values with `tx_epoch == 0`.
-            LEVM::get_state_transitions_tx(db)?;
+            LEVM::get_state_transitions_tx_compact(db)?;
             let mut system_seed_map = std::mem::take(&mut db.current_accounts_state);
             for (addr, acc) in std::mem::take(&mut db.initial_accounts_state) {
                 system_seed_map.entry(addr).or_insert(acc);
@@ -13098,20 +13297,23 @@ impl LEVM {
 
     ///
     /// For each account in the BAL, extracts the **final** post-block state
-    /// (highest `block_access_index` entry per field) and builds an AccountUpdate.
+    /// (highest `block_access_index` entry per field) and builds a flat-arena
+    /// [`CompactAccountUpdateBatch`] without per-account `SeededHashMap` allocations.
     /// State comes entirely from the BAL — no execution needed.
     #[cfg(feature = "rayon")]
-    fn bal_to_account_updates(
+    fn bal_to_account_updates_compact(
         bal: &BlockAccessList,
         store: &dyn Database,
-    ) -> Result<Vec<AccountUpdate>, EvmError> {
+    ) -> Result<CompactAccountUpdateBatch, EvmError> {
         use ethrex_common::types::AccountInfo;
 
-        let mut updates = Vec::new();
+        let bal_accounts = bal.accounts();
+        let total_slots: usize = bal_accounts.iter().map(|ac| ac.storage_changes.len()).sum();
+        let mut accounts = Vec::with_capacity(bal_accounts.len());
+        let mut storage_slots = Vec::with_capacity(total_slots);
 
         // Batch prefetch all accounts with writes so per-account lookups are cache hits
-        let write_addrs: Vec<Address> = bal
-            .accounts()
+        let write_addrs: Vec<Address> = bal_accounts
             .iter()
             .filter(|ac| {
                 !ac.balance_changes.is_empty()
@@ -13126,7 +13328,7 @@ impl LEVM {
         // Propagating it here would let a prefetch turn into a block-processing error.
         let _ = store.prefetch_accounts(&write_addrs);
 
-        for acct_changes in bal.accounts() {
+        for acct_changes in bal_accounts {
             let addr = acct_changes.address;
 
             // Skip accounts with only reads and no writes
@@ -13171,17 +13373,29 @@ impl LEVM {
                 (prestate.code_hash, None)
             };
 
-            // Storage: per slot, last entry (highest index)
-            let mut added_storage = SeededHashMap::with_capacity_and_hasher(
-                acct_changes.storage_changes.len(),
-                Default::default(),
-            );
+            // Storage: per slot, last entry (highest index), drained straight into the flat arena.
+            let storage_start = storage_slots.len();
+            let mut prev_key: Option<H256> = None;
+            let mut strictly_increasing = true;
             for slot_change in &acct_changes.storage_changes {
                 if let Some(last) = slot_change.slot_changes.last() {
                     let key = ethrex_common::utils::u256_to_h256(slot_change.slot);
-                    added_storage.insert(key, last.post_value);
+                    if let Some(prev) = prev_key
+                        && key <= prev
+                    {
+                        strictly_increasing = false;
+                    }
+                    prev_key = Some(key);
+                    storage_slots.push((key, last.post_value));
                 }
             }
+            if !strictly_increasing {
+                let unique_len = ethrex_common::types::dedup_slots_last_wins(
+                    &mut storage_slots[storage_start..],
+                );
+                storage_slots.truncate(storage_start + unique_len);
+            }
+            let storage_len = storage_slots.len() - storage_start;
 
             // Detect account removal (EIP-161): post-state empty but pre-state existed
             let post_empty = balance.is_zero() && nonce == 0 && code_hash == *EMPTY_KECCAK_HASH;
@@ -13201,7 +13415,7 @@ impl LEVM {
             let code_changed = code_hash != prestate.code_hash;
             let acc_info_updated = balance_changed || nonce_changed || code_changed;
 
-            if !removed && !acc_info_updated && added_storage.is_empty() {
+            if !removed && !acc_info_updated && storage_len == 0 {
                 continue;
             }
 
@@ -13215,24 +13429,36 @@ impl LEVM {
                 None
             };
 
-            let update = AccountUpdate {
+            accounts.push(CompactAccountUpdate {
                 address: addr,
                 removed,
                 info,
                 code,
-                added_storage,
+                storage_start,
+                storage_len,
                 // EIP-6780 restricts SELFDESTRUCT to the creation tx, so
                 // cross-tx storage wipes can't happen. For the rare same-tx
                 // destroy+recreate case at a reused address, EIP-7928 records
                 // individual slot zeroing in storage_changes (each old slot → 0),
-                // so `added_storage` already contains those zeroed entries and
+                // so `storage_slots` already contains those zeroed entries and
                 // the trie update is correct without setting removed_storage.
                 removed_storage: false,
-            };
-            updates.push(update);
+            });
         }
 
-        Ok(updates)
+        Ok(CompactAccountUpdateBatch {
+            accounts,
+            storage_slots,
+        })
+    }
+
+    #[cfg(all(feature = "rayon", test))]
+    fn bal_to_account_updates(
+        bal: &BlockAccessList,
+        store: &dyn Database,
+    ) -> Result<Vec<AccountUpdate>, EvmError> {
+        Self::bal_to_account_updates_compact(bal, store)
+            .map(CompactAccountUpdateBatch::into_account_updates)
     }
 
     /// Validates a system phase the per-tx shadow recorder doesn't cover, against
@@ -13525,7 +13751,7 @@ impl LEVM {
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
         bal: Arc<BlockAccessList>,
-        merkleizer: Option<&Sender<Vec<AccountUpdate>>>,
+        merkleizer: Option<&MerkleizerSender>,
         queue_length: &AtomicUsize,
         system_seed: Arc<CacheDB>,
         pre_block_bal: &BlockAccessList,
@@ -13562,16 +13788,16 @@ impl LEVM {
             "execute_block_parallel invoked on non-Amsterdam block"
         );
 
-        // 1. Convert BAL → AccountUpdates and send to merkleizer (single batch).
+        // 1. Convert BAL → CompactAccountUpdateBatch and send to merkleizer (single batch).
         // Skipped when the caller merkleizes optimistically from the input BAL; the
         // conversion is then redundant work (and does pre-state reads we don't need).
         if let Some(merkleizer) = merkleizer {
-            let account_updates = Self::bal_to_account_updates(&bal, store.as_ref())?;
-            store.record_block_writes(&account_updates);
+            let account_updates = Self::bal_to_account_updates_compact(&bal, store.as_ref())?;
+            store.record_block_writes_compact(&account_updates);
             // Increment before sending so the merkleizer consumer can never observe the message
             // and `fetch_sub(1)` before the producer increments `queue_length`.
             queue_length.fetch_add(1, Ordering::AcqRel);
-            if let Err(e) = merkleizer.send(account_updates) {
+            if let Err(e) = merkleizer.send_compact(account_updates) {
                 queue_length.fetch_sub(1, Ordering::Relaxed);
                 return Err(EvmError::Custom(format!("merkleizer send failed: {e}")));
             }
@@ -16184,6 +16410,8 @@ impl LEVM {
                                 let head_store_ref = head_store.clone();
                                 let warm_fn = &warm_prelaunch_unit;
                                 outer_scope.spawn(move |_| {
+                                    let _core0_yield =
+                                        ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
                                     let _prelaunch_guard = DecrOnDrop(prelaunch_remaining_ref);
                                     let run_suffix = std::panic::AssertUnwindSafe(|| {
                                         let mut worker_scratch =
@@ -18584,19 +18812,19 @@ impl LEVM {
     }
 
     fn send_state_transitions_tx(
-        merkleizer: &Sender<Vec<AccountUpdate>>,
+        merkleizer: &MerkleizerSender,
         db: &mut GeneralizedDatabase,
         queue_length: &AtomicUsize,
     ) -> Result<(), EvmError> {
-        let transitions = LEVM::get_state_transitions_tx(db)?;
+        let transitions = LEVM::get_state_transitions_tx_compact(db)?;
         if transitions.is_empty() {
             return Ok(());
         }
-        db.store.record_block_writes(&transitions);
+        db.store.record_block_writes_compact(&transitions);
         // Increment before sending so the merkleizer consumer can never observe the message
         // and `fetch_sub(1)` before the producer increments `queue_length`.
         queue_length.fetch_add(1, Ordering::AcqRel);
-        if let Err(e) = merkleizer.send(transitions) {
+        if let Err(e) = merkleizer.send_compact(transitions) {
             queue_length.fetch_sub(1, Ordering::Relaxed);
             return Err(EvmError::Custom(format!("send failed: {e}")));
         }
@@ -19216,6 +19444,12 @@ impl LEVM {
         db: &mut GeneralizedDatabase,
     ) -> Result<Vec<AccountUpdate>, EvmError> {
         Ok(db.get_state_transitions_tx()?)
+    }
+
+    pub fn get_state_transitions_tx_compact(
+        db: &mut GeneralizedDatabase,
+    ) -> Result<CompactAccountUpdateBatch, EvmError> {
+        Ok(db.get_state_transitions_tx_compact()?)
     }
 
     pub fn process_withdrawals(
@@ -20876,6 +21110,94 @@ mod burned_fees_tests {
         );
     }
 
+    #[test]
+    fn legacy_database_record_block_writes_receives_compact_pipeline_callbacks() {
+        struct LegacyRecordingDb {
+            inner: Arc<dyn Database>,
+            recorded: std::sync::Mutex<Vec<AccountUpdate>>,
+        }
+
+        impl Database for LegacyRecordingDb {
+            fn get_account_state(
+                &self,
+                address: Address,
+            ) -> Result<ethrex_common::types::AccountState, ethrex_levm::errors::DatabaseError>
+            {
+                self.inner.get_account_state(address)
+            }
+            fn get_storage_value(
+                &self,
+                address: Address,
+                key: H256,
+            ) -> Result<U256, ethrex_levm::errors::DatabaseError> {
+                self.inner.get_storage_value(address, key)
+            }
+            fn get_block_hash(
+                &self,
+                block_number: u64,
+            ) -> Result<H256, ethrex_levm::errors::DatabaseError> {
+                self.inner.get_block_hash(block_number)
+            }
+            fn get_chain_config(
+                &self,
+            ) -> Result<ethrex_common::types::ChainConfig, ethrex_levm::errors::DatabaseError>
+            {
+                self.inner.get_chain_config()
+            }
+            fn get_account_code(
+                &self,
+                code_hash: H256,
+            ) -> Result<Code, ethrex_levm::errors::DatabaseError> {
+                self.inner.get_account_code(code_hash)
+            }
+            fn get_code_metadata(
+                &self,
+                code_hash: H256,
+            ) -> Result<ethrex_common::types::CodeMetadata, ethrex_levm::errors::DatabaseError>
+            {
+                self.inner.get_code_metadata(code_hash)
+            }
+            // Deliberately override ONLY the legacy `record_block_writes` callback.
+            fn record_block_writes(&self, updates: &[AccountUpdate]) {
+                self.recorded.lock().unwrap().extend_from_slice(updates);
+            }
+        }
+
+        const BASE_FEE: u64 = 100;
+        let recipient = Address::from_low_u64_be(0xBEEF);
+        let tx = signed_eth_transfer(recipient, 0, BASE_FEE);
+        let block = make_block_with_tx(tx, BASE_FEE);
+        let mut db = make_gen_db(lstar_chain_config());
+        let legacy_store = Arc::new(LegacyRecordingDb {
+            inner: Arc::clone(&db.store),
+            recorded: std::sync::Mutex::new(Vec::new()),
+        });
+        db.store = legacy_store.clone();
+        let (tx_sender, rx) = std::sync::mpsc::channel();
+        let queue_len = AtomicUsize::new(0);
+        LEVM::execute_block_pipeline_compact(
+            &block,
+            &mut db,
+            VMType::L1,
+            Some(tx_sender),
+            &queue_len,
+            &NativeCrypto,
+            None,
+            false,
+            None,
+            None,
+        )
+        .expect("compact pipeline execution succeeds");
+
+        let streamed: Vec<AccountUpdate> = rx
+            .into_iter()
+            .flat_map(CompactAccountUpdateBatch::into_account_updates)
+            .collect();
+        let recorded = legacy_store.recorded.lock().unwrap().clone();
+        assert!(!streamed.is_empty());
+        assert_eq!(recorded, streamed);
+    }
+
     /// Discriminating test: a transaction with an EIP-3529 SSTORE refund makes
     /// `block_gas_used` (pre-refund) differ from `cumulative_gas_used` (post-refund).
     /// The correct `burned_fees` uses post-refund gas; using `block_gas_used` would
@@ -22375,7 +22697,7 @@ mod reuse_tests {
         assert!(!w.prewarm_env_compatible(&hdr, blob_fee, &tx(4), Some(Fork::Osaka)));
 
         // Sibling parent_hash fails both `prewarm_env_compatible` and `holds`.
-        let mut sibling = hdr.clone();
+        let mut sibling = hdr;
         sibling.parent_hash = H256::repeat_byte(0x22);
         assert!(!w.prewarm_env_compatible(&sibling, blob_fee, &tx(4), Some(Fork::Prague)));
         assert!(!w.holds(&db(), &tx(4), &sibling, blob_fee, true).unwrap());
@@ -23016,11 +23338,24 @@ mod reuse_tests {
     #[cfg(feature = "rayon")]
     #[test]
     fn streaming_receipts_hasher_matches_compute_and_handles_early_drop() {
+        let _test_guard = STREAMING_RECEIPTS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         use ethrex_common::types::compute_receipts_root_and_logs_bloom;
 
         // Early drop (simulating mid-block execution error) must terminate cleanly without hanging.
         {
-            let mut aborted = StreamingReceiptsHasher::try_start(32).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut aborted = loop {
+                if let Some(h) = StreamingReceiptsHasher::try_start(32) {
+                    break h;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out acquiring StreamingReceiptsHasher"
+                );
+                std::thread::yield_now();
+            };
             // A second concurrent stream while busy must return None instead of stalling.
             assert!(StreamingReceiptsHasher::try_start(32).is_none());
             for i in 0..10usize {
@@ -23223,7 +23558,7 @@ mod reuse_tests {
                 ..Default::default()
             },
             BlockBody {
-                transactions: vec![tx.clone()],
+                transactions: vec![tx],
                 ommers: Vec::new(),
                 withdrawals: Some(vec![Withdrawal {
                     index: 0,
@@ -24325,7 +24660,7 @@ mod reuse_tests {
                 let w = cap_predep.expect(
                     "Cancun+ EIP-6780 non-deleting SELFDESTRUCT of pre-existing contract should capture",
                 );
-                let mut replay_predep_db = GeneralizedDatabase::new(store.clone());
+                let mut replay_predep_db = GeneralizedDatabase::new(store);
                 assert!(
                     w.holds(&replay_predep_db, &tx_predep, &hdr, blob_fee, true)
                         .unwrap()
@@ -28946,7 +29281,7 @@ mod read_ahead_retry_tests {
             wait_for_chain: false,
             hold_suffix_until_batched: false,
         });
-        let cache: Arc<dyn Database> = Arc::new(CachingDatabase::new(store.clone(), false));
+        let cache: Arc<dyn Database> = Arc::new(CachingDatabase::new(store, false));
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(4)
             .build()
@@ -32789,6 +33124,177 @@ mod cross_sender_speculative_forwarding_tests {
                 )
                 .is_some(),
             "retracting masking speculative B=5 at the same commit_snap MUST mark capture stale against committed A=10"
+        );
+    }
+
+    #[test]
+    fn committed_overlay_lock_free_advance_parity() {
+        let overlay = CommittedOverlay::default();
+        assert_eq!(overlay.snapshot(), (pack_commit_snapshot(0, 0), 0, 0));
+
+        // Lock-free advance_published_through advances `published_through_tx` monotonically
+        // without changing `commit_id`.
+        overlay.advance_published_through(4);
+        assert_eq!(overlay.snapshot(), (pack_commit_snapshot(0, 4), 0, 4));
+        overlay.advance_published_through(2);
+        assert_eq!(overlay.snapshot(), (pack_commit_snapshot(0, 4), 0, 4));
+
+        // Non-empty publish preserves watermark monotonicity even when given a lower `through`.
+        let acct = OverlayAccount {
+            nonce: 1,
+            balance: U256::from(100),
+            code_hash: *EMPTY_KECCAK_HASH,
+            has_storage: false,
+            exists: true,
+            destroyed: false,
+        };
+        overlay.publish_through(&[(Address::from_low_u64_be(0x1111), acct)], &[], &[], 2);
+        assert_eq!(overlay.snapshot(), (pack_commit_snapshot(1, 4), 1, 4));
+
+        // Subsequent higher `through` advances both watermark and snapshot cleanly.
+        overlay.publish_through(&[(Address::from_low_u64_be(0x2222), acct)], &[], &[], 7);
+        assert_eq!(overlay.snapshot(), (pack_commit_snapshot(2, 7), 2, 7));
+    }
+
+    #[test]
+    fn streaming_receipts_hasher_completes_from_occupied_rayon_pool() {
+        let _test_guard = STREAMING_RECEIPTS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        use ethrex_common::types::{Log, Receipt, TxType, compute_receipts_root_and_logs_bloom};
+
+        // Build 8 receipts with 64 logs each (`8 * 64 = 512 >= PARALLEL_BURST_MIN_LOGS`, each
+        // `< HEAVY_RECEIPT_LOGS = 96` so `StreamingReceiptsHasher::push` buffers all 8 into ONE
+        // single `BATCH_SIZE = 8` flush), deterministically exercising `receipts_parallel_pool`.
+        let receipts: Vec<Receipt> = (0..8usize)
+            .map(|i| {
+                let logs = (0..64u64)
+                    .map(|j| Log {
+                        address: Address::from_low_u64_be(0x1000 + i as u64),
+                        topics: vec![
+                            H256::from_low_u64_be(0xaaaa),
+                            H256::from_low_u64_be((i as u64) * 1000 + j),
+                        ],
+                        data: Bytes::from(vec![(j & 0xff) as u8; 32]),
+                    })
+                    .collect();
+                Receipt::new(TxType::EIP1559, true, (i as u64 + 1) * 200_000, logs)
+            })
+            .collect();
+        let expected = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+
+        // Saturate 100% of the global Rayon pool (every worker held until worker 0 finishes
+        // `StreamingReceiptsHasher::finish_timeout`), with bounded startup synchronization,
+        // bounded receive inside worker 0, aligned timeout budgets (`acquire 1s + finish 2s <
+        // peer release 4s < outer watchdog 7s`), shared `worker_escaped` detection, and
+        // failure-safe `Condvar` + RAII release so neither a panic, premature worker escape, nor a
+        // deadlock regression (even at `RAYON_NUM_THREADS=1`) can pass or strand global workers.
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Result<usize, String>>(1);
+        let receipts_for_global = receipts;
+        let worker = std::thread::spawn(move || {
+            let n_global = rayon::current_num_threads();
+            let started = (Mutex::new(0usize), Condvar::new());
+            let release = (Mutex::new(false), Condvar::new());
+            let worker_escaped = AtomicBool::new(false);
+            let worker0_result: Mutex<Option<Result<usize, String>>> = Mutex::new(None);
+            rayon::broadcast(|ctx| {
+                let all_arrived = {
+                    let mut count = started.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    *count += 1;
+                    if *count == n_global {
+                        started.1.notify_all();
+                        true
+                    } else {
+                        let (guard, _) = started
+                            .1
+                            .wait_timeout_while(count, std::time::Duration::from_secs(2), |c| {
+                                *c < n_global
+                            })
+                            .unwrap_or_else(PoisonError::into_inner);
+                        *guard == n_global
+                    }
+                };
+                if !all_arrived {
+                    worker_escaped.store(true, Ordering::Release);
+                }
+                if ctx.index() == 0 {
+                    struct ReleaseOnDrop<'a>(&'a (Mutex<bool>, Condvar));
+                    impl Drop for ReleaseOnDrop<'_> {
+                        fn drop(&mut self) {
+                            let mut done = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+                            *done = true;
+                            self.0.1.notify_all();
+                        }
+                    }
+                    let _release_guard = ReleaseOnDrop(&release);
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        assert!(
+                            all_arrived && !worker_escaped.load(Ordering::Acquire),
+                            "global Rayon worker timed out before full pool saturation"
+                        );
+                        let bursts_before = TEST_RECEIPTS_PARALLEL_BURSTS.load(Ordering::Acquire);
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(1);
+                        let mut hasher = loop {
+                            if let Some(h) =
+                                StreamingReceiptsHasher::try_start(receipts_for_global.len())
+                            {
+                                break h;
+                            }
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "timed out acquiring StreamingReceiptsHasher"
+                            );
+                            std::thread::yield_now();
+                        };
+                        for (idx, r) in receipts_for_global.iter().enumerate() {
+                            hasher.push(idx, r.clone(), None);
+                        }
+                        let (out_receipts, root, bloom) = hasher
+                            .finish_timeout(std::time::Duration::from_secs(2))
+                            .expect("streaming finish timed out under full global Rayon pool");
+                        assert_eq!(out_receipts, receipts_for_global);
+                        assert_eq!((root, bloom), expected);
+                        TEST_RECEIPTS_PARALLEL_BURSTS.load(Ordering::Acquire) - bursts_before
+                    }))
+                    .map_err(|_| {
+                        "worker 0 panicked during StreamingReceiptsHasher test".to_string()
+                    });
+                    *worker0_result
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(res);
+                } else if all_arrived {
+                    let guard = release.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    let (guard, _) = release
+                        .1
+                        .wait_timeout_while(guard, std::time::Duration::from_secs(4), |done| !*done)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if !*guard {
+                        worker_escaped.store(true, Ordering::Release);
+                    }
+                }
+            });
+            let res = if worker_escaped.load(Ordering::Acquire) {
+                Err("a global Rayon worker escaped before worker 0 completed".to_string())
+            } else {
+                worker0_result
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                    .unwrap_or_else(|| Err("worker 0 did not run".to_string()))
+            };
+            let _ = done_tx.send(res);
+        });
+        let parallel_bursts = done_rx
+            .recv_timeout(std::time::Duration::from_secs(7))
+            .expect("StreamingReceiptsHasher deadlocked while global Rayon pool was saturated")
+            .expect("worker 0 failed");
+        worker
+            .join()
+            .expect("global Rayon saturation worker panicked");
+        assert!(
+            parallel_bursts >= 1,
+            "expected deterministic parallel_burst execution on receipts_parallel_pool"
         );
     }
 }

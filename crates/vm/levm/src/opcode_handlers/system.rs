@@ -406,15 +406,16 @@ impl OpcodeHandler for OpCallHandler {
                 vm.vm_type,
                 vm.db.precompile_moves.as_deref(),
             );
-        let skip_code_clone = vm.current_call_frame.depth >= 1024
+        let bytecode = if bytecode_ref.is_none()
+            || vm.current_call_frame.depth >= 1024
             || is_precompile
             || (!value.is_zero()
                 && vm
                     .db
                     .current_accounts_state
                     .get(&vm.current_call_frame.to)
-                    .is_some_and(|acc| acc.info.balance < value));
-        let bytecode = if skip_code_clone {
+                    .is_some_and(|acc| acc.info.balance < value))
+        {
             None
         } else {
             bytecode_ref.cloned()
@@ -587,15 +588,16 @@ impl OpcodeHandler for OpCallCodeHandler {
                 vm.vm_type,
                 vm.db.precompile_moves.as_deref(),
             );
-        let skip_code_clone = vm.current_call_frame.depth >= 1024
+        let bytecode = if bytecode_ref.is_none()
+            || vm.current_call_frame.depth >= 1024
             || is_precompile
             || (!value.is_zero()
                 && vm
                     .db
                     .current_accounts_state
                     .get(&vm.current_call_frame.to)
-                    .is_some_and(|acc| acc.info.balance < value));
-        let bytecode = if skip_code_clone {
+                    .is_some_and(|acc| acc.info.balance < value))
+        {
             None
         } else {
             bytecode_ref.cloned()
@@ -1585,7 +1587,7 @@ impl<'a> VM<'a> {
                 self.db.observe_balance(msg_sender);
                 // EIP-8037: no account is created, refund the new-account state gas.
                 self.refund_new_account_state_gas(new_account_charged)?;
-                self.early_revert_message_call(gas_limit, "OutOfFund".to_string())?;
+                self.early_revert_message_call(gas_limit, "OutOfFund")?;
                 return Ok(OpcodeResult::Continue);
             }
             self.db
@@ -1600,7 +1602,7 @@ impl<'a> VM<'a> {
             .ok_or(InternalError::Overflow)?;
         if new_depth > 1024 {
             self.refund_new_account_state_gas(new_account_charged)?;
-            self.early_revert_message_call(gas_limit, "MaxDepth".to_string())?;
+            self.early_revert_message_call(gas_limit, "MaxDepth")?;
             return Ok(OpcodeResult::Continue);
         }
 
@@ -1985,6 +1987,7 @@ impl<'a> VM<'a> {
     /// The top-level call passes `true` for normal L1 execution and `false` when a
     /// `BackupHook` is installed (L2 / stateless), since that hook reads the backup in
     /// `finalize_execution` (gated on `VM::preserve_top_level_backup`).
+    #[inline]
     pub fn handle_state_backup(
         &mut self,
         ctx_result: &ContextResult,
@@ -2049,30 +2052,38 @@ impl<'a> VM<'a> {
             ..
         } = executed_call_frame;
 
-        old_callframe_memory.truncate_to_base();
-
         let parent_call_frame = &mut self.current_call_frame;
 
-        // Return gas left from subcontext
-        let child_unused_gas = gas_limit
-            .checked_sub(ctx_result.gas_used)
-            .ok_or(InternalError::Underflow)?;
-        parent_call_frame.gas_remaining = parent_call_frame
+        // Return gas left from subcontext; always truncate the child tail on error exits so
+        // stale child bytes cannot remain visible in the shared backing buffer.
+        let Some(child_unused_gas) = gas_limit.checked_sub(ctx_result.gas_used) else {
+            old_callframe_memory.truncate_to_base();
+            return Err(InternalError::Underflow.into());
+        };
+        let Some(new_gas_remaining) = parent_call_frame
             .gas_remaining
             .checked_add(child_unused_gas as i64)
-            .ok_or(InternalError::Overflow)?;
+        else {
+            old_callframe_memory.truncate_to_base();
+            return Err(InternalError::Overflow.into());
+        };
+        parent_call_frame.gas_remaining = new_gas_remaining;
 
-        // Store return data of sub-context
+        // Truncate child memory tail and copy return data into parent memory in one borrow.
         let ret_copy_len = ctx_result.output.len().min(ret_size);
-        if ret_copy_len > 0 {
-            parent_call_frame.memory.store_data(
-                ret_offset,
-                ctx_result
-                    .output
-                    .get(..ret_copy_len)
-                    .ok_or(ExceptionalHalt::OutOfBounds)?,
-            )?;
-        }
+        let ret_slice = if ret_copy_len > 0 {
+            ctx_result
+                .output
+                .get(..ret_copy_len)
+                .ok_or(ExceptionalHalt::OutOfBounds)?
+        } else {
+            &[]
+        };
+        parent_call_frame.memory.restore_after_child_return(
+            &old_callframe_memory,
+            ret_offset,
+            ret_slice,
+        )?;
 
         parent_call_frame.sub_return_data = if self.tracer.active {
             ctx_result.output.clone()
@@ -2083,7 +2094,7 @@ impl<'a> VM<'a> {
         // What to do, depending on TxResult
         match &ctx_result.result {
             TxResult::Success => {
-                self.current_call_frame.stack.push(SUCCESS)?;
+                self.current_call_frame.stack.push_u64(1)?;
                 // With the flat `StateJournal`, child writes already sit on the journal tail
                 // after the parent's checkpoint, so success commit is an O(1) no-op.
                 // EIP-8037: on success, child's state_gas_used is already
@@ -2110,7 +2121,7 @@ impl<'a> VM<'a> {
                 // and refunded here on child failure, mirroring EELS `generic_call`
                 // `credit_state_gas_refund(NEW_ACCOUNT)`.
                 self.refund_new_account_state_gas(new_account_state_gas_charged)?;
-                self.current_call_frame.stack.push(FAIL)?;
+                self.current_call_frame.stack.push_zero()?;
             }
         };
 
@@ -2153,7 +2164,7 @@ impl<'a> VM<'a> {
             .ok_or(InternalError::Overflow)?;
 
         // What to do, depending on TxResult
-        match ctx_result.result.clone() {
+        match &ctx_result.result {
             TxResult::Success => {
                 self.current_call_frame.stack.push(address_to_word(to))?;
                 // With the flat `StateJournal`, child writes already sit on the journal tail
@@ -2233,7 +2244,7 @@ impl<'a> VM<'a> {
     }
 
     #[expect(clippy::as_conversions, reason = "remaining gas conversion")]
-    fn early_revert_message_call(&mut self, gas_limit: u64, reason: String) -> Result<(), VMError> {
+    fn early_revert_message_call(&mut self, gas_limit: u64, reason: &str) -> Result<(), VMError> {
         let callframe = &mut self.current_call_frame;
 
         // Return gas_limit to callframe.
@@ -2241,9 +2252,11 @@ impl<'a> VM<'a> {
             .gas_remaining
             .checked_add(gas_limit as i64)
             .ok_or(InternalError::Overflow)?;
-        callframe.stack.push(FAIL)?; // It's the same as revert for CREATE
+        callframe.stack.push_zero()?; // It's the same as revert for CREATE
 
-        self.tracer.exit_early(0, Some(reason))?;
+        if self.tracer.active {
+            self.tracer.exit_early(0, Some(reason.to_owned()))?;
+        }
         Ok(())
     }
 }

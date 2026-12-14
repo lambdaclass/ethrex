@@ -807,7 +807,7 @@ mod tests {
         assert_eq!(stor_res.id, 22);
         assert_eq!(stor_res.slots.len(), 1);
         assert_eq!(stor_res.slots[0].len(), 1);
-        let hashed_slot = H256(keccak_hash(&slot_key.to_big_endian()));
+        let hashed_slot = H256(keccak_hash(slot_key.to_big_endian()));
         assert_eq!(stor_res.slots[0][0].hash, hashed_slot);
         assert_eq!(stor_res.slots[0][0].data, slot_val);
         assert!(!stor_res.proof.is_empty());

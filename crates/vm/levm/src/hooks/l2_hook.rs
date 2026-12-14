@@ -93,7 +93,9 @@ impl Hook for L2Hook {
             }
             // Even if privileged transactions themselves can't create
             // They can call contracts that use CREATE/CREATE2
-            default_hook::delete_self_destruct_accounts(vm)?;
+            if vm.substate.has_selfdestruct() {
+                default_hook::delete_self_destruct_accounts(vm)?;
+            }
         } else {
             finalize_non_privileged_execution(
                 vm,
@@ -213,7 +215,9 @@ fn apply_finalize_mutations(
     actual_gas_used: u64,
     total_gas_pre_refund: u64,
 ) -> Result<(), crate::errors::VMError> {
-    default_hook::delete_self_destruct_accounts(vm)?;
+    if vm.substate.has_selfdestruct() {
+        default_hook::delete_self_destruct_accounts(vm)?;
+    }
 
     if let Some(l1_fee_config) = fee_config.l1_fee_config {
         pay_to_l1_fee_vault(

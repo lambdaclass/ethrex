@@ -46,6 +46,7 @@ pub mod setup;
 pub mod utils;
 
 #[expect(clippy::too_many_arguments)]
+#[allow(clippy::result_large_err)]
 pub async fn start_l2(
     store: Store,
     rollup_store: StoreRollup,

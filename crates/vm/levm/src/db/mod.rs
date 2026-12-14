@@ -3,7 +3,9 @@ use ethrex_common::seeded_hash::{SeededHashMap, SeededHashSet};
 use ethrex_common::{
     Address, Bytes, H256, U256,
     constants::EMPTY_KECCAK_HASH,
-    types::{AccountState, AccountUpdate, ChainConfig, Code, CodeMetadata},
+    types::{
+        AccountState, AccountUpdate, ChainConfig, Code, CodeMetadata, CompactAccountUpdateBatch,
+    },
 };
 use std::sync::{
     Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
@@ -371,6 +373,17 @@ pub trait Database: Send + Sync {
     /// Records state changes the block's execution made, as it sends them to the
     /// merkleizer. Default: dropped.
     fn record_block_writes(&self, _updates: &[AccountUpdate]) {}
+    /// Records compact flat-arena state changes without forcing callers on the default
+    /// non-recording path to materialize per-account `SeededHashMap`s.
+    ///
+    /// Defaults to forwarding through [`Self::record_block_writes`] so custom `Database`
+    /// implementations that only override `record_block_writes` keep receiving callbacks.
+    /// Known non-recording implementations override this as a zero-allocation no-op.
+    fn record_block_writes_compact(&self, batch: &CompactAccountUpdateBatch) {
+        if !batch.is_empty() {
+            self.record_block_writes(&batch.to_account_updates());
+        }
+    }
     /// The bytecode the backing store keeps in memory for `code_hash`, without a disk read.
     /// Default: `None`, for layers that keep none or must see every read.
     fn peek_account_code(&self, _code_hash: H256) -> Option<Code> {
@@ -2277,6 +2290,15 @@ impl Database for CachingDatabase {
         }
     }
 
+    fn record_block_writes_compact(&self, batch: &CompactAccountUpdateBatch) {
+        if self.record_writes.load(Ordering::Relaxed)
+            && !batch.is_empty()
+            && let Ok(mut writes) = self.block_writes.lock()
+        {
+            writes.extend(batch.to_account_updates());
+        }
+    }
+
     fn get_account_states_batch(
         &self,
         addresses: &[Address],
@@ -2500,6 +2522,10 @@ impl Database for DirectFlatView {
 
     fn record_block_writes(&self, updates: &[AccountUpdate]) {
         self.cache.record_block_writes(updates);
+    }
+
+    fn record_block_writes_compact(&self, batch: &CompactAccountUpdateBatch) {
+        self.cache.record_block_writes_compact(batch);
     }
 
     fn get_account_states_batch(

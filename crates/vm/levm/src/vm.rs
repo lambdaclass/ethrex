@@ -337,77 +337,117 @@ impl Substate {
     /// [`crate::account::SlotEntry`] records are rolled back alongside `Substate`.
     ///
     /// Does nothing if the substate has no backup.
+    #[inline]
     pub fn revert_backup(&mut self) {
-        self.revert_backup_inner(None, 0);
+        let Some(cp) = self.checkpoints.pop() else {
+            return;
+        };
+        self.refunded_gas = cp.refunded_gas;
+        if self.logs.len() > cp.logs_len {
+            self.truncate_logs_cold(cp.logs_len);
+        }
+        if self.transient_journal.len() <= cp.transient_journal_len
+            && self.journal.len() <= cp.journal_len
+        {
+            self.bump_transient_epoch();
+            return;
+        }
+        self.revert_backup_slow(cp, None, 0);
     }
 
     /// Discard current changes and revert to last backup, clearing tx-local warmth/original
     /// flags on unified [`crate::account::SlotEntry`] records in `db` as well as any fallback
     /// entries in `accessed_storage_slots`.
+    #[inline(always)]
     pub(crate) fn revert_backup_with_db(&mut self, db: &mut GeneralizedDatabase, tx_epoch: u32) {
-        self.revert_backup_inner(Some(db), tx_epoch);
+        let Some(cp) = self.checkpoints.pop() else {
+            return;
+        };
+        self.refunded_gas = cp.refunded_gas;
+        if self.logs.len() > cp.logs_len {
+            self.truncate_logs_cold(cp.logs_len);
+        }
+        if self.tx_originals.len() > cp.tx_originals_len {
+            // Only truncate `tx_originals` when we can also clear `SLOT_FLAG_HAS_ORIGINAL`
+            // on the attached database's `SlotEntry` records; standalone `Substate::revert_backup`
+            // without a DB never drops live original indices out from under `SlotEntry`.
+            self.tx_originals.truncate(cp.tx_originals_len);
+        }
+        if self.transient_journal.len() <= cp.transient_journal_len
+            && self.journal.len() <= cp.journal_len
+        {
+            self.bump_transient_epoch();
+            return;
+        }
+        self.revert_backup_slow(cp, Some(db), tx_epoch);
     }
 
-    fn revert_backup_inner(&mut self, mut db: Option<&mut GeneralizedDatabase>, tx_epoch: u32) {
-        if let Some(cp) = self.checkpoints.pop() {
-            self.refunded_gas = cp.refunded_gas;
-            self.logs.truncate(cp.logs_len);
-            if db.is_some() {
-                // Only truncate `tx_originals` when we can also clear `SLOT_FLAG_HAS_ORIGINAL`
-                // on the attached database's `SlotEntry` records; standalone `Substate::revert_backup`
-                // without a DB never drops live original indices out from under `SlotEntry`.
-                self.tx_originals.truncate(cp.tx_originals_len);
+    #[cold]
+    #[inline(never)]
+    fn truncate_logs_cold(&mut self, len: usize) {
+        self.logs.truncate(len);
+    }
+
+    #[inline(never)]
+    fn revert_backup_slow(
+        &mut self,
+        cp: SubstateCheckpoint,
+        mut db: Option<&mut GeneralizedDatabase>,
+        tx_epoch: u32,
+    ) {
+        while self.transient_journal.len() > cp.transient_journal_len {
+            if let Some((key, prev)) = self.transient_journal.pop() {
+                self.transient_storage.restore_entry(key, prev);
             }
-            while self.transient_journal.len() > cp.transient_journal_len {
-                if let Some((key, prev)) = self.transient_journal.pop() {
-                    self.transient_storage.restore_entry(key, prev);
-                }
-            }
-            self.bump_transient_epoch();
-            while self.journal.len() > cp.journal_len {
-                if let Some(entry) = self.journal.pop() {
-                    match entry {
-                        SubstateJournalEntry::Selfdestruct(addr) => {
-                            self.selfdestruct_set.remove(&addr);
+        }
+        self.bump_transient_epoch();
+        while self.journal.len() > cp.journal_len {
+            if let Some(entry) = self.journal.pop() {
+                match entry {
+                    SubstateJournalEntry::Selfdestruct(addr) => {
+                        self.selfdestruct_set.remove(&addr);
+                    }
+                    SubstateJournalEntry::AccessedAddress(addr) => {
+                        self.accessed_addresses.remove(&addr);
+                    }
+                    SubstateJournalEntry::AccessedSlot(addr, key) => {
+                        if let Some(db_ref) = db.as_deref_mut()
+                            && let Some(acc) = db_ref.current_accounts_state.get_mut(&addr)
+                            && let Some(slot) = acc.storage.get_entry_mut(&key)
+                        {
+                            slot.clear_warm(tx_epoch);
                         }
-                        SubstateJournalEntry::AccessedAddress(addr) => {
-                            self.accessed_addresses.remove(&addr);
+                        if self.has_access_list_slots
+                            && let Some(slot) = self.accessed_storage_slots.get_mut(&(addr, key))
+                        {
+                            slot.warm = false;
                         }
-                        SubstateJournalEntry::AccessedSlot(addr, key) => {
-                            if let Some(db_ref) = db.as_deref_mut()
-                                && let Some(acc) = db_ref.current_accounts_state.get_mut(&addr)
-                                && let Some(slot) = acc.storage.get_entry_mut(&key)
-                            {
-                                slot.clear_warm(tx_epoch);
-                            }
-                            if self.has_access_list_slots
-                                && let Some(slot) =
-                                    self.accessed_storage_slots.get_mut(&(addr, key))
-                            {
-                                slot.warm = false;
-                            }
+                    }
+                    SubstateJournalEntry::SlotOriginal(addr, key) => {
+                        if let Some(db_ref) = db.as_deref_mut()
+                            && let Some(acc) = db_ref.current_accounts_state.get_mut(&addr)
+                            && let Some(slot) = acc.storage.get_entry_mut(&key)
+                        {
+                            slot.clear_original(tx_epoch);
                         }
-                        SubstateJournalEntry::SlotOriginal(addr, key) => {
-                            if let Some(db_ref) = db.as_deref_mut()
-                                && let Some(acc) = db_ref.current_accounts_state.get_mut(&addr)
-                                && let Some(slot) = acc.storage.get_entry_mut(&key)
-                            {
-                                slot.clear_original(tx_epoch);
-                            }
-                            if self.has_access_list_slots
-                                && let Some(slot) =
-                                    self.accessed_storage_slots.get_mut(&(addr, key))
-                            {
-                                slot.original = None;
-                            }
+                        if self.has_access_list_slots
+                            && let Some(slot) = self.accessed_storage_slots.get_mut(&(addr, key))
+                        {
+                            slot.original = None;
                         }
-                        SubstateJournalEntry::CreatedAccount(addr) => {
-                            self.created_accounts.remove(&addr);
-                        }
+                    }
+                    SubstateJournalEntry::CreatedAccount(addr) => {
+                        self.created_accounts.remove(&addr);
                     }
                 }
             }
         }
+    }
+
+    /// Returns whether any address has been marked for self-destruction in this transaction.
+    #[inline(always)]
+    pub fn has_selfdestruct(&self) -> bool {
+        !self.selfdestruct_set.is_empty()
     }
 
     /// Return an iterator over all selfdestruct addresses.
@@ -2050,7 +2090,7 @@ impl<'a> VM<'a> {
                 Address::default(), // Will be assigned at the end of prepare_execution
                 Code::default(),    // Will be assigned at the end of prepare_execution
                 tx.value(),
-                tx.data().clone().into(),
+                CallData::from_bytes_ref(tx.data()),
                 false,
                 env.gas_limit,
                 0,
@@ -2088,7 +2128,7 @@ impl<'a> VM<'a> {
                 callee,
                 vm.tx.value(),
                 vm.env.gas_limit,
-                &vm.tx.data().clone().into(),
+                &vm.current_call_frame.calldata,
             )?;
         }
 
@@ -2806,8 +2846,9 @@ impl<'a> VM<'a> {
             exec_guard.vm.prepare_execution()?;
 
             if exec_guard.vm.is_simple_transfer_fast_path() {
-                exec_guard.vm.current_call_frame.journal_checkpoint =
-                    exec_guard.vm.state_journal.checkpoint(None);
+                // `execute_fresh` guarantees `VmHooks::L1` (no `BackupHook`), and a codeless
+                // transfer cannot revert past `prepare_execution`, so `current_call_frame.journal_checkpoint`
+                // is never read (abort rollbacks use `tx_start_checkpoint`).
                 #[expect(clippy::as_conversions, reason = "gas_remaining is non-negative here")]
                 let gas_used = exec_guard
                     .vm
@@ -3400,15 +3441,15 @@ impl<'a> VM<'a> {
                 let mut frame_stack = self.stack_pool.pop().unwrap_or_default();
                 frame_stack.clear();
                 let mut call_frame = CallFrame::new(
-                    caller,                    // msg_sender
-                    target,                    // to (delegator; ADDRESS/storage)
-                    code_address,              // code_address (delegatee when 7702)
-                    bytecode,                  // bytecode (delegatee's code when 7702)
-                    frame.value,               // msg_value -- CALLVALUE
-                    frame.data.clone().into(), // calldata
-                    is_static,                 // is_static
-                    frame.gas_limit,           // gas_limit
-                    0,                         // depth
+                    caller,                                // msg_sender
+                    target,                                // to (delegator; ADDRESS/storage)
+                    code_address,                          // code_address (delegatee when 7702)
+                    bytecode,                              // bytecode (delegatee's code when 7702)
+                    frame.value,                           // msg_value -- CALLVALUE
+                    CallData::from_bytes_ref(&frame.data), // calldata
+                    is_static,                             // is_static
+                    frame.gas_limit,                       // gas_limit
+                    0,                                     // depth
                     false, // should_transfer_value (do_frame_value_transfer! handles it)
                     false, // is_create
                     0,     // ret_offset
@@ -3775,11 +3816,13 @@ impl<'a> VM<'a> {
         // no tx-level logs slot, so the canonical home is genuinely undefined; do
         // not pin one (e.g. attribute to the last frame) unilaterally — confirm the
         // bloom-derivation rule against another client / the devnet first.
-        let logs_before = self.substate.current_logs().len();
-        crate::hooks::default_hook::delete_self_destruct_accounts(self)?;
-        let mut logs_after = self.substate.current_logs();
-        if logs_after.len() > logs_before {
-            all_logs.extend(logs_after.split_off(logs_before));
+        if self.substate.has_selfdestruct() {
+            let logs_before = self.substate.current_logs().len();
+            crate::hooks::default_hook::delete_self_destruct_accounts(self)?;
+            let mut logs_after = self.substate.current_logs();
+            if logs_after.len() > logs_before {
+                all_logs.extend(logs_after.split_off(logs_before));
+            }
         }
 
         // Derive top-level status from ALL frames: the transaction succeeded
@@ -4080,7 +4123,7 @@ impl<'a> VM<'a> {
                     code_address,
                     bytecode,
                     frame.value,
-                    frame.data.clone().into(),
+                    CallData::from_bytes_ref(&frame.data),
                     is_static,
                     frame.gas_limit,
                     0,
@@ -5980,6 +6023,7 @@ impl<'a> VM<'a> {
     }
 
     /// True if external transaction is a contract creation
+    #[inline(always)]
     pub fn is_create(&self) -> Result<bool, InternalError> {
         Ok(self.current_call_frame.is_create)
     }
@@ -6160,8 +6204,14 @@ impl<'a> VM<'a> {
             Vec::new()
         };
 
+        let needs_backup_hook = matches!(self.hooks, VmHooks::L1WithBackup(_) | VmHooks::L2(_));
+        let report_result = if needs_backup_hook {
+            ctx_result.result.clone()
+        } else {
+            mem::replace(&mut ctx_result.result, TxResult::Success)
+        };
         let report = ExecutionReport {
-            result: ctx_result.result.clone(),
+            result: report_result,
             gas_used: ctx_result.gas_used,
             gas_spent: ctx_result.gas_spent,
             gas_refunded: self.substate.refunded_gas,
@@ -6177,7 +6227,7 @@ impl<'a> VM<'a> {
         // `Ok(report)` so no earlier error or unwind can ever observe a cleared journal. Reset
         // the root frame's journal checkpoint afterward so it never retains nonzero offsets past
         // the cleared journal.
-        if matches!(self.hooks, VmHooks::L1WithBackup(_) | VmHooks::L2(_)) {
+        if needs_backup_hook {
             self.with_hooks(|vm, hooks| match hooks {
                 VmHooks::L1WithBackup(backup) => backup.finalize_execution(vm, &mut ctx_result),
                 VmHooks::L2(pair) => pair.1.finalize_execution(vm, &mut ctx_result),
@@ -6314,73 +6364,102 @@ impl Substate {
     /// Clears all per-transaction entries while retaining bounded buffer capacities so the
     /// allocation can be parked in a per-block pool without retaining unbounded memory from
     /// unusually large transactions.
+    #[inline]
     pub(crate) fn clear_for_pool(&mut self) {
         self.journal.clear();
-        if self.journal.capacity() > 1024 {
-            self.journal.shrink_to(256);
-        }
         self.checkpoints.clear();
-        if self.checkpoints.capacity() > 64 {
-            self.checkpoints.shrink_to(16);
-        }
         if !self.selfdestruct_set.is_empty() {
             self.selfdestruct_set.clear();
-        }
-        if self.selfdestruct_set.capacity() > 64 {
-            self.selfdestruct_set.shrink_to(0);
         }
         self.warm_tx_addresses = None;
         if !self.accessed_addresses.is_empty() {
             self.accessed_addresses.clear();
         }
-        if self.accessed_addresses.capacity() > 256 {
-            self.accessed_addresses.shrink_to(64);
-        }
         if !self.accessed_storage_slots.is_empty() {
             self.accessed_storage_slots.clear();
         }
-        if self.accessed_storage_slots.capacity() > 256 {
-            self.accessed_storage_slots.shrink_to(64);
-        }
         self.has_access_list_slots = false;
         self.tx_originals.clear();
-        if self.tx_originals.capacity() > 256 {
-            self.tx_originals.shrink_to(64);
-        }
         self.initial_access_list_addresses.clear();
-        if self.initial_access_list_addresses.capacity() > 64 {
-            self.initial_access_list_addresses.shrink_to(0);
-        }
         if !self.created_accounts.is_empty() {
             self.created_accounts.clear();
-        }
-        if self.created_accounts.capacity() > 64 {
-            self.created_accounts.shrink_to(0);
         }
         self.refunded_gas = 0;
         // Always reset (even when empty) so a store that spilled and reverted all overflow
         // entries clears `TRANSIENT_SPILLED` back to the inline fast path for the next tx.
         self.transient_storage.clear();
+        self.transient_journal.clear();
+        self.transient_journal_epoch = 0;
+        self.logs.clear();
+        // Keep `keccak_scratch` capacity across transactions in the block so bump-allocated
+        // zkVM guests reuse the single buffer instead of re-allocating per transaction.
+        match self.keccak_scratch.get_mut() {
+            Ok(buf) => {
+                if !buf.is_empty() {
+                    buf.clear();
+                }
+            }
+            Err(_) => {
+                self.keccak_scratch.clear_poison();
+                self.keccak_scratch
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+            }
+        }
+        if self.journal.capacity() > 1024
+            || self.checkpoints.capacity() > 64
+            || self.selfdestruct_set.capacity() > 64
+            || self.accessed_addresses.capacity() > 256
+            || self.accessed_storage_slots.capacity() > 256
+            || self.tx_originals.capacity() > 256
+            || self.initial_access_list_addresses.capacity() > 64
+            || self.created_accounts.capacity() > 64
+            || self.transient_storage.capacity() > 64
+            || self.transient_journal.capacity() > 64
+            || self.logs.capacity() > 64
+        {
+            self.shrink_oversized_buffers();
+        }
+        self.clean_in_pool = true;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn shrink_oversized_buffers(&mut self) {
+        if self.journal.capacity() > 1024 {
+            self.journal.shrink_to(256);
+        }
+        if self.checkpoints.capacity() > 64 {
+            self.checkpoints.shrink_to(16);
+        }
+        if self.selfdestruct_set.capacity() > 64 {
+            self.selfdestruct_set.shrink_to(0);
+        }
+        if self.accessed_addresses.capacity() > 256 {
+            self.accessed_addresses.shrink_to(64);
+        }
+        if self.accessed_storage_slots.capacity() > 256 {
+            self.accessed_storage_slots.shrink_to(64);
+        }
+        if self.tx_originals.capacity() > 256 {
+            self.tx_originals.shrink_to(64);
+        }
+        if self.initial_access_list_addresses.capacity() > 64 {
+            self.initial_access_list_addresses.shrink_to(0);
+        }
+        if self.created_accounts.capacity() > 64 {
+            self.created_accounts.shrink_to(0);
+        }
         if self.transient_storage.capacity() > 64 {
             self.transient_storage.shrink_to(0);
         }
-        self.transient_journal.clear();
         if self.transient_journal.capacity() > 64 {
             self.transient_journal.shrink_to(0);
         }
-        self.transient_journal_epoch = 0;
-        self.logs.clear();
         if self.logs.capacity() > 64 {
             self.logs.shrink_to(0);
         }
-        // Keep `keccak_scratch` capacity across transactions in the block so bump-allocated
-        // zkVM guests reuse the single buffer instead of re-allocating per transaction.
-        self.keccak_scratch.clear_poison();
-        self.keccak_scratch
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.clean_in_pool = true;
     }
 
     /// Normalizes hash-table tombstones and bounds all `Substate` buffers before parking a pooled
@@ -7051,6 +7130,12 @@ mod substate_pool_tests {
 /// Transaction-entry warmth kept out of the accessed set, the pooled `call_frames` buffer, and
 /// the warm/cold accounting of the CALL family.
 #[cfg(test)]
+#[allow(
+    clippy::as_conversions,
+    clippy::indexing_slicing,
+    clippy::expect_used,
+    clippy::panic
+)]
 mod tx_entry_warmth_and_call_frame_pool_tests {
     use super::*;
     use crate::call_frame::{MAX_POOLED_CALL_FRAMES, take_pooled_call_frames};
@@ -8577,21 +8662,43 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
             }
         }
 
-        // Spilling to overflow inside a child and reverting all entries leaves an empty store
-        // with `TRANSIENT_SPILLED` still set; `clear_for_pool` MUST reset back to inline mode.
+        // Spilling to overflow inside a child and reverting all entries transitions to
+        // `TRANSIENT_SPILLED_EMPTY`: `TLOAD` returns zero directly without probing `overflow`
+        // (or calling `op_tload_lookup`), while repeated spill-and-revert sibling frames write
+        // directly into the already-allocated `overflow` map without repeating the 8-entry
+        // inline migration.
         let mut spilled_empty = Substate::default();
-        spilled_empty.push_backup();
-        for i in 0..10u64 {
-            spilled_empty.set_transient(&addr_a, &U256::from(i), U256::from(i + 1));
+        for _ in 0..3 {
+            spilled_empty.push_backup();
+            for i in 0..10u64 {
+                spilled_empty.set_transient(&addr_a, &U256::from(i), U256::from(i + 1));
+            }
+            assert!(spilled_empty.transient_storage.is_spilled());
+            assert!(!spilled_empty.transient_storage.is_spilled_empty());
+            spilled_empty.revert_backup();
+            assert!(spilled_empty.transient_storage.is_empty());
+            assert!(
+                spilled_empty.transient_storage.is_spilled_empty(),
+                "reverting all spilled entries must enter TRANSIENT_SPILLED_EMPTY fast path"
+            );
+            assert_eq!(
+                spilled_empty.get_transient(&addr_a, &U256::from(0u64)),
+                U256::zero()
+            );
         }
+        // Writing a single key after `TRANSIENT_SPILLED_EMPTY` transitions cleanly back to
+        // non-empty spilled mode and reads back accurately.
+        spilled_empty.set_transient(&addr_a, &U256::from(1u64), U256::from(99u64));
         assert!(spilled_empty.transient_storage.is_spilled());
-        spilled_empty.revert_backup();
-        assert!(spilled_empty.transient_storage.is_empty());
-        assert!(spilled_empty.transient_storage.is_spilled());
+        assert!(!spilled_empty.transient_storage.is_spilled_empty());
+        assert_eq!(
+            spilled_empty.get_transient(&addr_a, &U256::from(1u64)),
+            U256::from(99u64)
+        );
         spilled_empty.clear_for_pool();
         assert!(
             !spilled_empty.transient_storage.is_spilled(),
-            "clear_for_pool must reset spilled marker even when empty"
+            "clear_for_pool must reset spilled marker back to inline mode"
         );
     }
 
@@ -8915,6 +9022,453 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
                 "{fork:?}: TCO vs traced execution diverged"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fused_prepare_execution_preserves_error_ordering_and_observers() -> Result<(), VMError> {
+        use crate::db::Database;
+        use crate::db::gen_db::{TxReads, TxTouched};
+        use crate::errors::TxValidationError;
+        use ethrex_common::types::block_access_list::BlockAccessListRecorder;
+        use ethrex_common::types::{AccountState, EIP1559Transaction};
+
+        let sender = addr(0x5501);
+        let recipient = addr(0x5502);
+
+        struct CustomDb {
+            sender: Address,
+            sender_state: AccountState,
+            fail_sender_read: bool,
+            recipient: Address,
+            recipient_code: Code,
+        }
+        impl Database for CustomDb {
+            fn get_account_state(&self, a: Address) -> Result<AccountState, DatabaseError> {
+                if a == self.sender {
+                    if self.fail_sender_read {
+                        return Err(DatabaseError::Custom("sender read failed".to_owned()));
+                    }
+                    return Ok(self.sender_state);
+                }
+                if a == self.recipient {
+                    return Ok(AccountState {
+                        nonce: 1,
+                        balance: U256::from(100u64),
+                        storage_root: *ethrex_common::constants::EMPTY_TRIE_HASH,
+                        code_hash: self.recipient_code.hash,
+                    });
+                }
+                Ok(AccountState::default())
+            }
+            fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+                Ok(U256::zero())
+            }
+            fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(ChainConfig::default())
+            }
+            fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+                if code_hash == self.recipient_code.hash {
+                    return Ok(self.recipient_code.clone());
+                }
+                Ok(Code::default())
+            }
+            fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                if code_hash == self.recipient_code.hash {
+                    return Ok(CodeMetadata {
+                        length: u64::try_from(self.recipient_code.len()).unwrap_or(0),
+                    });
+                }
+                Ok(CodeMetadata { length: 0 })
+            }
+        }
+
+        // 1. NonceIsMax takes precedence over NonceMismatch (step 7), and because step 3
+        //    already debited the sender in place, the abort guard rolls back both account
+        //    balance and BAL while preserving exact `tx_touched` semantics.
+        {
+            let mut db = GeneralizedDatabase::new(Arc::new(CustomDb {
+                sender,
+                sender_state: AccountState {
+                    nonce: u64::MAX,
+                    balance: U256::from(10_000_000_000u64),
+                    storage_root: *ethrex_common::constants::EMPTY_TRIE_HASH,
+                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                },
+                fail_sender_read: false,
+                recipient,
+                recipient_code: Code::default(),
+            }));
+            db.tx_touched = Some(TxTouched::default());
+            db.bal_recorder = Some(BlockAccessListRecorder::new());
+            db.set_bal_index(1);
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 10,
+                gas_limit: 21_000,
+                to: TxKind::Call(recipient),
+                value: U256::from(1u64),
+                ..Default::default()
+            });
+            let mut env = environment(Fork::Osaka);
+            env.origin = sender;
+            env.gas_limit = 21_000;
+            env.block_gas_limit = 30_000_000;
+            env.gas_price = U256::from(10u64);
+            env.base_fee_per_gas = U256::from(9u64);
+            env.tx_max_fee_per_gas = Some(U256::from(10u64));
+            env.tx_max_priority_fee_per_gas = Some(U256::from(1u64));
+            env.tx_nonce = 0;
+            let mut vm = VM::new(
+                env,
+                &mut db,
+                &tx,
+                LevmCallTracer::disabled(),
+                VMType::L1,
+                &ethrex_crypto::NativeCrypto,
+                None,
+            )?;
+            let err = vm.execute().err();
+            assert_eq!(err, Some(VMError::from(TxValidationError::NonceIsMax)));
+            // Abort guard rolled back the step-3 sender balance deduction and BAL mutations.
+            assert_eq!(
+                db.get_account(sender)?.info.balance,
+                U256::from(10_000_000_000u64)
+            );
+            assert_eq!(db.get_account(sender)?.info.nonce, u64::MAX);
+            let touched = db
+                .tx_touched
+                .as_ref()
+                .ok_or_else(|| InternalError::Custom("tx_touched missing".to_owned()))?;
+            assert!(touched.accounts.contains(&sender));
+            let recorder = db
+                .bal_recorder
+                .take()
+                .ok_or_else(|| InternalError::Custom("bal_recorder missing".to_owned()))?;
+            assert!(recorder.build().accounts().is_empty());
+        }
+
+        // 1b. A failing sender DB read propagates InternalError::Database BEFORE early gas
+        //     rejection (IntrinsicGasTooLow), preserving exact base error ordering.
+        {
+            let mut db = GeneralizedDatabase::new(Arc::new(CustomDb {
+                sender,
+                sender_state: AccountState::default(),
+                fail_sender_read: true,
+                recipient,
+                recipient_code: Code::default(),
+            }));
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 10,
+                gas_limit: 1_000, // below 21_000 intrinsic gas
+                to: TxKind::Call(recipient),
+                value: U256::zero(),
+                ..Default::default()
+            });
+            let mut env = environment(Fork::Osaka);
+            env.origin = sender;
+            env.gas_limit = 1_000;
+            env.block_gas_limit = 30_000_000;
+            env.gas_price = U256::from(10u64);
+            env.base_fee_per_gas = U256::from(9u64);
+            env.tx_max_fee_per_gas = Some(U256::from(10u64));
+            env.tx_max_priority_fee_per_gas = Some(U256::from(1u64));
+            let mut vm = VM::new(
+                env,
+                &mut db,
+                &tx,
+                LevmCallTracer::disabled(),
+                VMType::L1,
+                &ethrex_crypto::NativeCrypto,
+                None,
+            )?;
+            let err = vm.execute().err();
+            assert_eq!(
+                err,
+                Some(VMError::from(DatabaseError::Custom(
+                    "sender read failed".to_owned()
+                ))),
+                "sender DB error must not be masked by early gas validation"
+            );
+        }
+
+        // 1c. Step (1) GasLimitPriceProductOverflow precedes affordability / max-blob overflow
+        //     and leaves `tx_reads.min_balances` untouched.
+        {
+            let mut db = GeneralizedDatabase::new(Arc::new(CustomDb {
+                sender,
+                sender_state: AccountState {
+                    nonce: 0,
+                    balance: U256::MAX,
+                    storage_root: *ethrex_common::constants::EMPTY_TRIE_HASH,
+                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                },
+                fail_sender_read: false,
+                recipient,
+                recipient_code: Code::default(),
+            }));
+            db.tx_reads = Some(TxReads::default());
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 10,
+                gas_limit: 21_000,
+                to: TxKind::Call(recipient),
+                value: U256::zero(),
+                ..Default::default()
+            });
+            let mut env = environment(Fork::Osaka);
+            env.origin = sender;
+            env.gas_limit = 21_000;
+            env.block_gas_limit = 30_000_000;
+            env.gas_price = U256::MAX; // gas_price * gas_limit overflows at step (1)
+            env.tx_blob_hashes = vec![H256::zero()];
+            env.tx_max_fee_per_blob_gas = Some(U256::MAX); // would overflow get_max_blob_gas_price
+            let mut vm = VM::new(
+                env,
+                &mut db,
+                &tx,
+                LevmCallTracer::disabled(),
+                VMType::L1,
+                &ethrex_crypto::NativeCrypto,
+                None,
+            )?;
+            let err = vm.execute().err();
+            assert_eq!(
+                err,
+                Some(VMError::from(
+                    TxValidationError::GasLimitPriceProductOverflow
+                ))
+            );
+            let reads = db
+                .tx_reads
+                .as_ref()
+                .ok_or_else(|| InternalError::Custom("tx_reads missing".to_owned()))?;
+            assert!(reads.accounts.contains_key(&sender));
+            assert!(!reads.min_balances.contains_key(&sender));
+        }
+
+        // 1d. Step (4) InsufficientMaxFeePerGas fails AFTER step (3) debit and BEFORE step (7),
+        //     pinning step-3 `tx_touched` recording and abort-guard balance/BAL rollback.
+        {
+            let mut db = GeneralizedDatabase::new(Arc::new(CustomDb {
+                sender,
+                sender_state: AccountState {
+                    nonce: 0,
+                    balance: U256::from(10_000_000_000u64),
+                    storage_root: *ethrex_common::constants::EMPTY_TRIE_HASH,
+                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                },
+                fail_sender_read: false,
+                recipient,
+                recipient_code: Code::default(),
+            }));
+            db.tx_touched = Some(TxTouched::default());
+            db.bal_recorder = Some(BlockAccessListRecorder::new());
+            db.set_bal_index(1);
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 5,
+                gas_limit: 21_000,
+                to: TxKind::Call(recipient),
+                value: U256::from(1u64),
+                ..Default::default()
+            });
+            let mut env = environment(Fork::Osaka);
+            env.origin = sender;
+            env.gas_limit = 21_000;
+            env.block_gas_limit = 30_000_000;
+            env.gas_price = U256::from(5u64);
+            env.base_fee_per_gas = U256::from(10u64); // max_fee (5) < base_fee (10) -> step (4)
+            env.tx_max_fee_per_gas = Some(U256::from(5u64));
+            env.tx_max_priority_fee_per_gas = Some(U256::from(1u64));
+            let mut vm = VM::new(
+                env,
+                &mut db,
+                &tx,
+                LevmCallTracer::disabled(),
+                VMType::L1,
+                &ethrex_crypto::NativeCrypto,
+                None,
+            )?;
+            let err = vm.execute().err();
+            assert_eq!(
+                err,
+                Some(VMError::from(TxValidationError::InsufficientMaxFeePerGas))
+            );
+            assert_eq!(
+                db.get_account(sender)?.info.balance,
+                U256::from(10_000_000_000u64)
+            );
+            let touched = db
+                .tx_touched
+                .as_ref()
+                .ok_or_else(|| InternalError::Custom("tx_touched missing".to_owned()))?;
+            assert!(touched.accounts.contains(&sender));
+            let recorder = db
+                .bal_recorder
+                .take()
+                .ok_or_else(|| InternalError::Custom("bal_recorder missing".to_owned()))?;
+            assert!(recorder.build().accounts().is_empty());
+        }
+
+        // 2. Nonzero-value call to contract with tx_reads, tx_touched, and BAL recorder:
+        //    verifies fused sender (3->1) and fused recipient (2->1) record exact pre-debit
+        //    snapshots, max-fee affordability bounds, and post-execution balances.
+        {
+            // Contract returns 0x55 (32 bytes): PUSH1 0x55, PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN
+            let recipient_code = Code::from_bytecode(
+                Bytes::from_static(&[0x60, 0x55, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]),
+                &ethrex_crypto::NativeCrypto,
+            );
+            let initial_sender_balance = U256::from(1_000_000_000u64);
+            let mut db = GeneralizedDatabase::new(Arc::new(CustomDb {
+                sender,
+                sender_state: AccountState {
+                    nonce: 7,
+                    balance: initial_sender_balance,
+                    storage_root: *ethrex_common::constants::EMPTY_TRIE_HASH,
+                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                },
+                fail_sender_read: false,
+                recipient,
+                recipient_code,
+            }));
+            db.tx_reads = Some(TxReads::default());
+            db.tx_touched = Some(TxTouched::default());
+            db.bal_recorder = Some(BlockAccessListRecorder::new());
+            db.set_bal_index(1);
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 7,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 20, // distinct from effective gas_price (10)
+                gas_limit: 100_000,
+                to: TxKind::Call(recipient),
+                value: U256::from(500u64),
+                ..Default::default()
+            });
+            let mut env = environment(Fork::Osaka);
+            env.origin = sender;
+            env.gas_limit = 100_000;
+            env.block_gas_limit = 30_000_000;
+            env.gas_price = U256::from(10u64);
+            env.base_fee_per_gas = U256::from(9u64);
+            env.tx_max_fee_per_gas = Some(U256::from(20u64));
+            env.tx_max_priority_fee_per_gas = Some(U256::from(1u64));
+            env.tx_nonce = 7;
+            let mut vm = VM::new(
+                env,
+                &mut db,
+                &tx,
+                LevmCallTracer::disabled(),
+                VMType::L1,
+                &ethrex_crypto::NativeCrypto,
+                None,
+            )?;
+            let report = vm.execute()?;
+            assert!(report.is_success());
+            assert_eq!(report.output.len(), 32);
+            assert_eq!(U256::from_big_endian(&report.output), U256::from(0x55u64));
+
+            let expected_sender_post_balance = initial_sender_balance
+                .saturating_sub(U256::from(500u64))
+                .saturating_sub(U256::from(report.gas_spent).saturating_mul(U256::from(10u64)));
+            // Affordability bound uses max_fee_per_gas (20), not effective gas_price (10).
+            let expected_min_balance = U256::from(100_000u64 * 20u64 + 500u64);
+
+            let reads = db
+                .tx_reads
+                .as_ref()
+                .ok_or_else(|| InternalError::Custom("tx_reads missing".to_owned()))?;
+            let sender_snap = reads
+                .accounts
+                .get(&sender)
+                .ok_or_else(|| InternalError::Custom("sender snapshot missing".to_owned()))?;
+            assert_eq!(sender_snap.info.balance, initial_sender_balance);
+            assert_eq!(sender_snap.info.nonce, 7);
+            let recipient_snap = reads
+                .accounts
+                .get(&recipient)
+                .ok_or_else(|| InternalError::Custom("recipient snapshot missing".to_owned()))?;
+            assert_eq!(recipient_snap.info.balance, U256::from(100u64));
+            assert_eq!(
+                reads.min_balances.get(&sender).copied(),
+                Some(expected_min_balance)
+            );
+            let touched = db
+                .tx_touched
+                .as_ref()
+                .ok_or_else(|| InternalError::Custom("tx_touched missing".to_owned()))?;
+            assert!(touched.accounts.contains(&sender));
+            assert!(touched.accounts.contains(&recipient));
+            assert_eq!(db.get_account(sender)?.info.nonce, 8);
+            assert_eq!(
+                db.get_account(sender)?.info.balance,
+                expected_sender_post_balance
+            );
+            assert_eq!(db.get_account(recipient)?.info.balance, U256::from(600u64));
+            let recorder = db
+                .bal_recorder
+                .take()
+                .ok_or_else(|| InternalError::Custom("bal_recorder missing".to_owned()))?;
+            let bal = recorder.build();
+            let sender_bal = bal
+                .accounts()
+                .iter()
+                .find(|a| a.address == sender)
+                .ok_or_else(|| InternalError::Custom("sender missing from BAL".to_owned()))?;
+            assert_eq!(
+                sender_bal.nonce_changes.last().map(|c| c.post_nonce),
+                Some(8)
+            );
+            assert_eq!(
+                sender_bal.balance_changes.last().map(|c| c.post_balance),
+                Some(expected_sender_post_balance)
+            );
+            let recipient_bal = bal
+                .accounts()
+                .iter()
+                .find(|a| a.address == recipient)
+                .ok_or_else(|| InternalError::Custom("recipient missing from BAL".to_owned()))?;
+            assert_eq!(
+                recipient_bal.balance_changes.last().map(|c| c.post_balance),
+                Some(U256::from(600u64))
+            );
+        }
+
+        // 3. clear_transient_storage -> spill -> revert transitions cleanly through
+        //    TRANSIENT_SPILLED_EMPTY back to TRANSIENT_SPILLED when restoring pre-clear entries.
+        {
+            let mut sub = Substate::default();
+            let a = addr(0x5510);
+            sub.set_transient(&a, &U256::from(1u64), U256::from(11u64));
+            sub.set_transient(&a, &U256::from(2u64), U256::from(22u64));
+            assert!(!sub.transient_storage.is_spilled());
+            sub.push_backup();
+            sub.clear_transient_storage();
+            for k in 10..20u64 {
+                sub.set_transient(&a, &U256::from(k), U256::from(k.saturating_add(100)));
+            }
+            assert!(sub.transient_storage.is_spilled());
+            sub.revert_backup();
+            assert!(!sub.transient_storage.is_spilled_empty());
+            assert_eq!(sub.get_transient(&a, &U256::from(1u64)), U256::from(11u64));
+            assert_eq!(sub.get_transient(&a, &U256::from(2u64)), U256::from(22u64));
+            assert_eq!(sub.get_transient(&a, &U256::from(10u64)), U256::zero());
+        }
+
         Ok(())
     }
 }
