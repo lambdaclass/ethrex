@@ -1936,7 +1936,9 @@ const CODE_CACHE_ENTRY_OVERHEAD: u64 = 160;
 /// Seeded: entries outlive the block that loaded them, and a deployer can grind its code
 /// hash into a chosen bucket (see `ethrex_common::seeded_hash`).
 struct CodeCache {
-    entries: IndexMap<H256, Code, SeededState>,
+    /// Maps each code hash to `(code, charged_size)` so eviction always subtracts the exact
+    /// byte charge recorded at admission even if lazy metadata initializes later.
+    entries: IndexMap<H256, (Code, u64), SeededState>,
     cache_size: u64,
     max_size: u64,
     /// xorshift64* state; seeded per process so the victims cannot be predicted.
@@ -1984,7 +1986,7 @@ impl CodeCache {
     }
 
     fn get(&self, code_hash: &H256) -> Result<Option<Code>, StoreError> {
-        Ok(self.entries.get(code_hash).cloned())
+        Ok(self.entries.get(code_hash).map(|(code, _)| code.clone()))
     }
 
     fn contains(&self, code_hash: &H256) -> bool {
@@ -1992,7 +1994,9 @@ impl CodeCache {
     }
 
     fn code_len(&self, code_hash: &H256) -> Option<u64> {
-        self.entries.get(code_hash).map(|code| code.len() as u64)
+        self.entries
+            .get(code_hash)
+            .map(|(code, _)| code.len() as u64)
     }
 
     /// Admits `code` only when it fits within this shard's remaining free space AND existing
@@ -2009,7 +2013,7 @@ impl CodeCache {
             return TryInsertCodeOutcome::NoSpace;
         }
         self.cache_size += size;
-        self.entries.insert(code.hash, code.clone());
+        self.entries.insert(code.hash, (code.clone(), size));
         TryInsertCodeOutcome::Admitted(size)
     }
 
@@ -2030,12 +2034,12 @@ impl CodeCache {
         // cached for the caller about to read it and every victim is equally likely.
         while self.cache_size + size > self.max_size && !self.entries.is_empty() {
             let victim = (self.next_random() % self.entries.len() as u64) as usize;
-            if let Some((_, evicted)) = self.entries.swap_remove_index(victim) {
-                self.cache_size -= Self::entry_size(&evicted);
+            if let Some((_, (_, evicted_size))) = self.entries.swap_remove_index(victim) {
+                self.cache_size -= evicted_size;
             }
         }
         self.cache_size += size;
-        self.entries.insert(code.hash, code.clone());
+        self.entries.insert(code.hash, (code.clone(), size));
 
         let cache_len = self.entries.len();
         let current_size = self.cache_size;
@@ -4031,7 +4035,7 @@ impl Store {
 
         // Allocate the initial empty `IndexMap` table strictly OUTSIDE the shard mutex.
         let mut preallocated_map = prealloc_cap.map(|cap| {
-            IndexMap::<H256, Code, SeededState>::with_capacity_and_hasher(
+            IndexMap::<H256, (Code, u64), SeededState>::with_capacity_and_hasher(
                 cap,
                 SeededState::default(),
             )
@@ -4051,19 +4055,25 @@ impl Store {
                 decoded = Some((|| {
                     let (bytecode_slice, _jumpdests) = decode_bytes(bytes)?;
                     // Cryptographically authenticate bytecode against the trie-authenticated
-                    // `code_hash` AND recompute jumpdest metadata from the verified bytecode so
-                    // speculative warming can NEVER populate `account_code_cache` with a
-                    // corrupted disk row or corrupted jumpdest bitmap.
-                    let rebuilt = Code::from_bytecode(
-                        bytes::Bytes::copy_from_slice(bytecode_slice),
-                        &ethrex_crypto::NativeCrypto,
+                    // `code_hash` AND eagerly recompute jumpdest metadata on the background
+                    // warmer thread so speculative warming populates `account_code_cache` with a
+                    // verified `Ready` bitmap instead of deferring scanning onto Core 0.
+                    let computed_hash = H256(
+                        ethrex_crypto::Crypto::keccak256(
+                            &ethrex_crypto::NativeCrypto,
+                            bytecode_slice,
+                        ),
                     );
-                    if rebuilt.hash != code_hash {
+                    if computed_hash != code_hash {
                         return Err(StoreError::Custom(format!(
-                            "speculative code hash mismatch: expected {code_hash:#x}, got {:#x}",
-                            rebuilt.hash
+                            "speculative code hash mismatch: expected {code_hash:#x}, got {computed_hash:#x}"
                         )));
                     }
+                    let rebuilt = Code::from_parts_unchecked(
+                        computed_hash,
+                        bytecode_slice,
+                        Code::compute_jumpdests(bytecode_slice),
+                    );
                     Ok(rebuilt)
                 })());
             })
@@ -28888,6 +28898,10 @@ mod canonical_cache_tests {
             bytes::Bytes::from(vec![0x61u8; 512]),
             &ethrex_crypto::NativeCrypto,
         );
+        // Materialize the persisted bitmap before sizing so `charge_a` matches the eager `Ready`
+        // entry reconstructed by `warm_account_code_speculative`.
+        let encoded_a = encode_code(&code_a);
+        let encoded_b = encode_code(&code_b);
         let charge_a = CodeCache::entry_size(&code_a);
         // Size the code cache so only ONE of code_a / code_b fits (no room for both).
         let store = Store::new_with_config(
@@ -28901,9 +28915,9 @@ mod canonical_cache_tests {
         .unwrap();
         {
             let mut tx = store.backend.begin_write().unwrap();
-            tx.put(ACCOUNT_CODES, code_a.hash.as_bytes(), &encode_code(&code_a))
+            tx.put(ACCOUNT_CODES, code_a.hash.as_bytes(), &encoded_a)
                 .unwrap();
-            tx.put(ACCOUNT_CODES, code_b.hash.as_bytes(), &encode_code(&code_b))
+            tx.put(ACCOUNT_CODES, code_b.hash.as_bytes(), &encoded_b)
                 .unwrap();
             tx.commit().unwrap();
         }

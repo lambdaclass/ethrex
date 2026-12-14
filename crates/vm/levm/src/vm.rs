@@ -9471,4 +9471,211 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
 
         Ok(())
     }
+
+    #[test]
+    fn create_24kb_data_contract_skips_jumpdest_and_later_call_validates_jumps()
+    -> Result<(), VMError> {
+        use ethrex_common::types::{EIP1559Transaction, TxKind};
+
+        // Construct a 24 KiB runtime contract whose layout tests BOTH:
+        // - Offset 0..4:   CALLDATALOAD(0) + JUMP (jumps to caller-provided target offset)
+        // - Offset 4..37:  PUSH32 <32 bytes of 0x5b> (all 0x5b bytes at 5..=36 are INVALID jumpdests)
+        // - Offset 37..24565: 0x00 data padding
+        // - Offset 24565:  JUMPDEST (0x5b) -> PUSH1 0x42, PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN
+        const RUNTIME_LEN: usize = 24 * 1024;
+        let mut runtime = vec![0x00u8; RUNTIME_LEN];
+        runtime[0] = 0x5f; // PUSH0
+        runtime[1] = 0x35; // CALLDATALOAD
+        runtime[2] = 0x56; // JUMP
+        runtime[3] = 0x00; // STOP
+        runtime[4] = 0x7f; // PUSH32
+        runtime[5..37].fill(0x5b); // 32 bytes of 0x5b inside PUSH32 immediate (invalid JUMPDESTs)
+        let valid_target = RUNTIME_LEN - 11;
+        runtime[valid_target] = 0x5b; // JUMPDEST
+        runtime[valid_target + 1] = 0x60; // PUSH1
+        runtime[valid_target + 2] = 0x42; // 0x42
+        runtime[valid_target + 3] = 0x5f; // PUSH0
+        runtime[valid_target + 4] = 0x52; // MSTORE
+        runtime[valid_target + 5] = 0x60; // PUSH1
+        runtime[valid_target + 6] = 0x20; // 32
+        runtime[valid_target + 7] = 0x5f; // PUSH0
+        runtime[valid_target + 8] = 0xf3; // RETURN
+
+        // Minimal constructor initcode that copies the embedded 24 KiB runtime via CODECOPY and RETURNs it:
+        // PUSH2 0x6000, DUP1, PUSH1 12, PUSH0, CODECOPY, PUSH0, RETURN, <runtime>
+        let mut initcode = Vec::with_capacity(12 + RUNTIME_LEN);
+        initcode.extend_from_slice(&[
+            0x61, 0x60, 0x00, // PUSH2 24576
+            0x80, // DUP1
+            0x60, 0x0c, // PUSH1 12 (offset of runtime in initcode)
+            0x5f, // PUSH0 (destOffset = 0)
+            0x39, // CODECOPY
+            0x5f, // PUSH0
+            0xf3, // RETURN
+            0x00, 0x00, // padding to offset 12
+        ]);
+        assert_eq!(initcode.len(), 12);
+        initcode.extend_from_slice(&runtime);
+
+        // Factory contract that deploys `initcode` (passed in calldata) via CREATE and returns
+        // the deployed address:
+        // CALLDATASIZE, PUSH0, PUSH0, CALLDATACOPY, CALLDATASIZE, PUSH0, PUSH0, CREATE,
+        // PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN
+        let factory_addr = addr(0xfa01);
+        let factory_code = Code::from_bytecode(
+            Bytes::from_static(&[
+                0x36, 0x5f, 0x5f, 0x37, // CALLDATASIZE PUSH0 PUSH0 CALLDATACOPY
+                0x36, 0x5f, 0x5f, 0xf0, // CALLDATASIZE PUSH0 PUSH0 CREATE
+                0x5f, 0x52, // PUSH0 MSTORE
+                0x60, 0x20, 0x5f, 0xf3, // PUSH1 32 PUSH0 RETURN
+            ]),
+            &ethrex_crypto::NativeCrypto,
+        );
+
+        let sender = addr(0x5e01);
+        let mut initial = FxHashMap::default();
+        initial.insert(
+            sender,
+            Account {
+                info: ethrex_common::types::AccountInfo {
+                    balance: U256::from(10u64).pow(U256::from(18u64)),
+                    nonce: 0,
+                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                },
+                code: Code::default(),
+                storage: FxHashMap::default(),
+            },
+        );
+        initial.insert(
+            factory_addr,
+            Account {
+                info: ethrex_common::types::AccountInfo {
+                    balance: U256::zero(),
+                    nonce: 1,
+                    code_hash: factory_code.hash,
+                },
+                code: factory_code,
+                storage: FxHashMap::default(),
+            },
+        );
+        let mut db = GeneralizedDatabase::new_with_account_state(Arc::new(EmptyDb), initial);
+
+        let make_env = |nonce: u64, gas_limit: u64| Environment {
+            origin: sender,
+            tx_nonce: nonce,
+            gas_limit,
+            block_gas_limit: 30_000_000,
+            gas_price: U256::from(1u64),
+            base_fee_per_gas: U256::from(1u64),
+            config: crate::environment::EVMConfig::new(
+                Fork::Prague,
+                crate::environment::EVMConfig::canonical_values(Fork::Prague),
+            ),
+            ..Default::default()
+        };
+
+        // 1. Deploy the 24 KiB contract via CREATE (never CALLed yet).
+        let deploy_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: 1,
+            nonce: 0,
+            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: 0,
+            gas_limit: 10_000_000,
+            to: TxKind::Call(factory_addr),
+            data: Bytes::from(initcode),
+            ..Default::default()
+        });
+        let report = VM::new(
+            make_env(0, 10_000_000),
+            &mut db,
+            &deploy_tx,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            &ethrex_crypto::NativeCrypto,
+            None,
+        )?
+        .execute()?;
+        assert!(
+            report.is_success(),
+            "24 KiB CREATE must succeed: {report:?}"
+        );
+        assert_eq!(report.output.len(), 32);
+        let deployed_addr = Address::from_slice(&report.output[12..32]);
+        let deployed_hash = db.get_account(deployed_addr)?.info.code_hash;
+        let deployed_code = db.codes.get(&deployed_hash).ok_or_else(|| {
+            InternalError::Custom("deployed code missing from db.codes".to_owned())
+        })?;
+        assert_eq!(deployed_code.len(), RUNTIME_LEN);
+        assert!(
+            !deployed_code.has_computed_jumpdests(),
+            "CREATE output must NOT eagerly compute JUMPDEST bitmap before first execution"
+        );
+
+        // 2. CALL deployed contract targeting the valid JUMPDEST near 24 KiB -> triggers lazy bitmap & returns 0x42.
+        let valid_calldata = U256::from(valid_target).to_big_endian();
+        let call_valid_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: 1,
+            nonce: 1,
+            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: 0,
+            gas_limit: 500_000,
+            to: TxKind::Call(deployed_addr),
+            data: Bytes::copy_from_slice(&valid_calldata),
+            ..Default::default()
+        });
+        let valid_report = VM::new(
+            make_env(1, 500_000),
+            &mut db,
+            &call_valid_tx,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            &ethrex_crypto::NativeCrypto,
+            None,
+        )?
+        .execute()?;
+        assert!(
+            valid_report.is_success(),
+            "CALL to valid JUMPDEST must succeed: {valid_report:?}"
+        );
+        assert_eq!(
+            U256::from_big_endian(&valid_report.output),
+            U256::from(0x42u64)
+        );
+        assert!(
+            db.codes
+                .get(&deployed_hash)
+                .is_some_and(Code::has_computed_jumpdests),
+            "CALL execution must lazily populate the JUMPDEST bitmap"
+        );
+
+        // 3. CALL deployed contract targeting 0x5b inside PUSH32 immediate (offset 10) -> must halt InvalidJump.
+        let invalid_calldata = U256::from(10u64).to_big_endian();
+        let call_invalid_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: 1,
+            nonce: 2,
+            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: 0,
+            gas_limit: 500_000,
+            to: TxKind::Call(deployed_addr),
+            data: Bytes::copy_from_slice(&invalid_calldata),
+            ..Default::default()
+        });
+        let invalid_report = VM::new(
+            make_env(2, 500_000),
+            &mut db,
+            &call_invalid_tx,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            &ethrex_crypto::NativeCrypto,
+            None,
+        )?
+        .execute()?;
+        assert_eq!(
+            invalid_report.result,
+            TxResult::Revert(VMError::ExceptionalHalt(ExceptionalHalt::InvalidJump)),
+            "JUMP into PUSH32-masked 0x5b must fail with InvalidJump"
+        );
+
+        Ok(())
+    }
 }
