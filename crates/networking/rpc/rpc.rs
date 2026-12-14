@@ -2113,8 +2113,6 @@ impl BoundRpc {
 /// (`engine_getBlobs`, `engine_newPayload`, `engine_forkchoiceUpdated`) and mostly waits on
 /// `block_executor`; more than one worker keeps an initial payload build, which runs on the
 /// runtime, from holding up the next call.
-// Only the dedicated runtime uses it, and simulator builds serve Auth-RPC without one.
-#[cfg_attr(spawned_sim, allow(dead_code))]
 const AUTHRPC_RUNTIME_WORKERS: usize = 4;
 
 /// Maximum time the Auth-RPC server may spend draining open HTTP connections after
@@ -2159,8 +2157,6 @@ pub const AUTHRPC_MAX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(
 );
 
 /// Startup handshake result from the dedicated Auth-RPC runtime OS thread.
-// Only the dedicated runtime uses it, and simulator builds serve Auth-RPC without one.
-#[cfg_attr(spawned_sim, allow(dead_code))]
 enum AuthRpcStartup {
     /// Dedicated runtime started and registered the TCP listener cleanly.
     Ready,
@@ -2338,35 +2334,17 @@ async fn serve_authrpc_isolated_with_ready(
     classifier_gate: AuthRpcClassifierGate,
     on_ready: Option<Arc<Blockchain>>,
 ) -> Result<(), std::io::Error> {
-    // A dedicated Tokio runtime is not driven by the simulator, which would never run the
-    // connections it spawns: under spawned_sim, serve on the simulated runtime instead.
-    #[cfg(spawned_sim)]
-    {
-        serve_authrpc_fallback_with_ready(
-            authrpc_listener.into_std()?,
-            authrpc_router,
-            cancel_token,
-            classifier_gate,
-            AUTHRPC_DRAIN_TIMEOUT,
-            ClassifierDrainTimeouts::DEFAULT,
-            on_ready,
-        )
-        .await
-    }
-    #[cfg(not(spawned_sim))]
-    {
-        serve_authrpc_isolated_with_timeouts_and_ready(
-            authrpc_listener,
-            authrpc_router,
-            cancel_token,
-            classifier_gate,
-            AUTHRPC_DRAIN_TIMEOUT,
-            ClassifierDrainTimeouts::DEFAULT,
-            AUTHRPC_RUNTIME_SHUTDOWN_TIMEOUT,
-            on_ready,
-        )
-        .await
-    }
+    serve_authrpc_isolated_with_timeouts_and_ready(
+        authrpc_listener,
+        authrpc_router,
+        cancel_token,
+        classifier_gate,
+        AUTHRPC_DRAIN_TIMEOUT,
+        ClassifierDrainTimeouts::DEFAULT,
+        AUTHRPC_RUNTIME_SHUTDOWN_TIMEOUT,
+        on_ready,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -2393,8 +2371,6 @@ async fn serve_authrpc_isolated_with_timeouts(
 }
 
 #[allow(clippy::too_many_arguments)]
-// Only the dedicated runtime uses it, and simulator builds serve Auth-RPC without one.
-#[cfg_attr(spawned_sim, allow(dead_code))]
 async fn serve_authrpc_isolated_with_timeouts_and_ready(
     authrpc_listener: TcpListener,
     authrpc_router: Router,

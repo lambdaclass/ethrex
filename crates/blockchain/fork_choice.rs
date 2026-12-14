@@ -960,7 +960,9 @@ const DEEP_REORG_REPLAY_STACK_SIZE: usize = 16 * 1024 * 1024;
 /// Executes the side-chain replay loop for [`reorg_apply_deep`] on the calling
 /// (dedicated, large-stack) thread. The loop body is synchronous except for the
 /// per-block fetch, which is driven via `handle.block_on` — legal here because
-/// this runs outside the async runtime's worker threads.
+/// this runs outside the async runtime's worker threads. Under the simulator, where
+/// `block_on` only works on the thread that owns the simulation, it reads each
+/// block with `get_block_by_hash_sync` instead.
 fn run_reorg_replay(
     handle: &spawned_rt::tasks::Handle,
     blockchain: &Blockchain,

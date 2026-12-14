@@ -11,11 +11,13 @@
 # direct one. Under `--cfg spawned_sim` they are distinct items.
 #
 # Not listed: `tokio::task::Id` (p2p aliases it per build, see
-# `rlpx::connection::server::Id`), `tokio::net` (sockets, a later step) and
+# `rlpx::connection::server::Id`), `tokio::net` (sockets: binding, serving
+# through Hyper, and the dedicated Auth-RPC runtime stay outside the simulator;
+# simulator tests drive actors and routers in-process; a later step) and
 # `tokio::task::unconstrained` (under the simulator `spawned_rt`'s is Tokio's
 # own, so it is not an escape), and building or blocking on a Tokio
-# `Runtime`: every `#[tokio::test]` expands to that, and these crates build no
-# runtime of their own.
+# `Runtime`: every `#[tokio::test]` expands to that, and the one runtime these
+# crates build, Auth-RPC's, is part of the socket layer above.
 #
 # Clippy reads one config per crate, so this file also repeats the settings of
 # the repository's clippy.toml files that the lint run would otherwise lose.
