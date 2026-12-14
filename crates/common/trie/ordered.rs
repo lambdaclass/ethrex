@@ -4,6 +4,7 @@
 use alloc::vec::Vec;
 use ethereum_types::H256;
 use ethrex_crypto::Crypto;
+#[cfg(any(test, debug_assertions))]
 use ethrex_rlp::encode::RLPEncode;
 
 use crate::{
@@ -31,16 +32,41 @@ pub struct OrderedTrie {
 impl OrderedTrie {
     /// The shape of the ordered trie holding `len` items.
     pub fn new(len: usize) -> Self {
-        let mut rlp_buf = Vec::with_capacity(9);
+        let mut rlp_buf = [0u8; 9];
         let keys: Vec<Nibbles> = (0..len)
             .map(|index| {
-                rlp_buf.clear();
-                index.encode(&mut rlp_buf);
-                Nibbles::from_bytes(&rlp_buf)
+                let bytes: &[u8] = if index == 0 {
+                    &[0x80]
+                } else if index < 128 {
+                    rlp_buf[0] = index as u8;
+                    &rlp_buf[..1]
+                } else {
+                    let be = index.to_be_bytes();
+                    let first_nz = (index.leading_zeros() / 8) as usize;
+                    let byte_len = be.len() - first_nz;
+                    rlp_buf[0] = 0x80 + byte_len as u8;
+                    rlp_buf[1..1 + byte_len].copy_from_slice(&be[first_nz..]);
+                    &rlp_buf[..1 + byte_len]
+                };
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(bytes, index.encode_to_vec().as_slice());
+                Nibbles::from_bytes(bytes)
             })
             .collect();
-        let mut sorted: Vec<usize> = (0..len).collect();
-        sorted.sort_unstable_by(|a, b| keys[*a].as_ref().cmp(keys[*b].as_ref()));
+        // RLP-encoded integers `0..len` are already strictly ordered in lexicographic byte/nibble
+        // order as `[1..min(len, 128), 0, 128..len]`: `1..=127` encode to `0x01..=0x7f`, `0`
+        // encodes to `0x80`, and `128..` encode to `0x80 + k` followed by `k` big-endian bytes.
+        let mut sorted: Vec<usize> = Vec::with_capacity(len);
+        if len > 0 {
+            sorted.extend(1..len.min(128));
+            sorted.push(0);
+            sorted.extend(128..len);
+        }
+        debug_assert!(
+            sorted
+                .windows(2)
+                .all(|w| keys[w[0]].as_ref() < keys[w[1]].as_ref())
+        );
         // No key is a prefix of another, so a leaf hangs from the branch where its key
         // parts from the closest of its neighbours in key order, one nibble below it.
         // A lone leaf is the root and holds its whole key.

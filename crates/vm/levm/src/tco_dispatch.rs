@@ -61,7 +61,7 @@ use crate::{
 };
 use bytes::Bytes;
 use ethrex_common::{
-    H256, U256,
+    U256,
     constants::EMPTY_KECCAK_HASH,
     types::{AccountInfo, BYTECODE_PADDING, Fork, Log},
     utils::{u256_from_big_endian_const, u256_to_h256},
@@ -1215,7 +1215,6 @@ def_binop_u256!(op_sar, gas_cost::SAR as i64, |shift_amount, slot| {
     store_u256(slot, res);
 });
 
-#[cold]
 extern "rust-preserve-none" fn op_addmod(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -1241,7 +1240,6 @@ extern "rust-preserve-none" fn op_addmod(
     }
 }
 
-#[cold]
 extern "rust-preserve-none" fn op_mulmod(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -1266,17 +1264,8 @@ extern "rust-preserve-none" fn op_mulmod(
                 // `is_native_keccak` is cached from the sealed inherent `(dyn Crypto)::is_native_keccak256()`
                 // pointer-identity check, which returns `true` ONLY for the process-wide
                 // `NativeCrypto` singleton (no custom provider override is possible). Call
-                // `NativeCrypto::mulmod256` directly without vtable indirection.
-                let a_bytes = multiplicand.to_big_endian();
-                let b_bytes = multiplier.to_big_endian();
-                let m_bytes = modulus.to_big_endian();
-                let result_bytes = ethrex_crypto::Crypto::mulmod256(
-                    &ethrex_crypto::NativeCrypto,
-                    &a_bytes,
-                    &b_bytes,
-                    &m_bytes,
-                );
-                out.0 = U256::from_big_endian(&result_bytes);
+                // `u256_div::mul_mod` directly on limbs without big-endian byte round-trips.
+                out.0 = u256_div::mul_mod(multiplicand, multiplier, modulus);
             } else {
                 // Custom Crypto providers may touch a retained Memory clone or unwind: bail to
                 // the cold path so exact pre-opcode registers are spilled and `tco_cache` is
@@ -4626,7 +4615,9 @@ extern "rust-preserve-none" fn op_tstore(
 #[inline(never)]
 unsafe fn push_log_in_bounds(
     vm: *mut VM<'_>,
-    topics: &[H256],
+    stack_end: *mut U256,
+    sp_bytes: isize,
+    num_topics: usize,
     data_ptr: *const u8,
     data_len: usize,
 ) {
@@ -4636,9 +4627,16 @@ unsafe fn push_log_in_bounds(
         } else {
             Bytes::copy_from_slice(core::slice::from_raw_parts(data_ptr, data_len))
         };
+        let mut topics = Vec::with_capacity(num_topics);
+        for i in 0..num_topics {
+            topics.push(u256_to_h256(*slot_ptr(
+                stack_end,
+                sp_bytes + ((2 + i) as isize) * WORD_BYTES,
+            )));
+        }
         let log = Log {
             address: *addr_of!((*vm).current_call_frame.to),
-            topics: topics.to_vec(),
+            topics,
             data,
         };
         (*addr_of_mut!((*vm).substate)).add_log(log);
@@ -4665,14 +4663,7 @@ extern "rust-preserve-none" fn op_log<const N: usize>(
                     (gas_cost::LOGN_STATIC + (N as u64) * gas_cost::LOGN_DYNAMIC_BASE) as i64;
                 if len_u256.is_zero() {
                     if gas_rem >= base_cost {
-                        let mut topics = [H256::zero(); N];
-                        for (i, topic) in topics.iter_mut().enumerate() {
-                            *topic = u256_to_h256(*slot_ptr(
-                                stack_end,
-                                sp_bytes + ((2 + i) as isize) * WORD_BYTES,
-                            ));
-                        }
-                        push_log_in_bounds(vm, &topics, core::ptr::null(), 0);
+                        push_log_in_bounds(vm, stack_end, sp_bytes, N, core::ptr::null(), 0);
                         dispatch_next!(
                             vm,
                             code_ptr,
@@ -4699,16 +4690,11 @@ extern "rust-preserve-none" fn op_log<const N: usize>(
                     {
                         let cost = base_cost + (len * gas_cost::LOGN_DYNAMIC_BYTE_BASE) as i64;
                         if gas_rem >= cost {
-                            let mut topics = [H256::zero(); N];
-                            for (i, topic) in topics.iter_mut().enumerate() {
-                                *topic = u256_to_h256(*slot_ptr(
-                                    stack_end,
-                                    sp_bytes + ((2 + i) as isize) * WORD_BYTES,
-                                ));
-                            }
                             push_log_in_bounds(
                                 vm,
-                                &topics,
+                                stack_end,
+                                sp_bytes,
+                                N,
                                 mem.cached_base.add(off_usize),
                                 len_usize,
                             );

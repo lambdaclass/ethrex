@@ -86,7 +86,8 @@ use ethrex_levm::{
 };
 #[cfg(feature = "rayon")]
 use rayon::iter::{
-    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
+    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator,
+    IntoParallelRefMutIterator, ParallelIterator,
 };
 #[cfg(feature = "rayon")]
 use rayon::slice::ParallelSlice;
@@ -1002,6 +1003,17 @@ const WARM_MAX_CHAINED_MONSTER_TXS: usize = 6;
 #[cfg(feature = "rayon")]
 const WARM_SPLIT_MONSTER_TX_GAS: u64 = 8_000_000;
 
+/// Minimum total gas limit of a `2..=WARM_MAX_CHAINED_MONSTER_TXS`-tx warm-store same-sender chain
+/// above which heavy suffix transactions emit parallel `shadow_prewarm` cache-warm companions
+/// (e.g., `3 × 1.3M`-gas same-sender chains).
+#[cfg(feature = "rayon")]
+const WARM_CHAIN_SHADOW_TOTAL_GAS: u64 = 3_000_000;
+
+/// Minimum single-transaction gas limit for a suffix transaction (`txs[1..]`) in a chained
+/// warm-store same-sender group to emit a parallel `shadow_prewarm` companion.
+#[cfg(feature = "rayon")]
+const WARM_CHAIN_SHADOW_SUFFIX_GAS: u64 = 1_000_000;
+
 /// Returns whether a multi-tx warm-store sender group crosses the monster threshold (exceeds
 /// half the block gas limit or contains a `>= WARM_SPLIT_MONSTER_TX_GAS` transaction).
 #[cfg(feature = "rayon")]
@@ -1032,13 +1044,54 @@ fn should_split_warm_sender_group(group: &WarmUnit<'_>, block_gas_limit: u64) ->
         && is_warm_monster_sender_group(group, block_gas_limit)
 }
 
+/// Returns whether a capture-eligible warm-store same-sender chain (`2..=WARM_MAX_CHAINED_MONSTER_TXS`
+/// transactions) should emit parallel `shadow_prewarm` helper units for its heavy suffix
+/// transactions (`tx.gas_limit() >= WARM_CHAIN_SHADOW_SUFFIX_GAS`).
+#[cfg(feature = "rayon")]
+#[inline]
+fn should_emit_warm_chain_shadows(group: &WarmUnit<'_>, block_gas_limit: u64) -> bool {
+    group.txs.len() > 1
+        && group.txs.len() <= WARM_MAX_CHAINED_MONSTER_TXS
+        && (is_warm_monster_sender_group(group, block_gas_limit)
+            || group.gas_limit() >= WARM_CHAIN_SHADOW_TOTAL_GAS)
+}
+
+/// Appends parallel `shadow_prewarm` helper units for every heavy suffix transaction
+/// (`txs[1..]` with `gas_limit >= WARM_CHAIN_SHADOW_SUFFIX_GAS`) when `group` qualifies under
+/// [`should_emit_warm_chain_shadows`].
+#[cfg(feature = "rayon")]
+fn push_warm_chain_shadows<'a>(
+    out: &mut Vec<WarmUnit<'a>>,
+    group: &WarmUnit<'a>,
+    block_gas_limit: u64,
+) {
+    if !should_emit_warm_chain_shadows(group, block_gas_limit) {
+        return;
+    }
+    for (&tx, &position) in group.txs[1..]
+        .iter()
+        .zip(&group.positions[1..])
+        .filter(|(tx, _)| tx.gas_limit() >= WARM_CHAIN_SHADOW_SUFFIX_GAS)
+    {
+        out.push(WarmUnit {
+            sender: group.sender,
+            txs: vec![tx],
+            positions: vec![position],
+            split: true,
+            prior_head_sender: group.prior_head_sender,
+            shadow_prewarm: true,
+        });
+    }
+}
+
 /// On a warm store, keeps same-sender groups of up to [`WARM_MAX_CHAINED_MONSTER_TXS`]
 /// transactions whole so every transaction in the sender's nonce chain stays capture-eligible for
-/// speculative reuse. When such a chained group crosses the monster threshold (`> half block gas`
-/// or any tx `>= 8M` gas), also emits parallel `shadow_prewarm` helper units for heavy suffix
-/// transactions (`tx.gas_limit() >= ULTRA_HEAVY_UNIT_GAS`) so cold storage, bytecodes, and
-/// precompiles warm concurrently while the primary worker captures the full nonce chain
-/// sequentially. Longer extreme groups (`> 6` txs) split into independent units as before.
+/// speculative reuse. When such a chained group crosses either the monster threshold (`> half
+/// block gas` or any tx `>= 8M` gas) or [`WARM_CHAIN_SHADOW_TOTAL_GAS`] (`3M` total gas across
+/// `2..=6` txs), also emits parallel `shadow_prewarm` helper units for heavy suffix transactions
+/// (`tx.gas_limit() >= WARM_CHAIN_SHADOW_SUFFIX_GAS`) so cold storage, bytecodes, and precompiles
+/// warm concurrently while the primary worker captures the full nonce chain sequentially. Longer
+/// extreme groups (`> 6` txs) split into independent units as before.
 #[cfg(feature = "rayon")]
 fn split_warm_monster_sender_groups(
     groups: Vec<WarmUnit<'_>>,
@@ -1068,24 +1121,10 @@ fn split_warm_monster_sender_groups(
                         shadow_prewarm: false,
                     }),
             );
-        } else if can_chain && is_warm_monster_sender_group(&group, block_gas_limit) {
-            let shadows: Vec<WarmUnit<'_>> = group.txs[1..]
-                .iter()
-                .copied()
-                .zip(group.positions[1..].iter().copied())
-                .filter(|(tx, _)| tx.gas_limit() >= ULTRA_HEAVY_UNIT_GAS)
-                .map(|(tx, position)| WarmUnit {
-                    sender: group.sender,
-                    txs: vec![tx],
-                    positions: vec![position],
-                    split: true,
-                    prior_head_sender: group.prior_head_sender,
-                    shadow_prewarm: true,
-                })
-                .collect();
-            units.push(group);
-            units.extend(shadows);
         } else {
+            if can_chain {
+                push_warm_chain_shadows(&mut units, &group, block_gas_limit);
+            }
             units.push(group);
         }
     }
@@ -5011,11 +5050,11 @@ const MAX_READ_AHEAD_SLOTS: usize = 8_192;
 
 /// Most discovery rounds one Core-0 read-ahead runs.
 #[cfg(feature = "rayon")]
-const MAX_READ_AHEAD_ROUNDS: usize = 4;
+const MAX_READ_AHEAD_ROUNDS: usize = 6;
 
 /// Most discovery rounds one Wave-1 heavy-lane read-ahead runs.
 #[cfg(feature = "rayon")]
-const MAX_WAVE1_READ_AHEAD_ROUNDS: usize = 3;
+const MAX_WAVE1_READ_AHEAD_ROUNDS: usize = 5;
 
 /// A discovery round after the first that finds fewer new keys than this ends the discovery,
 /// unless every rerun of it failed (see [`discovery_round_continues`]): another rerun of the
@@ -8046,7 +8085,7 @@ impl WarmedTxs {
         // (e.g. `16..80`) become available to Core 0 immediately instead of waiting for the entire
         // block tail to finish scanning, while stopping promptly on cancellation or map drain.
         const SEED_LOCK_BATCH: usize = 64;
-        let mut batch_hashes: Vec<H256> = Vec::with_capacity((end - start).min(SEED_LOCK_BATCH));
+        let mut batch_hashes = [H256::zero(); SEED_LOCK_BATCH];
         let mut batch_matched: Vec<(usize, &Transaction, WarmedTx, Option<Arc<PrewarmDirtyKeys>>)> =
             Vec::new();
         let mut seeded = 0usize;
@@ -8060,14 +8099,18 @@ impl WarmedTxs {
             }
             let batch_end = (batch_start + SEED_LOCK_BATCH).min(end);
             let chunk = &txs[batch_start..batch_end];
-            batch_hashes.clear();
+            let chunk_hashes = &mut batch_hashes[..chunk.len()];
             if parallel && chunk.len() >= 32 {
                 chunk
                     .par_iter()
-                    .map(|tx| tx.hash(crypto))
-                    .collect_into_vec(&mut batch_hashes);
+                    .zip(chunk_hashes.par_iter_mut())
+                    .for_each(|(tx, slot)| {
+                        *slot = tx.hash(crypto);
+                    });
             } else {
-                batch_hashes.extend(chunk.iter().map(|tx| tx.hash(crypto)));
+                for (tx, slot) in chunk.iter().zip(chunk_hashes.iter_mut()) {
+                    *slot = tx.hash(crypto);
+                }
             }
             if is_cancelled() {
                 break;
@@ -8081,7 +8124,7 @@ impl WarmedTxs {
                 if inner.map.is_empty() {
                     true
                 } else {
-                    for (offset, tx_hash) in batch_hashes.iter().enumerate() {
+                    for (offset, tx_hash) in chunk_hashes.iter().enumerate() {
                         let pos = batch_start + offset;
                         if let Some(entry) = inner.map.remove(tx_hash) {
                             inner.tx_bytes = inner.tx_bytes.saturating_sub(entry.tx_bytes);
@@ -8099,21 +8142,28 @@ impl WarmedTxs {
                 }
             };
             if !batch_matched.is_empty() && !is_cancelled() {
-                let drained = std::mem::take(&mut batch_matched);
-                let installed_items: Vec<InstalledSeedItem> = if parallel && drained.len() >= 16 {
-                    drained.into_par_iter().filter_map(install_one).collect()
-                } else {
-                    drained.into_iter().filter_map(install_one).collect()
-                };
-                seeded += installed_items.len();
-                for (dirty, unhinted_view, deferred_spec) in installed_items {
-                    if let Some(hint) = dirty {
-                        hints.push(hint);
-                    } else if let Some(view) = unhinted_view {
-                        unhinted_views.push(view);
+                let mut record_installed =
+                    |(dirty, unhinted_view, deferred_spec): InstalledSeedItem| {
+                        seeded += 1;
+                        if let Some(hint) = dirty {
+                            hints.push(hint);
+                        } else if let Some(view) = unhinted_view {
+                            unhinted_views.push(view);
+                        }
+                        if let Some(spec) = deferred_spec {
+                            deferred_entries.push(spec);
+                        }
+                    };
+                if parallel && batch_matched.len() >= 16 {
+                    let drained = std::mem::take(&mut batch_matched);
+                    let installed_items: Vec<InstalledSeedItem> =
+                        drained.into_par_iter().filter_map(install_one).collect();
+                    for item in installed_items {
+                        record_installed(item);
                     }
-                    if let Some(spec) = deferred_spec {
-                        deferred_entries.push(spec);
+                } else {
+                    for item in batch_matched.drain(..).filter_map(install_one) {
+                        record_installed(item);
                     }
                 }
             }
@@ -11574,10 +11624,12 @@ fn speculative_writes(db: &GeneralizedDatabase) -> (Vec<(Address, H256)>, Vec<Ad
 #[cfg(feature = "rayon")]
 const DISK_READ_NANOS: u128 = 120_000;
 
-/// Per-read threshold for Tier-3 in-flight [`ReadAhead`] on Core 0. Lower than
-/// [`DISK_READ_NANOS`] (45 µs) so cold point reads on fast Gen4/Gen5 NVMe (45–100 µs)
-/// still trigger read-ahead after `READ_AHEAD_TRIGGER` slow uncached reads within a single
-/// transaction, without affecting the global cold-store discovery EWMA.
+/// Per-read threshold (45 µs) for Tier-3 in-flight [`ReadAhead`] on Core 0 and Wave-1 workers.
+/// Lower than [`DISK_READ_NANOS`] (120 µs) so cold point reads on fast Gen4/Gen5 NVMe (45–100 µs)
+/// still trigger batched `io_uring` read-ahead after `READ_AHEAD_AFTER_COLD_READS` slow uncached
+/// reads within a single transaction, while staying above warm RocksDB page-cache decompression
+/// (~15–35 µs) so warm blocks do not false-trigger speculative reruns or affect the global
+/// cold-store discovery EWMA.
 #[cfg(feature = "rayon")]
 const READ_AHEAD_SLOW_READ_NANOS: u128 = 45_000;
 
@@ -16610,34 +16662,17 @@ impl LEVM {
                                         return false;
                                     }
                                     if unit.positions[0] == mpos {
-                                        let is_monster_chain = is_warm_monster_sender_group(
-                                            unit,
-                                            block.header.gas_limit,
-                                        );
                                         match coordinate_prelaunch_lead_sender(
                                             unit,
                                             block.header.gas_limit,
                                             ctrl,
                                         ) {
                                             PrelaunchLeadDisposition::QueuedOnWorker => {
-                                                if is_monster_chain {
-                                                    for (&tx, &pos) in unit.txs[1..]
-                                                        .iter()
-                                                        .zip(&unit.positions[1..])
-                                                        .filter(|(tx, _)| {
-                                                            tx.gas_limit() >= ULTRA_HEAVY_UNIT_GAS
-                                                        })
-                                                    {
-                                                        forced_split_units.push(WarmUnit {
-                                                            sender: unit.sender,
-                                                            txs: vec![tx],
-                                                            positions: vec![pos],
-                                                            split: true,
-                                                            prior_head_sender: false,
-                                                            shadow_prewarm: true,
-                                                        });
-                                                    }
-                                                }
+                                                push_warm_chain_shadows(
+                                                    &mut forced_split_units,
+                                                    unit,
+                                                    block.header.gas_limit,
+                                                );
                                                 #[cfg(test)]
                                                 results
                                                     .test_prelaunch_cont_or_handoff
@@ -16649,24 +16684,11 @@ impl LEVM {
                                                 warm_db,
                                                 spec_db,
                                             ) => {
-                                                if is_monster_chain {
-                                                    for (&tx, &pos) in unit.txs[1..]
-                                                        .iter()
-                                                        .zip(&unit.positions[1..])
-                                                        .filter(|(tx, _)| {
-                                                            tx.gas_limit() >= ULTRA_HEAVY_UNIT_GAS
-                                                        })
-                                                    {
-                                                        forced_split_units.push(WarmUnit {
-                                                            sender: unit.sender,
-                                                            txs: vec![tx],
-                                                            positions: vec![pos],
-                                                            split: true,
-                                                            prior_head_sender: false,
-                                                            shadow_prewarm: true,
-                                                        });
-                                                    }
-                                                }
+                                                push_warm_chain_shadows(
+                                                    &mut forced_split_units,
+                                                    unit,
+                                                    block.header.gas_limit,
+                                                );
                                                 deferred_continuations.push((
                                                     suffix_unit,
                                                     warm_db,
@@ -22213,10 +22235,10 @@ mod warm_split_tests {
         assert!(!units[0].split);
     }
 
-    /// On a warm store, same-sender monster chains of `<= 6` transactions (e.g. `3× 10M` or
-    /// `4× 8M` gas) SHALL stay chained (`split == false`) for speculative `WarmedTx` capture while
-    /// emitting parallel `shadow_prewarm` helpers for heavy (`>= 2M`) suffix transactions; chains
-    /// exceeding `6` transactions SHALL still split.
+    /// On a warm store, same-sender monster or `>= 3M`-gas chains of `<= 6` transactions (e.g.
+    /// `3× 10M`, `4× 8M`, or `3× 1.3M` gas) SHALL stay chained (`split == false`) for speculative
+    /// `WarmedTx` capture while emitting parallel `shadow_prewarm` helpers for heavy (`>= 1M`)
+    /// suffix transactions; monster chains exceeding `6` transactions SHALL still split.
     #[test]
     fn warm_monster_chain_keeps_up_to_six_txs_chained_with_heavy_shadow_prewarm() {
         // 3 x 10M gas chain: stays chained (1 primary unit of 3 txs + 2 shadow_prewarm units).
@@ -22286,6 +22308,47 @@ mod warm_split_tests {
                 .iter()
                 .all(|u| u.split && !u.shadow_prewarm && u.txs.len() == 1)
         );
+
+        // 3 x 1.3M gas chain (total 3.9M >= 3M, 2..=6 txs): stays chained and emits shadow_prewarm
+        // companions for the two >= 1M-gas suffix transactions.
+        let txs_mid: Vec<Transaction> = (0..3).map(|n| tx(1_300_000, n)).collect();
+        let pairs_mid: Vec<(&Transaction, Address)> =
+            txs_mid.iter().map(|t| (t, sender(4))).collect();
+        let units_mid =
+            split_warm_monster_sender_groups(group_by_sender(&pairs_mid), 60_000_000, true);
+        let primary_mid: Vec<_> = units_mid.iter().filter(|u| !u.shadow_prewarm).collect();
+        let shadow_mid: Vec<_> = units_mid.iter().filter(|u| u.shadow_prewarm).collect();
+        assert_eq!(primary_mid.len(), 1);
+        assert!(!primary_mid[0].split);
+        assert_eq!(primary_mid[0].txs.len(), 3);
+        assert_eq!(shadow_mid.len(), 2);
+        assert_eq!(
+            shadow_mid
+                .iter()
+                .map(|u| u.first_position())
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        // 3 x 500k gas chain (total 1.5M < 3M): stays chained with no shadow_prewarm companions.
+        let txs_small: Vec<Transaction> = (0..3).map(|n| tx(500_000, n)).collect();
+        let pairs_small: Vec<(&Transaction, Address)> =
+            txs_small.iter().map(|t| (t, sender(5))).collect();
+        let units_small =
+            split_warm_monster_sender_groups(group_by_sender(&pairs_small), 60_000_000, true);
+        assert_eq!(units_small.len(), 1);
+        assert!(!units_small[0].split);
+        assert!(!units_small[0].shadow_prewarm);
+
+        // 7 x 1.3M gas chain (> 6 txs, non-monster): stays chained without splitting or shadows.
+        let txs_long_mid: Vec<Transaction> = (0..7).map(|n| tx(1_300_000, n)).collect();
+        let pairs_long_mid: Vec<(&Transaction, Address)> =
+            txs_long_mid.iter().map(|t| (t, sender(6))).collect();
+        let units_long_mid =
+            split_warm_monster_sender_groups(group_by_sender(&pairs_long_mid), 60_000_000, true);
+        assert_eq!(units_long_mid.len(), 1);
+        assert!(!units_long_mid[0].split);
+        assert!(!units_long_mid[0].shadow_prewarm);
     }
 }
 
@@ -23446,6 +23509,59 @@ mod reuse_tests {
             "invalidated seeded producer must not forward stale writes"
         );
         slots2.read_ahead.disarm(20);
+
+        // 10. Verify `seed_from_prewarmed_range_with_trie_hints` across stack-buffer `[H256; 64]`
+        // chunk boundaries and the parallel hashing threshold (`>= 32`), including partial final
+        // batches (63, 64, 65, and 129 entries).
+        for total in [63usize, 64, 65, 129] {
+            let txs_n: Vec<Transaction> = (0..total as u64).map(tx).collect();
+
+            // Serial head path (`use_rayon = false`) across full range.
+            let map_serial = PrewarmedTxMap::new();
+            for (i, t) in txs_n.iter().enumerate() {
+                map_serial.insert(t.hash(&NativeCrypto), make_slot_writer(i as u64));
+            }
+            let slots_serial = WarmedTxs::new(total);
+            let (seeded_serial, _) = slots_serial.seed_from_prewarmed_range_with_trie_hints(
+                &txs_n,
+                0..total,
+                &real_header,
+                &chain_config,
+                &map_serial,
+                &NativeCrypto,
+                None,
+                false,
+            );
+            assert_eq!(
+                seeded_serial, total,
+                "serial seed mismatch for total={total}"
+            );
+            assert!(slots_serial.has_warmed(0));
+            assert!(slots_serial.has_warmed(total - 1));
+
+            // Parallel tail path (`use_rayon = true`) crossing >= 32 and 64-entry chunk boundaries.
+            let map_par = PrewarmedTxMap::new();
+            for (i, t) in txs_n.iter().enumerate() {
+                map_par.insert(t.hash(&NativeCrypto), make_slot_writer(i as u64));
+            }
+            let slots_par = WarmedTxs::new(total);
+            let (seeded_par, _) = slots_par.seed_from_prewarmed_range_with_trie_hints(
+                &txs_n,
+                0..total,
+                &real_header,
+                &chain_config,
+                &map_par,
+                &NativeCrypto,
+                None,
+                true,
+            );
+            assert_eq!(
+                seeded_par, total,
+                "parallel seed mismatch for total={total}"
+            );
+            assert!(slots_par.has_warmed(0));
+            assert!(slots_par.has_warmed(total - 1));
+        }
 
         // 10. Deferred head publication + barrier-controlled Core-0 miss (`WouldBlock` and empty
         // slot) closure tests: proves a racing tail installer holding `entry.slot` after passing
@@ -28056,7 +28172,10 @@ mod read_ahead_retry_tests {
             MAX_READ_AHEAD_ROUNDS,
             &|| false,
         );
-        assert_eq!(found, MAX_READ_AHEAD_ROUNDS);
+        assert_eq!(
+            found,
+            MAX_READ_AHEAD_ROUNDS.min(1 + FAILED_LOW_YIELD_ROUNDS + 1)
+        );
         assert!(found >= READ_AHEAD_MIN_ROUND_MISSES);
     }
 
@@ -29588,9 +29707,12 @@ mod read_ahead_retry_tests {
         let mut block_transactions: Vec<Transaction> = (1..=40)
             .map(|key| signed_call(key, Address::repeat_byte(0x77), 21_000))
             .collect();
+        // Each transaction is heavy (`>= HEAVY_UNIT_GAS = 300k`) so `read_ahead_chain` discovers
+        // all three suffix transactions, while total gas (`2M`) stays below
+        // `WARM_CHAIN_SHADOW_TOTAL_GAS` (`3M`) so no `shadow_prewarm` companions race the chain.
         for (nonce, contract) in (0u64..).zip(chain) {
             block_transactions[TAIL + nonce as usize] =
-                signed_call_with_nonce(0xa0, contract, 1_000_000, nonce);
+                signed_call_with_nonce(0xa0, contract, 500_000, nonce);
         }
         let last = TAIL + chain.len() - 1;
         let block = Block::new(
@@ -30730,6 +30852,59 @@ mod read_ahead_retry_tests {
             *completed_ctrl.cont.lock().unwrap(),
             PrelaunchContState::Finished
         ));
+
+        // (d) Verify `push_warm_chain_shadows` applies the same `>= 3M` group / `>= 1M` suffix
+        // shadow eligibility to BOTH `QueuedOnWorker` and `DeferredContinuation` prelaunch
+        // continuation paths (including `4M + 1.3M` non-monster and `8M + 1.3M` monster chains).
+        for (lead_gas, suffix_gas) in [(4_000_000u64, 1_300_000u64), (8_000_000u64, 1_300_000u64)] {
+            let pair_txs = [
+                sign_with_nonce(88, 0, lead_gas).0,
+                sign_with_nonce(88, 1, suffix_gas).0,
+            ];
+            let pair_unit = WarmUnit {
+                sender: pair_txs[0].sender(&NativeCrypto).unwrap(),
+                txs: pair_txs.iter().collect(),
+                positions: vec![40, 41],
+                split: false,
+                prior_head_sender: false,
+                shadow_prewarm: false,
+            };
+            // QueuedOnWorker disposition
+            let running_pair_ctrl = TailPrelaunchControl {
+                abort: Arc::new(AtomicBool::new(false)),
+                cont: Mutex::new(PrelaunchContState::Running {
+                    queued: Vec::new(),
+                    sealed: false,
+                }),
+            };
+            assert!(matches!(
+                coordinate_prelaunch_lead_sender(&pair_unit, 60_000_000, &running_pair_ctrl),
+                PrelaunchLeadDisposition::QueuedOnWorker
+            ));
+            let mut running_shadows = Vec::new();
+            push_warm_chain_shadows(&mut running_shadows, &pair_unit, 60_000_000);
+            assert_eq!(running_shadows.len(), 1);
+            assert!(running_shadows[0].shadow_prewarm);
+            assert_eq!(running_shadows[0].positions, vec![41]);
+
+            // DeferredContinuation disposition
+            let completed_pair_ctrl = TailPrelaunchControl {
+                abort: Arc::new(AtomicBool::new(false)),
+                cont: Mutex::new(PrelaunchContState::CompletedWithDb(
+                    Box::new(GeneralizedDatabase::new(Arc::new(DummyDb))),
+                    None,
+                )),
+            };
+            assert!(matches!(
+                coordinate_prelaunch_lead_sender(&pair_unit, 60_000_000, &completed_pair_ctrl),
+                PrelaunchLeadDisposition::DeferredContinuation(_, _, _)
+            ));
+            let mut deferred_shadows = Vec::new();
+            push_warm_chain_shadows(&mut deferred_shadows, &pair_unit, 60_000_000);
+            assert_eq!(deferred_shadows.len(), 1);
+            assert!(deferred_shadows[0].shadow_prewarm);
+            assert_eq!(deferred_shadows[0].positions, vec![41]);
+        }
 
         // 5. Verify panic-after-dequeue safety: once a suffix batch has been taken out of
         // `PrelaunchContState`, a panic during execution of an earlier item in that batch still

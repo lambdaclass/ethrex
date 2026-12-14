@@ -77,8 +77,8 @@ fn resolved_default_is_within_the_clamp() {
     );
 }
 
-/// Flat state cache budgets SHALL step across the 8 GiB and 28 GiB tier boundaries while
-/// keeping constrained block cache (10 GiB cap) and bytecode cache (1.25 GiB) ceilings
+/// Flat state cache budgets SHALL step across the 8 GiB, 28 GiB, and >32 GiB tier boundaries
+/// while keeping constrained block cache (8.5 GiB cap) and bytecode cache (1.25 GiB) ceilings
 /// across the full 8..=32 GiB constrained band.
 #[test]
 fn flat_state_cache_and_companion_budgets_follow_tier_boundaries() {
@@ -90,6 +90,10 @@ fn flat_state_cache_and_companion_budgets_follow_tier_boundaries() {
     let small = FlatStateCacheBudget {
         slot_bytes: 3 * GIB / 2,
         account_bytes: GIB / 2,
+    };
+    let mid = FlatStateCacheBudget {
+        slot_bytes: 9 * GIB / 4,
+        account_bytes: 3 * GIB / 4,
     };
     let full = FlatStateCacheBudget {
         slot_bytes: 3 * GIB,
@@ -123,9 +127,15 @@ fn flat_state_cache_and_companion_budgets_follow_tier_boundaries() {
             CONSTRAINED_CODE_CACHE_SIZE,
         ),
         (
+            Some(21 * GIB + GIB / 4),
+            small,
+            CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES,
+            CONSTRAINED_CODE_CACHE_SIZE,
+        ),
+        (
             Some(24 * GIB),
             small,
-            24 * GIB * ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT / 100,
+            CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES,
             CONSTRAINED_CODE_CACHE_SIZE,
         ),
         (
@@ -136,13 +146,13 @@ fn flat_state_cache_and_companion_budgets_follow_tier_boundaries() {
         ),
         (
             Some(28 * GIB),
-            full,
+            mid,
             CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES,
             CONSTRAINED_CODE_CACHE_SIZE,
         ),
         (
             Some(32 * GIB),
-            full,
+            mid,
             CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES,
             CONSTRAINED_CODE_CACHE_SIZE,
         ),

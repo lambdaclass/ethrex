@@ -458,11 +458,22 @@ pub(crate) mod batched_reads {
     /// sizing base for `MAX_READS` and `MAX_RINGS`).
     pub(crate) const READ_THREADS: usize = 32;
 
-    /// Host-sized thread count for the fallback batched-read pool: `12` on 6-CPU hosts while
-    /// keeping `32` on 16+ fast-CPU hosts and keeping queue admission (`MAX_READS`, `MAX_KEYS`)
-    /// fixed.
+    /// Fast-CPU threshold at or below which hosts (e.g. 6-core SIGMA nodes) cap the fallback
+    /// batched-read pool at `CONSTRAINED_READ_THREADS_MAX` (`8`) to avoid oversubscription.
+    const CONSTRAINED_CPU_THRESHOLD: usize = 6;
+    const CONSTRAINED_READ_THREADS_MAX: usize = 8;
+
+    /// Host-sized thread count for the fallback batched-read pool: capped at `8` on `<= 6`-CPU
+    /// hosts (down from `12` on 6 CPUs) while keeping `16..=32` on `8+`-CPU hosts (`32` on 16+
+    /// fast-CPU hosts) and keeping queue admission (`MAX_READS`, `MAX_KEYS`) fixed.
     pub(crate) fn batched_read_threads(fast_cpus: usize) -> usize {
-        fast_cpus.saturating_mul(2).clamp(4, READ_THREADS)
+        if fast_cpus <= CONSTRAINED_CPU_THRESHOLD {
+            fast_cpus
+                .saturating_mul(2)
+                .clamp(4, CONSTRAINED_READ_THREADS_MAX)
+        } else {
+            fast_cpus.saturating_mul(2).clamp(4, READ_THREADS)
+        }
     }
 
     /// Threads that live as long as the process and register to run batched reads themselves:
@@ -2690,6 +2701,22 @@ impl RocksDBBlockCaches {
 
 const MIB: usize = 1024 * 1024;
 
+/// Default RocksDB DB-wide write-buffer budget across all column families (`1 GiB`).
+const DEFAULT_DB_WRITE_BUFFER_SIZE_BYTES: usize = 1024 * MIB;
+
+/// Lower RocksDB DB-wide write-buffer budget on memory-constrained hosts (`8..=32 GiB`):
+/// `512 MiB`, reclaiming 0.5 GiB of RSS for the Linux OS page cache and shrinking flush bursts.
+const CONSTRAINED_DB_WRITE_BUFFER_SIZE_BYTES: usize = 512 * MIB;
+
+/// DB-wide RocksDB write-buffer budget sized from the detected host memory limit.
+pub(crate) fn db_write_buffer_size_for(memory_limit: Option<usize>) -> usize {
+    if memory_limit.is_some_and(is_constrained) {
+        CONSTRAINED_DB_WRITE_BUFFER_SIZE_BYTES
+    } else {
+        DEFAULT_DB_WRITE_BUFFER_SIZE_BYTES
+    }
+}
+
 /// Bytes of the block cache budget given to the cold column families. They come out of
 /// the budget rather than on top of it, so the total block cache memory stays the same.
 /// Never more than an eighth of the budget, so the share grows with the budget and the
@@ -2787,8 +2814,8 @@ fn parse_ribbon_filter(raw: Option<&str>) -> bool {
 /// Passing a non-zero estimate selects RocksDB's `FixedHyperClockTable` (flat open-addressed
 /// probing without `AutoHyperClockTable`'s chained buckets, `SplitForGrow` resize locks, or
 /// ~1.92 GiB virtual mmap reservation). Matching the 8 KiB data block size of the 4 state/trie
-/// CFs keeps `SIGMA` 10 GiB constrained-host hot caches (`10,176 MiB`, 64 shards) at
-/// `hash_bits = 15` (32,768 slots/shard, 128 MiB metadata = 1.26% of hot capacity, ~62%
+/// CFs keeps `SIGMA` 8.5 GiB constrained-host hot caches (`8,640 MiB`, 64 shards) at
+/// `hash_bits = 15` (32,768 slots/shard, 128 MiB metadata = 1.48% of hot capacity, ~52%
 /// pure-8 KiB load, zero metadata tax on uncompacted 16 KiB DBs; operators with unusually
 /// code-heavy 4 KiB workloads can override via `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE=6144`)
 /// while stepping `UTILITY` 12 GiB default mainnet hot caches (`12,160 MiB`) to `hash_bits = 16`
@@ -2931,8 +2958,8 @@ impl RocksDBBackend {
                 "RocksDB block_cache_size ({block_cache_size}) exceeds maximum supported size ({MAX_VALID_ROCKSDB_BLOCK_CACHE_SIZE})"
             )));
         }
-        let cold_cache_bytes =
-            cold_block_cache_bytes(block_cache_size, detected_memory_limit_bytes());
+        let memory_limit = detected_memory_limit_bytes();
+        let cold_cache_bytes = cold_block_cache_bytes(block_cache_size, memory_limit);
         // Rocksdb optimizations options
         let mut opts = Options::default();
         opts.create_if_missing(true);
@@ -2978,10 +3005,11 @@ impl RocksDBBackend {
         // reader/writer threads onto RocksDB's background thread pool to prevent P95/P99 stalls.
         opts.set_avoid_unnecessary_blocking_io(true);
 
-        // DB-wide write-buffer budget across all column families. Per-CF memtable, L0 trigger,
-        // and dynamic base-level sizing are configured on each CF's own `Options` below because
-        // `open_cf_descriptors` reads only `DBOptions` from `&opts`.
-        opts.set_db_write_buffer_size(1024 * 1024 * 1024); // 1GB
+        // DB-wide write-buffer budget across all column families (512 MiB on constrained 8..=32 GiB
+        // hosts, 1 GiB otherwise). Per-CF memtable, L0 trigger, and dynamic base-level
+        // sizing are configured on each CF's own `Options` below because `open_cf_descriptors`
+        // reads only `DBOptions` from `&opts`.
+        opts.set_db_write_buffer_size(db_write_buffer_size_for(memory_limit));
 
         opts.set_wal_recovery_mode(rocksdb::DBRecoveryMode::PointInTime);
         opts.set_max_total_wal_size(2 * 1024 * 1024 * 1024); // 2GB
@@ -4833,8 +4861,8 @@ pub(crate) mod tests {
 
         const GIB: usize = 1024 * MIB;
         for (limit, total, cold) in [
-            (31 * GIB, 10 * GIB, 64 * MIB),
-            (32 * GIB, 10 * GIB, 64 * MIB),
+            (31 * GIB, 8 * GIB + GIB / 2, 64 * MIB),
+            (32 * GIB, 8 * GIB + GIB / 2, 64 * MIB),
             (32 * GIB + 1, 12 * GIB, 128 * MIB),
             (64 * GIB, 12 * GIB, 128 * MIB),
         ] {
@@ -8029,12 +8057,25 @@ pub(crate) mod tests {
         assert_eq!(batched_reads::batched_read_threads(0), 4);
         assert_eq!(batched_reads::batched_read_threads(1), 4);
         assert_eq!(batched_reads::batched_read_threads(2), 4);
+        assert_eq!(batched_reads::batched_read_threads(3), 6);
         assert_eq!(batched_reads::batched_read_threads(4), 8);
-        assert_eq!(batched_reads::batched_read_threads(6), 12);
+        assert_eq!(batched_reads::batched_read_threads(5), 8);
+        assert_eq!(batched_reads::batched_read_threads(6), 8);
+        assert_eq!(batched_reads::batched_read_threads(7), 14);
         assert_eq!(batched_reads::batched_read_threads(8), 16);
         assert_eq!(batched_reads::batched_read_threads(12), 24);
         assert_eq!(batched_reads::batched_read_threads(16), 32);
         assert_eq!(batched_reads::batched_read_threads(32), 32);
+        assert_eq!(batched_reads::batched_read_threads(usize::MAX), 32);
+
+        const GIB: usize = 1024 * MIB;
+        assert_eq!(db_write_buffer_size_for(None), 1024 * MIB);
+        assert_eq!(db_write_buffer_size_for(Some(4 * GIB)), 1024 * MIB);
+        assert_eq!(db_write_buffer_size_for(Some(8 * GIB)), 512 * MIB);
+        assert_eq!(db_write_buffer_size_for(Some(31 * GIB)), 512 * MIB);
+        assert_eq!(db_write_buffer_size_for(Some(32 * GIB)), 512 * MIB);
+        assert_eq!(db_write_buffer_size_for(Some(32 * GIB + 1)), 1024 * MIB);
+        assert_eq!(db_write_buffer_size_for(Some(64 * GIB)), 1024 * MIB);
 
         let slots = AtomicUsize::new(0);
         for _ in 0..REGISTERED_THREADS {
@@ -9639,7 +9680,7 @@ pub(crate) mod tests {
         // directly against RocksDB's C++ allocator across all production cache tiers:
         // - 512 MiB floor
         // - 16 GiB host (~6.4 GiB)
-        // - SIGMA 32 GiB constrained host (10 GiB: 10,176 MiB hot + 64 MiB cold)
+        // - SIGMA 32 GiB constrained host (8.5 GiB: 8,640 MiB hot + 64 MiB cold)
         // - UTILITY 64 GiB unconstrained host (12 GiB: 12,160 MiB hot + 128 MiB cold)
         let tiers: [(&str, usize, usize, u32, usize, u32, usize); 4] = [
             (
@@ -9664,7 +9705,7 @@ pub(crate) mod tests {
                 MIB,
             ),
             (
-                "SIGMA 32 GiB (10 GiB)",
+                "SIGMA 32 GiB (8.5 GiB)",
                 rocksdb_block_cache_size_beside_flat_state_for(Some(32 * GIB)),
                 cold_block_cache_bytes(
                     rocksdb_block_cache_size_beside_flat_state_for(Some(32 * GIB)),
