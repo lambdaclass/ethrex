@@ -191,6 +191,35 @@ run = "cargo test -p ethrex-storage --features rocksdb --lib integrity"
 runs_in = ".github/workflows/pr-main_l1.yaml"
 requires = ["every_table_is_checked_or_excluded_with_a_reason"]  # checked there too
 
+[harness.precompile-difffuzz]
+# test/tests/{levm,crypto}/difffuzz_*.rs: every precompile LEVM serves, through its
+# dispatch (`execute_precompile`, with and without the precompile cache), against
+# independent models and the EIP gas formulas (gas_cost.rs), and the crypto backends behind them
+# (#7744). test/difffuzz/planted/run.sh applies each planted bug and requires the quick
+# fuzzer its `Caught-by:` names to report the mismatch its `Expect:` names.
+covers = [
+    "crates/vm/levm/src/precompiles.rs",
+    "crates/vm/levm/src/execute_precompile.rs",
+    "crates/vm/levm/src/gas_cost.rs",
+    "crates/common/crypto/**",
+]
+harness = [
+    "test/tests/levm/difffuzz_*.rs",
+    "test/tests/crypto/difffuzz_*.rs",
+    "test/difffuzz/planted/run.sh",
+    ".github/workflows/pr-weekly_difffuzz_planted.yaml",
+]
+planted = ["test/difffuzz/planted/*.patch"]
+run = "cargo test --release -p ethrex-test --test ethrex_tests difffuzz_"
+runs_in = ".github/workflows/pr-main_l1.yaml"
+must_fail = ".github/workflows/pr-weekly_difffuzz_planted.yaml"
+
+[[harness.precompile-difffuzz.exhaustiveness]]
+# Every precompile LEVM serves, at every fork that has it, has a differential fuzzer.
+name = "precompile difffuzz coverage"
+run = "cargo test -p ethrex-test --test ethrex_tests levm::difffuzz_coverage::"
+requires = ["difffuzz_covers_every_precompile"]
+
 [harness.cargo-deny]
 # Advisories and sources of every shipped lockfile (#7726, #7736).
 covers = ["Cargo.lock", "**/Cargo.lock"]
@@ -207,17 +236,6 @@ pr-daily_cargo_deny.yaml checks every lockfile change in the same PR; a new lock
 it does not list is a docs/developers/ci/cargo_deny.md decision, not drift."""
 
 # --- Open PRs: add each entry when its PR merges -------------------------------------
-#
-# TODO(#7744): precompile differential fuzzing.
-#   [harness.precompile-difffuzz]
-#   covers  = crates/vm/levm/src/precompiles.rs, crates/vm/levm/src/execute_precompile.rs,
-#             crates/common/crypto/**
-#   harness = test/tests/levm/difffuzz_*.rs, test/tests/crypto/difffuzz_bn254.rs,
-#             test/difffuzz/planted/run.sh, .github/workflows/pr-weekly_difffuzz_planted.yaml
-#   planted = test/difffuzz/planted/*.patch
-#   must_fail = pr-weekly_difffuzz_planted.yaml (`run.sh --check`; give it workflow_call
-#             with a planted_only input)
-#   exhaustiveness = test/tests/levm/difffuzz_coverage.rs (precompile coverage)
 #
 # TODO(#7779, split out of #7750): cargo-fuzz for discovery, ENR, JSON-RPC
 #   and raw transactions. Extend [harness.fuzz-decoders]: covers +=

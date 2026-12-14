@@ -1,6 +1,6 @@
 # Soundness sync
 
-The [Soundness sync](https://github.com/lambdaclass/ethrex/actions/workflows/pr-soundness-sync.yaml) workflow keeps the soundness harnesses (the LEVM differential fuzzer, the cargo-fuzz decoder targets, Miri and the unsafe inventory, the storage integrity checker, cargo-deny) in step with the code they test. A harness that no longer matches the code passes while testing less than it claims.
+The [Soundness sync](https://github.com/lambdaclass/ethrex/actions/workflows/pr-soundness-sync.yaml) workflow keeps the soundness harnesses (the LEVM differential fuzzer, the precompile differential fuzzers, the cargo-fuzz decoder targets, Miri and the unsafe inventory, the storage integrity checker, cargo-deny) in step with the code they test. A harness that no longer matches the code passes while testing less than it claims.
 
 [`.github/soundness-map.toml`](../../../.github/soundness-map.toml) maps each harness to the production code it covers, its own files, its planted-bug patches, its exhaustiveness tests, and the command and workflow that prove it still runs. [`.github/scripts/check_soundness_sync.py`](../../../.github/scripts/check_soundness_sync.py) reads it.
 
@@ -20,7 +20,7 @@ A manifest self-test runs too: every planted patch on disk is listed, every glob
 
 ## Weekly
 
-Every exhaustiveness test runs, and each harness's own must-fail runner (`fuzz-diff/planted/check.sh`, the `planted` jobs of `pr-daily_fuzz.yaml`) is called through `workflow_call` with `planted_only: true`. It applies each planted patch and requires the harness to catch it with the report the patch's `Expect:` lines name.
+Every exhaustiveness test runs, and each harness's own must-fail runner (`fuzz-diff/planted/check.sh`, the `planted` jobs of `pr-daily_fuzz.yaml`, `test/difffuzz/planted/run.sh`) is called through `workflow_call` with `planted_only: true`. It applies each planted patch and requires the harness to catch it with the report the patch's `Expect:` lines name.
 
 ## Locally
 

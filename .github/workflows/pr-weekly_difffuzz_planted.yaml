@@ -15,7 +15,15 @@ name: Difffuzz planted bugs
 #   posted by common_failure_alerts.yaml; like every other workflow there, a
 #   manual (workflow_dispatch) run is not alerted, since whoever started it is
 #   watching it.
+# - Weekly, also from pr-soundness-sync.yaml through workflow_call: the planted-bug
+#   run only (`planted_only`; this workflow has nothing else to skip).
 on:
+  workflow_call:
+    inputs:
+      planted_only:
+        description: "Run only the planted-bug check"
+        type: boolean
+        default: false
   pull_request:
     paths:
       - "crates/vm/levm/src/**"
@@ -32,8 +40,10 @@ on:
 permissions:
   contents: read
 
+# A fixed prefix, not github.workflow: when called, that is the caller's name, which
+# another workflow it calls would share.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  group: difffuzz-planted-${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
 
 env:

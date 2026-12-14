@@ -138,6 +138,13 @@ jobs:
     with:
       planted_only: true
 
+  planted-precompile-difffuzz:
+    name: Planted bugs (precompile-difffuzz)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/pr-weekly_difffuzz_planted.yaml
+    with:
+      planted_only: true
+
   planted-fuzz-decoders:
     name: Planted bugs (fuzz-decoders)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
