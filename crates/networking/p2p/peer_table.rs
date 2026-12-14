@@ -639,6 +639,10 @@ pub struct PeerTableServer {
     snap_priority_pool: VecDeque<H256>,
     /// O(1) membership index mirroring [`Self::snap_priority_pool`] to avoid duplicate entries.
     snap_priority_set: FxHashSet<H256>,
+    /// Bounded index of known fork-valid snap-capable node IDs so DNS wraparound can re-queue
+    /// eligible snap candidates retained in [`Self::connection_pool`] even if evicted from a
+    /// full K-bucket.
+    known_snap_candidates: IndexMap<H256, ()>,
     /// Strictly monotonic sequence assigned on every accepted `new_connected_peer` call.
     next_broadcaster_session_id: u64,
 }
@@ -694,6 +698,7 @@ impl PeerTableServer {
             connection_pool: IndexMap::with_capacity(MAX_CONNECTION_POOL_SIZE),
             snap_priority_pool: VecDeque::new(),
             snap_priority_set: FxHashSet::default(),
+            known_snap_candidates: IndexMap::new(),
             next_broadcaster_session_id: 0,
         }
     }
@@ -870,6 +875,7 @@ impl PeerTableServer {
         if let Some(contact) = self.get_contact_mut(&msg.node_id) {
             contact.unwanted = true;
         }
+        self.known_snap_candidates.shift_remove(&msg.node_id);
     }
 
     #[send_handler]
@@ -1525,8 +1531,18 @@ impl PeerTableServer {
         self.snap_priority_pool.push_back(node_id);
     }
 
+    fn record_known_snap_candidate(&mut self, node_id: H256) {
+        if self.known_snap_candidates.contains_key(&node_id) {
+            return;
+        }
+        if self.known_snap_candidates.len() >= MAX_SNAP_PRIORITY_POOL_SIZE {
+            self.known_snap_candidates.shift_remove_index(0);
+        }
+        self.known_snap_candidates.insert(node_id, ());
+    }
+
     fn do_requeue_snap_candidates(&mut self) {
-        let mut eligible = Vec::new();
+        let mut eligible_set = FxHashSet::default();
         for bucket in &self.buckets {
             for (node_id, contact) in bucket.contacts.iter().chain(bucket.replacements.iter()) {
                 if self.peers.contains_key(node_id)
@@ -1542,10 +1558,41 @@ impl PeerTableServer {
                     .as_ref()
                     .is_some_and(|r| r.pairs().snap.is_some())
                 {
-                    eligible.push(*node_id);
+                    eligible_set.insert(*node_id);
                 }
             }
         }
+        // Also re-queue snap candidates evicted from full K-buckets while still present in
+        // `connection_pool` and not rejected by any retained contact state.
+        let mut stale_known = Vec::new();
+        for &node_id in self.known_snap_candidates.keys() {
+            if !self.connection_pool.contains_key(&node_id) {
+                stale_known.push(node_id);
+                continue;
+            }
+            if self.peers.contains_key(&node_id) {
+                continue;
+            }
+            if let Some(contact) = self.get_contact_or_replacement(&node_id) {
+                let retained_has_snap = contact
+                    .record
+                    .as_ref()
+                    .is_some_and(|r| r.pairs().snap.is_some());
+                if !contact.knows_us
+                    || contact.unwanted
+                    || contact.passes_filter != Some(true)
+                    || !retained_has_snap
+                {
+                    stale_known.push(node_id);
+                    continue;
+                }
+            }
+            eligible_set.insert(node_id);
+        }
+        for id in stale_known {
+            self.known_snap_candidates.shift_remove(&id);
+        }
+        let mut eligible: Vec<H256> = eligible_set.into_iter().collect();
         eligible.shuffle(&mut rand::thread_rng());
         for node_id in eligible {
             self.already_tried_peers.remove(&node_id);
@@ -1932,12 +1979,21 @@ impl PeerTableServer {
                             contact.passes_filter = passes_filter;
                         }
                     }
-                    let (effective_passes, is_unwanted) = self
+                    let (retained_has_snap, effective_passes, is_unwanted) = self
                         .get_contact_or_replacement(&node_id)
-                        .map(|c| (c.passes_filter, c.unwanted))
-                        .unwrap_or((None, false));
-                    if has_snap && effective_passes == Some(true) && !is_unwanted {
+                        .map(|c| {
+                            (
+                                c.record.as_ref().is_some_and(|r| r.pairs().snap.is_some()),
+                                c.passes_filter,
+                                c.unwanted,
+                            )
+                        })
+                        .unwrap_or((false, None, false));
+                    if retained_has_snap && effective_passes == Some(true) && !is_unwanted {
+                        self.record_known_snap_candidate(node_id);
                         self.enqueue_snap_priority(node_id);
+                    } else if should_update {
+                        self.known_snap_candidates.shift_remove(&node_id);
                     }
                 } else {
                     let passes_filter = self.filter.accepts(&node_record);
@@ -1946,6 +2002,7 @@ impl PeerTableServer {
                     contact.record = Some(node_record);
                     self.insert_contact(node_id, contact);
                     if has_snap && passes_filter {
+                        self.record_known_snap_candidate(node_id);
                         self.enqueue_snap_priority(node_id);
                     }
                     METRICS.record_new_discovery().await;

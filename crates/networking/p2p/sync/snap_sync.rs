@@ -1284,21 +1284,16 @@ async fn snap1_ethrexdb_direct_sync(
         let proactive_entry_refresh = !is_stale
             && storage_attempts == 0
             && pivot_needs_proactive_storage_refresh(pivot_header, current_unix_time());
-        if is_stale || proactive_entry_refresh {
+        if is_stale {
             let old_pivot = pivot_header.number;
             let pivot_age_s = current_unix_time().saturating_sub(pivot_header.timestamp);
-            let reason = if is_stale {
-                "stale_during_storage"
-            } else {
-                "proactive_pre_storage_refresh"
-            };
             info!(
-                reason,
+                reason = "stale_during_storage",
                 old_pivot,
                 pivot_age_s,
                 pending_storage_accounts = storage_accounts.accounts_with_storage_root.len(),
                 reused_storage_accounts = storage_accounts.reused_storage_accounts,
-                "Refreshing snap pivot immediately (decoupled from account trie and bytecodes)"
+                "Refreshing stale snap pivot immediately (decoupled from account trie and bytecodes)"
             );
             match update_pivot(
                 pivot_header.number,
@@ -1313,6 +1308,26 @@ async fn snap1_ethrexdb_direct_sync(
                     *pivot_header = new_pivot;
                     pivot_refreshed = true;
                 }
+                Err(err) => {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    return Err(err);
+                }
+            }
+        } else if proactive_entry_refresh {
+            match try_proactive_pre_storage_pivot_refresh(
+                pivot_header,
+                peers,
+                block_sync_state,
+                diagnostics,
+                storage_accounts.accounts_with_storage_root.len(),
+                storage_accounts.reused_storage_accounts,
+            )
+            .await
+            {
+                Ok(true) => {
+                    pivot_refreshed = true;
+                }
+                Ok(false) => {}
                 Err(err) => {
                     let _ = bg_codes.cancel_and_drain().await;
                     return Err(err);
@@ -1975,18 +1990,29 @@ async fn reconcile_required_flat_bytecodes(
 ) -> Result<u64, SyncError> {
     const RECONCILE_SCAN_CHUNK: usize = 2_048;
     const KNOWN_PRESENT_CACHE_CAP: usize = 65_536;
+    const MAX_CODE_SCAN_PARALLELISM: usize = 4;
     let staging_codes = staging.clone();
     let store_codes = store.clone();
     let scan_guard = snap_cycle_barrier(staging.root_dir().parent().unwrap_or(staging.root_dir()))
         .read_owned()
         .await;
     let cancel_scan = Arc::new(AtomicBool::new(false));
+    struct CancelScanOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelScanOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let _cancel_scan_guard = CancelScanOnDrop(Arc::clone(&cancel_scan));
     let cancel_worker = Arc::clone(&cancel_scan);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<H256>>(16);
     let scan_handle = tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
         let _guard = scan_guard;
         staging_codes.flush_all_overlays()?;
-        let shard_concurrency = compute_storage_prep_concurrency(&staging_codes);
+        // Cap parallel scanner shards at 4 so channel backpressure can never monopolize the
+        // global Rayon worker pool while still saturating NVMe reads.
+        let shard_concurrency =
+            compute_storage_prep_concurrency(&staging_codes).clamp(1, MAX_CODE_SCAN_PARALLELISM);
         let shards: Vec<usize> = (0..SHARD_COUNT).collect();
         for shard_chunk in shards.chunks(shard_concurrency) {
             if cancel_worker.load(Ordering::Acquire) {
@@ -2089,6 +2115,13 @@ async fn reconcile_required_trie_bytecodes(
     const KNOWN_PRESENT_CACHE_CAP: usize = 65_536;
     let store_codes = store.clone();
     let cancel_scan = Arc::new(AtomicBool::new(false));
+    struct CancelScanOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelScanOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let _cancel_scan_guard = CancelScanOnDrop(Arc::clone(&cancel_scan));
     let cancel_worker = Arc::clone(&cancel_scan);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<H256>>(16);
     let scan_handle = tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
@@ -2560,20 +2593,13 @@ async fn snap1_download_and_heal(
                 && !block_is_stale(pivot_header)
                 && pivot_needs_proactive_storage_refresh(pivot_header, current_unix_time())
             {
-                let pivot_age_s = current_unix_time().saturating_sub(pivot_header.timestamp);
-                info!(
-                    reason = "proactive_pre_storage_refresh",
-                    old_pivot = pivot_header.number,
-                    pivot_age_s,
-                    pending_storage_accounts = storage_accounts.accounts_with_storage_root.len(),
-                    "Proactively refreshing aging snap pivot before entering bulk storage"
-                );
-                *pivot_header = update_pivot(
-                    pivot_header.number,
-                    pivot_header.timestamp,
+                let _ = try_proactive_pre_storage_pivot_refresh(
+                    pivot_header,
                     peers,
                     block_sync_state,
                     diagnostics,
+                    storage_accounts.accounts_with_storage_root.len(),
+                    storage_accounts.reused_storage_accounts,
                 )
                 .await?;
             }
@@ -3298,6 +3324,14 @@ pub async fn update_pivot(
             );
         }
 
+        // Re-sample latest forkchoice head each attempt so head advancement during backoff
+        // immediately becomes visible to candidate selection.
+        let fcu_head = peers
+            .latest_fcu_head
+            .try_lock()
+            .map(|head| *head)
+            .unwrap_or(fcu_head);
+
         // One attempt per peer per rotation. A peer that fails is excluded for
         // this rotation and will be retried (with backoff) in the next one.
         let outcome = if fcu_head.is_zero() {
@@ -3499,6 +3533,66 @@ fn pivot_needs_proactive_storage_refresh(pivot_header: &BlockHeader, now: u64) -
     let half_window = staleness_window() / 2;
     let max_age = PROACTIVE_STORAGE_PIVOT_MAX_AGE_SECS.min(half_window);
     max_age > 0 && now.saturating_sub(pivot_header.timestamp) >= max_age
+}
+
+/// Best-effort proactive pivot refresh before entering bulk storage download.
+/// When the current pivot is still fresh (`!block_is_stale`), a peer/candidate failure (e.g.
+/// FCU head has not yet advanced `>= PIVOT_DISTANCE` blocks beyond the pivot) logs a warning
+/// and continues with the current fresh pivot instead of aborting the sync cycle. Storage and
+/// fatal actor errors are always propagated.
+async fn try_proactive_pre_storage_pivot_refresh(
+    pivot_header: &mut BlockHeader,
+    peers: &mut PeerHandler,
+    block_sync_state: &mut SnapBlockSyncState,
+    diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+    pending_storage_accounts: usize,
+    reused_storage_accounts: u64,
+) -> Result<bool, SyncError> {
+    let old_pivot = pivot_header.number;
+    let pivot_age_s = current_unix_time().saturating_sub(pivot_header.timestamp);
+    info!(
+        reason = "proactive_pre_storage_refresh",
+        old_pivot,
+        pivot_age_s,
+        pending_storage_accounts,
+        reused_storage_accounts,
+        "Proactively refreshing aging snap pivot before entering bulk storage"
+    );
+    match update_pivot(
+        pivot_header.number,
+        pivot_header.timestamp,
+        peers,
+        block_sync_state,
+        diagnostics,
+    )
+    .await
+    {
+        Ok(new_pivot) => {
+            *pivot_header = new_pivot;
+            Ok(true)
+        }
+        Err(err) if is_benign_proactive_refresh_error(&err, pivot_header) => {
+            warn!(
+                error = %err,
+                old_pivot,
+                pivot_age_s,
+                "Proactive pre-storage pivot refresh could not advance pivot; continuing with current fresh pivot"
+            );
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn is_benign_proactive_refresh_error(err: &SyncError, pivot_header: &BlockHeader) -> bool {
+    if block_is_stale(pivot_header) {
+        return false;
+    }
+    match err {
+        SyncError::PeerHandler(pe) => pe.is_recoverable(),
+        SyncError::PeerTableError(ae) => ae.is_timeout(),
+        _ => false,
+    }
 }
 
 pub fn block_is_stale(block_header: &BlockHeader) -> bool {
@@ -4576,5 +4670,28 @@ mod block_sync_state_tests {
             !pivot_needs_proactive_storage_refresh(&future, now),
             "future timestamp must saturate cleanly to 0 age"
         );
+
+        // Proactive refresh errors from peer/candidate unavailability are benign ONLY while
+        // the current pivot is still fresh; store errors and stale pivots must propagate.
+        let fresh_live = BlockHeader {
+            timestamp: current_unix_time().saturating_sub(500),
+            ..Default::default()
+        };
+        assert!(is_benign_proactive_refresh_error(
+            &SyncError::PeerHandler(crate::peer_handler::PeerHandlerError::BlockHeaders),
+            &fresh_live
+        ));
+        assert!(!is_benign_proactive_refresh_error(
+            &SyncError::Store(StoreError::Custom("disk full".into())),
+            &fresh_live
+        ));
+        let stale_live = BlockHeader {
+            timestamp: current_unix_time().saturating_sub(staleness_window() + 60),
+            ..Default::default()
+        };
+        assert!(!is_benign_proactive_refresh_error(
+            &SyncError::PeerHandler(crate::peer_handler::PeerHandlerError::BlockHeaders),
+            &stale_live
+        ));
     }
 }

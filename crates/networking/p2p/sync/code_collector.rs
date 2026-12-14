@@ -209,7 +209,7 @@ pub(crate) async fn download_required_codes_stream(
     first_batch: Vec<H256>,
     rx: mpsc::Receiver<Vec<H256>>,
 ) -> Result<u64, SyncError> {
-    Ok(request_bytecodes_streaming(peers, store, first_batch, rx).await?)
+    request_bytecodes_streaming(peers, store, first_batch, rx).await
 }
 
 async fn download_batch(

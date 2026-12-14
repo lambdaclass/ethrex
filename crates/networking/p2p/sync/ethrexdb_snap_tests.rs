@@ -4204,8 +4204,8 @@ async fn multi_shard_pipelined_delta_healing_converges_exact_root_across_all_sha
     let dir = tempfile::tempdir().expect("tempdir");
     let genesis = load_l1_genesis_clean();
 
-    // Generate 10 contracts per shard = 160 contracts (> 2 waves of 64) spanning ALL 16 shards.
-    const PER_SHARD: usize = 10;
+    // Generate 20 contracts per shard = 320 contracts (> 1 full wave of 256) spanning ALL 16 shards.
+    const PER_SHARD: usize = 20;
     const SLOTS_PER_CONTRACT: u64 = 16;
     let mut shard_counts = [0usize; SHARD_COUNT];
     let mut contracts: Vec<(Address, H256)> = Vec::with_capacity(SHARD_COUNT * PER_SHARD);

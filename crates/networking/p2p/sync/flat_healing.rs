@@ -1420,7 +1420,7 @@ fn run_storage_prep_batch_blocking(
     mut caches_in: Vec<StorageShardReaderCache>,
     remaining_slots: usize,
     staleness_timestamp: u64,
-    prep_deadline: Instant,
+    prep_deadline: Option<Instant>,
     has_ready: Arc<AtomicBool>,
     ready_counter: Option<Arc<AtomicUsize>>,
     cancel_flag: Option<Arc<AtomicBool>>,
@@ -1467,7 +1467,10 @@ fn run_storage_prep_batch_blocking(
                         unprocessed.extend(idx_iter);
                         break;
                     }
-                    if has_ready.load(Ordering::Acquire) && Instant::now() >= prep_deadline {
+                    if let Some(deadline) = prep_deadline
+                        && has_ready.load(Ordering::Acquire)
+                        && Instant::now() >= deadline
+                    {
                         budget_flag.store(true, Ordering::Release);
                         unprocessed.push((account_hash, storage_root));
                         unprocessed.extend(idx_iter);
@@ -1482,12 +1485,13 @@ fn run_storage_prep_batch_blocking(
                         break;
                     }
 
+                    let build_deadline = prep_deadline.map(|dl| (dl, has_ready.as_ref()));
                     match st.build_storage_hash_index_until_cached(
                         &mut stor_cache,
                         account_hash,
                         STORAGE_HASH_CACHE_DEPTH,
                         staleness_timestamp,
-                        Some((prep_deadline, has_ready.as_ref())),
+                        build_deadline,
                         cancel_flag.as_deref(),
                     )? {
                         StorageIndexBuildOutcome::Stale => {
@@ -1675,6 +1679,7 @@ pub async fn heal_flat_storage(
     let mut pending_by_shard: [Vec<H256>; SHARD_COUNT] = Default::default();
     let mut resolved_group: Vec<Vec<(H256, H256)>> = Vec::new();
     let mut deferred_heavy_group: Vec<Vec<(H256, H256)>> = Vec::new();
+    let mut draining_deferred_heavy = false;
     let mut group_stor_caches: Vec<StorageShardReaderCache> = Vec::new();
     let mut prefetched_next_wave: Option<StoragePrepBatchOutput> = None;
 
@@ -1739,8 +1744,10 @@ pub async fn heal_flat_storage(
                         for slot_vec in &mut resolved_group {
                             slot_vec.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
                         }
+                        draining_deferred_heavy = true;
                         continue;
                     }
+                    draining_deferred_heavy = false;
                     deferred_heavy_group.clear();
                     group_stor_caches.clear();
                     if pending_by_shard.iter().all(Vec::is_empty) {
@@ -1972,19 +1979,41 @@ pub async fn heal_flat_storage(
                 }
 
                 let remaining_slots = STORAGE_HEAL_WAVE_SIZE - target_roots.len();
-                let slot_batches = pop_storage_prep_slot_batches(
-                    &mut resolved_group,
-                    remaining_slots,
-                    storage_accounts,
-                    &target_roots,
-                    &escalated_set,
-                );
+                let slot_batches = if draining_deferred_heavy {
+                    // Drain deferred heavy contracts at 1 per active shard with no prep deadline
+                    // so every selected heavy contract finishes in a single uninterrupted pass
+                    // (bounded only by pivot staleness).
+                    let mut batches = Vec::with_capacity(resolved_group.len());
+                    for slot_vec in &mut resolved_group {
+                        let mut one = Vec::with_capacity(1);
+                        while let Some((account_hash, storage_root)) = slot_vec.pop() {
+                            if !storage_accounts.healed_accounts.contains(&account_hash)
+                                || target_roots.contains_key(&account_hash)
+                                || escalated_set.contains(&account_hash)
+                            {
+                                continue;
+                            }
+                            one.push((account_hash, storage_root));
+                            break;
+                        }
+                        batches.push(one);
+                    }
+                    batches
+                } else {
+                    pop_storage_prep_slot_batches(
+                        &mut resolved_group,
+                        remaining_slots,
+                        storage_accounts,
+                        &target_roots,
+                        &escalated_set,
+                    )
+                };
                 if slot_batches.iter().all(Vec::is_empty) {
                     continue;
                 }
 
                 let has_ready = Arc::new(AtomicBool::new(!target_roots.is_empty()));
-                let prep_deadline = verify_t0 + prep_budget;
+                let prep_deadline = (!draining_deferred_heavy).then_some(verify_t0 + prep_budget);
                 let caches_in = std::mem::take(&mut group_stor_caches);
                 let prep_out = staging
                     .spawn_blocking_guarded(move |st| {
@@ -2018,7 +2047,7 @@ pub async fn heal_flat_storage(
                     stale_during_prep = true;
                     break;
                 }
-                if budget_hit {
+                if budget_hit || (draining_deferred_heavy && !target_roots.is_empty()) {
                     break;
                 }
             }
@@ -2057,7 +2086,8 @@ pub async fn heal_flat_storage(
         // one shard's run FDs for this wave so peak FDs remain strictly bounded.
         let mut active_prefetch = None;
         let active_prefetch_shards = resolved_group.iter().filter(|v| !v.is_empty()).count();
-        if current_unix_time() <= staleness_timestamp
+        if !draining_deferred_heavy
+            && current_unix_time() <= staleness_timestamp
             && can_pipeline_storage_prefetch(staging, active_prefetch_shards)
         {
             let prefetch_batches = pop_storage_prep_slot_batches(
@@ -2083,7 +2113,7 @@ pub async fn heal_flat_storage(
                 let cancel_worker = Arc::clone(&cancel_prefetch);
                 let has_ready_worker = Arc::clone(&has_ready_prefetch);
                 let ready_count_worker = Arc::clone(&ready_count_prefetch);
-                let prep_deadline = Instant::now() + STORAGE_HEAL_PREP_BUDGET;
+                let prep_deadline = Some(Instant::now() + STORAGE_HEAL_PREP_BUDGET);
                 let handle = staging
                     .spawn_blocking_guarded_handle(move |st| {
                         run_storage_prep_batch_blocking(
