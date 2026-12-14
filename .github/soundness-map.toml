@@ -24,7 +24,7 @@
 #   exhaustiveness tests that fail when the code grows something the harness does not
 #                  reach. Run by pr-soundness-sync.yaml when the harness's covered
 #                  code changes, unless `runs_in` names a workflow that already runs
-#                  them on the same paths.
+#                  them on the same paths; the weekly run runs every one.
 #   require_harness_change = false, why_no_change
 #                  for harnesses whose own check already fails exactly when the code
 #                  outgrows them; the `paths` rule then does not apply.
@@ -34,15 +34,17 @@
 # generated transactions, the execution specs adjudicating (#7731, #7745).
 # `covers` lists what the harness models: instruction semantics in both interpreters
 # (the default tail-call one, tco_dispatch.rs, and the basic-block one it falls back to),
-# the opcode and gas tables, memory, call and create semantics, the precompile table, the
-# transaction hooks it executes, and the block execution entry points it drives
-# (`Evm::execute_block`, `execute_block_pipeline`, `execute_tx`, the opcode tracer). It
-# leaves out what the harness cannot tell apart: LEVM's database and caching layer
-# (`db/`), hashing memo, timings, the L2 hook and plain data types. A change there that
-# alters a result still shows up here, through the files above.
+# the opcode and gas tables, the protocol limits (constants.rs), memory, call and create
+# semantics, the precompile table, the transaction hooks it executes, and the block
+# execution entry points it drives (`Evm::execute_block`, `execute_block_pipeline`,
+# `execute_tx`, the opcode tracer). It leaves out what the harness cannot tell apart:
+# LEVM's database and caching layer (`db/`), hashing memo, timings, the L2 hook and plain
+# data types. A change there that alters a result still shows up here, through the files
+# above.
 covers = [
     "crates/vm/levm/src/opcode_handlers/**",
     "crates/vm/levm/src/opcodes.rs",
+    "crates/vm/levm/src/constants.rs",
     "crates/vm/levm/src/gas_cost.rs",
     "crates/vm/levm/src/tco_dispatch.rs",
     "crates/vm/levm/src/basic_block.rs",

@@ -45,7 +45,7 @@ MAP = ".github/soundness-map.toml"
 SCRIPT = ".github/scripts/check_soundness_sync.py"
 WORKFLOW = ".github/workflows/pr-soundness-sync.yaml"
 LABEL = "no-harness-change"
-REASON = re.compile(r"^\s*Harness:\s*no change because\s+(?!<reason>)\S", re.I | re.M)
+REASON = re.compile(r"^[ \t]*Harness:[ \t]*no change because[ \t]+(?!<reason>)\S", re.I | re.M)
 
 
 def git(*args):
@@ -155,6 +155,8 @@ def production_lines(src):
             j += 1
         else:
             return [l.strip() for l in code.splitlines() if l.strip()]  # unbalanced: no exemption
+        if skip and m.start() < skip[-1][1]:
+            continue  # nested in a module already skipped
         skip.append((m.start(), j + 1))
     for a, b in reversed(skip):
         code = code[:a] + code[b:]
@@ -304,8 +306,8 @@ def matrix(args):
     out = []
     for name in sorted(selected):
         for t in harnesses[name].get("exhaustiveness", []):
-            if t.get("runs_in"):
-                continue  # run by the workflow it names, on the same paths
+            if t.get("runs_in") and not args.all:
+                continue  # run by the workflow it names, on the same paths; weekly, here too
             workdir = t.get("workdir", ".")
             out.append({
                 "harness": name,
@@ -351,7 +353,7 @@ def self_test(_args):
             text = (ROOT / p).read_text()
             if not re.search(r"^Expect: \S", text, re.M):
                 errors.append(f"{p}: no `Expect:` line naming what the harness must report")
-            for target in re.findall(r"^\+\+\+ b/(\S+)", text, re.M):
+            for target in sorted(set(re.findall(r"^(?:\+\+\+ b|--- a)/(\S+)", text, re.M))):
                 if not matches(target, h["covers"]):
                     errors.append(f"{p}: mutates {target}, which harness {name} does not cover")
         run, runs_in = h.get("run"), h.get("runs_in")
@@ -400,6 +402,11 @@ def self_test(_args):
         errors.append("self-test: a test-module change changed production lines")
     if production_lines(old) == production_lines(old.replace("a();", 'a("//");')):
         errors.append("self-test: a string literal change was taken for a comment")
+    nested = old.replace("    fn t()", "    #[cfg(test)]\n    mod inner {\n        fn i() {}\n    }\n    fn t()") + "fn g() {\n    b();\n}\n"
+    if production_lines(nested) == production_lines(nested.replace("b();", "c();")):
+        errors.append("self-test: a production change after a nested test module was taken as test-only")
+    if REASON.search("Harness: no change because\n## Heading"):
+        errors.append("self-test: a waiver line with no reason was accepted")
     for e in errors:
         print(f"::error::{e}")
     if not errors:
