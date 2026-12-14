@@ -252,7 +252,15 @@ mod discovery {
             seed
         };
         check("own", 0, EnrOutcome::Verified);
-        check("own-resigned", 1, EnrOutcome::Verified);
+        // Its signature is corrupted: it verifies only because the target re-signs it.
+        let resigned = check("own-resigned", 1, EnrOutcome::Verified);
+        let mut as_is = resigned.clone();
+        as_is[0] = 0;
+        assert_eq!(
+            enr(&filter, &as_is),
+            Some(EnrOutcome::Unverified),
+            "own-resigned verifies without re-signing"
+        );
         let enode = check("url-enode", 2, EnrOutcome::Url);
         assert!(enode[1..].starts_with(b"enode://"));
         let bootnodes: Vec<String> = serde_json::from_str(include_str!(
@@ -363,7 +371,9 @@ mod rpc {
             // Served on one of the two ports: a handler answered, not the router's own
             // rejection (method not found, parse error, invalid request).
             assert!(
-                responses.iter().any(reached_a_handler),
+                responses
+                    .iter()
+                    .any(|response| response["id"] == 1 && reached_a_handler(response)),
                 "no handler answers {method}"
             );
         }

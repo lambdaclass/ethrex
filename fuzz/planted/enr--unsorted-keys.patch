@@ -16,7 +16,7 @@ Expect: ENR encoding check failed:
 
 --- a/crates/networking/p2p/types.rs
 +++ b/crates/networking/p2p/types.rs
-@@ -739,11 +739,6 @@
+@@ -735,11 +735,6 @@ fn decode_node_record_optional_fields(
  ) -> Result<(Vec<(Bytes, Bytes)>, Decoder), RLPDecodeError> {
      let (key, decoder): (Option<Bytes>, Decoder) = decoder.decode_optional_field();
      if let Some(k) = key {

@@ -511,11 +511,14 @@ fn discovery_seeds(root: &Path, repo: &Path) {
     // enr: mode 0 (as is), 1 (re-signed), 2 (a URL).
     let enr = Seeds::new(root, "enr");
     let own = sample_record(&enr_signer()).encode_to_vec();
-    for (mode, name) in [(0u8, "own"), (1, "own-resigned")] {
-        let mut seed = vec![mode];
-        seed.extend_from_slice(&own);
-        enr.add(name, &seed);
-    }
+    enr.add("own", &[&[0u8][..], &own].concat());
+    // The same record with a corrupted signature: it verifies only once re-signed.
+    let mut unsigned = own.clone();
+    let (_, payload, _) = ethrex_rlp::decode::decode_rlp_item(&own).expect("an RLP list");
+    // The signature is the record's first item, a 64-byte string: `0xb8 0x40 || bytes`.
+    let signature_start = own.len() - payload.len() + 2;
+    unsigned[signature_start..signature_start + 64].fill(0x11);
+    enr.add("own-resigned", &[&[1u8][..], &unsigned].concat());
     let bootnodes = fs::read_to_string(repo.join("cmd/ethrex/networks/mainnet/bootnodes.json"))
         .expect("cmd/ethrex/networks/mainnet/bootnodes.json");
     let urls: Vec<String> = serde_json::from_str(&bootnodes).expect("a list of bootnode URLs");

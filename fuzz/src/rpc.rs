@@ -18,7 +18,8 @@ use ethrex_rlp::encode::RLPEncode as _;
 use ethrex_rpc::{
     RpcApiContext, RpcRequestWrapper,
     test_utils::{
-        call_authrpc_body, call_http, default_context_with_storage, setup_store, with_fresh_caches,
+        call_authrpc_body, call_http, context_without_p2p, default_context_with_storage,
+        setup_store, with_fresh_caches,
     },
     types::transaction::SendRawTransactionRequest,
 };
@@ -329,7 +330,7 @@ impl RpcHarness {
                 "harness block {number} carries its transactions"
             );
             if number > HARNESS_CHAIN_LEN {
-                let context = Self::context_over(&chain).await;
+                let context = Self::context_over(&chain, None).await;
                 return (chain, context, chain_id, block);
             }
             blockchain
@@ -353,7 +354,11 @@ impl RpcHarness {
     /// A fresh store with the genesis and `chain` executed and canonical, and an RPC context
     /// over it. The context is detached: its block executor thread ends once the last clone
     /// of the context (in a task still running, say) is gone.
-    async fn context_over(chain: &[Block]) -> RpcApiContext {
+    ///
+    /// The sync manager and peer handler (no peers; the Engine API refuses to work without
+    /// them) are `previous`'s when given: they are actors that run as long as the runtime
+    /// does, so new ones on every reset would pile up until the fuzzer runs out of memory.
+    async fn context_over(chain: &[Block], previous: Option<&RpcApiContext>) -> RpcApiContext {
         let store = setup_store().await;
         let blockchain = Blockchain::for_test_harness(store.clone());
         for block in chain {
@@ -365,9 +370,15 @@ impl RpcHarness {
                 .await
                 .expect("harness block becomes the head");
         }
-        // A sync manager and peer handler with no peers: the Engine API refuses to work
-        // without them.
-        let mut context = default_context_with_storage(store).await.into_detached();
+        let mut context = match previous {
+            None => default_context_with_storage(store).await.into_detached(),
+            Some(previous) => {
+                let mut context = context_without_p2p(store).into_detached();
+                context.syncer = previous.syncer.clone();
+                context.peer_handler = previous.peer_handler.clone();
+                context
+            }
+        };
         context.rpc_gas_cap = FUZZ_RPC_GAS_CAP;
         context
     }
@@ -383,7 +394,10 @@ impl RpcHarness {
     /// caches, so a read-only method cannot answer from what an earlier input cached.
     pub fn context(&self) -> RpcApiContext {
         if self.dirty.swap(false, Ordering::SeqCst) {
-            let fresh = self.runtime.block_on(Self::context_over(&self.chain));
+            let previous = with_fresh_caches(&self.lock());
+            let fresh = self
+                .runtime
+                .block_on(Self::context_over(&self.chain, Some(&previous)));
             *self.lock() = fresh;
         }
         with_fresh_caches(&self.lock())
@@ -513,8 +527,13 @@ pub fn rpc_request(harness: &RpcHarness, data: &[u8]) -> Option<RpcOutcome> {
     // (`RpcRequestWrapper`, which skips unknown fields), so they see exactly the requests
     // it dispatches; a body it rejects reaches no method.
     let parsed = serde_json::from_str::<RpcRequestWrapper>(&body);
+    // The id of a single request, which its response must echo.
+    let mut single_id = None;
     let (single, methods): (bool, Vec<String>) = match &parsed {
-        Ok(RpcRequestWrapper::Single(request)) => (true, vec![request.method.clone()]),
+        Ok(RpcRequestWrapper::Single(request)) => {
+            single_id = serde_json::to_value(&request.id).ok();
+            (true, vec![request.method.clone()])
+        }
         Ok(RpcRequestWrapper::Multiple(batch)) => (
             false,
             batch.iter().map(|request| request.method.clone()).collect(),
@@ -549,7 +568,13 @@ pub fn rpc_request(harness: &RpcHarness, data: &[u8]) -> Option<RpcOutcome> {
         harness.mark_dirty();
     }
     let method = match methods.into_iter().next() {
-        Some(method) if single && reached_a_handler(&response) => method,
+        Some(method)
+            if single
+                && single_id.as_ref() == Some(&response["id"])
+                && reached_a_handler(&response) =>
+        {
+            method
+        }
         _ => String::new(),
     };
     Some(RpcOutcome {
@@ -560,15 +585,24 @@ pub fn rpc_request(harness: &RpcHarness, data: &[u8]) -> Option<RpcOutcome> {
     })
 }
 
-/// Whether a JSON-RPC response came from a method's handler: anything but the router's
-/// own rejections, a parse error (-32700), an invalid request (-32600), a method not
-/// found or not served on this port (-32601), or the public port's "Invalid request
-/// body" (-32000) for a body that is not a request envelope.
+/// Whether a JSON-RPC response came from a method's handler: a `2.0` response object with
+/// either a `result` or an `error` with an integer code, other than the router's own
+/// rejections: a parse error (-32700), an invalid request (-32600), a method not found or
+/// not served on this port (-32601), or the public port's "Invalid request body" (-32000)
+/// for a body that is not a request envelope.
 pub fn reached_a_handler(response: &Value) -> bool {
+    if response["jsonrpc"] != "2.0" {
+        return false;
+    }
     let error = &response["error"];
-    let rejected_body =
-        error["code"].as_i64() == Some(-32000) && error["message"] == "Invalid request body";
-    !rejected_body && !matches!(error["code"].as_i64(), Some(-32700 | -32600 | -32601))
+    match (response.get("result"), error["code"].as_i64()) {
+        (Some(_), None) if error.is_null() => true,
+        (None, Some(code)) => {
+            let rejected_body = code == -32000 && error["message"] == "Invalid request body";
+            !rejected_body && !matches!(code, -32700 | -32600 | -32601)
+        }
+        _ => false,
+    }
 }
 
 /// The request body of a call to `method` with `params` (JSON text).

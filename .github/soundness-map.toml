@@ -101,22 +101,34 @@ requires = ["inputs_reach_success_and_failure_of_every_precompile"]
 
 [harness.fuzz-decoders]
 # fuzz/: cargo-fuzz targets for RLP, RLPx frames and handshake, eth/snap/p2p message
-# dispatch, trie node decoding and GetBlockHeaders (#7740). `covers` is
+# dispatch, trie node decoding, GetBlockHeaders (#7740), discv4/discv5 packets, node
+# records, JSON-RPC requests and raw transactions. `covers` is
 # pr-daily_fuzz.yaml's path filter.
 covers = [
+    "crates/blockchain/**",
     "crates/common/rlp/**",
     "crates/common/trie/rlp.rs",
     "crates/common/trie/node.rs",
     "crates/common/trie/node/**",
     "crates/common/trie/nibbles.rs",
     "crates/common/trie/node_hash.rs",
+    "crates/common/serde_utils.rs",
     "crates/common/types/**",
+    "crates/networking/p2p/discovery/**",
+    "crates/networking/p2p/discv4/**",
+    "crates/networking/p2p/discv5/**",
+    "crates/networking/p2p/peer_filter.rs",
     "crates/networking/p2p/rlpx/**",
+    "crates/networking/p2p/types.rs",
+    "crates/networking/rpc/**",
+    "cmd/ethrex/networks/mainnet/bootnodes.json",
 ]
 harness = [
     "fuzz/**",
     ".github/workflows/pr-daily_fuzz.yaml",
     "crates/networking/p2p/rlpx/connection/fuzzing.rs",
+    "crates/networking/p2p/discovery/fuzzing.rs",
+    "crates/networking/rpc/test_utils.rs",
 ]
 planted = ["fuzz/planted/*.patch"]
 run = "cargo fuzz build"
@@ -137,6 +149,14 @@ requires = [
     "selectors_reach_every_version",
     "rlp_seeds_cover_every_type",
     "seeds_pass_the_targets_checks",
+    "discv4_seeds_reach_every_message",
+    "discv5_seeds_reach_every_message_and_packet_kind",
+    "enr_seeds_verify",
+    "rpc_method_table_covers_every_namespace",
+    "rpc_method_table_is_the_routers",
+    "rpc_seeds_reach_every_method",
+    "read_only_methods_leave_the_state_unchanged",
+    "raw_transaction_seeds_cover_every_type",
 ]
 
 [harness.miri-unsafe]

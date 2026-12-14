@@ -9,7 +9,7 @@ Expect: index out of bounds
 
 --- a/crates/networking/rpc/eth/account.rs
 +++ b/crates/networking/rpc/eth/account.rs
-@@ -123,7 +123,7 @@
+@@ -125,7 +125,7 @@ impl RpcHandler for GetBalanceRequest {
              .as_ref()
              .ok_or(RpcErr::BadParams("No params provided".to_owned()))?;
          // The block parameter is optional and defaults to "latest" (per execution-apis).
