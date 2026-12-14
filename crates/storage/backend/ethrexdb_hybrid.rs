@@ -25,8 +25,9 @@ use crate::api::tables::{
 };
 use crate::api::{
     BulkAccountIter, FlatStateSlotOpener, InlineMerkleV2PrefetchHandle, InlineMerkleV2Session,
-    PinnedSliceResult, PrefixResult, RocksDbStats, SpeculativeBatchResult, SstFilterProbe,
-    StorageBackend, StorageLockedView, StorageReadView, StorageWriteBatch, V2CommitOutput,
+    PinnedSliceResult, PrefixResult, RocksDbStats, ShardedFlatStateSource, SpeculativeBatchResult,
+    SstFilterProbe, StorageBackend, StorageLockedView, StorageReadView, StorageWriteBatch,
+    V2CommitOutput,
 };
 use crate::backend::rocksdb::RocksDBBackend;
 use crate::error::StoreError;
@@ -1070,6 +1071,183 @@ impl EthrexDbHybridBackend {
         slot_opener: &dyn FlatStateSlotOpener,
         keep_manifest: bool,
     ) -> Result<ethrex_common::H256, StoreError> {
+        self.bulk_load_inline_merkle_v2_with_builder(
+            block_number,
+            block_hash,
+            expected_state_root,
+            verify_merkle_after_load,
+            keep_manifest,
+            |staging_store, staging_cfg, expected_db_root| {
+                let source_err: RefCell<Option<StoreError>> = RefCell::new(None);
+                let accounts_iter = accounts.map(|res| match res {
+                    Ok((acct_hash, st)) => Ok::<_, BulkError>((
+                        AccountHash(H256(acct_hash.0)),
+                        AccountState {
+                            nonce: st.nonce,
+                            balance: convert_u256_to_db(st.balance),
+                            code_hash: H256(st.code_hash.0),
+                            storage_root: H256(st.storage_root.0),
+                        },
+                    )),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let mut guard = source_err.borrow_mut();
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                        Err(BulkError::Io(IoError::Injected(msg)))
+                    }
+                });
+
+                let open_slots = |acct: AccountHash| {
+                    let h = ethrex_common::H256::from(acct.0.0);
+                    match slot_opener.open_slots(h) {
+                        Ok(iter) => Ok::<_, BulkError>(iter.map(|res| match res {
+                            Ok((slot_hash, val)) => Ok::<_, BulkError>((
+                                SlotHash(H256(slot_hash.0)),
+                                convert_u256_to_db(val),
+                            )),
+                            Err(e) => {
+                                let msg = e.to_string();
+                                let mut guard = source_err.borrow_mut();
+                                if guard.is_none() {
+                                    *guard = Some(e);
+                                }
+                                Err(BulkError::Io(IoError::Injected(msg)))
+                            }
+                        })),
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let mut guard = source_err.borrow_mut();
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                            Err(BulkError::Io(IoError::Injected(msg)))
+                        }
+                    }
+                };
+
+                let build_res = Database::bulk_load_v6_streaming_bounded(
+                    staging_store,
+                    staging_cfg,
+                    block_number,
+                    H256(block_hash.0),
+                    expected_db_root,
+                    BulkConfig::default(),
+                    accounts_iter,
+                    open_slots,
+                );
+                if let Some(err) = source_err.into_inner() {
+                    return Err(err);
+                }
+                build_res.map_err(map_db_err)
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bulk_load_inline_merkle_v2_sharded_inner(
+        &self,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_state_root: Option<ethrex_common::H256>,
+        verify_merkle_after_load: bool,
+        source: &dyn ShardedFlatStateSource,
+        keep_manifest: bool,
+    ) -> Result<ethrex_common::H256, StoreError> {
+        self.bulk_load_inline_merkle_v2_with_builder(
+            block_number,
+            block_hash,
+            expected_state_root,
+            verify_merkle_after_load,
+            keep_manifest,
+            |staging_store, staging_cfg, expected_db_root| {
+                let source_err: Mutex<Option<StoreError>> = Mutex::new(None);
+                let source_err_ref = &source_err;
+                fn record_source_err(
+                    slot: &Mutex<Option<StoreError>>,
+                    e: StoreError,
+                ) -> BulkError {
+                    let msg = e.to_string();
+                    let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard.is_none() {
+                        *guard = Some(e);
+                    }
+                    BulkError::Io(IoError::Injected(msg))
+                }
+
+                let bulk_workers = std::thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(4)
+                    .clamp(1, 16);
+                let bulk_cfg = BulkConfig::default().with_workers(bulk_workers);
+                let shard_ranges = source.shard_ranges();
+
+                let build_res = Database::bulk_load_v6_sharded_parallel(
+                    staging_store,
+                    staging_cfg,
+                    block_number,
+                    H256(block_hash.0),
+                    expected_db_root,
+                    bulk_cfg,
+                    shard_ranges,
+                    |shard_idx, b_lo, b_hi| {
+                        let (accounts, mut opener) = source
+                            .open_shard(shard_idx, b_lo, b_hi)
+                            .map_err(|e| record_source_err(source_err_ref, e))?;
+                        let accounts_iter = accounts.map(move |res| match res {
+                            Ok((acct_hash, st)) => Ok::<_, BulkError>((
+                                AccountHash(H256(acct_hash.0)),
+                                AccountState {
+                                    nonce: st.nonce,
+                                    balance: convert_u256_to_db(st.balance),
+                                    code_hash: H256(st.code_hash.0),
+                                    storage_root: H256(st.storage_root.0),
+                                },
+                            )),
+                            Err(e) => Err(record_source_err(source_err_ref, e)),
+                        });
+                        let open_slots = move |acct: AccountHash| {
+                            let h = ethrex_common::H256::from(acct.0.0);
+                            match opener.open_slots(h) {
+                                Ok(iter) => Ok::<_, BulkError>(iter.map(move |res| match res {
+                                    Ok((slot_hash, val)) => Ok::<_, BulkError>((
+                                        SlotHash(H256(slot_hash.0)),
+                                        convert_u256_to_db(val),
+                                    )),
+                                    Err(e) => Err(record_source_err(source_err_ref, e)),
+                                })),
+                                Err(e) => Err(record_source_err(source_err_ref, e)),
+                            }
+                        };
+                        Ok::<_, BulkError>((accounts_iter, open_slots))
+                    },
+                );
+                if let Some(err) = source_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                    return Err(err);
+                }
+                build_res.map_err(map_db_err)
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bulk_load_inline_merkle_v2_with_builder<B>(
+        &self,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_state_root: Option<ethrex_common::H256>,
+        verify_merkle_after_load: bool,
+        keep_manifest: bool,
+        build_db: B,
+    ) -> Result<ethrex_common::H256, StoreError>
+    where
+        B: FnOnce(
+            Arc<dyn PageStore>,
+            Config,
+            Option<H256>,
+        ) -> Result<(Database, ethrexdb::BulkLoadStats, H256), StoreError>,
+    {
         let _swap_guard = self
             .swap_lock
             .lock()
@@ -1119,69 +1297,9 @@ impl EthrexDbHybridBackend {
             .async_checkpoint(false)
             .auto_checkpoint(false);
 
-        let source_err: RefCell<Option<StoreError>> = RefCell::new(None);
-        let accounts_iter = accounts.map(|res| match res {
-            Ok((acct_hash, st)) => Ok::<_, BulkError>((
-                AccountHash(H256(acct_hash.0)),
-                AccountState {
-                    nonce: st.nonce,
-                    balance: convert_u256_to_db(st.balance),
-                    code_hash: H256(st.code_hash.0),
-                    storage_root: H256(st.storage_root.0),
-                },
-            )),
-            Err(e) => {
-                let msg = e.to_string();
-                let mut guard = source_err.borrow_mut();
-                if guard.is_none() {
-                    *guard = Some(e);
-                }
-                Err(BulkError::Io(IoError::Injected(msg)))
-            }
-        });
-
-        let open_slots = |acct: AccountHash| {
-            let h = ethrex_common::H256::from(acct.0.0);
-            match slot_opener.open_slots(h) {
-                Ok(iter) => Ok::<_, BulkError>(iter.map(|res| match res {
-                    Ok((slot_hash, val)) => {
-                        Ok::<_, BulkError>((SlotHash(H256(slot_hash.0)), convert_u256_to_db(val)))
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        let mut guard = source_err.borrow_mut();
-                        if guard.is_none() {
-                            *guard = Some(e);
-                        }
-                        Err(BulkError::Io(IoError::Injected(msg)))
-                    }
-                })),
-                Err(e) => {
-                    let msg = e.to_string();
-                    let mut guard = source_err.borrow_mut();
-                    if guard.is_none() {
-                        *guard = Some(e);
-                    }
-                    Err(BulkError::Io(IoError::Injected(msg)))
-                }
-            }
-        };
-
         let expected_db_root = expected_state_root.map(|r| H256(r.0));
-        let build_res = Database::bulk_load_v6_streaming_bounded(
-            staging_store,
-            staging_cfg,
-            block_number,
-            H256(block_hash.0),
-            expected_db_root,
-            BulkConfig::default(),
-            accounts_iter,
-            open_slots,
-        );
-        if let Some(err) = source_err.into_inner() {
-            return Err(err);
-        }
-        let (staging_db, stats, computed_root) = build_res.map_err(map_db_err)?;
+        let (staging_db, stats, computed_root) =
+            build_db(staging_store, staging_cfg, expected_db_root)?;
         let computed_h256 = ethrex_common::H256::from(computed_root.0);
         if let Some(expected) = expected_state_root
             && computed_h256 != expected
@@ -2505,6 +2623,24 @@ impl StorageBackend for EthrexDbHybridBackend {
             verify_merkle_after_load,
             accounts,
             slot_opener,
+            true,
+        )
+    }
+
+    fn bulk_load_inline_merkle_v2_sharded_staged_pivot(
+        &self,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_state_root: Option<ethrex_common::H256>,
+        verify_merkle_after_load: bool,
+        source: &dyn ShardedFlatStateSource,
+    ) -> Result<ethrex_common::H256, StoreError> {
+        self.bulk_load_inline_merkle_v2_sharded_inner(
+            block_number,
+            block_hash,
+            expected_state_root,
+            verify_merkle_after_load,
+            source,
             true,
         )
     }

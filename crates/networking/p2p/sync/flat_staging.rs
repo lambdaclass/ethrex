@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
@@ -37,7 +38,10 @@ use ethrex_common::{BigEndianHash, H256, U256};
 use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::Store;
-use ethrex_storage::api::{BulkAccountIter, BulkSlotIter, FlatStateSlotOpener};
+use ethrex_storage::api::{
+    BulkAccountIter, BulkSlotIter, FlatStateSlotOpener, ShardedFlatStateSlotOpener,
+    ShardedFlatStateSource,
+};
 use ethrex_storage::error::StoreError;
 use ethrex_trie::node::{BranchNode, ExtensionNode, LeafNode, Node};
 use ethrex_trie::{Nibbles, NodeHash};
@@ -2204,8 +2208,9 @@ impl SnapFlatStaging {
         }
     }
 
-    /// Stream staged flat state directly into `target_store`'s EthrexDB Format v6 bulk builder
-    /// (`bulk_load_inline_merkle_v2_staged_pivot`) in a single bounded-memory pass, enforcing
+    /// Stream staged flat state across all 16 disjoint shards in parallel directly into
+    /// `target_store`'s EthrexDB Format v6 bulk builder
+    /// (`bulk_load_inline_merkle_v2_sharded_staged_pivot`) in bounded memory, enforcing
     /// release-mode bytecode completeness before activating `ethrexdb.dat`.
     pub fn ingest_into_ethrexdb_v6(
         &self,
@@ -2232,27 +2237,92 @@ impl SnapFlatStaging {
             }
         }
 
-        let opener = StagingSlotOpener::new(self);
-        let accounts: BulkAccountIter<'_> = Box::new(self.iter_all_accounts().map(|res| {
-            let (acct_hash, account) = res.map_err(|e| store_io_err(e.to_string()))?;
-            if account.code_hash != *EMPTY_KECCAK_HASH
-                && !target_store.has_account_code(account.code_hash)?
-            {
-                return Err(StoreError::Custom(format!(
-                    "missing bytecode {:x} for account {:x} before pivot activation",
-                    account.code_hash, acct_hash
-                )));
-            }
-            Ok((acct_hash, account))
-        }));
+        const STAGING_SHARD_RANGES_16: [(u8, u8); SHARD_COUNT] = [
+            (0x00, 0x0f),
+            (0x10, 0x1f),
+            (0x20, 0x2f),
+            (0x30, 0x3f),
+            (0x40, 0x4f),
+            (0x50, 0x5f),
+            (0x60, 0x6f),
+            (0x70, 0x7f),
+            (0x80, 0x8f),
+            (0x90, 0x9f),
+            (0xa0, 0xaf),
+            (0xb0, 0xbf),
+            (0xc0, 0xcf),
+            (0xd0, 0xdf),
+            (0xe0, 0xef),
+            (0xf0, 0xff),
+        ];
 
-        let computed = match target_store.bulk_load_inline_merkle_v2_staged_pivot(
+        struct SnapStagingShardedSource<'a> {
+            staging: &'a SnapFlatStaging,
+            target_store: &'a Store,
+        }
+
+        impl ShardedFlatStateSource for SnapStagingShardedSource<'_> {
+            fn shard_ranges(&self) -> &[(u8, u8)] {
+                &STAGING_SHARD_RANGES_16
+            }
+
+            fn open_shard<'a>(
+                &'a self,
+                _shard_idx: usize,
+                bucket_lo: u8,
+                bucket_hi: u8,
+            ) -> Result<
+                (BulkAccountIter<'a>, Box<dyn ShardedFlatStateSlotOpener<'a> + 'a>),
+                StoreError,
+            > {
+                let mut lo_bytes = [0u8; 32];
+                lo_bytes[0] = bucket_lo;
+                let mut hi_bytes = [0xffu8; 32];
+                hi_bytes[0] = bucket_hi;
+                let lo = H256::from(lo_bytes);
+                let hi = H256::from(hi_bytes);
+                let target_store = self.target_store;
+                // Per-worker memoization of verified non-empty code hashes (bounded to 16,384
+                // entries = ~512 KiB/worker) eliminates repeated cross-shard cache/lock lookups
+                // for widely deployed proxy/ERC-20 bytecodes.
+                let mut verified_codes: HashSet<H256> = HashSet::new();
+                let accounts: BulkAccountIter<'a> = Box::new(
+                    self.staging.iter_accounts_range(lo, hi).map(move |res| {
+                        let (acct_hash, account) =
+                            res.map_err(|e| store_io_err(e.to_string()))?;
+                        if account.code_hash != *EMPTY_KECCAK_HASH
+                            && !verified_codes.contains(&account.code_hash)
+                        {
+                            if !target_store.has_account_code(account.code_hash)? {
+                                return Err(StoreError::Custom(format!(
+                                    "missing bytecode {:x} for account {:x} before pivot activation",
+                                    account.code_hash, acct_hash
+                                )));
+                            }
+                            if verified_codes.len() < 16_384 {
+                                verified_codes.insert(account.code_hash);
+                            }
+                        }
+                        Ok((acct_hash, account))
+                    }),
+                );
+                let opener: Box<dyn ShardedFlatStateSlotOpener<'a> + 'a> =
+                    Box::new(StagingSlotOpener::new(self.staging));
+                Ok((accounts, opener))
+            }
+        }
+
+        let source = SnapStagingShardedSource {
+            staging: self,
+            target_store,
+        };
+
+        let computed = match target_store.bulk_load_inline_merkle_v2_sharded_staged_pivot(
             pivot_number,
             pivot_hash,
             Some(pivot_state_root),
             true,
-            accounts,
-            &opener,
+            &source,
         ) {
             Ok(root) => root,
             Err(StoreError::StateRootMismatch(roots)) => {
@@ -3740,128 +3810,18 @@ impl ActiveShardCursor {
 /// (>4,096-slot) contracts via `sparse_index`.
 pub struct StagingSlotOpener<'a> {
     staging: &'a SnapFlatStaging,
-    active_shard: RefCell<Option<ActiveShardCursor>>,
+    active_shard: Rc<RefCell<Option<ActiveShardCursor>>>,
 }
 
 impl<'a> StagingSlotOpener<'a> {
     pub fn new(staging: &'a SnapFlatStaging) -> Self {
         Self {
             staging,
-            active_shard: RefCell::new(None),
+            active_shard: Rc::new(RefCell::new(None)),
         }
     }
-}
 
-struct ActiveAccountSlotIter<'a> {
-    opener: &'a StagingSlotOpener<'a>,
-    cursor: Option<ActiveShardCursor>,
-    account_hash: H256,
-    overlay: std::vec::IntoIter<(H256, Option<U256>)>,
-    heap: BinaryHeap<SlotMergeEntry>,
-    failed: bool,
-}
-
-struct SlotMergeEntry {
-    slot: H256,
-    seq: u64,
-    source_idx: usize,
-    value: Option<U256>,
-}
-
-impl PartialEq for SlotMergeEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.slot == other.slot && self.seq == other.seq
-    }
-}
-
-impl Eq for SlotMergeEntry {}
-
-impl PartialOrd for SlotMergeEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for SlotMergeEntry {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        other
-            .slot
-            .cmp(&self.slot)
-            .then_with(|| self.seq.cmp(&other.seq))
-    }
-}
-
-impl Drop for ActiveAccountSlotIter<'_> {
-    fn drop(&mut self) {
-        if let Some(cursor) = self.cursor.take() {
-            let mut slot = self.opener.active_shard.borrow_mut();
-            if slot.is_none() {
-                *slot = Some(cursor);
-            }
-        }
-    }
-}
-
-impl ActiveAccountSlotIter<'_> {
-    fn refill(&mut self, source_idx: usize) -> Result<(), StoreError> {
-        if source_idx == usize::MAX {
-            if let Some((slot, val)) = self.overlay.next() {
-                self.heap.push(SlotMergeEntry {
-                    slot,
-                    seq: u64::MAX,
-                    source_idx: usize::MAX,
-                    value: val,
-                });
-            }
-            return Ok(());
-        }
-        if let Some(cursor) = self.cursor.as_mut() {
-            let run = &mut cursor.runs[source_idx];
-            if run.peeked.is_some_and(|(a, _, _)| a == self.account_hash)
-                && let Some((_, slot, val)) = run.advance()?
-            {
-                self.heap.push(SlotMergeEntry {
-                    slot,
-                    seq: run.meta.seq,
-                    source_idx,
-                    value: val,
-                });
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Iterator for ActiveAccountSlotIter<'_> {
-    type Item = Result<(H256, U256), StoreError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.failed {
-            return None;
-        }
-        loop {
-            let winner = self.heap.pop()?;
-            if let Err(e) = self.refill(winner.source_idx) {
-                self.failed = true;
-                return Some(Err(e));
-            }
-            while self.heap.peek().is_some_and(|top| top.slot == winner.slot) {
-                if let Some(dup) = self.heap.pop()
-                    && let Err(e) = self.refill(dup.source_idx)
-                {
-                    self.failed = true;
-                    return Some(Err(e));
-                }
-            }
-            if let Some(val) = winner.value {
-                return Some(Ok((winner.slot, val)));
-            }
-        }
-    }
-}
-
-impl FlatStateSlotOpener for StagingSlotOpener<'_> {
-    fn open_slots<'a>(&'a self, account_hash: H256) -> Result<BulkSlotIter<'a>, StoreError> {
+    fn open_slots_owned(&self, account_hash: H256) -> Result<BulkSlotIter<'static>, StoreError> {
         let shard = shard_for_account(account_hash);
         let mut cursor = {
             let existing = self.active_shard.borrow_mut().take();
@@ -3912,13 +3872,133 @@ impl FlatStateSlotOpener for StagingSlotOpener<'_> {
         }
 
         Ok(Box::new(ActiveAccountSlotIter {
-            opener: self,
+            active_shard: Rc::clone(&self.active_shard),
             cursor: Some(cursor),
             account_hash,
             overlay,
             heap,
             failed: false,
         }))
+    }
+}
+
+struct ActiveAccountSlotIter {
+    active_shard: Rc<RefCell<Option<ActiveShardCursor>>>,
+    cursor: Option<ActiveShardCursor>,
+    account_hash: H256,
+    overlay: std::vec::IntoIter<(H256, Option<U256>)>,
+    heap: BinaryHeap<SlotMergeEntry>,
+    failed: bool,
+}
+
+struct SlotMergeEntry {
+    slot: H256,
+    seq: u64,
+    source_idx: usize,
+    value: Option<U256>,
+}
+
+impl PartialEq for SlotMergeEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.slot == other.slot && self.seq == other.seq
+    }
+}
+
+impl Eq for SlotMergeEntry {}
+
+impl PartialOrd for SlotMergeEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SlotMergeEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .slot
+            .cmp(&self.slot)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+impl Drop for ActiveAccountSlotIter {
+    fn drop(&mut self) {
+        if let Some(cursor) = self.cursor.take() {
+            let mut slot = self.active_shard.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(cursor);
+            }
+        }
+    }
+}
+
+impl ActiveAccountSlotIter {
+    fn refill(&mut self, source_idx: usize) -> Result<(), StoreError> {
+        if source_idx == usize::MAX {
+            if let Some((slot, val)) = self.overlay.next() {
+                self.heap.push(SlotMergeEntry {
+                    slot,
+                    seq: u64::MAX,
+                    source_idx: usize::MAX,
+                    value: val,
+                });
+            }
+            return Ok(());
+        }
+        if let Some(cursor) = self.cursor.as_mut() {
+            let run = &mut cursor.runs[source_idx];
+            if run.peeked.is_some_and(|(a, _, _)| a == self.account_hash)
+                && let Some((_, slot, val)) = run.advance()?
+            {
+                self.heap.push(SlotMergeEntry {
+                    slot,
+                    seq: run.meta.seq,
+                    source_idx,
+                    value: val,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Iterator for ActiveAccountSlotIter {
+    type Item = Result<(H256, U256), StoreError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        loop {
+            let winner = self.heap.pop()?;
+            if let Err(e) = self.refill(winner.source_idx) {
+                self.failed = true;
+                return Some(Err(e));
+            }
+            while self.heap.peek().is_some_and(|top| top.slot == winner.slot) {
+                if let Some(dup) = self.heap.pop()
+                    && let Err(e) = self.refill(dup.source_idx)
+                {
+                    self.failed = true;
+                    return Some(Err(e));
+                }
+            }
+            if let Some(val) = winner.value {
+                return Some(Ok((winner.slot, val)));
+            }
+        }
+    }
+}
+
+impl FlatStateSlotOpener for StagingSlotOpener<'_> {
+    fn open_slots<'a>(&'a self, account_hash: H256) -> Result<BulkSlotIter<'a>, StoreError> {
+        self.open_slots_owned(account_hash)
+    }
+}
+
+impl<'a> ShardedFlatStateSlotOpener<'a> for StagingSlotOpener<'a> {
+    fn open_slots(&mut self, account_hash: H256) -> Result<BulkSlotIter<'a>, StoreError> {
+        self.open_slots_owned(account_hash)
     }
 }
 

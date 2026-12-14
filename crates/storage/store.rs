@@ -6278,6 +6278,30 @@ impl Store {
         Ok(root)
     }
 
+    /// Like [`Self::bulk_load_inline_merkle_v2_staged_pivot`], but ingests disjoint first-byte
+    /// shards in parallel across worker threads directly into the Format v6 staging file.
+    pub fn bulk_load_inline_merkle_v2_sharded_staged_pivot(
+        &self,
+        block_number: u64,
+        block_hash: H256,
+        expected_state_root: Option<H256>,
+        verify_merkle_after_load: bool,
+        source: &dyn crate::api::ShardedFlatStateSource,
+    ) -> Result<H256, StoreError> {
+        let _gen_guard = FkvTableGenGuard::enter(&self.fkv_table_gen);
+        let root = self.backend.bulk_load_inline_merkle_v2_sharded_staged_pivot(
+            block_number,
+            block_hash,
+            expected_state_root,
+            verify_merkle_after_load,
+            source,
+        )?;
+        if let Ok(mut guard) = self.v2_validated_blocks.write() {
+            guard.clear();
+        }
+        Ok(root)
+    }
+
     /// Mark an active pivot installation complete after RocksDB canonical metadata and
     /// `flushed_upto` are durable, cleaning up the pivot manifest and `.prev` backup.
     pub fn complete_pivot_installation(

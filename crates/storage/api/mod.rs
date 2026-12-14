@@ -95,6 +95,36 @@ pub trait FlatStateSlotOpener {
     ) -> Result<BulkSlotIter<'a>, StoreError>;
 }
 
+/// Per-shard storage slot opener whose yielded iterators borrow only the parent source lifetime
+/// `'a`, enabling each parallel shard worker thread to own its opener locally without `Sync`.
+pub trait ShardedFlatStateSlotOpener<'a> {
+    fn open_slots(
+        &mut self,
+        account_hash: ethrex_common::H256,
+    ) -> Result<BulkSlotIter<'a>, StoreError>;
+}
+
+/// Sharded bounded-memory flat-state provider for parallel Format v6 inline-Merkle bulk ingestion.
+///
+/// Implementations must be `Sync` because
+/// [`StorageBackend::bulk_load_inline_merkle_v2_sharded_staged_pivot`] invokes [`Self::open_shard`]
+/// concurrently across worker threads, each owning a disjoint inclusive first-byte bucket range
+/// `[bucket_lo..=bucket_hi]`.
+pub trait ShardedFlatStateSource: Sync {
+    /// Strictly ascending, pairwise disjoint inclusive `(bucket_lo, bucket_hi)` first-byte ranges.
+    fn shard_ranges(&self) -> &[(u8, u8)];
+
+    /// Open an independent account iterator and storage-slot opener for `shard_idx`
+    /// (`account_hash[0] in bucket_lo..=bucket_hi`).
+    #[allow(clippy::type_complexity)]
+    fn open_shard<'a>(
+        &'a self,
+        shard_idx: usize,
+        bucket_lo: u8,
+        bucket_hi: u8,
+    ) -> Result<(BulkAccountIter<'a>, Box<dyn ShardedFlatStateSlotOpener<'a> + 'a>), StoreError>;
+}
+
 /// Lock-free clonable Wave-1 pre-merkle prefetch handle bound to an active Format v2 inline-Merkle
 /// block commit session.
 pub trait InlineMerkleV2PrefetchHandle: Send + Sync {
@@ -322,6 +352,21 @@ pub trait StorageBackend: Debug + Send + Sync {
             accounts,
             slot_opener,
         )
+    }
+
+    /// Like [`Self::bulk_load_inline_merkle_v2_staged_pivot`], but builds disjoint first-byte
+    /// shards in parallel directly into the Format v6 staging file.
+    fn bulk_load_inline_merkle_v2_sharded_staged_pivot(
+        &self,
+        _block_number: u64,
+        _block_hash: ethrex_common::H256,
+        _expected_state_root: Option<ethrex_common::H256>,
+        _verify_merkle_after_load: bool,
+        _source: &dyn ShardedFlatStateSource,
+    ) -> Result<ethrex_common::H256, StoreError> {
+        Err(StoreError::Custom(
+            "bulk_load_inline_merkle_v2_sharded_staged_pivot not supported by backend".to_string(),
+        ))
     }
 
     /// Mark an active pivot installation complete after RocksDB canonical head and `flushed_upto`
