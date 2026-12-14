@@ -82,8 +82,10 @@ The store is set up with the node's own generator and commit path; the runner on
 
 ```sh
 cargo run --profile release-fast -p ef_tests-runners --bin blocktest -- <path>... [--workers N] [--run REGEX] [--json] [--bal-sequential] [--bal-withhold] [--no-precompile-cache] [--bal-report] [--store-mode MODE]
-cargo run --profile release-fast -p ef_tests-runners --bin enginetest -- <path>... [same flags]
+cargo run --profile release-fast -p ef_tests-runners --bin enginetest -- <path>... [same flags, without --store-mode]
 ```
+
+`--store-mode` is `blocktest`'s only: `enginetest` builds its own store, without flat key-value tables.
 
 - Each `<path>` is a fixture file or a directory searched recursively for `.json` files; all of them run in one process and print one set of results. `-p/--path <path>` still works and may repeat. Both runners exit 0 when every fixture ran and passed, 1 when every fixture ran and at least one failed, and 2 when they could not run all of their input: a path that does not exist, or a file or directory that cannot be read, whether named or found under a directory (reported on stderr before any fixture runs), or a fixture file that does not parse (reported on stderr and left out of the results; the other files still run and are reported).
 - `blocktest` imports each `blockchain_test` block through the blockchain ef_tests harness, handing it the fixture's `blockAccessList` (or `rlp_decoded.blockAccessList` for a block expected to be invalid) when the keccak of its RLP, in the order given, equals `blockAccessListHash`. A list that does not match or does not parse is dropped, as full sync drops a peer's, and the block runs without it.

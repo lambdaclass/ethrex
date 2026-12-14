@@ -614,11 +614,13 @@ async fn run(
                 apply_fork_choice(store, hash, hash, hash, None)
                     .await
                     .unwrap();
+                settle_forkchoice(store, options.store_mode).await;
             }
         }
     }
 
     // Final post-state verification
+    assert_committed_below_head(test_key, store, options.store_mode).await;
     check_poststate_against_db(test_key, test, store).await;
     Ok(())
 }
@@ -665,6 +667,45 @@ fn check_flat_state_cache_applied(
         ));
     }
     Ok(())
+}
+
+/// In [`StoreMode::FlatCommit`], waits until the persist worker has committed the layer
+/// the forkchoice update made committable, so the next block and the post-state check
+/// read the flat rows that commit wrote. The forkchoice update only queues the commit.
+async fn settle_forkchoice(store: &Store, mode: StoreMode) {
+    if mode == StoreMode::FlatCommit {
+        store
+            .wait_for_persistence_idle()
+            .await
+            .expect("Failed to wait for the persist worker");
+    }
+}
+
+/// In [`StoreMode::FlatCommit`], panics unless the state on disk is the state of the
+/// block [`FLAT_COMMIT_THRESHOLD`] below the head, so the post-state check reads the
+/// head's layer over committed flat rows rather than layers all the way down.
+async fn assert_committed_below_head(test_key: &str, store: &Store, mode: StoreMode) {
+    if mode != StoreMode::FlatCommit {
+        return;
+    }
+    let head = store
+        .get_latest_block_number()
+        .expect("Failed to read the head number");
+    let Some(below) = head.checked_sub(FLAT_COMMIT_THRESHOLD as u64) else {
+        return;
+    };
+    let expected = store
+        .get_block_header(below)
+        .expect("Failed to read a canonical header")
+        .expect("a canonical header below the head")
+        .state_root;
+    let on_disk = store
+        .disk_state_root_for_test()
+        .expect("Failed to read the state root on disk");
+    assert_eq!(
+        on_disk, expected,
+        "{test_key}: a flat-commit store's disk is not at block {below}'s state"
+    );
 }
 
 /// Tracing target of the event the runner emits when it drops a delivered access
@@ -809,9 +850,11 @@ async fn run_two_pass_parallel(
             .map_err(|e| {
                 format!("Two-pass pass-2 fork choice failed for test {test_key}: {e:?}")
             })?;
+        settle_forkchoice(&store2, options.store_mode).await;
     }
 
     // Verify post-state matches expected
+    assert_committed_below_head(test_key, &store2, options.store_mode).await;
     check_poststate_against_db(test_key, test, &store2).await;
     if options.flat_state_cache.is_some() {
         check_flat_state_cache(test_key, test, &blockchain2, &store2)?;
@@ -1023,6 +1066,14 @@ pub async fn build_store_from_genesis(
             .set_commit_threshold_for_test(FLAT_COMMIT_THRESHOLD)
             .expect("Failed to set the commit threshold");
     }
+    if mode == StoreMode::Trie {
+        // A trie-mode store never commits a layer. Every commit resumes the flat key-value
+        // generator, so a fixture long enough to reach the in-memory commit threshold
+        // would otherwise start building the tables under its own blocks.
+        store
+            .set_commit_threshold_for_test(usize::MAX)
+            .expect("Failed to set the commit threshold");
+    }
     if mode == StoreMode::Trie || empty_state {
         assert_store_mode(&store, StoreMode::Trie);
         return store;
@@ -1060,18 +1111,28 @@ async fn generate_flat_tables(store: &Store) {
     }
 }
 
-/// The frontier a [`StoreMode::FlatPartial`] store is rewound to: the path of the
-/// median genesis account in hashed order. The accounts before it are read through
-/// the flat tables; it and the accounts after it, with their storage, walk the trie.
+/// The frontier a [`StoreMode::FlatPartial`] store is rewound to: the leaf path of the
+/// median genesis account in hashed order, as the generator records it when it stops
+/// right after writing that account (64 nibbles and the leaf terminator). The accounts
+/// up to and including it are read through the flat tables; its storage and the
+/// accounts after it, with theirs, walk the trie.
 pub fn genesis_frontier(genesis: &ethrex_common::types::Genesis) -> Vec<u8> {
     let mut hashes: Vec<H256> = genesis.alloc.keys().map(|a| keccak(a.as_bytes())).collect();
     hashes.sort_unstable();
     let median = hashes.get(hashes.len() / 2).copied().unwrap_or_default();
-    median
+    account_leaf_path(median)
+}
+
+/// The path the generator writes an account's flat row at: its hashed address in
+/// nibbles, then the leaf terminator.
+fn account_leaf_path(hashed_address: H256) -> Vec<u8> {
+    let mut path: Vec<u8> = hashed_address
         .as_bytes()
         .iter()
         .flat_map(|b| [b >> 4, b & 0x0f])
-        .collect()
+        .collect();
+    path.push(16);
+    path
 }
 
 /// Panics unless the store's flat key-value tables are in the state `mode` sets up.
@@ -1093,7 +1154,11 @@ pub fn assert_store_mode(store: &Store, mode: StoreMode) {
             "a {mode} store's flat tables are not complete (frontier {frontier:?})"
         ),
         StoreMode::FlatPartial => assert!(
-            !durable && !in_memory && frontier.len() == 64 && frontier.iter().all(|&b| b < 16),
+            !durable
+                && !in_memory
+                && frontier.len() == 65
+                && frontier[..64].iter().all(|&b| b < 16)
+                && frontier[64] == 16,
             "a {mode} store's frontier is not part-way (frontier {frontier:?})"
         ),
     }
@@ -2000,23 +2065,20 @@ mod tests {
     async fn the_partial_frontier_splits_the_genesis_accounts() {
         let genesis = genesis_with_storage(8);
         let frontier = genesis_frontier(&genesis);
-        let mut hashes: Vec<Vec<u8>> = genesis
+        let mut paths: Vec<Vec<u8>> = genesis
             .alloc
             .keys()
-            .map(|a| {
-                keccak(a.as_bytes())
-                    .as_bytes()
-                    .iter()
-                    .flat_map(|b| [b >> 4, b & 0x0f])
-                    .collect()
-            })
+            .map(|a| account_leaf_path(keccak(a.as_bytes())))
             .collect();
-        hashes.sort();
-        let flat = hashes.iter().filter(|h| **h < frontier).count();
+        paths.sort();
+        let flat = paths.iter().filter(|p| **p <= frontier).count();
         assert_eq!(
-            flat, 4,
-            "half the accounts are read through the flat tables"
+            flat, 5,
+            "the accounts up to and including the median are read through the flat tables"
         );
+        // The frontier is an account the generator wrote, as when it stops between two
+        // accounts: that account's own row stays, and its slots walk the trie.
+        assert!(paths.contains(&frontier));
 
         let store = build_store_from_genesis(genesis, StoreMode::FlatPartial).await;
         assert_eq!(store.last_written().unwrap(), frontier);

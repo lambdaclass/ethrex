@@ -12587,14 +12587,16 @@ impl Store {
     /// disk and in memory. Reads of keys up to the frontier then go through the flat
     /// tables and reads past it walk the trie, as while the generator runs.
     ///
-    /// `frontier` is a key the generator writes: an account path (64 nibbles) or a
-    /// storage key (131 nibbles). Generation must have finished, so no generator runs
-    /// concurrently, and no block may have been stored yet. For testing only.
+    /// `frontier` is a key the generator writes: an account leaf path (64 nibbles and the
+    /// leaf terminator, 65 bytes) or a storage key (131 bytes). Generation must have
+    /// finished, so no generator runs concurrently, and no block may have been stored yet.
+    /// For testing only.
     #[cfg(any(test, feature = "testing"))]
     pub fn rewind_flatkeyvalue_frontier_for_test(&self, frontier: &[u8]) -> Result<(), StoreError> {
-        if frontier.len() != 64 && frontier.len() != 131 {
+        if frontier.len() != 65 && frontier.len() != 131 {
             return Err(StoreError::Custom(format!(
-                "a flat key-value frontier has 64 or 131 nibbles, not {}",
+                "a flat key-value frontier is a 65-byte account path or a 131-byte storage \
+                 key, not {} bytes",
                 frontier.len()
             )));
         }
@@ -12619,6 +12621,12 @@ impl Store {
             .map_err(|_| StoreError::LockError)? = frontier.to_vec();
         self.fkv_complete.store(false, Ordering::Release);
         Ok(())
+    }
+
+    /// The root of the state trie on disk. For testing only.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn disk_state_root_for_test(&self) -> Result<H256, StoreError> {
+        disk_state_root(self.backend.begin_read()?.as_ref())
     }
 
     /// Replaces the layer cache with an empty one that commits its layers to disk once
