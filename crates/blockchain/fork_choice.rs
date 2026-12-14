@@ -207,9 +207,9 @@ async fn apply_fork_choice_with_hook(
         (head_is_canonical, new_canonical_blocks)
     };
 
-    let (link_block_number, link_block_hash) = match new_canonical_blocks.last() {
-        Some((number, hash)) => (*number, *hash),
-        None => (head.number, head_hash),
+    let link_block_hash = match new_canonical_blocks.last() {
+        Some((_, hash)) => *hash,
+        None => head_hash,
     };
 
     // execution-apis PR 786 point 6: -38006 TooDeepReorg is returned when the reorg
@@ -247,10 +247,12 @@ async fn apply_fork_choice_with_hook(
         }
     }
 
-    // Check that finalized and safe blocks are part of the new canonical chain.
+    // Check that finalized and safe blocks are part of the new canonical chain: a canonical
+    // block counts only at or below the shared ancestor, since every height above it is
+    // replaced by the new branch.
     if let Some(ref finalized) = finalized_res
         && !((is_canonical(store, finalized.number, finalized_hash)?
-            && finalized.number <= link_block_number)
+            && finalized.number <= canonical_link_height)
             || (finalized.number == head.number && finalized_hash == head_hash)
             || new_canonical_blocks.contains(&(finalized.number, finalized_hash)))
     {
@@ -261,7 +263,7 @@ async fn apply_fork_choice_with_hook(
     }
 
     if let Some(ref safe) = safe_res
-        && !((is_canonical(store, safe.number, safe_hash)? && safe.number <= link_block_number)
+        && !((is_canonical(store, safe.number, safe_hash)? && safe.number <= canonical_link_height)
             || (safe.number == head.number && safe_hash == head_hash)
             || new_canonical_blocks.contains(&(safe.number, safe_hash)))
     {
@@ -1045,18 +1047,6 @@ fn run_reorg_replay(
             }
         };
         let parent_hash = block.header.parent_hash;
-        // A replayed block need not have come through `engine_newPayload`, whose payload
-        // version enforces the fork's header fields: a body stored from peers, or one whose
-        // record of execution a restart dropped, did not. Block validation checks the
-        // fields of later forks but not that a Shanghai+ header commits to withdrawals
-        // (EIP-4895), or that an earlier one does not, so check it here.
-        let shanghai = store
-            .get_chain_config()
-            .is_shanghai_activated(block.header.timestamp);
-        if shanghai != block.header.withdrawals_root.is_some() {
-            error!(%number, %block_hash, "deep-reorg: side-chain block's withdrawals root does not match its fork");
-            return Err(InvalidForkChoice::InvalidAncestor(parent_hash));
-        }
         // The first add_block triggers the reconciliation that folds the
         // overlay into the first new-chain disk commit. Time just the add_block
         // window so the histogram isolates the reconcile path (overlay-fold +

@@ -46,6 +46,9 @@ const NEWPAYLOAD_HEAL_POLL: Duration = Duration::from_millis(500);
 /// immediately, so initial sync and catch-up latency are unaffected.
 const RECENT_TIP_MAX_AGE_SECS: u64 = 30;
 
+/// How many blocks whose bodies a fetch did not get [`SyncManager`] remembers.
+const MAX_FAILED_BODY_FETCHES: usize = 4096;
+
 /// Abstraction to interact with the active sync process without disturbing it
 #[derive(Debug)]
 pub struct SyncManager {
@@ -228,7 +231,9 @@ impl SyncManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let any = hashes.iter().any(|hash| failed.contains(hash));
             if any {
-                failed.retain(|hash| !hashes.contains(hash));
+                for hash in &hashes {
+                    failed.remove(hash);
+                }
             }
             any
         };
@@ -269,11 +274,16 @@ impl SyncManager {
                         still_missing.push(*hash);
                     }
                 }
-                manager
+                let mut failed = manager
                     .failed_body_fetch
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .extend(still_missing);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Entries for branches the consensus layer abandoned are never consumed:
+                // bound the set (forgetting one only costs a refetch before the sync).
+                if failed.len() + still_missing.len() > MAX_FAILED_BODY_FETCHES {
+                    failed.clear();
+                }
+                failed.extend(still_missing);
             }
             manager.body_fetch_in_flight.store(false, Ordering::Release);
         });

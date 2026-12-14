@@ -943,3 +943,92 @@ async fn forkchoice_rejects_a_stored_head_without_the_withdrawals_root_its_fork_
     assert_eq!(status["latestValidHash"], json!(genesis.hash()), "{status}");
     assert!(!is_canonical(&store, &block));
 }
+
+/// The same block, asked for an execution witness before any forkchoice: the witness
+/// request executes it through block validation, which must reject it too, so it records
+/// no execution that a later forkchoice could take as VALID.
+#[tokio::test]
+async fn an_execution_witness_rejects_a_stored_head_without_the_withdrawals_root() {
+    let (built_1, _, _) = blocks_1_and_2().await;
+    let mut block = built_1.payload.clone();
+    block.header.withdrawals_root = None;
+    block.body.withdrawals = None;
+    block.header.hash = Default::default();
+    let store = store_with_unexecuted_block_1(&block, false).await;
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    let ctx = default_context_with_storage(store.clone()).await;
+
+    let request =
+        ethrex_rpc::debug::execution_witness_by_hash::ExecutionWitnessByBlockHashRequest {
+            block_hash: block.hash(),
+        };
+    assert!(
+        request.handle(RpcApiContext::clone(&ctx)).await.is_err(),
+        "no witness for an invalid block"
+    );
+    assert!(
+        !store
+            .is_block_validated_async(block.header.number, block.hash(), block.header.state_root)
+            .await
+            .unwrap(),
+        "and its execution is not recorded"
+    );
+
+    let status = forkchoice_updated(&ctx, block.hash()).await;
+    assert_eq!(status["status"], "INVALID", "{status}");
+    assert_eq!(status["latestValidHash"], json!(genesis.hash()), "{status}");
+    assert!(!is_canonical(&store, &block));
+}
+
+/// A forkchoice to a side branch whose safe block is the canonical block at the branch's
+/// first height, which that branch replaces: the safe block would not be on the new
+/// chain, so the update is an invalid forkchoice state (-38002), and nothing changes.
+#[tokio::test]
+async fn a_safe_block_the_new_branch_replaces_is_an_invalid_forkchoice_state() {
+    let (built_1, _, _) = blocks_1_and_2().await;
+    let block_a = built_1.payload.clone();
+    let store = setup_store().await;
+    let blockchain = Blockchain::new(store.clone(), BlockchainOptions::default());
+    blockchain
+        .add_block(block_a.clone())
+        .expect("execute block A");
+    store
+        .forkchoice_update(vec![(1, block_a.hash())], 1, block_a.hash(), None, None)
+        .await
+        .expect("block A becomes the head");
+    let mut block_b = block_a.clone();
+    block_b.header.extra_data = Bytes::from_static(b"side");
+    block_b.header.hash = Default::default();
+    assert_ne!(block_b.hash(), block_a.hash());
+    store
+        .add_block(block_b.clone())
+        .await
+        .expect("store block B");
+
+    let ctx = default_context_with_storage(store.clone()).await;
+    let request: ethrex_rpc::utils::RpcRequest = serde_json::from_value(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "engine_forkchoiceUpdatedV3",
+        "params": [
+            {
+                "headBlockHash": format!("{:#x}", block_b.hash()),
+                "safeBlockHash": format!("{:#x}", block_a.hash()),
+                "finalizedBlockHash": format!("{:#x}", H256::zero()),
+            },
+            null,
+        ],
+    }))
+    .expect("valid FCU request");
+    let response = ethrex_rpc::engine::fork_choice::ForkChoiceUpdatedV3::call(
+        &request,
+        RpcApiContext::clone(&ctx),
+    )
+    .await;
+    assert!(
+        matches!(response, Err(ethrex_rpc::RpcErr::InvalidForkChoiceState(_))),
+        "{response:?}"
+    );
+    assert!(is_canonical(&store, &block_a));
+    assert!(!is_canonical(&store, &block_b));
+}
