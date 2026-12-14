@@ -1,9 +1,14 @@
-use crate::peer_handler::DumpError;
-use crate::snap::constants::CODE_HASH_WRITE_BUFFER_SIZE;
+use crate::peer_handler::{DumpError, PeerHandler};
+use crate::snap::{
+    async_fs,
+    constants::{BYTECODE_CHUNK_SIZE, CODE_HASH_WRITE_BUFFER_SIZE},
+    request_bytecodes,
+};
 use crate::sync::SyncError;
 use crate::utils::{dump_to_file, get_code_hashes_snapshot_file};
-use ethrex_common::H256;
-use ethrex_rlp::encode::RLPEncode;
+use ethrex_common::{H256, types::Code};
+use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
+use ethrex_storage::Store;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use tokio::task::JoinSet;
@@ -13,6 +18,8 @@ use tracing::error;
 pub struct CodeHashCollector {
     // Buffer to store code hashes
     buffer: HashSet<H256>,
+    // Deduplicate across snapshot files and subsequent healing rounds.
+    seen: HashSet<H256>,
     // Directory to store code hashes
     snapshots_dir: PathBuf,
     // Index of the current code hash file
@@ -26,6 +33,7 @@ impl CodeHashCollector {
     pub fn new(snapshots_dir: PathBuf) -> Self {
         Self {
             buffer: HashSet::new(),
+            seen: HashSet::new(),
             snapshots_dir,
             file_index: 0,
             disk_tasks: JoinSet::new(),
@@ -35,13 +43,6 @@ impl CodeHashCollector {
     /// Adds a code hash to the buffer
     pub fn add(&mut self, hash: H256) {
         self.buffer.insert(hash);
-    }
-
-    // The optimization for rocksdb database doesn't use this method
-    #[cfg(not(feature = "rocksdb"))]
-    /// Extends the buffer with a list of code hashes
-    pub fn extend(&mut self, hashes: impl IntoIterator<Item = H256>) {
-        self.buffer.extend(hashes);
     }
 
     /// Flushes the buffer to a file if the buffer is larger than [`CODE_HASH_WRITE_BUFFER_SIZE`]
@@ -55,27 +56,43 @@ impl CodeHashCollector {
         Ok(())
     }
 
-    /// Finishes the code collector and returns the final index of file
-    pub async fn finish(mut self) -> Result<(), SyncError> {
-        // Final flush if needed
-        if !self.buffer.is_empty() {
-            let buffer = std::mem::take(&mut self.buffer);
-            self.flush_buffer(buffer);
+    /// Drain known hashes. Healing can register more code after this pass.
+    pub async fn download_pending(
+        &mut self,
+        peers: &mut PeerHandler,
+        store: &Store,
+    ) -> Result<(), SyncError> {
+        while !self.disk_tasks.is_empty() {
+            self.check_previous_task().await?;
         }
-
-        // Wait for all pending writes
-        self.disk_tasks
-            .join_all()
-            .await
+        let files = async_fs::read_dir_paths(&self.snapshots_dir).await?;
+        // The last partial buffer is already in memory. Drain it before
+        // reading the spill files, keeping one network batch across files.
+        let mut pending = std::mem::take(&mut self.buffer)
             .into_iter()
-            .map(|result| {
-                result.inspect_err(|err| {
-                    error!("Failed final write for code hashes: {err:?}");
-                })
-            })
-            .collect::<Result<Vec<()>, DumpError>>()
-            .map_err(|_| SyncError::BytecodeFileError)?;
-
+            .collect::<Vec<_>>();
+        let mut paths = files.iter();
+        let mut batch = Vec::with_capacity(BYTECODE_CHUNK_SIZE);
+        loop {
+            for hash in pending {
+                if self.seen.insert(hash) {
+                    batch.push(hash);
+                    if batch.len() == BYTECODE_CHUNK_SIZE {
+                        download_batch(peers, store, &mut batch).await?;
+                    }
+                }
+            }
+            let Some(path) = paths.next() else { break };
+            let contents = async_fs::read_file(path).await?;
+            pending = RLPDecode::decode(&contents)
+                .map_err(|_| SyncError::CodeHashesSnapshotDecodeError(path.clone()))?;
+        }
+        if !batch.is_empty() {
+            download_batch(peers, store, &mut batch).await?;
+        }
+        for path in files {
+            async_fs::remove_file(&path).await?;
+        }
         Ok(())
     }
 
@@ -84,7 +101,7 @@ impl CodeHashCollector {
         let file_name = get_code_hashes_snapshot_file(&self.snapshots_dir, self.file_index);
         let encoded = buffer.into_iter().collect::<Vec<_>>().encode_to_vec();
         self.disk_tasks
-            .spawn(async move { dump_to_file(&file_name, encoded) });
+            .spawn_blocking(move || dump_to_file(&file_name, encoded));
         self.file_index += 1;
     }
 
@@ -97,4 +114,25 @@ impl CodeHashCollector {
         }
         Ok(())
     }
+}
+
+async fn download_batch(
+    peers: &mut PeerHandler,
+    store: &Store,
+    hashes: &mut Vec<H256>,
+) -> Result<(), SyncError> {
+    let bytecodes = request_bytecodes(peers, hashes)
+        .await?
+        .ok_or(SyncError::BytecodesNotFound)?;
+    store
+        .write_account_code_batch(
+            hashes
+                .drain(..)
+                .zip(bytecodes)
+                // The download worker verified each hash.
+                .map(|(hash, code)| (hash, Code::from_bytecode_unchecked(code, hash)))
+                .collect(),
+        )
+        .await?;
+    Ok(())
 }
