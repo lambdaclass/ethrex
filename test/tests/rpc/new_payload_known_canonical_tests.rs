@@ -1155,3 +1155,38 @@ async fn a_direct_branch_replay_defers_for_a_witness_request_without_waiting() {
     assert_eq!(status["status"], "VALID", "{status}");
     assert!(is_canonical(&store, &block_1));
 }
+
+/// The block-range execution-witness RPC executes blocks and writes their state too: it
+/// must refuse while a deep-reorg pass excludes holds, and work once the pass is over.
+#[tokio::test]
+async fn execution_witness_for_a_range_refuses_during_a_deep_reorg() {
+    let (built_1, _, _) = blocks_1_and_2().await;
+    let block_1 = built_1.payload.clone();
+    let store = setup_store().await;
+    let blockchain = Blockchain::new(store.clone(), BlockchainOptions::default());
+    blockchain
+        .add_block(block_1.clone())
+        .expect("execute block 1");
+    store
+        .forkchoice_update(vec![(1, block_1.hash())], 1, block_1.hash(), None, None)
+        .await
+        .expect("block 1 becomes the head");
+    let ctx = default_context_with_storage(store.clone()).await;
+    let request = ethrex_rpc::debug::execution_witness::ExecutionWitnessRequest {
+        from: ethrex_rpc::types::block_identifier::BlockIdentifier::Number(1),
+        to: None,
+    };
+
+    let exclusive = ctx.blockchain.exclude_deep_reorg_holds().await;
+    assert!(
+        request.handle(RpcApiContext::clone(&ctx)).await.is_err(),
+        "no witness while a deep reorg is swapping the layer cache"
+    );
+    drop(exclusive);
+
+    let witness = request
+        .handle(RpcApiContext::clone(&ctx))
+        .await
+        .expect("a witness once no pass is in flight");
+    assert!(witness.get("state").is_some(), "{witness}");
+}
