@@ -25,12 +25,23 @@
 //! that lock or a commit already queued past it; U4 needs a block past `newPayload`'s
 //! deep-reorg guard. Both show that `install_overlay_for_reorg`'s own claim, that a
 //! rendezvous before the swap makes it safe, does not hold.
+//!
+//! Each round of U2 and U4 forces that ordering through test-only hooks: the install's
+//! swap hook (`Store::overlay_swap_hook`) sends the message inside the swap window and
+//! waits for the worker's publish hook (`store::publish_hook`), which holds the worker's
+//! pre-swap result until it has seen the swap. Each round is classified by what the hooks
+//! saw: `Raced`, or one of the two serialized orderings a persist gate allows. Every round
+//! must keep the overlay, and a round the hooks cannot classify fails the test. On main,
+//! the hooks make the worker publish after the swap: in a run of 20 rounds each, all 20
+//! were `Raced` and lost the overlay.
 
 use super::*;
 use crate::api::tables::STATE_HISTORY;
 use ethrex_common::Bytes;
 use ethrex_common::constants::EMPTY_KECCAK_HASH;
 use ethrex_common::types::{AccountInfo, AccountUpdate, Block, BlockBody, BlockHeader, Genesis};
+use std::sync::Mutex;
+use std::sync::atomic::AtomicU8;
 use std::time::{Duration, Instant};
 
 fn account(byte: u8) -> Address {
@@ -256,6 +267,100 @@ fn overlay_installed(store: &Store) -> bool {
     store.trie_cache.read().unwrap().overlay().is_some()
 }
 
+/// How a round of U2 or U4 ordered the install's swap and the worker's handling of the
+/// message, from what the worker's test hooks saw at its snapshot and its publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Round {
+    /// The worker built its result from a snapshot taken before the swap and published it
+    /// after the swap: the ordering that loses the overlay on main.
+    Raced,
+    /// The worker built from a pre-swap snapshot and published before the swap.
+    WorkerFirst,
+    /// The worker took its snapshot after the swap.
+    InstallFirst,
+    /// The worker took no snapshot, or did not publish what it built from a pre-swap one.
+    /// It shows no ordering, so the tests fail on it.
+    Inconclusive,
+}
+
+/// The swap window is open and the worker has not reached its publication.
+const OPEN: u8 = 0;
+/// The worker reached its publication inside the window.
+const REACHED: u8 = 1;
+/// The install gave up waiting and closed the window.
+const CLOSED: u8 = 2;
+
+/// Sets up the next `install_overlay_for_reorg` on `store` to race `message` against its
+/// swap, and returns a function that, once the install and the worker are done, reports
+/// how the round went (see `Round`). Inside the swap window, the install's swap hook
+/// records the cache it is about to replace, sends `message`, and waits up to `WINDOW` for
+/// the worker to reach its publication; the worker's publish hook, if it gets there while
+/// the window is open, holds the worker's result until it sees the swap or `SWAP_WAIT`
+/// passes. That forces the racy ordering when nothing serializes the two. The timeouts
+/// only release those waits: the round is classified by whether the worker's snapshot is
+/// the pre-swap cache, and whether the swap had happened when the worker published.
+fn race_in_swap_window(store: &Store, message: PersistMessage) -> impl FnOnce() -> Round {
+    use crate::store::publish_hook::{self, Point};
+    const WINDOW: Duration = Duration::from_millis(500);
+    const SWAP_WAIT: Duration = Duration::from_secs(1);
+    let state = Arc::new(AtomicU8::new(OPEN));
+    let pre_swap: Arc<Mutex<Option<Arc<TrieLayerCache>>>> = Arc::default();
+    // `None` until the worker takes its snapshot, then whether it is the pre-swap cache.
+    let snapshot_pre_swap: Arc<Mutex<Option<bool>>> = Arc::default();
+    // `None` until the worker publishes, then whether the swap had happened by then.
+    let swapped_at_publish: Arc<Mutex<Option<bool>>> = Arc::default();
+
+    let (seen_pre_swap, seen) = (pre_swap.clone(), snapshot_pre_swap.clone());
+    publish_hook::set(&store.trie_cache, Point::Snapshot, move |_, snapshot| {
+        let pre_swap = seen_pre_swap.lock().unwrap();
+        let is_pre_swap = pre_swap
+            .as_ref()
+            .is_some_and(|pre_swap| Arc::ptr_eq(pre_swap, snapshot));
+        *seen.lock().unwrap() = Some(is_pre_swap);
+    });
+    let (worker_state, published) = (state.clone(), swapped_at_publish.clone());
+    publish_hook::set(
+        &store.trie_cache,
+        Point::Publish,
+        move |trie_cache, snapshot| {
+            let swapped = || !Arc::ptr_eq(&trie_cache.read().unwrap(), snapshot);
+            if worker_state
+                .compare_exchange(OPEN, REACHED, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                let start = Instant::now();
+                while !swapped() && start.elapsed() < SWAP_WAIT {
+                    std::thread::yield_now();
+                }
+            }
+            *published.lock().unwrap() = Some(swapped());
+        },
+    );
+    let sender = store.clone();
+    let (install_state, install_pre_swap) = (state, pre_swap);
+    store.overlay_swap_hook.set(move || {
+        *install_pre_swap.lock().unwrap() = Some(sender.trie_cache.read().unwrap().clone());
+        send(&sender, message);
+        let start = Instant::now();
+        while install_state.load(Ordering::SeqCst) == OPEN && start.elapsed() < WINDOW {
+            std::thread::yield_now();
+        }
+        let _ = install_state.compare_exchange(OPEN, CLOSED, Ordering::SeqCst, Ordering::SeqCst);
+    });
+    let trie_cache = store.trie_cache.clone();
+    move || {
+        publish_hook::clear(&trie_cache);
+        let snapshot_pre_swap = *snapshot_pre_swap.lock().unwrap();
+        let swapped_at_publish = *swapped_at_publish.lock().unwrap();
+        match (snapshot_pre_swap, swapped_at_publish) {
+            (Some(true), Some(true)) => Round::Raced,
+            (Some(true), Some(false)) => Round::WorkerFirst,
+            (Some(false), _) => Round::InstallFirst,
+            _ => Round::Inconclusive,
+        }
+    }
+}
+
 /// U4. A block arrives while a deep reorg installs its overlay. The block's layer install
 /// takes a snapshot of the cache, adds the layer and publishes the result. Once
 /// `install_overlay_for_reorg` has returned and the worker has handled every message, the
@@ -264,8 +369,7 @@ fn overlay_installed(store: &Store) -> bool {
 /// snapshot predates the swap must not publish a cache without the overlay, or reads at
 /// the pivot skip it and read the old chain from disk.
 ///
-/// The block is sent after a delay that sweeps the length of an install, so some rounds
-/// land it between the install's last rendezvous and its swap.
+/// Every round races the block against the install's swap (see `race_in_swap_window`).
 #[test]
 #[ignore = "U4: known bug, fixed by #7754 (persist gate)"]
 fn reorg_known_bugs_u4_block_layer_install_does_not_drop_a_concurrent_overlay() {
@@ -279,51 +383,33 @@ fn reorg_known_bugs_u4_block_layer_install_does_not_drop_a_concurrent_overlay() 
     )
     .unwrap();
     write_overlay_journal(&backend, H256::repeat_byte(0x09), 10);
-    let install = install_duration(&store, 11, 10);
-
-    const ROUNDS: u32 = 5_000;
+    const ROUNDS: u32 = 20;
+    let mut rounds = Vec::new();
     let mut lost = 0u32;
     for round in 0..ROUNDS {
         // Start each round from a cache without an overlay.
         store.abort_reorg().unwrap();
         assert!(!overlay_installed(&store));
-        let delay = install * (round % 100) / 80;
-        let sender = {
-            let store = store.clone();
-            // Built before the delay, so the delay alone sets when it is sent.
-            let job = block_job(u64::from(round), 2_000);
-            std::thread::spawn(move || {
-                spin_for(delay);
-                send(&store, PersistMessage::Block(job));
-            })
-        };
+        let outcome = race_in_swap_window(
+            &store,
+            PersistMessage::Block(block_job(u64::from(round), 2_000)),
+        );
         store.install_overlay_for_reorg(11, 10, |_| None).unwrap();
-        sender.join().unwrap();
         store.rendezvous_persist_worker("u4").unwrap();
+        rounds.push(outcome());
         if !overlay_installed(&store) {
             lost += 1;
         }
     }
+    assert!(
+        !rounds.contains(&Round::Inconclusive),
+        "rounds that showed neither ordering: {rounds:?}"
+    );
     assert_eq!(
         lost, 0,
-        "{lost} of {ROUNDS} overlay installs were overwritten by a concurrent block's layer \
-         install"
+        "{lost} of {ROUNDS} overlay installs were overwritten by a block whose layer install \
+         was built from a snapshot taken before the swap (rounds: {rounds:?})"
     );
-}
-
-/// How long `install_overlay_for_reorg(from, to, ..)` takes on `store`, to spread a racing
-/// message's delay over it.
-fn install_duration(store: &Store, from: u64, to: u64) -> Duration {
-    let started = Instant::now();
-    store.install_overlay_for_reorg(from, to, |_| None).unwrap();
-    started.elapsed().max(Duration::from_micros(50))
-}
-
-fn spin_for(delay: Duration) {
-    let start = Instant::now();
-    while start.elapsed() < delay {
-        std::hint::spin_loop();
-    }
 }
 
 /// U2. A deep reorg's overlay `A` is installed and the first block on it, `T`, is a layer.
@@ -334,8 +420,9 @@ fn spin_for(delay: Duration) {
 /// commit after it finds no `T` in the fresh cache and does nothing. A commit whose
 /// snapshot predates the swap must not publish its cleared cache over `B`.
 ///
-/// The commit is sent after a delay that sweeps the length of an install, so some rounds
-/// land it between the install's last rendezvous and its swap.
+/// Every round races the commit against `B`'s swap (see `race_in_swap_window`). A commit
+/// built from a snapshot that still holds `T` must have reconciled `T`, and one built after
+/// the swap must have left A's journal alone; every round must end with `B` installed.
 #[test]
 #[ignore = "U2: known bug, fixed by #7754 (persist gate)"]
 fn reorg_known_bugs_u2_forkchoice_reconciliation_does_not_drop_a_concurrent_overlay() {
@@ -352,64 +439,77 @@ fn reorg_known_bugs_u2_forkchoice_reconciliation_does_not_drop_a_concurrent_over
     let pivot_b = H256::repeat_byte(0x13);
     let t_root = H256::repeat_byte(0x0a);
 
-    write_overlay_journal(&backend, pivot_b, 20);
-    let install = install_duration(&store, 21, 20);
-
-    const ROUNDS: u32 = 5_000;
-    let mut lost = 0u32;
-    let mut reconciled = 0u32;
-    for round in 0..ROUNDS {
-        // Overlay A, and T, the first new-chain block on it, as a layer.
+    // Overlay A, and T, the first new-chain block on it, as a layer.
+    let install_a_and_t = || {
         write_overlay_journal(&backend, pivot_a, 10);
         write_overlay_journal(&backend, pivot_b, 20);
         store.install_overlay_for_reorg(11, 10, |_| None).unwrap();
-        {
-            let mut guard = store.trie_cache.write().unwrap();
-            let mut updated = (**guard).clone();
-            updated.put_batch(
-                pivot_a,
-                t_root,
-                10,
-                H256::repeat_byte(0x0a),
-                vec![(Nibbles::from_raw(&[0x01, 0x0a], false), vec![0x0a])],
-            );
-            *guard = Arc::new(updated);
-        }
-
-        let delay = install * (round % 100) / 80;
-        let committer = {
-            let store = store.clone();
-            std::thread::spawn(move || {
-                spin_for(delay);
-                send(&store, PersistMessage::Commit(t_root));
-            })
-        };
+        let mut guard = store.trie_cache.write().unwrap();
+        let mut updated = (**guard).clone();
+        updated.put_batch(
+            pivot_a,
+            t_root,
+            10,
+            H256::repeat_byte(0x0a),
+            vec![(Nibbles::from_raw(&[0x01, 0x0a], false), vec![0x0a])],
+        );
+        *guard = Arc::new(updated);
+    };
+    const ROUNDS: u32 = 20;
+    let mut rounds = Vec::new();
+    let mut failures = Vec::new();
+    for round in 0..ROUNDS {
+        install_a_and_t();
+        let outcome = race_in_swap_window(&store, PersistMessage::Commit(t_root));
         store.install_overlay_for_reorg(21, 20, |_| None).unwrap();
-        committer.join().unwrap();
         store.rendezvous_persist_worker("u2").unwrap();
-        if !overlay_installed(&store) {
-            lost += 1;
+        let outcome = outcome();
+        rounds.push(outcome);
+        // B (pivot at block 20) must be the installed overlay.
+        let overlay_to = store
+            .trie_cache
+            .read()
+            .unwrap()
+            .overlay()
+            .map(|overlay| overlay.to_block());
+        if overlay_to != Some(20) {
+            failures.push(format!(
+                "round {round} ({outcome:?}): the overlay is {overlay_to:?}, not B"
+            ));
         }
-        // A reconciliation journals T over A's entry for block 10. Commit errors are only
-        // logged, so count the rounds where it ran: if none did, nothing raced.
-        let entry = store
-            .backend
-            .begin_read()
-            .unwrap()
-            .get(STATE_HISTORY, &10u64.to_be_bytes())
-            .unwrap()
-            .map(|bytes| JournalEntry::decode(&bytes).unwrap());
-        if entry.is_none_or(|entry| entry.block_hash != H256::from_low_u64_be(10)) {
-            reconciled += 1;
+        // A commit built before the swap reconciles: it journals T at block 10 over the
+        // entry for A's block 10 this round wrote. Commit errors are only logged, so check.
+        // One built after it finds no T in B's fresh cache and leaves A's entry.
+        if outcome != Round::Inconclusive {
+            let entry = store
+                .backend
+                .begin_read()
+                .unwrap()
+                .get(STATE_HISTORY, &10u64.to_be_bytes())
+                .unwrap()
+                .map(|bytes| JournalEntry::decode(&bytes).unwrap());
+            let journaled = entry.map(|entry| entry.block_hash);
+            let expected = if outcome == Round::InstallFirst {
+                H256::from_low_u64_be(10)
+            } else {
+                H256::repeat_byte(0x0a)
+            };
+            if journaled != Some(expected) {
+                failures.push(format!(
+                    "round {round} ({outcome:?}): block 10 journals {journaled:?}, not \
+                     {expected:?}"
+                ));
+            }
         }
     }
     assert!(
-        reconciled > 0,
-        "no round's commit reconciled overlay A, so no round could race the install"
+        !rounds.contains(&Round::Inconclusive),
+        "rounds that showed neither ordering: {rounds:?}"
     );
-    assert_eq!(
-        lost, 0,
-        "{lost} of {ROUNDS} overlay installs were overwritten by a concurrent forkchoice \
-         reconciliation commit"
+    assert!(
+        failures.is_empty(),
+        "{} of {ROUNDS} rounds went wrong (rounds: {rounds:?}):\n{}",
+        failures.len(),
+        failures.join("\n")
     );
 }

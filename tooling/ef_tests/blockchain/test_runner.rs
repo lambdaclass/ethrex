@@ -361,7 +361,7 @@ pub async fn run_ef_test(
 
 /// With a flat state cache, checks after a fixture's blocks that the cache followed them
 /// and holds the store's values. A fixture with a block it expects to import must leave
-/// the cache at a block the store has (so blocks were applied to it, not skipped), and
+/// the cache at a block the store has (`run` checks each block was applied), and
 /// every account and storage slot the cache holds must equal the store's at that block.
 /// The fixture's own post-state check reads through the store, so without this a cache
 /// that was never attached, or held a stale entry no later block read, would go unseen.
@@ -480,6 +480,8 @@ async fn run(
             delivered_access_list(block_fixture.block_access_list(), &block)
         };
 
+        let cache_tip_before = flat_state_cache_tip(blockchain, options);
+
         // Attempt to add the block as the head of the chain
         let chain_result = blockchain.add_block_pipeline(block.clone(), bal);
 
@@ -517,6 +519,13 @@ async fn run(
                         block_fixture.expect_exception.clone()
                     ));
                 }
+                check_flat_state_cache_applied(
+                    test_key,
+                    index,
+                    blockchain,
+                    cache_tip_before,
+                    &block,
+                )?;
                 // Advance fork choice to the new head
                 apply_fork_choice(store, hash, hash, hash, None)
                     .await
@@ -527,6 +536,50 @@ async fn run(
 
     // Final post-state verification
     check_poststate_against_db(test_key, test, store).await;
+    Ok(())
+}
+
+/// With a flat state cache, its tip once it has applied every queued block: `None` when
+/// the run has no cache, `Some(None)` when the cache has no tip yet.
+fn flat_state_cache_tip(blockchain: &Blockchain, options: &RunOptions) -> Option<Option<H256>> {
+    options.flat_state_cache.is_some().then(|| {
+        let cache = blockchain.flat_state_cache();
+        cache.settle();
+        cache.tip()
+    })
+}
+
+/// Checks that an imported `block` that extends the flat state cache's tip (or is the
+/// first block the cache sees) was applied to it and is its tip. The cache adopts a
+/// block's parent when it attaches, so without this a cache that never applied a block
+/// would still end at a stored block. A block on another branch may run on a read-only
+/// overlay and leave the tip where it was, so only extensions are checked. The cache also
+/// drops a single block's changes past its 32 MiB queue cap; fixture blocks are far below
+/// it, and the error names it should one ever reach it.
+fn check_flat_state_cache_applied(
+    test_key: &str,
+    index: usize,
+    blockchain: &Blockchain,
+    tip_before: Option<Option<H256>>,
+    block: &CoreBlock,
+) -> Result<(), String> {
+    let Some(tip_before) = tip_before else {
+        return Ok(());
+    };
+    if tip_before.is_some_and(|tip| tip != block.header.parent_hash) {
+        return Ok(());
+    }
+    let cache = blockchain.flat_state_cache();
+    cache.settle();
+    let tip_after = cache.tip();
+    let hash = block.hash();
+    if tip_after != Some(hash) {
+        return Err(format!(
+            "{test_key}: block {index} ({hash:#x}) extends the flat state cache's tip \
+             {tip_before:?} but the cache is at {tip_after:?} after importing it, so the block \
+             was not applied to the cache (or its changes exceeded the cache's queue cap)"
+        ));
+    }
     Ok(())
 }
 
@@ -625,7 +678,7 @@ async fn run_two_pass_parallel(
 
     let mut bals: Vec<Arc<BlockAccessList>> = Vec::with_capacity(test.blocks.len());
 
-    for block_fixture in test.blocks.iter() {
+    for (index, block_fixture) in test.blocks.iter().enumerate() {
         // Skip fixtures that expect an exception — the normal run() already verified them.
         if block_fixture.expect_exception.is_some() {
             return Ok(());
@@ -634,9 +687,11 @@ async fn run_two_pass_parallel(
         let block: CoreBlock = block_fixture.block().unwrap().clone().into();
         let hash = block.hash();
 
+        let tip_before = flat_state_cache_tip(&blockchain1, options);
         let produced_bal = blockchain1
-            .add_block_pipeline_bal(block, None)
+            .add_block_pipeline_bal(block.clone(), None)
             .map_err(|e| format!("Two-pass pass-1 failed for test {test_key}: {e:?}"))?;
+        check_flat_state_cache_applied(test_key, index, &blockchain1, tip_before, &block)?;
 
         apply_fork_choice(&store1, hash, hash, hash, None)
             .await
@@ -655,13 +710,15 @@ async fn run_two_pass_parallel(
     let store2 = build_store_for_test(test).await;
     let blockchain2 = fixture_blockchain(store2.clone(), options);
 
-    for (block_fixture, bal) in test.blocks.iter().zip(bals.iter()) {
+    for (index, (block_fixture, bal)) in test.blocks.iter().zip(bals.iter()).enumerate() {
         let block: CoreBlock = block_fixture.block().unwrap().clone().into();
         let hash = block.hash();
 
+        let tip_before = flat_state_cache_tip(&blockchain2, options);
         blockchain2
-            .add_block_pipeline(block, Some(Arc::clone(bal)))
+            .add_block_pipeline(block.clone(), Some(Arc::clone(bal)))
             .map_err(|e| format!("Two-pass pass-2 (parallel) failed for test {test_key}: {e:?}"))?;
+        check_flat_state_cache_applied(test_key, index, &blockchain2, tip_before, &block)?;
 
         apply_fork_choice(&store2, hash, hash, hash, None)
             .await
@@ -672,6 +729,9 @@ async fn run_two_pass_parallel(
 
     // Verify post-state matches expected
     check_poststate_against_db(test_key, test, &store2).await;
+    if options.flat_state_cache.is_some() {
+        check_flat_state_cache(test_key, test, &blockchain2, &store2)?;
+    }
     Ok(())
 }
 

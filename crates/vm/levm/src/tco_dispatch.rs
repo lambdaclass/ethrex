@@ -4981,6 +4981,8 @@ impl VM<'_> {
     /// Tail-call threaded fast dispatch loop for non-traced, non-validating, non-debug
     /// Shanghai+ execution.
     pub(crate) fn run_dispatch_tco(&mut self) -> Result<ContextResult, VMError> {
+        #[cfg(test)]
+        test_probe::record(|p| p.runs += 1);
         let mut error = OnceCell::<VMError>::new();
         let opcode_table = self.opcode_table;
         let cancel_mode = if self.cancel_check.is_some() {
@@ -5038,6 +5040,8 @@ impl VM<'_> {
             }
             let chain_guard = TcoChainCleanupGuard(self);
             let vm_ptr: *mut VM<'_> = chain_guard.0;
+            #[cfg(test)]
+            test_probe::record(|p| p.chains += 1);
             let exit = unsafe {
                 let frame_ptr = addr_of_mut!((*vm_ptr).current_call_frame);
                 init_calldata_cache(
@@ -5095,6 +5099,10 @@ impl VM<'_> {
                             .dispatch_buf()
                             .get_unchecked(pc_of_op)
                     };
+                    #[cfg(test)]
+                    test_probe::record(|p| {
+                        p.slow_ops[usize::from(raw_op >> 6)] |= 1 << (raw_op & 63)
+                    });
                     opcode_table[usize::from(raw_op)].call(self, &mut error)
                 }
             };
@@ -5115,6 +5123,41 @@ impl VM<'_> {
             let mut result = result;
             self.handle_return(&mut result)?;
         }
+    }
+}
+
+/// Test-only counters of what `run_dispatch_tco` did on this thread, so tests that go
+/// through `VM::execute` can prove the tail-call interpreter ran rather than infer it.
+#[cfg(test)]
+pub(crate) mod test_probe {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct TcoProbe {
+        /// Calls to `run_dispatch_tco`.
+        pub runs: u64,
+        /// Handler chains it entered: one per entry, plus one per re-entry after a slow op,
+        /// a frame transition or a callback hands control back to the driver loop.
+        pub chains: u64,
+        /// Bit set of the opcodes a TCO handler handed to the opcode table (a slow op).
+        pub slow_ops: [u64; 4],
+    }
+
+    thread_local! {
+        static PROBE: Cell<TcoProbe> = Cell::new(TcoProbe::default());
+    }
+
+    pub(crate) fn record(f: impl FnOnce(&mut TcoProbe)) {
+        PROBE.with(|cell| {
+            let mut p = cell.get();
+            f(&mut p);
+            cell.set(p);
+        });
+    }
+
+    /// Returns the counters and resets them.
+    pub(crate) fn take() -> TcoProbe {
+        PROBE.with(|cell| cell.replace(TcoProbe::default()))
     }
 }
 

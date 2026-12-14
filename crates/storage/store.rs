@@ -2656,6 +2656,106 @@ type StashedAcceptedBlocks = Arc<
 
 const MAX_STASHED_TRACKED: usize = 16_384;
 
+/// Test-only hooks the persist worker runs on a message that rebuilds the layer cache (a
+/// block's layer install or a commit): at `Snapshot`, right after it takes its snapshot
+/// `trie` of the cache, and at `Publish`, right before it publishes what it built from it.
+/// Keyed by the address of the store's `trie_cache` so parallel tests do not see each
+/// other's hooks. Race tests use them to observe and order the worker against a swap.
+#[cfg(test)]
+pub(crate) mod publish_hook {
+    use super::{Arc, RwLock, TrieLayerCache};
+    use std::collections::HashMap;
+    use std::sync::{Mutex, PoisonError};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    pub(crate) enum Point {
+        Snapshot,
+        Publish,
+    }
+
+    type Hook = Box<dyn FnOnce(&RwLock<Arc<TrieLayerCache>>, &Arc<TrieLayerCache>) + Send>;
+
+    static HOOKS: Mutex<Option<HashMap<(usize, Point), Hook>>> = Mutex::new(None);
+
+    fn key(trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>, point: Point) -> (usize, Point) {
+        (Arc::as_ptr(trie_cache) as usize, point)
+    }
+
+    /// Runs `hook` the next time the worker of the store owning `trie_cache` gets to `point`.
+    pub(crate) fn set(
+        trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>,
+        point: Point,
+        hook: impl FnOnce(&RwLock<Arc<TrieLayerCache>>, &Arc<TrieLayerCache>) + Send + 'static,
+    ) {
+        HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(HashMap::new)
+            .insert(key(trie_cache, point), Box::new(hook));
+    }
+
+    /// Drops the hooks of the store owning `trie_cache` that did not run.
+    pub(crate) fn clear(trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>) {
+        if let Some(hooks) = HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            hooks.remove(&key(trie_cache, Point::Snapshot));
+            hooks.remove(&key(trie_cache, Point::Publish));
+        }
+    }
+
+    pub(super) fn run(
+        point: Point,
+        trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>,
+        trie: &Arc<TrieLayerCache>,
+    ) {
+        let hook = HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            .and_then(|hooks| hooks.remove(&key(trie_cache, point)));
+        if let Some(hook) = hook {
+            hook(trie_cache, trie);
+        }
+    }
+}
+
+/// See `Store::overlay_swap_hook`.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct OverlaySwapHook(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+#[cfg(test)]
+impl OverlaySwapHook {
+    /// Runs `hook` in the next `install_overlay_for_reorg`'s swap window.
+    pub(crate) fn set(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    fn run(&self) {
+        let hook = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for OverlaySwapHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OverlaySwapHook")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     /// Path to the database directory.
@@ -2721,6 +2821,11 @@ pub struct Store {
     /// deletion in `commit_to_disk_with_fkv_trust` so `deep_reorg_marker_active` never diverges
     /// from durable disk state. Only acquired on deep-reorg marker transitions.
     deep_reorg_marker_lock: Arc<Mutex<()>>,
+    /// Test-only hook that `install_overlay_for_reorg` takes and runs between its last
+    /// persist-worker rendezvous and its layer-cache swap, so race tests can put a message
+    /// in exactly that window and hold it open.
+    #[cfg(test)]
+    overlay_swap_hook: Arc<OverlaySwapHook>,
     /// Seqlock-style generation counter for flat-KV table clears/invalidations: even while
     /// quiescent, odd while a clear or deep-reorg invalidation is in flight. Snapshot binders
     /// and live flat reads check this counter across reads so no reader ever trusts stale
@@ -6471,6 +6576,8 @@ impl Store {
                 has_deep_reorg_marker,
             )),
             deep_reorg_marker_lock: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            overlay_swap_hook: Arc::default(),
             fkv_table_gen: Arc::new(AtomicU64::new(0)),
             fkv_rebuild_required: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             has_invalid_chains: Arc::new(std::sync::atomic::AtomicBool::new(
@@ -6672,6 +6779,12 @@ impl Store {
                         Ok(guard) => {
                             let trie = guard.clone();
                             drop(guard);
+                            #[cfg(test)]
+                            publish_hook::run(
+                                publish_hook::Point::Snapshot,
+                                &persist_trie_cache,
+                                &trie,
+                            );
                             // Forkchoice-driven flush is the live (non-batch) path, so
                             // journaling is enabled: pass `is_batch = false`.
                             let _ = commit_to_disk_with_fkv_trust(
@@ -11701,6 +11814,8 @@ impl Store {
         // Rendezvous a second time after scanning STATE_HISTORY so any block enqueued during
         // the journal scan drains before swapping `trie_cache`.
         self.rendezvous_persist_worker("install_overlay_for_reorg")?;
+        #[cfg(test)]
+        self.overlay_swap_hook.run();
 
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
         *guard = Arc::new(fresh);
@@ -15947,6 +16062,8 @@ fn apply_trie_phase1(
             .read()
             .map_err(|_| StoreError::LockError)?
             .clone();
+        #[cfg(test)]
+        publish_hook::run(publish_hook::Point::Snapshot, trie_cache, &trie);
         let mut trie_mut = (*trie).clone();
         // If `child_state_root` is currently occupied by a detached orphan layer while the
         // incoming `parent_state_root` reaches the current disk root or active overlay, evict
@@ -15975,6 +16092,8 @@ fn apply_trie_phase1(
             storage_updates,
             wiped_storages,
         );
+        #[cfg(test)]
+        publish_hook::run(publish_hook::Point::Publish, trie_cache, &trie);
         *trie_cache.write().map_err(|_| StoreError::LockError)? = Arc::new(trie_mut);
         let needs_durable_clear = if let Ok(mut stashed) = stashed_accepted_blocks.write() {
             let (set, order, overflowed) = &mut *stashed;
@@ -16921,6 +17040,8 @@ fn commit_to_disk_with_fkv_trust(
     // SAFETY: `install_overlay_for_reorg` rendezvous-pings this worker before
     // swapping `trie_cache`, so no concurrent RCU can race the write-back here.
     // See the Ping comment in `install_overlay_for_reorg`.
+    #[cfg(test)]
+    publish_hook::run(publish_hook::Point::Publish, trie_cache, trie);
     *trie_cache.write().map_err(|_| StoreError::LockError)? = Arc::new(trie_mut);
     let committed_disk_root = last_account_root_row.and_then(|row| {
         if row.is_some_and(|bytes| bytes.len() > MAX_TRIE_NODE_RLP_BYTES) {
