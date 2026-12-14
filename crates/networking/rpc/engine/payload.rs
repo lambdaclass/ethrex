@@ -6283,10 +6283,11 @@ mod tests {
         /// the `engine_newPayload` fast path does. The test keeps a handle on the slot, so
         /// the budget is free again after the request exactly when the permit was taken.
         took_permit: bool,
-        /// Whether the single-pass streaming parser ran: it parsed the request
-        /// (`single_pass_hits`) or rejected it and handed it to the raw retry
-        /// (`fallback_retries`). Only a single V3/V4 request reaches it.
-        streamed: bool,
+        /// How often the single-pass streaming parser parsed the request
+        /// (`single_pass_hits`) and how often it rejected it and handed it to the raw
+        /// retry (`fallback_retries`). Only a single V3/V4 request reaches it.
+        single_pass_hits: u64,
+        fallback_retries: u64,
     }
 
     /// The Auth-RPC answer to `body` on a fresh store for `store`, holding `canonical` (stored
@@ -6332,13 +6333,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let streamed = counters
+        let single_pass_hits = counters
             .single_pass_hits
-            .load(std::sync::atomic::Ordering::Relaxed)
-            + counters
-                .fallback_retries
-                .load(std::sync::atomic::Ordering::Relaxed)
-            > 0;
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let fallback_retries = counters
+            .fallback_retries
+            .load(std::sync::atomic::Ordering::Relaxed);
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -6349,7 +6349,8 @@ mod tests {
             response: serde_json::from_slice(&bytes).unwrap(),
             bad_blocks: bad_blocks.iter().map(Block::hash).collect(),
             took_permit,
-            streamed,
+            single_pass_hits,
+            fallback_retries,
         }
     }
 
@@ -6372,17 +6373,27 @@ mod tests {
         case: &str,
         params: Vec<Value>,
     ) -> (Value, Vec<H256>) {
-        fast_slow_parity_with(method, store, &[], case, params).await
+        fast_slow_parity_with(method, store, &[], case, params, false).await
+    }
+
+    /// [`fast_slow_parity`] for parameters the streaming parser must reject as malformed,
+    /// so a V3 or V4 single is answered by the raw retry.
+    async fn fast_slow_parity_retried(version: Version, case: &str, params: Vec<Value>) -> Value {
+        fast_slow_parity_with(version, version.genesis(), &[], case, params, true)
+            .await
+            .0
     }
 
     /// [`fast_slow_parity_on`] on stores that hold `canonical` as the canonical chain,
-    /// stored without being executed.
+    /// stored without being executed. With `retried`, the streaming parser must reject a
+    /// V3 or V4 single and hand it to the raw retry.
     async fn fast_slow_parity_with(
         method: Version,
         store: GenesisFork,
         canonical: &[Block],
         case: &str,
         params: Vec<Value>,
+        retried: bool,
     ) -> (Value, Vec<H256>) {
         let single = serde_json::json!({
             "jsonrpc": "2.0",
@@ -6402,15 +6413,28 @@ mod tests {
             !slow.took_permit,
             "{method:?} on a {store:?} store, {case}: the batch took the fast path"
         );
-        // V3 and V4 singles go through the streaming parser, which parses them or hands
-        // them to the raw retry; V5 has no streaming parser. A batch never streams.
-        assert_eq!(
-            fast.streamed,
-            !matches!(method, Version::V5),
-            "{method:?} on a {store:?} store, {case}: the streaming parser did not run as expected"
-        );
+        // A V3 or V4 single goes through the streaming parser. Parameters the caller says
+        // are malformed must go to the raw retry; well-formed ones, which get a payload
+        // status, must be parsed in one pass; an error the handler raises after parsing
+        // may come from either. V5 has no streaming parser, and a batch never streams.
+        let paths = (fast.single_pass_hits, fast.fallback_retries);
+        let expected: &[(u64, u64)] = if matches!(method, Version::V5) {
+            &[(0, 0)]
+        } else if retried {
+            &[(0, 1)]
+        } else if fast.response.get("result").is_some() {
+            &[(1, 0)]
+        } else {
+            &[(1, 0), (0, 1)]
+        };
         assert!(
-            !slow.streamed,
+            expected.contains(&paths),
+            "{method:?} on a {store:?} store, {case}: (single-pass hits, raw retries) = {paths:?}, expected one of {expected:?}: {}",
+            fast.response
+        );
+        assert_eq!(
+            (slow.single_pass_hits, slow.fallback_retries),
+            (0, 0),
             "{method:?} on a {store:?} store, {case}: the batch went through the streaming parser"
         );
         assert_eq!(
@@ -6441,7 +6465,7 @@ mod tests {
                 fast_slow_parity(version, "valid", version.params(object.clone(), &requests)).await;
             assert_executed(&response, &block);
 
-            let response = fast_slow_parity(
+            let response = fast_slow_parity_retried(
                 version,
                 "positional payload",
                 version.params(positional(&payload), &requests),
@@ -6485,12 +6509,12 @@ mod tests {
 
             let mut too_few = version.params(object.clone(), &requests);
             too_few.pop();
-            let response = fast_slow_parity(version, "one param too few", too_few).await;
+            let response = fast_slow_parity_retried(version, "one param too few", too_few).await;
             assert_eq!(response["error"]["code"], -32602, "{version:?}: {response}");
 
             let mut too_many = version.params(object.clone(), &requests);
             too_many.push(Value::Null);
-            let response = fast_slow_parity(version, "one param too many", too_many).await;
+            let response = fast_slow_parity_retried(version, "one param too many", too_many).await;
             assert_eq!(response["error"]["code"], -32602, "{version:?}: {response}");
         }
     }
@@ -6758,9 +6782,9 @@ mod tests {
             .to_owned()
     }
 
-    /// `response` is VALID with `block` as the latest valid hash: the block passed every
-    /// check and executed. Unlike [`assert_executed`] this does not allow an execution
-    /// failure, which only an Amsterdam block in a build without `rayon` has.
+    /// `response` is VALID with `block` as the latest valid hash. Unlike
+    /// [`assert_executed`] this does not allow an execution failure, which only an
+    /// Amsterdam block in a build without `rayon` has.
     fn assert_valid(response: &Value, block: &Block) {
         assert_eq!(response["result"]["status"], "VALID", "{response}");
         assert_eq!(
@@ -6949,7 +6973,8 @@ mod tests {
             // The same lookup finding the header. The block and its parent are canonical
             // but were never executed here, so the parent's state is missing: a node that
             // finds the header answers VALID, as for a block below a snap-sync pivot,
-            // while one that misses it can only store the block and answer SYNCING. A fast
+            // while one that misses it can only store the block and, the block's parent
+            // not being the head, answer ACCEPTED. A fast
             // path that dropped or misdirected its lookup would disagree.
             let (parent, known, known_requests) =
                 fork_block_on_a_child(version.genesis(), pooled_count).await;
@@ -6960,6 +6985,7 @@ mod tests {
                 &[parent, known.clone()],
                 "a block with a header lookup that finds it",
                 version.params(known_object, &known_requests),
+                false,
             )
             .await;
             assert_valid(&response, &known);
@@ -7098,7 +7124,8 @@ mod tests {
             let mut params = version.params(object, &requests);
             params[1] = Value::Null;
             let response =
-                fast_slow_parity(version, "non-hex transaction and null hashes", params).await;
+                fast_slow_parity_retried(version, "non-hex transaction and null hashes", params)
+                    .await;
             assert_eq!(response["error"]["code"], -32602, "{version:?}: {response}");
             assert!(
                 response["error"]["message"]
