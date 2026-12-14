@@ -12,6 +12,7 @@ use crate::rlpx::snap::{
 };
 use ethrex_common::{
     H256,
+    constants::EMPTY_TRIE_HASH,
     types::{AccountState, AccountStateSlimCodec},
 };
 
@@ -175,58 +176,69 @@ pub async fn process_storage_ranges_request_bounded(
                 proof,
             });
         }
+        // Without the state of the root, or of any requested account, the reply is empty
+        // (snap/1).
+        let empty_reply = || StorageRanges {
+            id: request.id,
+            slots: vec![],
+            proof: vec![],
+        };
         let trie_ctx = match store.open_snap_range_read_context(request.root_hash) {
             Ok(ctx) => ctx,
-            // Per the Snap/1 specification, reply with an empty storage range and empty
-            // proof when the requested state root is unavailable locally.
-            Err(StoreError::StateUnavailable(_)) => {
-                return Ok(StorageRanges {
-                    id: request.id,
-                    slots: vec![],
-                    proof: vec![],
-                });
-            }
+            Err(StoreError::StateUnavailable(_)) => return Ok(empty_reply()),
             Err(err) => return Err(err.into()),
         };
+        let state_trie = trie_ctx.open_state_trie()?;
 
-        // Per snap/1, non-default `starting_hash` or `limit_hash` bounds apply to a single
-        // partial-account request: when either bound is set, serve at most one account so a
-        // peer cannot repeat an account hash with a non-zero `starting_hash` past all slots
-        // and force `MAX_SERVE_LOOKUPS` proofs.
-        let is_partial_range =
-            !request.starting_hash.is_zero() || request.limit_hash != H256([0xff; 32]);
-        let max_accounts = if is_partial_range {
-            1
+        // `startingHash` and `limitHash` bound the range of a single-account request only
+        // (snap/1): with several accounts, each storage is served from its first slot.
+        let (origin, limit) = if request.account_hashes.len() == 1 {
+            (request.starting_hash, request.limit_hash)
         } else {
-            MAX_SERVE_LOOKUPS
+            (H256::zero(), H256::repeat_byte(0xff))
         };
 
         // Cap the number of accounts probed per request (`MAX_SERVE_LOOKUPS`): each opens a
         // storage trie, and an all-miss `account_hashes` list returns nothing, so the byte
         // budget alone wouldn't bound the walk. Partial responses are protocol-legal.
-        for hashed_address in request.account_hashes.into_iter().take(max_accounts) {
+        let mut accounts = request.account_hashes.iter().take(MAX_SERVE_LOOKUPS);
+        // The i-th slot list answers the i-th requested account, so the reply never skips an
+        // account. An account without storage has an empty list while no slot is served yet
+        // (an empty reply would say the state is missing), and ends the reply after one.
+        for hashed_address in accounts.by_ref() {
             if cancel.is_cancelled() {
                 return Err(SnapError::Cancelled);
             }
+            let Some(account) = state_trie.get(hashed_address.as_bytes())? else {
+                return Ok(empty_reply());
+            };
+            if AccountState::decode(&account)?.storage_root == *EMPTY_TRIE_HASH {
+                if bytes_used > 0 {
+                    break;
+                }
+                slots.push(vec![]);
+                continue;
+            }
+            let Some(storage_iter) = trie_ctx.iter_storage_from(*hashed_address, origin)? else {
+                return Ok(empty_reply());
+            };
+            let mut storage_iter = storage_iter.peekable();
             let mut account_slots = vec![];
             let mut res_capped = false;
 
-            if let Some(storage_iter) =
-                trie_ctx.iter_storage_from(hashed_address, request.starting_hash)?
-            {
-                for (hash, data) in storage_iter {
-                    if cancel.is_cancelled() {
-                        return Err(SnapError::Cancelled);
-                    }
-                    debug_assert!(hash >= request.starting_hash);
-                    bytes_used += 64_u64; // slot size
-                    account_slots.push(StorageSlot { hash, data });
-                    if hash >= request.limit_hash || bytes_used >= byte_budget {
-                        if bytes_used >= byte_budget {
-                            res_capped = true;
-                        }
-                        break;
-                    }
+            while let Some((hash, data)) = storage_iter.next() {
+                if cancel.is_cancelled() {
+                    return Err(SnapError::Cancelled);
+                }
+                debug_assert!(hash >= origin);
+                bytes_used += 64_u64; // slot size
+                account_slots.push(StorageSlot { hash, data });
+                // The byte budget and the limit hash end the range; it is cut, and needs a
+                // proof, only if a slot follows. The first slot at or past the limit is
+                // included.
+                if bytes_used >= byte_budget || hash >= limit {
+                    res_capped = storage_iter.peek().is_some();
+                    break;
                 }
             }
 
@@ -234,32 +246,43 @@ pub async fn process_storage_ranges_request_bounded(
                 return Err(SnapError::Cancelled);
             }
 
-            // Generate proofs only if the response doesn't contain the full storage range for the account
-            // (non-default starting/limit hash or capped due to byte limit) and charge proof bytes
-            // against `bytes_used`.
-            if is_partial_range || (res_capped && !account_slots.is_empty()) {
-                let account_proof = proof_to_encodable(
+            // A range that does not hold the account's whole storage (it starts past the
+            // first slot, or stops before the last one) is proven at both edges. The proof
+            // only covers this account, so it ends the reply.
+            if !origin.is_zero() || res_capped {
+                proof = proof_to_encodable(
                     trie_ctx
                         .get_storage_range_proof(
-                            hashed_address,
-                            request.starting_hash,
+                            *hashed_address,
+                            origin,
                             account_slots.last().map(|acc| acc.hash),
                         )?
                         .unwrap_or_default(),
                 );
-                let proof_bytes: u64 = account_proof.iter().map(|node| node.length() as u64).sum();
-                bytes_used = bytes_used.saturating_add(proof_bytes);
-                proof.extend(account_proof);
-            }
-
-            // Absent accounts / empty ranges return no slots and aren't included; the
-            // lookup-count cap (not a byte charge) bounds an all-miss `account_hashes` walk.
-            if !account_slots.is_empty() {
-                slots.push(account_slots);
-            }
-
-            if is_partial_range || bytes_used >= byte_budget {
+                if !account_slots.is_empty() {
+                    slots.push(account_slots);
+                }
                 break;
+            }
+
+            // A storage root other than the empty trie's with no slot read: the list would
+            // claim the account has no storage.
+            if account_slots.is_empty() {
+                break;
+            }
+            slots.push(account_slots);
+            if bytes_used >= byte_budget {
+                break;
+            }
+        }
+
+        // Every requested account must be in the state, also past where the reply stops.
+        for hashed_address in accounts {
+            if cancel.is_cancelled() {
+                return Err(SnapError::Cancelled);
+            }
+            if state_trie.get(hashed_address.as_bytes())?.is_none() {
+                return Ok(empty_reply());
             }
         }
         Ok(StorageRanges {
@@ -873,7 +896,8 @@ mod tests {
         let hashed_slot = H256(keccak_hash(slot_key.to_big_endian()));
         assert_eq!(stor_res.slots[0][0].hash, hashed_slot);
         assert_eq!(stor_res.slots[0][0].data, slot_val);
-        assert!(!stor_res.proof.is_empty());
+        // The budget runs out on the only slot: the whole storage, served without proof.
+        assert!(stor_res.proof.is_empty());
 
         // 3. GetByteCodes (hit + genuine miss)
         let code_res = process_byte_codes_request_bounded(
@@ -918,15 +942,6 @@ mod tests {
                 store
                     .get_account_range_proof(root1, H256::zero(), Some(hashed_addr))
                     .expect("account proof")
-            )
-        );
-        assert_eq!(
-            stor_res.proof,
-            proof_to_encodable(
-                store
-                    .get_storage_range_proof(root1, hashed_addr, H256::zero(), Some(hashed_slot))
-                    .expect("storage proof")
-                    .expect("storage account")
             )
         );
         let mut expected_nodes = store
@@ -1103,7 +1118,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn storage_ranges_partial_bounds_serve_at_most_one_account_and_charge_proof_bytes() {
+    async fn storage_ranges_prove_at_most_one_account() {
         let mut store = Store::new("store.db", EngineType::InMemory).expect("store");
         let addr = Address::from_low_u64_be(0x5555);
         let mut storage = BTreeMap::new();
@@ -1136,8 +1151,7 @@ mod tests {
         let limiter = SnapServingLimiter::new(1);
         let cancel = CancellationToken::new();
 
-        // 1,024 duplicate account hashes with non-zero starting_hash past all slots must
-        // process at most 1 account (single proof, not 1,024x proof amplification).
+        // A starting_hash past all slots of a single account is proven once.
         let past_all_slots = H256([0xff; 32]);
         let expected_single_proof = proof_to_encodable(
             store
@@ -1151,7 +1165,7 @@ mod tests {
             GetStorageRanges {
                 id: 1,
                 root_hash: root,
-                account_hashes: vec![hashed_addr; 1024],
+                account_hashes: vec![hashed_addr],
                 starting_hash: past_all_slots,
                 limit_hash: H256([0xff; 32]),
                 response_bytes: 1024 * 1024,
@@ -1165,12 +1179,35 @@ mod tests {
         assert!(res.slots.is_empty());
         assert_eq!(res.proof, expected_single_proof);
 
-        // Non-zero starting_hash before slots also stops after the first account.
+        // The bounds apply to a single-account request only: with 1,024 duplicate account
+        // hashes and a starting_hash past all slots, the reply holds whole storages up to its
+        // byte budget, 512 lists of 16 slots of 64 bytes, and no proof (not 1,024 of them).
+        let res = process_storage_ranges_request_bounded(
+            GetStorageRanges {
+                id: 5,
+                root_hash: root,
+                account_hashes: vec![hashed_addr; 1024],
+                starting_hash: past_all_slots,
+                limit_hash: H256([0xff; 32]),
+                response_bytes: 1024 * 1024,
+            },
+            store.clone(),
+            &limiter,
+            &cancel,
+        )
+        .await
+        .expect("storage ranges");
+        assert_eq!(MAX_RESPONSE_BYTES, 512 * 16 * 64);
+        assert_eq!(res.slots.len(), 512);
+        assert!(res.slots.iter().all(|slots| slots.len() == 16));
+        assert!(res.proof.is_empty());
+
+        // A non-zero starting_hash before the slots of a single account is proven once.
         let res = process_storage_ranges_request_bounded(
             GetStorageRanges {
                 id: 2,
                 root_hash: root,
-                account_hashes: vec![hashed_addr; 1024],
+                account_hashes: vec![hashed_addr],
                 starting_hash: H256::from_low_u64_be(1),
                 limit_hash: H256([0xff; 32]),
                 response_bytes: 1024 * 1024,
@@ -1195,8 +1232,8 @@ mod tests {
         );
         assert_eq!(res.proof, expected_proof);
 
-        // Non-max limit_hash (specifically targeting the smallest hashed slot) also stops
-        // after the first account and returns a non-empty slot range + proof.
+        // A non-max limit_hash (specifically targeting the smallest hashed slot) of a single
+        // account returns a non-empty slot range + proof.
         let min_slot_hash = (1..=16u64)
             .map(|i| H256(keccak_hash(U256::from(i).to_big_endian())))
             .min()
@@ -1205,7 +1242,7 @@ mod tests {
             GetStorageRanges {
                 id: 3,
                 root_hash: root,
-                account_hashes: vec![hashed_addr; 1024],
+                account_hashes: vec![hashed_addr],
                 starting_hash: H256::zero(),
                 limit_hash: min_slot_hash,
                 response_bytes: 1024 * 1024,
@@ -1221,9 +1258,8 @@ mod tests {
         assert_eq!(res.slots[0][0].hash, min_slot_hash);
         assert!(!res.proof.is_empty());
 
-        // Proof-byte charging: with two accounts and a response budget that leaves room for
-        // slots but is exhausted once the capped first account's proof bytes are charged,
-        // the second account must not be served.
+        // With two accounts and a response budget that cuts the first account's range, the
+        // proof of that range ends the reply: the second account must not be served.
         let res = process_storage_ranges_request_bounded(
             GetStorageRanges {
                 id: 4,
@@ -1242,5 +1278,373 @@ mod tests {
         assert_eq!(res.slots.len(), 1);
         assert_eq!(res.slots[0].len(), 1);
         assert!(!res.proof.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod storage_ranges_tests {
+    use super::*;
+    use crate::snap::encodable_to_proof;
+    use ethrex_common::types::{Genesis, GenesisAccount};
+    use ethrex_common::{Address, U256};
+    use ethrex_crypto::keccak::keccak_hash;
+    use ethrex_storage::EngineType;
+    use ethrex_trie::verify_range;
+
+    /// A genesis state with accounts holding 3, 4 and 2 storage slots, an account without
+    /// storage, and the hash of an account that does not exist.
+    struct State {
+        store: Store,
+        root: H256,
+        three_slots: H256,
+        four_slots: H256,
+        two_slots: H256,
+        no_storage: H256,
+        missing: H256,
+    }
+
+    async fn state() -> State {
+        state_in(Store::new("memory", EngineType::InMemory).expect("store")).await
+    }
+
+    async fn state_in(mut store: Store) -> State {
+        let account = |slots: u64| GenesisAccount {
+            code: Bytes::new(),
+            storage: (1..=slots)
+                .map(|key| (U256::from(key), U256::from(key * 100)))
+                .collect(),
+            balance: U256::one(),
+            nonce: 0,
+        };
+        let addresses = [1, 2, 3, 4].map(|n| Address::from_low_u64_be(0x1000 + n));
+        let genesis = Genesis {
+            alloc: [
+                (addresses[0], account(3)),
+                (addresses[1], account(4)),
+                (addresses[2], account(2)),
+                (addresses[3], account(0)),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        store.add_initial_state(genesis).await.expect("genesis");
+        let root = store
+            .get_block_header(0)
+            .expect("header")
+            .expect("genesis")
+            .state_root;
+        let hash = |address: Address| H256(keccak_hash(address.as_bytes()));
+        State {
+            store,
+            root,
+            three_slots: hash(addresses[0]),
+            four_slots: hash(addresses[1]),
+            two_slots: hash(addresses[2]),
+            no_storage: hash(addresses[3]),
+            missing: H256::repeat_byte(0x77),
+        }
+    }
+
+    impl State {
+        async fn storage_ranges(
+            &self,
+            account_hashes: Vec<H256>,
+            starting_hash: H256,
+            limit_hash: H256,
+            response_bytes: u64,
+        ) -> StorageRanges {
+            self.storage_ranges_at(
+                self.root,
+                account_hashes,
+                starting_hash,
+                limit_hash,
+                response_bytes,
+            )
+            .await
+        }
+
+        async fn storage_ranges_at(
+            &self,
+            root_hash: H256,
+            account_hashes: Vec<H256>,
+            starting_hash: H256,
+            limit_hash: H256,
+            response_bytes: u64,
+        ) -> StorageRanges {
+            process_storage_ranges_request(
+                GetStorageRanges {
+                    id: 1,
+                    root_hash,
+                    account_hashes,
+                    starting_hash,
+                    limit_hash,
+                    response_bytes,
+                },
+                self.store.clone(),
+            )
+            .await
+            .expect("storage ranges")
+        }
+
+        /// The account's storage root and all its slots, in trie order.
+        fn storage(&self, account: H256) -> (H256, Vec<(H256, U256)>) {
+            let (_, state) = self
+                .store
+                .iter_accounts(self.root)
+                .expect("accounts")
+                .find(|(hash, _)| *hash == account)
+                .expect("account");
+            let slots = self
+                .store
+                .iter_storage(self.root, account)
+                .expect("storage")
+                .expect("account")
+                .collect();
+            (state.storage_root, slots)
+        }
+    }
+
+    fn served(slots: &[StorageSlot]) -> Vec<(H256, U256)> {
+        slots.iter().map(|slot| (slot.hash, slot.data)).collect()
+    }
+
+    /// Verifies `slots`, served from `origin`, against `storage_root` with `proof`; returns
+    /// whether the trie holds more slots past them.
+    fn verify(storage_root: H256, origin: H256, slots: &[StorageSlot], proof: &[Bytes]) -> bool {
+        let keys: Vec<H256> = slots.iter().map(|slot| slot.hash).collect();
+        let values: Vec<Vec<u8>> = slots.iter().map(|slot| slot.data.encode_to_vec()).collect();
+        verify_range(
+            storage_root,
+            &origin,
+            &keys,
+            &values,
+            &encodable_to_proof(proof),
+        )
+        .expect("the served range verifies")
+    }
+
+    /// With several accounts, `startingHash` and `limitHash` are ignored: every storage is
+    /// served whole, with no proof.
+    #[tokio::test]
+    async fn several_accounts_are_served_whole_whatever_the_starting_hash() {
+        let state = state().await;
+        let (_, three) = state.storage(state.three_slots);
+        let (_, four) = state.storage(state.four_slots);
+        let response = state
+            .storage_ranges(
+                vec![state.three_slots, state.four_slots],
+                H256::repeat_byte(0x80),
+                H256::repeat_byte(0x90),
+                1 << 20,
+            )
+            .await;
+        assert_eq!(response.slots.len(), 2);
+        assert_eq!(served(&response.slots[0]), three);
+        assert_eq!(served(&response.slots[1]), four);
+        assert!(response.proof.is_empty());
+    }
+
+    /// A requested account missing from the state empties the reply, wherever it is: after
+    /// whole lists, alone, or after the budget or a proof has ended the reply.
+    #[tokio::test]
+    async fn a_missing_account_empties_the_reply() {
+        let state = state().await;
+        for (accounts, response_bytes) in [
+            (
+                vec![state.three_slots, state.missing, state.two_slots],
+                1 << 20,
+            ),
+            (vec![state.missing], 1 << 20),
+            (vec![state.three_slots, state.missing], 2 * 64),
+            (
+                vec![state.three_slots, state.no_storage, state.missing],
+                1 << 20,
+            ),
+        ] {
+            let response = state
+                .storage_ranges(
+                    accounts,
+                    H256::zero(),
+                    H256::repeat_byte(0xff),
+                    response_bytes,
+                )
+                .await;
+            assert!(response.slots.is_empty());
+            assert!(response.proof.is_empty());
+        }
+    }
+
+    /// An account without storage ends the reply once slots are served, so no later list
+    /// answers the wrong account.
+    #[tokio::test]
+    async fn an_account_without_storage_ends_the_reply_after_served_slots() {
+        let state = state().await;
+        let (_, three) = state.storage(state.three_slots);
+        let response = state
+            .storage_ranges(
+                vec![state.three_slots, state.no_storage, state.two_slots],
+                H256::zero(),
+                H256::repeat_byte(0xff),
+                1 << 20,
+            )
+            .await;
+        assert_eq!(response.slots.len(), 1);
+        assert_eq!(served(&response.slots[0]), three);
+        assert!(response.proof.is_empty());
+    }
+
+    /// Before any slot is served, an account without storage gets an empty list and the
+    /// reply goes on: an empty reply would say the node lacks the state.
+    #[tokio::test]
+    async fn an_account_without_storage_gets_an_empty_list_before_any_slot() {
+        let state = state().await;
+        let (_, two) = state.storage(state.two_slots);
+        let response = state
+            .storage_ranges(
+                vec![state.no_storage],
+                H256::zero(),
+                H256::repeat_byte(0xff),
+                1 << 20,
+            )
+            .await;
+        assert_eq!(response.slots.len(), 1);
+        assert!(response.slots[0].is_empty());
+        assert!(response.proof.is_empty());
+
+        let response = state
+            .storage_ranges(
+                vec![state.no_storage, state.no_storage, state.two_slots],
+                H256::zero(),
+                H256::repeat_byte(0xff),
+                1 << 20,
+            )
+            .await;
+        assert_eq!(response.slots.len(), 3);
+        assert!(response.slots[0].is_empty());
+        assert!(response.slots[1].is_empty());
+        assert_eq!(served(&response.slots[2]), two);
+        assert!(response.proof.is_empty());
+    }
+
+    /// A root whose state the node does not hold gets the empty reply, though the disk holds
+    /// an account with storage under the requested hash.
+    async fn assert_an_unavailable_root_empties_the_reply(state: State) {
+        assert!(!state.storage(state.three_slots).1.is_empty());
+        let response = state
+            .storage_ranges_at(
+                H256::repeat_byte(0x42),
+                vec![state.three_slots],
+                H256::zero(),
+                H256::repeat_byte(0xff),
+                1 << 20,
+            )
+            .await;
+        assert!(response.slots.is_empty());
+        assert!(response.proof.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_root_empties_the_reply() {
+        assert_an_unavailable_root_empties_the_reply(state().await).await;
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[tokio::test]
+    async fn an_unavailable_root_empties_the_reply_on_rocksdb() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::new(dir.path(), EngineType::RocksDB).expect("store");
+        assert_an_unavailable_root_empties_the_reply(state_in(store).await).await;
+    }
+
+    /// A byte budget spent on an account's last slot serves its whole storage, with no
+    /// proof, and ends the reply; spent before the last slot, it cuts a proven range.
+    #[tokio::test]
+    async fn a_budget_spent_on_the_last_slot_needs_no_proof() {
+        let state = state().await;
+        let (storage_root, three) = state.storage(state.three_slots);
+        let whole = state
+            .storage_ranges(
+                vec![state.three_slots, state.four_slots],
+                H256::zero(),
+                H256::repeat_byte(0xff),
+                3 * 64,
+            )
+            .await;
+        assert_eq!(whole.slots.len(), 1);
+        assert_eq!(served(&whole.slots[0]), three);
+        assert!(whole.proof.is_empty());
+        assert!(!verify(storage_root, H256::zero(), &whole.slots[0], &[]));
+
+        let cut = state
+            .storage_ranges(
+                vec![state.three_slots],
+                H256::zero(),
+                H256::repeat_byte(0xff),
+                2 * 64,
+            )
+            .await;
+        assert_eq!(served(&cut.slots[0]), three[..2]);
+        assert!(verify(
+            storage_root,
+            H256::zero(),
+            &cut.slots[0],
+            &cut.proof
+        ));
+    }
+
+    /// A single-account range that stops at `limitHash` before the last slot carries the
+    /// proof of its edges.
+    #[tokio::test]
+    async fn a_range_cut_at_the_limit_hash_is_proven() {
+        let state = state().await;
+        let (storage_root, four) = state.storage(state.four_slots);
+        let response = state
+            .storage_ranges(vec![state.four_slots], H256::zero(), four[1].0, 1 << 20)
+            .await;
+        assert_eq!(response.slots.len(), 1);
+        assert_eq!(served(&response.slots[0]), four[..2]);
+        assert!(!response.proof.is_empty());
+        assert!(verify(
+            storage_root,
+            H256::zero(),
+            &response.slots[0],
+            &response.proof
+        ));
+
+        // A limit at the last slot serves the whole storage, which needs no proof.
+        let response = state
+            .storage_ranges(vec![state.four_slots], H256::zero(), four[3].0, 1 << 20)
+            .await;
+        assert_eq!(served(&response.slots[0]), four);
+        assert!(response.proof.is_empty());
+        assert!(!verify(storage_root, H256::zero(), &response.slots[0], &[]));
+    }
+
+    /// A byte budget that runs out inside the second account serves the first one whole,
+    /// the second one up to the budget with the proof for that account alone, and nothing
+    /// of the third.
+    #[tokio::test]
+    async fn a_byte_budget_cut_proves_only_the_last_account() {
+        let state = state().await;
+        let (_, three) = state.storage(state.three_slots);
+        let (storage_root, four) = state.storage(state.four_slots);
+        let response = state
+            .storage_ranges(
+                vec![state.three_slots, state.four_slots, state.two_slots],
+                H256::zero(),
+                H256::repeat_byte(0xff),
+                5 * 64,
+            )
+            .await;
+        assert_eq!(response.slots.len(), 2);
+        assert_eq!(served(&response.slots[0]), three);
+        assert_eq!(served(&response.slots[1]), four[..2]);
+        assert!(verify(
+            storage_root,
+            H256::zero(),
+            &response.slots[1],
+            &response.proof
+        ));
     }
 }
