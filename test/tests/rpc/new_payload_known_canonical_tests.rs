@@ -1039,8 +1039,19 @@ async fn a_safe_block_the_new_branch_replaces_is_an_invalid_forkchoice_state() {
 #[tokio::test]
 async fn a_head_whose_stored_parent_is_at_the_wrong_height_is_invalid() {
     let (built_1, _, _) = blocks_1_and_2().await;
+    let block_1 = built_1.payload.clone();
     let store = setup_store().await;
-    let mut block = built_1.payload.clone();
+    let blockchain = Blockchain::new(store.clone(), BlockchainOptions::default());
+    blockchain
+        .add_block(block_1.clone())
+        .expect("execute block 1");
+    store
+        .forkchoice_update(vec![(1, block_1.hash())], 1, block_1.hash(), None, None)
+        .await
+        .expect("block 1 becomes the head");
+    // Parent genesis, number 5: genesis is validated but no ancestor of a block that
+    // cannot link, and the tip (block 1) is not an ancestor of it either.
+    let mut block = block_1.clone();
     block.header.number = 5;
     block.header.hash = Default::default();
     store
@@ -1051,5 +1062,7 @@ async fn a_head_whose_stored_parent_is_at_the_wrong_height_is_invalid() {
     let ctx = default_context_with_storage(store.clone()).await;
     let status = forkchoice_updated(&ctx, block.hash()).await;
     assert_eq!(status["status"], "INVALID", "{status}");
+    assert_eq!(status["latestValidHash"], Value::Null, "{status}");
     assert!(!is_canonical(&store, &block));
+    assert!(is_canonical(&store, &block_1));
 }
