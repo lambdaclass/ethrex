@@ -494,6 +494,10 @@ pub trait PeerTableServerProtocol: Send + Sync {
     fn new_contacts(&self, nodes: Vec<Node>, protocol: DiscoveryProtocol)
     -> Result<(), ActorError>;
     fn new_contact_records(&self, node_records: Vec<NodeRecord>) -> Result<(), ActorError>;
+    /// Re-enqueues previously tried, still-disconnected, filter-passing snap-capable contacts
+    /// back into the snap priority dial queue so DNS discovery wraparound can retry peers whose
+    /// slots opened up without waiting for a full random connection-pool cycle.
+    fn requeue_snap_candidates(&self) -> Result<(), ActorError>;
     fn set_session_info(&self, node_id: H256, session: Session) -> Result<(), ActorError>;
     /// Removes `node_id`'s entry if it was registered for `connection_id`, and drops
     /// the node's discv5 session unless another connection still holds the entry.
@@ -633,6 +637,8 @@ pub struct PeerTableServer {
     /// FIFO priority queue of fork-valid ENRs advertising the `snap` capability so
     /// outbound dialing connects to productive snap peers first during bootstrap.
     snap_priority_pool: VecDeque<H256>,
+    /// O(1) membership index mirroring [`Self::snap_priority_pool`] to avoid duplicate entries.
+    snap_priority_set: FxHashSet<H256>,
     /// Strictly monotonic sequence assigned on every accepted `new_connected_peer` call.
     next_broadcaster_session_id: u64,
 }
@@ -687,6 +693,7 @@ impl PeerTableServer {
             sessions: Default::default(),
             connection_pool: IndexMap::with_capacity(MAX_CONNECTION_POOL_SIZE),
             snap_priority_pool: VecDeque::new(),
+            snap_priority_set: FxHashSet::default(),
             next_broadcaster_session_id: 0,
         }
     }
@@ -718,6 +725,15 @@ impl PeerTableServer {
         _ctx: &Context<Self>,
     ) {
         self.do_new_contact_records(msg.node_records).await;
+    }
+
+    #[send_handler]
+    async fn handle_requeue_snap_candidates(
+        &mut self,
+        _msg: peer_table_server_protocol::RequeueSnapCandidates,
+        _ctx: &Context<Self>,
+    ) {
+        self.do_requeue_snap_candidates();
     }
 
     #[request_handler]
@@ -1495,13 +1511,46 @@ impl PeerTableServer {
     }
 
     fn enqueue_snap_priority(&mut self, node_id: H256) {
-        if self.peers.contains_key(&node_id) || self.already_tried_peers.contains(&node_id) {
+        if self.peers.contains_key(&node_id)
+            || self.already_tried_peers.contains(&node_id)
+            || !self.snap_priority_set.insert(node_id)
+        {
             return;
         }
-        if self.snap_priority_pool.len() >= MAX_SNAP_PRIORITY_POOL_SIZE {
-            self.snap_priority_pool.pop_front();
+        if self.snap_priority_pool.len() >= MAX_SNAP_PRIORITY_POOL_SIZE
+            && let Some(evicted) = self.snap_priority_pool.pop_front()
+        {
+            self.snap_priority_set.remove(&evicted);
         }
         self.snap_priority_pool.push_back(node_id);
+    }
+
+    fn do_requeue_snap_candidates(&mut self) {
+        let mut eligible = Vec::new();
+        for bucket in &self.buckets {
+            for (node_id, contact) in bucket.contacts.iter().chain(bucket.replacements.iter()) {
+                if self.peers.contains_key(node_id)
+                    || !contact.knows_us
+                    || contact.unwanted
+                    || contact.passes_filter != Some(true)
+                    || !self.connection_pool.contains_key(node_id)
+                {
+                    continue;
+                }
+                if contact
+                    .record
+                    .as_ref()
+                    .is_some_and(|r| r.pairs().snap.is_some())
+                {
+                    eligible.push(*node_id);
+                }
+            }
+        }
+        eligible.shuffle(&mut rand::thread_rng());
+        for node_id in eligible {
+            self.already_tried_peers.remove(&node_id);
+            self.enqueue_snap_priority(node_id);
+        }
     }
 
     fn do_get_best_peer(&self, capabilities: &[Capability]) -> Option<(H256, PeerConnection)> {
@@ -1601,6 +1650,7 @@ impl PeerTableServer {
         // Prefer fork-validated snap-capable ENRs (from DNS discovery or discv5) before
         // drawing randomly from the full discovery pool.
         while let Some(node_id) = self.snap_priority_pool.pop_front() {
+            self.snap_priority_set.remove(&node_id);
             if self.peers.contains_key(&node_id)
                 || self.already_tried_peers.contains(&node_id)
                 || self
@@ -1882,7 +1932,11 @@ impl PeerTableServer {
                             contact.passes_filter = passes_filter;
                         }
                     }
-                    if has_snap && passes_filter == Some(true) {
+                    let (effective_passes, is_unwanted) = self
+                        .get_contact_or_replacement(&node_id)
+                        .map(|c| (c.passes_filter, c.unwanted))
+                        .unwrap_or((None, false));
+                    if has_snap && effective_passes == Some(true) && !is_unwanted {
                         self.enqueue_snap_priority(node_id);
                     }
                 } else {
@@ -2685,5 +2739,24 @@ mod tests {
             dialed.push(c.node.node_id());
         }
         assert_eq!(dialed, snap_ids);
+
+        // Re-submitting tried snap candidates after DNS wraparound must re-queue non-unwanted
+        // snap peers ahead of the random non-snap pool without duplicating entries.
+        table.set_unwanted(snap_ids[0]).unwrap();
+        table.requeue_snap_candidates().unwrap();
+
+        let mut redialed = Vec::new();
+        for _ in 0..2 {
+            let c = table
+                .get_contact_to_initiate()
+                .await
+                .unwrap()
+                .expect("should return requeued snap contact");
+            redialed.push(c.node.node_id());
+        }
+        redialed.sort();
+        let mut expected = vec![snap_ids[1], snap_ids[2]];
+        expected.sort();
+        assert_eq!(redialed, expected);
     }
 }

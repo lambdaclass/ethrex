@@ -1537,10 +1537,7 @@ impl EthrexDbHybridBackend {
             |staging_store, staging_cfg, expected_db_root| {
                 let source_err: Mutex<Option<StoreError>> = Mutex::new(None);
                 let source_err_ref = &source_err;
-                fn record_source_err(
-                    slot: &Mutex<Option<StoreError>>,
-                    e: StoreError,
-                ) -> BulkError {
+                fn record_source_err(slot: &Mutex<Option<StoreError>>, e: StoreError) -> BulkError {
                     let msg = e.to_string();
                     let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
                     if guard.is_none() {

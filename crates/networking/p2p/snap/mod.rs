@@ -35,11 +35,11 @@ pub use server::{
 pub use error::{DumpError, SnapError};
 
 // Re-export client types and functions
-pub(crate) use client::request_bytecodes_speculative;
 pub use client::{
     RequestMetadata, RequestStorageTrieNodesError, request_account_range, request_bytecodes,
     request_state_trienodes, request_storage_ranges, request_storage_trienodes,
 };
+pub(crate) use client::{request_bytecodes_speculative, request_bytecodes_streaming};
 
 // Helper to convert proof to RLP-encodable format
 #[inline]

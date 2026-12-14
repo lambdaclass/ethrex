@@ -19,13 +19,32 @@ use tracing::{debug, info};
 const DOMAIN: &str = "snap.mainnet.ethdisco.net.";
 // ethereum/discv4-dns-lists publisher key, also pinned by geth in params/bootnodes.go.
 const KEY: &str = "AKA3AM6LPBYEUDMVNU3BSVQJ5AD45Y7YPOHJLEF6W26QOE4VTUDPE";
-const MAX_QUERIES: usize = 512;
-const MAX_RECORDS: usize = 384;
-const TOPUP_MAX_QUERIES: usize = 256;
-const TOPUP_MAX_RECORDS: usize = 192;
-const DNS_CONCURRENCY: usize = 16;
+const MAX_QUERIES: usize = 1_024;
+const MAX_RECORDS: usize = 768;
+const TOPUP_MAX_QUERIES: usize = 512;
+const TOPUP_MAX_RECORDS: usize = 384;
+const DNS_CONCURRENCY: usize = 32;
 const TARGET_HEALTHY_SNAP_PEERS: usize = 80;
+/// Fast-ramp healthy snap peer floor: while below this threshold with free slots, poll DNS
+/// much more frequently so a cold node reaches 50+ healthy snap peers quickly.
+const FAST_RAMP_HEALTHY_SNAP_PEERS: usize = 50;
+const FAST_TOPUP_INTERVAL: Duration = Duration::from_secs(10);
 const TOPUP_INTERVAL: Duration = Duration::from_secs(45);
+/// Reset the dedup set once we have walked the full ~1,000-node Mainnet snap list (or
+/// whenever a walk yields zero new identities) so discovery never stalls at `submitted=0`.
+const SEEN_RESET_THRESHOLD: usize = 1_024;
+
+fn should_reset_seen_identities(submitted: usize, total_seen: usize) -> bool {
+    total_seen >= SEEN_RESET_THRESHOLD || (submitted == 0 && total_seen > 0)
+}
+
+fn topup_interval_for(healthy_snap_peers: usize, remaining_slots: usize) -> Duration {
+    if remaining_slots > 0 && healthy_snap_peers < FAST_RAMP_HEALTHY_SNAP_PEERS {
+        FAST_TOPUP_INTERVAL
+    } else {
+        TOPUP_INTERVAL
+    }
+}
 
 fn valid_label(label: &str) -> bool {
     label.len() == 26 && BASE32_NOPAD.decode(label.as_bytes()).is_ok()
@@ -218,20 +237,49 @@ pub(crate) async fn bootstrap_and_maintain(table: PeerTable, blockchain: Arc<Blo
             };
 
             let mut submitted = 0usize;
-            let mut emit = |record: NodeRecord| {
-                if table.new_contact_records(vec![record]).is_err() {
-                    return false;
-                }
-                submitted += 1;
-                true
-            };
-            let task = walk_bounded(max_queries, max_records, &mut seen_identities, &mut emit);
-            if tokio::time::timeout(Duration::from_secs(timeout_secs), task)
-                .await
-                .is_err()
             {
-                debug!(round, "Snap DNS bootstrap round reached its time budget");
+                let mut emit = |record: NodeRecord| {
+                    if table.new_contact_records(vec![record]).is_err() {
+                        return false;
+                    }
+                    submitted += 1;
+                    true
+                };
+                let task = walk_bounded(max_queries, max_records, &mut seen_identities, &mut emit);
+                if tokio::time::timeout(Duration::from_secs(timeout_secs), task)
+                    .await
+                    .is_err()
+                {
+                    debug!(round, "Snap DNS bootstrap round reached its time budget");
+                }
             }
+
+            // If the signed tree is fully exhausted (`submitted == 0` with previously seen
+            // identities), clear `seen_identities`, re-prioritize eligible snap contacts in the
+            // peer table, and run an immediate fresh walk so a starved node never stalls at
+            // `submitted=0` (e.g. Mainnet's ~1,000-node tree below any higher cap).
+            if submitted == 0 && !seen_identities.is_empty() {
+                seen_identities.clear();
+                let _ = table.requeue_snap_candidates();
+                let mut emit = |record: NodeRecord| {
+                    if table.new_contact_records(vec![record]).is_err() {
+                        return false;
+                    }
+                    submitted += 1;
+                    true
+                };
+                let task = walk_bounded(max_queries, max_records, &mut seen_identities, &mut emit);
+                if tokio::time::timeout(Duration::from_secs(timeout_secs), task)
+                    .await
+                    .is_err()
+                {
+                    debug!(round, "Snap DNS re-probe round reached its time budget");
+                }
+            } else if should_reset_seen_identities(submitted, seen_identities.len()) {
+                seen_identities.clear();
+                let _ = table.requeue_snap_candidates();
+            }
+
             info!(
                 round,
                 submitted,
@@ -242,14 +290,9 @@ pub(crate) async fn bootstrap_and_maintain(table: PeerTable, blockchain: Arc<Blo
                 "Snap DNS peer discovery round finished"
             );
             round = round.saturating_add(1);
-            // Allow refreshing previously seen identities once we have walked a large portion
-            // of the tree so long-running syncs can retry peers that freed slots.
-            if seen_identities.len() >= 2_048 {
-                seen_identities.clear();
-            }
         }
 
-        tokio::time::sleep(TOPUP_INTERVAL).await;
+        tokio::time::sleep(topup_interval_for(healthy_snap_peers, remaining_slots)).await;
     }
 }
 
@@ -278,6 +321,22 @@ mod tests {
         assert!(root_label(&txt.replace("seq=1", "seq=2"), &key).is_none());
         assert!(root_label("", &key).is_none());
         assert!(candidate("enr:AAAA").is_none());
+    }
+
+    #[test]
+    fn seen_reset_and_fast_topup_cadence_prevent_peer_starvation() {
+        // Exhausting a ~1,000-node tree (`submitted=0, total_seen=1000`) MUST reset immediately.
+        assert!(should_reset_seen_identities(0, 1_000));
+        assert!(should_reset_seen_identities(10, SEEN_RESET_THRESHOLD));
+        assert!(!should_reset_seen_identities(10, 500));
+        assert!(!should_reset_seen_identities(0, 0));
+
+        // While starved (< 50 healthy snap peers with open slots), top up every 10s.
+        assert_eq!(topup_interval_for(10, 90), FAST_TOPUP_INTERVAL);
+        assert_eq!(topup_interval_for(49, 10), FAST_TOPUP_INTERVAL);
+        // Once >= 50 healthy snap peers or no remaining slots, revert to steady 45s cadence.
+        assert_eq!(topup_interval_for(50, 50), TOPUP_INTERVAL);
+        assert_eq!(topup_interval_for(10, 0), TOPUP_INTERVAL);
     }
 
     #[tokio::test]

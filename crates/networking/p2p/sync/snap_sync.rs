@@ -41,10 +41,11 @@ use crate::snap::{
 };
 use crate::sync::backfill::reconcile_frontier;
 use crate::sync::bal_healing::advance_state_via_bals;
-use crate::sync::code_collector::{CodeHashCollector, download_required_codes};
+use crate::sync::code_collector::{CodeHashCollector, download_required_codes_stream};
 use crate::sync::flat_healing::{
     FlatHealingTimings, FlatStorageHealOutcome, clear_escalated_storage_accounts,
-    heal_flat_state_wrap, heal_flat_storage, partition_healed_storage_for_bulk_redownload,
+    compute_storage_prep_concurrency, heal_flat_state_wrap, heal_flat_storage,
+    partition_healed_storage_for_bulk_redownload,
 };
 use crate::sync::flat_staging::{
     ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, SHARD_COUNT, SnapFlatStaging,
@@ -1279,16 +1280,25 @@ async fn snap1_ethrexdb_direct_sync(
     let mut downloaded_storage_slots = 0u64;
     let mut pivot_refreshed = !single_pivot;
     while !storage_accounts.accounts_with_storage_root.is_empty() {
-        if block_is_stale(pivot_header) {
+        let is_stale = block_is_stale(pivot_header);
+        let proactive_entry_refresh = !is_stale
+            && storage_attempts == 0
+            && pivot_needs_proactive_storage_refresh(pivot_header, current_unix_time());
+        if is_stale || proactive_entry_refresh {
             let old_pivot = pivot_header.number;
             let pivot_age_s = current_unix_time().saturating_sub(pivot_header.timestamp);
+            let reason = if is_stale {
+                "stale_during_storage"
+            } else {
+                "proactive_pre_storage_refresh"
+            };
             info!(
-                reason = "stale_during_storage",
+                reason,
                 old_pivot,
                 pivot_age_s,
                 pending_storage_accounts = storage_accounts.accounts_with_storage_root.len(),
                 reused_storage_accounts = storage_accounts.reused_storage_accounts,
-                "Refreshing stale snap pivot immediately (decoupled from account trie and bytecodes)"
+                "Refreshing snap pivot immediately (decoupled from account trie and bytecodes)"
             );
             match update_pivot(
                 pivot_header.number,
@@ -1954,141 +1964,210 @@ async fn save_flat_staging_progress(
 }
 
 /// P0-3 + P1-7: Stream missing required bytecodes directly from final healed flat staging in
-/// bounded 1,000-hash batches so obsolete/deleted contracts can never block activation and peak
-/// memory stays O(1).
+/// parallel shard chunks into a barrier-free multi-peer streaming downloader so obsolete/deleted
+/// contracts never block activation, proxy duplicates skip repeated DB checks, and peak memory
+/// stays O(1).
 async fn reconcile_required_flat_bytecodes(
     peers: &mut PeerHandler,
     store: &Store,
     staging: &Arc<SnapFlatStaging>,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
 ) -> Result<u64, SyncError> {
-    const RECONCILE_BATCH_SIZE: usize = 1_000;
+    const RECONCILE_SCAN_CHUNK: usize = 2_048;
+    const KNOWN_PRESENT_CACHE_CAP: usize = 65_536;
     let staging_codes = staging.clone();
     let store_codes = store.clone();
     let scan_guard = snap_cycle_barrier(staging.root_dir().parent().unwrap_or(staging.root_dir()))
         .read_owned()
         .await;
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<H256>>(4);
+    let cancel_scan = Arc::new(AtomicBool::new(false));
+    let cancel_worker = Arc::clone(&cancel_scan);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<H256>>(16);
     let scan_handle = tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
         let _guard = scan_guard;
         staging_codes.flush_all_overlays()?;
-        let mut batch = Vec::with_capacity(RECONCILE_BATCH_SIZE);
-        let mut batch_seen = HashSet::with_capacity(RECONCILE_BATCH_SIZE);
-        for entry in staging_codes.iter_all_accounts() {
-            let (_, acct) = entry?;
-            // P1-4: Only insert missing code hashes into `batch_seen` so `batch_seen.len()`
-            // is strictly bounded by `RECONCILE_BATCH_SIZE` even when all codes already exist.
-            if acct.code_hash != *EMPTY_KECCAK_HASH
-                && !batch_seen.contains(&acct.code_hash)
-                && !store_codes.has_account_code(acct.code_hash)?
-            {
-                batch_seen.insert(acct.code_hash);
-                batch.push(acct.code_hash);
-                if batch.len() >= RECONCILE_BATCH_SIZE {
-                    let to_send =
-                        std::mem::replace(&mut batch, Vec::with_capacity(RECONCILE_BATCH_SIZE));
-                    batch_seen.clear();
-                    if tx.blocking_send(to_send).is_err() {
-                        return Ok(());
-                    }
-                }
+        let shard_concurrency = compute_storage_prep_concurrency(&staging_codes);
+        let shards: Vec<usize> = (0..SHARD_COUNT).collect();
+        for shard_chunk in shards.chunks(shard_concurrency) {
+            if cancel_worker.load(Ordering::Acquire) {
+                return Ok(());
             }
-        }
-        if !batch.is_empty() {
-            let _ = tx.blocking_send(batch);
+            let results: Vec<Result<(), SyncError>> = shard_chunk
+                .into_par_iter()
+                .map(|&shard| -> Result<(), SyncError> {
+                    let mut batch = Vec::with_capacity(RECONCILE_SCAN_CHUNK);
+                    let mut batch_seen = rustc_hash::FxHashSet::with_capacity_and_hasher(
+                        RECONCILE_SCAN_CHUNK,
+                        Default::default(),
+                    );
+                    let mut known_present = rustc_hash::FxHashSet::default();
+                    for (scanned, entry) in staging_codes.iter_account_shard_all(shard)?.enumerate()
+                    {
+                        if scanned.is_multiple_of(4_096) && cancel_worker.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        let (_, acct) = entry?;
+                        if acct.code_hash == *EMPTY_KECCAK_HASH
+                            || known_present.contains(&acct.code_hash)
+                            || batch_seen.contains(&acct.code_hash)
+                        {
+                            continue;
+                        }
+                        if store_codes.has_account_code(acct.code_hash)? {
+                            if known_present.len() >= KNOWN_PRESENT_CACHE_CAP {
+                                known_present.clear();
+                            }
+                            known_present.insert(acct.code_hash);
+                            continue;
+                        }
+                        // P1-4: Only insert missing code hashes into `batch_seen` so its size is
+                        // strictly bounded by `RECONCILE_SCAN_CHUNK`.
+                        batch_seen.insert(acct.code_hash);
+                        batch.push(acct.code_hash);
+                        if batch.len() >= RECONCILE_SCAN_CHUNK {
+                            let to_send = std::mem::replace(
+                                &mut batch,
+                                Vec::with_capacity(RECONCILE_SCAN_CHUNK),
+                            );
+                            batch_seen.clear();
+                            if tx.blocking_send(to_send).is_err() {
+                                cancel_worker.store(true, Ordering::Release);
+                                return Ok(());
+                            }
+                        }
+                    }
+                    if !batch.is_empty() && !cancel_worker.load(Ordering::Acquire) {
+                        let _ = tx.blocking_send(batch);
+                    }
+                    Ok(())
+                })
+                .collect();
+            for res in results {
+                res?;
+            }
         }
         Ok(())
     });
 
-    let mut total_reconciled = 0u64;
-    let mut marked_phase = false;
-    while let Some(batch) = rx.recv().await {
-        if !marked_phase {
-            marked_phase = true;
-            diagnostics.write().await.current_phase = "bytecodes".to_string();
-            METRICS
-                .current_step
-                .set(CurrentStepValue::RequestingBytecodes);
-            METRICS
-                .bytecode_download_start_time
-                .lock()
-                .await
-                .get_or_insert_with(SystemTime::now);
+    let first_batch = rx.recv().await;
+    let total_reconciled = if let Some(first_batch) = first_batch {
+        diagnostics.write().await.current_phase = "bytecodes".to_string();
+        METRICS
+            .current_step
+            .set(CurrentStepValue::RequestingBytecodes);
+        METRICS
+            .bytecode_download_start_time
+            .lock()
+            .await
+            .get_or_insert_with(SystemTime::now);
+        match download_required_codes_stream(peers, store, first_batch, rx).await {
+            Ok(n) => n,
+            Err(err) => {
+                cancel_scan.store(true, Ordering::Release);
+                let _ = scan_handle.await;
+                return Err(err);
+            }
         }
-        total_reconciled += download_required_codes(peers, store, batch).await?;
-    }
+    } else {
+        0
+    };
     scan_handle.await??;
     *METRICS.bytecode_download_end_time.lock().await = Some(SystemTime::now());
     Ok(total_reconciled)
 }
 
 /// P0-3 + P1-7: Stream missing required bytecodes directly from the final healed trie in `store`
-/// in bounded 1,000-hash batches so obsolete/deleted contracts never re-enter mandatory downloads.
+/// into a barrier-free multi-peer streaming downloader so obsolete/deleted contracts never
+/// re-enter mandatory downloads.
 async fn reconcile_required_trie_bytecodes(
     peers: &mut PeerHandler,
     store: &Store,
     state_root: H256,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
 ) -> Result<u64, SyncError> {
-    const RECONCILE_BATCH_SIZE: usize = 1_000;
+    const RECONCILE_SCAN_CHUNK: usize = 2_048;
+    const KNOWN_PRESENT_CACHE_CAP: usize = 65_536;
     let store_codes = store.clone();
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<H256>>(4);
+    let cancel_scan = Arc::new(AtomicBool::new(false));
+    let cancel_worker = Arc::clone(&cancel_scan);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<H256>>(16);
     let scan_handle = tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
-        let mut batch = Vec::with_capacity(RECONCILE_BATCH_SIZE);
-        let mut batch_seen = HashSet::with_capacity(RECONCILE_BATCH_SIZE);
+        let mut batch = Vec::with_capacity(RECONCILE_SCAN_CHUNK);
+        let mut batch_seen = rustc_hash::FxHashSet::with_capacity_and_hasher(
+            RECONCILE_SCAN_CHUNK,
+            Default::default(),
+        );
+        let mut known_present = rustc_hash::FxHashSet::default();
         // P0-1: Walk the trie directly with fallible RLP decoding and mandatory `take_error()`
         // check so missing trie nodes, DB read errors, or decode failures NEVER silently truncate
         // bytecode reconciliation.
         // P1-4: Only insert missing code hashes into `batch_seen` so its size is strictly bounded
-        // by `RECONCILE_BATCH_SIZE`.
+        // by `RECONCILE_SCAN_CHUNK`.
         let mut iter = store_codes.open_locked_state_trie(state_root)?.into_iter();
-        for (_, node) in iter.by_ref() {
+        for (scanned, (_, node)) in iter.by_ref().enumerate() {
+            if scanned.is_multiple_of(4_096) && cancel_worker.load(Ordering::Acquire) {
+                return Ok(());
+            }
             let ethrex_trie::Node::Leaf(leaf) = node else {
                 continue;
             };
             let acct = AccountState::decode(&leaf.value)?;
-            if acct.code_hash != *EMPTY_KECCAK_HASH
-                && !batch_seen.contains(&acct.code_hash)
-                && !store_codes.has_account_code(acct.code_hash)?
+            if acct.code_hash == *EMPTY_KECCAK_HASH
+                || known_present.contains(&acct.code_hash)
+                || batch_seen.contains(&acct.code_hash)
             {
-                batch_seen.insert(acct.code_hash);
-                batch.push(acct.code_hash);
-                if batch.len() >= RECONCILE_BATCH_SIZE {
-                    let to_send =
-                        std::mem::replace(&mut batch, Vec::with_capacity(RECONCILE_BATCH_SIZE));
-                    batch_seen.clear();
-                    if tx.blocking_send(to_send).is_err() {
-                        return Ok(());
-                    }
+                continue;
+            }
+            if store_codes.has_account_code(acct.code_hash)? {
+                if known_present.len() >= KNOWN_PRESENT_CACHE_CAP {
+                    known_present.clear();
+                }
+                known_present.insert(acct.code_hash);
+                continue;
+            }
+            batch_seen.insert(acct.code_hash);
+            batch.push(acct.code_hash);
+            if batch.len() >= RECONCILE_SCAN_CHUNK {
+                let to_send =
+                    std::mem::replace(&mut batch, Vec::with_capacity(RECONCILE_SCAN_CHUNK));
+                batch_seen.clear();
+                if tx.blocking_send(to_send).is_err() {
+                    cancel_worker.store(true, Ordering::Release);
+                    return Ok(());
                 }
             }
         }
         if let Some(err) = iter.take_error() {
             return Err(SyncError::from(err));
         }
-        if !batch.is_empty() {
+        if !batch.is_empty() && !cancel_worker.load(Ordering::Acquire) {
             let _ = tx.blocking_send(batch);
         }
         Ok(())
     });
 
-    let mut total_reconciled = 0u64;
-    let mut marked_phase = false;
-    while let Some(batch) = rx.recv().await {
-        if !marked_phase {
-            marked_phase = true;
-            diagnostics.write().await.current_phase = "bytecodes".to_string();
-            METRICS
-                .current_step
-                .set(CurrentStepValue::RequestingBytecodes);
-            METRICS
-                .bytecode_download_start_time
-                .lock()
-                .await
-                .get_or_insert_with(SystemTime::now);
+    let first_batch = rx.recv().await;
+    let total_reconciled = if let Some(first_batch) = first_batch {
+        diagnostics.write().await.current_phase = "bytecodes".to_string();
+        METRICS
+            .current_step
+            .set(CurrentStepValue::RequestingBytecodes);
+        METRICS
+            .bytecode_download_start_time
+            .lock()
+            .await
+            .get_or_insert_with(SystemTime::now);
+        match download_required_codes_stream(peers, store, first_batch, rx).await {
+            Ok(n) => n,
+            Err(err) => {
+                cancel_scan.store(true, Ordering::Release);
+                let _ = scan_handle.await;
+                return Err(err);
+            }
         }
-        total_reconciled += download_required_codes(peers, store, batch).await?;
-    }
+    } else {
+        0
+    };
     scan_handle.await??;
     *METRICS.bytecode_download_end_time.lock().await = Some(SystemTime::now());
     Ok(total_reconciled)
@@ -2476,6 +2555,28 @@ async fn snap1_download_and_heal(
             || block_is_stale(pivot_header)
             || !storage_accounts.accounts_with_storage_root.is_empty()
         {
+            if storage_range_request_attempts == 0
+                && !storage_accounts.accounts_with_storage_root.is_empty()
+                && !block_is_stale(pivot_header)
+                && pivot_needs_proactive_storage_refresh(pivot_header, current_unix_time())
+            {
+                let pivot_age_s = current_unix_time().saturating_sub(pivot_header.timestamp);
+                info!(
+                    reason = "proactive_pre_storage_refresh",
+                    old_pivot = pivot_header.number,
+                    pivot_age_s,
+                    pending_storage_accounts = storage_accounts.accounts_with_storage_root.len(),
+                    "Proactively refreshing aging snap pivot before entering bulk storage"
+                );
+                *pivot_header = update_pivot(
+                    pivot_header.number,
+                    pivot_header.timestamp,
+                    peers,
+                    block_sync_state,
+                    diagnostics,
+                )
+                .await?;
+            }
             while block_is_stale(pivot_header) {
                 *pivot_header = update_pivot(
                     pivot_header.number,
@@ -3386,6 +3487,18 @@ async fn fetch_validated_header_range(
 
 fn can_start_storage_download(single_pivot: bool, pivot: &BlockHeader) -> bool {
     single_pivot && !block_is_stale(pivot)
+}
+
+/// Maximum pivot age allowed when entering bulk storage download.
+/// On Mainnet (`staleness_window() = 1536s`), proactively refreshing pivots aged `>= 420s`
+/// ensures bulk storage starts on a fresh `< 60s` pivot well inside every peer's snapshot
+/// retention window, avoiding immediate mass-stale cohort resets and extra pivot cycles.
+const PROACTIVE_STORAGE_PIVOT_MAX_AGE_SECS: u64 = 420;
+
+fn pivot_needs_proactive_storage_refresh(pivot_header: &BlockHeader, now: u64) -> bool {
+    let half_window = staleness_window() / 2;
+    let max_age = PROACTIVE_STORAGE_PIVOT_MAX_AGE_SECS.min(half_window);
+    max_age > 0 && now.saturating_sub(pivot_header.timestamp) >= max_age
 }
 
 pub fn block_is_stale(block_header: &BlockHeader) -> bool {
@@ -4419,6 +4532,49 @@ mod block_sync_state_tests {
         assert!(
             blocking_finished2.load(Ordering::Acquire),
             "persistent cycle barrier MUST serialize next cycle behind cancelled blocking builder (P1-2)"
+        );
+    }
+
+    #[test]
+    fn proactive_storage_pivot_refresh_triggers_at_420s_or_half_window() {
+        let now = 2_000_000_000u64;
+        let threshold = PROACTIVE_STORAGE_PIVOT_MAX_AGE_SECS.min(staleness_window() / 2);
+        assert!(threshold > 0);
+
+        let fresh = BlockHeader {
+            timestamp: now - (threshold - 1),
+            ..Default::default()
+        };
+        assert!(
+            !pivot_needs_proactive_storage_refresh(&fresh, now),
+            "fresh pivot below threshold must not trigger proactive refresh"
+        );
+
+        let at_threshold = BlockHeader {
+            timestamp: now - threshold,
+            ..Default::default()
+        };
+        assert!(
+            pivot_needs_proactive_storage_refresh(&at_threshold, now),
+            "pivot at threshold must trigger proactive refresh before bulk storage"
+        );
+
+        let aged_832s = BlockHeader {
+            timestamp: now - 832,
+            ..Default::default()
+        };
+        assert!(
+            pivot_needs_proactive_storage_refresh(&aged_832s, now),
+            "832s-old pivot on entry to bulk storage must proactively refresh"
+        );
+
+        let future = BlockHeader {
+            timestamp: now + 60,
+            ..Default::default()
+        };
+        assert!(
+            !pivot_needs_proactive_storage_refresh(&future, now),
+            "future timestamp must saturate cleanly to 0 age"
         );
     }
 }

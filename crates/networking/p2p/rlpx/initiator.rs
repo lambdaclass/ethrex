@@ -41,8 +41,9 @@ pub struct RLPxInitiator {
 }
 
 /// Maximum concurrent outbound RLPx handshakes allowed during active snap sync ramp.
-/// Bounded to avoid CPU or file-descriptor starvation while building 60–100+ healthy snap peers.
-const MAX_CONCURRENT_RAMP_DIALS: usize = 48;
+/// Bounded to avoid CPU or file-descriptor starvation while rapidly reaching 50–100 healthy
+/// snap peers under Mainnet dial failure / timeout rates.
+const MAX_CONCURRENT_RAMP_DIALS: usize = 96;
 /// Cooldown before re-dialing the same endpoint during ramp (matches handshake timeout window),
 /// preventing duplicate concurrent dials when a small candidate pool resets.
 const ENDPOINT_DIAL_DEDUP_WINDOW: Duration = Duration::from_secs(15);
@@ -68,9 +69,9 @@ impl DialRamp {
             return 0;
         }
         let raw = if progress < 0.65 {
-            6
+            12
         } else if progress < 0.85 {
-            3
+            4
         } else {
             1
         };
@@ -81,9 +82,9 @@ impl DialRamp {
     /// quickly instead of plateauing under Mainnet dial failure rates.
     fn lookup_interval(&self, progress: f64, normal: Duration) -> Duration {
         if progress < 0.65 {
-            normal.min(Duration::from_millis(150))
+            normal.min(Duration::from_millis(100))
         } else if progress < 0.85 {
-            normal.min(Duration::from_millis(250))
+            normal.min(Duration::from_millis(200))
         } else {
             normal
         }
@@ -220,7 +221,12 @@ impl RLPxInitiator {
             1
         };
         let now = Instant::now();
-        for _ in 0..budget {
+        let max_probes = budget.saturating_mul(2);
+        let mut initiated = 0usize;
+        for _ in 0..max_probes {
+            if initiated >= budget {
+                break;
+            }
             let permit = if let Some(ramp) = &self.ramp {
                 let Ok(permit) = ramp.permits.clone().try_acquire_owned() else {
                     break;
@@ -235,10 +241,11 @@ impl RLPxInitiator {
             if let Some(ramp) = &mut self.ramp
                 && !ramp.mark_dial_attempt(contact.node.node_id(), now)
             {
-                break;
+                continue;
             }
             PeerConnection::spawn_outbound(self.context.clone(), &contact.node, permit);
             METRICS.record_new_rlpx_conn_attempt().await;
+            initiated += 1;
         }
         Ok(())
     }
@@ -270,19 +277,19 @@ mod tests {
     #[test]
     fn dial_ramp_caps_concurrency_and_reverts_to_normal_cadence() {
         let mut ramp = DialRamp::new();
-        assert_eq!(ramp.budget(0.1, 80), 6);
+        assert_eq!(ramp.budget(0.1, 80), 12);
         assert_eq!(ramp.budget(0.1, 2), 2);
         assert_eq!(ramp.budget(0.1, 0), 0);
-        assert_eq!(ramp.budget(0.64, 50), 6);
-        assert_eq!(ramp.budget(0.70, 30), 3);
+        assert_eq!(ramp.budget(0.64, 50), 12);
+        assert_eq!(ramp.budget(0.70, 30), 4);
         assert_eq!(ramp.budget(0.85, 15), 1);
         assert_eq!(
             ramp.lookup_interval(0.2, Duration::from_millis(500)),
-            Duration::from_millis(150)
+            Duration::from_millis(100)
         );
         assert_eq!(
             ramp.lookup_interval(0.75, Duration::from_millis(500)),
-            Duration::from_millis(250)
+            Duration::from_millis(200)
         );
         assert_eq!(
             ramp.lookup_interval(0.90, Duration::from_millis(500)),

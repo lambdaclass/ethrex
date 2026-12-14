@@ -3,7 +3,7 @@ use crate::snap::telemetry::SNAP_TELEMETRY;
 use crate::snap::{
     async_fs,
     constants::{BYTECODE_CHUNK_SIZE, CODE_HASH_WRITE_BUFFER_SIZE},
-    request_bytecodes, request_bytecodes_speculative,
+    request_bytecodes, request_bytecodes_speculative, request_bytecodes_streaming,
 };
 use crate::sync::SyncError;
 use crate::utils::{dump_to_file, get_code_hashes_snapshot_file};
@@ -27,6 +27,11 @@ const SPECULATIVE_BYTECODE_MAX_RETRIES: u8 = 3;
 
 /// Cap the in-memory dedup set inside the background worker so memory remains strictly bounded.
 const BG_SEEN_CAP: usize = 256_000;
+
+/// Flush speculative background bytecodes to storage every 4,096 hashes (instead of waiting
+/// for a full 50,000-hash batch) so cancellation at the end of healing preserves almost all
+/// downloaded codes and minimizes final bytecode reconciliation work.
+const SPECULATIVE_BYTECODE_BATCH_SIZE: usize = 4_096;
 
 /// Manages code hash collection and async file writing
 pub struct CodeHashCollector {
@@ -196,31 +201,15 @@ impl CodeHashCollector {
     }
 }
 
-/// Download an explicit list of required contract code hashes into `store`, skipping any
-/// already persisted by speculative background downloading.
-pub async fn download_required_codes(
+/// Download a stream of required contract code hashes concurrently across all healthy snap
+/// peers with incremental bounded writes and zero per-batch tail barriers.
+pub(crate) async fn download_required_codes_stream(
     peers: &mut PeerHandler,
     store: &Store,
-    hashes: impl IntoIterator<Item = H256>,
+    first_batch: Vec<H256>,
+    rx: mpsc::Receiver<Vec<H256>>,
 ) -> Result<u64, SyncError> {
-    let mut batch = Vec::with_capacity(BYTECODE_CHUNK_SIZE);
-    let mut downloaded = 0u64;
-    for hash in hashes {
-        if !store.has_account_code(hash)? {
-            batch.push(hash);
-            if batch.len() == BYTECODE_CHUNK_SIZE {
-                let n = batch.len() as u64;
-                download_batch(peers, store, &mut batch).await?;
-                downloaded += n;
-            }
-        }
-    }
-    if !batch.is_empty() {
-        let n = batch.len() as u64;
-        download_batch(peers, store, &mut batch).await?;
-        downloaded += n;
-    }
-    Ok(downloaded)
+    Ok(request_bytecodes_streaming(peers, store, first_batch, rx).await?)
 }
 
 async fn download_batch(
@@ -321,7 +310,7 @@ impl BackgroundCodeDownloader {
 
         let handle = tokio::spawn(async move {
             let mut total_downloaded = 0u64;
-            let mut batch = Vec::with_capacity(BYTECODE_CHUNK_SIZE);
+            let mut batch = Vec::with_capacity(SPECULATIVE_BYTECODE_BATCH_SIZE);
             let mut seen = HashSet::new();
 
             let push_hash = |hash: H256,
@@ -333,7 +322,7 @@ impl BackgroundCodeDownloader {
                 }
                 if seen.insert(hash) && !store.has_account_code(hash)? {
                     batch.push(hash);
-                    return Ok(batch.len() >= BYTECODE_CHUNK_SIZE);
+                    return Ok(batch.len() >= SPECULATIVE_BYTECODE_BATCH_SIZE);
                 }
                 Ok(false)
             };

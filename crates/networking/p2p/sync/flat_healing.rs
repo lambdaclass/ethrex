@@ -887,13 +887,43 @@ fn inspect_state_child_cached(
 }
 
 /// Maximum number of mismatching contracts indexed & healed concurrently in one wave.
-/// Keeps peak `FlatStorageHashIndex` memory strictly bounded and dispatches network requests
-/// quickly before indexing additional contracts (P1-9).
-const STORAGE_HEAL_WAVE_SIZE: usize = 64;
+/// Large enough to saturate dozens of snap peers in parallel while keeping sparse
+/// `FlatStorageHashIndex` memory strictly bounded.
+const STORAGE_HEAL_WAVE_SIZE: usize = 256;
+
+/// Minimum wave size target before cutting off pipelined prefetch or skipping synchronous
+/// top-up, preventing tiny 1..19-contract waves that starve network peers.
+const STORAGE_HEAL_MIN_WAVE_TARGET: usize = 64;
 
 /// Maximum wall-clock time spent preparing indices in one wave once at least one contract
 /// is ready to dispatch, ensuring network healing begins promptly even on huge contracts.
-const STORAGE_HEAL_PREP_BUDGET: Duration = Duration::from_secs(2);
+const STORAGE_HEAL_PREP_BUDGET: Duration = Duration::from_secs(4);
+
+/// Tighter top-up budget when a prefetched wave already has some ready contracts (`1..63`)
+/// and we want to top it up toward [`STORAGE_HEAL_MIN_WAVE_TARGET`] without stalling on a
+/// single mega-contract.
+const STORAGE_HEAL_TOPUP_BUDGET: Duration = Duration::from_millis(1_500);
+
+/// Target minimum parallel peer fan-out for storage healing `GetTrieNodes` requests so a
+/// 64–256 contract wave distributes across many peers instead of stalling behind one peer.
+const STORAGE_HEAL_MIN_PEER_FANOUT: usize = 16;
+
+/// Minimum nodes per `GetTrieNodes` request when fanning out across peers, avoiding excessive
+/// 1-node round-trips on tiny queues or single-peer test setups.
+const STORAGE_HEAL_MIN_BATCH_NODES: usize = 4;
+
+fn storage_heal_batch_cap(queue_len: usize, inflight_len: usize, peer_cap: usize) -> usize {
+    let max_cap = peer_cap.clamp(1, STORAGE_BATCH_SIZE);
+    let remaining_fanout = STORAGE_HEAL_MIN_PEER_FANOUT.saturating_sub(inflight_len);
+    if remaining_fanout > 1 {
+        let min_batch = STORAGE_HEAL_MIN_BATCH_NODES.min(max_cap);
+        queue_len
+            .div_ceil(remaining_fanout)
+            .clamp(min_batch, max_cap)
+    } else {
+        max_cap
+    }
+}
 
 /// Worst-case transient run count per shard during healing (one newly flushed run published right
 /// before `compact_storage_shard_locked` compacts it back down to `<= MAX_HEALING_RUNS_PER_SHARD`).
@@ -1325,6 +1355,10 @@ enum StoragePrepAction {
 struct StoragePrepBatchOutput {
     actions: Vec<StoragePrepAction>,
     unprocessed: Vec<(usize, Vec<(H256, H256)>)>,
+    /// Contracts that aborted mid-index build due to `PrepBudgetExceeded` / cancellation.
+    /// Deferred to the tail of the current shard group instead of being pushed back to the top
+    /// of `resolved_group`, eliminating repeated aborted rescans of huge contracts across waves.
+    deferred_heavy: Vec<(usize, Vec<(H256, H256)>)>,
     stor_caches: Vec<StorageShardReaderCache>,
     stale: bool,
     prep_budget_hit: bool,
@@ -1358,7 +1392,7 @@ fn pop_storage_prep_slot_batches(
     if active_slots == 0 || remaining_slots == 0 {
         return Vec::new();
     }
-    let per_slot_cap = ((remaining_slots * 4) / active_slots).clamp(8, 64);
+    let per_slot_cap = ((remaining_slots * 4) / active_slots).clamp(16, 128);
     let mut slot_batches = Vec::with_capacity(resolved_group.len());
     for slot_vec in resolved_group.iter_mut() {
         let mut batch = Vec::with_capacity(per_slot_cap.min(slot_vec.len()));
@@ -1388,17 +1422,19 @@ fn run_storage_prep_batch_blocking(
     staleness_timestamp: u64,
     prep_deadline: Instant,
     has_ready: Arc<AtomicBool>,
+    ready_counter: Option<Arc<AtomicUsize>>,
     cancel_flag: Option<Arc<AtomicBool>>,
 ) -> Result<StoragePrepBatchOutput, SyncError> {
     let slot_count = slot_batches.len();
     caches_in.resize_with(slot_count, StorageShardReaderCache::new);
-    let ready_total = AtomicUsize::new(0);
+    let ready_total = ready_counter.unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
     let stale_flag = AtomicBool::new(false);
     let budget_flag = AtomicBool::new(false);
 
     type SlotPrepRes = (
         usize,
         Vec<StoragePrepAction>,
+        Vec<(H256, H256)>,
         Vec<(H256, H256)>,
         StorageShardReaderCache,
     );
@@ -1409,10 +1445,11 @@ fn run_storage_prep_batch_blocking(
         .map(
             |(slot, (cands, mut stor_cache))| -> Result<SlotPrepRes, SyncError> {
                 if cands.is_empty() {
-                    return Ok((slot, Vec::new(), Vec::new(), stor_cache));
+                    return Ok((slot, Vec::new(), Vec::new(), Vec::new(), stor_cache));
                 }
                 let mut actions = Vec::new();
                 let mut unprocessed = Vec::new();
+                let mut deferred_heavy = Vec::new();
                 let mut idx_iter = cands.into_iter();
                 while let Some((account_hash, storage_root)) = idx_iter.next() {
                     let ready_now = ready_total.load(Ordering::Acquire);
@@ -1461,7 +1498,7 @@ fn run_storage_prep_batch_blocking(
                         }
                         StorageIndexBuildOutcome::PrepBudgetExceeded => {
                             budget_flag.store(true, Ordering::Release);
-                            unprocessed.push((account_hash, storage_root));
+                            deferred_heavy.push((account_hash, storage_root));
                             unprocessed.extend(idx_iter);
                             break;
                         }
@@ -1492,21 +1529,25 @@ fn run_storage_prep_batch_blocking(
                         }
                     }
                 }
-                Ok((slot, actions, unprocessed, stor_cache))
+                Ok((slot, actions, unprocessed, deferred_heavy, stor_cache))
             },
         )
         .collect();
 
     let mut all_actions = Vec::new();
     let mut all_unprocessed: Vec<(usize, Vec<(H256, H256)>)> = Vec::new();
+    let mut all_deferred_heavy: Vec<(usize, Vec<(H256, H256)>)> = Vec::new();
     let mut stor_caches: Vec<StorageShardReaderCache> = (0..slot_count)
         .map(|_| StorageShardReaderCache::new())
         .collect();
     for res in slot_res {
-        let (slot, actions, unprocessed, cache) = res?;
+        let (slot, actions, unprocessed, deferred_heavy, cache) = res?;
         all_actions.extend(actions);
         if !unprocessed.is_empty() {
             all_unprocessed.push((slot, unprocessed));
+        }
+        if !deferred_heavy.is_empty() {
+            all_deferred_heavy.push((slot, deferred_heavy));
         }
         stor_caches[slot] = cache;
     }
@@ -1514,6 +1555,7 @@ fn run_storage_prep_batch_blocking(
     Ok(StoragePrepBatchOutput {
         actions: all_actions,
         unprocessed: all_unprocessed,
+        deferred_heavy: all_deferred_heavy,
         stor_caches,
         stale: stale_flag.load(Ordering::Acquire),
         prep_budget_hit: budget_flag.load(Ordering::Acquire),
@@ -1524,6 +1566,7 @@ fn run_storage_prep_batch_blocking(
 fn apply_storage_prep_output(
     prep_out: StoragePrepBatchOutput,
     resolved_group: &mut [Vec<(H256, H256)>],
+    deferred_heavy_group: &mut Vec<Vec<(H256, H256)>>,
     group_stor_caches: &mut Vec<StorageShardReaderCache>,
     storage_accounts: &mut AccountStorageRoots,
     timings: &mut FlatHealingTimings,
@@ -1533,11 +1576,19 @@ fn apply_storage_prep_output(
     download_queue: &mut BinaryHeap<DepthOrderedStorageReq>,
 ) -> (bool, bool) {
     *group_stor_caches = prep_out.stor_caches;
+    if deferred_heavy_group.len() < resolved_group.len() {
+        deferred_heavy_group.resize_with(resolved_group.len(), Vec::new);
+    }
     for (slot, unprocessed) in prep_out.unprocessed {
         if let Some(dest) = resolved_group.get_mut(slot) {
             for pair in unprocessed.into_iter().rev() {
                 dest.push(pair);
             }
+        }
+    }
+    for (slot, deferred) in prep_out.deferred_heavy {
+        if let Some(dest) = deferred_heavy_group.get_mut(slot) {
+            dest.extend(deferred);
         }
     }
     for action in prep_out.actions {
@@ -1623,6 +1674,7 @@ pub async fn heal_flat_storage(
     // next wave's index prep concurrently during network healing.
     let mut pending_by_shard: [Vec<H256>; SHARD_COUNT] = Default::default();
     let mut resolved_group: Vec<Vec<(H256, H256)>> = Vec::new();
+    let mut deferred_heavy_group: Vec<Vec<(H256, H256)>> = Vec::new();
     let mut group_stor_caches: Vec<StorageShardReaderCache> = Vec::new();
     let mut prefetched_next_wave: Option<StoragePrepBatchOutput> = None;
 
@@ -1645,6 +1697,7 @@ pub async fn heal_flat_storage(
             let (stale, _budget_hit) = apply_storage_prep_output(
                 prep_out,
                 &mut resolved_group,
+                &mut deferred_heavy_group,
                 &mut group_stor_caches,
                 storage_accounts,
                 timings,
@@ -1656,13 +1709,17 @@ pub async fn heal_flat_storage(
             stale_during_prep = stale;
         }
 
-        // Only run synchronous prep if the pipelined prefetch didn't already prepare ready
-        // contracts for this wave (e.g., first wave, group transition, or prefetch hit only
-        // VerifiedMatch skips).
-        if !stale_during_prep && target_roots.is_empty() {
+        // Run synchronous prep on the first wave, on group transitions, or to top up a tiny
+        // prefetched wave (`< STORAGE_HEAL_MIN_WAVE_TARGET`) so network peers stay saturated.
+        if !stale_during_prep && target_roots.len() < STORAGE_HEAL_MIN_WAVE_TARGET {
             let verify_t0 = Instant::now();
+            let prep_budget = if target_roots.is_empty() {
+                STORAGE_HEAL_PREP_BUDGET
+            } else {
+                STORAGE_HEAL_TOPUP_BUDGET
+            };
             while target_roots.len() < STORAGE_HEAL_WAVE_SIZE {
-                if !target_roots.is_empty() && verify_t0.elapsed() >= STORAGE_HEAL_PREP_BUDGET {
+                if !target_roots.is_empty() && verify_t0.elapsed() >= prep_budget {
                     break;
                 }
                 if current_unix_time() > staleness_timestamp {
@@ -1670,9 +1727,21 @@ pub async fn heal_flat_storage(
                     break;
                 }
 
-                // If the active shard group is drained, drop its storage caches, pick the next
-                // non-empty shard group, and resolve all its accounts ONCE in parallel.
+                // If the active shard group's fast queue is drained, either drain its deferred
+                // heavy contracts (only when `target_roots` is empty so they finish in one
+                // uninterrupted pass instead of thrashing!) or pick the next non-empty shard group.
                 if resolved_group.iter().all(Vec::is_empty) {
+                    if deferred_heavy_group.iter().any(|v| !v.is_empty()) {
+                        if !target_roots.is_empty() {
+                            break;
+                        }
+                        std::mem::swap(&mut resolved_group, &mut deferred_heavy_group);
+                        for slot_vec in &mut resolved_group {
+                            slot_vec.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+                        }
+                        continue;
+                    }
+                    deferred_heavy_group.clear();
                     group_stor_caches.clear();
                     if pending_by_shard.iter().all(Vec::is_empty) {
                         for (idx, &acct) in storage_accounts.healed_accounts.iter().enumerate() {
@@ -1895,6 +1964,7 @@ pub async fn heal_flat_storage(
                         break;
                     }
                     resolved_group = resolve_out.resolved;
+                    deferred_heavy_group = vec![Vec::new(); resolved_group.len()];
                     group_stor_caches = resolve_out.stor_caches;
                     if resolved_group.iter().all(Vec::is_empty) {
                         continue;
@@ -1914,7 +1984,7 @@ pub async fn heal_flat_storage(
                 }
 
                 let has_ready = Arc::new(AtomicBool::new(!target_roots.is_empty()));
-                let prep_deadline = verify_t0 + STORAGE_HEAL_PREP_BUDGET;
+                let prep_deadline = verify_t0 + prep_budget;
                 let caches_in = std::mem::take(&mut group_stor_caches);
                 let prep_out = staging
                     .spawn_blocking_guarded(move |st| {
@@ -1927,6 +1997,7 @@ pub async fn heal_flat_storage(
                             prep_deadline,
                             has_ready,
                             None,
+                            None,
                         )
                     })
                     .await?;
@@ -1934,6 +2005,7 @@ pub async fn heal_flat_storage(
                 let (stale, budget_hit) = apply_storage_prep_output(
                     prep_out,
                     &mut resolved_group,
+                    &mut deferred_heavy_group,
                     &mut group_stor_caches,
                     storage_accounts,
                     timings,
@@ -2007,8 +2079,10 @@ pub async fn heal_flat_storage(
                 }
                 let cancel_prefetch = Arc::new(AtomicBool::new(false));
                 let has_ready_prefetch = Arc::new(AtomicBool::new(false));
+                let ready_count_prefetch = Arc::new(AtomicUsize::new(0));
                 let cancel_worker = Arc::clone(&cancel_prefetch);
                 let has_ready_worker = Arc::clone(&has_ready_prefetch);
+                let ready_count_worker = Arc::clone(&ready_count_prefetch);
                 let prep_deadline = Instant::now() + STORAGE_HEAL_PREP_BUDGET;
                 let handle = staging
                     .spawn_blocking_guarded_handle(move |st| {
@@ -2020,13 +2094,14 @@ pub async fn heal_flat_storage(
                             staleness_timestamp,
                             prep_deadline,
                             has_ready_worker,
+                            Some(ready_count_worker),
                             Some(cancel_worker),
                         )
                     })
                     .await;
                 active_prefetch = Some((
                     CancelPrefetchOnDrop(cancel_prefetch),
-                    has_ready_prefetch,
+                    ready_count_prefetch,
                     handle,
                 ));
             } else {
@@ -2061,10 +2136,10 @@ pub async fn heal_flat_storage(
 
         // Always cooperatively cancel (when ready or exiting) and deterministically drain the
         // background prefetch task BEFORE returning or advancing so zero blocking tasks can leak!
-        if let Some((cancel_guard, has_ready_prefetch, handle)) = active_prefetch.take() {
+        if let Some((cancel_guard, ready_count_prefetch, handle)) = active_prefetch.take() {
             let stop_now = !matches!(wave_res, Ok(true))
                 || escalated_this_pass.len() >= HEAVY_ESCALATION_EARLY_RETURN_BATCH
-                || has_ready_prefetch.load(Ordering::Acquire);
+                || ready_count_prefetch.load(Ordering::Acquire) >= STORAGE_HEAL_MIN_WAVE_TARGET;
             if stop_now {
                 cancel_guard.0.store(true, Ordering::Release);
             }
@@ -2231,7 +2306,11 @@ async fn heal_flat_storage_wave(
                 }
                 break;
             };
-            let batch_cap = tuning.storage_batch_size.min(STORAGE_BATCH_SIZE);
+            let batch_cap = storage_heal_batch_cap(
+                download_queue.len(),
+                inflight.len(),
+                tuning.storage_batch_size,
+            );
             let mut chunk = Vec::with_capacity(batch_cap.min(download_queue.len()));
             while chunk.len() < batch_cap {
                 let Some(DepthOrderedStorageReq(req)) = download_queue.pop() else {
@@ -2970,5 +3049,68 @@ mod tests {
             .scan_slots_range(acct, H256::zero(), H256::repeat_byte(0xff))
             .expect("scan");
         assert_eq!(slots, vec![(k_live, U256::from(7))]);
+    }
+
+    #[test]
+    fn storage_heal_batch_cap_fans_out_across_peers_instead_of_single_peer_stall() {
+        // A 64-contract wave must spread across 16 peers (4 nodes each), not 1 peer (64 nodes).
+        assert_eq!(storage_heal_batch_cap(64, 0, 300), 4);
+        // A 256-contract wave spreads evenly across 16 peers (16 nodes each).
+        assert_eq!(storage_heal_batch_cap(256, 0, 300), 16);
+        assert_eq!(storage_heal_batch_cap(240, 1, 300), 16);
+        // Once fanout peers are already in flight, use full peer batch cap.
+        assert_eq!(storage_heal_batch_cap(256, 16, 300), 300);
+        // Very large queues saturate peer batch cap immediately.
+        assert_eq!(storage_heal_batch_cap(10_000, 0, 300), 300);
+        // Tiny peer caps are always respected.
+        assert_eq!(storage_heal_batch_cap(64, 0, 2), 2);
+    }
+
+    #[test]
+    fn apply_storage_prep_output_defers_heavy_aborted_contracts_instead_of_repushing_to_top() {
+        let fast_a = H256::from_low_u64_be(1);
+        let fast_b = H256::from_low_u64_be(2);
+        let heavy_c = H256::from_low_u64_be(3);
+        let root = H256::from_low_u64_be(0xaa);
+
+        let prep_out = StoragePrepBatchOutput {
+            actions: Vec::new(),
+            unprocessed: vec![(0, vec![(fast_a, root), (fast_b, root)])],
+            deferred_heavy: vec![(0, vec![(heavy_c, root)])],
+            stor_caches: vec![StorageShardReaderCache::new()],
+            stale: false,
+            prep_budget_hit: true,
+        };
+
+        let mut resolved_group = vec![Vec::new()];
+        let mut deferred_heavy_group = vec![Vec::new()];
+        let mut group_stor_caches = Vec::new();
+        let mut storage_accounts = AccountStorageRoots::default();
+        let mut timings = FlatHealingTimings::default();
+        let mut target_roots = HashMap::new();
+        let mut hash_indices = HashMap::new();
+        let mut pending_per_account = HashMap::new();
+        let mut download_queue = BinaryHeap::new();
+
+        let (stale, budget_hit) = apply_storage_prep_output(
+            prep_out,
+            &mut resolved_group,
+            &mut deferred_heavy_group,
+            &mut group_stor_caches,
+            &mut storage_accounts,
+            &mut timings,
+            &mut target_roots,
+            &mut hash_indices,
+            &mut pending_per_account,
+            &mut download_queue,
+        );
+        assert!(!stale);
+        assert!(budget_hit);
+        // Untouched fast contracts stay on top of `resolved_group[0]` in ascending pop order.
+        assert_eq!(resolved_group[0].pop(), Some((fast_a, root)));
+        assert_eq!(resolved_group[0].pop(), Some((fast_b, root)));
+        assert!(resolved_group[0].is_empty());
+        // Mid-build aborted heavy contract was moved to `deferred_heavy_group[0]`, NOT re-popped first.
+        assert_eq!(deferred_heavy_group[0], vec![(heavy_c, root)]);
     }
 }

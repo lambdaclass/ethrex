@@ -1511,7 +1511,7 @@ pub(crate) async fn request_bytecodes_speculative(
     // 50,000-hash disk batch size, with bounded concurrency and tracked worker JoinSet so
     // cancellation immediately drops in-flight peer permits (P2-4).
     const SPECULATIVE_WIRE_BATCH_SIZE: usize = 100;
-    const MAX_SPEC_INFLIGHT: usize = 32;
+    const MAX_SPEC_INFLIGHT: usize = 48;
 
     let mut tasks_queue_not_started: VecDeque<(Vec<usize>, u8)> = (0..all_bytecode_hashes.len())
         .step_by(SPECULATIVE_WIRE_BATCH_SIZE)
@@ -1714,6 +1714,402 @@ pub(crate) async fn request_bytecodes_speculative(
         .downloaded_bytecodes
         .fetch_add(downloaded_count, Ordering::Relaxed);
     Ok(verified)
+}
+
+async fn flush_streaming_code_batch(
+    store: &Store,
+    write_buf: &mut Vec<(H256, ethrex_common::types::Code)>,
+    write_buf_bytes: &mut usize,
+    in_flight_or_queued: &mut rustc_hash::FxHashSet<H256>,
+) -> Result<(), SnapError> {
+    if write_buf.is_empty() {
+        return Ok(());
+    }
+    let batch = std::mem::take(write_buf);
+    *write_buf_bytes = 0;
+    let count = batch.len() as u64;
+    let flushed_hashes: Vec<H256> = batch.iter().map(|(h, _)| *h).collect();
+    let write_start = Instant::now();
+    store.write_account_code_batch(batch).await?;
+    SNAP_TELEMETRY.record_disk_write(write_start.elapsed());
+    for hash in flushed_hashes {
+        in_flight_or_queued.remove(&hash);
+    }
+    METRICS
+        .downloaded_bytecodes
+        .fetch_add(count, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Streams required contract code hashes from `first_batch` and `rx`, fanning out
+/// `GetByteCodes` requests concurrently across all available snap peers (with straggler
+/// hedging and exact keccak verification) and persisting verified bytecodes incrementally in
+/// bounded batches so per-batch tail barriers never stall final bytecode reconciliation.
+pub(crate) async fn request_bytecodes_streaming(
+    peers: &mut PeerHandler,
+    store: &Store,
+    first_batch: Vec<H256>,
+    mut rx: tokio::sync::mpsc::Receiver<Vec<H256>>,
+) -> Result<u64, SnapError> {
+    const WIRE_BATCH_SIZE: usize = 100;
+    const MAX_STREAM_INFLIGHT: usize = 128;
+    const MAX_QUEUED_WIRE_TASKS: usize = 512;
+    const CODE_WRITE_FLUSH_COUNT: usize = 1_000;
+    const CODE_WRITE_FLUSH_BYTES: usize = 16 * 1024 * 1024;
+
+    struct StreamTaskResult {
+        matched: Vec<(H256, Bytes)>,
+        missing_hashes: Vec<H256>,
+        peer_id: H256,
+        outcome: WorkerOutcome,
+    }
+
+    let mut in_flight_or_queued: rustc_hash::FxHashSet<H256> = rustc_hash::FxHashSet::default();
+    let mut pending_hashes: Vec<H256> = Vec::with_capacity(WIRE_BATCH_SIZE);
+    let mut tasks_queue: VecDeque<Vec<H256>> = VecDeque::new();
+    let mut write_buf: Vec<(H256, ethrex_common::types::Code)> =
+        Vec::with_capacity(CODE_WRITE_FLUSH_COUNT);
+    let mut write_buf_bytes: usize = 0;
+
+    let ingest_batch = |batch: Vec<H256>,
+                        in_flight_or_queued: &mut rustc_hash::FxHashSet<H256>,
+                        pending_hashes: &mut Vec<H256>,
+                        tasks_queue: &mut VecDeque<Vec<H256>>|
+     -> Result<(), SnapError> {
+        let mut added = 0u64;
+        for hash in batch {
+            if !in_flight_or_queued.contains(&hash) && !store.has_account_code(hash)? {
+                in_flight_or_queued.insert(hash);
+                pending_hashes.push(hash);
+                added += 1;
+                if pending_hashes.len() >= WIRE_BATCH_SIZE {
+                    tasks_queue.push_back(std::mem::replace(
+                        pending_hashes,
+                        Vec::with_capacity(WIRE_BATCH_SIZE),
+                    ));
+                }
+            }
+        }
+        if added > 0 {
+            METRICS
+                .bytecodes_to_download
+                .fetch_add(added, Ordering::Relaxed);
+        }
+        Ok(())
+    };
+
+    ingest_batch(
+        first_batch,
+        &mut in_flight_or_queued,
+        &mut pending_hashes,
+        &mut tasks_queue,
+    )?;
+
+    let (task_sender, mut task_receiver) = tokio::sync::mpsc::channel::<StreamTaskResult>(256);
+    let mut workers: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    let mut inflight = 0usize;
+    let mut rx_closed = false;
+    let mut peers_busy = false;
+    let mut total_downloaded = 0u64;
+
+    loop {
+        // 1. Pull available batches from the scanner while the wire queue has headroom.
+        while !rx_closed && tasks_queue.len() < MAX_QUEUED_WIRE_TASKS {
+            match rx.try_recv() {
+                Ok(batch) => {
+                    ingest_batch(
+                        batch,
+                        &mut in_flight_or_queued,
+                        &mut pending_hashes,
+                        &mut tasks_queue,
+                    )?;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    rx_closed = true;
+                    break;
+                }
+            }
+        }
+
+        // Promote partial tail hashes immediately when no full wire chunk is queued so peers
+        // never sit idle waiting for the scanner to fill 100 hashes.
+        if tasks_queue.is_empty() && !pending_hashes.is_empty() {
+            tasks_queue.push_back(std::mem::replace(
+                &mut pending_hashes,
+                Vec::with_capacity(WIRE_BATCH_SIZE),
+            ));
+        }
+
+        if rx_closed && tasks_queue.is_empty() && pending_hashes.is_empty() && inflight == 0 {
+            break;
+        }
+
+        // 2. Dispatch concurrent hedged GetByteCodes requests across all available snap peers.
+        while inflight < MAX_STREAM_INFLIGHT && !tasks_queue.is_empty() {
+            let Some((peer_id, connection, permit, tuning, sched_guard)) = peers
+                .select_snap_peer(&SUPPORTED_SNAP_CAPABILITIES)
+                .await
+                .inspect_err(|err| warn!(%err, "Error requesting a peer for streaming bytecodes"))
+                .unwrap_or(None)
+            else {
+                if !peers_busy {
+                    trace!("We are missing peers in request_bytecodes_streaming");
+                }
+                peers_busy = true;
+                break;
+            };
+            peers_busy = false;
+
+            let Some(hashes_to_request) = tasks_queue.pop_front() else {
+                break;
+            };
+
+            let tx = task_sender.clone();
+            let worker_peers = peers.clone();
+            inflight += 1;
+            workers.spawn(async move {
+                let verified = send_hedged_snap_request(
+                    &worker_peers,
+                    &SUPPORTED_SNAP_CAPABILITIES,
+                    peer_id,
+                    connection,
+                    permit,
+                    sched_guard,
+                    tuning,
+                    |request_id, response_bytes| {
+                        RLPxMessage::GetByteCodes(GetByteCodes {
+                            id: request_id,
+                            hashes: hashes_to_request.clone(),
+                            bytes: response_bytes,
+                        })
+                    },
+                    |msg| {
+                        let RLPxMessage::ByteCodes(ByteCodes { id: _, codes }) = msg else {
+                            return Err(VerifyFailure::TimeoutOrEmpty);
+                        };
+                        if codes.is_empty() {
+                            return Err(VerifyFailure::TimeoutOrEmpty);
+                        }
+                        let verify_start = Instant::now();
+                        let wire_bytes = codes.length() as u64;
+                        let mut matched = Vec::with_capacity(codes.len());
+                        let mut missing = Vec::new();
+                        let mut cursor = 0usize;
+                        for code in codes {
+                            let code_hash = ethrex_common::utils::keccak(&code);
+                            let mut found = false;
+                            while cursor < hashes_to_request.len() {
+                                if hashes_to_request[cursor] == code_hash {
+                                    matched.push((code_hash, code));
+                                    cursor += 1;
+                                    found = true;
+                                    break;
+                                }
+                                missing.push(hashes_to_request[cursor]);
+                                cursor += 1;
+                            }
+                            if !found {
+                                SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
+                                return Err(VerifyFailure::InvalidProof);
+                            }
+                        }
+                        while cursor < hashes_to_request.len() {
+                            missing.push(hashes_to_request[cursor]);
+                            cursor += 1;
+                        }
+                        SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
+                        Ok(((matched, missing), wire_bytes))
+                    },
+                )
+                .await;
+
+                let (matched, missing_hashes, outcome) = match verified.result {
+                    Ok((matched, missing)) => (
+                        matched,
+                        missing,
+                        WorkerOutcome::Verified {
+                            verified_bytes: verified.verified_bytes,
+                            rtt: verified.rtt,
+                        },
+                    ),
+                    Err(VerifyFailure::InvalidProof) => {
+                        (Vec::new(), hashes_to_request, WorkerOutcome::InvalidProof)
+                    }
+                    Err(
+                        VerifyFailure::TimeoutOrEmpty
+                        | VerifyFailure::EmptyResponse
+                        | VerifyFailure::StaleEmptyResponse
+                        | VerifyFailure::StaleRootMismatch,
+                    ) => (
+                        Vec::new(),
+                        hashes_to_request,
+                        WorkerOutcome::TimeoutOrEmpty { rtt: verified.rtt },
+                    ),
+                };
+
+                let _ = tx
+                    .send(StreamTaskResult {
+                        matched,
+                        missing_hashes,
+                        peer_id: verified.peer_id,
+                        outcome,
+                    })
+                    .await;
+            });
+        }
+
+        while workers.try_join_next().is_some() {}
+
+        // 3. Drain all immediately available responses first so we refill peers rapidly.
+        let mut drained_any = false;
+        while let Ok(res) = task_receiver.try_recv() {
+            drained_any = true;
+            inflight = inflight.saturating_sub(1);
+            record_worker_feedback(peers, res.peer_id, res.outcome)?;
+            if !res.missing_hashes.is_empty() {
+                tasks_queue.push_back(res.missing_hashes);
+            }
+            for (hash, code) in res.matched {
+                write_buf_bytes = write_buf_bytes.saturating_add(code.len());
+                write_buf.push((
+                    hash,
+                    ethrex_common::types::Code::from_bytecode_unchecked(code, hash),
+                ));
+                total_downloaded += 1;
+            }
+            if write_buf.len() >= CODE_WRITE_FLUSH_COUNT
+                || write_buf_bytes >= CODE_WRITE_FLUSH_BYTES
+            {
+                flush_streaming_code_batch(
+                    store,
+                    &mut write_buf,
+                    &mut write_buf_bytes,
+                    &mut in_flight_or_queued,
+                )
+                .await?;
+            }
+        }
+        if drained_any && !tasks_queue.is_empty() && inflight < MAX_STREAM_INFLIGHT {
+            continue;
+        }
+
+        // 4. Wait for the next network response or scanner batch without busy spinning.
+        if inflight == 0 && tasks_queue.is_empty() && pending_hashes.is_empty() {
+            if rx_closed {
+                break;
+            }
+            flush_streaming_code_batch(
+                store,
+                &mut write_buf,
+                &mut write_buf_bytes,
+                &mut in_flight_or_queued,
+            )
+            .await?;
+            match rx.recv().await {
+                Some(batch) => {
+                    ingest_batch(
+                        batch,
+                        &mut in_flight_or_queued,
+                        &mut pending_hashes,
+                        &mut tasks_queue,
+                    )?;
+                }
+                None => rx_closed = true,
+            }
+            continue;
+        }
+
+        if inflight == 0 {
+            // `tasks_queue` is non-empty but no peer was available (`peers_busy`).
+            let wait_start = Instant::now();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            SNAP_TELEMETRY.record_wait_peer(wait_start.elapsed());
+            continue;
+        }
+
+        let wait_start = Instant::now();
+        let can_accept_more = !rx_closed && tasks_queue.len() < MAX_QUEUED_WIRE_TASKS;
+        let maybe_res = if can_accept_more && peers_busy {
+            tokio::select! {
+                res = task_receiver.recv() => res,
+                batch = rx.recv() => {
+                    match batch {
+                        Some(b) => ingest_batch(
+                            b,
+                            &mut in_flight_or_queued,
+                            &mut pending_hashes,
+                            &mut tasks_queue,
+                        )?,
+                        None => rx_closed = true,
+                    }
+                    None
+                }
+                _ = tokio::time::sleep(Duration::from_millis(10)) => None,
+            }
+        } else if can_accept_more {
+            tokio::select! {
+                res = task_receiver.recv() => res,
+                batch = rx.recv() => {
+                    match batch {
+                        Some(b) => ingest_batch(
+                            b,
+                            &mut in_flight_or_queued,
+                            &mut pending_hashes,
+                            &mut tasks_queue,
+                        )?,
+                        None => rx_closed = true,
+                    }
+                    None
+                }
+            }
+        } else if peers_busy {
+            tokio::time::timeout(Duration::from_millis(10), task_receiver.recv())
+                .await
+                .ok()
+                .flatten()
+        } else {
+            task_receiver.recv().await
+        };
+        SNAP_TELEMETRY.record_wait_peer(wait_start.elapsed());
+
+        if let Some(res) = maybe_res {
+            inflight = inflight.saturating_sub(1);
+            record_worker_feedback(peers, res.peer_id, res.outcome)?;
+            if !res.missing_hashes.is_empty() {
+                tasks_queue.push_back(res.missing_hashes);
+            }
+            for (hash, code) in res.matched {
+                write_buf_bytes = write_buf_bytes.saturating_add(code.len());
+                write_buf.push((
+                    hash,
+                    ethrex_common::types::Code::from_bytecode_unchecked(code, hash),
+                ));
+                total_downloaded += 1;
+            }
+            if write_buf.len() >= CODE_WRITE_FLUSH_COUNT
+                || write_buf_bytes >= CODE_WRITE_FLUSH_BYTES
+            {
+                flush_streaming_code_batch(
+                    store,
+                    &mut write_buf,
+                    &mut write_buf_bytes,
+                    &mut in_flight_or_queued,
+                )
+                .await?;
+            }
+        }
+    }
+
+    flush_streaming_code_batch(
+        store,
+        &mut write_buf,
+        &mut write_buf_bytes,
+        &mut in_flight_or_queued,
+    )
+    .await?;
+    while workers.join_next().await.is_some() {}
+    Ok(total_downloaded)
 }
 
 /// Download one pivot's storage ranges. This entry point preserves the
@@ -3443,5 +3839,59 @@ mod tests {
         assert!(futures::poll!(&mut response).is_pending());
         tx.send(42).await.expect("send");
         assert_eq!(response.await, Some(42));
+    }
+
+    #[tokio::test]
+    async fn streaming_bytecodes_deduplicates_already_stored_hashes_without_peers() {
+        let store = Store::new("", EngineType::InMemory).expect("store");
+        let code = Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xf3]);
+        let code_hash = ethrex_common::utils::keccak(&code);
+        store
+            .write_account_code_batch(vec![(
+                code_hash,
+                ethrex_common::types::Code::from_bytecode_unchecked(code, code_hash),
+            )])
+            .await
+            .expect("seed code");
+
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let node = crate::types::Node::new(
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            30303,
+            30303,
+            crate::utils::public_key_from_signing_key(&signer),
+        );
+        let peer_table = crate::peer_table::PeerTableServer::spawn(
+            node.node_id(),
+            crate::peer_table::TARGET_PEERS,
+            store.clone(),
+        );
+        let blockchain = std::sync::Arc::new(ethrex_blockchain::Blockchain::default_with_store(
+            store.clone(),
+        ));
+        let ctx = crate::network::P2PContext::new(
+            node.clone(),
+            crate::types::NetworkConfig::from_node(&node),
+            tokio_util::task::TaskTracker::new(),
+            signer,
+            peer_table.clone(),
+            store.clone(),
+            blockchain,
+            "ethrex/stream-code-test".into(),
+            None,
+            1000,
+            100.0,
+        )
+        .expect("ctx");
+        let initiator = crate::rlpx::initiator::RLPxInitiator::spawn(ctx);
+        let mut peers = PeerHandler::new(peer_table, initiator);
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(vec![code_hash, code_hash]).await.expect("send");
+        drop(tx);
+
+        let downloaded = request_bytecodes_streaming(&mut peers, &store, vec![code_hash], rx)
+            .await
+            .expect("streaming should complete without peers when all hashes already exist");
+        assert_eq!(downloaded, 0);
     }
 }

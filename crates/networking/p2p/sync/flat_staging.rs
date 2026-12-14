@@ -181,7 +181,7 @@ struct AccountRunMeta {
     size_bytes: u64,
     min_key: H256,
     max_key: H256,
-    sparse_index: Vec<(H256, u64)>,
+    sparse_index: Arc<[(H256, u64)]>,
     /// Original writing file descriptor held until `sync_data()` completes so Linux VFS
     /// asynchronous writeback errors (`errseq_t`) can never be lost by closing & reopening.
     pending_sync_file: Option<Arc<File>>,
@@ -195,7 +195,7 @@ struct StorageRunMeta {
     size_bytes: u64,
     min_account: H256,
     max_account: H256,
-    sparse_index: Vec<(H256, H256, u64)>,
+    sparse_index: Arc<[(H256, H256, u64)]>,
     /// Original writing file descriptor held until `sync_data()` completes.
     pending_sync_file: Option<Arc<File>>,
 }
@@ -3173,7 +3173,7 @@ struct CachedAccountRun {
     seq: u64,
     min_key: H256,
     max_key: H256,
-    sparse_index: Vec<(H256, u64)>,
+    sparse_index: Arc<[(H256, u64)]>,
     reader: BufReader<File>,
     pos: u64,
     data_end: u64,
@@ -3195,7 +3195,7 @@ impl CachedAccountRun {
             seq: meta.seq,
             min_key: meta.min_key,
             max_key: meta.max_key,
-            sparse_index: meta.sparse_index.clone(),
+            sparse_index: Arc::clone(&meta.sparse_index),
             reader: BufReader::with_capacity(RANGE_READ_BUF_CAPACITY, file),
             pos: 0,
             data_end,
@@ -3437,7 +3437,7 @@ struct CachedStorageRun {
     seq: u64,
     min_account: H256,
     max_account: H256,
-    sparse_index: Vec<(H256, H256, u64)>,
+    sparse_index: Arc<[(H256, H256, u64)]>,
     reader: BufReader<File>,
     pos: u64,
     data_end: u64,
@@ -3458,7 +3458,7 @@ impl CachedStorageRun {
             seq: meta.seq,
             min_account: meta.min_account,
             max_account: meta.max_account,
-            sparse_index: meta.sparse_index.clone(),
+            sparse_index: Arc::clone(&meta.sparse_index),
             reader: BufReader::with_capacity(RANGE_READ_BUF_CAPACITY, file),
             pos: 0,
             data_end,
@@ -4815,7 +4815,7 @@ fn write_account_run_file_fallible_opt(
         size_bytes,
         min_key,
         max_key,
-        sparse_index,
+        sparse_index: sparse_index.into(),
         pending_sync_file: Some(Arc::new(file)),
     }))
 }
@@ -4970,7 +4970,7 @@ fn index_account_run_file(
         size_bytes,
         min_key,
         max_key,
-        sparse_index,
+        sparse_index: sparse_index.into(),
         pending_sync_file: None,
     }))
 }
@@ -5076,7 +5076,7 @@ fn write_storage_run_file_fallible_opt(
         size_bytes,
         min_account,
         max_account,
-        sparse_index,
+        sparse_index: sparse_index.into(),
         pending_sync_file: Some(Arc::new(file)),
     }))
 }
@@ -5209,7 +5209,7 @@ fn index_storage_run_file(
         size_bytes,
         min_account,
         max_account,
-        sparse_index,
+        sparse_index: sparse_index.into(),
         pending_sync_file: None,
     }))
 }

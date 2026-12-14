@@ -122,7 +122,13 @@ pub trait ShardedFlatStateSource: Sync {
         shard_idx: usize,
         bucket_lo: u8,
         bucket_hi: u8,
-    ) -> Result<(BulkAccountIter<'a>, Box<dyn ShardedFlatStateSlotOpener<'a> + 'a>), StoreError>;
+    ) -> Result<
+        (
+            BulkAccountIter<'a>,
+            Box<dyn ShardedFlatStateSlotOpener<'a> + 'a>,
+        ),
+        StoreError,
+    >;
 }
 
 /// Lock-free clonable Wave-1 pre-merkle prefetch handle bound to an active Format v2 inline-Merkle
