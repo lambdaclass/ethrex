@@ -504,3 +504,40 @@ async fn a_failed_body_fetch_starts_a_sync_only_on_the_next_update_to_its_head()
         "the next update to the fetch's head syncs toward it"
     );
 }
+
+/// A failed body fetch is remembered by the bodies it did not get, not by the head it
+/// was for: an update to a later head on the same branch, which needs the same body,
+/// starts the sync instead of fetching again (and again, as the head advances).
+#[tokio::test]
+async fn a_failed_body_fetch_makes_a_later_head_on_the_branch_sync() {
+    let (store, _dir) = setup_store().await;
+    let (_head_a, chain_b, _builder, _builder_dir) =
+        chain_b_on_a_store_with_chain_a(&store, true).await;
+    let head_b = chain_b.last().unwrap();
+    let earlier = &chain_b[chain_b.len() - 2];
+    let context = ethrex_rpc::test_utils::default_context_with_storage(store.clone()).await;
+    let syncer = context.syncer.clone().expect("a sync manager");
+
+    let status = forkchoice_updated(&context, earlier.hash()).await;
+    assert_eq!(status["status"], "SYNCING", "{status}");
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while syncer.is_fetching_block_bodies() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the fetch ends");
+    assert_eq!(
+        sync_target(&context),
+        H256::zero(),
+        "the failed fetch started no sync"
+    );
+
+    let status = forkchoice_updated(&context, head_b.hash()).await;
+    assert_eq!(status["status"], "SYNCING", "{status}");
+    assert_eq!(
+        sync_target(&context),
+        head_b.hash(),
+        "the later head needs the same body, so it syncs"
+    );
+}

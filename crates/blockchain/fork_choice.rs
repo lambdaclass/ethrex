@@ -764,20 +764,20 @@ async fn reorg_apply_deep(
                 %head_hash,
                 pivot_number,
                 side_chain_len = replay_iter.len(),
-                "replaying stashed ACCEPTED branch directly from extendable pivot"
+                "replaying an unexecuted branch directly from an extendable pivot"
             );
             let handle = tokio::runtime::Handle::current();
             std::thread::scope(|scope| {
                 std::thread::Builder::new()
-                    .name("stashed-branch-replay".to_string())
+                    .name("side-branch-replay".to_string())
                     .stack_size(DEEP_REORG_REPLAY_STACK_SIZE)
                     .spawn_scoped(scope, move || {
                         run_reorg_replay(&handle, blockchain, store, replay_iter, true)
                     })
                     .map_err(|e| {
-                        error!(error = %e, "stashed-branch: failed to spawn replay thread");
+                        error!(error = %e, "side-branch: failed to spawn replay thread");
                         InvalidForkChoice::StoreError(StoreError::Custom(format!(
-                            "stashed-branch: failed to spawn replay thread: {e}"
+                            "side-branch: failed to spawn replay thread: {e}"
                         )))
                     })?
                     .join()
@@ -838,7 +838,7 @@ async fn reorg_apply_deep(
     // `commit_to_disk` skips journaling flat-KV leaves past the generator frontier, so
     // journal entries written during (re)generation are missing those pre-images and the
     // overlay would serve stale flat-KV values. Until generation completes we return SYNCING
-    // and the CL retries once it finishes (checked after the direct stashed-branch replay
+    // and the CL retries once it finishes (checked after the direct side-branch replay
     // path above, which needs no journal overlay).
     if !store.flatkeyvalue_fully_generated()? {
         info!(%head_hash, "deferring deep-reorg apply: flat-KV generation still in progress");
@@ -1045,6 +1045,18 @@ fn run_reorg_replay(
             }
         };
         let parent_hash = block.header.parent_hash;
+        // A replayed block need not have come through `engine_newPayload`, whose payload
+        // version enforces the fork's header fields: a body stored from peers, or one whose
+        // record of execution a restart dropped, did not. Block validation checks the
+        // fields of later forks but not that a Shanghai+ header commits to withdrawals
+        // (EIP-4895), or that an earlier one does not, so check it here.
+        let shanghai = store
+            .get_chain_config()
+            .is_shanghai_activated(block.header.timestamp);
+        if shanghai != block.header.withdrawals_root.is_some() {
+            error!(%number, %block_hash, "deep-reorg: side-chain block's withdrawals root does not match its fork");
+            return Err(InvalidForkChoice::InvalidAncestor(parent_hash));
+        }
         // The first add_block triggers the reconciliation that folds the
         // overlay into the first new-chain disk commit. Time just the add_block
         // window so the histogram isolates the reconcile path (overlay-fold +

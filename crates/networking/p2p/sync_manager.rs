@@ -68,9 +68,9 @@ pub struct SyncManager {
     peers: PeerHandler,
     /// Set while a [`Self::fetch_block_bodies`] fetch runs, so at most one does.
     body_fetch_in_flight: Arc<AtomicBool>,
-    /// The forkchoice head of the last [`Self::fetch_block_bodies`] fetch, if peers did not
-    /// serve every body. The next forkchoice update to that head starts a sync instead.
-    failed_body_fetch: Arc<std::sync::Mutex<Option<H256>>>,
+    /// Blocks whose bodies a [`Self::fetch_block_bodies`] fetch did not get from peers.
+    /// The next forkchoice update that still needs one of them starts a sync instead.
+    failed_body_fetch: Arc<std::sync::Mutex<std::collections::HashSet<H256>>>,
 }
 
 impl SyncManager {
@@ -215,24 +215,24 @@ impl SyncManager {
     /// time.
     ///
     /// Called from the forkchoice handler, which forkchoice updates go through one at a
-    /// time. If the last fetch for `head` ended without every body, this update starts a
-    /// sync cycle toward `head` instead, as for any state this node cannot reach. The
-    /// fetch never starts a sync itself: by the time it ends, a later update may have
-    /// chosen another head.
+    /// time. If an earlier fetch did not get one of these bodies from peers, this update
+    /// starts a sync cycle toward `head` instead, as for any state this node cannot reach,
+    /// whichever head the earlier fetch was for (a later head on the same branch needs the
+    /// same body). The fetch never starts a sync itself: by the time it ends, a later
+    /// update may have chosen another head.
     pub fn fetch_block_bodies(self: &Arc<Self>, hashes: Vec<H256>, head: H256) {
-        let failed_for_head = {
+        let failed_before = {
             let mut failed = self
                 .failed_body_fetch
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if *failed == Some(head) {
-                *failed = None;
-                true
-            } else {
-                false
+            let any = hashes.iter().any(|hash| failed.contains(hash));
+            if any {
+                failed.retain(|hash| !hashes.contains(hash));
             }
+            any
         };
-        if failed_for_head {
+        if failed_before {
             self.sync_to_head(head);
             return;
         }
@@ -260,10 +260,20 @@ impl SyncManager {
                 }
             };
             if !complete {
-                *manager
+                let mut still_missing = Vec::new();
+                for hash in &hashes {
+                    if !matches!(
+                        manager.store.get_block_body_by_hash(*hash).await,
+                        Ok(Some(_))
+                    ) {
+                        still_missing.push(*hash);
+                    }
+                }
+                manager
                     .failed_body_fetch
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(head);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(still_missing);
             }
             manager.body_fetch_in_flight.store(false, Ordering::Release);
         });

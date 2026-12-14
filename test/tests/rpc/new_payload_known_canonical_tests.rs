@@ -922,3 +922,24 @@ async fn execution_witness_by_hash_waits_out_a_deep_reorg() {
         .expect("a witness once no pass is in flight");
     assert!(witness.get("state").is_some(), "{witness}");
 }
+
+/// A stored, unexecuted block whose header leaves out the withdrawals root on a fork that
+/// requires it (EIP-4895), which forkchoice would otherwise execute directly: invalid,
+/// not canonical. Block validation checks later forks' header fields, not this one, and
+/// such a block need not have come through `engine_newPayload`.
+#[tokio::test]
+async fn forkchoice_rejects_a_stored_head_without_the_withdrawals_root_its_fork_requires() {
+    let (built_1, _, _) = blocks_1_and_2().await;
+    let mut block = built_1.payload.clone();
+    block.header.withdrawals_root = None;
+    block.body.withdrawals = None;
+    block.header.hash = Default::default();
+    let store = store_with_unexecuted_block_1(&block, false).await;
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+
+    let ctx = default_context_with_storage(store.clone()).await;
+    let status = forkchoice_updated(&ctx, block.hash()).await;
+    assert_eq!(status["status"], "INVALID", "{status}");
+    assert_eq!(status["latestValidHash"], json!(genesis.hash()), "{status}");
+    assert!(!is_canonical(&store, &block));
+}
