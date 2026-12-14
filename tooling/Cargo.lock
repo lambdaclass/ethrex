@@ -9594,9 +9594,9 @@ dependencies = [
 
 [[package]]
 name = "spawned-concurrency"
-version = "0.8.0"
+version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da02834ca272603e01ffa99e4a62b66e39498ae066d8e21062d92e4622e28616"
+checksum = "0ed502f6715316abb9ea76cf1f9047fb16b16beddbae4892de9dd199d51c1a6c"
 dependencies = [
  "futures",
  "parking_lot 0.12.5",
@@ -9609,9 +9609,9 @@ dependencies = [
 
 [[package]]
 name = "spawned-macros"
-version = "0.8.0"
+version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e368e431187a02bb18bd41fa9b4e0dd890c74efd0caf2308d4fa33a1bb4c6216"
+checksum = "a507df22091c85417f5dfea1c818e2bd3cc9139dcb93670e6dceb9fffc43cf55"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9620,9 +9620,9 @@ dependencies = [
 
 [[package]]
 name = "spawned-rt"
-version = "0.8.0"
+version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf5a762cf874c37bb6b357a4ea82880da982ab59a38a108ace3264637b493c97"
+checksum = "8fc51813c6409f5b2dbd6b745c48cfb11a894b352de510bd43b70df921cff526"
 dependencies = [
  "ctrlc",
  "loom",
@@ -9632,14 +9632,13 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tracing",
- "tracing-subscriber 0.3.23",
 ]
 
 [[package]]
 name = "spawned-sim-libc"
-version = "0.8.0"
+version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1797c45ec3d62c6e25e25c5c8b6f82d3e0ae1c28ecde4ee3a5da2fb9469d3186"
+checksum = "365cf05c4569d4c26ff7186624910cc652f506e5dc738918a5b658adcef28ec5"
 dependencies = [
  "libc",
 ]

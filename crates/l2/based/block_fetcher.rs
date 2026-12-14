@@ -14,7 +14,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorStart as _, Context, Handler, send_after},
+    tasks::{ActorStart as _, Context, Init, send_after},
 };
 use tracing::{debug, error, info};
 
@@ -62,6 +62,8 @@ pub enum BlockFetcherError {
     ConversionError(String),
     #[error("Calculation Error: {0}")]
     CalculationError(String),
+    #[error("Failed to start the actor: {0}")]
+    Start(#[from] spawned_concurrency::StartError),
 }
 
 #[protocol]
@@ -334,15 +336,14 @@ impl BlockFetcher {
         sequencer_state: SequencerState,
     ) -> Result<(), BlockFetcherError> {
         let state = Self::new(cfg, store, rollup_store, blockchain, sequencer_state).await?;
-        let _actor_ref = state.start();
+        state.start().await?;
         Ok(())
     }
 
     #[started]
-    async fn started(&mut self, ctx: &Context<Self>) {
-        let _ = ctx
-            .send(block_fetcher_protocol::Fetch)
-            .inspect_err(|e| error!("Failed to send initial Fetch: {e}"));
+    async fn started(&mut self, _ctx: &Context<Self>) -> Init<Self> {
+        // The first round runs before any other message.
+        Init::continue_with(block_fetcher_protocol::Fetch)
     }
 
     #[send_handler]

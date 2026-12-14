@@ -23,7 +23,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, send_after},
+    tasks::{ActorRef, ActorStart as _, Context, send_after},
 };
 use tracing::{debug, error, info};
 
@@ -485,7 +485,7 @@ impl NativeL1Advancer {
             relayer_address,
             advance_interval_ms,
         );
-        advancer.start()
+        advancer.spawn()
     }
 
     #[started]
