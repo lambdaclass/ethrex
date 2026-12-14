@@ -624,6 +624,7 @@ async fn run(
     // Final post-state verification
     assert_committed_below_head(test_key, store, options.store_mode).await;
     check_poststate_against_db(test_key, test, store).await;
+    recheck_with_head_committed(test_key, test, store, options.store_mode).await;
     Ok(())
 }
 
@@ -720,6 +721,40 @@ async fn assert_committed_below_head(test_key: &str, store: &Store, mode: StoreM
         on_disk, expected,
         "{test_key}: a flat-commit store's disk is not at block {below}'s state"
     );
+}
+
+/// In [`StoreMode::FlatCommit`], commits the head's layer too and checks the post-state
+/// again, now read from disk alone. The check above reads through the head's layer,
+/// which answers for whatever the head changed (a storage wipe in the last block
+/// included), so only this one sees the flat rows the head's commit leaves.
+async fn recheck_with_head_committed(
+    test_key: &str,
+    test: &TestUnit,
+    store: &Store,
+    mode: StoreMode,
+) {
+    if mode != StoreMode::FlatCommit {
+        return;
+    }
+    let head = store
+        .get_latest_block_number()
+        .expect("Failed to read the head number");
+    let head_root = store
+        .get_block_header(head)
+        .expect("Failed to read the head header")
+        .expect("the head header is stored")
+        .state_root;
+    let on_disk = store
+        .disk_state_root_for_test()
+        .expect("Failed to read the state root on disk");
+    if on_disk == head_root {
+        return;
+    }
+    store
+        .commit_state_root_to_disk(head_root)
+        .await
+        .unwrap_or_else(|e| panic!("{test_key}: committing the head's layer failed: {e:?}"));
+    check_poststate_against_db(test_key, test, store).await;
 }
 
 /// Tracing target of the event the runner emits when it drops a delivered access
@@ -874,6 +909,9 @@ async fn run_two_pass_parallel(
     if options.flat_state_cache.is_some() {
         check_flat_state_cache(test_key, test, &blockchain2, &store2)?;
     }
+}
+
+    recheck_with_head_committed(test_key, test, &store2, options.store_mode).await;
     Ok(())
 }
 
@@ -1106,6 +1144,10 @@ pub async fn build_store_from_genesis(
 /// How many blocks below the head a [`StoreMode::FlatCommit`] layer is committed to
 /// disk at. With 1, the parent of every block is on disk and the block's own layer
 /// is in memory, so each block reads through one layer into the committed state.
+///
+/// A block built on an ancestor below the committed one would find no state to
+/// extend in this mode, as one built more than the node's own threshold below the
+/// head does on a node. No fixture in the suite has one; every mode runs all of it.
 pub const FLAT_COMMIT_THRESHOLD: usize = 1;
 
 /// Runs the node's flat key-value generator over the genesis state and waits for
@@ -1347,9 +1389,9 @@ async fn check_poststate_against_db(test_key: &str, test: &TestUnit, db: &Store)
 /// list reads zero. The post-state is the whole state, so anything else is a stale value
 /// that the store still serves, such as a flat row a storage wipe left behind.
 ///
-/// Every slot is read twice, through the read path the RPC serves (`get_storage_at`) and
-/// through the one block execution uses (`StoreVmDatabase`), since the two consult the
-/// layer cache and the flat tables in different ways.
+/// Every slot is read through the store's own lookup (`get_storage_at`) and through
+/// `StoreVmDatabase`, both unpinned and over a pinned state view as block execution
+/// uses it, since these consult the layer cache and the flat tables in different ways.
 fn check_dropped_state_reads_unset(
     test_key: &str,
     test: &TestUnit,
@@ -1405,7 +1447,7 @@ fn check_dropped_state_reads_unset(
                 .get_storage_slot(*addr, *key)
                 .expect("Failed to read from DB");
             for (path, value) in [
-                ("RPC", rpc),
+                ("store", rpc),
                 ("execution", execution),
                 ("pinned execution", pinned),
             ] {
