@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -82,6 +83,9 @@ const MAX_UNSYNCED_FDS_PER_SHARD: usize = 8;
 /// Flush in-memory healing overlay to a disk segment once it grows past this many entries.
 const ACCOUNT_OVERLAY_FLUSH_LIMIT: usize = 200_000;
 const STORAGE_OVERLAY_FLUSH_LIMIT: usize = 500_000;
+/// Bounded per-shard flush limit for [`StorageHealWriteBatch`] so giant range deletions stay
+/// compact in RAM (~2.5 MiB/shard cap) while normal healing responses still flush once.
+const STORAGE_HEAL_BATCH_FLUSH_LIMIT: usize = 32_768;
 
 /// Bounded chunk size for streaming range deletions so tombstones never spike RAM.
 const DELETE_STREAM_BATCH_SIZE: usize = 4_096;
@@ -988,7 +992,9 @@ impl SnapFlatStaging {
         Ok(())
     }
 
-    /// Upsert a healed storage slot into the shard overlay.
+    /// Upsert a healed storage slot into the shard overlay (test helper; production healing
+    /// batches mutations per response via [`StorageHealWriteBatch`]).
+    #[cfg(test)]
     pub fn upsert_slot(
         &self,
         account_hash: H256,
@@ -1006,6 +1012,48 @@ impl SnapFlatStaging {
         };
         if needs_flush {
             self.flush_storage_overlay(shard)?;
+        }
+        Ok(())
+    }
+
+    /// Flush all buffered storage mutations for a single shard in one write-lock acquisition.
+    fn flush_storage_heal_write_batch_shard(
+        &self,
+        shard: usize,
+        batch: &mut StorageHealWriteBatch,
+    ) -> Result<(), SyncError> {
+        let entries = &mut batch.per_shard[shard];
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let needs_flush = {
+            let mut guard = self.storage_shards[shard]
+                .write()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            for (account_hash, slot_hash, entry) in entries.drain(..) {
+                guard.overlay.insert((account_hash, slot_hash), entry);
+            }
+            guard.overlay.len() >= STORAGE_OVERLAY_FLUSH_LIMIT
+        };
+        if entries.capacity() > STORAGE_HEAL_BATCH_FLUSH_LIMIT {
+            entries.shrink_to(STORAGE_HEAL_BATCH_FLUSH_LIMIT);
+        }
+        if needs_flush {
+            self.flush_storage_overlay(shard)?;
+        }
+        Ok(())
+    }
+
+    /// Apply every per-shard mutation buffered in `batch` with a single write-lock acquisition
+    /// per touched shard (avoiding per-leaf write locks and mid-response reader-cache invalidation).
+    pub fn apply_storage_heal_write_batch(
+        &self,
+        batch: &mut StorageHealWriteBatch,
+    ) -> Result<(), SyncError> {
+        for shard in 0..SHARD_COUNT {
+            if !batch.per_shard[shard].is_empty() {
+                self.flush_storage_heal_write_batch_shard(shard, batch)?;
+            }
         }
         Ok(())
     }
@@ -1503,6 +1551,40 @@ impl SnapFlatStaging {
         Ok(())
     }
 
+    /// Collect tombstones for every live storage slot of `account_hash` in `[slot_lo, slot_hi]`
+    /// except optional `keep` into `batch`, reusing open shard readers from `cache` without
+    /// mutating the shard overlay mid-response (auto-flushing if `batch` exceeds the bounded
+    /// overlay flush limit so giant deletions stay O(1) RAM).
+    pub fn collect_delete_slot_range_cached(
+        &self,
+        cache: &mut StorageShardReaderCache,
+        account_hash: H256,
+        slot_lo: H256,
+        slot_hi: H256,
+        keep: Option<H256>,
+        batch: &mut StorageHealWriteBatch,
+    ) -> Result<(), SyncError> {
+        if slot_lo > slot_hi {
+            return Ok(());
+        }
+        let shard = shard_for_account(account_hash);
+        let lo = (account_hash, slot_lo);
+        let hi = (account_hash, slot_hi);
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let iter = CachedStorageMergeIter::new(runs, overlay_slice, lo, hi)?;
+        for item in iter {
+            let (_, slot, _) = item?;
+            if keep == Some(slot) {
+                continue;
+            }
+            batch.push_tombstone(account_hash, slot);
+            if batch.per_shard[shard].len() >= STORAGE_HEAL_BATCH_FLUSH_LIMIT {
+                self.flush_storage_heal_write_batch_shard(shard, batch)?;
+            }
+        }
+        Ok(())
+    }
+
     fn for_each_live_slot_in_range_cached(
         &self,
         cache: &mut StorageShardReaderCache,
@@ -1633,13 +1715,15 @@ impl SnapFlatStaging {
     }
 
     /// Inspect all 16 children of a storage `Node::Branch` at `storage_path` (`storage_path.len() < 64`)
-    /// in ONE SINGLE streaming pass over `[lo(storage_path), hi(storage_path)]` using `cache`.
+    /// in ONE SINGLE streaming pass over `[lo(storage_path), hi(storage_path)]` using `cache`,
+    /// recording any `DeleteEmpty` tombstones into `write_batch` instead of acquiring write locks per nibble.
     pub fn inspect_storage_branch_cached(
         &self,
         cache: &mut StorageShardReaderCache,
         account_hash: H256,
         storage_path: &Nibbles,
         actions: &[BranchChildAction; 16],
+        write_batch: &mut StorageHealWriteBatch,
     ) -> Result<[Option<H256>; 16], SyncError> {
         let depth = storage_path.len();
         debug_assert!(depth < 64);
@@ -1679,17 +1763,17 @@ impl SnapFlatStaging {
                     }
                 }
                 BranchChildAction::DeleteEmpty => {
-                    let mut chunk = Vec::with_capacity(DELETE_STREAM_BATCH_SIZE);
                     while let Some(peek_res) = iter.peek() {
                         match peek_res {
                             Ok((_, slot, _)) if nibble_at(*slot, depth) == nib => {
                                 if let Some(Ok((_, del_slot, _))) = iter.next() {
-                                    chunk.push(del_slot);
-                                    if chunk.len() >= DELETE_STREAM_BATCH_SIZE {
-                                        self.tombstone_storage_chunk(
+                                    write_batch.push_tombstone(account_hash, del_slot);
+                                    if write_batch.per_shard[shard].len()
+                                        >= STORAGE_HEAL_BATCH_FLUSH_LIMIT
+                                    {
+                                        self.flush_storage_heal_write_batch_shard(
                                             shard,
-                                            account_hash,
-                                            std::mem::take(&mut chunk),
+                                            write_batch,
                                         )?;
                                     }
                                 }
@@ -1701,9 +1785,6 @@ impl SnapFlatStaging {
                             }
                             _ => break,
                         }
-                    }
-                    if !chunk.is_empty() {
-                        self.tombstone_storage_chunk(shard, account_hash, chunk)?;
                     }
                 }
                 BranchChildAction::HashChild => {
@@ -1879,15 +1960,17 @@ impl SnapFlatStaging {
     }
 
     /// Build a per-contract storage MPT hash index, checking both `staleness_timestamp` and
-    /// optional `prep_deadline` every 4,096 raw merge steps (including tombstones and shadowed
-    /// duplicates) while reusing open shard file handles from `cache` (P1-3 / P1-6 / P1-9).
+    /// optional `(prep_deadline, has_ready)` every 4,096 raw merge steps (including tombstones
+    /// and shadowed duplicates) while reusing open shard file handles from `cache` (P1-3 / P1-6 / P1-9).
+    /// When `has_ready` transitions to `true` from any concurrent worker, the deadline activates
+    /// dynamically so a huge contract on one shard never starves ready contracts on other shards.
     pub fn build_storage_hash_index_until_cached(
         &self,
         cache: &mut StorageShardReaderCache,
         account_hash: H256,
         max_cache_depth: usize,
         staleness_timestamp: u64,
-        prep_deadline: Option<Instant>,
+        prep_deadline: Option<(Instant, &AtomicBool)>,
     ) -> Result<StorageIndexBuildOutcome, SyncError> {
         let depth = max_cache_depth.min(STORAGE_HASH_CACHE_DEPTH);
         let shard = shard_for_account(account_hash);
@@ -3263,6 +3346,30 @@ impl CachedStorageRun {
     }
 }
 
+/// Per-shard batched storage mutations collected across a single `GetTrieNodes` healing
+/// response and flushed ONCE per touched shard via [`SnapFlatStaging::apply_storage_heal_write_batch`].
+#[derive(Default)]
+pub struct StorageHealWriteBatch {
+    per_shard: [Vec<(H256, H256, Option<U256>)>; SHARD_COUNT],
+}
+
+impl StorageHealWriteBatch {
+    /// Buffer a storage slot upsert (zero value becomes a tombstone).
+    #[inline]
+    pub fn push_upsert(&mut self, account_hash: H256, slot_hash: H256, value: U256) {
+        let shard = shard_for_account(account_hash);
+        let entry = if value.is_zero() { None } else { Some(value) };
+        self.per_shard[shard].push((account_hash, slot_hash, entry));
+    }
+
+    /// Buffer a storage slot deletion tombstone.
+    #[inline]
+    pub fn push_tombstone(&mut self, account_hash: H256, slot_hash: H256) {
+        let shard = shard_for_account(account_hash);
+        self.per_shard[shard].push((account_hash, slot_hash, None));
+    }
+}
+
 /// Reusable single-shard open file cache for storage healing and replacement batches.
 #[derive(Default)]
 pub struct StorageShardReaderCache {
@@ -3395,7 +3502,7 @@ impl<'a> CachedStorageMergeIter<'a> {
     fn next_until(
         &mut self,
         staleness_timestamp: u64,
-        prep_deadline: Option<Instant>,
+        prep_deadline: Option<(Instant, &AtomicBool)>,
         ops: &mut usize,
     ) -> Option<Result<StorageStep, SyncError>> {
         if self.failed {
@@ -3408,7 +3515,10 @@ impl<'a> CachedStorageMergeIter<'a> {
                 {
                     return Some(Ok(StorageStep::Stale));
                 }
-                if prep_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                if let Some((dl, has_ready)) = prep_deadline
+                    && has_ready.load(Ordering::Acquire)
+                    && Instant::now() >= dl
+                {
                     return Some(Ok(StorageStep::PrepBudgetExceeded));
                 }
             }
@@ -3425,7 +3535,10 @@ impl<'a> CachedStorageMergeIter<'a> {
                     {
                         return Some(Ok(StorageStep::Stale));
                     }
-                    if prep_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    if let Some((dl, has_ready)) = prep_deadline
+                        && has_ready.load(Ordering::Acquire)
+                        && Instant::now() >= dl
+                    {
                         return Some(Ok(StorageStep::PrepBudgetExceeded));
                     }
                 }

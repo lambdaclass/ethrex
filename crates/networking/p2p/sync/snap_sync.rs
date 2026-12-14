@@ -43,8 +43,8 @@ use crate::sync::backfill::reconcile_frontier;
 use crate::sync::bal_healing::advance_state_via_bals;
 use crate::sync::code_collector::{CodeHashCollector, download_required_codes};
 use crate::sync::flat_healing::{
-    FlatHealingTimings, heal_flat_state_wrap, heal_flat_storage,
-    partition_healed_storage_for_bulk_redownload,
+    FlatHealingTimings, FlatStorageHealOutcome, clear_escalated_storage_accounts,
+    heal_flat_state_wrap, heal_flat_storage, partition_healed_storage_for_bulk_redownload,
 };
 use crate::sync::flat_staging::{
     ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, SHARD_COUNT, SnapFlatStaging,
@@ -1310,6 +1310,8 @@ async fn snap1_ethrexdb_direct_sync(
         let mut healing_done = false;
         let mut bulk_redownload_attempts: HashMap<H256, (u8, u8)> = HashMap::new();
         let mut bulk_exhausted: HashSet<H256> = HashSet::new();
+        let mut heavy_escalation_count: HashMap<H256, u8> = HashMap::new();
+        let mut escalated_on_current_pivot: HashSet<H256> = HashSet::new();
         let mut partition_start_shard: usize = 0;
         while !healing_done {
             if block_is_stale(pivot_header) {
@@ -1331,7 +1333,12 @@ async fn snap1_ethrexdb_direct_sync(
                 )
                 .await
                 {
-                    Ok(new_pivot) => *pivot_header = new_pivot,
+                    Ok(new_pivot) => {
+                        if new_pivot.state_root != pivot_header.state_root {
+                            escalated_on_current_pivot.clear();
+                        }
+                        *pivot_header = new_pivot;
+                    }
                     Err(err) => {
                         let _ = bg_codes.cancel_and_drain().await;
                         return Err(err);
@@ -1548,12 +1555,25 @@ async fn snap1_ethrexdb_direct_sync(
                 }
             }
 
-            healing_done = {
+            // Cap heavy-healer escalation to at most 1 per contract per pivot and 2 total across
+            // pivots so a genuinely churning mega-contract can never bounce forever.
+            let mut no_escalate: HashSet<H256> =
+                HashSet::with_capacity(bulk_exhausted.len() + escalated_on_current_pivot.len());
+            no_escalate.extend(bulk_exhausted.iter().copied());
+            no_escalate.extend(escalated_on_current_pivot.iter().copied());
+            for (&acct, &count) in &heavy_escalation_count {
+                if count >= 2 {
+                    no_escalate.insert(acct);
+                }
+            }
+
+            let storage_outcome = {
                 let _heal_timer = SNAP_TELEMETRY.time_healing();
                 match heal_flat_storage(
                     pivot_header.state_root,
                     &staging,
                     &mut storage_accounts,
+                    &no_escalate,
                     peers,
                     calculate_staleness_timestamp(pivot_header.timestamp),
                     &mut global_storage_leafs_healed,
@@ -1561,13 +1581,42 @@ async fn snap1_ethrexdb_direct_sync(
                 )
                 .await
                 {
-                    Ok(done) => done,
+                    Ok(outcome) => outcome,
                     Err(err) => {
                         let _ = bg_codes.cancel_and_drain().await;
                         return Err(err);
                     }
                 }
             };
+
+            match storage_outcome {
+                FlatStorageHealOutcome::Complete => {
+                    healing_done = true;
+                }
+                FlatStorageHealOutcome::Stale { escalated }
+                | FlatStorageHealOutcome::EscalatedHeavy(escalated) => {
+                    if !escalated.is_empty() {
+                        for &acct in &escalated {
+                            escalated_on_current_pivot.insert(acct);
+                            heavy_escalation_count
+                                .entry(acct)
+                                .and_modify(|c| *c = c.saturating_add(1))
+                                .or_insert(1);
+                        }
+                        // Clear stale partial staged slots so the upcoming bulk `GetStorageRanges`
+                        // pass produces an exact local storage root (even for multi-interval
+                        // mega-contracts) and crash-recovers cleanly if interrupted.
+                        if let Err(err) =
+                            clear_escalated_storage_accounts(&staging, escalated, &mut heal_timings)
+                                .await
+                        {
+                            let _ = bg_codes.cancel_and_drain().await;
+                            return Err(err);
+                        }
+                    }
+                    healing_done = false;
+                }
+            }
         }
     }
     *METRICS.heal_end_time.lock().await = Some(SystemTime::now());
