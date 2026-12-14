@@ -39,10 +39,11 @@ impl RpcHandler for ExecutionWitnessByBlockHashRequest {
             .await?
             .ok_or(RpcErr::Internal("Block not found".to_string()))?;
 
-        // Check if we have a cached witness for this block
-        if let Some(json_bytes) = context
-            .storage
-            .get_witness_json_bytes(block.header.number, block.hash())?
+        // Only serve a cached witness for blocks this node has validated.
+        if is_validated(&context, &block.header).await?
+            && let Some(json_bytes) = context
+                .storage
+                .get_witness_json_bytes(block.header.number, block.hash())?
         {
             return serde_json::from_slice(&json_bytes)
                 .map_err(|e| RpcErr::Internal(format!("Failed to parse cached witness: {e}")));
@@ -147,4 +148,181 @@ async fn execute_validated(context: &RpcApiContext, block: Block) -> Result<(), 
         .await
         .map_err(|e| RpcErr::Internal(format!("Block execution task failed: {e}")))?
         .map_err(|e| RpcErr::Internal(format!("Block {hash:#x} failed validation: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::default_context_with_storage;
+    use bytes::Bytes;
+    use ethrex_blockchain::{
+        Blockchain,
+        fork_choice::apply_fork_choice,
+        payload::{BuildPayloadArgs, create_payload},
+    };
+    use ethrex_common::{
+        H256,
+        types::{Block, DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, Genesis},
+    };
+    use ethrex_storage::{EngineType, Store};
+    use std::path::Path;
+
+    async fn build_prague_block_and_store() -> (Block, Store) {
+        let genesis_path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../fixtures/genesis/execution-api.json"
+        ));
+        let genesis = Genesis::try_from(genesis_path).expect("load genesis");
+        let mut store =
+            Store::new("witness-by-hash-test", EngineType::InMemory).expect("create store");
+        store.add_initial_state(genesis).await.expect("add genesis");
+        let blockchain = Blockchain::for_test_harness(store.clone());
+        let genesis_header = store
+            .get_block_header(0)
+            .expect("read genesis header")
+            .expect("genesis header present");
+        let args = BuildPayloadArgs {
+            parent: genesis_header.hash(),
+            timestamp: genesis_header.timestamp + 12,
+            fee_recipient: Default::default(),
+            random: H256::zero(),
+            withdrawals: Some(Vec::new()),
+            beacon_root: Some(H256::zero()),
+            slot_number: None,
+            version: 1,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+        };
+        let template = create_payload(&args, &store, Bytes::new()).expect("create payload");
+        let built = blockchain.build_payload(template).expect("build payload");
+        (built.payload, store)
+    }
+
+    #[tokio::test]
+    async fn stashed_forged_block_is_rejected_and_remains_unvalidated() {
+        let (valid_block, store) = build_prague_block_and_store().await;
+
+        // Forge an invalid block that still matches the post-execution state root
+        // (wrong `gas_used` + `receipts_root`). Previously, calling
+        // `debug_executionWitnessByBlockHash` on this stashed ACCEPTED block ran
+        // unvalidated `vm.execute_block` + `store_block`, clearing the stash marker
+        // and marking the invalid block as validated.
+        let mut forged_block = valid_block.clone();
+        forged_block.header.gas_used = forged_block.header.gas_used.saturating_add(21_000);
+        forged_block.header.receipts_root = H256::repeat_byte(0xab);
+        let _ = forged_block.header.hash.take();
+        let forged_hash = forged_block.hash();
+        let valid_hash = valid_block.hash();
+        assert_ne!(
+            forged_hash, valid_hash,
+            "forged block must have a distinct hash"
+        );
+
+        store
+            .stash_accepted_block(forged_block.clone())
+            .await
+            .expect("stash forged block");
+
+        let ctx = default_context_with_storage(store.clone()).await;
+
+        assert!(
+            !store
+                .is_block_validated_async(
+                    forged_block.header.number,
+                    forged_hash,
+                    forged_block.header.state_root,
+                )
+                .await
+                .expect("check validated before"),
+            "forged stashed block must start unvalidated"
+        );
+
+        let err = ExecutionWitnessByBlockHashRequest {
+            block_hash: forged_hash,
+        }
+        .handle(ctx.clone())
+        .await
+        .expect_err("forged stashed block must be rejected");
+        assert!(
+            matches!(err, RpcErr::Internal(_)),
+            "expected Internal error, got {err:?}"
+        );
+
+        assert!(
+            !store
+                .is_block_validated_async(
+                    forged_block.header.number,
+                    forged_hash,
+                    forged_block.header.state_root,
+                )
+                .await
+                .expect("check validated after"),
+            "forged stashed block must remain unvalidated after witness RPC"
+        );
+        assert!(
+            store
+                .is_block_stashed_accepted_async(forged_hash)
+                .await
+                .expect("check stashed after"),
+            "forged stashed block must keep its ACCEPTED stash marker"
+        );
+    }
+
+    #[tokio::test]
+    async fn validated_canonical_block_generates_execution_witness() {
+        let (block, store) = build_prague_block_and_store().await;
+        let block_hash = block.hash();
+        let ctx = default_context_with_storage(store.clone()).await;
+
+        ctx.blockchain
+            .add_block(block.clone())
+            .expect("import valid block");
+        apply_fork_choice(&ctx.storage, block_hash, block_hash, block_hash, None)
+            .await
+            .expect("apply fork choice");
+
+        let response = ExecutionWitnessByBlockHashRequest { block_hash }
+            .handle(ctx.clone())
+            .await
+            .expect("validated canonical block must generate execution witness");
+
+        let witness: RpcExecutionWitness =
+            serde_json::from_value(response).expect("valid RpcExecutionWitness JSON");
+        assert!(
+            !witness.headers.is_empty(),
+            "generated witness must include at least the parent header"
+        );
+    }
+
+    #[tokio::test]
+    async fn validated_non_canonical_block_generates_execution_witness() {
+        let (block, store) = build_prague_block_and_store().await;
+        let block_hash = block.hash();
+        let ctx = default_context_with_storage(store.clone()).await;
+
+        // Import & validate via `add_block` without advancing fork choice (non-canonical).
+        ctx.blockchain
+            .add_block(block.clone())
+            .expect("import valid non-canonical block");
+        assert_ne!(
+            ctx.storage
+                .get_canonical_block_hash(block.header.number)
+                .await
+                .expect("read canonical hash"),
+            Some(block_hash),
+            "block must be non-canonical before forkchoiceUpdated"
+        );
+
+        let response = ExecutionWitnessByBlockHashRequest { block_hash }
+            .handle(ctx.clone())
+            .await
+            .expect("validated non-canonical block must generate execution witness");
+
+        let witness: RpcExecutionWitness =
+            serde_json::from_value(response).expect("valid RpcExecutionWitness JSON");
+        assert!(
+            !witness.headers.is_empty(),
+            "generated witness must include at least the parent header"
+        );
+    }
 }

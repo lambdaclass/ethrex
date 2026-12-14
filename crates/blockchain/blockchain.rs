@@ -6966,6 +6966,49 @@ impl Blockchain {
         Ok(witness)
     }
 
+    fn validate_block_for_witness_persist(
+        &self,
+        block: &Block,
+        parent_header: &BlockHeader,
+        execution_result: &BlockExecutionResult,
+        bal: Option<&BlockAccessList>,
+    ) -> Result<(), ChainError> {
+        let chain_config = self.storage.get_chain_config();
+        // On L1, `ELASTICITY_MULTIPLIER` is fixed by consensus, so run the full
+        // pre-execution header/fork/blob/tx-type checks. L2 chains may configure a
+        // custom `elasticity_multiplier` outside `BlockchainOptions`, so L2 relies
+        // on the body and post-execution checks below plus `validate_state_root`.
+        if matches!(self.options.r#type, BlockchainType::L1) {
+            validate_block_pre_execution(
+                block,
+                parent_header,
+                &chain_config,
+                ELASTICITY_MULTIPLIER,
+            )?;
+            self.validate_l1_transaction_types(block)?;
+        }
+        validate_block_body(&block.header, &block.body, &NativeCrypto)
+            .map_err(|e| ChainError::InvalidBlock(InvalidBlockError::InvalidBody(e)))?;
+        validate_gas_used(execution_result.block_gas_used, &block.header)?;
+        validate_receipts_root_and_logs_bloom(
+            &block.header,
+            &execution_result.receipts,
+            &NativeCrypto,
+        )?;
+        validate_requests_hash(&block.header, &chain_config, &execution_result.requests)?;
+        validate_burned_fees(&block.header, &chain_config, execution_result.burned_fees)?;
+        if let Some(bal) = bal {
+            validate_block_access_list_hash(
+                &block.header,
+                &chain_config,
+                bal,
+                block.body.transactions.len(),
+                &NativeCrypto,
+            )?;
+        }
+        Ok(())
+    }
+
     pub async fn generate_witness_and_bal_for_blocks_with_fee_configs(
         &self,
         blocks: &[Block],
@@ -6978,6 +7021,22 @@ impl Blockchain {
             ))?
             .header;
 
+        // Never execute or persist blocks stashed as unvalidated `ACCEPTED`.
+        for block in blocks {
+            if self
+                .storage
+                .is_block_stashed_accepted_async(block.hash())
+                .await
+                .map_err(ChainError::StoreError)?
+            {
+                return Err(ChainError::WitnessGeneration(format!(
+                    "Block {} ({:#x}) is stashed as unvalidated ACCEPTED",
+                    block.header.number,
+                    block.hash()
+                )));
+            }
+        }
+
         // Get state at previous block
         let trie = self
             .storage
@@ -6987,7 +7046,7 @@ impl Blockchain {
             .ok_or(ChainError::ParentStateNotFound)?;
         let initial_state_root = trie.hash_no_commit(&NativeCrypto);
 
-        let (mut current_trie_witness, mut trie) = TrieLogger::open_trie(trie);
+        let (mut current_trie_witness, initial_trie) = TrieLogger::open_trie(trie);
 
         // For each block, a new TrieLogger will be opened, each containing the
         // witness accessed during the block execution. We need to accumulate
@@ -7004,15 +7063,17 @@ impl Blockchain {
         let mut used_trie_nodes = Vec::new();
 
         // Store the root node in case the block is empty and the witness does not record any nodes
-        let root_node = trie.root_node().map_err(|_| {
+        let root_node = initial_trie.root_node().map_err(|_| {
             ChainError::WitnessGeneration("Failed to get root state node".to_string())
         })?;
+        let mut next_trie = Some(initial_trie);
 
         let mut blockhash_opcode_references = HashMap::new();
         let mut codes = Vec::new();
         let mut block_access_lists: Vec<Option<BlockAccessList>> = Vec::with_capacity(blocks.len());
 
         for (i, block) in blocks.iter().enumerate() {
+            let trie = next_trie.take().ok_or(ChainError::ParentStateNotFound)?;
             let parent_hash = block.header.parent_hash;
             let parent_header = self
                 .storage
@@ -7022,11 +7083,13 @@ impl Blockchain {
 
             // This assumes that the user has the necessary state stored already,
             // so if the user only has the state previous to the first block, it
-            // will fail in the second iteration of this for loop. To ensure this,
-            // doesn't fail, later in this function we store the new state after
-            // re-execution.
-            let vm_db: DynVmDatabase =
-                Box::new(StoreVmDatabase::new(self.storage.clone(), parent_header)?);
+            // will fail in the second iteration of this for loop. To ensure this
+            // doesn't fail for multi-block callers starting from pre-state only,
+            // we validate and store missing intermediate block states below.
+            let vm_db: DynVmDatabase = Box::new(StoreVmDatabase::new(
+                self.storage.clone(),
+                parent_header.clone(),
+            )?);
 
             let logger = Arc::new(DatabaseLogger::new(Arc::new(vm_db)));
 
@@ -7160,10 +7223,9 @@ impl Blockchain {
                     used_storage_tries,
                 )?;
 
-            // We cannot ensure that the users of this function have the necessary
-            // state stored, so in order for it to not assume anything, we update
-            // the storage with the new state after re-execution
-            self.store_block(block.clone(), account_updates_list, execution_result)?;
+            // Always check that the post-execution state root matches the block header,
+            // even when we skip persisting the block back to storage.
+            validate_state_root(&block.header, account_updates_list.state_trie_hash)?;
 
             for (address, (witness, _storage_trie)) in storage_tries_after_update {
                 let mut witness = witness.lock().map_err(|_| {
@@ -7174,16 +7236,6 @@ impl Blockchain {
                 used_trie_nodes.extend_from_slice(&witness);
                 touched_account_storage_slots.entry(address).or_default();
             }
-
-            let (new_state_trie_witness, updated_trie) = TrieLogger::open_trie(
-                self.storage
-                    .state_trie(block.header.hash())
-                    .map_err(ChainError::StoreError)?
-                    .ok_or(ChainError::ParentStateNotFound)?,
-            );
-
-            // Use the updated state trie for the next block
-            trie = updated_trie;
 
             for state_trie_witness in current_trie_witness
                 .lock()
@@ -7196,7 +7248,54 @@ impl Blockchain {
                     .insert(*state_trie_witness.0, state_trie_witness.1.clone());
             }
 
-            current_trie_witness = new_state_trie_witness;
+            if i + 1 < blocks.len() {
+                let block_hash = block.header.hash();
+                // `Store::state_trie` only checks that the header exists and does not
+                // verify state availability, whereas `StoreVmDatabase::new` on the next
+                // iteration requires `has_state_root(block.header.state_root)`. Require
+                // both the stored header and materialized state root before skipping
+                // intermediate persistence.
+                let has_materialized_state = self
+                    .storage
+                    .get_block_header_by_hash(block_hash)
+                    .map_err(ChainError::StoreError)?
+                    .is_some()
+                    && self
+                        .storage
+                        .has_state_root(block.header.state_root)
+                        .map_err(ChainError::StoreError)?;
+
+                let updated_base_trie = if has_materialized_state {
+                    self.storage
+                        .state_trie(block_hash)
+                        .map_err(ChainError::StoreError)?
+                        .ok_or(ChainError::ParentStateNotFound)?
+                } else {
+                    // Only persist intermediate blocks when the caller's store lacks
+                    // their header or state root (e.g., L2 one-time checkpoint or
+                    // stateless test runner), and validate the block first so witness
+                    // generation can never mark an invalid block as validated.
+                    let block_bal = block_access_lists.last().and_then(Option::as_ref);
+                    self.validate_block_for_witness_persist(
+                        block,
+                        &parent_header,
+                        &execution_result,
+                        block_bal,
+                    )?;
+                    self.store_block(block.clone(), account_updates_list, execution_result)?;
+                    self.storage
+                        .state_trie(block_hash)
+                        .map_err(ChainError::StoreError)?
+                        .ok_or(ChainError::ParentStateNotFound)?
+                };
+
+                let (new_state_trie_witness, updated_trie) =
+                    TrieLogger::open_trie(updated_base_trie);
+
+                // Use the updated state trie for the next block
+                next_trie = Some(updated_trie);
+                current_trie_witness = new_state_trie_witness;
+            }
         }
 
         used_trie_nodes.extend_from_slice(&Vec::from_iter(
@@ -16221,6 +16320,190 @@ mod tests {
         assert_eq!(bals.len(), blocks.len());
         // Pre-Amsterdam: no BAL is produced.
         assert!(bals.iter().all(|b| b.is_none()));
+    }
+
+    #[tokio::test]
+    async fn generate_witness_rejects_stashed_and_does_not_mark_unvalidated_blocks() {
+        let (blockchain, blocks) = build_test_blockchain_with_one_block().await;
+        let store = blockchain.store().clone();
+        let block = blocks[0].clone();
+        let block_hash = block.hash();
+
+        // Single-block witness generation must not persist/validate an un-imported block.
+        blockchain
+            .generate_witness_for_blocks(std::slice::from_ref(&block))
+            .await
+            .expect("single-block witness generation succeeds without storing");
+        assert!(
+            !store
+                .is_block_validated_async(block.header.number, block_hash, block.header.state_root)
+                .await
+                .expect("check validated"),
+            "witness generation for a single block must not mark it validated in store"
+        );
+
+        // Stashed unvalidated ACCEPTED block must be rejected outright and remain stashed.
+        let mut forged = block.clone();
+        forged.header.gas_used = forged.header.gas_used.saturating_add(21_000);
+        forged.header.receipts_root = H256::repeat_byte(0xcd);
+        let _ = forged.header.hash.take();
+        let forged_hash = forged.hash();
+        assert_ne!(forged_hash, block_hash);
+        store
+            .stash_accepted_block(forged.clone())
+            .await
+            .expect("stash forged block");
+
+        let err = blockchain
+            .generate_witness_for_blocks(std::slice::from_ref(&forged))
+            .await
+            .err()
+            .expect("stashed ACCEPTED block must be rejected");
+        assert!(
+            matches!(err, ChainError::WitnessGeneration(_)),
+            "expected WitnessGeneration error, got {err:?}"
+        );
+        assert!(
+            !store
+                .is_block_validated_async(
+                    forged.header.number,
+                    forged_hash,
+                    forged.header.state_root
+                )
+                .await
+                .expect("check forged validated"),
+            "forged stashed block must remain unvalidated"
+        );
+        assert!(
+            store
+                .is_block_stashed_accepted_async(forged_hash)
+                .await
+                .expect("check forged stashed"),
+            "forged stashed block must retain stash marker"
+        );
+
+        // Multi-block batch with an unstashed invalid first block (matching state_root
+        // but wrong gas_used/receipts_root) must fail full block validation before
+        // `store_block` can persist it.
+        let mut forged_unstashed = block.clone();
+        forged_unstashed.header.gas_used = forged_unstashed.header.gas_used.saturating_add(42_000);
+        let _ = forged_unstashed.header.hash.take();
+        let forged_unstashed_hash = forged_unstashed.hash();
+        assert_ne!(forged_unstashed_hash, block_hash);
+        assert_ne!(forged_unstashed_hash, forged_hash);
+        let mut child_placeholder = block.clone();
+        child_placeholder.header.number = forged_unstashed.header.number + 1;
+        child_placeholder.header.parent_hash = forged_unstashed_hash;
+        child_placeholder.header.timestamp = forged_unstashed.header.timestamp + 12;
+        let _ = child_placeholder.header.hash.take();
+
+        let err = blockchain
+            .generate_witness_for_blocks(&[forged_unstashed.clone(), child_placeholder])
+            .await
+            .err()
+            .expect("multi-block batch with invalid intermediate block must fail");
+        assert!(
+            matches!(err, ChainError::InvalidBlock(_)),
+            "expected InvalidBlock error, got {err:?}"
+        );
+        assert!(
+            !store
+                .is_block_validated_async(
+                    forged_unstashed.header.number,
+                    forged_unstashed_hash,
+                    forged_unstashed.header.state_root
+                )
+                .await
+                .expect("check unstashed forged validated"),
+            "invalid intermediate block must never be marked validated in store"
+        );
+    }
+
+    #[tokio::test]
+    async fn generate_witness_for_multi_block_replay_with_header_only_intermediate_state() {
+        // Build two valid consecutive blocks on a scratch store, then replay them on a
+        // fresh store that has genesis pre-state + both block headers stored, but NOT
+        // block 1's materialized state root. Witness generation must reconstruct block 1's
+        // intermediate state (after full validation) so block 2 executes and the resulting
+        // batch witness passes stateless validation.
+        let genesis_path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        ));
+        let genesis = Genesis::try_from(genesis_path).expect("load genesis");
+
+        let mut builder_store =
+            Store::new("builder.db", EngineType::InMemory).expect("create builder store");
+        builder_store
+            .add_initial_state(genesis.clone())
+            .await
+            .expect("add genesis to builder store");
+        let builder_chain = Blockchain::default_with_store(builder_store.clone());
+        let genesis_header = builder_store
+            .get_block_header(0)
+            .expect("read genesis")
+            .expect("genesis header");
+
+        let build_empty_child = |parent: &BlockHeader, store: &Store, chain: &Blockchain| {
+            let args = BuildPayloadArgs {
+                parent: parent.hash(),
+                timestamp: parent.timestamp + 12,
+                fee_recipient: H160::repeat_byte(0x42),
+                random: H256::zero(),
+                withdrawals: Some(Vec::new()),
+                beacon_root: Some(H256::repeat_byte((parent.number + 1) as u8)),
+                slot_number: None,
+                version: 1,
+                elasticity_multiplier: ELASTICITY_MULTIPLIER,
+                gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+            };
+            let template = create_payload(&args, store, Bytes::new()).expect("create payload");
+            chain
+                .build_payload(template)
+                .expect("build payload")
+                .payload
+        };
+
+        let block1 = build_empty_child(&genesis_header, &builder_store, &builder_chain);
+        builder_chain
+            .add_block(block1.clone())
+            .expect("import block1 into builder");
+        let block2 = build_empty_child(&block1.header, &builder_store, &builder_chain);
+        assert_ne!(
+            block1.header.state_root, genesis_header.state_root,
+            "block1 must mutate state (via EIP-4788 beacon root) so its state root is absent on replay store"
+        );
+
+        let mut replay_store =
+            Store::new("replay.db", EngineType::InMemory).expect("create replay store");
+        replay_store
+            .add_initial_state(genesis)
+            .await
+            .expect("add genesis to replay store");
+        replay_store
+            .add_block_headers(vec![block1.header.clone(), block2.header.clone()])
+            .await
+            .expect("pre-populate headers without intermediate state");
+        assert!(
+            !replay_store
+                .has_state_root(block1.header.state_root)
+                .expect("check block1 state root absent"),
+            "replay store must lack block1's materialized state root"
+        );
+
+        let replay_chain = Blockchain::default_with_store(replay_store.clone());
+        let batch = vec![block1, block2];
+        let witness = replay_chain
+            .generate_witness_for_blocks(&batch)
+            .await
+            .expect("multi-block witness generation with missing intermediate state must succeed");
+
+        ethrex_guest_program::l1::validate_blocks_statelessly(
+            &batch,
+            witness,
+            Arc::new(NativeCrypto),
+        )
+        .expect("multi-block witness must support stateless validation");
     }
 
     /// Asserts that every account and visible slot the flat state cache holds equals what the
