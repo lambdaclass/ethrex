@@ -891,6 +891,13 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
                     syncer.sync_to_head(fork_choice_state.head_block_hash);
                     ForkChoiceResponse::from(PayloadStatus::syncing())
                 }
+                // The branch's headers are stored and link to the canonical chain, but
+                // bodies needed to replay it are missing: SYNCING, and fetch them, so the
+                // consensus client's retry can replay the branch.
+                InvalidForkChoice::MissingBodies(hashes) => {
+                    syncer.fetch_block_bodies(hashes, fork_choice_state.head_block_hash);
+                    ForkChoiceResponse::from(PayloadStatus::syncing())
+                }
                 // TODO(#5564): handle arbitrary reorgs
                 InvalidForkChoice::StateNotReachable => {
                     // We can't reach the head's state from our DB (the nearest

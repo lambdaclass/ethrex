@@ -278,9 +278,10 @@ async fn deep_reorg_onto_a_branch_with_a_missing_body_is_syncing() {
     let result =
         apply_fork_choice_with_deep_reorg(&blockchain, head_b.hash(), H256::zero(), H256::zero())
             .await;
+    let missing = vec![chain_b[1].hash()];
     assert!(
-        matches!(result, Err(InvalidForkChoice::StateNotReachable)),
-        "a missing body must be answered as missing data, got {result:?}"
+        matches!(&result, Err(InvalidForkChoice::MissingBodies(hashes)) if *hashes == missing),
+        "a missing body must be answered as missing data, naming it, got {result:?}"
     );
     assert_eq!(
         store.get_canonical_block_hash(head_a.number).await.unwrap(),
@@ -291,4 +292,83 @@ async fn deep_reorg_onto_a_branch_with_a_missing_body_is_syncing() {
         store.has_state_root(head_a.state_root).unwrap(),
         "the aborted replay leaves chain A's head state readable"
     );
+
+    // Once the body is fetched (the Engine API asks peers for it), the consensus client's
+    // retry replays the branch.
+    let body = builder
+        .get_block_body_by_hash(chain_b[1].hash())
+        .await
+        .unwrap()
+        .expect("builder holds the body");
+    store
+        .add_block_body(chain_b[1].hash(), body)
+        .await
+        .expect("store the fetched body");
+    let head =
+        apply_fork_choice_with_deep_reorg(&blockchain, head_b.hash(), H256::zero(), H256::zero())
+            .await
+            .expect("the retry replays chain B");
+    assert_eq!(head.hash(), head_b.hash());
+    assert_eq!(
+        store.get_canonical_block_hash(head_b.number).await.unwrap(),
+        Some(head_b.hash()),
+        "chain B is canonical"
+    );
+}
+
+/// An execution-witness request that is executing a block holds deep reorgs off
+/// (`Blockchain::try_hold_off_deep_reorgs`). A deep reorg that needs the journal overlay
+/// waits for it only briefly: while the hold lives it answers SYNCING, in bounded time,
+/// leaving chain A canonical with its state readable; once the hold is dropped, the
+/// retry applies the reorg.
+#[tokio::test]
+async fn deep_reorg_waits_out_a_witness_execution_only_briefly() {
+    use ethrex_blockchain::error::InvalidForkChoice;
+
+    let (builder, _builder_dir) = setup_store().await;
+    let builder_chain = Blockchain::default_with_store(builder.clone());
+    let genesis_header = builder.get_block_header(0).unwrap().unwrap();
+    let block1 = extend_fork(&builder, &builder_chain, &genesis_header, PIVOT, 12).await;
+    let chain_b = extend_fork(&builder, &builder_chain, &block1[0], PIVOT + 4, 13).await;
+
+    let (store, _dir) = setup_store().await;
+    let blockchain = Blockchain::default_with_store(store.clone());
+    let (_chain_a, head_a) = chain_a_with_evicted_pivot(&store, &blockchain).await;
+    for header in &chain_b {
+        let block = builder
+            .get_block_by_hash(header.hash())
+            .await
+            .unwrap()
+            .expect("builder holds the block");
+        store.add_block(block).await.expect("store the block");
+    }
+    let head_b = chain_b.last().unwrap();
+
+    let hold = blockchain
+        .try_hold_off_deep_reorgs()
+        .expect("no reorg is in flight");
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        apply_fork_choice_with_deep_reorg(&blockchain, head_b.hash(), H256::zero(), H256::zero()),
+    )
+    .await
+    .expect("the reorg does not wait for the witness request to finish");
+    assert!(
+        matches!(result, Err(InvalidForkChoice::Syncing)),
+        "got {result:?}"
+    );
+    assert!(!blockchain.is_reorg_in_progress(), "the pass has ended");
+    assert_eq!(
+        store.get_canonical_block_hash(head_a.number).await.unwrap(),
+        Some(head_a.hash()),
+        "chain A stays canonical"
+    );
+    assert!(store.has_state_root(head_a.state_root).unwrap());
+    drop(hold);
+
+    let head =
+        apply_fork_choice_with_deep_reorg(&blockchain, head_b.hash(), H256::zero(), H256::zero())
+            .await
+            .expect("with the hold dropped the reorg applies");
+    assert_eq!(head.hash(), head_b.hash());
 }

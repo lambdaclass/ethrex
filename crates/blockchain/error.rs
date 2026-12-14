@@ -254,6 +254,10 @@ pub enum InvalidForkChoice {
     // TODO(#5564): handle arbitrary reorgs
     #[error("State root of the new head is not reachable from the database")]
     StateNotReachable,
+    /// The bodies of these side-chain blocks, whose headers are stored, are needed to
+    /// replay the branch and are missing: data to fetch, not a reason to reject it.
+    #[error("Bodies of {} side-chain blocks to replay are missing", ._0.len())]
+    MissingBodies(Vec<H256>),
 }
 
 #[cfg(test)]

@@ -4732,10 +4732,13 @@ impl Blockchain {
     }
 
     /// Holds off deep-reorg apply passes while the returned guard lives, for work that
-    /// writes block state outside the Engine API. `None` while a pass is in flight or
-    /// waiting to start: the caller should refuse and let the request be retried. A pass
-    /// that starts while the guard lives waits for it before swapping the layer cache.
+    /// writes block state outside the Engine API. `None` while a pass is in flight: the
+    /// caller should refuse and let the request be retried. A pass that starts while the
+    /// guard lives waits for it, for a bounded time, before swapping the layer cache.
     pub fn try_hold_off_deep_reorgs(&self) -> Option<DeepReorgHold> {
+        if self.is_reorg_in_progress() {
+            return None;
+        }
         self.deep_reorg_gate
             .clone()
             .try_read_owned()

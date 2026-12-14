@@ -610,10 +610,6 @@ async fn reorg_apply_deep(
     let Some(_reorg_guard) = blockchain.enter_reorg() else {
         return Err(InvalidForkChoice::Syncing);
     };
-    // Wait for work outside the Engine API that writes block state (an execution-witness
-    // request executing a block) to finish, and keep new such work out until this pass
-    // ends, so none of it straddles the layer-cache swap below.
-    let _no_state_writers = blockchain.exclude_deep_reorg_holds().await;
 
     metrics!(
         use ethrex_metrics::reorg::METRICS_REORG;
@@ -726,16 +722,18 @@ async fn reorg_apply_deep(
         } else {
             false
         };
-        let mut all_bodies_present = pivot_extendable;
-        if all_bodies_present {
-            for &(_, h) in &replay_iter {
-                if store.get_block_by_hash(h).await?.is_none() {
-                    all_bodies_present = false;
-                    break;
-                }
+        if pivot_extendable {
+            let missing = missing_bodies(store, &replay_iter).await?;
+            if !missing.is_empty() {
+                warn!(
+                    %head_hash,
+                    missing = missing.len(),
+                    "stashed-branch: side-chain block bodies missing"
+                );
+                return Err(InvalidForkChoice::MissingBodies(missing));
             }
         }
-        if all_bodies_present {
+        if pivot_extendable {
             info!(
                 %head_hash,
                 pivot_number,
@@ -824,15 +822,33 @@ async fn reorg_apply_deep(
     // Every side-chain body must be held before the overlay goes in. Once it is, a
     // failure aborts the reorg by resetting the layer cache, dropping the current
     // chain's in-memory state with it. A body this node lacks is missing data, not
-    // a reason to tear that state down: answer SYNCING and keep the cache. Bodies
-    // are checked one at a time and not kept, so a long branch is never held in
-    // memory at once.
-    for &(number, block_hash) in &replay_iter {
-        if store.get_block_body_by_hash(block_hash).await?.is_none() {
-            warn!(%number, %block_hash, "deep-reorg: side-chain block body missing");
-            return Err(InvalidForkChoice::StateNotReachable);
-        }
+    // a reason to tear that state down: report the missing bodies (the Engine API
+    // answers SYNCING and fetches them) and keep the cache.
+    let missing = missing_bodies(store, &replay_iter).await?;
+    if !missing.is_empty() {
+        warn!(
+            %head_hash,
+            missing = missing.len(),
+            "deep-reorg: side-chain block bodies missing"
+        );
+        return Err(InvalidForkChoice::MissingBodies(missing));
     }
+
+    // Work outside the Engine API that writes block state (an execution-witness request
+    // executing a block) must not straddle the layer-cache swap below. Such work refuses
+    // to start while a reorg pass is in flight, so only work that began before this pass
+    // can still be running: wait for it, for a bounded time, and keep new work out until
+    // the pass ends. If it does not finish in time, answer SYNCING and let the consensus
+    // client retry, rather than hold the Engine API up.
+    let Ok(_no_state_writers) = tokio::time::timeout(
+        DEEP_REORG_STATE_WRITER_WAIT,
+        blockchain.exclude_deep_reorg_holds(),
+    )
+    .await
+    else {
+        info!(%head_hash, "deferring deep-reorg apply: an execution-witness request is executing a block");
+        return Err(InvalidForkChoice::Syncing);
+    };
 
     // Pre-build the OLD canonical chain's hash lookup for journal verification.
     // This must reflect the chain BEFORE we update CANONICAL_BLOCK_HASHES below.
@@ -993,6 +1009,25 @@ const DEEP_REORG_REPLAY_STACK_SIZE: usize = 16 * 1024 * 1024;
 /// (dedicated, large-stack) thread. The loop body is synchronous except for the
 /// per-block fetch, which is driven via `handle.block_on` — legal here because
 /// this runs outside the async runtime's worker threads.
+/// How long a deep-reorg pass waits for an execution-witness request that is executing a
+/// block before it answers SYNCING instead.
+const DEEP_REORG_STATE_WRITER_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The blocks of `replay` whose bodies this node does not hold, oldest first. Bodies are
+/// read one at a time and not kept, so a long branch is never held in memory at once.
+async fn missing_bodies(
+    store: &Store,
+    replay: &[(BlockNumber, H256)],
+) -> Result<Vec<H256>, InvalidForkChoice> {
+    let mut missing = Vec::new();
+    for &(_, block_hash) in replay {
+        if store.get_block_body_by_hash(block_hash).await?.is_none() {
+            missing.push(block_hash);
+        }
+    }
+    Ok(missing)
+}
+
 fn run_reorg_replay(
     handle: &tokio::runtime::Handle,
     blockchain: &Blockchain,
