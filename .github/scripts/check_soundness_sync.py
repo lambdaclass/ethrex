@@ -69,6 +69,26 @@ def yaml_code(path):
     return "\n".join(lines)
 
 
+def runs_command(text, cmd):
+    """Whether a step of the comment-stripped workflow `text` runs `cmd`: a `run:` or `uses:`
+    value, or a line of a `run: |` block, that starts with it. `echo cmd` does not count."""
+    for line in text.splitlines():
+        line = re.sub(r"^\s*(?:-\s*)?(?:run|uses):\s*", "", line).strip()
+        if line == cmd or line.startswith((cmd + " ", cmd + "@")):
+            return True
+    return False
+
+
+def job_calls(text, workflow):
+    """Whether a job of `text` calls the reusable `workflow` and is not disabled with a
+    constant-false `if:`."""
+    for job in re.split(r"^  (?=[A-Za-z0-9_-]+:\s*$)", text, flags=re.M):
+        if re.search(rf"^\s*uses:\s*\./{re.escape(workflow)}\s*$", job, re.M):
+            if not re.search(r"^\s*if:\s*(?:false|\$\{\{\s*false\s*\}\})\s*$", job, re.M):
+                return True
+    return False
+
+
 def load_map(text=None):
     data = tomllib.loads(text if text is not None else (ROOT / MAP).read_text())
     return data.get("harness", {})
@@ -119,6 +139,7 @@ def strip_comments(src, fold=False):
             j = src.find("\n", i)
             i = n if j < 0 else j
         elif src.startswith("/*", i):
+            out.append(" ")  # a comment separates tokens: `a&/**/&b` is not `a&&b`
             depth, i = 1, i + 2
             while i < n and depth:
                 if src.startswith("/*", i):
@@ -167,13 +188,19 @@ def production_lines(src):
                 break
             j += 1
         else:
-            return [l.strip() for l in code.splitlines() if l.strip()]  # unbalanced: no exemption
+            return normalized_lines(code)  # unbalanced: no exemption
         if skip and m.start() < skip[-1][1]:
             continue  # nested in a module already skipped
         skip.append((m.start(), j + 1))
     for a, b in reversed(skip):
         code = code[:a] + code[b:]
-    return [l.strip() for l in code.splitlines() if l.strip()]
+    return normalized_lines(code)
+
+
+def normalized_lines(code):
+    """Non-blank lines with whitespace runs collapsed (literals are folded, so this only
+    touches the spacing between tokens)."""
+    return [" ".join(l.split()) for l in code.splitlines() if l.strip()]
 
 
 def exempt_change(base, head, path):
@@ -186,7 +213,7 @@ def exempt_change(base, head, path):
 def exempt_text(old, new):
     if old is None or new is None or production_lines(old) != production_lines(new):
         return None
-    plain = lambda s: [l.strip() for l in strip_comments(s, fold=True).splitlines() if l.strip()]
+    plain = lambda s: normalized_lines(strip_comments(s, fold=True))
     return "comments" if plain(old) == plain(new) else "tests"
 
 
@@ -370,7 +397,12 @@ def self_test(_args):
             if not re.search(r"^Expect: \S", text, re.M):
                 errors.append(f"{p}: no `Expect:` line naming what the harness must report")
             targets = re.findall(r"^(?:\+\+\+ b|--- a)/(\S+)", text, re.M)
-            targets += [t for pair in re.findall(r"^diff --git a/(\S+) b/(\S+)", text, re.M) for t in pair]
+            for line in re.findall(r"^diff --git .*$", text, re.M):
+                m = re.fullmatch(r"diff --git a/(\S+) b/(\S+)", line)
+                if m:
+                    targets += m.groups()
+                else:
+                    errors.append(f"{p}: cannot read the paths of `{line}`; regenerate it with plain paths")
             for target in sorted(set(targets)):
                 if not matches(target, h["covers"]):
                     errors.append(f"{p}: mutates {target}, which harness {name} does not cover")
@@ -379,7 +411,7 @@ def self_test(_args):
             errors.append(f"{where}: needs `run` and `runs_in` (the command that proves it runs, and where)")
         elif not (ROOT / runs_in).exists():
             errors.append(f"{where}: runs_in {runs_in} does not exist")
-        elif run not in yaml_code(runs_in):
+        elif not runs_command(yaml_code(runs_in), run):
             errors.append(f"{where}: {runs_in} no longer runs `{run}`")
         must_fail = h.get("must_fail")
         if patches and not must_fail:
@@ -391,18 +423,18 @@ def self_test(_args):
                 text = yaml_code(must_fail)
                 if "workflow_call:" not in text or "planted_only" not in text:
                     errors.append(f"{where}: {must_fail} has no workflow_call with a planted_only input")
-                if f"uses: ./{must_fail}" not in workflow:
+                if not job_calls(workflow, must_fail):
                     errors.append(f"{where}: the weekly job in {WORKFLOW} does not call {must_fail}")
                 if h.get("must_fail_lists_patches"):
                     for p in patches:
-                        if Path(p).stem not in text:
+                        if not re.search(rf"^\s*-\s*{re.escape(Path(p).stem)}\s*$", text, re.M):
                             errors.append(f"{p}: not in {must_fail}'s planted matrix")
         for t in h.get("exhaustiveness", []):
             if not t.get("name") or not t.get("run"):
                 errors.append(f"{where}: an exhaustiveness test needs `name` and `run`")
             elif t.get("runs_in"):
                 path = ROOT / t["runs_in"]
-                if not path.exists() or t["run"] not in yaml_code(t["runs_in"]):
+                if not path.exists() or not runs_command(yaml_code(t["runs_in"]), t["run"]):
                     errors.append(f"{where}: {t['runs_in']} no longer runs `{t['run']}`")
             elif not (ROOT / t.get("workdir", ".")).is_dir():
                 errors.append(f"{where}: workdir {t.get('workdir')} does not exist")
@@ -429,6 +461,12 @@ def self_test(_args):
     multi = 'fn f() {\n    let s = "a\n  b";\n}\n'
     if exempt_text(multi, multi.replace("  b", "    b")):
         errors.append("self-test: a whitespace change inside a string literal was exempt")
+    if exempt_text(old, old.replace("a();", "x&/**/&a();")) or exempt_text(old.replace("a();", "x&/**/&a();"), old.replace("a();", "x&&a();")):
+        errors.append("self-test: a block comment between tokens was dropped without a gap")
+    if runs_command("run: echo cargo test", "cargo test") or not runs_command("        run: cargo test -p x", "cargo test -p x"):
+        errors.append("self-test: runs_command misreads a step")
+    if job_calls("  a:\n    if: false\n    uses: ./w.yaml\n", "w.yaml") or not job_calls("  a:\n    uses: ./w.yaml\n", "w.yaml"):
+        errors.append("self-test: job_calls misreads a job")
     if REASON.search("Harness: no change because\n## Heading"):
         errors.append("self-test: a waiver line with no reason was accepted")
     for e in errors:

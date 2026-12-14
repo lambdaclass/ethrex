@@ -61,6 +61,8 @@ covers = [
     "crates/vm/backends/levm/tracing.rs",
     "crates/guest-program-v2/crates/evm/src/**",
     "crates/common/types/block_access_list.rs",
+    "crates/common/types/genesis.rs",
+    "crates/common/types/transaction.rs",
 ]
 harness = [
     "crates/guest-program-v2/fuzz-diff/**",
@@ -75,19 +77,30 @@ must_fail = ".github/workflows/daily_difffuzz_levm.yaml"
 [[harness.levm-difffuzz.exhaustiveness]]
 # Every fork LEVM has is fuzzed or named, every instruction its table enables under them
 # is executed, every transaction type is accepted, and every precompile's inputs reach
-# both success and failure. Known gap: the precompile test walks the guest's
-# `Precompile::ALL`, so a precompile added to LEVM alone (LStar's EXECUTE today) is not
-# flagged here; constants.rs and precompiles.rs being covered makes such a PR update or
-# waive this harness.
-name = "fuzz-diff fork, opcode and precompile exhaustiveness"
+# both success and failure (SHA-256, RIPEMD-160 and IDENTITY have no failing input).
+# Known gap: the precompile test walks the guest's `Precompile::ALL`, so a precompile
+# added to LEVM alone (LStar's EXECUTE today) is not flagged here; precompiles.rs being
+# covered makes such a PR update or waive this harness. One entry per test filter: each
+# run must execute at least one test, so a renamed test fails the job instead of
+# silently dropping out of it.
+name = "fuzz-diff fork and opcode exhaustiveness"
 workdir = "crates/guest-program-v2"
-run = "cargo test --release -p fuzz-diff --lib -- oracle::levm::tests:: precompile_inputs::tests::inputs_reach_success_and_failure_of_every_precompile"
+run = "cargo test --release -p fuzz-diff --lib -- oracle::levm::tests::"
+
+[[harness.levm-difffuzz.exhaustiveness]]
+name = "fuzz-diff precompile exhaustiveness"
+workdir = "crates/guest-program-v2"
+run = "cargo test --release -p fuzz-diff --lib -- precompile_inputs::tests::inputs_reach_success_and_failure_of_every_precompile"
 
 [harness.fuzz-decoders]
 # fuzz/: cargo-fuzz targets for RLP, RLPx frames and handshake, eth/snap/p2p message
-# dispatch and GetBlockHeaders (#7740). `covers` is pr-daily_fuzz.yaml's path filter.
+# dispatch, trie node decoding and GetBlockHeaders (#7740). `covers` is
+# pr-daily_fuzz.yaml's path filter.
 covers = [
     "crates/common/rlp/**",
+    "crates/common/trie/rlp.rs",
+    "crates/common/trie/node.rs",
+    "crates/common/trie/node/**",
     "crates/common/types/**",
     "crates/networking/p2p/rlpx/**",
 ]
@@ -104,8 +117,8 @@ must_fail_lists_patches = true
 
 [[harness.fuzz-decoders.exhaustiveness]]
 # fuzz/tests/coverage.rs: every message variant, eth/snap version and RLP type is
-# reached by the checked-in seeds (by selector byte: it does not check that a seed's
-# payload still decodes).
+# reached by the checked-in seeds (message variants and versions must decode; RLP types
+# are counted by selector byte, without checking that the payload still decodes).
 name = "fuzz seed coverage"
 workdir = "fuzz"
 run = "cargo test"
