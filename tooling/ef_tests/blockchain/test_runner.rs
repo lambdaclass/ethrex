@@ -729,6 +729,9 @@ async fn run_two_pass_parallel(
 
     // Verify post-state matches expected
     check_poststate_against_db(test_key, test, &store2).await;
+    if options.flat_state_cache.is_some() {
+        check_flat_state_cache(test_key, test, &blockchain2, &store2)?;
+    }
     Ok(())
 }
 
