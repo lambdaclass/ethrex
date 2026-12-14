@@ -10511,7 +10511,7 @@ impl Store {
                 .safe_commit_root
                 .write()
                 .map_err(|_| StoreError::LockError)?;
-            std::mem::replace(&mut *guard, H256::zero())
+            std::mem::take(&mut *guard)
         };
         self.safe_commit_pending.store(false, Ordering::SeqCst);
         let guard = SafeCommitQuiesceGuard {
