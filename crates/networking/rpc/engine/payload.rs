@@ -17,8 +17,8 @@ use ethrex_p2p::sync::SyncMode;
 use ethrex_p2p::sync_manager::SyncManager;
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode, error::RLPDecodeError};
 use ethrex_storage::{Store, error::StoreError};
-use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use ethrex_vm::EvmError;
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use std::ops::Range;
@@ -6123,6 +6123,8 @@ mod tests {
                 rebuilt.body.transactions.len()
             );
         }
+    }
+
     /// Sends `payload` through `engine_newPayloadV4`, returning the handler's error
     /// instead of panicking on it.
     async fn try_new_payload_v4(

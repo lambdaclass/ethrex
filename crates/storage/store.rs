@@ -8313,9 +8313,10 @@ impl Store {
     }
 
     /// Makes the next read of `address`'s state through
-    /// [`Store::get_account_state_by_root`] fail with a [`StoreError`], once, as a
-    /// transient database fault would. Only that single-account read is armed, the one
-    /// block execution makes when it loads an account: the batch reads the best-effort
+    /// [`Store::get_account_state_by_root`] or [`StateView::account_state`] fail with a
+    /// [`StoreError`], once, as a transient database fault would. Only those
+    /// single-account reads are armed, the ones block execution makes when it loads an
+    /// account (through the pinned parent view when it has one): the batch reads the best-effort
     /// prefetchers use never consume it. Shared by every clone of this store. For tests
     /// only.
     #[cfg(any(test, feature = "testing"))]
@@ -14476,6 +14477,7 @@ impl StateView {
 
     /// The account at `address`, or `None` if it does not exist in this state.
     pub fn account_state(&self, address: Address) -> Result<Option<AccountState>, StoreError> {
+        self.store.injected_account_read_failure(address)?;
         let pinned = &self.pinned;
         if pinned.state_root == EMPTY_TRIE_HASH {
             return Ok(None);
