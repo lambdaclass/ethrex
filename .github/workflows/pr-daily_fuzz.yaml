@@ -197,6 +197,9 @@ jobs:
     defaults:
       run:
         working-directory: fuzz
+        # `bash -eo pipefail`: the planted step's `cargo fuzz run ... | tee` must report
+        # the fuzzer's status, not tee's.
+        shell: bash
     steps:
       - name: Checkout sources
         uses: actions/checkout@v6.1.0

@@ -32,6 +32,7 @@ of every harness whose covered code, files or patches changed (all of them with
 Standard library only; Python 3.11+ (tomllib).
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -55,6 +56,17 @@ def git(*args):
 def show(rev, path):
     r = subprocess.run(["git", "show", f"{rev}:{path}"], cwd=ROOT, capture_output=True, text=True)
     return r.stdout if r.returncode == 0 else None
+
+
+def yaml_code(path):
+    """A workflow's text without YAML comments, so a command kept only in a comment, or a
+    `uses:` that is commented out, does not count as run."""
+    lines = []
+    for line in (ROOT / path).read_text().splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        lines.append(re.sub(r"\s+#.*$", "", line))
+    return "\n".join(lines)
 
 
 def load_map(text=None):
@@ -96,8 +108,11 @@ def planted_patches(h, files):
 # --------------------------------------------------------------------------
 # Rust: what counts as a production change
 
-def strip_comments(src):
-    """src without `//` and (nested) `/* */` comments; string and char literals kept."""
+def strip_comments(src, fold=False):
+    """src without `//` and (nested) `/* */` comments; string and char literals kept, or with
+    `fold` replaced by a one-line token of their exact text: two folded sources then differ
+    in a literal exactly when the literal's bytes (whitespace included) differ, and no brace,
+    quote or newline inside a literal is left to confuse the module scan."""
     out, i, n = [], 0, len(src)
     while i < n:
         if src.startswith("//", i):
@@ -129,27 +144,25 @@ def strip_comments(src):
             elif i + 2 < n and src[i] == "'" and src[i + 2] == "'":
                 j = i + 3
             else:
-                j = i + 1
-            out.append(src[i:j])
+                out.append(src[i])
+                i += 1
+                continue
+            text = src[i:j]
+            if fold:
+                text = '"#' + hashlib.sha256(text.encode()).hexdigest()[:20] + '"'
+            out.append(text)
             i = j
     return "".join(out)
 
 
-def blank_literals(src):
-    """Same length; string and char literal contents replaced so braces in them don't count."""
-    return re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'',
-                  lambda m: '"' + re.sub(r"[^\n]", " ", m.group(0)[1:-1]) + '"', src)
-
-
 def production_lines(src):
     """Non-blank code lines, comments removed, outside `#[cfg(test)] mod` blocks."""
-    code = strip_comments(src)
-    masked = blank_literals(code)
+    code = strip_comments(src, fold=True)
     skip = []
-    for m in re.finditer(r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{", masked):
+    for m in re.finditer(r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{", code):
         depth, j = 0, m.end() - 1
-        while j < len(masked):
-            depth += {"{": 1, "}": -1}.get(masked[j], 0)
+        while j < len(code):
+            depth += {"{": 1, "}": -1}.get(code[j], 0)
             if depth == 0:
                 break
             j += 1
@@ -167,10 +180,13 @@ def exempt_change(base, head, path):
     """'comments' or 'tests' if the Rust file's production code is unchanged, else None."""
     if not path.endswith(".rs") or base is None:
         return None
-    old, new = show(base, path), show(head, path)
+    return exempt_text(show(base, path), show(head, path))
+
+
+def exempt_text(old, new):
     if old is None or new is None or production_lines(old) != production_lines(new):
         return None
-    plain = lambda s: [l.strip() for l in strip_comments(s).splitlines() if l.strip()]
+    plain = lambda s: [l.strip() for l in strip_comments(s, fold=True).splitlines() if l.strip()]
     return "comments" if plain(old) == plain(new) else "tests"
 
 
@@ -333,7 +349,7 @@ def self_test(_args):
         return 1
     if not harnesses:
         errors.append(f"{MAP} lists no harness")
-    workflow = (ROOT / WORKFLOW).read_text()
+    workflow = yaml_code(WORKFLOW)
     listed = {}
     for name, h in sorted(harnesses.items()):
         where = f"{MAP} [harness.{name}]"
@@ -353,7 +369,9 @@ def self_test(_args):
             text = (ROOT / p).read_text()
             if not re.search(r"^Expect: \S", text, re.M):
                 errors.append(f"{p}: no `Expect:` line naming what the harness must report")
-            for target in sorted(set(re.findall(r"^(?:\+\+\+ b|--- a)/(\S+)", text, re.M))):
+            targets = re.findall(r"^(?:\+\+\+ b|--- a)/(\S+)", text, re.M)
+            targets += [t for pair in re.findall(r"^diff --git a/(\S+) b/(\S+)", text, re.M) for t in pair]
+            for target in sorted(set(targets)):
                 if not matches(target, h["covers"]):
                     errors.append(f"{p}: mutates {target}, which harness {name} does not cover")
         run, runs_in = h.get("run"), h.get("runs_in")
@@ -361,7 +379,7 @@ def self_test(_args):
             errors.append(f"{where}: needs `run` and `runs_in` (the command that proves it runs, and where)")
         elif not (ROOT / runs_in).exists():
             errors.append(f"{where}: runs_in {runs_in} does not exist")
-        elif run not in (ROOT / runs_in).read_text():
+        elif run not in yaml_code(runs_in):
             errors.append(f"{where}: {runs_in} no longer runs `{run}`")
         must_fail = h.get("must_fail")
         if patches and not must_fail:
@@ -370,7 +388,7 @@ def self_test(_args):
             if not (ROOT / must_fail).exists():
                 errors.append(f"{where}: must_fail {must_fail} does not exist")
             else:
-                text = (ROOT / must_fail).read_text()
+                text = yaml_code(must_fail)
                 if "workflow_call:" not in text or "planted_only" not in text:
                     errors.append(f"{where}: {must_fail} has no workflow_call with a planted_only input")
                 if f"uses: ./{must_fail}" not in workflow:
@@ -384,7 +402,7 @@ def self_test(_args):
                 errors.append(f"{where}: an exhaustiveness test needs `name` and `run`")
             elif t.get("runs_in"):
                 path = ROOT / t["runs_in"]
-                if not path.exists() or t["run"] not in path.read_text():
+                if not path.exists() or t["run"] not in yaml_code(t["runs_in"]):
                     errors.append(f"{where}: {t['runs_in']} no longer runs `{t['run']}`")
             elif not (ROOT / t.get("workdir", ".")).is_dir():
                 errors.append(f"{where}: workdir {t.get('workdir')} does not exist")
@@ -405,6 +423,12 @@ def self_test(_args):
     nested = old.replace("    fn t()", "    #[cfg(test)]\n    mod inner {\n        fn i() {}\n    }\n    fn t()") + "fn g() {\n    b();\n}\n"
     if production_lines(nested) == production_lines(nested.replace("b();", "c();")):
         errors.append("self-test: a production change after a nested test module was taken as test-only")
+    raw = old.replace("    fn t()", "    #[cfg(test)]\n    mod inner {\n        fn i() { r#\"\"{\"#; }\n    }\n    fn t()") + "fn g() {\n    b();\n}\n"
+    if production_lines(raw) == production_lines(raw.replace("b();", "c();")):
+        errors.append("self-test: a brace in a raw string hid a production change")
+    multi = 'fn f() {\n    let s = "a\n  b";\n}\n'
+    if exempt_text(multi, multi.replace("  b", "    b")):
+        errors.append("self-test: a whitespace change inside a string literal was exempt")
     if REASON.search("Harness: no change because\n## Heading"):
         errors.append("self-test: a waiver line with no reason was accepted")
     for e in errors:

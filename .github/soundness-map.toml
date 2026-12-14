@@ -75,7 +75,10 @@ must_fail = ".github/workflows/daily_difffuzz_levm.yaml"
 [[harness.levm-difffuzz.exhaustiveness]]
 # Every fork LEVM has is fuzzed or named, every instruction its table enables under them
 # is executed, every transaction type is accepted, and every precompile's inputs reach
-# both success and failure.
+# both success and failure. Known gap: the precompile test walks the guest's
+# `Precompile::ALL`, so a precompile added to LEVM alone (LStar's EXECUTE today) is not
+# flagged here; constants.rs and precompiles.rs being covered makes such a PR update or
+# waive this harness.
 name = "fuzz-diff fork, opcode and precompile exhaustiveness"
 workdir = "crates/guest-program-v2"
 run = "cargo test --release -p fuzz-diff --lib -- oracle::levm::tests:: precompile_inputs::tests::inputs_reach_success_and_failure_of_every_precompile"
@@ -101,7 +104,8 @@ must_fail_lists_patches = true
 
 [[harness.fuzz-decoders.exhaustiveness]]
 # fuzz/tests/coverage.rs: every message variant, eth/snap version and RLP type is
-# reached by the checked-in seeds.
+# reached by the checked-in seeds (by selector byte: it does not check that a seed's
+# payload still decodes).
 name = "fuzz seed coverage"
 workdir = "fuzz"
 run = "cargo test"
