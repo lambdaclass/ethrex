@@ -1190,3 +1190,35 @@ async fn execution_witness_for_a_range_refuses_during_a_deep_reorg() {
         .expect("a witness once no pass is in flight");
     assert!(witness.get("state").is_some(), "{witness}");
 }
+
+/// A stored head whose stored ancestry ends at a different genesis: every header down to
+/// height zero is here and none is canonical, so the branch cannot link. INVALID (no
+/// valid ancestor is known: `null`), not SYNCING.
+#[tokio::test]
+async fn a_head_descending_from_a_different_genesis_is_invalid() {
+    let (built_1, _, _) = blocks_1_and_2().await;
+    let store = setup_store().await;
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    let mut other_genesis = genesis.clone();
+    other_genesis.extra_data = Bytes::from_static(b"other");
+    other_genesis.hash = Default::default();
+    let other_genesis = Block::new(other_genesis, Default::default());
+    assert_ne!(other_genesis.hash(), genesis.hash());
+    store
+        .add_block(other_genesis.clone())
+        .await
+        .expect("store the other genesis");
+    let mut block = built_1.payload.clone();
+    block.header.parent_hash = other_genesis.hash();
+    block.header.hash = Default::default();
+    store
+        .add_block(block.clone())
+        .await
+        .expect("store the block");
+
+    let ctx = default_context_with_storage(store.clone()).await;
+    let status = forkchoice_updated(&ctx, block.hash()).await;
+    assert_eq!(status["status"], "INVALID", "{status}");
+    assert_eq!(status["latestValidHash"], Value::Null, "{status}");
+    assert!(!is_canonical(&store, &block));
+}

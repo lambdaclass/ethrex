@@ -443,8 +443,9 @@ fn check_order(
 //   not a reason to sync. The parent's hash is carried when this node validated it (it is
 //   the latest valid ancestor); otherwise none is known.
 // - Ok(None): an ancestor of the block is not stored, or the walk reached the earliest
-//   block with a body without meeting the canonical chain (on a snap-synced node the
-//   shared ancestor can sit below that frontier): missing data, not proof of anything.
+//   block with a body, above genesis, without meeting the canonical chain (on a
+//   snap-synced node the shared ancestor can sit below that frontier): missing data. A walk
+//   that ends at a different genesis is InvalidHead.
 // - Ok(Some([])): the block is already canonical.
 // - Ok(Some(branch)): the "branch" is a sequence of blocks that connects the ancestor and the
 //   descendant.
@@ -503,6 +504,13 @@ async fn find_link_with_canonical_chain(
         header = parent_header;
     }
 
+    // The walk reached the earliest stored block without meeting the canonical chain. If
+    // that is genesis, every header down to height zero is stored and the branch ends at
+    // a different genesis: it cannot link, which is not missing data. Above genesis (a
+    // snap-synced node's body frontier) the shared ancestor can lie below: missing data.
+    if genesis_number == 0 {
+        return Err(InvalidForkChoice::InvalidHead);
+    }
     Ok(None)
 }
 
@@ -866,7 +874,10 @@ async fn reorg_apply_deep(
         );
         return Err(InvalidForkChoice::StateNotReachable);
     }
-    let edge = edge_opt.expect("edge_opt is Some after is_none_or check");
+    debug_assert!(
+        edge_opt.is_some(),
+        "edge_opt is Some after is_none_or check"
+    );
 
     // Work outside the Engine API that writes block state (an execution-witness request
     // executing a block) must not straddle the layer-cache swap below, nor run while the
@@ -897,9 +908,17 @@ async fn reorg_apply_deep(
     // write queued so far land, then read the edge again (it only grows), so the edge the
     // overlay is built on is final.
     store.wait_for_persistence_idle().await?;
-    let edge = store
+    // Reconciliation can also have trimmed the journal while this pass waited, so the
+    // settled edge is the one to use, not the larger of the two reads. If it no longer
+    // reaches above the pivot, the overlay this pass planned no longer applies: put the
+    // pass off (nothing changed) and let the retry take the path that now applies.
+    let Some(edge) = store
         .highest_state_history_block_number()?
-        .map_or(edge, |settled| settled.max(edge));
+        .filter(|settled| *settled >= to_block)
+    else {
+        info!(%head_hash, "deferring deep-reorg apply: the journal edge moved below the pivot while it waited");
+        return Err(InvalidForkChoice::ReorgDeferred);
+    };
 
     // Defer journal-backed deep reorgs while the flat-KV generator is still running.
     // `commit_to_disk` skips journaling flat-KV leaves past the generator frontier, so
