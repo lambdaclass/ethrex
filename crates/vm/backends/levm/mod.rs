@@ -9259,6 +9259,217 @@ const HEAVY_DISCOVERY_GAS: u64 = 500_000;
 #[cfg(feature = "rayon")]
 const HEAVY_DISCOVERY_PASSES: usize = 3;
 
+/// Maximum `effective_fast_cpus()` for the low-core warm-store concurrency governor:
+/// on `<= 6`-CPU hosts (`SIGMA`), keep the concurrent merkleizer at its `exec_warming` budget
+/// during active Wave-1 warming rather than expanding to `exec_post_warm` at block start, then
+/// release `wave1_done` as soon as the first Wave-1 worker finishes claiming all remaining units.
+#[cfg(feature = "rayon")]
+const LOW_CORE_CONCURRENCY_GOVERNOR_MAX_CPUS: usize = 6;
+
+#[cfg(feature = "rayon")]
+#[inline]
+fn defer_warm_wave1_done(fast_cpus: usize) -> bool {
+    fast_cpus <= LOW_CORE_CONCURRENCY_GOVERNOR_MAX_CPUS
+}
+
+#[cfg(feature = "rayon")]
+#[inline]
+fn wave1_signal_threshold(num_workers: usize, fast_cpus: usize, cold: bool) -> usize {
+    if !cold && defer_warm_wave1_done(fast_cpus) {
+        1
+    } else {
+        (num_workers / 2).max(1)
+    }
+}
+
+#[cfg(feature = "rayon")]
+fn scope_maybe<'scope, R, F>(in_place: bool, op: F) -> R
+where
+    F: FnOnce(&rayon::Scope<'scope>) -> R + Send,
+    R: Send,
+{
+    if in_place {
+        rayon::in_place_scope(op)
+    } else {
+        rayon::scope(op)
+    }
+}
+
+/// Flushes any partial speculative trie-warm batch and raises Wave-1 completion signals inside
+/// panic-contained boundaries so a panicking sink can never skip `wave1_done` / `boundary_done`
+/// or unwind across a Rayon scope / Drop boundary.
+#[cfg(feature = "rayon")]
+fn signal_wave1_completion(
+    writes: Option<&dyn WarmWritesSink>,
+    wave1_done: Option<&dyn Wave1DoneSignal>,
+    boundary_done: Option<&AtomicBool>,
+) {
+    if let Some(writes) = writes
+        && let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            writes.on_event(WarmWritesEvent::Flush);
+        }))
+    {
+        dispose_panic_payload(payload);
+    }
+    if let Some(done) = wave1_done
+        && let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            done.signal();
+        }))
+    {
+        dispose_panic_payload(payload);
+    }
+    if let Some(done) = boundary_done {
+        done.store(true, Ordering::Release);
+    }
+}
+
+/// Lightweight one-shot wakeup used by low-core inline Wave-1 -> Wave-2 straggler handoff.
+/// The calling warmer thread sleeps at zero CPU until a Wave-1 worker finishes and leaves at
+/// most one straggler Wave-1 worker remaining (`remaining <= 1`; on single-worker pools, once
+/// the sole Wave-1 worker finishes so Wave-1 and Wave-2 never oversubscribe a single core),
+/// or execution stops, then immediately runs Wave-2 conflict re-warming inline without spawning
+/// extra OS threads or parking a global Rayon worker.
+#[cfg(feature = "rayon")]
+struct Wave1HandoffWake {
+    ready: Mutex<bool>,
+    cv: Condvar,
+}
+
+#[cfg(feature = "rayon")]
+impl Wave1HandoffWake {
+    fn new() -> Self {
+        Self {
+            ready: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn notify(&self) {
+        let mut ready = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*ready {
+            *ready = true;
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait_until_ready(&self, stopped: &(dyn Fn() -> bool + Sync)) {
+        let mut ready = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*ready && !stopped() {
+            let (guard, _) = self
+                .cv
+                .wait_timeout(ready, std::time::Duration::from_millis(1))
+                .unwrap_or_else(PoisonError::into_inner);
+            ready = guard;
+        }
+    }
+}
+
+/// Runs `num_workers` Wave-1 tasks on the global Rayon pool and, when `inline_wave2` is `Some`,
+/// overlaps Wave-2 conflict re-warming inline on the calling (non-Rayon) warmer thread as soon
+/// as at most one straggler Wave-1 worker remains (`remaining <= 1`).
+///
+/// Panics inside Wave-1 tasks, post-worker hooks, `writes`/`wave1_done` signals, and `inline_wave2`
+/// are all contained before reaching Rayon's scope latch.
+#[cfg(feature = "rayon")]
+#[allow(clippy::too_many_arguments)]
+fn run_wave1_with_inline_wave2_handoff<W, P, W2, S, C>(
+    num_workers: usize,
+    worker_fn: W,
+    post_worker_fn: P,
+    inline_wave2: Option<W2>,
+    stopped: S,
+    on_wave2_panic: C,
+    writes: Option<&dyn WarmWritesSink>,
+    wave1_done: Option<&dyn Wave1DoneSignal>,
+    wave1_boundary_done: Option<&AtomicBool>,
+) where
+    W: Fn(usize) + Sync,
+    P: Fn(&AtomicUsize) + Sync,
+    W2: FnOnce(),
+    S: Fn() -> bool + Sync,
+    C: FnOnce(),
+{
+    let wave1_remaining = AtomicUsize::new(num_workers);
+    let handoff_wake = Wave1HandoffWake::new();
+    struct DecrSignalOnDrop<'a> {
+        remaining: &'a AtomicUsize,
+        writes: Option<&'a dyn WarmWritesSink>,
+        wave1_done: Option<&'a dyn Wave1DoneSignal>,
+        boundary_done: Option<&'a AtomicBool>,
+        handoff_wake: Option<&'a Wave1HandoffWake>,
+        stopped: &'a (dyn Fn() -> bool + Sync),
+    }
+    impl Drop for DecrSignalOnDrop<'_> {
+        fn drop(&mut self) {
+            let prev = self.remaining.fetch_sub(1, Ordering::AcqRel);
+            if let Some(wake) = self.handoff_wake
+                && (prev <= 2 || (self.stopped)())
+            {
+                wake.notify();
+            }
+            if prev == 1 {
+                signal_wave1_completion(self.writes, self.wave1_done, self.boundary_done);
+            }
+        }
+    }
+    let run_wave1_task = |i: usize, wake_opt: Option<&Wave1HandoffWake>| {
+        {
+            let _active_guard = DecrSignalOnDrop {
+                remaining: &wave1_remaining,
+                writes,
+                wave1_done,
+                boundary_done: wave1_boundary_done,
+                handoff_wake: wake_opt,
+                stopped: &stopped,
+            };
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _worker_pin = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
+                worker_fn(i)
+            })) {
+                dispose_panic_payload(payload);
+            }
+        }
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            post_worker_fn(&wave1_remaining)
+        })) {
+            dispose_panic_payload(payload);
+        }
+    };
+    let run_task_ref = &run_wave1_task;
+    if let Some(wave2_fn) = inline_wave2 {
+        let wake_ref = &handoff_wake;
+        rayon::in_place_scope(|scope| {
+            for i in 0..num_workers {
+                scope.spawn(move |_| run_task_ref(i, Some(wake_ref)));
+            }
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                wake_ref.wait_until_ready(&stopped);
+                if !stopped() {
+                    wave2_fn();
+                }
+            })) {
+                if let Err(hook_payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(on_wave2_panic))
+                {
+                    dispose_panic_payload(hook_payload);
+                }
+                dispose_panic_payload(payload);
+            }
+        });
+    } else {
+        rayon::scope(|scope| {
+            for i in 0..num_workers {
+                scope.spawn(move |_| run_task_ref(i, None));
+            }
+        });
+    }
+    // Safety-net completion signal when `num_workers == 0` (non-empty scopes already signaled on
+    // the final worker's `DecrSignalOnDrop`).
+    if num_workers == 0 {
+        signal_wave1_completion(writes, wave1_done, wave1_boundary_done);
+    }
+}
+
 /// Maximum `effective_fast_cpus()` for low-core warm-store lookahead skipping and overtaken
 /// light-tx cancellation (aligned with `wave2_pool_threads`'s `0..=7` low-core regime).
 #[cfg(feature = "rayon")]
@@ -15570,7 +15781,9 @@ impl LEVM {
             let chain_id = chain_config.chain_id;
             let base_blob_fee_per_gas =
                 get_base_fee_per_blob_gas(block.header.excess_blob_gas, &evm_config)?;
-            if let Some(done) = wave1_done {
+            if !defer_warm_wave1_done(fast_cpus)
+                && let Some(done) = wave1_done
+            {
                 done.signal();
             }
 
@@ -16091,7 +16304,15 @@ impl LEVM {
                 }
             }
             let mut head_body_panic: Option<Box<dyn std::any::Any + Send + 'static>> = None;
-            let scope_result = rayon::scope(|outer_scope| -> Result<(), EvmError> {
+            // On low-core hosts (`wave2_pool_threads <= 1`), use `in_place_scope` so
+            // `block_executor_warmer` stays off global Rayon workers all the way into `warm_waves`
+            // (enabling inline Wave-1 -> Wave-2 straggler handoff on >32-tx warm blocks without
+            // spawning a separate `warm-rewarm` pool). On `>= 8`-CPU hosts (`concurrent_wave2`),
+            // keep `rayon::scope` unchanged so parallel tail recovery and head warming run natively
+            // inside the global Rayon pool.
+            let in_place =
+                wave2_pool_threads(fast_cpus) <= 1 && rayon::current_thread_index().is_none();
+            let scope_result = scope_maybe(in_place, |outer_scope| -> Result<(), EvmError> {
                 // Start head workers first so `0..32` warming begins immediately with zero delay.
                 for _ in 0..head_workers {
                     let head_units_ref = &head_units;
@@ -17381,10 +17602,15 @@ impl LEVM {
         };
         let fast_cpus = ethrex_common::utils::effective_fast_cpus();
         let discover = discovery && cold;
-        // On a warm store the warmer is not competing for cold NVMe IOPS, so release the
-        // concurrent merkleizer immediately to flush storage tries in parallel with execution
-        // instead of dumping all storage flushes into the post-exec drain.
-        if !discover && let Some(done) = wave1_done {
+        // On a warm store with spare cores (`> 6` fast CPUs), the warmer is not competing for
+        // cold NVMe IOPS or saturating the host, so release the concurrent merkleizer immediately
+        // to flush storage tries in parallel with execution instead of dumping flushes into drain.
+        // On `<= 6`-CPU hosts (`SIGMA`), keep the merkleizer at `exec_warming` during active
+        // Wave-1 warming and release `wave1_done` as soon as the first Wave-1 worker finishes.
+        if !discover
+            && !defer_warm_wave1_done(fast_cpus)
+            && let Some(done) = wave1_done
+        {
             done.signal();
         }
         // Only overlap speculative trie-path prefetch with execution when reads are cold (`discover`)
@@ -18016,7 +18242,7 @@ impl LEVM {
         // so Core 0 does not race ahead of the warmer on private top-of-block transactions.
         let heavy_lane_workers = (num_workers / 3).clamp(1, 4).min(num_workers);
         let wave1_finished = AtomicUsize::new(0);
-        let wave1_signal_at = (num_workers / 2).max(1);
+        let wave1_signal_at = wave1_signal_threshold(num_workers, fast_cpus, cold);
         let n_txs = txs_with_sender.len();
         let worker = |lane: usize| {
             let mut worker_scratch = BlockExecScratchGuard::take_worker();
@@ -18085,107 +18311,7 @@ impl LEVM {
             // batch first, then release the concurrent merkleizer immediately rather than
             // waiting on a single straggler heavy transaction.
             if wave1_finished.fetch_add(1, Ordering::AcqRel) + 1 == wave1_signal_at {
-                if let Some(writes) = writes {
-                    writes.on_event(WarmWritesEvent::Flush);
-                }
-                if let Some(done) = wave1_done {
-                    done.signal();
-                }
-            }
-        };
-        let run_wave1 = || {
-            let wave1_remaining = AtomicUsize::new(num_workers);
-            let eip7702_claimed = AtomicBool::new(false);
-            struct DecrSignalOnDrop<'a> {
-                remaining: &'a AtomicUsize,
-                boundary_done: Option<&'a AtomicBool>,
-            }
-            impl Drop for DecrSignalOnDrop<'_> {
-                fn drop(&mut self) {
-                    if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1
-                        && let Some(done) = self.boundary_done
-                    {
-                        done.store(true, Ordering::Release);
-                    }
-                }
-            }
-            rayon::scope(|scope| {
-                for i in 0..num_workers {
-                    let worker = &worker;
-                    let remaining_ref = &wave1_remaining;
-                    let eip7702_claimed_ref = &eip7702_claimed;
-                    let helper_ref = eip7702_helper.as_ref();
-                    let stopped_ref = &stopped;
-                    scope.spawn(move |_| {
-                        {
-                            let _active_guard = DecrSignalOnDrop {
-                                remaining: remaining_ref,
-                                boundary_done: wave1_boundary_done,
-                            };
-                            if let Err(payload) =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    let _worker_pin =
-                                        ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
-                                    worker(i)
-                                }))
-                            {
-                                dispose_panic_payload(payload);
-                            }
-                        }
-                        // Only once this lane has finished all Wave-1 work, all prelaunch tasks
-                        // have finished, and at least one other Wave-1 worker is still running may
-                        // a single idle lane run the cancellable EIP-7702 authorization helper.
-                        // Keep all helper eligibility calls (including `crypto` trait methods)
-                        // inside the worker `catch_unwind` boundary.
-                        if let Err(payload) =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                let helper_stop =
-                                    || stopped_ref() || remaining_ref.load(Ordering::Acquire) == 0;
-                                if let Some(helper) = helper_ref
-                                    && remaining_ref.load(Ordering::Acquire) > 0
-                                    && helper
-                                        .prelaunch_remaining
-                                        .is_none_or(|p| p.load(Ordering::Acquire) == 0)
-                                    && !helper_stop()
-                                    && helper.fork >= Fork::Prague
-                                    && crypto.uses_global_recovery_cache()
-                                    && eip7702_claimed_ref
-                                        .compare_exchange(
-                                            false,
-                                            true,
-                                            Ordering::AcqRel,
-                                            Ordering::Relaxed,
-                                        )
-                                        .is_ok()
-                                {
-                                    warm_eip7702_authorizations(
-                                        helper.txs,
-                                        helper.chain_id,
-                                        helper.fork,
-                                        crypto,
-                                        helper.budget,
-                                        EIP7702_BACKGROUND_WARM_MIN_LIST_LEN,
-                                        &helper_stop,
-                                    );
-                                }
-                            }))
-                        {
-                            dispose_panic_payload(payload);
-                        }
-                    });
-                }
-            });
-            // Flush any partial coalesced speculative trie-warm batch immediately as Wave-1
-            // completes (before joining Tier-3 read-ahead or Wave-2 workers).
-            if let Some(writes) = writes {
-                writes.on_event(WarmWritesEvent::Flush);
-            }
-            // Release the global Rayon pool immediately for the concurrent merkleizer.
-            if let Some(done) = wave1_done {
-                done.signal();
-            }
-            if let Some(done) = wave1_boundary_done {
-                done.store(true, Ordering::Release);
+                signal_wave1_completion(writes, wave1_done, None);
             }
         };
         // Only emit speculative trie-path writes from Wave-2 on high-core hosts (`>= 24` fast CPUs)
@@ -18430,6 +18556,63 @@ impl LEVM {
                 }
             }
         };
+        let run_wave1_inner = |inline_results: Option<&WarmedTxs>| {
+            let eip7702_claimed = AtomicBool::new(false);
+            let post_worker = |remaining_ref: &AtomicUsize| {
+                // Only once this lane has finished all Wave-1 work, all prelaunch tasks
+                // have finished, and at least one other Wave-1 worker is still running may
+                // a single idle lane run the cancellable EIP-7702 authorization helper.
+                let helper_stop = || stopped() || remaining_ref.load(Ordering::Acquire) == 0;
+                if let Some(helper) = eip7702_helper.as_ref()
+                    && remaining_ref.load(Ordering::Acquire) > 0
+                    && helper
+                        .prelaunch_remaining
+                        .is_none_or(|p| p.load(Ordering::Acquire) == 0)
+                    && !helper_stop()
+                    && helper.fork >= Fork::Prague
+                    && crypto.uses_global_recovery_cache()
+                    && eip7702_claimed
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    warm_eip7702_authorizations(
+                        helper.txs,
+                        helper.chain_id,
+                        helper.fork,
+                        crypto,
+                        helper.budget,
+                        EIP7702_BACKGROUND_WARM_MIN_LIST_LEN,
+                        &helper_stop,
+                    );
+                }
+            };
+            let inline_wave2 = inline_results.map(|inline_res| {
+                move || {
+                    if let Some(lease) = try_acquire_wave2_lease(&WAVE2_REWARM_POOL_LEASE) {
+                        run_wave2_lane(inline_res, 0, 1);
+                        drop(lease);
+                    }
+                }
+            });
+            run_wave1_with_inline_wave2_handoff(
+                num_workers,
+                worker,
+                post_worker,
+                inline_wave2,
+                stopped,
+                || {
+                    local_abort.store(true, Ordering::Release);
+                    if let Some(inline_res) = inline_results {
+                        inline_res.read_ahead.wake_all();
+                        inline_res.overlay.wake_waiters();
+                    }
+                },
+                writes,
+                wave1_done,
+                wave1_boundary_done,
+            );
+        };
+        let run_wave1 = || run_wave1_inner(None);
         let mut run_waves = || {
             let wave2_lease = concurrent_wave2_lease.take();
             if let Some(results) = results
@@ -18456,42 +18639,32 @@ impl LEVM {
                     } else {
                         run_wave1();
                     }
+                } else if wave2_pool_threads(fast_cpus) <= 1
+                    && rayon::current_thread_index().is_none()
+                {
+                    drop(wave2_lease);
+                    // Low-core hosts (`<= 7` fast CPUs) run the single Wave-2 lane inline on
+                    // `block_executor_warmer` (zero extra OS threads, never parking a global
+                    // Rayon worker) as soon as at most one straggler Wave-1 worker remains,
+                    // preventing heavy Wave-1 stragglers from starving Wave-2 conflict re-warming.
+                    run_wave1_inner(Some(results));
                 } else {
                     drop(wave2_lease);
                     run_wave1();
-                    if !stopped() {
-                        if wave2_pool_threads(fast_cpus) <= 1
-                            && rayon::current_thread_index().is_none()
-                        {
-                            // Low-core hosts (`<= 7` fast CPUs) run the single sequential Wave-2
-                            // lane inline on `block_executor_warmer`, avoiding spawning an extra
-                            // persistent `warm-rewarm-0` Rayon thread. Acquire the shared Wave-2
-                            // lease so concurrent imports cannot run multiple inline scanners or
-                            // overlap with a pooled fallback, and never run inline on a Rayon
-                            // worker thread so `wait_for_update` cannot park a global Rayon worker.
-                            if let Some(lease) = try_acquire_wave2_lease(&WAVE2_REWARM_POOL_LEASE) {
-                                if let Err(payload) =
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        run_wave2_lane(results, 0, 1)
-                                    }))
-                                {
-                                    dispose_panic_payload(payload);
-                                }
-                                drop(lease);
-                            }
-                        } else if let Some((pool, _lease)) = try_acquire_wave2_rewarm_pool() {
-                            let wave2_workers = pool.current_num_threads();
-                            run_in_place_scope_contained(
-                                pool,
-                                wave2_workers,
-                                |lane| run_wave2_lane(results, lane, wave2_workers),
-                                || (),
-                                || {
-                                    local_abort.store(true, Ordering::Release);
-                                    results.overlay.wake_waiters();
-                                },
-                            );
-                        }
+                    if !stopped()
+                        && let Some((pool, _lease)) = try_acquire_wave2_rewarm_pool()
+                    {
+                        let wave2_workers = pool.current_num_threads();
+                        run_in_place_scope_contained(
+                            pool,
+                            wave2_workers,
+                            |lane| run_wave2_lane(results, lane, wave2_workers),
+                            || (),
+                            || {
+                                local_abort.store(true, Ordering::Release);
+                                results.overlay.wake_waiters();
+                            },
+                        );
                     }
                 }
             } else {
@@ -33296,5 +33469,226 @@ mod cross_sender_speculative_forwarding_tests {
             parallel_bursts >= 1,
             "expected deterministic parallel_burst execution on receipts_parallel_pool"
         );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn low_core_governor_policy_thresholds() {
+        assert!(defer_warm_wave1_done(1));
+        assert!(defer_warm_wave1_done(4));
+        assert!(defer_warm_wave1_done(6));
+        assert!(!defer_warm_wave1_done(7));
+        assert!(!defer_warm_wave1_done(8));
+        assert!(!defer_warm_wave1_done(16));
+
+        // Warm store (`cold == false`): low-core hosts (`<= 6`) release `wave1_done` after the
+        // first Wave-1 worker finishes; high-core hosts wait for half of Wave-1 workers.
+        assert_eq!(wave1_signal_threshold(4, 6, false), 1);
+        assert_eq!(wave1_signal_threshold(3, 4, false), 1);
+        assert_eq!(wave1_signal_threshold(4, 7, false), 2);
+        assert_eq!(wave1_signal_threshold(4, 8, false), 2);
+        assert_eq!(wave1_signal_threshold(11, 16, false), 5);
+        assert_eq!(wave1_signal_threshold(1, 16, false), 1);
+        // Cold store (`cold == true`): unchanged half-worker threshold across all host sizes.
+        assert_eq!(wave1_signal_threshold(4, 6, true), 2);
+        assert_eq!(wave1_signal_threshold(11, 16, true), 5);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn inline_wave1_to_wave2_handoff_overlaps_straggler_and_handles_cancel_and_panics() {
+        // 1. Straggler overlap + mid-Wave-2 completion timing:
+        //    Lane 0 blocks until Wave-2 releases it; lane 1 finishes, dropping `remaining` 2 -> 1.
+        //    Clear `w0_active` via RAII guard and record all assertions in atomics verified OUTSIDE
+        //    production panic-containment boundaries so timeouts/panics can never false-positive.
+        if rayon::current_num_threads() >= 2 {
+            let straggler_gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let w0_entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let w0_active = Arc::new(AtomicBool::new(false));
+            let w0_released_ok = Arc::new(AtomicBool::new(false));
+            let w0_exited = Arc::new((Mutex::new(false), Condvar::new()));
+            let overlap_observed = Arc::new(AtomicBool::new(false));
+            let done_seen_during_wave2 = Arc::new(AtomicBool::new(false));
+            let boundary_seen_during_wave2 = Arc::new(AtomicBool::new(false));
+            let unexpected_panic_hook = Arc::new(AtomicBool::new(false));
+            let wave1_done = Arc::new(AtomicBool::new(false));
+            let boundary_done = Arc::new(AtomicBool::new(false));
+
+            struct ClearOnDrop(Arc<AtomicBool>);
+            impl Drop for ClearOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+
+            let (gate_w, ent_w, act_w, rel_w, exit_w) = (
+                straggler_gate.clone(),
+                w0_entered.clone(),
+                w0_active.clone(),
+                w0_released_ok.clone(),
+                w0_exited.clone(),
+            );
+            let (gate_w2, act_w2, ov_w2, exit_w2, w1_w2, bd_w2, d_seen, b_seen) = (
+                straggler_gate.clone(),
+                w0_active.clone(),
+                overlap_observed.clone(),
+                w0_exited.clone(),
+                wave1_done.clone(),
+                boundary_done.clone(),
+                done_seen_during_wave2.clone(),
+                boundary_seen_during_wave2.clone(),
+            );
+            let hook_flag = unexpected_panic_hook.clone();
+            run_wave1_with_inline_wave2_handoff(
+                2,
+                move |lane| {
+                    if lane == 0 {
+                        act_w.store(true, Ordering::Release);
+                        let _clear = ClearOnDrop(act_w.clone());
+                        *ent_w.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                        ent_w.1.notify_all();
+                        let g = gate_w.0.lock().unwrap_or_else(PoisonError::into_inner);
+                        let (rel, _) = gate_w
+                            .1
+                            .wait_timeout_while(g, std::time::Duration::from_secs(3), |ok| !*ok)
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if *rel {
+                            rel_w.store(true, Ordering::Release);
+                        }
+                        *exit_w.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                        exit_w.1.notify_all();
+                    } else {
+                        let g = ent_w.0.lock().unwrap_or_else(PoisonError::into_inner);
+                        let _ = ent_w.1.wait_timeout_while(
+                            g,
+                            std::time::Duration::from_secs(3),
+                            |ok| !*ok,
+                        );
+                    }
+                },
+                |_| {},
+                Some(move || {
+                    if act_w2.load(Ordering::Acquire) {
+                        ov_w2.store(true, Ordering::Release);
+                    }
+                    *gate_w2.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                    gate_w2.1.notify_all();
+                    // Wait for straggler lane 0 to finish WHILE Wave-2 is still open, verifying
+                    // `DecrSignalOnDrop` fires `wave1_done` + `boundary_done` before Wave-2 exits.
+                    let g = exit_w2.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _ = exit_w2.1.wait_timeout_while(
+                        g,
+                        std::time::Duration::from_secs(3),
+                        |done| !*done,
+                    );
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                    while !bd_w2.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                    d_seen.store(w1_w2.load(Ordering::Acquire), Ordering::Release);
+                    b_seen.store(bd_w2.load(Ordering::Acquire), Ordering::Release);
+                }),
+                || false,
+                move || hook_flag.store(true, Ordering::Release),
+                None,
+                Some(wave1_done.as_ref()),
+                Some(boundary_done.as_ref()),
+            );
+            assert!(w0_released_ok.load(Ordering::Acquire));
+            assert!(overlap_observed.load(Ordering::Acquire));
+            assert!(done_seen_during_wave2.load(Ordering::Acquire));
+            assert!(boundary_seen_during_wave2.load(Ordering::Acquire));
+            assert!(!unexpected_panic_hook.load(Ordering::Acquire));
+        }
+
+        // 2. Cancellation safety: verify `Wave1HandoffWake::wait_until_ready` returns promptly on
+        //    `stopped() == true` WITHOUT `notify()` ever firing, and verify the helper skips
+        //    Wave-2 when cancelled before workers exit.
+        let wake = Arc::new(Wave1HandoffWake::new());
+        let wake_stop = Arc::new(AtomicBool::new(false));
+        let wake_stop_bg = wake_stop.clone();
+        let wake_bg_handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            wake_stop_bg.store(true, Ordering::Release);
+        });
+        let t0 = std::time::Instant::now();
+        wake.wait_until_ready(&|| wake_stop.load(Ordering::Acquire));
+        assert!(
+            wake_stop.load(Ordering::Acquire),
+            "wait_until_ready returned before stop fired"
+        );
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(1),
+            "wait_until_ready hung after stop fired"
+        );
+        wake_bg_handle.join().expect("wake cancel thread panicked");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let release_workers = Arc::new(AtomicBool::new(false));
+        let wave2_ran = AtomicBool::new(false);
+        let (stop_bg, rel_bg) = (stop.clone(), release_workers.clone());
+        let cancel_handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            stop_bg.store(true, Ordering::Release);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            rel_bg.store(true, Ordering::Release);
+        });
+        run_wave1_with_inline_wave2_handoff(
+            2,
+            |_| {
+                while !release_workers.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            },
+            |_| {},
+            Some(|| wave2_ran.store(true, Ordering::Release)),
+            || stop.load(Ordering::Acquire),
+            || {},
+            None,
+            None,
+            None,
+        );
+        cancel_handle.join().expect("cancel thread panicked");
+        assert!(!wave2_ran.load(Ordering::Acquire));
+
+        // 3. Panic safety: panicking Wave-1 worker, panicking `WarmWritesSink`, panicking
+        //    `Wave1DoneSignal`, and panicking inline Wave-2 are all contained without unwinding
+        //    or skipping `boundary_done` / `on_wave2_panic`.
+        struct PanickingSink;
+        impl WarmWritesSink for PanickingSink {
+            fn remaining_budget(&self) -> (usize, usize) {
+                (0, 0)
+            }
+            fn on_event(&self, _event: WarmWritesEvent) {
+                panic!("simulated WarmWritesSink panic");
+            }
+        }
+        struct PanickingSignal(AtomicBool);
+        impl Wave1DoneSignal for PanickingSignal {
+            fn signal(&self) {
+                self.0.store(true, Ordering::Release);
+                panic!("simulated Wave1DoneSignal panic");
+            }
+            fn is_done(&self) -> bool {
+                self.0.load(Ordering::Acquire)
+            }
+        }
+        let sink = PanickingSink;
+        let sig = PanickingSignal(AtomicBool::new(false));
+        let (b_done, hook_ran) = (AtomicBool::new(false), AtomicBool::new(false));
+        run_wave1_with_inline_wave2_handoff(
+            2,
+            |lane| assert_ne!(lane, 0, "simulated Wave-1 panic"),
+            |_| panic!("simulated post-worker panic"),
+            Some(|| panic!("simulated Wave-2 panic")),
+            || false,
+            || hook_ran.store(true, Ordering::Release),
+            Some(&sink),
+            Some(&sig),
+            Some(&b_done),
+        );
+        assert!(hook_ran.load(Ordering::Acquire));
+        assert!(sig.is_done(), "panicking sink must not skip wave1_done");
+        assert!(b_done.load(Ordering::Acquire));
     }
 }
