@@ -76,7 +76,8 @@ pub async fn remove_dir_all(path: &Path) -> Result<(), SnapError> {
     blocking_fs("remove directory", path, |p| std::fs::remove_dir_all(p)).await
 }
 
-#[cfg(test)]
+// `#[tokio::test]` does not drive the simulator's blocking jobs these await.
+#[cfg(all(test, not(spawned_sim)))]
 mod tests {
     use super::*;
     use tempfile::tempdir;

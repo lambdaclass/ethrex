@@ -1203,6 +1203,9 @@ async fn build_payload_v4(
 }
 
 #[cfg(test)]
+// Most of these drive Tokio's paused clock and are left out of simulator builds, with
+// the helpers only they use.
+#[cfg_attr(spawned_sim, allow(unused_imports, dead_code))]
 mod tests {
     use super::{validate_attributes_v2, validate_attributes_v2_pre_shanghai};
     use crate::types::fork_choice::PayloadAttributesV3;
@@ -1414,6 +1417,8 @@ mod tests {
             .expect("an update must stop waiting once its head's execution is abandoned");
     }
 
+    // Drives Tokio's paused clock, which the simulator's timers do not follow.
+    #[cfg(not(spawned_sim))]
     #[tokio::test(start_paused = true)]
     async fn wait_for_in_flight_payload_gives_up_after_its_timeout() {
         let store = empty_store();
@@ -1618,6 +1623,8 @@ mod tests {
         drop(receiving);
     }
 
+    // Drives Tokio's paused clock, which the simulator's timers do not follow.
+    #[cfg(not(spawned_sim))]
     #[tokio::test(start_paused = true)]
     async fn wait_for_in_flight_payload_gives_up_while_its_head_is_still_received() {
         let store = empty_store();
@@ -1656,6 +1663,8 @@ mod tests {
         drop(receiving);
     }
 
+    // Drives Tokio's paused clock, which the simulator's timers do not follow.
+    #[cfg(not(spawned_sim))]
     #[tokio::test(start_paused = true)]
     async fn wait_for_in_flight_payload_spends_one_timeout_across_receiving_and_execution() {
         let store = empty_store();
@@ -1714,6 +1723,8 @@ mod tests {
         drop(completion);
     }
 
+    // Drives Tokio's paused clock, which the simulator's timers do not follow.
+    #[cfg(not(spawned_sim))]
     #[tokio::test(start_paused = true)]
     async fn wait_for_in_flight_payload_stops_once_a_receiving_request_records_its_head_invalid() {
         let store = empty_store();
@@ -1753,6 +1764,8 @@ mod tests {
         drop(slow_duplicate);
     }
 
+    // Drives Tokio's paused clock, which the simulator's timers do not follow.
+    #[cfg(not(spawned_sim))]
     #[tokio::test(start_paused = true)]
     async fn wait_for_in_flight_payload_keeps_waiting_for_a_slow_duplicate_after_a_request_stops() {
         let store = empty_store();
@@ -1788,6 +1801,8 @@ mod tests {
             .expect("an update must stop waiting once no request receives its head");
     }
 
+    // Drives Tokio's paused clock, which the simulator's timers do not follow.
+    #[cfg(not(spawned_sim))]
     #[tokio::test(start_paused = true)]
     async fn wait_for_in_flight_payload_never_blocks_its_thread_on_a_head_state_being_built() {
         let store = empty_store();

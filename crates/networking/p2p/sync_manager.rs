@@ -378,15 +378,10 @@ async fn was_recently_at_tip(store: &Store) -> bool {
 /// sync cycle would be wasted work. Re-reads the head on every poll so newer FCUs arriving
 /// during the wait are accounted for.
 async fn wait_for_newpayload_heal(store: &Store, fcu_head: &ArcSwap<H256>) -> bool {
-    // The deadline and the polling sleeps share one timer, so they agree under
-    // a paused Tokio clock and under the simulator's virtual one.
-    spawned_rt::tasks::timeout(NEWPAYLOAD_HEAL_WAIT, poll_newpayload_heal(store, fcu_head))
-        .await
-        .unwrap_or(false)
-}
-
-async fn poll_newpayload_heal(store: &Store, fcu_head: &ArcSwap<H256>) -> bool {
-    loop {
+    // `RtInstant` is Tokio's clock in release builds and the simulator's under spawned_sim,
+    // the clock `sleep` runs on.
+    let deadline = ethrex_blockchain::RtInstant::now() + NEWPAYLOAD_HEAL_WAIT;
+    while ethrex_blockchain::RtInstant::now() < deadline {
         let head = **fcu_head.load();
         if !head.is_zero() {
             match sync_head_executed(store, head) {
@@ -409,6 +404,7 @@ async fn poll_newpayload_heal(store: &Store, fcu_head: &ArcSwap<H256>) -> bool {
         }
         sleep(NEWPAYLOAD_HEAL_POLL).await;
     }
+    false
 }
 
 /// Whether a snap sync starting at `now` depends on `GetTrieNodes`, which decides whether

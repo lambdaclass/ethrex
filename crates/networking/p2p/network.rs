@@ -109,7 +109,7 @@ impl P2PContext {
         lookup_interval: f64,
     ) -> Result<Self, NetworkError> {
         let (channel_broadcast_send_end, _) = tokio::sync::broadcast::channel::<(
-            tokio::task::Id,
+            crate::rlpx::connection::server::Id,
             Arc<Message>,
         )>(MAX_MESSAGES_TO_BROADCAST);
 

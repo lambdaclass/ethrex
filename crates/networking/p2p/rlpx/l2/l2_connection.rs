@@ -227,7 +227,7 @@ pub(crate) fn broadcast_l2_message(
 ) -> Result<(), PeerConnectionError> {
     match l2_msg {
         msg @ Message::L2(L2Message::BatchSealed(_)) => {
-            let task_id = tokio::task::id();
+            let task_id = spawned_rt::tasks::task_id();
             state
                 .connection_broadcast_send
                 .send((task_id, msg.into()))
@@ -246,7 +246,7 @@ pub(crate) fn broadcast_l2_message(
             Ok(())
         }
         msg @ Message::L2(L2Message::NewBlock(_)) => {
-            let task_id = tokio::task::id();
+            let task_id = spawned_rt::tasks::task_id();
             state
                 .connection_broadcast_send
                 .send((task_id, msg.into()))

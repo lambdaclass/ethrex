@@ -10,8 +10,8 @@
 # the Tokio items themselves, so clippy cannot tell a routed call from a
 # direct one. Under `--cfg spawned_sim` they are distinct items.
 #
-# Not listed: `tokio::task::id` / `tokio::task::Id` (spawned_rt has no
-# portable task id type yet), `tokio::net` (sockets, a later step) and
+# Not listed: `tokio::task::Id` (p2p aliases it per build, see
+# `rlpx::connection::server::Id`), `tokio::net` (sockets, a later step) and
 # `tokio::task::unconstrained` (under the simulator `spawned_rt`'s is Tokio's
 # own, so it is not an escape), and building or blocking on a Tokio
 # `Runtime`: every `#[tokio::test]` expands to that, and these crates build no
@@ -46,6 +46,11 @@ replacement = "spawned_rt::tasks::spawn"
 path = "tokio::task::spawn_blocking"
 reason = "a direct Tokio blocking task escapes the simulator"
 replacement = "spawned_rt::tasks::spawn_blocking"
+
+[[disallowed-methods]]
+path = "tokio::task::id"
+reason = "needs a Tokio task context; the simulator has its own task ids"
+replacement = "spawned_rt::tasks::task_id"
 
 [[disallowed-methods]]
 path = "tokio::task::yield_now"

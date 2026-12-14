@@ -1,6 +1,7 @@
 use crate::utils::RpcRequest;
 use crate::{rpc::RpcApiContext, utils::RpcErr};
 use core::net::SocketAddr;
+use ethrex_blockchain::RtInstant as Instant;
 use ethrex_common::H256;
 use ethrex_p2p::{
     peer_handler::PeerHandler,
@@ -126,30 +127,23 @@ pub async fn add_peer(context: &mut RpcApiContext, request: &RpcRequest) -> Resu
     let server = peer_handler.initiator.clone();
     let node = parse(request)?;
 
+    let start = Instant::now();
     let runtime = Duration::from_secs(10);
 
     let cast_result = server.initiate(node.clone());
     // This loop is necessary because connections are asynchronous, so to check if the connection with the peer was actually
-    // established we need to wait. The deadline and the polling sleeps share one timer.
-    let enode_url = node.enode_url();
-    let connected = match spawned_rt::tasks::timeout(runtime, async {
-        loop {
-            if peer_is_connected(peer_handler, &enode_url).await {
-                return true;
-            }
-            if cast_result.is_err() {
-                return false;
-            }
-            spawned_rt::tasks::sleep(Duration::from_millis(100)).await;
+    // established we need to wait.
+    loop {
+        if peer_is_connected(peer_handler, &node.enode_url()).await {
+            return serde_json::to_value(true).map_err(|error| RpcErr::Internal(error.to_string()));
         }
-    })
-    .await
-    {
-        Ok(connected) => connected,
-        // One last look once the time is up, as the loop always took.
-        Err(_elapsed) => peer_is_connected(peer_handler, &enode_url).await,
-    };
-    serde_json::to_value(connected).map_err(|error| RpcErr::Internal(error.to_string()))
+
+        if cast_result.is_err() || start.elapsed() >= runtime {
+            return serde_json::to_value(false)
+                .map_err(|error| RpcErr::Internal(error.to_string()));
+        }
+        spawned_rt::tasks::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 async fn peer_is_connected(peer_handler: &mut PeerHandler, enode_url: &str) -> bool {

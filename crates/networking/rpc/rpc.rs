@@ -2723,6 +2723,7 @@ async fn ws_upgrade_handler(
 /// a fatal subsystem abort the node.
 // Tokio's `ctrl_c` stays: this future handles a failed handler install, and
 // `spawned_rt::tasks::ctrl_c` panics on that error instead of returning it.
+#[cfg(not(spawned_sim))]
 #[allow(clippy::disallowed_methods)]
 pub async fn shutdown_signal(cancel_token: CancellationToken) {
     tokio::select! {
@@ -2741,6 +2742,13 @@ pub async fn shutdown_signal(cancel_token: CancellationToken) {
         }
         _ = cancel_token.cancelled() => {}
     }
+}
+
+/// Under the simulator there is no signal driver: shut down on the cancellation token,
+/// which `server_shutdown` cancels on SIGINT and SIGTERM anyway.
+#[cfg(spawned_sim)]
+pub async fn shutdown_signal(cancel_token: CancellationToken) {
+    cancel_token.cancelled().await;
 }
 
 /// Maximum number of requests accepted in a single JSON-RPC batch on either

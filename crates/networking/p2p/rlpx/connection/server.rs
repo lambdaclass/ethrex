@@ -93,7 +93,6 @@ use std::{
 use tokio::{
     net::TcpStream,
     sync::{OwnedSemaphorePermit, Semaphore, broadcast, oneshot},
-    task::{self, Id},
 };
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -156,7 +155,14 @@ const RECEIPTS_68_69_SOFT_RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
 /// while the actor awaits offloaded work (such as KZG verification).
 const MAX_BUFFERED_INCOMING_MESSAGES: usize = 8;
 
-pub(crate) type PeerConnBroadcastSender = broadcast::Sender<(tokio::task::Id, Arc<Message>)>;
+/// Id of the task that broadcast a message, so its own connection skips it: Tokio's in
+/// release builds, the simulator's under spawned_sim (where Tokio has no task context).
+#[cfg(not(spawned_sim))]
+pub(crate) type Id = tokio::task::Id;
+#[cfg(spawned_sim)]
+pub(crate) type Id = spawned_rt::tasks::sim::Id;
+
+pub(crate) type PeerConnBroadcastSender = broadcast::Sender<(Id, Arc<Message>)>;
 
 #[protocol]
 pub trait PeerConnectionServerProtocol: Send + Sync {
@@ -3590,9 +3596,9 @@ async fn handle_outgoing_request(
 
 async fn handle_broadcast(
     state: &mut Established,
-    (id, broadcasted_msg): (task::Id, Arc<Message>),
+    (id, broadcasted_msg): (Id, Arc<Message>),
 ) -> Result<(), PeerConnectionError> {
-    if id != tokio::task::id() {
+    if id != spawned_rt::tasks::task_id() {
         match broadcasted_msg.as_ref() {
             #[cfg(feature = "l2")]
             l2_msg @ Message::L2(_) => {
