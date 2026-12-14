@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use ethereum_types::{H256, U256};
@@ -138,7 +138,21 @@ fn mark_jumpdests(code: &[u8], bitmap: &mut [u8]) -> bool {
 /// padding regardless of which opcode sits at the last real byte.
 pub const BYTECODE_PADDING: usize = 33;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// JUMPDEST bitmap storage for [`Code`].
+///
+/// Precomputed bytecodes (loaded from disk via [`Code::from_parts_unchecked`], empty bytecodes,
+/// and pooled initcode buffers) store the bitmap inline as `Ready(Arc<[u8]>)` with zero extra
+/// heap allocation or pointer indirection on the hot execution path. Freshly deployed bytecodes
+/// (`CREATE`/`CREATE2` outputs via [`Code::from_bytecode`]) defer scanning until first execution
+/// via `Lazy(Arc<OnceLock<Arc<[u8]>>>)` so never-called data contracts (e.g. SSTORE2 24 KiB blobs)
+/// pay zero JUMPDEST scan or bitmap allocation cost.
+#[derive(Clone, Debug)]
+enum Jumpdests {
+    Ready(Arc<[u8]>),
+    Lazy(Arc<OnceLock<Arc<[u8]>>>),
+}
+
+#[derive(Clone, Debug)]
 pub struct Code {
     // hash is only used for bytecodes stored in the DB, either for reading it from the DB
     // or with the CODEHASH opcode, which needs an account address as argument and
@@ -146,45 +160,72 @@ pub struct Code {
     // We use a bogus H256::zero() value for initcodes as there is no way for the VM or
     // endpoints to access that hash, saving one expensive Keccak hash.
     pub hash: H256,
-    /// bytecode padded with 33 zeroes (STOP opcodes, due to PUSH32) to avoid checks on the hot path.
+    /// Bytecode padded with 33 zeroes (STOP opcodes, due to PUSH32) to avoid checks on the hot path.
     bytecode: Bytes,
-    /// The real bytecode length, needed for some opcodes, `bytecode` is padded with 33 STOPs to avoid checked adds on hot loop.
+    /// The real bytecode length, needed for some opcodes; `bytecode` is padded with 33 STOPs to avoid checked adds on hot loop.
     bytecode_len: usize,
     /// One bit per bytecode byte, set when that offset holds a `JUMPDEST` that is not
-    /// part of a `PUSH` immediate. Costs `ceil(len / 8)` bytes regardless of how dense
-    /// the jump destinations are, and validating a jump is a bit test rather than a
-    /// search.
-    ///
-    /// Bytecode with no jump destination stores a zero-length bitmap (`EMPTY_JUMPDESTS`)
-    /// rather than an all-zero one, so this is not always `ceil(len / 8)` bytes long;
-    /// [`Code::is_valid_jumpdest`] reads a missing byte as "no jump destination". Initcode
-    /// built by [`Code::from_initcode_buffer`] is the exception: it keeps the bitmap it was
-    /// built in, which can be all zero, or longer than `ceil(len / 8)` and zero past it.
-    //
-    // `Arc<[u8]>` so cloning `Code` (hot: every message-call resolves and clones
-    // the callee's code) is a refcount bump instead of deep-copying the bitmap.
-    // Serializes via serde's `rc` feature (enabled workspace-wide).
-    jumpdests: Arc<[u8]>,
+    /// part of a `PUSH` immediate. Precomputed for disk loads (`Ready`) and lazily populated
+    /// on first execution for freshly deployed `CREATE`/`CREATE2` bytecodes (`Lazy`).
+    jumpdests: Jumpdests,
+}
+
+impl PartialEq for Code {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.code() == other.code()
+    }
+}
+
+impl Eq for Code {}
+
+impl std::hash::Hash for Code {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.hash.hash(state);
+        self.code().hash(state);
+    }
 }
 
 impl Code {
+    /// Builds a padded `Code` with a lazily initialized JUMPDEST bitmap.
+    fn from_bytecode_lazy_parts(hash: H256, code: &[u8]) -> Self {
+        let bytecode_len = code.len();
+        if bytecode_len == 0 {
+            return Self {
+                hash,
+                bytecode: Bytes::from_static(&[0u8; BYTECODE_PADDING]),
+                bytecode_len: 0,
+                jumpdests: Jumpdests::Ready(empty_jumpdests()),
+            };
+        }
+        let mut padded_code = Vec::with_capacity(bytecode_len + BYTECODE_PADDING);
+        padded_code.extend_from_slice(code);
+        padded_code.extend_from_slice(&[0u8; BYTECODE_PADDING]);
+        Self {
+            hash,
+            bytecode: Bytes::from_owner(padded_code),
+            bytecode_len,
+            jumpdests: Jumpdests::Lazy(Arc::new(OnceLock::new())),
+        }
+    }
+
     // SAFETY: hash will be stored as-is, so it either needs to match
     // the real code hash (i.e. it was precomputed and we're reusing)
     // or never be read (e.g. for initcode).
     //
     // `code` is the logical, unpadded bytecode; `BYTECODE_PADDING` STOP bytes are
-    // appended internally by `from_parts_unchecked`.
+    // appended internally. The JUMPDEST bitmap is computed lazily on first execution.
     pub fn from_bytecode_unchecked(code: Bytes, hash: H256) -> Self {
-        let jumpdests = Self::compute_jumpdests(&code);
-        Self::from_parts_unchecked(hash, &code, jumpdests)
+        Self::from_bytecode_lazy_parts(hash, &code)
     }
 
     /// `code` is the logical, unpadded bytecode; `BYTECODE_PADDING` STOP bytes are
-    /// appended internally by `from_parts_unchecked`.
+    /// appended internally. The JUMPDEST bitmap is computed lazily on first execution
+    /// so never-called `CREATE`/`CREATE2` outputs skip scanning the bytecode.
     pub fn from_bytecode(code: Bytes, crypto: &dyn Crypto) -> Self {
-        let jumpdests = Self::compute_jumpdests(&code);
         let hash = H256(crypto.keccak256(code.as_ref()));
-        Self::from_parts_unchecked(hash, &code, jumpdests)
+        Self::from_bytecode_lazy_parts(hash, &code)
     }
 
     /// Builds a `Code` from precomputed parts. The caller must guarantee `hash`
@@ -203,7 +244,7 @@ impl Code {
             hash,
             bytecode: Bytes::from_owner(padded_code),
             bytecode_len,
-            jumpdests,
+            jumpdests: Jumpdests::Ready(jumpdests),
         }
     }
 
@@ -232,7 +273,7 @@ impl Code {
             hash: H256::zero(),
             bytecode: bytecode.freeze(),
             bytecode_len,
-            jumpdests,
+            jumpdests: Jumpdests::Ready(jumpdests),
         }
     }
 
@@ -242,11 +283,16 @@ impl Code {
     pub fn into_initcode_buffer(self) -> InitcodeBuffer {
         let mut bytecode = self.bytecode.try_into_mut().unwrap_or_default();
         bytecode.clear();
-        let mut jumpdests = self.jumpdests;
-        let unique = Arc::get_mut(&mut jumpdests).is_some();
+        let jumpdests = match self.jumpdests {
+            Jumpdests::Ready(mut jd) => Arc::get_mut(&mut jd).is_some().then_some(jd),
+            Jumpdests::Lazy(cell) => Arc::try_unwrap(cell)
+                .ok()
+                .and_then(OnceLock::into_inner)
+                .and_then(|mut jd| Arc::get_mut(&mut jd).is_some().then_some(jd)),
+        };
         InitcodeBuffer {
             bytecode,
-            jumpdests: unique.then_some(jumpdests),
+            jumpdests,
         }
     }
 
@@ -276,15 +322,58 @@ impl Code {
     /// not part of a `PUSH` immediate. Offsets past the bytecode are not valid.
     #[inline]
     pub fn is_valid_jumpdest(&self, offset: usize) -> bool {
-        self.jumpdests
+        self.jumpdests()
             .get(offset / 8)
             .is_some_and(|byte| byte & (1 << (offset % 8)) != 0)
     }
 
-    /// The raw [`Code::jumpdests`] bitmap, for persisting it alongside the bytecode.
+    /// Cold path computing a lazy JUMPDEST bitmap on first execution.
+    #[cold]
+    #[inline(never)]
+    fn jumpdests_lazy_cold<'a>(&'a self, cell: &'a OnceLock<Arc<[u8]>>) -> &'a [u8] {
+        cell.get_or_init(|| Self::compute_jumpdests(self.code()))
+    }
+
+    /// The raw [`Code::jumpdests`] bitmap, lazily computed on first access if not pre-populated.
     #[inline]
     pub fn jumpdests(&self) -> &[u8] {
-        &self.jumpdests
+        match &self.jumpdests {
+            Jumpdests::Ready(bitmap) => bitmap,
+            Jumpdests::Lazy(cell) => match cell.get() {
+                Some(bitmap) => bitmap,
+                None => self.jumpdests_lazy_cold(cell),
+            },
+        }
+    }
+
+    /// Whether the JUMPDEST bitmap has already been populated (without triggering computation).
+    #[inline]
+    pub fn has_computed_jumpdests(&self) -> bool {
+        match &self.jumpdests {
+            Jumpdests::Ready(_) => true,
+            Jumpdests::Lazy(cell) => cell.get().is_some(),
+        }
+    }
+
+    /// Conservative upper bound on the JUMPDEST bitmap length in bytes without triggering lazy
+    /// computation (exact when already initialized, `ceil(len / 8)` while lazy).
+    #[inline]
+    pub fn jumpdests_size_bound(&self) -> usize {
+        match &self.jumpdests {
+            Jumpdests::Ready(bitmap) => bitmap.len(),
+            Jumpdests::Lazy(cell) => cell
+                .get()
+                .map_or_else(|| self.bytecode_len.div_ceil(8), |bitmap| bitmap.len()),
+        }
+    }
+
+    /// Extra heap overhead of the lazy `Arc<OnceLock<Arc<[u8]>>>` wrapper (0 for `Ready` codes).
+    #[inline]
+    pub fn lazy_jumpdests_wrapper_bytes(&self) -> usize {
+        match &self.jumpdests {
+            Jumpdests::Ready(_) => 0,
+            Jumpdests::Lazy(_) => 2 * size_of::<usize>() + size_of::<OnceLock<Arc<[u8]>>>(),
+        }
     }
 
     #[inline]
@@ -320,7 +409,8 @@ impl Code {
     ///
     /// Note: an estimate. It ignores allocator overhead and the `Arc`/`Bytes` control
     /// blocks, so it slightly under-counts, and a shared allocation is attributed in
-    /// full to every entry holding it.
+    /// full to every entry holding it. Uses [`Self::jumpdests_size_bound`] so accounting
+    /// never triggers lazy JUMPDEST computation yet covers the bitmap if computed later.
     ///
     /// # Returns
     ///
@@ -328,7 +418,7 @@ impl Code {
     pub fn size(&self) -> usize {
         let hash_size = size_of::<H256>();
         let bytes_size = size_of::<Bytes>() + self.bytecode.len();
-        let bitmap_size = size_of::<Arc<[u8]>>() + self.jumpdests.len();
+        let bitmap_size = size_of::<Jumpdests>() + self.jumpdests_size_bound();
         hash_size + bytes_size + bitmap_size
     }
 }
@@ -752,17 +842,13 @@ impl Serialize for Code {
 impl<'de> Deserialize<'de> for Code {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         // `jump_targets` is read only to consume its bytes (layout compatibility);
-        // the bitmap is always recomputed from `code`.
+        // the bitmap is computed lazily from `code` on first execution.
         let CodeSerde {
             hash,
             code,
             jump_targets: _,
         } = CodeSerde::deserialize(deserializer)?;
-        Ok(Self::from_parts_unchecked(
-            hash,
-            &code,
-            Self::compute_jumpdests(&code),
-        ))
+        Ok(Self::from_bytecode_unchecked(code, hash))
     }
 }
 
@@ -830,7 +916,7 @@ impl Default for Code {
             bytecode: Bytes::from_static(&[0u8; BYTECODE_PADDING]),
             bytecode_len: 0,
             hash: *EMPTY_KECCAK_HASH,
-            jumpdests: empty_jumpdests(),
+            jumpdests: Jumpdests::Ready(empty_jumpdests()),
         }
     }
 }
@@ -1471,6 +1557,51 @@ mod test {
         let rebuilt = Code::from_initcode_buffer(code.into_initcode_buffer());
 
         assert!(rebuilt.is_empty());
+    }
+
+    #[test]
+    fn lazy_jumpdests_skips_scan_for_24kb_data_contract_and_computes_on_demand() {
+        // 24 KiB SSTORE2-like payload with both real JUMPDEST (0x5b) and PUSH32-masked 0x5b bytes.
+        let mut raw = vec![0x5b; 24 * 1024];
+        // Offset 0: PUSH32 followed by 32 bytes of 0x5b (offsets 1..=32 are NOT valid JUMPDESTs).
+        raw[0] = 0x7f;
+        // Offset 33 is a real JUMPDEST (0x5b).
+        let bytes = Bytes::from(raw);
+        let lazy = Code::from_bytecode(bytes.clone(), &NativeCrypto);
+
+        assert!(
+            !lazy.has_computed_jumpdests(),
+            "Code::from_bytecode must not eagerly scan 24 KiB deployed data contracts"
+        );
+        // Conservative memory accounting must not trigger lazy computation yet must cover the bitmap.
+        assert!(lazy.size() >= bytes.len() + bytes.len().div_ceil(8));
+        assert!(
+            !lazy.has_computed_jumpdests(),
+            "Code::size must not force lazy JUMPDEST computation"
+        );
+
+        // Equality and hashing against an eagerly constructed Code must match without forcing computation.
+        let eager = Code::from_parts_unchecked(
+            lazy.hash,
+            bytes.as_ref(),
+            Code::compute_jumpdests(bytes.as_ref()),
+        );
+        assert!(eager.has_computed_jumpdests());
+        assert_eq!(lazy, eager);
+        assert!(
+            !lazy.has_computed_jumpdests(),
+            "PartialEq must not force lazy JUMPDEST computation"
+        );
+
+        // First jump validation computes the bitmap lazily and matches the eager bitmap bit-for-bit.
+        assert!(!lazy.is_valid_jumpdest(0));
+        assert!(lazy.has_computed_jumpdests());
+        for off in 1..=32 {
+            assert!(!lazy.is_valid_jumpdest(off), "PUSH32 immediate at {off}");
+        }
+        assert!(lazy.is_valid_jumpdest(33));
+        assert!(lazy.is_valid_jumpdest(24 * 1024 - 1));
+        assert_eq!(lazy.jumpdests(), eager.jumpdests());
     }
 
     #[test]

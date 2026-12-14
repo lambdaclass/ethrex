@@ -790,8 +790,12 @@ pub fn code_heap_bytes(code: &Code) -> usize {
             alloc_size_bound(len).saturating_add(BYTES_CONTROL_OVERHEAD)
         }
     };
-    let jumpdests_bytes = alloc_size_bound(ARC_HEADER_BYTES.saturating_add(code.jumpdests().len()));
-    bytecode_bytes.saturating_add(jumpdests_bytes)
+    let lazy_wrapper_bytes = alloc_size_bound(code.lazy_jumpdests_wrapper_bytes());
+    let jumpdests_bytes =
+        alloc_size_bound(ARC_HEADER_BYTES.saturating_add(code.jumpdests_size_bound()));
+    bytecode_bytes
+        .saturating_add(lazy_wrapper_bytes)
+        .saturating_add(jumpdests_bytes)
 }
 
 /// Conservative upper bound on allocator-rounded hashbrown table bytes (entries + control bytes +
