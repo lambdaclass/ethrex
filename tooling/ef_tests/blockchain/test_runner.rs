@@ -435,13 +435,21 @@ pub async fn run_ef_test(
             });
             if has_fixture_witness {
                 run_stateless_from_fixture(test, test_key).await?;
-                check_witness_generation_against_fixture(&blockchain, test, test_key).await?;
+                if regenerates_witnesses(options.store_mode) {
+                    check_witness_generation_against_fixture(&blockchain, test, test_key).await?;
+                }
+                recheck_with_head_committed(test_key, test, &store, options.store_mode).await;
                 return Ok(());
             }
         }
-        re_run_stateless(blockchain, test, test_key).await?;
+        if regenerates_witnesses(options.store_mode) {
+            re_run_stateless(blockchain, test, test_key).await?;
+        }
     };
 
+    // Last: committing the head replaces the parent states the stateless checks above
+    // regenerate their witnesses from.
+    recheck_with_head_committed(test_key, test, &store, options.store_mode).await;
     Ok(())
 }
 
@@ -624,7 +632,6 @@ async fn run(
     // Final post-state verification
     assert_committed_below_head(test_key, store, options.store_mode).await;
     check_poststate_against_db(test_key, test, store).await;
-    recheck_with_head_committed(test_key, test, store, options.store_mode).await;
     Ok(())
 }
 
@@ -721,6 +728,14 @@ async fn assert_committed_below_head(test_key: &str, store: &Store, mode: StoreM
         on_disk, expected,
         "{test_key}: a flat-commit store's disk is not at block {below}'s state"
     );
+}
+
+/// Whether the stateless checks may regenerate witnesses from the store. Generating a
+/// block's witness re-executes it on its parent's state, which [`StoreMode::FlatCommit`]
+/// has already committed past for every block but the last: the other modes keep every
+/// fixture state, and cover the witnesses.
+fn regenerates_witnesses(mode: StoreMode) -> bool {
+    mode != StoreMode::FlatCommit
 }
 
 /// In [`StoreMode::FlatCommit`], commits the head's layer too and checks the post-state
@@ -1403,10 +1418,10 @@ fn check_dropped_state_reads_unset(
         .get_block_header(head_number)
         .expect("Failed to read from DB")
         .expect("the head header is stored");
-    // Block execution reads through a state view pinned at its parent; other callers
-    // (RPC simulation, payload building) open one that is not. Read through both.
+    // Block execution reads through a state view it pins afresh at its parent; other
+    // callers (RPC simulation, payload building) open one that is not. Read through both.
     let state_view = db
-        .state_view(head.state_root)
+        .extendable_state_view(head.state_root)
         .expect("Failed to open the head state view")
         .expect("the head state is stored");
     let pinned_db =
