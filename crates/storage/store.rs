@@ -4916,6 +4916,38 @@ impl Store {
         Ok(self.latest_block_header.number())
     }
 
+    /// The hash of the canonical head as the database holds it, read from one snapshot of
+    /// the backend ([`StorageBackend::begin_snapshot_read`]) and past every in-memory copy
+    /// of the head. A forkchoice update moves the
+    /// in-memory head before its write commits, and publishes
+    /// [`Self::canonical_head_snapshot`] only once the write returns to it, so neither names
+    /// the durable head while an update is being written, or after an update whose caller
+    /// was dropped mid-write committed. `None` on a store with no head yet.
+    pub async fn durable_canonical_head_hash(&self) -> Result<Option<BlockHash>, StoreError> {
+        let backend = self.backend.clone();
+        tokio::task::spawn_blocking(move || {
+            // Both reads from one snapshot: on RocksDB `begin_read` is a live view, so a
+            // forkchoice update committing between them could pair the old head's height
+            // with the new chain's block at that height.
+            let read = backend.begin_snapshot_read()?;
+            let Some(latest) = read
+                .get(
+                    CHAIN_DATA,
+                    &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                )?
+                .map(decode_block_number)
+                .transpose()?
+            else {
+                return Ok(None);
+            };
+            read.get(CANONICAL_BLOCK_HASHES, latest.to_le_bytes().as_slice())?
+                .map(|bytes| H256::decode(&bytes).map_err(StoreError::from))
+                .transpose()
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
+    }
+
     /// Returns a lock-free, atomically versioned snapshot of the last durably committed
     /// canonical head header (never a provisional pre-write header) so subscribers (e.g.
     /// warm-start) can discard out-of-order notifications from concurrent sync vs FCU updates.
@@ -32009,3 +32041,160 @@ mod cross_contract_storage_bfs_tests {
 #[cfg(test)]
 #[path = "store_reorg_known_bugs_tests.rs"]
 mod reorg_known_bugs_tests;
+
+#[cfg(test)]
+mod durable_head_tests {
+    use super::*;
+    use crate::api::{PrefixResult, StorageLockedView, StorageReadView, StorageWriteBatch};
+    use crate::backend::in_memory::InMemoryBackend;
+    use std::sync::Mutex;
+
+    type Hook = Box<dyn FnOnce(&InMemoryBackend) + Send>;
+
+    /// An in-memory backend whose `begin_read` is a live view, as RocksDB's is: each read
+    /// sees the database as it is then. A hook can commit a write right after the first
+    /// `CHAIN_DATA` read through such a view. `begin_snapshot_read` stays pinned.
+    #[derive(Debug)]
+    struct LiveReadBackend(Arc<LiveShared>);
+
+    struct LiveShared {
+        inner: InMemoryBackend,
+        after_chain_data_read: Mutex<Option<Hook>>,
+    }
+
+    impl std::fmt::Debug for LiveShared {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("LiveShared")
+        }
+    }
+
+    struct LiveView(Arc<LiveShared>);
+
+    impl StorageReadView for LiveView {
+        fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            let value = self.0.inner.begin_read()?.get(table, key)?;
+            if table == CHAIN_DATA {
+                let hook = self.0.after_chain_data_read.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook(&self.0.inner);
+                }
+            }
+            Ok(value)
+        }
+
+        fn prefix_iterator(
+            &self,
+            table: &'static str,
+            prefix: &[u8],
+        ) -> Result<Box<dyn Iterator<Item = PrefixResult> + '_>, StoreError> {
+            let view = self.0.inner.begin_read()?;
+            let entries: Vec<PrefixResult> = view.prefix_iterator(table, prefix)?.collect();
+            Ok(Box::new(entries.into_iter()))
+        }
+
+        fn first_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+            self.0.inner.begin_read()?.first_key(table)
+        }
+
+        fn last_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+            self.0.inner.begin_read()?.last_key(table)
+        }
+    }
+
+    impl StorageBackend for LiveReadBackend {
+        fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
+            self.0.inner.clear_table(table)
+        }
+
+        fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+            Ok(Arc::new(LiveView(Arc::clone(&self.0))))
+        }
+
+        fn begin_snapshot_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+            self.0.inner.begin_read()
+        }
+
+        fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, StoreError> {
+            self.0.inner.begin_write()
+        }
+
+        fn begin_locked(
+            &self,
+            table_name: &'static str,
+        ) -> Result<Box<dyn StorageLockedView + 'static>, StoreError> {
+            self.0.inner.begin_locked(table_name)
+        }
+
+        fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
+            self.0.inner.create_checkpoint(path)
+        }
+
+        fn flush(&self) -> Result<(), StoreError> {
+            self.0.inner.flush()
+        }
+    }
+
+    /// Writes `head` as the canonical block at each of its numbers, and the last one's
+    /// number as the latest block number, in one batch.
+    fn write_head(backend: &InMemoryBackend, chain: &[(BlockNumber, BlockHash)]) {
+        let mut tx = backend.begin_write().unwrap();
+        for (number, hash) in chain {
+            tx.put(
+                CANONICAL_BLOCK_HASHES,
+                &number.to_le_bytes(),
+                &hash.encode_to_vec(),
+            )
+            .unwrap();
+        }
+        let latest = chain.last().unwrap().0;
+        tx.put(
+            CHAIN_DATA,
+            &chain_data_key(ChainDataIndex::LatestBlockNumber),
+            &latest.to_le_bytes(),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    /// The durable head is read from one snapshot. A forkchoice update that reorgs to a
+    /// longer branch commits between the head-number read and the canonical-hash read;
+    /// read live, the lookup would pair the old head's height with the new branch's block
+    /// there, a block that was never the head.
+    #[tokio::test]
+    async fn durable_head_reads_one_snapshot() {
+        let old_head = H256::repeat_byte(0xa1);
+        let new_at_old_height = H256::repeat_byte(0xb1);
+        let new_head = H256::repeat_byte(0xb2);
+        let shared = Arc::new(LiveShared {
+            inner: InMemoryBackend::open().unwrap(),
+            after_chain_data_read: Mutex::new(None),
+        });
+        write_head(&shared.inner, &[(5, old_head)]);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend_for_test(
+            Arc::new(LiveReadBackend(Arc::clone(&shared))),
+            dir.path(),
+        )
+        .unwrap();
+
+        *shared.after_chain_data_read.lock().unwrap() = Some(Box::new(move |backend| {
+            write_head(backend, &[(5, new_at_old_height), (6, new_head)]);
+        }));
+        // Read through a live view, the lookup would see height 5, then the reorg, and
+        // answer `new_at_old_height`. The hook stays armed until a CHAIN_DATA read goes
+        // through a live view, which the snapshot never is.
+        assert_eq!(
+            store.durable_canonical_head_hash().await.unwrap(),
+            Some(old_head)
+        );
+        // Fire the hook as a live read would, then read again.
+        let hook = shared.after_chain_data_read.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook(&shared.inner);
+        }
+        assert_eq!(
+            store.durable_canonical_head_hash().await.unwrap(),
+            Some(new_head)
+        );
+    }
+}

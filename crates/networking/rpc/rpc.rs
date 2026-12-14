@@ -304,6 +304,33 @@ impl<'de> Deserialize<'de> for RawBorrowedParams<'de> {
     }
 }
 
+/// `T` read from a JSON object only. A derived `Deserialize` for a struct also reads a
+/// positional array, which the engine API's payload parameter must not be (cancun.md,
+/// `engine_newPayloadV3` specification 1: `-32602` for parameters that do not match the
+/// expected structure). The object is read in the same single pass, its strings still
+/// borrowed from the body.
+struct ObjectOnly<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjectOnly<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = ObjectOnly<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(ObjectOnly)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
+}
+
 struct PreparsedNewPayloadParamsSeed<'a> {
     is_v4: bool,
     params_parse_failed: &'a mut bool,
@@ -356,7 +383,9 @@ impl<'de> DeserializeSeed<'de> for PreparsedNewPayloadParamsSeed<'_> {
                         mut seq: A,
                     ) -> Result<Self::Value, A::Error> {
                         let expected = if self.is_v4 { 4 } else { 3 };
-                        let payload: crate::types::payload::BorrowedExecutionPayload<'de> = seq
+                        let ObjectOnly(payload): ObjectOnly<
+                            crate::types::payload::BorrowedExecutionPayload<'de>,
+                        > = seq
                             .next_element()?
                             .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
                         let expected_blob_versioned_hashes: Vec<ethrex_common::H256> = seq
