@@ -187,7 +187,14 @@ jobs:
       # places to update and nothing comparing them. The script owns that version
       # and refuses to print it if any guest manifest has moved off it.
       - name: Resolve ere tag
-        run: echo "ERE_TAG=$(.github/scripts/zkvm-version.sh --ere-tag --docker)" >> "$GITHUB_ENV"
+        run: |
+          set -euo pipefail
+          ERE_TAG=$(.github/scripts/zkvm-version.sh --ere-tag --docker)
+          if [[ ! $ERE_TAG =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::zkvm-version.sh printed '$ERE_TAG', not an ere image tag"
+            exit 1
+          fi
+          echo "ERE_TAG=$ERE_TAG" >> "$GITHUB_ENV"
 
       - name: Free Disk Space
         uses: $/.github/actions/free-disk
@@ -211,29 +218,104 @@ jobs:
           docker pull ghcr.io/eth-act/ere/ere-compiler-${{ matrix.zkvm }}:${ERE_TAG}
           docker pull ghcr.io/eth-act/ere/ere-server-${{ matrix.zkvm }}:${ERE_TAG}
 
+      # The ZisK guest is crates/guest-program-v2/bin/zisk; SP1 and OpenVM stay on
+      # crates/guest-program/stateless-validator/bin/<zkvm>. The ZisK guest's LLVM
+      # settings are the target's `rustflags` in crates/guest-program-v2/.cargo/
+      # config.toml, but ere-compiler sets CARGO_ENCODED_RUSTFLAGS, so Cargo does
+      # not apply that array. This step reads it and forwards it as ERE_RUSTFLAGS,
+      # which ere appends to its own flags. Not ERE_PROFILE=ethrex: that profile
+      # adds four LLVM settings the config leaves out on purpose, and lacks
+      # -enable-tail-merge=false. ere-compiler-zisk 0.20.0 passes only
+      # +unaligned-scalar-mem and passes=lower-atomic, so the config's copy of the
+      # former is dropped, and +zba is added: cargo-zisk 1.4.0-alpha enables it for
+      # every guest (GUEST_DEFAULT_TARGET_FEATURES), and ZisK proves Zba natively.
+      # ere splits ERE_RUSTFLAGS on whitespace, so no flag may contain any.
+      - name: Resolve the ZisK guest rustflags
+        if: matrix.zkvm == 'zisk'
+        run: |
+          set -euo pipefail
+          flags=$(python3 - <<'EOF'
+          import sys, tomllib
+
+          config = "crates/guest-program-v2/.cargo/config.toml"
+          with open(config, "rb") as f:
+              config_flags = tomllib.load(f)["target"]["riscv64ima-zisk-zkvm-elf"]["rustflags"]
+
+          ere_pair = ["-C", "target-feature=+unaligned-scalar-mem"]
+          flags, i = [], 0
+          while i < len(config_flags):
+              if config_flags[i:i + 2] == ere_pair:
+                  i += 2
+                  continue
+              flags.append(config_flags[i])
+              i += 1
+          if any("unaligned-scalar-mem" in flag for flag in flags):
+              sys.exit(f"::error::{config} sets unaligned-scalar-mem in a form this step does not drop")
+
+          flags += [
+              "-C", "llvm-args=-enable-tail-merge=false",
+              "-C", "target-feature=+zba",
+              "--remap-path-prefix=/tmp/ethrex-guest-zisk-build=/ethrex-guest",
+              "--remap-path-prefix=/usr/local/cargo=/cargo",
+              "--remap-path-prefix=/usr/local/rustup=/rustup",
+          ]
+          split = [flag for flag in flags if not flag or any(c.isspace() for c in flag)]
+          if split:
+              sys.exit(f"::error::ere splits ERE_RUSTFLAGS on whitespace, so these flags would break: {split}")
+          print(" ".join(flags))
+          EOF
+          )
+          if [ -z "$flags" ]; then
+            echo "::error::no rustflags resolved for the ZisK guest"
+            exit 1
+          fi
+          echo "ERE_RUSTFLAGS=$flags"
+          echo "ERE_RUSTFLAGS=$flags" >> "$GITHUB_ENV"
+
+      # The ZisK workspace is copied to the fixed path its README builds at, and
+      # machine paths are remapped: cargo derives symbol hashes from source paths,
+      # and they decide the code layout, so the ELF does not depend on where the
+      # runner checks the tree out. ere-compiler runs cargo without --locked, so a
+      # stale bin/zisk/Cargo.lock would be re-resolved in the copy and the ELF built
+      # from whatever cargo picked; the step fails if the build changed the lock.
       - name: Compile guest
         run: |
+          set -euo pipefail
           compiler_env=()
+          guest_mount=(-v "$PWD:/ethrex")
+          guest_dir=/ethrex/crates/guest-program/stateless-validator/bin/${{ matrix.zkvm }}
+          zisk_lock=""
           if [ "${{ matrix.zkvm }}" = "zisk" ]; then
-            compiler_env+=(-e "ERE_PROFILE=ethrex")
+            stage="$RUNNER_TEMP/ethrex-guest-zisk-build"
+            rsync -a --delete --exclude target/ crates/guest-program-v2/ "$stage/"
+            compiler_env+=(-e "ERE_RUSTFLAGS=$ERE_RUSTFLAGS")
+            guest_mount=(-v "$stage:/tmp/ethrex-guest-zisk-build")
+            guest_dir=/tmp/ethrex-guest-zisk-build/bin/zisk
+            zisk_lock="$stage/bin/zisk/Cargo.lock"
+            zisk_lock_sha=$(sha256sum "$zisk_lock" | cut -d' ' -f1)
           fi
           mkdir -p output
           docker run \
             "${compiler_env[@]}" \
             -e RUST_LOG=info \
-            -v $PWD:/ethrex \
-            -v $PWD/output:/output \
+            "${guest_mount[@]}" \
+            -v "$PWD/output:/output" \
             ghcr.io/eth-act/ere/ere-compiler-${{ matrix.zkvm }}:${ERE_TAG} \
             --compiler-kind rust-customized \
-            --guest-dir /ethrex/crates/guest-program/stateless-validator/bin/${{ matrix.zkvm }} \
+            --guest-dir "$guest_dir" \
             --output-dir /output \
             --elf-name ${{ steps.artifact.outputs.name }}.elf
+          if [ -n "$zisk_lock" ] && [ "$(sha256sum "$zisk_lock" | cut -d' ' -f1)" != "$zisk_lock_sha" ]; then
+            echo "::error::the ZisK build changed crates/guest-program-v2/bin/zisk/Cargo.lock, so the ELF was not built from the committed lockfile (if that lock is stale, run make update-cargo-lock)"
+            diff -u crates/guest-program-v2/bin/zisk/Cargo.lock "$zisk_lock" || true
+            exit 1
+          fi
 
       - name: Generate program VK
         run: |
           docker run \
             -e RUST_LOG=info \
-            -v $PWD/output:/output \
+            -v "$PWD/output:/output" \
             ghcr.io/eth-act/ere/ere-server-${{ matrix.zkvm }}:${ERE_TAG} \
             --elf-path /output/${{ steps.artifact.outputs.name }}.elf \
             keygen \
@@ -281,7 +363,7 @@ jobs:
             --shm-size 4g \
             -e RUST_LOG=info \
             -p 3000:3000 \
-            -v $PWD/output:/output \
+            -v "$PWD/output:/output" \
             ghcr.io/eth-act/ere/ere-server-${{ matrix.zkvm }}:${ERE_TAG} \
             --port 3000 \
             --elf-path /output/${{ steps.artifact.outputs.name }}.elf \
@@ -389,7 +471,7 @@ jobs:
             --memory 12g \
             --memory-swap 12g \
             --ulimit memlock=0:0 \
-            -v $PWD/output:/output \
+            -v "$PWD/output:/output" \
             --entrypoint cargo-zisk \
             ghcr.io/eth-act/ere/ere-server-zisk:${ERE_TAG} \
             execute \

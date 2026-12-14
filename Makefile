@@ -307,8 +307,9 @@ update-cargo-lock: ## 📦 Update Cargo.lock files
 	cargo tree --manifest-path crates/guest-program/bin/openvm/Cargo.toml
 	cargo tree --manifest-path crates/guest-program/stateless-validator/Cargo.toml
 	cargo tree --manifest-path crates/guest-program/stateless-validator/bin/sp1/Cargo.toml
-	cargo tree --manifest-path crates/guest-program/stateless-validator/bin/zisk/Cargo.toml
 	cargo tree --manifest-path crates/guest-program/stateless-validator/bin/openvm/Cargo.toml
+	cargo tree --manifest-path crates/guest-program-v2/Cargo.toml
+	cargo tree --manifest-path crates/guest-program-v2/bin/zisk/Cargo.toml
 	cargo tree --manifest-path crates/l2/tee/quote-gen/Cargo.toml
 	cargo tree --manifest-path crates/vm/levm/bench/revm_comparison/Cargo.toml
 	cargo tree --manifest-path tooling/zkevm_bench/Cargo.toml
@@ -330,14 +331,14 @@ deny: ## 🛡️ Check dependency advisories and sources with cargo-deny
 	cargo deny --locked $(GUEST_DENY) --manifest-path crates/guest-program/bin/zisk/Cargo.toml $(DENY_CHECK)
 	cargo deny --locked $(GUEST_DENY) --manifest-path crates/guest-program/bin/openvm/Cargo.toml $(DENY_CHECK)
 	cargo deny --locked $(GUEST_DENY) --manifest-path crates/guest-program/stateless-validator/bin/sp1/Cargo.toml $(DENY_CHECK)
-	cargo deny --locked $(GUEST_DENY) --manifest-path crates/guest-program/stateless-validator/bin/zisk/Cargo.toml $(DENY_CHECK)
 	cargo deny --locked $(GUEST_DENY) --manifest-path crates/guest-program/stateless-validator/bin/openvm/Cargo.toml $(DENY_CHECK)
 	cargo deny --locked $(GUEST_DENY) --manifest-path crates/guest-program-v2/bin/zisk/Cargo.toml $(DENY_CHECK)
 
 check-ere-pins: ## 🔍 Check the stateless-validator guests agree on one ere release
 	# Prints the tag on success. Fails if any manifest has moved off it, including
 	# to a bare rev -- a rev cannot be matched against the ere compiler/server
-	# image tags the release workflow pulls.
+	# image tags the release workflow pulls. Also fails if the ZisK guest
+	# (crates/guest-program-v2/bin/zisk) pins a ZisK other than the one ere runs.
 	@tag=$$(.github/scripts/zkvm-version.sh --ere-tag) && echo "ere pins agree: $$tag"
 
 check-fixture-pins: ## 🔍 Check the EF fixtures, the hive image tag and the docs name one fixture release
@@ -359,8 +360,12 @@ check-cargo-lock: ## 🔍 Check Cargo.lock files are up to date
 	# it out of the pr_nostd build matrix does not apply here.
 	cargo metadata --locked --manifest-path crates/guest-program/stateless-validator/Cargo.toml > /dev/null
 	cargo metadata --locked --manifest-path crates/guest-program/stateless-validator/bin/sp1/Cargo.toml > /dev/null
-	cargo metadata --locked --manifest-path crates/guest-program/stateless-validator/bin/zisk/Cargo.toml > /dev/null
 	cargo metadata --locked --manifest-path crates/guest-program/stateless-validator/bin/openvm/Cargo.toml > /dev/null
+	# guest-program-v2 and its bin/zisk are standalone workspaces too, and tag_release
+	# builds and signs the ZisK guest from bin/zisk. The library lock also carries
+	# the ethrex crates fuzz-diff links, so it moves with the root dependencies.
+	cargo metadata --locked --manifest-path crates/guest-program-v2/Cargo.toml > /dev/null
+	cargo metadata --locked --manifest-path crates/guest-program-v2/bin/zisk/Cargo.toml > /dev/null
 	cargo metadata --locked --manifest-path crates/l2/tee/quote-gen/Cargo.toml > /dev/null
 	cargo metadata --locked --manifest-path crates/vm/levm/bench/revm_comparison/Cargo.toml > /dev/null
 	# zkevm_bench is a standalone workspace (x86-64-only zisk dep); metadata avoids needing the toolchain
