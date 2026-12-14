@@ -258,6 +258,10 @@ pub enum InvalidForkChoice {
     /// replay the branch and are missing: data to fetch, not a reason to reject it.
     #[error("Bodies of {} side-chain blocks to replay are missing", ._0.len())]
     MissingBodies(Vec<H256>),
+    /// A deep reorg was put off for a moment (an execution-witness request was still
+    /// executing a block) and nothing was changed: retry, no data is missing.
+    #[error("The deep reorg was deferred; retry the update")]
+    ReorgDeferred,
 }
 
 #[cfg(test)]

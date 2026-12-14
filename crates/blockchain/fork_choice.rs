@@ -299,11 +299,14 @@ async fn apply_fork_choice_with_hook(
     // here: a stored block that was never executed (a header synced from peers, a body
     // stored without execution) can claim a state root that is reachable because some
     // other block produced it. Executing the head proves the head; it ran on its parent's
-    // state, which is how the parent's own execution is established.
-    let head_unexecuted = require_extendable_link
-        && !head_is_canonical
-        && !store.is_block_validated(head.number, head_hash, head.state_root)?;
-    let state_and_blocks_ready = if any_stashed || head_unexecuted {
+    // state, which is how the parent's own execution is established. The head is known
+    // not canonical and, once `any_stashed` is false, not stashed, so only the record of
+    // its execution is left to check.
+    let state_and_blocks_ready = if any_stashed
+        || (require_extendable_link
+            && !head_is_canonical
+            && !store.is_block_state_in_layer_cache(head.state_root, head_hash)?)
+    {
         false
     } else if require_extendable_link {
         store.can_extend_state_root(link_header.state_root)?
@@ -838,8 +841,9 @@ async fn reorg_apply_deep(
     // executing a block) must not straddle the layer-cache swap below. Such work refuses
     // to start while a reorg pass is in flight, so only work that began before this pass
     // can still be running: wait for it, for a bounded time, and keep new work out until
-    // the pass ends. If it does not finish in time, answer SYNCING and let the consensus
-    // client retry, rather than hold the Engine API up.
+    // the pass ends. If it does not finish in time, put the reorg off (answered SYNCING,
+    // without starting a sync: no data is missing) and let the consensus client retry,
+    // rather than hold the Engine API up.
     let Ok(_no_state_writers) = tokio::time::timeout(
         DEEP_REORG_STATE_WRITER_WAIT,
         blockchain.exclude_deep_reorg_holds(),
@@ -847,7 +851,7 @@ async fn reorg_apply_deep(
     .await
     else {
         info!(%head_hash, "deferring deep-reorg apply: an execution-witness request is executing a block");
-        return Err(InvalidForkChoice::Syncing);
+        return Err(InvalidForkChoice::ReorgDeferred);
     };
 
     // Pre-build the OLD canonical chain's hash lookup for journal verification.

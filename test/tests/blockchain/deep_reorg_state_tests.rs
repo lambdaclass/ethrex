@@ -233,10 +233,11 @@ async fn canonical_head_with_evicted_state_becomes_readable() {
 
 /// A deep reorg onto a branch whose blocks this node holds only in part, a body missing
 /// on the way to the head, is missing data: the forkchoice update must come back as
-/// `StateNotReachable` (answered SYNCING, starting a sync), not `UnlinkedHead` (answered
-/// INVALID, which tells the consensus client to drop a branch that may be valid). The
-/// aborted replay must also leave the store as it was: chain A is still canonical and its
-/// head's state still readable.
+/// `MissingBodies` naming the block (answered SYNCING, the bodies fetched from peers), not
+/// `UnlinkedHead` (answered INVALID, which tells the consensus client to drop a branch
+/// that may be valid). The aborted replay must also leave the store as it was: chain A is
+/// still canonical and its head's state still readable. Once the body is stored, the
+/// retry replays the branch.
 #[tokio::test]
 async fn deep_reorg_onto_a_branch_with_a_missing_body_is_syncing() {
     use ethrex_blockchain::error::InvalidForkChoice;
@@ -318,7 +319,7 @@ async fn deep_reorg_onto_a_branch_with_a_missing_body_is_syncing() {
 
 /// An execution-witness request that is executing a block holds deep reorgs off
 /// (`Blockchain::try_hold_off_deep_reorgs`). A deep reorg that needs the journal overlay
-/// waits for it only briefly: while the hold lives it answers SYNCING, in bounded time,
+/// waits for it only briefly: while the hold lives it is deferred, in bounded time,
 /// leaving chain A canonical with its state readable; once the hold is dropped, the
 /// retry applies the reorg.
 #[tokio::test]
@@ -354,7 +355,7 @@ async fn deep_reorg_waits_out_a_witness_execution_only_briefly() {
     .await
     .expect("the reorg does not wait for the witness request to finish");
     assert!(
-        matches!(result, Err(InvalidForkChoice::Syncing)),
+        matches!(result, Err(InvalidForkChoice::ReorgDeferred)),
         "got {result:?}"
     );
     assert!(!blockchain.is_reorg_in_progress(), "the pass has ended");
@@ -371,4 +372,135 @@ async fn deep_reorg_waits_out_a_witness_execution_only_briefly() {
             .await
             .expect("with the hold dropped the reorg applies");
     assert_eq!(head.hash(), head_b.hash());
+}
+
+/// `engine_forkchoiceUpdatedV3` to `head` through the RPC handler; the payload status.
+async fn forkchoice_updated(context: &ethrex_rpc::RpcApiContext, head: H256) -> serde_json::Value {
+    use ethrex_rpc::RpcHandler;
+    let request: ethrex_rpc::utils::RpcRequest = serde_json::from_value(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "engine_forkchoiceUpdatedV3",
+        "params": [
+            {
+                "headBlockHash": format!("{head:#x}"),
+                "safeBlockHash": format!("{:#x}", H256::zero()),
+                "finalizedBlockHash": format!("{:#x}", H256::zero()),
+            },
+            null,
+        ],
+    }))
+    .expect("valid forkchoice request");
+    ethrex_rpc::engine::fork_choice::ForkChoiceUpdatedV3::call(&request, context.clone())
+        .await
+        .expect("forkchoiceUpdated returns a response")["payloadStatus"]
+        .clone()
+}
+
+/// The head the sync manager was last asked to sync toward (zero if none).
+fn sync_target(context: &ethrex_rpc::RpcApiContext) -> H256 {
+    context
+        .syncer
+        .as_ref()
+        .expect("a sync manager")
+        .get_last_fcu_head()
+}
+
+/// Chain A canonical on `store` (with its pivot's state evicted), and chain B, a longer
+/// branch off block 1, known to `store` but for the body of its second block when
+/// `missing_body`. Returns chain A's head, chain B's headers and the builder store.
+async fn chain_b_on_a_store_with_chain_a(
+    store: &Store,
+    missing_body: bool,
+) -> (BlockHeader, Vec<BlockHeader>, Store, TempDir) {
+    let (builder, builder_dir) = setup_store().await;
+    let builder_chain = Blockchain::default_with_store(builder.clone());
+    let genesis_header = builder.get_block_header(0).unwrap().unwrap();
+    let block1 = extend_fork(&builder, &builder_chain, &genesis_header, PIVOT, 12).await;
+    let chain_b = extend_fork(&builder, &builder_chain, &block1[0], PIVOT + 4, 13).await;
+    let blockchain = Blockchain::default_with_store(store.clone());
+    let (_, head_a) = chain_a_with_evicted_pivot(store, &blockchain).await;
+    for (index, header) in chain_b.iter().enumerate() {
+        if missing_body && index == 1 {
+            store
+                .add_block_header(header.hash(), header.clone())
+                .await
+                .expect("store the header only");
+        } else {
+            let block = builder
+                .get_block_by_hash(header.hash())
+                .await
+                .unwrap()
+                .expect("builder holds the block");
+            store.add_block(block).await.expect("store the block");
+        }
+    }
+    (head_a, chain_b, builder, builder_dir)
+}
+
+/// Through the Engine API, a deep reorg deferred by an execution-witness request answers
+/// SYNCING without starting a sync: no data is missing, and a sync cycle toward a head
+/// whose branch point only the journal can reach would escalate to snap sync. The retry
+/// after the request ends applies the reorg.
+#[tokio::test]
+async fn a_deferred_deep_reorg_answers_syncing_without_starting_a_sync() {
+    let (store, _dir) = setup_store().await;
+    let (_head_a, chain_b, _builder, _builder_dir) =
+        chain_b_on_a_store_with_chain_a(&store, false).await;
+    let head_b = chain_b.last().unwrap();
+    let context = ethrex_rpc::test_utils::default_context_with_storage(store.clone()).await;
+
+    let hold = context
+        .blockchain
+        .try_hold_off_deep_reorgs()
+        .expect("no reorg is in flight");
+    let status = forkchoice_updated(&context, head_b.hash()).await;
+    assert_eq!(status["status"], "SYNCING", "{status}");
+    assert_eq!(sync_target(&context), H256::zero(), "no sync was started");
+    drop(hold);
+
+    let status = forkchoice_updated(&context, head_b.hash()).await;
+    assert_eq!(status["status"], "VALID", "{status}");
+}
+
+/// Through the Engine API, a deep reorg missing a side-chain body answers SYNCING and
+/// fetches the body from peers, without starting a sync. When the fetch fails (here no
+/// peer is connected), an update to another head that succeeds meanwhile is not undone:
+/// the failed fetch starts no sync toward the old head. Only the next update to that
+/// head does.
+#[tokio::test]
+async fn a_failed_body_fetch_starts_a_sync_only_on_the_next_update_to_its_head() {
+    let (store, _dir) = setup_store().await;
+    let (head_a, chain_b, _builder, _builder_dir) =
+        chain_b_on_a_store_with_chain_a(&store, true).await;
+    let head_b = chain_b.last().unwrap();
+    let context = ethrex_rpc::test_utils::default_context_with_storage(store.clone()).await;
+    let syncer = context.syncer.clone().expect("a sync manager");
+
+    let status = forkchoice_updated(&context, head_b.hash()).await;
+    assert_eq!(status["status"], "SYNCING", "{status}");
+    assert_eq!(sync_target(&context), H256::zero(), "no sync was started");
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while syncer.is_fetching_block_bodies() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the fetch ends");
+
+    let status = forkchoice_updated(&context, head_a.hash()).await;
+    assert_eq!(status["status"], "VALID", "{status}");
+    assert_eq!(
+        sync_target(&context),
+        H256::zero(),
+        "the failed fetch started no sync"
+    );
+
+    let status = forkchoice_updated(&context, head_b.hash()).await;
+    assert_eq!(status["status"], "SYNCING", "{status}");
+    assert_eq!(
+        sync_target(&context),
+        head_b.hash(),
+        "the next update to the fetch's head syncs toward it"
+    );
 }

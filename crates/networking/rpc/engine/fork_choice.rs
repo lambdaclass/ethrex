@@ -898,6 +898,12 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
                     syncer.fetch_block_bodies(hashes, fork_choice_state.head_block_hash);
                     ForkChoiceResponse::from(PayloadStatus::syncing())
                 }
+                // A deep reorg put off for a moment (an execution-witness request was
+                // executing a block): nothing is missing, so no sync; the consensus client
+                // retries.
+                InvalidForkChoice::ReorgDeferred => {
+                    ForkChoiceResponse::from(PayloadStatus::syncing())
+                }
                 // TODO(#5564): handle arbitrary reorgs
                 InvalidForkChoice::StateNotReachable => {
                     // We can't reach the head's state from our DB (the nearest

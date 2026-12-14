@@ -68,6 +68,9 @@ pub struct SyncManager {
     peers: PeerHandler,
     /// Set while a [`Self::fetch_block_bodies`] fetch runs, so at most one does.
     body_fetch_in_flight: Arc<AtomicBool>,
+    /// The forkchoice head of the last [`Self::fetch_block_bodies`] fetch, if peers did not
+    /// serve every body. The next forkchoice update to that head starts a sync instead.
+    failed_body_fetch: Arc<std::sync::Mutex<Option<H256>>>,
 }
 
 impl SyncManager {
@@ -184,6 +187,7 @@ impl SyncManager {
             runtime: tokio::runtime::Handle::current(),
             peers: body_peers,
             body_fetch_in_flight: Arc::new(AtomicBool::new(false)),
+            failed_body_fetch: Arc::default(),
         };
         // If the node was in the middle of a sync and then re-started we must resume syncing
         // Otherwise we will incorreclty assume the node is already synced and work on invalid state
@@ -208,31 +212,66 @@ impl SyncManager {
     /// replay a side branch succeeds when the consensus client retries it. A sync cycle
     /// cannot do this: it resumes only from a block whose state it can read, which a branch
     /// point reachable only through the state journal is not. At most one fetch runs at a
-    /// time. If peers do not serve every body, a sync cycle toward `head` is started
-    /// instead.
+    /// time.
+    ///
+    /// Called from the forkchoice handler, which forkchoice updates go through one at a
+    /// time. If the last fetch for `head` ended without every body, this update starts a
+    /// sync cycle toward `head` instead, as for any state this node cannot reach. The
+    /// fetch never starts a sync itself: by the time it ends, a later update may have
+    /// chosen another head.
     pub fn fetch_block_bodies(self: &Arc<Self>, hashes: Vec<H256>, head: H256) {
+        let failed_for_head = {
+            let mut failed = self
+                .failed_body_fetch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *failed == Some(head) {
+                *failed = None;
+                true
+            } else {
+                false
+            }
+        };
+        if failed_for_head {
+            self.sync_to_head(head);
+            return;
+        }
         if self.body_fetch_in_flight.swap(true, Ordering::AcqRel) {
             return;
         }
         let manager = Arc::clone(self);
         self.runtime.spawn(async move {
             let fetched = fetch_and_store_bodies(&manager.peers, &manager.store, &hashes).await;
-            manager.body_fetch_in_flight.store(false, Ordering::Release);
-            match fetched {
-                Ok(true) => info!(
-                    bodies = hashes.len(),
-                    "Fetched the missing side-chain block bodies"
-                ),
+            let complete = match fetched {
+                Ok(true) => {
+                    info!(
+                        bodies = hashes.len(),
+                        "Fetched the missing side-chain block bodies"
+                    );
+                    true
+                }
                 Ok(false) => {
-                    warn!("Peers did not serve every missing side-chain block body; syncing");
-                    manager.sync_to_head(head);
+                    warn!("Peers did not serve every missing side-chain block body");
+                    false
                 }
                 Err(error) => {
-                    warn!(%error, "Fetching missing side-chain block bodies failed; syncing");
-                    manager.sync_to_head(head);
+                    warn!(%error, "Fetching missing side-chain block bodies failed");
+                    false
                 }
+            };
+            if !complete {
+                *manager
+                    .failed_body_fetch
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(head);
             }
+            manager.body_fetch_in_flight.store(false, Ordering::Release);
         });
+    }
+
+    /// Whether a [`Self::fetch_block_bodies`] fetch is running.
+    pub fn is_fetching_block_bodies(&self) -> bool {
+        self.body_fetch_in_flight.load(Ordering::Acquire)
     }
 
     /// Returns the syncer's current syncmode (either snap or full)
