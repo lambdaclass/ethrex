@@ -13,7 +13,9 @@
 # Not listed: `tokio::task::Id` (p2p aliases it per build, see
 # `rlpx::connection::server::Id`), `tokio::net` (sockets: binding, serving
 # through Hyper, and the dedicated Auth-RPC runtime stay outside the simulator;
-# simulator tests drive actors and routers in-process; a later step) and
+# simulator tests drive actors and routers in-process; a later step), native
+# OS threads that wake simulated tasks (the RPC `block_executor` thread, so the
+# Engine API does not reach block execution under the simulator: Spawned D8) and
 # `tokio::task::unconstrained` (under the simulator `spawned_rt`'s is Tokio's
 # own, so it is not an escape), and building or blocking on a Tokio
 # `Runtime`: every `#[tokio::test]` expands to that, and the one runtime these

@@ -1252,6 +1252,10 @@ fn start_block_executor_inner(
     )
     .expect("Failed to spawn block_telemetry_logger thread");
     let log_drain = log_worker.drain_handle();
+    // Block execution runs on this OS thread, outside Spawned's simulator, which rejects
+    // wakeups from foreign threads: under spawned_sim a request that waits on it cannot
+    // complete, so simulator tests do not reach block execution through the Engine API
+    // (Spawned determinism item D8, native threads as simulator tasks).
     let executor = std::thread::Builder::new()
         .name("block_executor".to_string())
         .spawn(move || {
