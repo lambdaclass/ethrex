@@ -8,15 +8,13 @@ name: Difffuzz planted bugs
 #   every patch must still apply (`git apply --check`), so a refactor that moves
 #   planted code regenerates the patch in the same PR instead of letting the
 #   matrix rot silently.
-# - Weekly on main (and on demand), the named fuzzers must first pass on the
-#   unpatched tree; then every patch is applied in turn and its quick fuzzer
-#   must fail with the mismatch the patch's `Expect:` header names. A fuzzer
-#   that stops noticing its bug fails this workflow. Scheduled failures are
-#   posted by common_failure_alerts.yaml; like every other workflow there, a
-#   manual (workflow_dispatch) run is not alerted, since whoever started it is
-#   watching it.
-# - Weekly, also from pr-soundness-sync.yaml through workflow_call: the planted-bug
-#   run only (`planted_only`; this workflow has nothing else to skip).
+# - Weekly, from pr-soundness-sync.yaml through workflow_call (`planted_only`;
+#   this workflow has nothing else to skip), and on demand: the named fuzzers
+#   must first pass on the unpatched tree; then every patch is applied in turn
+#   and its quick fuzzer must fail with the mismatch the patch's `Expect:`
+#   header names. A fuzzer that stops noticing its bug fails the run, and a
+#   scheduled failure is alerted as a Soundness sync failure
+#   (common_failure_alerts.yaml).
 on:
   workflow_call:
     inputs:
@@ -32,9 +30,6 @@ on:
       - "test/tests/crypto/difffuzz_*.rs"
       - "test/tests/levm/difffuzz_*.rs"
       - ".github/workflows/pr-weekly_difffuzz_planted.yaml"
-  schedule:
-    # Mondays at 05:00 UTC.
-    - cron: "0 5 * * 1"
   workflow_dispatch:
 
 permissions:
