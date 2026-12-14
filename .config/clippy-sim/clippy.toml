@@ -77,6 +77,16 @@ reason = "spawns a direct Tokio task; track the future and spawn it through spaw
 replacement = "spawned_rt::tasks::spawn(tracker.track_future(..))"
 
 [[disallowed-methods]]
+path = "tokio_util::task::TaskTracker::spawn_local"
+reason = "spawns a direct Tokio local task; track the future and spawn it through spawned_rt"
+replacement = "spawned_rt::tasks::spawn(tracker.track_future(..))"
+
+[[disallowed-methods]]
+path = "tokio_util::task::TaskTracker::spawn_local_on"
+reason = "spawns a direct Tokio local task; track the future and spawn it through spawned_rt"
+replacement = "spawned_rt::tasks::spawn(tracker.track_future(..))"
+
+[[disallowed-methods]]
 path = "tokio_util::task::TaskTracker::spawn_blocking"
 reason = "spawns a direct Tokio blocking task; keep a tracker token in the closure so shutdown still waits for it"
 replacement = "let token = tracker.token(); spawned_rt::tasks::spawn_blocking(move || { let _token = token; .. })"
