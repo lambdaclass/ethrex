@@ -105,7 +105,7 @@ def job_calls(text, workflow):
         if re.search(rf"^\s*uses:\s*\./{re.escape(workflow)}\s*$", job, re.M):
             # The job's `if:`, with any folded (`>-`, `|`) continuation lines.
             cond = re.search(r"^    if:(.*(?:\n      .*)*)", job, re.M)
-            if cond is None or "'schedule'" in cond.group(1) or '"schedule"' in cond.group(1):
+            if cond is None or re.search(r"""==\s*['"]schedule['"]""", cond.group(1)):
                 return True
     return False
 
@@ -503,6 +503,7 @@ def self_test(_args):
         errors.append("self-test: runs_command counted a disabled step")
     if (job_calls("  a:\n    if: false\n    uses: ./w.yaml\n", "w.yaml")
             or job_calls("  a:\n    if: github.event_name == 'workflow_dispatch'\n    uses: ./w.yaml\n", "w.yaml")
+            or job_calls("  a:\n    if: github.event_name != 'schedule'\n    uses: ./w.yaml\n", "w.yaml")
             or not job_calls("  a:\n    uses: ./w.yaml\n", "w.yaml")
             or not job_calls("  a:\n    if: >-\n      github.event_name == 'schedule'\n    uses: ./w.yaml\n", "w.yaml")):
         errors.append("self-test: job_calls misreads a job")

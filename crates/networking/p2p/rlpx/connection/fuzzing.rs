@@ -587,7 +587,7 @@ pub fn sample_messages() -> Vec<Message> {
 /// Number of headers in the chain [`HeadersHarness`] serves from.
 pub const HEADER_CHAIN_LEN: u64 = 16;
 
-/// Answers `GetBlockHeaders` the way a connection does (`GetBlockHeaders::fetch_headers`),
+/// Answers `GetBlockHeaders` the way a connection does (`GetBlockHeaders::fetch_headers_sync`),
 /// from an in-memory chain of [`HEADER_CHAIN_LEN`] linked, canonical headers.
 pub struct HeadersHarness {
     store: ethrex_storage::Store,
