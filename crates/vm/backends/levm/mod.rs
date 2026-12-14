@@ -1002,6 +1002,17 @@ const WARM_MAX_CHAINED_MONSTER_TXS: usize = 6;
 #[cfg(feature = "rayon")]
 const WARM_SPLIT_MONSTER_TX_GAS: u64 = 8_000_000;
 
+/// Minimum total gas limit of a `2..=WARM_MAX_CHAINED_MONSTER_TXS`-tx warm-store same-sender chain
+/// above which heavy suffix transactions emit parallel `shadow_prewarm` cache-warm companions
+/// (e.g., `3 × 1.3M`-gas same-sender chains).
+#[cfg(feature = "rayon")]
+const WARM_CHAIN_SHADOW_TOTAL_GAS: u64 = 3_000_000;
+
+/// Minimum single-transaction gas limit for a suffix transaction (`txs[1..]`) in a chained
+/// warm-store same-sender group to emit a parallel `shadow_prewarm` companion.
+#[cfg(feature = "rayon")]
+const WARM_CHAIN_SHADOW_SUFFIX_GAS: u64 = 1_000_000;
+
 /// Returns whether a multi-tx warm-store sender group crosses the monster threshold (exceeds
 /// half the block gas limit or contains a `>= WARM_SPLIT_MONSTER_TX_GAS` transaction).
 #[cfg(feature = "rayon")]
@@ -1034,11 +1045,12 @@ fn should_split_warm_sender_group(group: &WarmUnit<'_>, block_gas_limit: u64) ->
 
 /// On a warm store, keeps same-sender groups of up to [`WARM_MAX_CHAINED_MONSTER_TXS`]
 /// transactions whole so every transaction in the sender's nonce chain stays capture-eligible for
-/// speculative reuse. When such a chained group crosses the monster threshold (`> half block gas`
-/// or any tx `>= 8M` gas), also emits parallel `shadow_prewarm` helper units for heavy suffix
-/// transactions (`tx.gas_limit() >= ULTRA_HEAVY_UNIT_GAS`) so cold storage, bytecodes, and
-/// precompiles warm concurrently while the primary worker captures the full nonce chain
-/// sequentially. Longer extreme groups (`> 6` txs) split into independent units as before.
+/// speculative reuse. When such a chained group crosses either the monster threshold (`> half
+/// block gas` or any tx `>= 8M` gas) or [`WARM_CHAIN_SHADOW_TOTAL_GAS`] (`3M` total gas across
+/// `2..=6` txs), also emits parallel `shadow_prewarm` helper units for heavy suffix transactions
+/// (`tx.gas_limit() >= WARM_CHAIN_SHADOW_SUFFIX_GAS`) so cold storage, bytecodes, and precompiles
+/// warm concurrently while the primary worker captures the full nonce chain sequentially. Longer
+/// extreme groups (`> 6` txs) split into independent units as before.
 #[cfg(feature = "rayon")]
 fn split_warm_monster_sender_groups(
     groups: Vec<WarmUnit<'_>>,
@@ -1068,12 +1080,17 @@ fn split_warm_monster_sender_groups(
                         shadow_prewarm: false,
                     }),
             );
-        } else if can_chain && is_warm_monster_sender_group(&group, block_gas_limit) {
+        } else if can_chain
+            && group.txs.len() > 1
+            && group.txs.len() <= WARM_MAX_CHAINED_MONSTER_TXS
+            && (is_warm_monster_sender_group(&group, block_gas_limit)
+                || group.gas_limit() >= WARM_CHAIN_SHADOW_TOTAL_GAS)
+        {
             let shadows: Vec<WarmUnit<'_>> = group.txs[1..]
                 .iter()
                 .copied()
                 .zip(group.positions[1..].iter().copied())
-                .filter(|(tx, _)| tx.gas_limit() >= ULTRA_HEAVY_UNIT_GAS)
+                .filter(|(tx, _)| tx.gas_limit() >= WARM_CHAIN_SHADOW_SUFFIX_GAS)
                 .map(|(tx, position)| WarmUnit {
                     sender: group.sender,
                     txs: vec![tx],
@@ -4996,8 +5013,8 @@ impl Database for SpeculativeForwardDb {
 }
 
 /// Reads of one transaction that waited on the disk after which a read-ahead thread reads ahead
-/// for it. At over [`READ_AHEAD_SLOW_READ_NANOS`] (45 µs) each, at least ~0.7 ms has been spent
-/// waiting on disk by then; a transaction that reads only a few cold keys never triggers.
+/// for it. At over [`READ_AHEAD_SLOW_READ_NANOS`] (15 µs) each, at least ~240 µs has been spent
+/// waiting on NVMe by then; a transaction that reads only a few cold keys never triggers.
 #[cfg(feature = "rayon")]
 const READ_AHEAD_AFTER_COLD_READS: u32 = 16;
 
@@ -5011,11 +5028,11 @@ const MAX_READ_AHEAD_SLOTS: usize = 8_192;
 
 /// Most discovery rounds one Core-0 read-ahead runs.
 #[cfg(feature = "rayon")]
-const MAX_READ_AHEAD_ROUNDS: usize = 4;
+const MAX_READ_AHEAD_ROUNDS: usize = 6;
 
 /// Most discovery rounds one Wave-1 heavy-lane read-ahead runs.
 #[cfg(feature = "rayon")]
-const MAX_WAVE1_READ_AHEAD_ROUNDS: usize = 3;
+const MAX_WAVE1_READ_AHEAD_ROUNDS: usize = 5;
 
 /// A discovery round after the first that finds fewer new keys than this ends the discovery,
 /// unless every rerun of it failed (see [`discovery_round_continues`]): another rerun of the
@@ -11574,12 +11591,13 @@ fn speculative_writes(db: &GeneralizedDatabase) -> (Vec<(Address, H256)>, Vec<Ad
 #[cfg(feature = "rayon")]
 const DISK_READ_NANOS: u128 = 120_000;
 
-/// Per-read threshold for Tier-3 in-flight [`ReadAhead`] on Core 0. Lower than
-/// [`DISK_READ_NANOS`] (45 µs) so cold point reads on fast Gen4/Gen5 NVMe (45–100 µs)
-/// still trigger read-ahead after `READ_AHEAD_TRIGGER` slow uncached reads within a single
-/// transaction, without affecting the global cold-store discovery EWMA.
+/// Per-read threshold for Tier-3 in-flight [`ReadAhead`] on Core 0 and Wave-1 workers. Lower than
+/// [`DISK_READ_NANOS`] (15 µs) so cold point reads on fast Gen4/Gen5 NVMe (20–40 µs) still
+/// trigger batched `io_uring` read-ahead after `READ_AHEAD_AFTER_COLD_READS` slow uncached reads
+/// within a single transaction, while warm block-cache hits (~1–5 µs) and resident `FlatStateCache`
+/// hits never trigger or affect the global cold-store discovery EWMA.
 #[cfg(feature = "rayon")]
-const READ_AHEAD_SLOW_READ_NANOS: u128 = 45_000;
+const READ_AHEAD_SLOW_READ_NANOS: u128 = 15_000;
 
 /// Share of disk reads above which warming runs discovery passes.
 #[cfg(feature = "rayon")]
@@ -22286,6 +22304,47 @@ mod warm_split_tests {
                 .iter()
                 .all(|u| u.split && !u.shadow_prewarm && u.txs.len() == 1)
         );
+
+        // 3 x 1.3M gas chain (total 3.9M >= 3M, 2..=6 txs): stays chained and emits shadow_prewarm
+        // companions for the two >= 1M-gas suffix transactions.
+        let txs_mid: Vec<Transaction> = (0..3).map(|n| tx(1_300_000, n)).collect();
+        let pairs_mid: Vec<(&Transaction, Address)> =
+            txs_mid.iter().map(|t| (t, sender(4))).collect();
+        let units_mid =
+            split_warm_monster_sender_groups(group_by_sender(&pairs_mid), 60_000_000, true);
+        let primary_mid: Vec<_> = units_mid.iter().filter(|u| !u.shadow_prewarm).collect();
+        let shadow_mid: Vec<_> = units_mid.iter().filter(|u| u.shadow_prewarm).collect();
+        assert_eq!(primary_mid.len(), 1);
+        assert!(!primary_mid[0].split);
+        assert_eq!(primary_mid[0].txs.len(), 3);
+        assert_eq!(shadow_mid.len(), 2);
+        assert_eq!(
+            shadow_mid
+                .iter()
+                .map(|u| u.first_position())
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        // 3 x 500k gas chain (total 1.5M < 3M): stays chained with no shadow_prewarm companions.
+        let txs_small: Vec<Transaction> = (0..3).map(|n| tx(500_000, n)).collect();
+        let pairs_small: Vec<(&Transaction, Address)> =
+            txs_small.iter().map(|t| (t, sender(5))).collect();
+        let units_small =
+            split_warm_monster_sender_groups(group_by_sender(&pairs_small), 60_000_000, true);
+        assert_eq!(units_small.len(), 1);
+        assert!(!units_small[0].split);
+        assert!(!units_small[0].shadow_prewarm);
+
+        // 7 x 1.3M gas chain (> 6 txs, non-monster): stays chained without splitting or shadows.
+        let txs_long_mid: Vec<Transaction> = (0..7).map(|n| tx(1_300_000, n)).collect();
+        let pairs_long_mid: Vec<(&Transaction, Address)> =
+            txs_long_mid.iter().map(|t| (t, sender(6))).collect();
+        let units_long_mid =
+            split_warm_monster_sender_groups(group_by_sender(&pairs_long_mid), 60_000_000, true);
+        assert_eq!(units_long_mid.len(), 1);
+        assert!(!units_long_mid[0].split);
+        assert!(!units_long_mid[0].shadow_prewarm);
     }
 }
 
@@ -28056,7 +28115,10 @@ mod read_ahead_retry_tests {
             MAX_READ_AHEAD_ROUNDS,
             &|| false,
         );
-        assert_eq!(found, MAX_READ_AHEAD_ROUNDS);
+        assert_eq!(
+            found,
+            MAX_READ_AHEAD_ROUNDS.min(1 + FAILED_LOW_YIELD_ROUNDS + 1)
+        );
         assert!(found >= READ_AHEAD_MIN_ROUND_MISSES);
     }
 
@@ -29588,9 +29650,12 @@ mod read_ahead_retry_tests {
         let mut block_transactions: Vec<Transaction> = (1..=40)
             .map(|key| signed_call(key, Address::repeat_byte(0x77), 21_000))
             .collect();
+        // Each transaction is heavy (`>= HEAVY_UNIT_GAS = 300k`) so `read_ahead_chain` discovers
+        // all three suffix transactions, while total gas (`2M`) stays below
+        // `WARM_CHAIN_SHADOW_TOTAL_GAS` (`3M`) so no `shadow_prewarm` companions race the chain.
         for (nonce, contract) in (0u64..).zip(chain) {
             block_transactions[TAIL + nonce as usize] =
-                signed_call_with_nonce(0xa0, contract, 1_000_000, nonce);
+                signed_call_with_nonce(0xa0, contract, 500_000, nonce);
         }
         let last = TAIL + chain.len() - 1;
         let block = Block::new(
