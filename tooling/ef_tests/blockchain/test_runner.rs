@@ -435,14 +435,14 @@ pub async fn run_ef_test(
             });
             if has_fixture_witness {
                 run_stateless_from_fixture(test, test_key).await?;
-                if regenerates_witnesses(options.store_mode) {
+                if witnesses_regenerable(test, &store, options.store_mode) {
                     check_witness_generation_against_fixture(&blockchain, test, test_key).await?;
                 }
                 recheck_with_head_committed(test_key, test, &store, options.store_mode).await;
                 return Ok(());
             }
         }
-        if regenerates_witnesses(options.store_mode) {
+        if witnesses_regenerable(test, &store, options.store_mode) {
             re_run_stateless(blockchain, test, test_key).await?;
         }
     };
@@ -730,12 +730,26 @@ async fn assert_committed_below_head(test_key: &str, store: &Store, mode: StoreM
     );
 }
 
-/// Whether the stateless checks may regenerate witnesses from the store. Generating a
-/// block's witness re-executes it on its parent's state, which [`StoreMode::FlatCommit`]
-/// has already committed past for every block but the last: the other modes keep every
-/// fixture state, and cover the witnesses.
-fn regenerates_witnesses(mode: StoreMode) -> bool {
-    mode != StoreMode::FlatCommit
+/// Whether the stateless checks can regenerate the fixture's witnesses from the store.
+/// Generating a block's witness re-executes it on its parent's state, which
+/// [`StoreMode::FlatCommit`] may have committed past; the other modes keep every
+/// fixture state. A flat-commit fixture whose parent states are all still there (a
+/// single block on its genesis, say) runs the checks as in any mode.
+fn witnesses_regenerable(test: &TestUnit, store: &Store, mode: StoreMode) -> bool {
+    if mode != StoreMode::FlatCommit {
+        return true;
+    }
+    test.blocks
+        .iter()
+        .filter(|block_fixture| block_fixture.expect_exception.is_none())
+        .filter_map(|block_fixture| block_fixture.block())
+        .all(|block| {
+            store
+                .get_block_header_by_hash(block.block_header.parent_hash)
+                .ok()
+                .flatten()
+                .is_some_and(|parent| store.has_state_root(parent.state_root).unwrap_or(false))
+        })
 }
 
 /// In [`StoreMode::FlatCommit`], commits the head's layer too and checks the post-state
@@ -769,6 +783,10 @@ async fn recheck_with_head_committed(
         .commit_state_root_to_disk(head_root)
         .await
         .unwrap_or_else(|e| panic!("{test_key}: committing the head's layer failed: {e:?}"));
+    // On an empty genesis this is the first commit, which wakes the generator.
+    if head_root != *EMPTY_TRIE_HASH {
+        wait_for_flat_tables(store).await;
+    }
     check_poststate_against_db(test_key, test, store).await;
 }
 
