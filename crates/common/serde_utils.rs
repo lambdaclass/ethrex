@@ -927,8 +927,7 @@ pub fn parse_duration(input: String) -> Option<Duration> {
 /// `value` (decimal digits with at most one `.`) times `unit` nanoseconds, rounded half up
 /// to whole nanoseconds, or `None` when that does not fit a `Duration`. The digits are
 /// converted exactly, without going through `f64`, so a value near the limit is neither
-/// rounded across it nor saturated. Fraction digits past the 24th cannot change the
-/// result and are ignored.
+/// rounded across it nor saturated.
 fn duration_component(value: &str, unit: u128) -> Option<Duration> {
     const NANOS_PER_SEC: u128 = 1_000_000_000;
     let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
@@ -938,12 +937,35 @@ fn duration_component(value: &str, unit: u128) -> Option<Duration> {
         whole.parse().ok()?
     };
     let mut nanos = whole.checked_mul(unit)?;
-    let fraction = fraction.get(..fraction.len().min(24))?;
     if !fraction.is_empty() {
-        // `fraction < 10^24` and `unit <= 3.6 * 10^12`, so the product fits a `u128`.
-        let scale = 10u128.pow(u32::try_from(fraction.len()).ok()?);
-        let fraction: u128 = fraction.parse().ok()?;
-        nanos = nanos.checked_add((fraction * unit + scale / 2) / scale)?;
+        // `0.fraction * unit`, exactly: the fraction's digits times `unit`, as decimal
+        // digits (least significant first), of which the last `fraction.len()` are the
+        // product's fractional part.
+        let mut product = Vec::with_capacity(fraction.len() + 16);
+        let mut carry: u128 = 0;
+        for digit in fraction.bytes().rev() {
+            let value = u128::from(digit.wrapping_sub(b'0')) * unit + carry;
+            product.push(value % 10);
+            carry = value / 10;
+        }
+        while carry > 0 {
+            product.push(carry % 10);
+            carry /= 10;
+        }
+        // The whole nanoseconds (less than `unit`, as the fraction is below one), and the
+        // first fractional digit, which decides the rounding.
+        let mut whole_nanos: u128 = 0;
+        for digit in product.iter().skip(fraction.len()).rev() {
+            whole_nanos = whole_nanos * 10 + digit;
+        }
+        let round_up = fraction
+            .len()
+            .checked_sub(1)
+            .and_then(|first| product.get(first))
+            .is_some_and(|digit| *digit >= 5);
+        nanos = nanos
+            .checked_add(whole_nanos)?
+            .checked_add(u128::from(round_up))?;
     }
     let secs = u64::try_from(nanos / NANOS_PER_SEC).ok()?;
     let subsec = u32::try_from(nanos % NANOS_PER_SEC).ok()?;

@@ -155,6 +155,23 @@ fn parse_duration_rejects_durations_that_do_not_fit() {
         parse_duration("18446744073709551.615us".to_string()),
         Some(Duration::from_nanos(u64::MAX))
     );
+    // A long fraction of a large unit still rounds exactly: just over half a nanosecond
+    // rounds up, so added to the largest duration it overflows.
+    assert_eq!(
+        parse_duration("0.0000000000083333333333334m".to_string()),
+        Some(Duration::from_nanos(1))
+    );
+    assert_eq!(
+        parse_duration("0.0000000000083333333333333m".to_string()),
+        Some(Duration::ZERO)
+    );
+    assert_eq!(
+        parse_duration(format!(
+            "{}.999999999s0.0000000000083333333333334m",
+            u64::MAX
+        )),
+        None
+    );
     // Rounded half up to whole nanoseconds.
     assert_eq!(parse_duration("0.0004us".to_string()), Some(Duration::ZERO));
     assert_eq!(
