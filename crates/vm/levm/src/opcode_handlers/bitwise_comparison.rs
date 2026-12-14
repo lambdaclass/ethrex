@@ -301,6 +301,13 @@ pub(crate) fn store_u64(slot: &mut U256, value: u64) {
     }
 }
 
+/// Writes `U256::from(value)` into an uninitialized stack slot without creating `&mut U256`
+/// to uninitialized memory.
+#[inline(always)]
+pub(crate) fn store_u64_uninit(slot: &mut core::mem::MaybeUninit<U256>, value: u64) {
+    slot.write(U256([value, 0, 0, 0]));
+}
+
 /// `value >> shift`, filling the vacated high bits with `fill` (zero for SHR and BYTE,
 /// the sign for SAR).
 ///

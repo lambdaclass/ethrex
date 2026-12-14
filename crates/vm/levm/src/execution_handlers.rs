@@ -42,7 +42,6 @@ impl<'a> VM<'a> {
         }
     }
 
-    #[cold] // used in the hot path loop, called only really once.
     pub fn handle_opcode_result(&mut self) -> Result<ContextResult, VMError> {
         // On successful create check output validity
         if self.is_create()? {
@@ -104,7 +103,6 @@ impl<'a> VM<'a> {
         })
     }
 
-    #[cold] // used in the hot path loop, called only really once.
     pub fn handle_opcode_error(&mut self, error: VMError) -> Result<ContextResult, VMError> {
         if error.should_propagate() {
             return Err(error);

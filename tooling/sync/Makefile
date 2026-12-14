@@ -245,6 +245,15 @@ comma := ,
 MULTISYNC_NETWORK_LIST := $(subst $(comma), ,$(MULTISYNC_NETWORKS))
 MULTISYNC_SERVICES := $(foreach n,$(MULTISYNC_NETWORK_LIST),setup-jwt-$(n) ethrex-$(n) consensus-$(n))
 
+# The consensus client on every network is ethlambda. ETHLAMBDA_IMAGE and
+# ETHLAMBDA_PULL_POLICY are deliberately not set here: their defaults
+# (ghcr.io/lambdaclass/ethlambda:latest, always) live in
+# docker-compose.multisync.yaml, and a value given on the make command line or
+# in the environment reaches docker compose and docker_monitor.py unchanged.
+# An exported default here would override one set in .env. Pin a release or
+# candidate with, e.g.:
+#   make multisync-loop-auto MULTISYNC_BRANCH=release/vX.Y.Z ETHLAMBDA_IMAGE=ghcr.io/lambdaclass/ethlambda:A.B.C-rc.N
+
 # Auto-update configuration (for multisync-loop-auto)
 # Build profile: 'release-with-debug-assertions' enables state trie validation
 MULTISYNC_BUILD_PROFILE ?= release-with-debug-assertions
@@ -337,6 +346,7 @@ multisync-loop-auto: ## Continuous loop with auto-update: pull latest, build, an
 	@echo "Branch: $(MULTISYNC_BRANCH)"
 	@echo "Build profile: $(MULTISYNC_BUILD_PROFILE)"
 	@echo "Image tag: $(MULTISYNC_LOCAL_IMAGE)"
+	@echo "ethlambda image: $(or $(ETHLAMBDA_IMAGE),.env or compose default)"
 	python3 docker_monitor.py \
 		--networks $(MULTISYNC_NETWORKS) \
 		--compose-file docker-compose.multisync.yaml \

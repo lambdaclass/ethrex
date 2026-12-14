@@ -858,6 +858,12 @@ pub struct PinnedTrieRoot {
 }
 
 impl PinnedTrieRoot {
+    /// Whether this pinned root has neither resident diff-layers nor an active overlay.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.chain.is_none() && self.overlay.is_none()
+    }
+
     /// Whether this pinned root is served by an active deep-reorg overlay.
     #[inline]
     pub fn overlay_serves(&self) -> bool {
@@ -1595,10 +1601,9 @@ pub struct TrieWrapper {
     pinned: PinnedTrieRoot,
     /// The underlying on-disk trie, consulted only when both the layer cache and the overlay miss.
     pub db: Box<dyn TrieDB>,
-    /// Pre-computed prefix nibbles for storage tries.
-    /// For state tries this is None; for storage tries this is
-    /// `Nibbles::from_bytes(address.as_bytes()).append_new(17)`.
-    prefix_nibbles: Option<Nibbles>,
+    /// Pre-computed 66-byte storage prefix (`account_leaf_key(address) || [17]`), stored inline
+    /// to avoid 2 heap allocations per `open_storage_trie`. `None` for state tries.
+    prefix_bytes: Option<[u8; 66]>,
     /// Hashed account address when this wrapper serves a storage trie.
     prefix_account: Option<H256>,
 }
@@ -1619,12 +1624,43 @@ impl TrieWrapper {
     /// Constructs a `TrieWrapper` reusing a [`PinnedTrieRoot`] already resolved for
     /// `(inner, state_root)`.
     pub fn new_pinned(pinned: PinnedTrieRoot, db: Box<dyn TrieDB>, prefix: Option<H256>) -> Self {
-        let prefix_nibbles = prefix.map(|p| Nibbles::from_bytes(p.as_bytes()).append_new(17));
+        let prefix_bytes = prefix.map(|p| {
+            let mut buf = [0u8; 66];
+            buf[..65].copy_from_slice(&account_leaf_key(&p));
+            buf[65] = 17;
+            buf
+        });
         Self {
             pinned,
             db,
-            prefix_nibbles,
+            prefix_bytes,
             prefix_account: prefix,
+        }
+    }
+
+    #[inline]
+    fn prefix_nibbles_owned(&self, key: Nibbles) -> Nibbles {
+        match &self.prefix_bytes {
+            Some(prefix) => {
+                let mut buf = Vec::with_capacity(66 + key.len());
+                buf.extend_from_slice(prefix);
+                buf.extend_from_slice(key.as_ref());
+                Nibbles::from_hex(buf)
+            }
+            None => key,
+        }
+    }
+
+    #[inline]
+    fn prefix_nibbles_ref(&self, key: &Nibbles) -> Nibbles {
+        match &self.prefix_bytes {
+            Some(prefix) => {
+                let mut buf = Vec::with_capacity(66 + key.len());
+                buf.extend_from_slice(prefix);
+                buf.extend_from_slice(key.as_ref());
+                Nibbles::from_hex(buf)
+            }
+            None => key.clone(),
         }
     }
 }
@@ -1682,16 +1718,15 @@ pub fn apply_prefix(prefix: Option<H256>, path: Nibbles) -> Nibbles {
 /// Assembles `prefix + key` into a stack buffer (up to 131 bytes, covering every valid
 /// 66-byte storage prefix + 65-byte nibble path) without heap allocation.
 #[inline]
-fn with_prefixed_key<R>(prefix: Option<&Nibbles>, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
-    let Some(prefix) = prefix else {
+fn with_prefixed_key<R>(prefix: Option<&[u8; 66]>, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
+    let Some(prefix_bytes) = prefix else {
         return f(key);
     };
-    let prefix_bytes = prefix.as_ref();
     let total = prefix_bytes.len().saturating_add(key.len());
     if total <= 131 {
         let mut buf = [0u8; 131];
-        buf[..prefix_bytes.len()].copy_from_slice(prefix_bytes);
-        buf[prefix_bytes.len()..total].copy_from_slice(key);
+        buf[..66].copy_from_slice(prefix_bytes);
+        buf[66..total].copy_from_slice(key);
         f(&buf[..total])
     } else {
         let mut buf = Vec::with_capacity(total);
@@ -1707,6 +1742,75 @@ fn decode_node_rlp(rlp: &[u8]) -> Result<Option<Node>, TrieError> {
         return Ok(None);
     }
     Node::decode(rlp).map(Some).map_err(TrieError::RLPDecode)
+}
+
+/// Reusable per-thread scratch buffers for [`TrieWrapper::multi_get_decoded_slices`].
+///
+/// Cleared and capacity-capped by an RAII `Drop` guard so neither normal returns nor
+/// unwinds retain unbounded heap allocations across calls.
+struct TrieWrapperMissScratch {
+    miss_indices: Vec<usize>,
+    miss_arena: Vec<u8>,
+    miss_ranges: Vec<(usize, usize)>,
+}
+
+impl TrieWrapperMissScratch {
+    const MAX_INDICES_CAP: usize = 2048;
+    const MAX_ARENA_CAP: usize = 64 * 1024;
+
+    const fn new() -> Self {
+        Self {
+            miss_indices: Vec::new(),
+            miss_arena: Vec::new(),
+            miss_ranges: Vec::new(),
+        }
+    }
+
+    fn reset_and_cap(&mut self) {
+        self.miss_indices.clear();
+        self.miss_arena.clear();
+        self.miss_ranges.clear();
+        if self.miss_indices.capacity() > Self::MAX_INDICES_CAP {
+            self.miss_indices = Vec::new();
+        }
+        if self.miss_arena.capacity() > Self::MAX_ARENA_CAP {
+            self.miss_arena = Vec::new();
+        }
+        if self.miss_ranges.capacity() > Self::MAX_INDICES_CAP {
+            self.miss_ranges = Vec::new();
+        }
+    }
+}
+
+struct TrieWrapperMissScratchGuard<'a>(&'a mut TrieWrapperMissScratch);
+
+impl Drop for TrieWrapperMissScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.reset_and_cap();
+    }
+}
+
+std::thread_local! {
+    static TRIE_WRAPPER_MISS_SCRATCH: std::cell::RefCell<TrieWrapperMissScratch> =
+        const { std::cell::RefCell::new(TrieWrapperMissScratch::new()) };
+}
+
+#[inline]
+fn with_wrapper_miss_scratch<R>(f: impl FnOnce(&mut TrieWrapperMissScratch) -> R) -> R {
+    let mut f = Some(f);
+    if let Ok(Some(res)) = TRIE_WRAPPER_MISS_SCRATCH.try_with(|cell| {
+        cell.try_borrow_mut().ok().map(|mut borrowed| {
+            let guard = TrieWrapperMissScratchGuard(&mut borrowed);
+            let func = f.take().expect("closure invoked once");
+            func(guard.0)
+        })
+    }) {
+        return res;
+    }
+    let mut local = TrieWrapperMissScratch::new();
+    let guard = TrieWrapperMissScratchGuard(&mut local);
+    let func = f.take().expect("closure invoked once");
+    func(guard.0)
 }
 
 impl TrieDB for TrieWrapper {
@@ -1726,15 +1830,12 @@ impl TrieDB for TrieWrapper {
         }
         // NOTE: we apply the prefix here, since the underlying TrieDB should
         // always be for the state trie.
-        let key = match &self.prefix_nibbles {
-            Some(prefix) => prefix.concat(&key),
-            None => key,
-        };
+        let key = self.prefix_nibbles_owned(key);
         self.db.flatkeyvalue_computed(key)
     }
 
     fn get(&self, key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
-        let in_mem = with_prefixed_key(self.prefix_nibbles.as_ref(), key.as_ref(), |prefixed| {
+        let in_mem = with_prefixed_key(self.prefix_bytes.as_ref(), key.as_ref(), |prefixed| {
             // Read cascade: forward layer cache (new-chain layers above the pivot) ->
             // overlay (reverse-diff bridge to disk during deep reorgs, if installed) ->
             // on-disk state. A layer-cache hit pre-empts the overlay because a
@@ -1766,92 +1867,146 @@ impl TrieDB for TrieWrapper {
         if let Some(result) = in_mem {
             return Ok(result);
         }
-        let key = match &self.prefix_nibbles {
-            Some(prefix) => prefix.concat(&key),
-            None => key,
-        };
+        let key = self.prefix_nibbles_owned(key);
         self.db.get(key)
     }
 
     fn get_decoded(&self, key: &[u8]) -> Result<Option<Node>, TrieError> {
-        with_prefixed_key(self.prefix_nibbles.as_ref(), key, |prefixed| {
+        with_prefixed_key(self.prefix_bytes.as_ref(), key, |prefixed| {
             if let Some(decoded) = self.pinned.get_with(prefixed, decode_node_rlp) {
                 return decoded;
             }
-            if let Some(overlay_result) = self.pinned.lookup_overlay(prefixed) {
-                return match overlay_result {
-                    Some(rlp) => decode_node_rlp(&rlp),
-                    None => Ok(None),
-                };
+            if let Some(overlay_result) = self
+                .pinned
+                .lookup_overlay_with(prefixed, |opt| opt.map_or(Ok(None), decode_node_rlp))
+            {
+                return overlay_result;
             }
             self.db.get_decoded(prefixed)
         })
     }
 
     fn multi_get_decoded(&self, keys: &[Nibbles]) -> Vec<Result<Option<Node>, TrieError>> {
-        let mut results: Vec<Option<Result<Option<Node>, TrieError>>> =
-            (0..keys.len()).map(|_| None).collect();
-        let mut miss_indices = Vec::new();
-        let mut miss_keys = Vec::new();
-
-        for (idx, key) in keys.iter().enumerate() {
-            let hit = with_prefixed_key(
-                self.prefix_nibbles.as_ref(),
-                key.as_ref(),
-                |prefixed| -> Option<Result<Option<Node>, TrieError>> {
-                    if let Some(decoded) = self.pinned.get_with(prefixed, decode_node_rlp) {
-                        return Some(decoded);
-                    }
-                    if let Some(overlay_result) = self.pinned.lookup_overlay(prefixed) {
-                        return Some(match overlay_result {
-                            Some(rlp) => decode_node_rlp(&rlp),
-                            None => Ok(None),
-                        });
-                    }
-                    None
-                },
-            );
-            if let Some(res) = hit {
-                results[idx] = Some(res);
-            } else {
-                let prefixed = match &self.prefix_nibbles {
-                    Some(prefix) => prefix.concat(key),
-                    None => key.clone(),
-                };
-                miss_indices.push(idx);
-                miss_keys.push(prefixed);
-            }
+        if keys.is_empty() {
+            return Vec::new();
         }
+        if keys.len() <= 64 {
+            let mut stack_slices: [&[u8]; 64] = [&[]; 64];
+            for (dst, key) in stack_slices[..keys.len()].iter_mut().zip(keys) {
+                *dst = key.as_ref();
+            }
+            self.multi_get_decoded_slices(&stack_slices[..keys.len()])
+        } else {
+            let slices: Vec<&[u8]> = keys.iter().map(Nibbles::as_ref).collect();
+            self.multi_get_decoded_slices(&slices)
+        }
+    }
 
-        if !miss_keys.is_empty() {
-            let miss_count = miss_keys.len();
-            let db_results = self.db.multi_get_decoded(&miss_keys);
-            if db_results.len() != miss_count {
+    fn multi_get_decoded_slices(&self, keys: &[&[u8]]) -> Vec<Result<Option<Node>, TrieError>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        if self.pinned.is_empty() && self.prefix_bytes.is_none() {
+            let db_results = self.db.multi_get_decoded_slices(keys);
+            if db_results.len() != keys.len() {
                 let got = db_results.len();
-                for idx in miss_indices {
-                    results[idx] = Some(Err(TrieError::DbError(anyhow::anyhow!(
-                        "Underlying TrieDB::multi_get_decoded returned {got} results for \
-                         {miss_count} keys"
-                    ))));
-                }
-            } else {
-                for (idx, decoded) in miss_indices.into_iter().zip(db_results) {
-                    results[idx] = Some(decoded);
-                }
+                let expected = keys.len();
+                return (0..expected)
+                    .map(|_| {
+                        Err(TrieError::DbError(anyhow::anyhow!(
+                            "Underlying TrieDB::multi_get_decoded returned {got} results for \
+                             {expected} keys"
+                        )))
+                    })
+                    .collect();
             }
+            return db_results;
         }
 
-        results
-            .into_iter()
-            .enumerate()
-            .map(|(idx, r)| {
-                r.unwrap_or_else(|| {
-                    Err(TrieError::DbError(anyhow::anyhow!(
-                        "TrieWrapper::multi_get_decoded missing result for index {idx}"
-                    )))
-                })
-            })
-            .collect()
+        with_wrapper_miss_scratch(|scratch| {
+            let mut results: Vec<Result<Option<Node>, TrieError>> =
+                (0..keys.len()).map(|_| Ok(None)).collect();
+
+            for (idx, &key) in keys.iter().enumerate() {
+                let hit = with_prefixed_key(
+                    self.prefix_bytes.as_ref(),
+                    key,
+                    |prefixed| -> Option<Result<Option<Node>, TrieError>> {
+                        if let Some(decoded) = self.pinned.get_with(prefixed, decode_node_rlp) {
+                            return Some(decoded);
+                        }
+                        self.pinned.lookup_overlay_with(prefixed, |opt| {
+                            opt.map_or(Ok(None), decode_node_rlp)
+                        })
+                    },
+                );
+                if let Some(res) = hit {
+                    results[idx] = res;
+                } else {
+                    scratch.miss_indices.push(idx);
+                    if let Some(prefix) = &self.prefix_bytes {
+                        let start = scratch.miss_arena.len();
+                        scratch.miss_arena.extend_from_slice(prefix);
+                        scratch.miss_arena.extend_from_slice(key);
+                        scratch.miss_ranges.push((start, scratch.miss_arena.len()));
+                    }
+                }
+            }
+
+            let miss_count = scratch.miss_indices.len();
+            if miss_count > 0 {
+                let db_results = if self.prefix_bytes.is_none() {
+                    if miss_count == keys.len() {
+                        self.db.multi_get_decoded_slices(keys)
+                    } else if miss_count <= 64 {
+                        let mut stack_refs: [&[u8]; 64] = [&[]; 64];
+                        for (dst, &idx) in stack_refs[..miss_count]
+                            .iter_mut()
+                            .zip(&scratch.miss_indices)
+                        {
+                            *dst = keys[idx];
+                        }
+                        self.db.multi_get_decoded_slices(&stack_refs[..miss_count])
+                    } else {
+                        let miss_refs: Vec<&[u8]> =
+                            scratch.miss_indices.iter().map(|&idx| keys[idx]).collect();
+                        self.db.multi_get_decoded_slices(&miss_refs)
+                    }
+                } else if miss_count <= 64 {
+                    let mut stack_refs: [&[u8]; 64] = [&[]; 64];
+                    for (dst, &(start, end)) in stack_refs[..miss_count]
+                        .iter_mut()
+                        .zip(&scratch.miss_ranges)
+                    {
+                        *dst = &scratch.miss_arena[start..end];
+                    }
+                    self.db.multi_get_decoded_slices(&stack_refs[..miss_count])
+                } else {
+                    let miss_refs: Vec<&[u8]> = scratch
+                        .miss_ranges
+                        .iter()
+                        .map(|&(start, end)| &scratch.miss_arena[start..end])
+                        .collect();
+                    self.db.multi_get_decoded_slices(&miss_refs)
+                };
+
+                if db_results.len() != miss_count {
+                    let got = db_results.len();
+                    for &idx in &scratch.miss_indices {
+                        results[idx] = Err(TrieError::DbError(anyhow::anyhow!(
+                            "Underlying TrieDB::multi_get_decoded returned {got} results for \
+                             {miss_count} keys"
+                        )));
+                    }
+                } else {
+                    for (&idx, decoded) in scratch.miss_indices.iter().zip(db_results) {
+                        results[idx] = decoded;
+                    }
+                }
+            }
+
+            results
+        })
     }
 
     fn multi_get(&self, keys: &[Nibbles]) -> Vec<Result<Option<Vec<u8>>, TrieError>> {
@@ -1867,7 +2022,7 @@ impl TrieDB for TrieWrapper {
 
         for (idx, key) in keys.iter().enumerate() {
             let hit = with_prefixed_key(
-                self.prefix_nibbles.as_ref(),
+                self.prefix_bytes.as_ref(),
                 key.as_ref(),
                 |prefixed| -> Option<Option<Vec<u8>>> {
                     if let Some(account_hash) = self.prefix_account
@@ -1893,10 +2048,7 @@ impl TrieDB for TrieWrapper {
             if let Some(value) = hit {
                 results[idx] = Some(Ok(value));
             } else {
-                let prefixed = match &self.prefix_nibbles {
-                    Some(prefix) => prefix.concat(key),
-                    None => key.clone(),
-                };
+                let prefixed = self.prefix_nibbles_ref(key);
                 miss_indices.push(idx);
                 miss_keys.push(prefixed);
             }

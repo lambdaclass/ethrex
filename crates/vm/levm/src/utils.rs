@@ -746,29 +746,60 @@ pub fn eip7702_get_code(
     address: Address,
     fork: Fork,
 ) -> Result<(bool, u64, Address, Code), VMError> {
+    let (is_delegation, cost, code_address, bytecode) =
+        eip7702_get_code_opt(db, accrued_substate, address, fork)?;
+    Ok((
+        is_delegation,
+        cost,
+        code_address,
+        bytecode.unwrap_or_default(),
+    ))
+}
+
+/// Like [`eip7702_get_code`], returning `None` instead of constructing a fresh `Code::default()`
+/// when the resolved target has no bytecode (avoids an unnecessary `EMPTY_JUMPDESTS` atomic
+/// refcount bump on every simple ETH transfer).
+pub(crate) fn eip7702_get_code_opt(
+    db: &mut GeneralizedDatabase,
+    accrued_substate: &mut Substate,
+    address: Address,
+    fork: Fork,
+) -> Result<(bool, u64, Address, Option<Code>), VMError> {
     let (bytecode, delegation) = eip7702_peek_delegation(db, accrued_substate, address, fork)?;
     let Some((auth_address, access_cost)) = delegation else {
-        return Ok((false, 0, address, bytecode.unwrap_or_default()));
+        return Ok((false, 0, address, bytecode));
     };
 
     accrued_substate.add_accessed_address(auth_address);
-    let authorized_bytecode = db.get_account_code(auth_address)?.clone();
+    let auth_account = db.get_account(auth_address)?;
+    let authorized_bytecode = if !auth_account.has_code() {
+        None
+    } else {
+        let auth_code_hash = auth_account.info.code_hash;
+        let code = db.get_code(auth_code_hash)?;
+        if code.is_empty() {
+            None
+        } else {
+            Some(code.clone())
+        }
+    };
 
     Ok((true, access_cost, auth_address, authorized_bytecode))
 }
 
-/// A call target's code (`None` when it has none) and, when it is an EIP-7702
+/// A call target's code (`None` when it has none or is delegated) and, when it is an EIP-7702
 /// delegation, the delegate address with its access cost.
 pub type PeekedCode = (Option<Code>, Option<(Address, u64)>);
 
 /// First half of [`eip7702_get_code`]: read `address`'s code and detect a
 /// delegation designation WITHOUT touching the delegate account.
 ///
-/// Returns `address`'s code and, when delegated, the delegate address with
-/// its warm/cold access cost (computed from the current substate, not
-/// recorded). CALL-family opcodes use this to gas-check the delegation
-/// access cost before reading the delegate (EELS order); reading it earlier
-/// would leak the delegate account into execution witnesses on OOG.
+/// Returns `address`'s code (or `None` when empty or delegated — callers never execute the
+/// 23-byte delegation indicator, so avoiding `.clone()` saves atomic refcount churn) and, when
+/// delegated, the delegate address with its warm/cold access cost (computed from the current
+/// substate, not recorded). CALL-family opcodes use this to gas-check the delegation access
+/// cost before reading the delegate (EELS order); reading it earlier would leak the delegate
+/// account into execution witnesses on OOG.
 pub fn eip7702_peek_delegation(
     db: &mut GeneralizedDatabase,
     substate: &Substate,
@@ -784,9 +815,16 @@ pub fn eip7702_peek_delegation(
         return Ok((None, None));
     }
     let code_hash = account.info.code_hash;
-    let bytecode = db.get_code(code_hash)?.clone();
+    let bytecode = db.get_code(code_hash)?;
     if !code_has_delegation(bytecode.code())? {
-        return Ok((Some(bytecode), None));
+        return Ok((
+            if bytecode.is_empty() {
+                None
+            } else {
+                Some(bytecode.clone())
+            },
+            None,
+        ));
     }
     let auth_address = get_authorized_address_from_code(bytecode.code())?;
     let access_cost = if substate.is_address_accessed(&auth_address) {
@@ -797,7 +835,7 @@ pub fn eip7702_peek_delegation(
         // fork-dependent rather than the flat COLD_ADDRESS_ACCESS_COST.
         cold_account_access_cost(fork)
     };
-    Ok((Some(bytecode), Some((auth_address, access_cost))))
+    Ok((None, Some((auth_address, access_cost))))
 }
 
 /// Precomputed intrinsic-gas components for a transaction.

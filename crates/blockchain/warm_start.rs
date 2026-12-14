@@ -43,8 +43,7 @@ use ethrex_common::constants::EMPTY_KECCAK_HASH;
 use ethrex_common::types::BlockHeader;
 use ethrex_common::{Address, H256, U256};
 use ethrex_storage::api::tables::{
-    ACCOUNT_CODE_METADATA, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES, HEADERS, STORAGE_FLATKEYVALUE,
-    STORAGE_TRIE_NODES,
+    ACCOUNT_CODE_METADATA, ACCOUNT_FLATKEYVALUE, HEADERS, STORAGE_FLATKEYVALUE,
 };
 use ethrex_storage::{
     SpeculativeCodeWarm, SstFilterProbe, StateView, Store, TryStateViewOutcome,
@@ -95,14 +94,14 @@ pub const FAST_MAX_CODE_DISK_ATTEMPTS: usize = 16_384;
 pub const FAST_MAX_TRIE_PROBES: usize = 2_048;
 
 /// Prioritized hot column families whose L1..L6 SST filter and index blocks are pre-warmed on
-/// cold restart. `ACCOUNT_CODES` is intentionally omitted because it uses blob files and
-/// `optimize_filters_for_hits`, where positive probes would decompress blobs unnecessarily.
-pub const SST_PROBE_TABLES: [&str; 6] = [
+/// cold restart. `ACCOUNT_CODES`, `ACCOUNT_TRIE_NODES`, and `STORAGE_TRIE_NODES` are intentionally
+/// omitted because they enable `optimize_filters_for_hits` (dropping bottommost-level filters
+/// where synthetic negative probes would read L6 data blocks unnecessarily; trie nodes are warmed
+/// via authenticated verified walks below instead).
+pub const SST_PROBE_TABLES: [&str; 4] = [
     HEADERS,
     ACCOUNT_CODE_METADATA,
     ACCOUNT_FLATKEYVALUE,
-    ACCOUNT_TRIE_NODES,
-    STORAGE_TRIE_NODES,
     STORAGE_FLATKEYVALUE,
 ];
 

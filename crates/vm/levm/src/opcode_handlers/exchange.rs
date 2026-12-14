@@ -4,13 +4,11 @@
 //!   - `SWAP1` to `SWAP16`
 
 use crate::{
-    constants::STACK_LIMIT,
     errors::{ExceptionalHalt, OpcodeResult, VMError},
     gas_cost,
     opcode_handlers::OpcodeHandler,
     vm::VM,
 };
-use std::mem;
 
 /// Implementation for the `SWAPn` opcodes.
 pub struct OpSwapHandler<const N: usize>;
@@ -51,32 +49,10 @@ impl OpcodeHandler for OpSwapNHandler {
         }
         let relative_offset = relative_offset.wrapping_add(145);
 
-        // Stack grows downwards, so we add the offset to get deeper elements
-        // SWAPN swaps top with the (n+1)th element where n = decoded relative_offset
-        // The (n+1)th element (1-indexed) is at array index offset + n
-        let absolute_offset = vm
-            .current_call_frame
+        // Stack grows downwards; SWAPN swaps top with the (n+1)th element at offset + n.
+        vm.current_call_frame
             .stack
-            .offset
-            .checked_add(usize::from(relative_offset))
-            .ok_or(ExceptionalHalt::StackUnderflow)?;
-
-        // Verify the offset is within stack bounds
-        if absolute_offset >= STACK_LIMIT {
-            return Err(ExceptionalHalt::StackUnderflow.into());
-        }
-
-        let top_offset = vm.current_call_frame.stack.offset;
-
-        #[expect(unsafe_code, reason = "bound already checked")]
-        unsafe {
-            let [x, y] = vm
-                .current_call_frame
-                .stack
-                .values
-                .get_disjoint_unchecked_mut([top_offset, absolute_offset]);
-            mem::swap(x, y);
-        }
+            .swap_dyn(usize::from(relative_offset))?;
 
         vm.current_call_frame.pc = vm.current_call_frame.pc.wrapping_add(1);
         Ok(OpcodeResult::Continue)
@@ -129,33 +105,10 @@ impl OpcodeHandler for OpExchangeHandler {
         };
 
         // Stack grows downwards, so we add the offsets to get deeper elements
-        let absolute_offset = {
-            let stack_offset = vm.current_call_frame.stack.offset;
-
-            let q = stack_offset
-                .checked_add(usize::from(relative_offset.0))
-                .ok_or(ExceptionalHalt::StackUnderflow)?;
-            let r = stack_offset
-                .checked_add(usize::from(relative_offset.1))
-                .ok_or(ExceptionalHalt::StackUnderflow)?;
-
-            // Verify both offsets are within stack bounds
-            if q >= STACK_LIMIT || r >= STACK_LIMIT {
-                return Err(ExceptionalHalt::StackUnderflow.into());
-            }
-
-            (q, r)
-        };
-
-        #[expect(unsafe_code, reason = "bound already checked")]
-        unsafe {
-            let [x, y] = vm
-                .current_call_frame
-                .stack
-                .values
-                .get_disjoint_unchecked_mut([absolute_offset.0, absolute_offset.1]);
-            mem::swap(x, y);
-        }
+        vm.current_call_frame.stack.exchange(
+            usize::from(relative_offset.0),
+            usize::from(relative_offset.1),
+        )?;
 
         vm.current_call_frame.pc = vm.current_call_frame.pc.wrapping_add(1);
         Ok(OpcodeResult::Continue)

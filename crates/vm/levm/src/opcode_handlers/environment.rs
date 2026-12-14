@@ -26,7 +26,7 @@ use crate::{
     utils::{size_offset_to_usize, u256_to_usize, word_to_address},
     vm::VM,
 };
-use ethrex_common::U256;
+use ethrex_common::{U256, utils::u256_from_big_endian_const};
 use std::mem;
 
 /// Implementation for the `ADDRESS` opcode.
@@ -403,12 +403,9 @@ impl OpcodeHandler for OpExtCodeHashHandler {
         if account_is_empty {
             vm.current_call_frame.stack.push_zero()?;
         } else {
-            #[expect(unsafe_code, reason = "safe")]
-            vm.current_call_frame.stack.push(U256(unsafe {
-                let mut bytes = account_code_hash;
-                bytes.reverse();
-                mem::transmute_copy::<[u8; 32], [u64; 4]>(&bytes)
-            }))?;
+            vm.current_call_frame
+                .stack
+                .push(u256_from_big_endian_const(account_code_hash))?;
         }
 
         Ok(OpcodeResult::Continue)

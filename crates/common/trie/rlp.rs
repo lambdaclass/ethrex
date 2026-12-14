@@ -1,5 +1,5 @@
 #[cfg(not(feature = "std"))]
-use alloc::{format, string::ToString, vec::Vec};
+use alloc::{boxed::Box, format, string::ToString, vec::Vec};
 use core::array;
 
 // Contains RLP encoding and decoding implementations for Trie Nodes
@@ -49,28 +49,9 @@ impl RLPEncode for BranchNode {
         <[u8] as RLPEncode>::encode(&self.value, buf);
     }
 
-    // Duplicated to prealloc the buffer and avoid calculating the payload length twice
     fn encode_to_vec(&self) -> Vec<u8> {
-        let value_len = <[u8] as RLPEncode>::length(&self.value);
-        let choices_len = self.choices.iter().fold(0, |acc, child| {
-            acc + RLPEncode::length(child.compute_hash_ref(&NativeCrypto))
-        });
-        let payload_len = choices_len + value_len;
-
-        let mut buf: Vec<u8> = Vec::with_capacity(payload_len + 3); // 3 byte prefix headroom
-
-        encode_length(payload_len, &mut buf);
-        for child in self.choices.iter() {
-            match child.compute_hash_ref(&NativeCrypto) {
-                NodeHash::Hashed(hash) => hash.0.encode(&mut buf),
-                NodeHash::Inline((_, 0)) => buf.push(RLP_NULL),
-                NodeHash::Inline((encoded, len)) => {
-                    buf.extend_from_slice(&encoded[..*len as usize])
-                }
-            }
-        }
-        <[u8] as RLPEncode>::encode(&self.value, &mut buf);
-
+        let mut buf = Vec::new();
+        self.encode_into_vec(&mut buf);
         buf
     }
 }
@@ -298,13 +279,17 @@ impl RLPDecode for Node {
             return Ok((node, remaining));
         }
 
-        // Otherwise must be a 17-item Branch node: decode children in a single pass,
-        // fast-pathing canonical empty (`0x80`) and 32-byte hash (`0xA0 || [u8; 32]`) slots.
-        let mut choices = BranchNode::EMPTY_CHOICES;
-        choices[0] = decode_child_fast(item0)?.into();
-        choices[1] = decode_child_fast(item1)?.into();
+        // Otherwise must be a 17-item Branch node: populate a heap-allocated `Box<BranchNode>`
+        // directly in place (avoiding a 792-byte stack-to-heap copy), fast-pathing canonical
+        // empty (`0x80`) and 32-byte hash (`0xA0 || [u8; 32]`) slots.
+        let mut branch = Box::new(BranchNode {
+            choices: BranchNode::EMPTY_CHOICES,
+            value: Vec::new(),
+        });
+        branch.choices[0] = decode_child_fast(item0)?.into();
+        branch.choices[1] = decode_child_fast(item1)?.into();
 
-        for (i, choice) in choices.iter_mut().enumerate().skip(2) {
+        for (i, choice) in branch.choices.iter_mut().enumerate().skip(2) {
             match rest.first().copied() {
                 None => {
                     return Err(RLPDecodeError::Custom(format!(
@@ -332,9 +317,7 @@ impl RLPDecode for Node {
             ));
         }
 
-        let value = if rest == [RLP_NULL] {
-            Vec::new()
-        } else {
+        if rest != [RLP_NULL] {
             let (item16, after16) = get_item_with_prefix(rest)?;
             if !after16.is_empty() {
                 return Err(RLPDecodeError::Custom(
@@ -342,10 +325,10 @@ impl RLPDecode for Node {
                 ));
             }
             let (value_bytes, _) = decode_bytes(item16)?;
-            value_bytes.to_vec()
-        };
+            branch.value = value_bytes.to_vec();
+        }
 
-        Ok((BranchNode { choices, value }.into(), remaining))
+        Ok((Node::Branch(branch), remaining))
     }
 }
 

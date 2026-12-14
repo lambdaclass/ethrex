@@ -57,9 +57,16 @@ pub trait TrieDB: Send + Sync {
             })
             .collect()
     }
+    /// Borrowed-slice counterpart to [`multi_get_decoded`](Self::multi_get_decoded) so hot
+    /// callers (such as [`Trie::prefetch_sorted`](crate::Trie::prefetch_sorted)) avoid
+    /// allocating a `Nibbles` per target key.
+    fn multi_get_decoded_slices(&self, keys: &[&[u8]]) -> Vec<Result<Option<Node>, TrieError>> {
+        let nibbles: Vec<Nibbles> = keys.iter().map(|k| Nibbles::from_slice(k)).collect();
+        self.multi_get_decoded(&nibbles)
+    }
     /// Returns `true` when this DB inspects the parent's expected `NodeHash::Hashed` on
     /// decoded reads (for example a prewarmed decoded-node handoff). Defaults to `false` so
-    /// ordinary backends keep the zero-overhead `multi_get_decoded(&[Nibbles])` path.
+    /// ordinary backends keep the zero-overhead `multi_get_decoded_slices` path.
     #[inline]
     fn wants_expected_hashes(&self) -> bool {
         false
@@ -84,6 +91,19 @@ pub trait TrieDB: Send + Sync {
     ) -> Vec<Result<Option<Node>, TrieError>> {
         let raw_keys: Vec<Nibbles> = keys.iter().map(|(k, _)| k.clone()).collect();
         self.multi_get_decoded(&raw_keys)
+    }
+    /// Borrowed-slice counterpart to
+    /// [`multi_get_decoded_expected`](Self::multi_get_decoded_expected) used by
+    /// [`Trie::prefetch_sorted`](crate::Trie::prefetch_sorted).
+    fn multi_get_decoded_expected_slices(
+        &self,
+        keys: &[(&[u8], H256)],
+    ) -> Vec<Result<Option<Node>, TrieError>> {
+        let nibbles: Vec<(Nibbles, H256)> = keys
+            .iter()
+            .map(|(k, h)| (Nibbles::from_slice(k), *h))
+            .collect();
+        self.multi_get_decoded_expected(&nibbles)
     }
     fn put_batch(&self, key_values: Vec<(Nibbles, Vec<u8>)>) -> Result<(), TrieError>;
     // TODO: replace putbatch with this function.

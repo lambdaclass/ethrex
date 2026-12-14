@@ -220,6 +220,7 @@ pub(crate) fn spawn_rocksdb_metrics_collector(
                         cf.live_data_bytes,
                         cf.num_keys,
                         cf.num_files,
+                        cf.l0_files,
                         cf.blob_bytes,
                         cf.pending_compaction_bytes,
                         cf.memtable_bytes,

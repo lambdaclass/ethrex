@@ -1,5 +1,5 @@
 #[cfg(not(feature = "std"))]
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::{cmp, mem};
 
 use ethrex_rlp::{
@@ -399,60 +399,401 @@ fn count_common_prefix_scalar(a: &[u8], b: &[u8]) -> usize {
 }
 // ─────────────────────────────────────────────────────────────────────────────
 
-// TODO: move path-tracking logic somewhere else
-// PERF: try using a stack-allocated array
+/// Maximum number of nibbles stored inline inside [`Nibbles`] without a heap allocation.
+///
+/// Sized to `15` so `NibblesData` stays 24 bytes (reusing `Vec<u8>`'s `NonNull` niche),
+/// which covers 99.9%+ of internal trie node paths (Mainnet trie depth is ~7-11 nibbles)
+/// and `ExtensionNode` prefixes while keeping `size_of::<Nibbles>() == 32` (down from 48 B).
+const INLINE_NIBBLES_CAP: usize = 15;
+
+#[derive(Debug, Clone)]
+enum NibblesData {
+    Inline {
+        len: u8,
+        bytes: [u8; INLINE_NIBBLES_CAP],
+    },
+    Heap(Vec<u8>),
+}
+
+impl Default for NibblesData {
+    #[inline]
+    fn default() -> Self {
+        Self::Inline {
+            len: 0,
+            bytes: [0u8; INLINE_NIBBLES_CAP],
+        }
+    }
+}
+
+impl NibblesData {
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, bytes } => &bytes[..usize::from(*len).min(INLINE_NIBBLES_CAP)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn from_slice(slice: &[u8]) -> Self {
+        if slice.len() <= INLINE_NIBBLES_CAP {
+            let mut bytes = [0u8; INLINE_NIBBLES_CAP];
+            bytes[..slice.len()].copy_from_slice(slice);
+            Self::Inline {
+                len: slice.len() as u8,
+                bytes,
+            }
+        } else {
+            Self::Heap(slice.to_vec())
+        }
+    }
+
+    #[inline]
+    fn from_vec(v: Vec<u8>) -> Self {
+        if v.len() <= INLINE_NIBBLES_CAP {
+            Self::from_slice(&v)
+        } else {
+            Self::Heap(v)
+        }
+    }
+
+    #[inline]
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Inline { len, bytes } => {
+                bytes[..usize::from(len).min(INLINE_NIBBLES_CAP)].to_vec()
+            }
+            Self::Heap(v) => v,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, nibble: u8) {
+        match self {
+            Self::Inline { len, bytes } => {
+                let n = usize::from(*len).min(INLINE_NIBBLES_CAP);
+                if n < INLINE_NIBBLES_CAP {
+                    bytes[n] = nibble;
+                    *len = (n + 1) as u8;
+                } else {
+                    let mut v = Vec::with_capacity(INLINE_NIBBLES_CAP + 1);
+                    v.extend_from_slice(&bytes[..n]);
+                    v.push(nibble);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(nibble),
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<u8> {
+        match self {
+            Self::Inline { len, bytes } => {
+                let n = usize::from(*len).min(INLINE_NIBBLES_CAP);
+                if n == 0 {
+                    None
+                } else {
+                    *len = (n - 1) as u8;
+                    Some(bytes[n - 1])
+                }
+            }
+            Self::Heap(v) => v.pop(),
+        }
+    }
+
+    #[inline]
+    fn insert_front(&mut self, nibble: u8) {
+        match self {
+            Self::Inline { len, bytes } => {
+                let n = usize::from(*len).min(INLINE_NIBBLES_CAP);
+                if n < INLINE_NIBBLES_CAP {
+                    bytes.copy_within(0..n, 1);
+                    bytes[0] = nibble;
+                    *len = (n + 1) as u8;
+                } else {
+                    let mut v = Vec::with_capacity(INLINE_NIBBLES_CAP + 1);
+                    v.push(nibble);
+                    v.extend_from_slice(&bytes[..n]);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.insert(0, nibble),
+        }
+    }
+
+    #[inline]
+    fn remove_front(&mut self) -> Option<u8> {
+        match self {
+            Self::Inline { len, bytes } => {
+                let n = usize::from(*len).min(INLINE_NIBBLES_CAP);
+                if n == 0 {
+                    None
+                } else {
+                    let first = bytes[0];
+                    bytes.copy_within(1..n, 0);
+                    *len = (n - 1) as u8;
+                    Some(first)
+                }
+            }
+            Self::Heap(v) => (!v.is_empty()).then(|| v.remove(0)),
+        }
+    }
+
+    #[inline]
+    fn drain_prefix(&mut self, prefix_len: usize) {
+        match self {
+            Self::Inline { len, bytes } => {
+                let n = usize::from(*len).min(INLINE_NIBBLES_CAP);
+                let cut = prefix_len.min(n);
+                bytes.copy_within(cut..n, 0);
+                *len = (n - cut) as u8;
+            }
+            Self::Heap(v) => {
+                v.drain(..prefix_len);
+            }
+        }
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, other: &[u8]) {
+        match self {
+            Self::Inline { len, bytes } => {
+                let n = usize::from(*len).min(INLINE_NIBBLES_CAP);
+                if let Some(new_len) = n.checked_add(other.len())
+                    && new_len <= INLINE_NIBBLES_CAP
+                {
+                    bytes[n..new_len].copy_from_slice(other);
+                    *len = new_len as u8;
+                } else {
+                    let mut v = Vec::with_capacity(n + other.len());
+                    v.extend_from_slice(&bytes[..n]);
+                    v.extend_from_slice(other);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.extend_from_slice(other),
+        }
+    }
+
+    #[inline]
+    fn heap_capacity(&self) -> usize {
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Heap(v) => v.capacity(),
+        }
+    }
+}
+
+/// Heap-allocated prefix history for `Nibbles` instances being stepped through via legacy
+/// `next` / `skip_prefix` / `offset` methods. Wrapped in a thin newtype inside
+/// `Option<Box<_>>` so the 99.9% of `Nibbles` that never record consumed nibbles stay 8 bytes
+/// (`None`) with zero heap allocation, shrinking `Nibbles` from 48 B to 32 B.
+#[derive(Debug, Clone, Default)]
+struct ConsumedNibbles(Vec<u8>);
+
 /// Struct representing a list of nibbles (half-bytes)
-#[derive(
-    Debug,
-    Clone,
-    Default,
-    serde::Serialize,
-    serde::Deserialize,
-    rkyv::Deserialize,
-    rkyv::Serialize,
-    rkyv::Archive,
-)]
+#[derive(Debug, Clone, Default)]
 pub struct Nibbles {
-    data: Vec<u8>,
+    data: NibblesData,
     /// Parts of the path that have already been consumed (used for tracking
-    /// current position when visiting nodes). See `current()`.
-    already_consumed: Vec<u8>,
+    /// current position when visiting nodes). Lazily boxed so the 99.9% case where
+    /// nothing has been consumed costs 8 bytes and 0 heap allocations. See `current()`.
+    already_consumed: Option<Box<ConsumedNibbles>>,
+}
+
+mod rkyv_wire {
+    use super::{ConsumedNibbles, Nibbles, NibblesData};
+    use alloc::boxed::Box;
+    use rkyv::{
+        Archive, Deserialize, Place, Serialize,
+        rancor::Fallible,
+        ser::{Allocator, Writer},
+        vec::{ArchivedVec, VecResolver},
+        with::ArchiveWith,
+    };
+
+    struct LenOnlyAsVec;
+
+    impl ArchiveWith<usize> for LenOnlyAsVec {
+        type Archived = ArchivedVec<u8>;
+        type Resolver = VecResolver;
+
+        fn resolve_with(len: &usize, resolver: Self::Resolver, out: Place<Self::Archived>) {
+            ArchivedVec::resolve_from_len(*len, resolver, out);
+        }
+    }
+
+    /// Wire-compatible `rkyv` proxy whose derived [`ArchivedNibbles`] matches the historical
+    /// two-`Vec<u8>` layout (`16` bytes: `ArchivedVec<u8>` + `ArchivedVec<u8>`).
+    ///
+    /// Preserves bit-for-bit compatibility with persisted L2 `ProverInputData` rows written
+    /// before `Nibbles` adopted its inline/heap in-memory layout.
+    #[derive(Archive)]
+    #[rkyv(archived = ArchivedNibbles, resolver = NibblesResolver)]
+    pub struct NibblesArchiveWire {
+        #[rkyv(with = LenOnlyAsVec)]
+        data: usize,
+        #[rkyv(with = LenOnlyAsVec)]
+        already_consumed: usize,
+    }
+
+    const _: () = assert!(
+        core::mem::size_of::<ArchivedNibbles>()
+            == core::mem::size_of::<[rkyv::vec::ArchivedVec<u8>; 2]>()
+    );
+
+    impl Archive for Nibbles {
+        type Archived = ArchivedNibbles;
+        type Resolver = NibblesResolver;
+
+        fn resolve(&self, resolver: Self::Resolver, out: Place<Self::Archived>) {
+            let wire = NibblesArchiveWire {
+                data: self.len(),
+                already_consumed: self.already_consumed_slice().len(),
+            };
+            wire.resolve(resolver, out);
+        }
+    }
+
+    impl<S> Serialize<S> for Nibbles
+    where
+        S: Fallible + Allocator + Writer + ?Sized,
+    {
+        fn serialize(&self, serializer: &mut S) -> Result<Self::Resolver, S::Error> {
+            let data = ArchivedVec::serialize_from_slice(self.as_ref(), serializer)?;
+            let already_consumed =
+                ArchivedVec::serialize_from_slice(self.already_consumed_slice(), serializer)?;
+            Ok(NibblesResolver {
+                data,
+                already_consumed,
+            })
+        }
+    }
+
+    impl<D> Deserialize<Nibbles, D> for ArchivedNibbles
+    where
+        D: Fallible + ?Sized,
+    {
+        fn deserialize(&self, _deserializer: &mut D) -> Result<Nibbles, D::Error> {
+            let data = NibblesData::from_slice(self.data.as_slice());
+            let already_consumed = if self.already_consumed.is_empty() {
+                None
+            } else {
+                Some(Box::new(ConsumedNibbles(
+                    self.already_consumed.as_slice().to_vec(),
+                )))
+            };
+            Ok(Nibbles {
+                data,
+                already_consumed,
+            })
+        }
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<Nibbles>() == 32);
+
+impl serde::Serialize for Nibbles {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = serializer.serialize_struct("Nibbles", 2)?;
+        st.serialize_field("data", self.as_ref())?;
+        st.serialize_field("already_consumed", self.already_consumed_slice())?;
+        st.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Nibbles {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename = "Nibbles")]
+        struct NibblesWire {
+            data: Vec<u8>,
+            already_consumed: Vec<u8>,
+        }
+        let wire = NibblesWire::deserialize(deserializer)?;
+        let data = if wire.data.len() <= INLINE_NIBBLES_CAP {
+            NibblesData::from_slice(&wire.data)
+        } else {
+            NibblesData::Heap(wire.data)
+        };
+        let already_consumed = if wire.already_consumed.is_empty() {
+            None
+        } else {
+            Some(Box::new(ConsumedNibbles(wire.already_consumed)))
+        };
+        Ok(Self {
+            data,
+            already_consumed,
+        })
+    }
 }
 
 // NOTE: custom impls to ignore the `already_consumed` field
 
 impl PartialEq for Nibbles {
+    #[inline]
     fn eq(&self, other: &Nibbles) -> bool {
-        self.data == other.data
+        self.as_ref() == other.as_ref()
     }
 }
 
 impl Eq for Nibbles {}
 
 impl PartialOrd for Nibbles {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for Nibbles {
+    #[inline]
     fn cmp(&self, other: &Self) -> cmp::Ordering {
-        self.data.cmp(&other.data)
+        self.as_ref().cmp(other.as_ref())
     }
 }
 
 impl core::hash::Hash for Nibbles {
+    #[inline]
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        self.data.hash(state);
+        self.as_ref().hash(state);
     }
 }
 
 impl Nibbles {
-    /// Create `Nibbles` from  hex-encoded nibbles
+    #[inline]
+    fn already_consumed_slice(&self) -> &[u8] {
+        self.already_consumed
+            .as_deref()
+            .map_or(&[], |c| c.0.as_slice())
+    }
+
+    #[inline]
+    fn clone_already_consumed(&self) -> Option<Box<ConsumedNibbles>> {
+        self.already_consumed
+            .as_deref()
+            .filter(|c| !c.0.is_empty())
+            .map(|c| Box::new(c.clone()))
+    }
+
+    /// Create `Nibbles` from hex-encoded nibbles
     pub const fn from_hex(hex: Vec<u8>) -> Self {
         Self {
-            data: hex,
-            already_consumed: vec![],
+            data: NibblesData::Heap(hex),
+            already_consumed: None,
+        }
+    }
+
+    /// Create `Nibbles` from a slice of hex-encoded nibbles, storing up to 15 nibbles inline
+    /// without heap allocation.
+    #[inline]
+    pub fn from_slice(hex: &[u8]) -> Self {
+        Self {
+            data: NibblesData::from_slice(hex),
+            already_consumed: None,
         }
     }
 
@@ -492,7 +833,25 @@ impl Nibbles {
     /// Splits incoming bytes into nibbles and appends the leaf flag (a 16 nibble at the end) if is_leaf is true
     pub fn from_raw(bytes: &[u8], is_leaf: bool) -> Self {
         let extra = usize::from(is_leaf);
-        let mut data = Vec::with_capacity(bytes.len() * 2 + extra);
+        let total = bytes.len() * 2 + extra;
+        if total <= INLINE_NIBBLES_CAP {
+            let mut out = [0u8; INLINE_NIBBLES_CAP];
+            for (i, &b) in bytes.iter().enumerate() {
+                out[i * 2] = b >> 4;
+                out[i * 2 + 1] = b & 0x0F;
+            }
+            if is_leaf {
+                out[bytes.len() * 2] = 16;
+            }
+            return Self {
+                data: NibblesData::Inline {
+                    len: total as u8,
+                    bytes: out,
+                },
+                already_consumed: None,
+            };
+        }
+        let mut data = Vec::with_capacity(total);
 
         // SAFETY: we allocated at least `bytes.len() * 2` capacity (plus `extra`),
         // and we set_len to exactly `bytes.len() * 2` after the SIMD kernel fills them.
@@ -507,23 +866,26 @@ impl Nibbles {
         }
 
         Self {
-            data,
-            already_consumed: vec![],
+            data: NibblesData::Heap(data),
+            already_consumed: None,
         }
     }
 
+    #[inline]
     pub fn into_vec(self) -> Vec<u8> {
-        self.data
+        self.data.into_vec()
     }
 
     /// Returns the amount of nibbles
+    #[inline]
     pub fn len(&self) -> usize {
-        self.data.len()
+        self.as_ref().len()
     }
 
     /// Returns true if there are no nibbles
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
+        self.as_ref().is_empty()
     }
 
     /// Estimated heap bytes currently allocated by `self.data` and `self.already_consumed`,
@@ -543,16 +905,28 @@ impl Nibbles {
                     .saturating_add(overhead)
             }
         }
-        alloc_bound(self.data.capacity())
-            .saturating_add(alloc_bound(self.already_consumed.capacity()))
+        let consumed_bytes = self.already_consumed.as_deref().map_or(0, |c| {
+            alloc_bound(core::mem::size_of::<ConsumedNibbles>())
+                .saturating_add(alloc_bound(c.0.capacity()))
+        });
+        alloc_bound(self.data.heap_capacity()).saturating_add(consumed_bytes)
     }
 
     /// If `prefix` is a prefix of self, move the offset after
     /// the prefix and return true, otherwise return false.
     pub fn skip_prefix(&mut self, prefix: &Nibbles) -> bool {
-        if self.len() >= prefix.len() && &self.data[..prefix.len()] == prefix.as_ref() {
-            self.already_consumed.extend_from_slice(&prefix.data);
-            self.data.drain(..prefix.len());
+        let pref = prefix.as_ref();
+        let data = self.as_ref();
+        if data.len() >= pref.len() && &data[..pref.len()] == pref {
+            if !pref.is_empty() {
+                self.already_consumed
+                    .get_or_insert_with(|| {
+                        Box::new(ConsumedNibbles(Vec::with_capacity(pref.len())))
+                    })
+                    .0
+                    .extend_from_slice(pref);
+                self.data.drain_prefix(pref.len());
+            }
             true
         } else {
             false
@@ -561,10 +935,12 @@ impl Nibbles {
 
     /// Compares self to another, comparing prefixes only in case of unequal lengths.
     pub fn compare_prefix(&self, prefix: &Nibbles) -> cmp::Ordering {
-        if self.len() > prefix.len() {
-            self.data[..prefix.len()].cmp(&prefix.data)
+        let a = self.as_ref();
+        let b = prefix.as_ref();
+        if a.len() > b.len() {
+            a[..b.len()].cmp(b)
         } else {
-            self.data[..].cmp(&prefix.data[..self.len()])
+            a.cmp(&b[..a.len()])
         }
     }
 
@@ -576,10 +952,12 @@ impl Nibbles {
     /// Removes and returns the first nibble
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<u8> {
-        (!self.is_empty()).then(|| {
-            self.already_consumed.push(self.data[0]);
-            self.data.remove(0)
-        })
+        let first = self.data.remove_front()?;
+        self.already_consumed
+            .get_or_insert_with(|| Box::new(ConsumedNibbles(Vec::new())))
+            .0
+            .push(first);
+        Some(first)
     }
 
     /// Removes and returns the first nibble if it is a suitable choice index (aka < 16)
@@ -589,18 +967,25 @@ impl Nibbles {
 
     /// Returns the nibbles after the given offset
     pub fn offset(&self, offset: usize) -> Nibbles {
-        let mut already_consumed = Vec::with_capacity(self.already_consumed.len() + offset);
-        already_consumed.extend_from_slice(&self.already_consumed);
-        already_consumed.extend_from_slice(&self.data[..offset]);
+        let consumed = self.already_consumed_slice();
+        let data = self.as_ref();
+        let already_consumed = if consumed.is_empty() && offset == 0 {
+            None
+        } else {
+            let mut next_consumed = Vec::with_capacity(consumed.len() + offset);
+            next_consumed.extend_from_slice(consumed);
+            next_consumed.extend_from_slice(&data[..offset]);
+            Some(Box::new(ConsumedNibbles(next_consumed)))
+        };
         Nibbles {
-            data: self.data[offset..].to_vec(),
+            data: NibblesData::from_slice(&data[offset..]),
             already_consumed,
         }
     }
 
     /// Returns the nibbles beween the start and end indexes
     pub fn slice(&self, start: usize, end: usize) -> Nibbles {
-        Nibbles::from_hex(self.data[start..end].to_vec())
+        Nibbles::from_slice(&self.as_ref()[start..end])
     }
 
     /// Extends the nibbles with another list of nibbles
@@ -609,13 +994,14 @@ impl Nibbles {
     }
 
     /// Return the nibble at the given index, will panic if the index is out of range
+    #[inline]
     pub fn at(&self, i: usize) -> usize {
-        self.data[i] as usize
+        self.as_ref()[i] as usize
     }
 
     /// Inserts a nibble at the start
     pub fn prepend(&mut self, nibble: u8) {
-        self.data.insert(0, nibble);
+        self.data.insert_front(nibble);
     }
 
     /// Inserts a nibble at the end
@@ -631,10 +1017,11 @@ impl Nibbles {
     #[inline]
     pub fn encode_compact_into<'a>(&self, out: &'a mut [u8]) -> Option<&'a [u8]> {
         let is_leaf = self.is_leaf();
+        let data = self.as_ref();
         let mut hex = if is_leaf {
-            &self.data[0..self.data.len() - 1]
+            &data[0..data.len() - 1]
         } else {
-            &self.data[0..]
+            data
         };
         let prefix_nibble = if hex.len() % 2 == 1 {
             let v = 0x10 + hex[0];
@@ -661,10 +1048,11 @@ impl Nibbles {
     #[allow(unsafe_code)]
     pub fn encode_compact(&self) -> Vec<u8> {
         let is_leaf = self.is_leaf();
+        let data = self.as_ref();
         let mut hex = if is_leaf {
-            &self.data[0..self.data.len() - 1]
+            &data[0..data.len() - 1]
         } else {
-            &self.data[0..]
+            data
         };
         // node type    path length    |    prefix    hexchar
         // --------------------------------------------------
@@ -697,27 +1085,85 @@ impl Nibbles {
         compact
     }
 
-    /// Encodes the nibbles in compact form
+    /// Decodes compact-encoded nibbles without intermediate `Vec::drain` shifts, keeping
+    /// paths `<= 15` nibbles inline with zero heap allocation.
+    #[inline]
     pub fn decode_compact(compact: &[u8]) -> Self {
-        Self::from_hex(compact_to_hex(compact))
+        let Some((&first, tail)) = compact.split_first() else {
+            return Self::default();
+        };
+        let flag = first >> 4;
+        let is_leaf = flag >= 2;
+        let is_odd = (flag & 1) != 0;
+        let total_len = usize::from(is_odd) + tail.len() * 2 + usize::from(is_leaf);
+        if total_len <= INLINE_NIBBLES_CAP {
+            let mut bytes = [0u8; INLINE_NIBBLES_CAP];
+            let mut pos = 0usize;
+            if is_odd {
+                bytes[0] = first & 0x0F;
+                pos = 1;
+            }
+            for &b in tail {
+                bytes[pos] = b >> 4;
+                bytes[pos + 1] = b & 0x0F;
+                pos += 2;
+            }
+            if is_leaf {
+                bytes[pos] = 16;
+            }
+            return Self {
+                data: NibblesData::Inline {
+                    len: total_len as u8,
+                    bytes,
+                },
+                already_consumed: None,
+            };
+        }
+        if !is_odd {
+            let mut data = keybytes_to_hex(tail);
+            if !is_leaf {
+                data.pop();
+            }
+            return Self::from_hex(data);
+        }
+        let mut stack = [0u8; 65];
+        if let Some(n_with_leaf) = Self::expand_bytes_into_stack(tail, &mut stack) {
+            let tail_len = if is_leaf {
+                n_with_leaf
+            } else {
+                n_with_leaf - 1
+            };
+            let mut data = Vec::with_capacity(1 + tail_len);
+            data.push(first & 0x0F);
+            data.extend_from_slice(&stack[..tail_len]);
+            return Self::from_hex(data);
+        }
+        let mut data = Vec::with_capacity(total_len);
+        data.push(first & 0x0F);
+        for &b in tail {
+            data.push(b >> 4);
+            data.push(b & 0x0F);
+        }
+        if is_leaf {
+            data.push(16);
+        }
+        Self::from_hex(data)
     }
 
     /// Returns true if the nibbles contain the leaf flag (16) at the end
+    #[inline]
     pub fn is_leaf(&self) -> bool {
-        if self.is_empty() {
-            false
-        } else {
-            self.data[self.data.len() - 1] == 16
-        }
+        self.as_ref().last() == Some(&16)
     }
 
     /// Combines the nibbles into bytes, trimming the leaf flag if necessary
     pub fn to_bytes(&self) -> Vec<u8> {
         // Trim leaf flag
-        let data = if !self.is_empty() && self.is_leaf() {
-            &self.data[..self.len() - 1]
+        let raw = self.as_ref();
+        let data = if !raw.is_empty() && raw[raw.len() - 1] == 16 {
+            &raw[..raw.len() - 1]
         } else {
-            &self.data[..]
+            raw
         };
         // Combine nibbles into bytes
         data.chunks(2)
@@ -730,32 +1176,56 @@ impl Nibbles {
 
     /// Concatenates self and another Nibbles returning a new Nibbles
     pub fn concat(&self, other: &Nibbles) -> Nibbles {
-        let mut data = Vec::with_capacity(self.data.len() + other.data.len());
-        data.extend_from_slice(&self.data);
-        data.extend_from_slice(&other.data);
+        let a = self.as_ref();
+        let b = other.as_ref();
+        let total = a.len() + b.len();
+        let data = if total <= INLINE_NIBBLES_CAP {
+            let mut bytes = [0u8; INLINE_NIBBLES_CAP];
+            bytes[..a.len()].copy_from_slice(a);
+            bytes[a.len()..total].copy_from_slice(b);
+            NibblesData::Inline {
+                len: total as u8,
+                bytes,
+            }
+        } else {
+            let mut data = Vec::with_capacity(total);
+            data.extend_from_slice(a);
+            data.extend_from_slice(b);
+            NibblesData::Heap(data)
+        };
         Nibbles {
             data,
-            already_consumed: self.already_consumed.clone(),
+            already_consumed: self.clone_already_consumed(),
         }
     }
 
     /// Returns a copy of self with the nibble added at the end
     pub fn append_new(&self, nibble: u8) -> Nibbles {
-        let mut data = Vec::with_capacity(self.data.len() + 1);
-        data.extend_from_slice(&self.data);
-        data.push(nibble);
+        let a = self.as_ref();
+        let total = a.len() + 1;
+        let data = if total <= INLINE_NIBBLES_CAP {
+            let mut bytes = [0u8; INLINE_NIBBLES_CAP];
+            bytes[..a.len()].copy_from_slice(a);
+            bytes[a.len()] = nibble;
+            NibblesData::Inline {
+                len: total as u8,
+                bytes,
+            }
+        } else {
+            let mut data = Vec::with_capacity(total);
+            data.extend_from_slice(a);
+            data.push(nibble);
+            NibblesData::Heap(data)
+        };
         Nibbles {
             data,
-            already_consumed: self.already_consumed.clone(),
+            already_consumed: self.clone_already_consumed(),
         }
     }
 
     /// Return already consumed parts of path
     pub fn current(&self) -> Nibbles {
-        Nibbles {
-            data: self.already_consumed.clone(),
-            already_consumed: vec![],
-        }
+        Nibbles::from_slice(self.already_consumed_slice())
     }
 
     /// Empties `self.data` and returns the content
@@ -768,48 +1238,60 @@ impl Nibbles {
 }
 
 impl AsRef<[u8]> for Nibbles {
+    #[inline(always)]
     fn as_ref(&self) -> &[u8] {
-        &self.data
+        self.data.as_slice()
+    }
+}
+
+/// Helper encoding a nibble slice as an RLP list of `u8` (identical to `Vec<u8>`),
+/// matching `Nibbles::decode_unfinished` (`decoder.decode_field::<Vec<u8>>("data")`).
+struct NibblesRlpList<'a>(&'a [u8]);
+
+impl RLPEncode for NibblesRlpList<'_> {
+    #[inline]
+    fn encode(&self, buf: &mut dyn bytes::BufMut) {
+        if self.0.is_empty() {
+            buf.put_u8(0xc0);
+        } else {
+            let payload_len: usize = self.0.iter().map(|item| item.length()).sum();
+            ethrex_rlp::encode::encode_length(payload_len, buf);
+            for item in self.0 {
+                item.encode(buf);
+            }
+        }
+    }
+
+    #[inline]
+    fn length(&self) -> usize {
+        if self.0.is_empty() {
+            return 1;
+        }
+        let payload_len: usize = self.0.iter().map(|item| item.length()).sum();
+        ethrex_rlp::encode::list_length(payload_len)
     }
 }
 
 impl RLPEncode for Nibbles {
     fn encode(&self, buf: &mut dyn bytes::BufMut) {
-        Encoder::new(buf).encode_field(&self.data).finish();
+        Encoder::new(buf)
+            .encode_field(&NibblesRlpList(self.as_ref()))
+            .finish();
     }
 }
 
 impl RLPDecode for Nibbles {
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
         let decoder = Decoder::new(rlp)?;
-        let (data, decoder) = decoder.decode_field("data")?;
+        let (data, decoder): (Vec<u8>, _) = decoder.decode_field("data")?;
         Ok((
             Self {
-                data,
-                already_consumed: vec![],
+                data: NibblesData::from_vec(data),
+                already_consumed: None,
             },
             decoder.finish()?,
         ))
     }
-}
-
-// Code taken from https://github.com/ethereum/go-ethereum/blob/a1093d98eb3260f2abf340903c2d968b2b891c11/trie/encoding.go#L82
-fn compact_to_hex(compact: &[u8]) -> Vec<u8> {
-    if compact.is_empty() {
-        return vec![];
-    }
-    let mut base = keybytes_to_hex(compact);
-    // delete terminator flag
-    let end = if base[0] < 2 {
-        base.len() - 1
-    } else {
-        base.len()
-    };
-    // apply odd flag
-    let chop = 2 - (base[0] & 1) as usize;
-    base.drain(..chop);
-    base.truncate(end - chop);
-    base
 }
 
 // Code taken from https://github.com/ethereum/go-ethereum/blob/a1093d98eb3260f2abf340903c2d968b2b891c11/trie/encoding.go#L96
@@ -929,8 +1411,8 @@ mod tests {
         let with_leaf = Nibbles::from_raw(bytes, true);
         let without_leaf = Nibbles::from_raw(bytes, false);
 
-        assert_eq!(with_leaf.data, vec![0x0A, 0x0B, 0x0C, 0x0D, 16]);
-        assert_eq!(without_leaf.data, vec![0x0A, 0x0B, 0x0C, 0x0D]);
+        assert_eq!(with_leaf.as_ref(), &[0x0A, 0x0B, 0x0C, 0x0D, 16]);
+        assert_eq!(without_leaf.as_ref(), &[0x0A, 0x0B, 0x0C, 0x0D]);
     }
 
     /// Drives every `unsafe` call site of this module (the `Vec::set_len` writers,
@@ -951,7 +1433,7 @@ mod tests {
                 if is_leaf {
                     expected.push(16);
                 }
-                assert_eq!(n.data, expected, "from_raw len {len}");
+                assert_eq!(n.as_ref(), expected.as_slice(), "from_raw len {len}");
 
                 // `encode_compact` (`set_len` after the pack kernel) and
                 // `keybytes_to_hex` (via `decode_compact`), odd and even paths.
@@ -998,6 +1480,146 @@ mod tests {
                 assert_eq!(count_common_prefix(&bytes[..diff], &other), diff);
             }
             assert_eq!(count_common_prefix(&bytes, &bytes), len);
+        }
+    }
+
+    #[test]
+    fn inline_and_heap_nibbles_transitions_and_compact_decode() {
+        // Inline boundary (0..=15 stays zero-heap, 16 spills to heap).
+        for len in 0..=INLINE_NIBBLES_CAP {
+            let raw: Vec<u8> = (0..len).map(|i| (i % 16) as u8).collect();
+            let nib = Nibbles::from_slice(&raw);
+            assert_eq!(nib.as_ref(), raw.as_slice());
+            assert_eq!(nib.heap_bytes(), 0, "len {len} should be inline");
+        }
+        let mut spilled = Nibbles::from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(spilled.heap_bytes(), 0);
+        spilled.append(7);
+        assert_eq!(spilled.len(), 16);
+        assert!(spilled.heap_bytes() > 0);
+        assert_eq!(spilled.pop(), Some(7));
+
+        // Prepend, extend, concat, append_new, skip_prefix, next, offset, current across inline/heap.
+        let mut p = Nibbles::from_slice(&[2, 3, 4]);
+        p.prepend(1);
+        assert_eq!(p.as_ref(), &[1, 2, 3, 4]);
+        assert_eq!(p.heap_bytes(), 0);
+        let p2 = p.append_new(5);
+        assert_eq!(p2.as_ref(), &[1, 2, 3, 4, 5]);
+        assert_eq!(p2.heap_bytes(), 0);
+        let cat = p.concat(&Nibbles::from_slice(&[5, 6, 7]));
+        assert_eq!(cat.as_ref(), &[1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(cat.heap_bytes(), 0);
+
+        let mut cur = Nibbles::from_slice(&[0xa, 0xb, 0xc, 0xd]);
+        assert_eq!(cur.next(), Some(0xa));
+        assert!(cur.skip_prefix(&Nibbles::from_slice(&[0xb, 0xc])));
+        assert_eq!(cur.as_ref(), &[0xd]);
+        assert_eq!(cur.current().as_ref(), &[0xa, 0xb, 0xc]);
+        let off = cur.offset(1);
+        assert!(off.is_empty());
+        assert_eq!(off.current().as_ref(), &[0xa, 0xb, 0xc, 0xd]);
+
+        // `decode_compact` must match reference across empty, odd/even, leaf/extension,
+        // inline (<=15) and heap (>15), and non-canonical high-nibble flags.
+        let ref_compact = |compact: &[u8]| -> Vec<u8> {
+            if compact.is_empty() {
+                return Vec::new();
+            }
+            let mut base = keybytes_to_hex(compact);
+            let end = if base[0] < 2 {
+                base.len() - 1
+            } else {
+                base.len()
+            };
+            let chop = 2 - (base[0] & 1) as usize;
+            base.drain(..chop);
+            base.truncate(end - chop);
+            base
+        };
+        assert!(Nibbles::decode_compact(&[]).is_empty());
+        for flag in 0u8..=5 {
+            for tail_len in [0usize, 1, 6, 7, 8, 16, 32, 35] {
+                let mut compact = Vec::with_capacity(1 + tail_len);
+                compact.push((flag << 4) | 0x0b);
+                for j in 0..tail_len {
+                    compact.push((j as u8).wrapping_mul(29).wrapping_add(3));
+                }
+                let decoded = Nibbles::decode_compact(&compact);
+                let expected = ref_compact(&compact);
+                assert_eq!(
+                    decoded.as_ref(),
+                    expected.as_slice(),
+                    "flag={flag} tail_len={tail_len}"
+                );
+                if expected.len() <= INLINE_NIBBLES_CAP {
+                    assert_eq!(decoded.heap_bytes(), 0);
+                }
+            }
+        }
+
+        // `rkyv` wire compatibility: archived bytes must match the legacy two-`Vec<u8>`
+        // layout (`16` bytes `ArchivedNibbles`) bit-for-bit across empty, inline, heap,
+        // and consumed-history values.
+        #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+        struct LegacyNibbles {
+            data: Vec<u8>,
+            already_consumed: Vec<u8>,
+        }
+        assert_eq!(
+            core::mem::size_of::<rkyv_wire::ArchivedNibbles>(),
+            core::mem::size_of::<ArchivedLegacyNibbles>()
+        );
+        for sample in [
+            Nibbles::default(),
+            Nibbles::from_slice(&[1, 2, 3, 16]),
+            Nibbles::from_bytes(&[0xAB; 32]),
+            cur,
+        ] {
+            let legacy = LegacyNibbles {
+                data: sample.as_ref().to_vec(),
+                already_consumed: sample.already_consumed_slice().to_vec(),
+            };
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&sample).unwrap();
+            let legacy_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&legacy).unwrap();
+            assert_eq!(bytes.as_slice(), legacy_bytes.as_slice());
+
+            // `rkyv 0.8.18`'s own `ArchivedVec::as_slice` triggers a Stacked Borrows diagnostic
+            // under Miri during checked deserialization (identical on `LegacyNibbles`); keep the
+            // byte-exact serialization check in both modes and run deserialization outside Miri.
+            #[cfg(not(miri))]
+            {
+                let roundtrip: Nibbles =
+                    rkyv::from_bytes::<Nibbles, rkyv::rancor::Error>(&legacy_bytes).unwrap();
+                assert_eq!(roundtrip, sample);
+                assert_eq!(roundtrip.current(), sample.current());
+                if sample.len() <= INLINE_NIBBLES_CAP && sample.already_consumed_slice().is_empty()
+                {
+                    assert_eq!(roundtrip.heap_bytes(), 0);
+                }
+            }
+        }
+
+        // Standalone `RLPEncode` / `RLPDecode` must match the legacy list-of-`u8` field encoding
+        // (empty path encodes to `[0xc1, 0xc0]`) and round-trip empty, inline, and heap paths.
+        assert_eq!(Nibbles::default().encode_to_vec(), vec![0xc1, 0xc0]);
+        for sample in [
+            Nibbles::default(),
+            Nibbles::from_slice(&[0]),
+            Nibbles::from_slice(&[0, 1, 2, 15, 16]),
+            Nibbles::from_bytes(&[0xAB; 32]),
+        ] {
+            let encoded = sample.encode_to_vec();
+            let mut legacy_encoded = Vec::new();
+            Encoder::new(&mut legacy_encoded)
+                .encode_field(&sample.as_ref().to_vec())
+                .finish();
+            assert_eq!(encoded, legacy_encoded);
+            let decoded = Nibbles::decode(&encoded).unwrap();
+            assert_eq!(decoded, sample);
+            if sample.len() <= INLINE_NIBBLES_CAP {
+                assert_eq!(decoded.heap_bytes(), 0);
+            }
         }
     }
 }

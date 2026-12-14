@@ -355,12 +355,8 @@ fn test_stack_dupn_basic() {
     // Top is 20, depth 1 is 19, depth 2 is 18, ..., depth 17 is 3
     let expected_value = U256::from(3);
 
-    // Manually duplicate by calculating the offset
-    // relative_offset for depth 17 would be encoded as 0x80 ((0x80 + 145) % 256 = 17)
-    // absolute_offset = stack.offset + 17
-    let absolute_offset = stack.offset() + 17;
-    let value_to_dup = stack.values[absolute_offset];
-    stack.push(value_to_dup).unwrap();
+    // Duplicate at depth 17 (relative_offset encoded as 0x80: ((0x80 + 145) % 256 = 17))
+    stack.dup_dyn(17).unwrap();
 
     // Top should now be the duplicated value
     assert_eq!(stack.pop1().unwrap(), expected_value);
@@ -380,9 +376,7 @@ fn test_stack_dupn_depth_50() {
     let expected_value = U256::from(5);
 
     // Duplicate at depth 50
-    let absolute_offset = stack.offset() + 50;
-    let value_to_dup = stack.values[absolute_offset];
-    stack.push(value_to_dup).unwrap();
+    stack.dup_dyn(50).unwrap();
 
     assert_eq!(stack.pop1().unwrap(), expected_value);
 }
@@ -401,9 +395,7 @@ fn test_stack_dupn_max_depth() {
     let expected_value = U256::from(5);
 
     // Duplicate at depth 235
-    let absolute_offset = stack.offset() + 235;
-    let value_to_dup = stack.values[absolute_offset];
-    stack.push(value_to_dup).unwrap();
+    stack.dup_dyn(235).unwrap();
 
     assert_eq!(stack.pop1().unwrap(), expected_value);
 }
@@ -423,11 +415,7 @@ fn test_stack_swapn_basic() {
     let deep_value = U256::from(2);
 
     // SWAPN with relative_offset 17 swaps top with element at depth 18 (17 + 1)
-    let top_offset = stack.offset();
-    let swap_offset = stack.offset() + 18;
-
-    // Perform the swap
-    stack.values.swap(top_offset, swap_offset);
+    stack.swap_dyn(18).unwrap();
 
     // Top should now be 2
     assert_eq!(stack.pop1().unwrap(), deep_value);
@@ -454,10 +442,7 @@ fn test_stack_swapn_depth_100() {
     let deep_value = U256::from(5); // 105 - 100 = 5
 
     // Swap top with element at depth 100
-    let top_offset = stack.offset();
-    let swap_offset = stack.offset() + 100;
-
-    stack.values.swap(top_offset, swap_offset);
+    stack.swap_dyn(100).unwrap();
 
     // Top should now be 5
     assert_eq!(stack.pop1().unwrap(), deep_value);
@@ -470,10 +455,7 @@ fn test_stack_exchange_basic() {
 
     // Stack is [1, 2, 3, 4, 5] with 5 on top
     // Swap elements at depth 1 (value 4) and depth 2 (value 3)
-    let offset1 = stack.offset() + 1;
-    let offset2 = stack.offset() + 2;
-
-    stack.values.swap(offset1, offset2);
+    stack.exchange(1, 2).unwrap();
 
     // Stack should now be [1, 2, 4, 3, 5]
     assert_eq!(stack.pop1().unwrap(), U256::from(5));
@@ -494,10 +476,7 @@ fn test_stack_exchange_far_apart() {
     }
 
     // Swap elements at depth 1 (value 29) and depth 29 (value 1)
-    let offset1 = stack.offset() + 1;
-    let offset29 = stack.offset() + 29;
-
-    stack.values.swap(offset1, offset29);
+    stack.exchange(1, 29).unwrap();
 
     // Top should still be 30
     assert_eq!(stack.pop1().unwrap(), U256::from(30));
@@ -516,17 +495,14 @@ fn test_stack_exchange_middle_elements() {
     }
 
     // Elements at depth 5 (value 10) and depth 10 (value 5)
-    let offset5 = stack.offset() + 5;
-    let offset10 = stack.offset() + 10;
+    let val5 = stack.as_slice()[5];
+    let val10 = stack.as_slice()[10];
 
-    let val5 = stack.values[offset5];
-    let val10 = stack.values[offset10];
-
-    stack.values.swap(offset5, offset10);
+    stack.exchange(5, 10).unwrap();
 
     // Verify the swap happened
-    assert_eq!(stack.values[offset5], val10);
-    assert_eq!(stack.values[offset10], val5);
+    assert_eq!(stack.as_slice()[5], val10);
+    assert_eq!(stack.as_slice()[10], val5);
 }
 
 // ==================== Underflow Tests ====================

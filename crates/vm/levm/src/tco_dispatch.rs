@@ -51,17 +51,19 @@ use crate::{
     db::gen_db::AccountSnapshot,
     errors::{ContextResult, ExceptionalHalt, InternalError, OpcodeResult, VMError},
     gas_cost,
-    memory::{CallData, ReturnData, calculate_memory_size},
+    memory::{CallData, Memory, ReturnData, calculate_memory_size},
     opcode_handlers::{
-        arithmetic::{sign_extend, wrapping_mul},
+        arithmetic::{sign_extend, wrapping_mul, wrapping_pow},
         bitwise_comparison::{shift_left, shift_right},
     },
-    utils::{size_offset_to_usize, u256_to_usize},
-    vm::{SubstateJournalEntry, VM},
+    utils::{size_offset_to_usize, u256_to_usize, word_to_address},
+    vm::{SubstateJournalEntry, TcoSlotCache, VM},
 };
+use bytes::Bytes;
 use ethrex_common::{
-    U256,
-    types::{BYTECODE_PADDING, Fork},
+    H256, U256,
+    constants::EMPTY_KECCAK_HASH,
+    types::{AccountInfo, BYTECODE_PADDING, Fork, Log},
     utils::{u256_from_big_endian_const, u256_to_h256},
 };
 use ethrex_crypto::u256_div;
@@ -140,6 +142,173 @@ macro_rules! dispatch_next {
 /// register state and runs the canonical handler).
 macro_rules! bail_cold {
     ($vm:expr, $code_ptr:expr, $ip:expr, $gas_rem:expr, $sp_bytes:expr, $stack_end:expr, $table:expr) => {{ become op_cold_sync($vm, $code_ptr, $ip, $gas_rem, $sp_bytes, $stack_end, $table) }};
+}
+
+/// Fast jumpdest bitmap check using `TcoSlotCache::{jumpdests_ptr, jumpdests_len}`, avoiding
+/// `vm -> current_call_frame -> bytecode -> Arc<[u8]>` indirection on every `JUMP`/`JUMPI`.
+///
+/// Caller must be inside an `unsafe` block during an active TCO chain (after `enter_chain`).
+macro_rules! is_valid_jumpdest_cached {
+    ($vm:expr, $dest:expr) => {{
+        let dest: usize = $dest;
+        let byte_idx = dest >> 3;
+        byte_idx < *addr_of!((*$vm).tco_cache.jumpdests_len)
+            && ((*(*addr_of!((*$vm).tco_cache.jumpdests_ptr)).add(byte_idx) & (1u8 << (dest & 7)))
+                != 0)
+    }};
+}
+
+/// Shared lookahead fusion for `EQ` / `LT` / `GT` followed by `PUSH1/PUSH2 + JUMPI` (16 gas) or
+/// `ISZERO + PUSH1/PUSH2 + JUMPI` (19 gas).
+///
+/// The comparison reduces stack depth by 1 (`d <= 1024 => d - 1 <= 1023`), so any following
+/// `ISZERO` (neutral) and `PUSH1/PUSH2` (+1 => `d <= 1024`) can never overflow the stack.
+/// Active on canonical (`CANCEL_NONE`) and atomic-cancel (`CANCEL_ATOMIC`) dispatch; disabled
+/// only for arbitrary `CANCEL_CALLBACK` closures so every taken `JUMPI` polls at the exact
+/// `JUMPI` opcode boundary.
+macro_rules! cmp_jump_fusion {
+    (
+        $cancel_mode:expr,
+        $vm:expr,
+        $code_ptr:expr,
+        $ip:expr,
+        $gas_rem:expr,
+        $sp_bytes:expr,
+        $stack_end:expr,
+        $table:expr,
+        $next_op:expr,
+        $cmp_true:expr
+    ) => {{
+        let cmp_true: bool = $cmp_true;
+        if $next_op == 0x15 {
+            let push_op = *$ip.add(1);
+            if push_op == 0x61 && *$ip.add(4) == 0x57 {
+                let imm = ((*$ip.add(2) as usize) << 8) | (*$ip.add(3) as usize);
+                if cmp_true {
+                    let fused_gas = $gas_rem - 19;
+                    if fused_gas >= 0 {
+                        dispatch_next!(
+                            $vm,
+                            $code_ptr,
+                            $ip.add(5),
+                            fused_gas,
+                            $sp_bytes + 2 * WORD_BYTES,
+                            $stack_end,
+                            $table
+                        )
+                    }
+                    bail_cold!($vm, $code_ptr, $ip, $gas_rem, $sp_bytes, $stack_end, $table)
+                } else if is_valid_jumpdest_cached!($vm, imm) {
+                    jump_valid_dest!(
+                        $cancel_mode,
+                        $vm,
+                        $code_ptr,
+                        $ip,
+                        imm,
+                        $gas_rem,
+                        19,
+                        $sp_bytes,
+                        $sp_bytes + 2 * WORD_BYTES,
+                        $stack_end,
+                        $table
+                    )
+                }
+            } else if push_op == 0x60 && *$ip.add(3) == 0x57 {
+                let imm = *$ip.add(2) as usize;
+                if cmp_true {
+                    let fused_gas = $gas_rem - 19;
+                    if fused_gas >= 0 {
+                        dispatch_next!(
+                            $vm,
+                            $code_ptr,
+                            $ip.add(4),
+                            fused_gas,
+                            $sp_bytes + 2 * WORD_BYTES,
+                            $stack_end,
+                            $table
+                        )
+                    }
+                    bail_cold!($vm, $code_ptr, $ip, $gas_rem, $sp_bytes, $stack_end, $table)
+                } else if is_valid_jumpdest_cached!($vm, imm) {
+                    jump_valid_dest!(
+                        $cancel_mode,
+                        $vm,
+                        $code_ptr,
+                        $ip,
+                        imm,
+                        $gas_rem,
+                        19,
+                        $sp_bytes,
+                        $sp_bytes + 2 * WORD_BYTES,
+                        $stack_end,
+                        $table
+                    )
+                }
+            }
+        } else if $next_op == 0x61 && *$ip.add(3) == 0x57 {
+            let imm = ((*$ip.add(1) as usize) << 8) | (*$ip.add(2) as usize);
+            if !cmp_true {
+                let fused_gas = $gas_rem - 16;
+                if fused_gas >= 0 {
+                    dispatch_next!(
+                        $vm,
+                        $code_ptr,
+                        $ip.add(4),
+                        fused_gas,
+                        $sp_bytes + 2 * WORD_BYTES,
+                        $stack_end,
+                        $table
+                    )
+                }
+                bail_cold!($vm, $code_ptr, $ip, $gas_rem, $sp_bytes, $stack_end, $table)
+            } else if is_valid_jumpdest_cached!($vm, imm) {
+                jump_valid_dest!(
+                    $cancel_mode,
+                    $vm,
+                    $code_ptr,
+                    $ip,
+                    imm,
+                    $gas_rem,
+                    16,
+                    $sp_bytes,
+                    $sp_bytes + 2 * WORD_BYTES,
+                    $stack_end,
+                    $table
+                )
+            }
+        } else if $next_op == 0x60 && *$ip.add(2) == 0x57 {
+            let imm = *$ip.add(1) as usize;
+            if !cmp_true {
+                let fused_gas = $gas_rem - 16;
+                if fused_gas >= 0 {
+                    dispatch_next!(
+                        $vm,
+                        $code_ptr,
+                        $ip.add(3),
+                        fused_gas,
+                        $sp_bytes + 2 * WORD_BYTES,
+                        $stack_end,
+                        $table
+                    )
+                }
+                bail_cold!($vm, $code_ptr, $ip, $gas_rem, $sp_bytes, $stack_end, $table)
+            } else if is_valid_jumpdest_cached!($vm, imm) {
+                jump_valid_dest!(
+                    $cancel_mode,
+                    $vm,
+                    $code_ptr,
+                    $ip,
+                    imm,
+                    $gas_rem,
+                    16,
+                    $sp_bytes,
+                    $sp_bytes + 2 * WORD_BYTES,
+                    $stack_end,
+                    $table
+                )
+            }
+        }
+    }};
 }
 
 /// Guaranteed tail-call jump to a validated `JUMPDEST` at `$dest`, fusing `JUMPDEST` (1 gas) and
@@ -342,6 +511,23 @@ unsafe fn slot_ptr(stack_end: *mut U256, byte_off: isize) -> *mut U256 {
     unsafe { stack_end.byte_offset(byte_off) }
 }
 
+/// Single-branch unsigned range check equivalent to
+/// `sp_bytes >= -((STACK_LIMIT - max_grow) * 32) && sp_bytes <= -(min_depth * 32)`
+/// (i.e. `min_depth <= stack_len <= STACK_LIMIT - max_grow`) across all `sp_bytes: isize`.
+///
+/// Proof: for `lo = -((STACK_LIMIT - max_grow) * 32)` (`lo in [-32768, 0]`) and
+/// `hi = -(min_depth * 32)` (`lo <= hi <= 0`), `span = (hi - lo) as usize <= 32768 < 2^63`.
+/// - `sp_bytes in [lo, hi]` => `sp_bytes.wrapping_sub(lo) in [0, span]` => `true`.
+/// - `sp_bytes in [hi + 1, isize::MAX + lo]` => `sp_bytes - lo > span` => `false`.
+/// - `sp_bytes < lo` or `sp_bytes > isize::MAX + lo` => wraps negative (`>= 2^63 > span`) => `false`.
+#[inline(always)]
+const fn sp_in_range(sp_bytes: isize, min_depth: usize, max_grow: usize) -> bool {
+    debug_assert!(min_depth + max_grow <= STACK_LIMIT);
+    let lo = -(((STACK_LIMIT - max_grow) as isize) * WORD_BYTES);
+    let span = (STACK_LIMIT - max_grow - min_depth) * (WORD_BYTES as usize);
+    (sp_bytes.wrapping_sub(lo) as usize) <= span
+}
+
 /// Writes a zero-extended `u64` directly to the four `u64` limbs without touching YMM
 /// registers (avoiding `vzeroupper` and GPR->XMM cross-domain latency on `PUSH1..8`/`LT`/`ISZERO`).
 #[inline(always)]
@@ -350,6 +536,20 @@ fn store_u64(slot: &mut AlignedWord, val: u64) {
     slot.0.0[1] = 0;
     slot.0.0[2] = 0;
     slot.0.0[3] = 0;
+}
+
+/// Writes a zero-extended `u64` into a potentially uninitialized stack slot via 4 scalar limb
+/// stores without forming `&mut AlignedWord` to uninitialized memory or touching YMM registers.
+#[inline(always)]
+fn store_u64_uninit(slot: &mut core::mem::MaybeUninit<AlignedWord>, val: u64) {
+    // SAFETY: `AlignedWord` is `#[repr(C, align(32))]` wrapping `U256([u64; 4])`; writing the
+    // four `u64` limbs via `MaybeUninit<[u64; 4]>` initializes all 32 bytes without YMM spills.
+    let limbs: &mut [core::mem::MaybeUninit<u64>; 4] =
+        unsafe { &mut *slot.as_mut_ptr().cast::<[core::mem::MaybeUninit<u64>; 4]>() };
+    limbs[0].write(val);
+    limbs[1].write(0);
+    limbs[2].write(0);
+    limbs[3].write(0);
 }
 
 /// Swaps two 32-byte-aligned EVM stack slots in vector registers on AVX targets, avoiding
@@ -432,16 +632,84 @@ fn sub_u256(a: U256, b: U256) -> U256 {
     U256([lo as u64, (lo >> 64) as u64, hi as u64, (hi >> 64) as u64])
 }
 
-/// Zero-call calldata word load: returns `Some(word)` for an in-bounds 32-byte word or past-end
-/// zero word, and `None` on a partial tail read (`0 < tail.len() < 32`) so `op_calldataload`
-/// stays prologue-free and never emits a `memcpy` call.
+/// Zero-call calldata word load from cached `(cd_ptr, cd_len)`: returns `Some(word)` for an
+/// in-bounds 32-byte word or past-end zero word, and `None` on a partial tail read
+/// (`0 < rem < 32`) so `op_calldataload` stays prologue-free and never emits a `memcpy` call.
+///
+/// # Safety
+/// If `offset < cd_len` and `cd_len - offset >= 32`, `cd_ptr` must be valid for reads of
+/// `offset + 32` bytes.
 #[inline(always)]
-fn try_load_calldata_word_fast(bytes: &[u8], offset: usize) -> Option<U256> {
-    if let Some(tail) = bytes.get(offset..) {
-        tail.first_chunk::<32>()
-            .map(|chunk| u256_from_big_endian_const(*chunk))
-    } else {
+unsafe fn try_load_calldata_word_ptr(
+    cd_ptr: *const u8,
+    cd_len: usize,
+    offset: usize,
+) -> Option<U256> {
+    if offset >= cd_len {
         Some(U256::zero())
+    } else if cd_len - offset >= 32 {
+        let chunk = unsafe { cd_ptr.add(offset).cast::<[u8; 32]>().read_unaligned() };
+        Some(u256_from_big_endian_const(chunk))
+    } else {
+        None
+    }
+}
+
+/// Populates `TcoSlotCache`'s cached calldata pointer and length from `calldata` and the
+/// `(raw_buf_ptr, buf_len)` returned by [`Memory::refresh_cached_base_with_buf_ptr`].
+///
+/// # Safety
+/// `raw_buf_ptr` must be the root pointer from the exact `Vec::as_mut_ptr()` borrow that produced
+/// `memory.cached_base` (or null when `buf_len == 0`), valid for `0..buf_len` bytes.
+#[inline(always)]
+unsafe fn init_calldata_cache(
+    cache: &mut TcoSlotCache,
+    calldata: &CallData,
+    memory: &Memory,
+    raw_buf_ptr: *mut u8,
+    buf_len: usize,
+) {
+    match calldata {
+        CallData::Owned(bytes) => {
+            cache.set_calldata(bytes.as_ptr(), bytes.len(), 0, false);
+        }
+        CallData::CallerMemory(range) => {
+            let len = range.len();
+            if len == 0 {
+                cache.set_calldata(core::ptr::NonNull::<u8>::dangling().as_ptr(), 0, 0, false);
+                return;
+            }
+            let current_base = memory.current_base();
+            let start = range.start();
+            if std::rc::Rc::ptr_eq(&range.buffer, &memory.buffer)
+                && !raw_buf_ptr.is_null()
+                && start
+                    .checked_add(len)
+                    .is_some_and(|end| end <= current_base && end <= buf_len)
+            {
+                let ptr = unsafe { raw_buf_ptr.add(start) };
+                cache.set_calldata(ptr, len, current_base - start, true);
+            } else {
+                cache.clear_calldata();
+            }
+        }
+    }
+}
+
+/// Refreshes `tco_cache.calldata_ptr` immediately after an in-chain [`Memory::resize_prerounded`]
+/// that updated `memory.cached_base` to a non-null pointer into the shared `Vec<u8>`.
+///
+/// # Safety
+/// `cached_base` must be non-null and equal to `buf.as_mut_ptr().add(memory.current_base())`
+/// with allocation provenance covering the preceding `calldata_back_offset` bytes.
+#[inline(always)]
+unsafe fn refresh_shared_calldata_ptr(vm: *mut VM<'_>, cached_base: *mut u8) {
+    unsafe {
+        if *addr_of!((*vm).tco_cache.calldata_in_shared_memory) {
+            debug_assert!(!cached_base.is_null());
+            let back_off = *addr_of!((*vm).tco_cache.calldata_back_offset);
+            *addr_of_mut!((*vm).tco_cache.calldata_ptr) = cached_base.sub(back_off);
+        }
     }
 }
 
@@ -508,6 +776,7 @@ unsafe fn check_cancelled_cold(
                 // Zero-allocation refresh during Drop (safe on panic unwind).
                 (*addr_of_mut!((*self.0).current_call_frame.memory)).refresh_cached_base_no_alloc();
                 (*addr_of_mut!((*self.0).tco_cache)).clear_slot_pointers();
+                (*addr_of_mut!((*self.0).tco_cache)).clear_calldata();
             }
         }
     }
@@ -519,14 +788,22 @@ unsafe fn check_cancelled_cold(
                 || (*addr_of!((*vm).cancel_check)).is_some_and(|check| check())
         };
         // Outside Drop: ensure the backing buffer covers `0..current_base+len` using a checked
-        // borrow before resuming TCO.
-        let refresh_res = (*addr_of_mut!((*vm).current_call_frame.memory)).refresh_cached_base();
+        // borrow before resuming TCO, and re-derive `calldata_ptr` with the same provenance.
+        let refresh_res =
+            (*addr_of_mut!((*vm).current_call_frame.memory)).refresh_cached_base_with_buf_ptr();
         if cancelled {
             return 1;
         }
-        if refresh_res.is_err() {
+        let Ok((raw_buf_ptr, buf_len)) = refresh_res else {
             return 2;
-        }
+        };
+        init_calldata_cache(
+            &mut *addr_of_mut!((*vm).tco_cache),
+            &*addr_of!((*vm).current_call_frame.calldata),
+            &*addr_of!((*vm).current_call_frame.memory),
+            raw_buf_ptr,
+            buf_len,
+        );
         0
     }
 }
@@ -766,12 +1043,78 @@ def_binop_u256_checked_gas!(
 def_binop_u256!(op_signextend, gas_cost::SIGNEXTEND as i64, |index, slot| {
     slot.0 = sign_extend(index.0, slot.0);
 });
-def_binop_u256!(op_lt, gas_cost::LT as i64, |lhs, rhs| {
-    store_u64(rhs, u64::from(lhs.0 < rhs.0));
-});
-def_binop_u256!(op_gt, gas_cost::GT as i64, |lhs, rhs| {
-    store_u64(rhs, u64::from(lhs.0 > rhs.0));
-});
+def_binop_u256!(
+    @impl op_lt,
+    [const CANCEL_MODE: u8],
+    gas_cost::LT as i64,
+    |vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table, lhs, rhs| {
+        const { assert!(BYTECODE_PADDING > 32) };
+        let is_lt = lhs.0 < rhs.0;
+        if CANCEL_MODE != CANCEL_CALLBACK {
+            let next_op = *ip;
+            cmp_jump_fusion!(
+                CANCEL_MODE,
+                vm,
+                code_ptr,
+                ip,
+                gas_rem,
+                sp_bytes,
+                stack_end,
+                table,
+                next_op,
+                is_lt
+            );
+            store_u64(rhs, u64::from(is_lt));
+            let next_handler = *table.add(usize::from(next_op));
+            become (next_handler.0)(
+                vm,
+                code_ptr,
+                ip.add(1),
+                gas_rem - (gas_cost::LT as i64),
+                sp_bytes + WORD_BYTES,
+                stack_end,
+                table,
+            )
+        }
+        store_u64(rhs, u64::from(is_lt));
+    }
+);
+def_binop_u256!(
+    @impl op_gt,
+    [const CANCEL_MODE: u8],
+    gas_cost::GT as i64,
+    |vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table, lhs, rhs| {
+        const { assert!(BYTECODE_PADDING > 32) };
+        let is_gt = lhs.0 > rhs.0;
+        if CANCEL_MODE != CANCEL_CALLBACK {
+            let next_op = *ip;
+            cmp_jump_fusion!(
+                CANCEL_MODE,
+                vm,
+                code_ptr,
+                ip,
+                gas_rem,
+                sp_bytes,
+                stack_end,
+                table,
+                next_op,
+                is_gt
+            );
+            store_u64(rhs, u64::from(is_gt));
+            let next_handler = *table.add(usize::from(next_op));
+            become (next_handler.0)(
+                vm,
+                code_ptr,
+                ip.add(1),
+                gas_rem - (gas_cost::GT as i64),
+                sp_bytes + WORD_BYTES,
+                stack_end,
+                table,
+            )
+        }
+        store_u64(rhs, u64::from(is_gt));
+    }
+);
 def_binop_u256!(op_slt, gas_cost::SLT as i64, |lhs, slot| {
     let lhs = lhs.0;
     let rhs = slot.0;
@@ -799,76 +1142,20 @@ def_binop_u256!(
     |vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table, lhs, rhs| {
         const { assert!(BYTECODE_PADDING > 32) };
         let is_eq = lhs.0 == rhs.0;
-        // Superinstruction: EQ + PUSH1/PUSH2 + JUMPI (+ JUMPDEST fusion on taken jump).
-        // `EQ` reduces stack depth by 1 (`d <= 1024 => d - 1 <= 1023`), so the subsequent
-        // `PUSH1/PUSH2` can never overflow the 1024-item stack. Active on both canonical
-        // (`CANCEL_NONE`) and atomic-cancel (`CANCEL_ATOMIC`) dispatch; disabled only for
-        // arbitrary `CANCEL_CALLBACK` closures so every taken `JUMPI` polls at the exact boundary.
         if CANCEL_MODE != CANCEL_CALLBACK {
             let next_op = *ip;
-            if next_op == 0x61 && *ip.add(3) == 0x57 {
-                let imm = ((*ip.add(1) as usize) << 8) | (*ip.add(2) as usize);
-                if !is_eq {
-                    let fused_gas = gas_rem - 16;
-                    if fused_gas >= 0 {
-                        dispatch_next!(
-                            vm,
-                            code_ptr,
-                            ip.add(4),
-                            fused_gas,
-                            sp_bytes + 2 * WORD_BYTES,
-                            stack_end,
-                            table
-                        )
-                    }
-                    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
-                } else if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(imm) {
-                    jump_valid_dest!(
-                        CANCEL_MODE,
-                        vm,
-                        code_ptr,
-                        ip,
-                        imm,
-                        gas_rem,
-                        16,
-                        sp_bytes,
-                        sp_bytes + 2 * WORD_BYTES,
-                        stack_end,
-                        table
-                    )
-                }
-            } else if next_op == 0x60 && *ip.add(2) == 0x57 {
-                let imm = *ip.add(1) as usize;
-                if !is_eq {
-                    let fused_gas = gas_rem - 16;
-                    if fused_gas >= 0 {
-                        dispatch_next!(
-                            vm,
-                            code_ptr,
-                            ip.add(3),
-                            fused_gas,
-                            sp_bytes + 2 * WORD_BYTES,
-                            stack_end,
-                            table
-                        )
-                    }
-                    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
-                } else if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(imm) {
-                    jump_valid_dest!(
-                        CANCEL_MODE,
-                        vm,
-                        code_ptr,
-                        ip,
-                        imm,
-                        gas_rem,
-                        16,
-                        sp_bytes,
-                        sp_bytes + 2 * WORD_BYTES,
-                        stack_end,
-                        table
-                    )
-                }
-            }
+            cmp_jump_fusion!(
+                CANCEL_MODE,
+                vm,
+                code_ptr,
+                ip,
+                gas_rem,
+                sp_bytes,
+                stack_end,
+                table,
+                next_op,
+                is_eq
+            );
             store_u256(rhs, U256([u64::from(is_eq), 0, 0, 0]));
             let next_handler = *table.add(usize::from(next_op));
             become (next_handler.0)(
@@ -1003,6 +1290,33 @@ extern "rust-preserve-none" fn op_mulmod(
     }
 }
 
+extern "rust-preserve-none" fn op_exp(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    stack_end: *mut U256,
+    table: *const TcoHandler,
+) -> TcoExit {
+    if sp_bytes < -WORD_BYTES {
+        unsafe {
+            let exp = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
+            let exp_bytes = ((exp.bits() + 7) >> 3) as i64;
+            let cost =
+                (gas_cost::EXP_STATIC as i64) + (gas_cost::EXP_DYNAMIC_BASE as i64) * exp_bytes;
+            if gas_rem >= cost {
+                let new_sp = sp_bytes + WORD_BYTES;
+                let base = *slot_ptr(stack_end, sp_bytes);
+                let out = &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>();
+                store_u256(out, wrapping_pow(base, exp));
+                dispatch_next!(vm, code_ptr, ip, gas_rem - cost, new_sp, stack_end, table)
+            }
+        }
+    }
+    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+}
+
 extern "rust-preserve-none" fn op_not(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -1078,8 +1392,7 @@ extern "rust-preserve-none" fn op_iszero<const CANCEL_MODE: u8>(
                             )
                         }
                         bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
-                    } else if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(imm)
-                    {
+                    } else if is_valid_jumpdest_cached!(vm, imm) {
                         jump_valid_dest!(
                             CANCEL_MODE,
                             vm,
@@ -1111,8 +1424,7 @@ extern "rust-preserve-none" fn op_iszero<const CANCEL_MODE: u8>(
                             )
                         }
                         bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
-                    } else if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(imm)
-                    {
+                    } else if is_valid_jumpdest_cached!(vm, imm) {
                         jump_valid_dest!(
                             CANCEL_MODE,
                             vm,
@@ -1155,7 +1467,8 @@ extern "rust-preserve-none" fn op_address(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             let addr = (*addr_of!((*vm).current_call_frame.to)).0;
-            *slot_ptr(stack_end, new_sp) = u256_from_20_be(&addr);
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                .write(AlignedWord(u256_from_20_be(&addr)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1176,7 +1489,8 @@ extern "rust-preserve-none" fn op_origin(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             let addr = (*addr_of!((*vm).env.origin)).0;
-            *slot_ptr(stack_end, new_sp) = u256_from_20_be(&addr);
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                .write(AlignedWord(u256_from_20_be(&addr)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1197,7 +1511,8 @@ extern "rust-preserve-none" fn op_caller(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             let addr = (*addr_of!((*vm).current_call_frame.msg_sender)).0;
-            *slot_ptr(stack_end, new_sp) = u256_from_20_be(&addr);
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                .write(AlignedWord(u256_from_20_be(&addr)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1217,7 +1532,8 @@ extern "rust-preserve-none" fn op_callvalue(
     if sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
-            *slot_ptr(stack_end, new_sp) = *addr_of!((*vm).current_call_frame.msg_value);
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                .write(AlignedWord(*addr_of!((*vm).current_call_frame.msg_value)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1234,14 +1550,45 @@ extern "rust-preserve-none" fn op_calldataload(
     stack_end: *mut U256,
     table: *const TcoHandler,
 ) -> TcoExit {
+    const { assert!(BYTECODE_PADDING > 32) };
     if sp_bytes < 0 {
         unsafe {
-            let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
-            let Some(bytes) = (*addr_of!((*vm).current_call_frame.calldata)).try_as_slice() else {
+            let cd_ptr = *addr_of!((*vm).tco_cache.calldata_ptr);
+            if cd_ptr.is_null() {
                 bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
-            };
+            }
+            let cd_len = *addr_of!((*vm).tco_cache.calldata_len);
+            let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+            // Superinstruction: CALLDATALOAD + PUSH1 0xE0 + SHR (Solidity selector extraction).
+            // `PUSH1 0xE0` peaks at `d + 1`, so guard with `sp_bytes > -STACK_BYTES` (`d <= 1023`).
+            if sp_bytes > -STACK_BYTES && *ip == 0x60 && *ip.add(1) == 0xE0 && *ip.add(2) == 0x1C {
+                let sel = if let Ok(offset) = usize::try_from(top.0) {
+                    if offset >= cd_len {
+                        Some(0u64)
+                    } else if cd_len - offset >= 4 {
+                        let chunk = cd_ptr.add(offset).cast::<[u8; 4]>().read_unaligned();
+                        Some(u64::from(u32::from_be_bytes(chunk)))
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(0u64)
+                };
+                if let Some(sel) = sel {
+                    store_u64(top, sel);
+                    dispatch_next!(
+                        vm,
+                        code_ptr,
+                        ip.add(3),
+                        gas_rem - 9,
+                        sp_bytes,
+                        stack_end,
+                        table
+                    )
+                }
+            }
             if let Ok(offset) = usize::try_from(top.0) {
-                if let Some(val) = try_load_calldata_word_fast(bytes, offset) {
+                if let Some(val) = try_load_calldata_word_ptr(cd_ptr, cd_len, offset) {
                     *top = AlignedWord(val);
                     dispatch_next!(vm, code_ptr, ip, gas_rem - 3, sp_bytes, stack_end, table)
                 }
@@ -1267,7 +1614,10 @@ extern "rust-preserve-none" fn op_calldatasize(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             let len = (*addr_of!((*vm).current_call_frame.calldata)).len() as u64;
-            store_u64(&mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(), len);
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
+                len,
+            );
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1288,7 +1638,10 @@ extern "rust-preserve-none" fn op_codesize(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             let len = (*addr_of!((*vm).current_call_frame.bytecode)).len() as u64;
-            store_u64(&mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(), len);
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
+                len,
+            );
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1308,7 +1661,8 @@ extern "rust-preserve-none" fn op_gasprice(
     if sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
-            *slot_ptr(stack_end, new_sp) = *addr_of!((*vm).env.gas_price);
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                .write(AlignedWord(*addr_of!((*vm).env.gas_price)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1329,7 +1683,10 @@ extern "rust-preserve-none" fn op_returndatasize(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             let len = (*addr_of!((*vm).current_call_frame.sub_return_data)).len() as u64;
-            store_u64(&mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(), len);
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
+                len,
+            );
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1350,7 +1707,8 @@ extern "rust-preserve-none" fn op_coinbase(
         if sp_bytes > -STACK_BYTES && !*addr_of!((*vm).tco_cache.has_tx_reads) {
             let new_sp = sp_bytes - WORD_BYTES;
             let addr = (*addr_of!((*vm).env.coinbase)).0;
-            *slot_ptr(stack_end, new_sp) = u256_from_20_be(&addr);
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                .write(AlignedWord(u256_from_20_be(&addr)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     }
@@ -1369,8 +1727,8 @@ extern "rust-preserve-none" fn op_timestamp(
     unsafe {
         if sp_bytes > -STACK_BYTES && !*addr_of!((*vm).tco_cache.has_tx_reads) {
             let new_sp = sp_bytes - WORD_BYTES;
-            store_u64(
-                &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
                 *addr_of!((*vm).env.timestamp),
             );
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
@@ -1391,8 +1749,8 @@ extern "rust-preserve-none" fn op_number(
     if sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
-            store_u64(
-                &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
                 *addr_of!((*vm).env.block_number),
             );
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
@@ -1417,7 +1775,8 @@ extern "rust-preserve-none" fn op_prevrandao(
             && let Some(prev_randao) = *addr_of!((*vm).env.prev_randao)
         {
             let new_sp = sp_bytes - WORD_BYTES;
-            *slot_ptr(stack_end, new_sp) = u256_from_big_endian_const(prev_randao.0);
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                .write(AlignedWord(u256_from_big_endian_const(prev_randao.0)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     }
@@ -1436,8 +1795,8 @@ extern "rust-preserve-none" fn op_gaslimit(
     unsafe {
         if sp_bytes > -STACK_BYTES && !*addr_of!((*vm).tco_cache.has_tx_reads) {
             let new_sp = sp_bytes - WORD_BYTES;
-            store_u64(
-                &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
                 *addr_of!((*vm).env.block_gas_limit),
             );
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
@@ -1458,12 +1817,162 @@ extern "rust-preserve-none" fn op_chainid(
     if sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
-            *slot_ptr(stack_end, new_sp) = *addr_of!((*vm).env.chain_id);
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                .write(AlignedWord(*addr_of!((*vm).env.chain_id)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
         bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
     }
+}
+
+const QUERY_BALANCE: u8 = 0;
+const QUERY_EXTCODESIZE: u8 = 1;
+const QUERY_EXTCODEHASH: u8 = 2;
+
+extern "rust-preserve-none" fn op_selfbalance(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    stack_end: *mut U256,
+    table: *const TcoHandler,
+) -> TcoExit {
+    const COST: i64 = gas_cost::SELFBALANCE as i64;
+    if sp_bytes > -STACK_BYTES && gas_rem >= COST {
+        unsafe {
+            if !*addr_of!((*vm).tco_cache.has_account_observers) {
+                let mut acc_ptr = *addr_of!((*vm).tco_cache.cached_to_account);
+                if acc_ptr.is_null() {
+                    let to = *addr_of!((*vm).current_call_frame.to);
+                    let db_ptr = *addr_of!((*vm).tco_cache.db_ptr);
+                    if let Some(acc) =
+                        (*addr_of_mut!((*db_ptr).current_accounts_state)).get_mut(&to)
+                    {
+                        acc_ptr = core::ptr::from_mut(acc);
+                        *addr_of_mut!((*vm).tco_cache.cached_to_account) = acc_ptr;
+                    }
+                }
+                if !acc_ptr.is_null() {
+                    let new_sp = sp_bytes - WORD_BYTES;
+                    (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                        .write(AlignedWord(*addr_of!((*acc_ptr).info.balance)));
+                    dispatch_next!(vm, code_ptr, ip, gas_rem - COST, new_sp, stack_end, table)
+                }
+            }
+        }
+    }
+    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+}
+
+extern "rust-preserve-none" fn op_warm_account_query<const KIND: u8>(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    stack_end: *mut U256,
+    table: *const TcoHandler,
+) -> TcoExit {
+    if sp_bytes < 0 {
+        unsafe {
+            let cost = if KIND == QUERY_EXTCODESIZE {
+                *addr_of!((*vm).tco_cache.warm_extcodesize_cost)
+            } else {
+                gas_cost::WARM_ADDRESS_ACCESS_COST as i64
+            };
+            if gas_rem >= cost && !*addr_of!((*vm).tco_cache.has_account_observers) {
+                let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                let addr = word_to_address(top.0);
+                if (*addr_of!((*vm).substate)).is_address_accessed(&addr) {
+                    let to = *addr_of!((*vm).current_call_frame.to);
+                    let db_ptr = *addr_of!((*vm).tco_cache.db_ptr);
+                    let info_ptr: *const AccountInfo = if addr == to {
+                        let mut cached_to = *addr_of!((*vm).tco_cache.cached_to_account);
+                        if cached_to.is_null()
+                            && let Some(acc) =
+                                (*addr_of_mut!((*db_ptr).current_accounts_state)).get_mut(&to)
+                        {
+                            cached_to = core::ptr::from_mut(acc);
+                            *addr_of_mut!((*vm).tco_cache.cached_to_account) = cached_to;
+                        }
+                        if cached_to.is_null() {
+                            core::ptr::null()
+                        } else {
+                            // Project only `info` (disjoint from `storage`/`status`/`exists`) so
+                            // `cached_to_account` and `last_slot_ptr` retain write provenance.
+                            addr_of!((*cached_to).info)
+                        }
+                    } else {
+                        // SAFETY: Clear `cached_to_account` and `last_slot_ptr` before probing
+                        // `current_accounts_state` for another address so no live `*mut` pointer
+                        // into the map can be aliased.
+                        (*addr_of_mut!((*vm).tco_cache)).clear_account_and_last_slot_ptr();
+                        (*addr_of!((*db_ptr).current_accounts_state))
+                            .get(&addr)
+                            .map_or(core::ptr::null(), |acc| addr_of!(acc.info))
+                    };
+                    if !info_ptr.is_null() {
+                        if KIND == QUERY_BALANCE {
+                            top.0 = *addr_of!((*info_ptr).balance);
+                            dispatch_next!(
+                                vm,
+                                code_ptr,
+                                ip,
+                                gas_rem - cost,
+                                sp_bytes,
+                                stack_end,
+                                table
+                            )
+                        } else if KIND == QUERY_EXTCODEHASH {
+                            let info = &*info_ptr;
+                            if info.is_empty() {
+                                store_u64(top, 0);
+                            } else {
+                                top.0 = u256_from_big_endian_const(info.code_hash.0);
+                            }
+                            dispatch_next!(
+                                vm,
+                                code_ptr,
+                                ip,
+                                gas_rem - cost,
+                                sp_bytes,
+                                stack_end,
+                                table
+                            )
+                        } else {
+                            let code_hash = *addr_of!((*info_ptr).code_hash);
+                            let code_len_opt = if code_hash == *EMPTY_KECCAK_HASH {
+                                Some(0u64)
+                            } else if let Some(meta) =
+                                (*addr_of!((*db_ptr).code_metadata)).get(&code_hash)
+                            {
+                                Some(meta.length)
+                            } else {
+                                (*addr_of!((*db_ptr).codes))
+                                    .get(&code_hash)
+                                    .map(|c| c.len() as u64)
+                            };
+                            if let Some(code_len) = code_len_opt {
+                                store_u64(top, code_len);
+                                dispatch_next!(
+                                    vm,
+                                    code_ptr,
+                                    ip,
+                                    gas_rem - cost,
+                                    sp_bytes,
+                                    stack_end,
+                                    table
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
 }
 
 extern "rust-preserve-none" fn op_basefee(
@@ -1478,7 +1987,8 @@ extern "rust-preserve-none" fn op_basefee(
     if sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
-            *slot_ptr(stack_end, new_sp) = *addr_of!((*vm).env.base_fee_per_gas);
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                .write(AlignedWord(*addr_of!((*vm).env.base_fee_per_gas)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1498,7 +2008,8 @@ extern "rust-preserve-none" fn op_blobbasefee(
     if sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
-            *slot_ptr(stack_end, new_sp) = *addr_of!((*vm).env.base_blob_fee_per_gas);
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                .write(AlignedWord(*addr_of!((*vm).env.base_blob_fee_per_gas)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1536,9 +2047,7 @@ extern "rust-preserve-none" fn op_pop<const CANCEL_MODE: u8>(
                             && dest_u256.0[0] <= u64::from(u32::MAX)
                         {
                             let dest = dest_u256.0[0] as usize;
-                            if (*addr_of!((*vm).current_call_frame.bytecode))
-                                .is_valid_jumpdest(dest)
-                            {
+                            if is_valid_jumpdest_cached!(vm, dest) {
                                 jump_valid_dest!(
                                     CANCEL_MODE,
                                     vm,
@@ -1572,7 +2081,7 @@ extern "rust-preserve-none" fn op_pop<const CANCEL_MODE: u8>(
                         && dest_u256.0[0] <= u64::from(u32::MAX)
                     {
                         let dest = dest_u256.0[0] as usize;
-                        if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(dest) {
+                        if is_valid_jumpdest_cached!(vm, dest) {
                             jump_valid_dest!(
                                 CANCEL_MODE,
                                 vm,
@@ -1620,11 +2129,11 @@ extern "rust-preserve-none" fn op_mload(
         unsafe {
             let top = &mut *slot_ptr(stack_end, sp_bytes);
             let mem = &*addr_of!((*vm).current_call_frame.memory);
-            let mem_len = mem.len() as u64;
             let off = top.0[0];
-            if (top.0[1] | top.0[2] | top.0[3]) == 0
-                && off <= u64::from(u32::MAX)
-                && mem_len.checked_sub(32).is_some_and(|last| off <= last)
+            if ((off >> 32) | top.0[1] | top.0[2] | top.0[3]) == 0
+                && (off as usize)
+                    .checked_add(32)
+                    .is_some_and(|end| end <= mem.len())
             {
                 *top = mem.load_word_cached(off as usize);
                 dispatch_next!(vm, code_ptr, ip, gas_rem - 3, sp_bytes, stack_end, table)
@@ -1658,6 +2167,7 @@ extern "rust-preserve-none" fn op_mload_grow(
                 {
                     let new_gas = gas_rem - (cost as i64);
                     if mem.resize_prerounded(new_size).is_ok() {
+                        refresh_shared_calldata_ptr(vm, mem.cached_base);
                         *top = mem.load_word_cached(offset);
                         dispatch_next!(vm, code_ptr, ip, new_gas, sp_bytes, stack_end, table)
                     }
@@ -1681,11 +2191,11 @@ extern "rust-preserve-none" fn op_mstore(
         unsafe {
             let offset_u256 = *slot_ptr(stack_end, sp_bytes);
             let mem = &mut *addr_of_mut!((*vm).current_call_frame.memory);
-            let mem_len = mem.len() as u64;
             let off = offset_u256.0[0];
-            if (offset_u256.0[1] | offset_u256.0[2] | offset_u256.0[3]) == 0
-                && off <= u64::from(u32::MAX)
-                && mem_len.checked_sub(32).is_some_and(|last| off <= last)
+            if ((off >> 32) | offset_u256.0[1] | offset_u256.0[2] | offset_u256.0[3]) == 0
+                && (off as usize)
+                    .checked_add(32)
+                    .is_some_and(|end| end <= mem.len())
             {
                 let new_gas = gas_rem - 3;
                 if new_gas >= 0 {
@@ -1732,6 +2242,7 @@ extern "rust-preserve-none" fn op_mstore_grow(
                 {
                     let new_gas = gas_rem - (cost as i64);
                     if mem.resize_prerounded(new_size).is_ok() {
+                        refresh_shared_calldata_ptr(vm, mem.cached_base);
                         let value = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
                         mem.store_word_cached(offset, value);
                         dispatch_next!(
@@ -1765,9 +2276,8 @@ extern "rust-preserve-none" fn op_mstore8(
             let offset_u256 = *slot_ptr(stack_end, sp_bytes);
             let mem = &mut *addr_of_mut!((*vm).current_call_frame.memory);
             let off = offset_u256.0[0];
-            if (offset_u256.0[1] | offset_u256.0[2] | offset_u256.0[3]) == 0
-                && off <= u64::from(u32::MAX)
-                && off < mem.len() as u64
+            if ((off >> 32) | offset_u256.0[1] | offset_u256.0[2] | offset_u256.0[3]) == 0
+                && (off as usize) < mem.len()
             {
                 let new_gas = gas_rem - 3;
                 if new_gas >= 0 {
@@ -1814,6 +2324,7 @@ extern "rust-preserve-none" fn op_mstore8_grow(
                 {
                     let new_gas = gas_rem - (cost as i64);
                     if mem.resize_prerounded(new_size).is_ok() {
+                        refresh_shared_calldata_ptr(vm, mem.cached_base);
                         let byte =
                             ((*slot_ptr(stack_end, sp_bytes + WORD_BYTES)).0[0] & 0xff) as u8;
                         mem.store_byte_cached(offset, byte);
@@ -1925,25 +2436,19 @@ extern "rust-preserve-none" fn op_calldatacopy(
                     let words = len.div_ceil(32) as i64;
                     let new_gas = gas_rem - (3 + 3 * words);
                     if new_gas >= 0 {
+                        let cd_ptr = *addr_of!((*vm).tco_cache.calldata_ptr);
+                        if cd_ptr.is_null() {
+                            bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                        }
+                        let cd_len = *addr_of!((*vm).tco_cache.calldata_len);
                         let src_offset = u256_to_usize(src_u256).unwrap_or(usize::MAX);
-                        match &*addr_of!((*vm).current_call_frame.calldata) {
-                            CallData::Owned(src) => {
-                                mem.store_slice_zero_padded_cached(dst, src, src_offset, len);
-                            }
-                            CallData::CallerMemory(range)
-                                if std::rc::Rc::ptr_eq(&range.buffer, &mem.buffer) =>
-                            {
-                                if !mem
-                                    .try_copy_caller_calldata_in_bounds(dst, range, src_offset, len)
-                                {
-                                    bail_cold!(
-                                        vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table
-                                    )
-                                }
-                            }
-                            _ => {
-                                bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
-                            }
+                        let copied = cd_len.saturating_sub(src_offset).min(len);
+                        let dst_ptr = mem.cached_base.add(dst);
+                        if copied > 0 {
+                            core::ptr::copy_nonoverlapping(cd_ptr.add(src_offset), dst_ptr, copied);
+                        }
+                        if copied < len {
+                            core::ptr::write_bytes(dst_ptr.add(copied), 0, len - copied);
                         }
                         dispatch_next!(
                             vm,
@@ -2096,7 +2601,7 @@ extern "rust-preserve-none" fn op_jump<const CANCEL_MODE: u8>(
                 && dest_u256.0[0] <= u64::from(u32::MAX)
             {
                 let dest = dest_u256.0[0] as usize;
-                if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(dest) {
+                if is_valid_jumpdest_cached!(vm, dest) {
                     jump_valid_dest!(
                         CANCEL_MODE,
                         vm,
@@ -2149,7 +2654,7 @@ extern "rust-preserve-none" fn op_jumpi<const CANCEL_MODE: u8>(
                 && dest_u256.0[0] <= u64::from(u32::MAX)
             {
                 let dest = dest_u256.0[0] as usize;
-                if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(dest) {
+                if is_valid_jumpdest_cached!(vm, dest) {
                     jump_valid_dest!(
                         CANCEL_MODE,
                         vm,
@@ -2183,8 +2688,8 @@ extern "rust-preserve-none" fn op_pc(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             let cur_pc = (ip.offset_from(code_ptr) as u64).wrapping_sub(1);
-            store_u64(
-                &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
                 cur_pc,
             );
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
@@ -2207,7 +2712,10 @@ extern "rust-preserve-none" fn op_msize(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             let len = (*addr_of!((*vm).current_call_frame.memory)).len() as u64;
-            store_u64(&mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(), len);
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
+                len,
+            );
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -2228,8 +2736,8 @@ extern "rust-preserve-none" fn op_gas(
     if new_gas >= 0 && sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
-            store_u64(
-                &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
                 new_gas as u64,
             );
             dispatch_next!(vm, code_ptr, ip, new_gas, new_sp, stack_end, table)
@@ -2255,6 +2763,7 @@ extern "rust-preserve-none" fn op_jumpdest(
 // PUSH / DUP / SWAP Handlers
 // ============================================================================
 
+#[cfg_attr(target_arch = "x86_64", rustc_align(64))]
 extern "rust-preserve-none" fn op_push0(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -2264,11 +2773,187 @@ extern "rust-preserve-none" fn op_push0(
     stack_end: *mut U256,
     table: *const TcoHandler,
 ) -> TcoExit {
+    const { assert!(BYTECODE_PADDING > 32) };
     if sp_bytes > -STACK_BYTES {
-        let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
-            store_u64(&mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(), 0);
-            dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
+            let next_op = *ip;
+            match next_op {
+                // PUSH0 + PUSH0 (+ REVERT for Solidity 0.8.20+ empty `revert()`)
+                0x5F if sp_bytes > -(STACK_BYTES - WORD_BYTES) => {
+                    let after = *ip.add(1);
+                    if after == 0xFD {
+                        let new_gas = gas_rem - 4;
+                        if new_gas >= 0 {
+                            spill_regs(vm, code_ptr, ip.add(2), new_gas, sp_bytes);
+                            return TcoExit::Revert;
+                        }
+                        bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                    }
+                    if !matches!(after, 0x35 | 0x51 | 0x52 | 0x80) {
+                        store_u64_uninit(
+                            &mut *slot_ptr(stack_end, sp_bytes - WORD_BYTES)
+                                .cast::<core::mem::MaybeUninit<AlignedWord>>(),
+                            0,
+                        );
+                        let new_sp = sp_bytes - 2 * WORD_BYTES;
+                        store_u64_uninit(
+                            &mut *slot_ptr(stack_end, new_sp)
+                                .cast::<core::mem::MaybeUninit<AlignedWord>>(),
+                            0,
+                        );
+                        dispatch_next!(
+                            vm,
+                            code_ptr,
+                            ip.add(1),
+                            gas_rem - 4,
+                            new_sp,
+                            stack_end,
+                            table
+                        )
+                    }
+                }
+                // PUSH0 + DUP1 (5 gas, +2 stack; avoids store-to-load stall on pushed 0)
+                0x80 if sp_bytes > -(STACK_BYTES - WORD_BYTES) => {
+                    store_u64_uninit(
+                        &mut *slot_ptr(stack_end, sp_bytes - WORD_BYTES)
+                            .cast::<core::mem::MaybeUninit<AlignedWord>>(),
+                        0,
+                    );
+                    let new_sp = sp_bytes - 2 * WORD_BYTES;
+                    store_u64_uninit(
+                        &mut *slot_ptr(stack_end, new_sp)
+                            .cast::<core::mem::MaybeUninit<AlignedWord>>(),
+                        0,
+                    );
+                    dispatch_next!(
+                        vm,
+                        code_ptr,
+                        ip.add(1),
+                        gas_rem - 5,
+                        new_sp,
+                        stack_end,
+                        table
+                    )
+                }
+                // PUSH0 + MLOAD (5 gas, +1 stack)
+                0x51 => {
+                    let mem = &*addr_of!((*vm).current_call_frame.memory);
+                    if 32 <= mem.len() {
+                        let new_sp = sp_bytes - WORD_BYTES;
+                        (*slot_ptr(stack_end, new_sp)
+                            .cast::<core::mem::MaybeUninit<AlignedWord>>())
+                        .write(AlignedWord(mem.load_word_cached(0)));
+                        dispatch_next!(
+                            vm,
+                            code_ptr,
+                            ip.add(1),
+                            gas_rem - 5,
+                            new_sp,
+                            stack_end,
+                            table
+                        )
+                    }
+                }
+                // PUSH0 + MSTORE (5 gas, -1 stack; checkpoint gas before mutating memory)
+                0x52 if sp_bytes < 0 => {
+                    let mem = &mut *addr_of_mut!((*vm).current_call_frame.memory);
+                    if 32 <= mem.len() {
+                        let new_gas = gas_rem - 5;
+                        if new_gas >= 0 {
+                            let val = *slot_ptr(stack_end, sp_bytes);
+                            mem.store_word_cached(0, val);
+                            dispatch_next!(
+                                vm,
+                                code_ptr,
+                                ip.add(1),
+                                new_gas,
+                                sp_bytes + WORD_BYTES,
+                                stack_end,
+                                table
+                            )
+                        }
+                        bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                    }
+                }
+                // PUSH0 + CALLDATALOAD (+ PUSH1 0xE0 + SHR for Solidity 0.8.20+ selector load)
+                0x35 => {
+                    let cd_ptr = *addr_of!((*vm).tco_cache.calldata_ptr);
+                    if !cd_ptr.is_null() {
+                        let cd_len = *addr_of!((*vm).tco_cache.calldata_len);
+                        if sp_bytes > -(STACK_BYTES - WORD_BYTES)
+                            && *ip.add(1) == 0x60
+                            && *ip.add(2) == 0xE0
+                            && *ip.add(3) == 0x1C
+                        {
+                            let sel = if cd_len == 0 {
+                                Some(0u64)
+                            } else if cd_len >= 4 {
+                                let chunk = cd_ptr.cast::<[u8; 4]>().read_unaligned();
+                                Some(u64::from(u32::from_be_bytes(chunk)))
+                            } else {
+                                None
+                            };
+                            if let Some(sel) = sel {
+                                let new_sp = sp_bytes - WORD_BYTES;
+                                store_u64_uninit(
+                                    &mut *slot_ptr(stack_end, new_sp)
+                                        .cast::<core::mem::MaybeUninit<AlignedWord>>(),
+                                    sel,
+                                );
+                                dispatch_next!(
+                                    vm,
+                                    code_ptr,
+                                    ip.add(4),
+                                    gas_rem - 11,
+                                    new_sp,
+                                    stack_end,
+                                    table
+                                )
+                            }
+                        }
+                        if let Some(val) = try_load_calldata_word_ptr(cd_ptr, cd_len, 0) {
+                            let new_sp = sp_bytes - WORD_BYTES;
+                            (*slot_ptr(stack_end, new_sp)
+                                .cast::<core::mem::MaybeUninit<AlignedWord>>())
+                            .write(AlignedWord(val));
+                            dispatch_next!(
+                                vm,
+                                code_ptr,
+                                ip.add(1),
+                                gas_rem - 5,
+                                new_sp,
+                                stack_end,
+                                table
+                            )
+                        }
+                    }
+                }
+                // PUSH0 + REVERT (2 gas when size on stack is 0)
+                0xFD if sp_bytes < 0 && (*slot_ptr(stack_end, sp_bytes)).is_zero() => {
+                    let new_gas = gas_rem - 2;
+                    if new_gas >= 0 {
+                        spill_regs(vm, code_ptr, ip.add(1), new_gas, sp_bytes + WORD_BYTES);
+                        return TcoExit::Revert;
+                    }
+                    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                }
+                _ => {}
+            }
+            let new_sp = sp_bytes - WORD_BYTES;
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
+                0,
+            );
+            let next_handler = *table.add(usize::from(next_op));
+            become (next_handler.0)(
+                vm,
+                code_ptr,
+                ip.add(1),
+                gas_rem - 2,
+                new_sp,
+                stack_end,
+                table,
+            )
         }
     } else {
         bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
@@ -2296,8 +2981,9 @@ extern "rust-preserve-none" fn op_push1<const CANCEL_MODE: u8>(
                     let mem = &*addr_of!((*vm).current_call_frame.memory);
                     if imm + 32 <= mem.len() {
                         let new_sp = sp_bytes - WORD_BYTES;
-                        *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() =
-                            AlignedWord(mem.load_word_cached(imm));
+                        (*slot_ptr(stack_end, new_sp)
+                            .cast::<core::mem::MaybeUninit<AlignedWord>>())
+                        .write(AlignedWord(mem.load_word_cached(imm)));
                         dispatch_next!(
                             vm,
                             code_ptr,
@@ -2331,9 +3017,7 @@ extern "rust-preserve-none" fn op_push1<const CANCEL_MODE: u8>(
                     }
                 }
                 // PUSH1 + JUMP (3 + 8 = 11 gas, plus 1 gas fused JUMPDEST)
-                0x56 if CANCEL_MODE != CANCEL_CALLBACK
-                    && (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(imm) =>
-                {
+                0x56 if CANCEL_MODE != CANCEL_CALLBACK && is_valid_jumpdest_cached!(vm, imm) => {
                     jump_valid_dest!(
                         CANCEL_MODE,
                         vm,
@@ -2364,8 +3048,7 @@ extern "rust-preserve-none" fn op_push1<const CANCEL_MODE: u8>(
                             )
                         }
                         bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
-                    } else if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(imm)
-                    {
+                    } else if is_valid_jumpdest_cached!(vm, imm) {
                         jump_valid_dest!(
                             CANCEL_MODE,
                             vm,
@@ -2407,15 +3090,121 @@ extern "rust-preserve-none" fn op_push1<const CANCEL_MODE: u8>(
                         table
                     )
                 }
+                // PUSH1 + SUB: computes `imm - old_top` (wrapping 256-bit)
+                0x03 if sp_bytes < 0 => {
+                    let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                    top.0 = sub_u256(U256([imm as u64, 0, 0, 0]), top.0);
+                    dispatch_next!(
+                        vm,
+                        code_ptr,
+                        ip.add(2),
+                        gas_rem - 6,
+                        sp_bytes,
+                        stack_end,
+                        table
+                    )
+                }
+                // PUSH1 + LT: computes `imm < old_top`
+                0x10 if sp_bytes < 0 => {
+                    let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                    let res =
+                        (top.0.0[1] | top.0.0[2] | top.0.0[3]) != 0 || (imm as u64) < top.0.0[0];
+                    store_u64(top, u64::from(res));
+                    dispatch_next!(
+                        vm,
+                        code_ptr,
+                        ip.add(2),
+                        gas_rem - 6,
+                        sp_bytes,
+                        stack_end,
+                        table
+                    )
+                }
+                // PUSH1 + GT: computes `imm > old_top`
+                0x11 if sp_bytes < 0 => {
+                    let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                    let res =
+                        (top.0.0[1] | top.0.0[2] | top.0.0[3]) == 0 && (imm as u64) > top.0.0[0];
+                    store_u64(top, u64::from(res));
+                    dispatch_next!(
+                        vm,
+                        code_ptr,
+                        ip.add(2),
+                        gas_rem - 6,
+                        sp_bytes,
+                        stack_end,
+                        table
+                    )
+                }
+                // PUSH1 + EQ: computes `imm == old_top`
+                0x14 if sp_bytes < 0 => {
+                    let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                    let res =
+                        (top.0.0[1] | top.0.0[2] | top.0.0[3]) == 0 && top.0.0[0] == imm as u64;
+                    store_u64(top, u64::from(res));
+                    dispatch_next!(
+                        vm,
+                        code_ptr,
+                        ip.add(2),
+                        gas_rem - 6,
+                        sp_bytes,
+                        stack_end,
+                        table
+                    )
+                }
+                // PUSH1 + AND: computes `old_top & imm`
+                0x16 if sp_bytes < 0 => {
+                    let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                    store_u64(top, top.0.0[0] & (imm as u64));
+                    dispatch_next!(
+                        vm,
+                        code_ptr,
+                        ip.add(2),
+                        gas_rem - 6,
+                        sp_bytes,
+                        stack_end,
+                        table
+                    )
+                }
+                // PUSH1 + SHL: computes `old_top << imm`
+                0x1B if sp_bytes < 0 => {
+                    let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                    store_u256(top, shift_left(&top.0, imm as u8));
+                    dispatch_next!(
+                        vm,
+                        code_ptr,
+                        ip.add(2),
+                        gas_rem - 6,
+                        sp_bytes,
+                        stack_end,
+                        table
+                    )
+                }
+                // PUSH1 + SHR: computes `old_top >> imm`
+                0x1C if sp_bytes < 0 => {
+                    let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                    store_u256(top, shift_right(&top.0, imm as u8, 0));
+                    dispatch_next!(
+                        vm,
+                        code_ptr,
+                        ip.add(2),
+                        gas_rem - 6,
+                        sp_bytes,
+                        stack_end,
+                        table
+                    )
+                }
                 // PUSH1 + DUP2 (peak +2; avoids store-to-load stall on pushed imm)
-                0x81 if sp_bytes < 0 && sp_bytes > -(STACK_BYTES - WORD_BYTES) => {
+                0x81 if sp_in_range(sp_bytes, 1, 2) => {
                     let old_top = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
-                    store_u64(
-                        &mut *slot_ptr(stack_end, sp_bytes - WORD_BYTES).cast::<AlignedWord>(),
+                    store_u64_uninit(
+                        &mut *slot_ptr(stack_end, sp_bytes - WORD_BYTES)
+                            .cast::<core::mem::MaybeUninit<AlignedWord>>(),
                         imm as u64,
                     );
                     let new_sp = sp_bytes - 2 * WORD_BYTES;
-                    *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = old_top;
+                    (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                        .write(old_top);
                     dispatch_next!(
                         vm,
                         code_ptr,
@@ -2426,17 +3215,42 @@ extern "rust-preserve-none" fn op_push1<const CANCEL_MODE: u8>(
                         table
                     )
                 }
-                // PUSH1 + PUSH1, plus Solidity 0.8+ bitmask idiom:
-                // `PUSH1 1; PUSH1 1; PUSH1 k; SHL; SUB; AND` (`top &= (1 << k) - 1`, 6 ops -> 1).
+                // PUSH1 + PUSH1, plus:
+                // - Solidity contract prologue `PUSH1 0x80; PUSH1 0x40; MSTORE` (`60 80 60 40 52`)
+                //   with cold `0 -> 96` B inline tail-call grow (18 gas) and warm `>= 96` B (9 gas).
+                // - Solidity 0.8+ bitmask idiom:
+                //   `PUSH1 1; PUSH1 1; PUSH1 k; SHL; SUB; AND` (`top &= (1 << k) - 1`, 6 ops -> 1).
                 0x60 if sp_bytes > -(STACK_BYTES - WORD_BYTES) => {
+                    if imm == 0x80 && *ip.add(2) == 0x40 && *ip.add(3) == 0x52 {
+                        let mem = &mut *addr_of_mut!((*vm).current_call_frame.memory);
+                        if mem.is_empty() {
+                            become op_prologue_mstore80_grow(
+                                vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table,
+                            )
+                        } else if mem.len() >= 96 {
+                            let new_gas = gas_rem - 9;
+                            if new_gas >= 0 {
+                                mem.store_word_cached(0x40, U256([0x80, 0, 0, 0]));
+                                dispatch_next!(
+                                    vm,
+                                    code_ptr,
+                                    ip.add(4),
+                                    new_gas,
+                                    sp_bytes,
+                                    stack_end,
+                                    table
+                                )
+                            }
+                            bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                        }
+                    }
                     if imm == 1
                         && *ip.add(2) == 1
                         && *ip.add(3) == 0x60
                         && *ip.add(5) == 0x1B
                         && *ip.add(6) == 0x03
                         && *ip.add(7) == 0x16
-                        && sp_bytes < 0
-                        && sp_bytes > -(STACK_BYTES - 2 * WORD_BYTES)
+                        && sp_in_range(sp_bytes, 1, 3)
                     {
                         let k = *ip.add(4);
                         let mask = shift_left(&U256::one(), k).overflowing_sub(U256::one()).0;
@@ -2452,14 +3266,22 @@ extern "rust-preserve-none" fn op_push1<const CANCEL_MODE: u8>(
                             table
                         )
                     }
-                    if !matches!(*ip.add(3), 0x01 | 0x51 | 0x52 | 0x56 | 0x57 | 0x81) {
+                    if !matches!(
+                        *ip.add(3),
+                        0x01 | 0x03 | 0x16 | 0x1B | 0x1C | 0x51 | 0x52 | 0x56 | 0x57 | 0x81
+                    ) {
                         let b = u64::from(*ip.add(2));
-                        store_u64(
-                            &mut *slot_ptr(stack_end, sp_bytes - WORD_BYTES).cast::<AlignedWord>(),
+                        store_u64_uninit(
+                            &mut *slot_ptr(stack_end, sp_bytes - WORD_BYTES)
+                                .cast::<core::mem::MaybeUninit<AlignedWord>>(),
                             imm as u64,
                         );
                         let new_sp = sp_bytes - 2 * WORD_BYTES;
-                        store_u64(&mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(), b);
+                        store_u64_uninit(
+                            &mut *slot_ptr(stack_end, new_sp)
+                                .cast::<core::mem::MaybeUninit<AlignedWord>>(),
+                            b,
+                        );
                         dispatch_next!(
                             vm,
                             code_ptr,
@@ -2474,8 +3296,8 @@ extern "rust-preserve-none" fn op_push1<const CANCEL_MODE: u8>(
                 _ => {}
             }
             let new_sp = sp_bytes - WORD_BYTES;
-            store_u64(
-                &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
                 imm as u64,
             );
             let next_handler = *table.add(usize::from(next_op));
@@ -2488,6 +3310,42 @@ extern "rust-preserve-none" fn op_push1<const CANCEL_MODE: u8>(
                 stack_end,
                 table,
             )
+        }
+    }
+    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+}
+
+/// Tail-called cold-memory grow path for Solidity's `PUSH1 0x80; PUSH1 0x40; MSTORE` prologue
+/// when `memory.len() == 0`, keeping `op_push1` completely call-free and prologue-free.
+/// Charges `3 (PUSH1) + 3 (PUSH1) + 3 (MSTORE) + 9 (0 -> 96 B memory expansion) = 18` gas.
+#[cold]
+#[inline(never)]
+extern "rust-preserve-none" fn op_prologue_mstore80_grow(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    stack_end: *mut U256,
+    table: *const TcoHandler,
+) -> TcoExit {
+    const PROLOGUE_COLD_GAS: i64 = 18;
+    if gas_rem >= PROLOGUE_COLD_GAS {
+        unsafe {
+            let mem = &mut *addr_of_mut!((*vm).current_call_frame.memory);
+            if mem.resize_prerounded(96).is_ok() {
+                refresh_shared_calldata_ptr(vm, mem.cached_base);
+                mem.store_word_cached(0x40, U256([0x80, 0, 0, 0]));
+                dispatch_next!(
+                    vm,
+                    code_ptr,
+                    ip.add(4),
+                    gas_rem - PROLOGUE_COLD_GAS,
+                    sp_bytes,
+                    stack_end,
+                    table
+                )
+            }
         }
     }
     bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
@@ -2510,9 +3368,7 @@ extern "rust-preserve-none" fn op_push2<const CANCEL_MODE: u8>(
             let next_op = *ip.add(2);
             match next_op {
                 // PUSH2 + JUMP (3 + 8 = 11 gas, plus 1 gas fused JUMPDEST)
-                0x56 if CANCEL_MODE != CANCEL_CALLBACK
-                    && (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(imm) =>
-                {
+                0x56 if CANCEL_MODE != CANCEL_CALLBACK && is_valid_jumpdest_cached!(vm, imm) => {
                     jump_valid_dest!(
                         CANCEL_MODE,
                         vm,
@@ -2543,8 +3399,7 @@ extern "rust-preserve-none" fn op_push2<const CANCEL_MODE: u8>(
                             )
                         }
                         bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
-                    } else if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(imm)
-                    {
+                    } else if is_valid_jumpdest_cached!(vm, imm) {
                         jump_valid_dest!(
                             CANCEL_MODE,
                             vm,
@@ -2563,8 +3418,8 @@ extern "rust-preserve-none" fn op_push2<const CANCEL_MODE: u8>(
                 _ => {}
             }
             let new_sp = sp_bytes - WORD_BYTES;
-            store_u64(
-                &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
                 imm as u64,
             );
             let next_handler = *table.add(usize::from(next_op));
@@ -2615,7 +3470,8 @@ extern "rust-preserve-none" fn op_push<const N: usize>(
                         table
                     )
                 }
-                *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = AlignedWord(val);
+                (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                    .write(AlignedWord(val));
                 dispatch_next!(
                     vm,
                     code_ptr,
@@ -2626,20 +3482,50 @@ extern "rust-preserve-none" fn op_push<const N: usize>(
                     table
                 )
             }
-            let slot = &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>();
+            let slot =
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>();
             if N <= 8 {
-                let mut v = 0u64;
-                for i in 0..N {
-                    v = (v << 8) | u64::from(*ip.add(i));
-                }
-                store_u64(slot, v);
-            } else if N == 32 {
-                let raw = ip.cast::<[u8; 32]>().read_unaligned();
-                *slot = AlignedWord(u256_from_big_endian_const(raw));
+                let raw = u64::from_be_bytes(ip.cast::<[u8; 8]>().read_unaligned());
+                store_u64_uninit(slot, raw >> 64usize.wrapping_sub(8 * N));
+            } else if N <= 16 {
+                let l0 = u64::from_be_bytes(
+                    ip.add(N.wrapping_sub(8)).cast::<[u8; 8]>().read_unaligned(),
+                );
+                let l1 = u64::from_be_bytes(ip.cast::<[u8; 8]>().read_unaligned())
+                    >> 128usize.wrapping_sub(8 * N);
+                slot.write(AlignedWord(U256([l0, l1, 0, 0])));
+            } else if N <= 24 {
+                let l0 = u64::from_be_bytes(
+                    ip.add(N.wrapping_sub(8)).cast::<[u8; 8]>().read_unaligned(),
+                );
+                let l1 = u64::from_be_bytes(
+                    ip.add(N.wrapping_sub(16))
+                        .cast::<[u8; 8]>()
+                        .read_unaligned(),
+                );
+                let l2 = u64::from_be_bytes(ip.cast::<[u8; 8]>().read_unaligned())
+                    >> 192usize.wrapping_sub(8 * N);
+                slot.write(AlignedWord(U256([l0, l1, l2, 0])));
+            } else if N < 32 {
+                let l0 = u64::from_be_bytes(
+                    ip.add(N.wrapping_sub(8)).cast::<[u8; 8]>().read_unaligned(),
+                );
+                let l1 = u64::from_be_bytes(
+                    ip.add(N.wrapping_sub(16))
+                        .cast::<[u8; 8]>()
+                        .read_unaligned(),
+                );
+                let l2 = u64::from_be_bytes(
+                    ip.add(N.wrapping_sub(24))
+                        .cast::<[u8; 8]>()
+                        .read_unaligned(),
+                );
+                let l3 = u64::from_be_bytes(ip.cast::<[u8; 8]>().read_unaligned())
+                    >> 256usize.wrapping_sub(8 * N);
+                slot.write(AlignedWord(U256([l0, l1, l2, l3])));
             } else {
-                let mut buf = [0u8; 32];
-                core::ptr::copy_nonoverlapping(ip, buf.as_mut_ptr().add(32 - N), N);
-                *slot = AlignedWord(u256_from_big_endian_const(buf));
+                let raw = ip.cast::<[u8; 32]>().read_unaligned();
+                slot.write(AlignedWord(u256_from_big_endian_const(raw)));
             }
             dispatch_next!(
                 vm,
@@ -2668,57 +3554,130 @@ extern "rust-preserve-none" fn op_dup<const DEPTH: usize, const CANCEL_MODE: u8>
 ) -> TcoExit {
     const { assert!(BYTECODE_PADDING > 32) };
     let depth_bytes = (DEPTH as isize) * WORD_BYTES;
-    if sp_bytes > -STACK_BYTES && sp_bytes < -depth_bytes {
+    if sp_in_range(sp_bytes, DEPTH + 1, 1) {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             if DEPTH == 0 {
                 let next_op = *ip;
-                // Superinstruction: DUP1 + PUSH4 <sel> + EQ + PUSH2 <dest> + JUMPI
-                // (Solidity ABI function selector dispatch: 5 ops -> 1, zero stack writes).
-                if CANCEL_MODE != CANCEL_CALLBACK
-                    && next_op == 0x63
-                    && sp_bytes > -(STACK_BYTES - WORD_BYTES)
-                    && *ip.add(5) == 0x14
-                    && *ip.add(6) == 0x61
-                    && *ip.add(9) == 0x57
-                {
-                    let top = (&*slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>()).0;
-                    let sel =
-                        u32::from_be_bytes([*ip.add(1), *ip.add(2), *ip.add(3), *ip.add(4)]) as u64;
-                    if (top.0[1] | top.0[2] | top.0[3]) != 0 || top.0[0] != sel {
-                        let new_gas = gas_rem - 22;
-                        if new_gas >= 0 {
-                            dispatch_next!(
+                if CANCEL_MODE != CANCEL_CALLBACK && sp_bytes > -(STACK_BYTES - WORD_BYTES) {
+                    // Superinstruction: DUP1 + PUSH4 <sel> + EQ + PUSH2 <dest> + JUMPI
+                    // (Solidity ABI function selector dispatch: 5 ops -> 1, zero stack writes).
+                    if next_op == 0x63
+                        && *ip.add(5) == 0x14
+                        && *ip.add(6) == 0x61
+                        && *ip.add(9) == 0x57
+                    {
+                        let top = (&*slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>()).0;
+                        let sel =
+                            u32::from_be_bytes([*ip.add(1), *ip.add(2), *ip.add(3), *ip.add(4)])
+                                as u64;
+                        if (top.0[1] | top.0[2] | top.0[3]) != 0 || top.0[0] != sel {
+                            let new_gas = gas_rem - 22;
+                            if new_gas >= 0 {
+                                dispatch_next!(
+                                    vm,
+                                    code_ptr,
+                                    ip.add(10),
+                                    new_gas,
+                                    sp_bytes,
+                                    stack_end,
+                                    table
+                                )
+                            }
+                            bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                        }
+                        let dest = ((*ip.add(7) as usize) << 8) | (*ip.add(8) as usize);
+                        if is_valid_jumpdest_cached!(vm, dest) {
+                            jump_valid_dest!(
+                                CANCEL_MODE,
                                 vm,
                                 code_ptr,
-                                ip.add(10),
-                                new_gas,
+                                ip,
+                                dest,
+                                gas_rem,
+                                22,
+                                sp_bytes,
                                 sp_bytes,
                                 stack_end,
                                 table
                             )
                         }
-                        bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
-                    }
-                    let dest = ((*ip.add(7) as usize) << 8) | (*ip.add(8) as usize);
-                    if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(dest) {
-                        jump_valid_dest!(
-                            CANCEL_MODE,
-                            vm,
-                            code_ptr,
-                            ip,
-                            dest,
-                            gas_rem,
-                            22,
-                            sp_bytes,
-                            sp_bytes,
-                            stack_end,
-                            table
-                        )
+                    } else if next_op == 0x15 {
+                        // Superinstruction: DUP1 + ISZERO + PUSH1/PUSH2 + JUMPI (null/zero guard:
+                        // 4 ops -> 1, zero stack writes, peak depth `d + 2 <= 1024` guarded above).
+                        let push_op = *ip.add(1);
+                        if push_op == 0x61 && *ip.add(4) == 0x57 {
+                            let is_zero = (*slot_ptr(stack_end, sp_bytes)).is_zero();
+                            if !is_zero {
+                                let new_gas = gas_rem - 19;
+                                if new_gas >= 0 {
+                                    dispatch_next!(
+                                        vm,
+                                        code_ptr,
+                                        ip.add(5),
+                                        new_gas,
+                                        sp_bytes,
+                                        stack_end,
+                                        table
+                                    )
+                                }
+                                bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                            }
+                            let dest = ((*ip.add(2) as usize) << 8) | (*ip.add(3) as usize);
+                            if is_valid_jumpdest_cached!(vm, dest) {
+                                jump_valid_dest!(
+                                    CANCEL_MODE,
+                                    vm,
+                                    code_ptr,
+                                    ip,
+                                    dest,
+                                    gas_rem,
+                                    19,
+                                    sp_bytes,
+                                    sp_bytes,
+                                    stack_end,
+                                    table
+                                )
+                            }
+                        } else if push_op == 0x60 && *ip.add(3) == 0x57 {
+                            let is_zero = (*slot_ptr(stack_end, sp_bytes)).is_zero();
+                            if !is_zero {
+                                let new_gas = gas_rem - 19;
+                                if new_gas >= 0 {
+                                    dispatch_next!(
+                                        vm,
+                                        code_ptr,
+                                        ip.add(4),
+                                        new_gas,
+                                        sp_bytes,
+                                        stack_end,
+                                        table
+                                    )
+                                }
+                                bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                            }
+                            let dest = *ip.add(2) as usize;
+                            if is_valid_jumpdest_cached!(vm, dest) {
+                                jump_valid_dest!(
+                                    CANCEL_MODE,
+                                    vm,
+                                    code_ptr,
+                                    ip,
+                                    dest,
+                                    gas_rem,
+                                    19,
+                                    sp_bytes,
+                                    sp_bytes,
+                                    stack_end,
+                                    table
+                                )
+                            }
+                        }
                     }
                 }
                 let val = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
-                *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = val;
+                (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                    .write(val);
                 let next_handler = *table.add(usize::from(next_op));
                 become (next_handler.0)(
                     vm,
@@ -2736,7 +3695,8 @@ extern "rust-preserve-none" fn op_dup<const DEPTH: usize, const CANCEL_MODE: u8>
                 if next_op == 0x90 {
                     let top = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
                     let second = *slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>();
-                    *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = top;
+                    (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                        .write(top);
                     *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>() = second;
                     dispatch_next!(
                         vm,
@@ -2749,7 +3709,8 @@ extern "rust-preserve-none" fn op_dup<const DEPTH: usize, const CANCEL_MODE: u8>
                     )
                 }
                 let val = *slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>();
-                *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = val;
+                (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                    .write(val);
                 let next_handler = *table.add(usize::from(next_op));
                 become (next_handler.0)(
                     vm,
@@ -2762,7 +3723,7 @@ extern "rust-preserve-none" fn op_dup<const DEPTH: usize, const CANCEL_MODE: u8>
                 )
             }
             let val = *slot_ptr(stack_end, sp_bytes + depth_bytes).cast::<AlignedWord>();
-            *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = val;
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>()).write(val);
             dispatch_next!(vm, code_ptr, ip, gas_rem - 3, new_sp, stack_end, table)
         }
     } else {
@@ -2793,9 +3754,7 @@ extern "rust-preserve-none" fn op_swap1<const CANCEL_MODE: u8>(
                             && dest_u256.0[0] <= u64::from(u32::MAX)
                         {
                             let dest = dest_u256.0[0] as usize;
-                            if (*addr_of!((*vm).current_call_frame.bytecode))
-                                .is_valid_jumpdest(dest)
-                            {
+                            if is_valid_jumpdest_cached!(vm, dest) {
                                 jump_valid_dest!(
                                     CANCEL_MODE,
                                     vm,
@@ -2832,7 +3791,7 @@ extern "rust-preserve-none" fn op_swap1<const CANCEL_MODE: u8>(
                         && dest_u256.0[0] <= u64::from(u32::MAX)
                     {
                         let dest = dest_u256.0[0] as usize;
-                        if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(dest) {
+                        if is_valid_jumpdest_cached!(vm, dest) {
                             jump_valid_dest!(
                                 CANCEL_MODE,
                                 vm,
@@ -2861,8 +3820,9 @@ extern "rust-preserve-none" fn op_swap1<const CANCEL_MODE: u8>(
                         slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>()
                     );
                     let new_sp = sp_bytes - WORD_BYTES;
-                    store_u64(
-                        &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+                    store_u64_uninit(
+                        &mut *slot_ptr(stack_end, new_sp)
+                            .cast::<core::mem::MaybeUninit<AlignedWord>>(),
                         u64::from(*ip.add(1)),
                     );
                     dispatch_next!(
@@ -2992,14 +3952,15 @@ extern "rust-preserve-none" fn op_swap<const DEPTH: usize>(
 
 #[inline(never)]
 unsafe fn keccak_native_in_bounds(ptr: *const u8, len: usize) -> U256 {
-    let digest = if len == 64 {
-        let input = unsafe { &*ptr.cast::<[u8; 64]>() };
-        crate::hash_memo::keccak64(input, |b| ethrex_crypto::keccak::keccak_hash(b)).0
-    } else {
-        let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
-        ethrex_crypto::keccak::keccak_hash(slice)
-    };
-    u256_from_big_endian_const(digest)
+    unsafe {
+        if len == 64 {
+            let input = &*ptr.cast::<[u8; 64]>();
+            crate::hash_memo::keccak64(input, |b| ethrex_crypto::keccak::keccak_hash(b)).0
+        } else {
+            let slice = core::slice::from_raw_parts(ptr, len);
+            u256_from_big_endian_const(ethrex_crypto::keccak::keccak_hash(slice))
+        }
+    }
 }
 
 extern "rust-preserve-none" fn op_keccak256(
@@ -3137,7 +4098,7 @@ unsafe fn sload_warm_lookup(vm: *mut VM<'_>, gas_rem: i64, slot_u256: U256) -> O
             (*slot_ptr).flags |= SLOT_FLAG_READ_RECORDED;
         }
 
-        (*addr_of_mut!((*vm).tco_cache)).set_last_slot(slot_u256, slot_ptr);
+        (*addr_of_mut!((*vm).tco_cache)).insert_slot(slot_u256, val, slot_ptr);
 
         Some((val, cost))
     }
@@ -3156,12 +4117,8 @@ extern "rust-preserve-none" fn op_sload(
     if gas_rem >= COST && sp_bytes < 0 {
         unsafe {
             let top = &mut *slot_ptr(stack_end, sp_bytes);
-            let slot_u256 = *top;
-            let last_ptr = *addr_of!((*vm).tco_cache.last_slot_ptr);
-            // SAFETY: Non-null `last_slot_ptr` guarantees the `SlotEntry` was warmed, recorded,
-            // and populated in this uninterrupted TCO chain and remains live & unaliased.
-            if !last_ptr.is_null() && slot_u256 == *addr_of!((*vm).tco_cache.last_slot_u256) {
-                *top = (*last_ptr).current;
+            if let Some(val) = (*addr_of!((*vm).tco_cache)).lookup_slot_value(*top) {
+                *top = val;
                 dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
             }
             become op_sload_warm_miss(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
@@ -3203,14 +4160,13 @@ unsafe fn sstore_warm_pre_amsterdam(
         let db_ptr = *addr_of!((*vm).tco_cache.db_ptr);
         let tx_epoch = *addr_of!((*vm).tco_cache.tx_epoch);
 
-        let last_ptr = *addr_of!((*vm).tco_cache.last_slot_ptr);
-        let hit_cache =
-            !last_ptr.is_null() && slot_u256 == *addr_of!((*vm).tco_cache.last_slot_u256);
+        let matched_last_ptr = (*addr_of!((*vm).tco_cache)).match_last_slot(slot_u256);
+        let hit_cache = matched_last_ptr.is_some();
 
-        // SAFETY: By `TcoSlotCache`'s coupled slot-cache invariant, a non-null `last_slot_ptr`
+        // SAFETY: By `TcoSlotCache`'s coupled slot-cache invariant, a `Some(last_ptr)` match
         // guarantees `cached_to_account` is non-null and points to the matching live `LevmAccount`
-        // for `(to, slot_u256)`, and `*last_slot_ptr` is already warm & recorded for `tx_epoch`.
-        let (acc_ptr, slot_ptr, key_opt, is_warm_entry) = if hit_cache {
+        // for `(to, slot_u256)`, and `*last_ptr` is already warm & recorded for `tx_epoch`.
+        let (acc_ptr, slot_ptr, key_opt, is_warm_entry) = if let Some(last_ptr) = matched_last_ptr {
             (
                 *addr_of!((*vm).tco_cache.cached_to_account),
                 last_ptr,
@@ -3361,7 +4317,6 @@ unsafe fn sstore_warm_pre_amsterdam(
             if let Some(recorder) = (*addr_of_mut!((*db_ptr).bal_recorder)).as_mut() {
                 recorder.record_storage_read(to, slot_u256);
             }
-            (*addr_of_mut!((*vm).tco_cache)).set_last_slot(slot_u256, slot_ptr);
         }
 
         if value != current_value {
@@ -3429,6 +4384,12 @@ unsafe fn sstore_warm_pre_amsterdam(
             (*slot_ptr).current = value;
         }
 
+        if hit_cache {
+            (*addr_of_mut!((*vm).tco_cache)).update_last_slot_value(value);
+        } else {
+            (*addr_of_mut!((*vm).tco_cache)).insert_slot(slot_u256, value, slot_ptr);
+        }
+
         gas_rem - cost
     }
 }
@@ -3467,14 +4428,23 @@ extern "rust-preserve-none" fn op_sstore(
     bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
 }
 
+#[cold]
 #[inline(never)]
-unsafe fn tload_lookup_nonempty(vm: *mut VM<'_>, key: U256) -> U256 {
+extern "rust-preserve-none" fn op_tload_lookup(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    stack_end: *mut U256,
+    table: *const TcoHandler,
+) -> TcoExit {
+    const COST: i64 = gas_cost::TLOAD as i64;
     unsafe {
+        let top = &mut *slot_ptr(stack_end, sp_bytes);
         let to = *addr_of!((*vm).current_call_frame.to);
-        (*addr_of!((*vm).substate.transient_storage))
-            .get(&(to, key))
-            .copied()
-            .unwrap_or_default()
+        *top = (*addr_of!((*vm).substate.transient_storage)).get_overflow(&to, top);
+        dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
     }
 }
 
@@ -3490,8 +4460,29 @@ extern "rust-preserve-none" fn op_tload(
     const COST: i64 = gas_cost::TLOAD as i64;
     if gas_rem >= COST && sp_bytes < 0 {
         unsafe {
-            if (*addr_of!((*vm).substate.transient_storage)).is_empty() {
-                store_u64(&mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>(), 0);
+            let ts = addr_of!((*vm).substate.transient_storage);
+            let inline_len = (*ts).inline_len;
+            let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+            if inline_len == 0 {
+                store_u64(top, 0);
+                dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
+            }
+            if usize::from(inline_len) <= crate::environment::TRANSIENT_INLINE_CAP {
+                let to = *addr_of!((*vm).current_call_frame.to);
+                let key = top.0;
+                let n = usize::from(inline_len);
+                let entries =
+                    addr_of!((*ts).inline).cast::<crate::environment::TransientInlineEntry>();
+                let mut i = 0;
+                while i < n {
+                    let entry = &*entries.add(i);
+                    if entry.key == key && entry.address == to {
+                        top.0 = entry.value;
+                        dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
+                    }
+                    i += 1;
+                }
+                store_u64(top, 0);
                 dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
             }
             become op_tload_lookup(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
@@ -3500,8 +4491,9 @@ extern "rust-preserve-none" fn op_tload(
     bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
 }
 
+#[cold]
 #[inline(never)]
-extern "rust-preserve-none" fn op_tload_lookup(
+extern "rust-preserve-none" fn op_tstore_slow(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
     ip: *const u8,
@@ -3510,21 +4502,23 @@ extern "rust-preserve-none" fn op_tload_lookup(
     stack_end: *mut U256,
     table: *const TcoHandler,
 ) -> TcoExit {
-    const COST: i64 = gas_cost::TLOAD as i64;
+    const COST: i64 = gas_cost::TSTORE as i64;
     unsafe {
-        let top = &mut *slot_ptr(stack_end, sp_bytes);
-        *top = tload_lookup_nonempty(vm, *top);
-        dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
-    }
-}
-
-#[inline(never)]
-unsafe fn tstore_write(vm: *mut VM<'_>, key: U256, value: U256) {
-    unsafe {
-        // SAFETY: Clear cached substate access pointer before taking `&mut substate`.
-        (*addr_of_mut!((*vm).tco_cache)).clear_last_slot();
         let to = *addr_of!((*vm).current_call_frame.to);
+        let key = *slot_ptr(stack_end, sp_bytes);
+        let value = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
+        // `TSTORE` never touches `db.current_accounts_state` or `accessed_storage_slots`, so
+        // `tco_cache` pointers remain valid.
         (*addr_of_mut!((*vm).substate)).set_transient(&to, &key, value);
+        dispatch_next!(
+            vm,
+            code_ptr,
+            ip,
+            gas_rem - COST,
+            sp_bytes + 2 * WORD_BYTES,
+            stack_end,
+            table
+        )
     }
 }
 
@@ -3541,18 +4535,191 @@ extern "rust-preserve-none" fn op_tstore(
     if gas_rem >= COST && sp_bytes < -WORD_BYTES {
         unsafe {
             if !*addr_of!((*vm).current_call_frame.is_static) {
+                let to = *addr_of!((*vm).current_call_frame.to);
                 let key = *slot_ptr(stack_end, sp_bytes);
                 let value = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
-                tstore_write(vm, key, value);
-                dispatch_next!(
-                    vm,
-                    code_ptr,
-                    ip,
-                    gas_rem - COST,
-                    sp_bytes + 2 * WORD_BYTES,
-                    stack_end,
-                    table
-                )
+                let sub = addr_of_mut!((*vm).substate);
+                let ts = addr_of_mut!((*sub).transient_storage);
+                let inline_len = (*ts).inline_len;
+                if usize::from(inline_len) <= crate::environment::TRANSIENT_INLINE_CAP {
+                    let n = usize::from(inline_len);
+                    let entries = addr_of_mut!((*ts).inline)
+                        .cast::<crate::environment::TransientInlineEntry>();
+                    let has_cp = !(*addr_of!((*sub).checkpoints)).is_empty();
+                    let epoch = *addr_of!((*sub).transient_journal_epoch);
+                    let mut i = 0;
+                    while i < n {
+                        let entry = &mut *entries.add(i);
+                        if entry.key == key && entry.address == to {
+                            if entry.value == value {
+                                dispatch_next!(
+                                    vm,
+                                    code_ptr,
+                                    ip,
+                                    gas_rem - COST,
+                                    sp_bytes + 2 * WORD_BYTES,
+                                    stack_end,
+                                    table
+                                )
+                            }
+                            if !has_cp || (epoch != u32::MAX && entry.journal_epoch == epoch) {
+                                entry.value = value;
+                                *addr_of_mut!((*sub).clean_in_pool) = false;
+                                dispatch_next!(
+                                    vm,
+                                    code_ptr,
+                                    ip,
+                                    gas_rem - COST,
+                                    sp_bytes + 2 * WORD_BYTES,
+                                    stack_end,
+                                    table
+                                )
+                            }
+                            become op_tstore_slow(
+                                vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table,
+                            )
+                        }
+                        i += 1;
+                    }
+                    if value.is_zero() {
+                        dispatch_next!(
+                            vm,
+                            code_ptr,
+                            ip,
+                            gas_rem - COST,
+                            sp_bytes + 2 * WORD_BYTES,
+                            stack_end,
+                            table
+                        )
+                    }
+                    if !has_cp && n < crate::environment::TRANSIENT_INLINE_CAP {
+                        *entries.add(n) = crate::environment::TransientInlineEntry {
+                            address: to,
+                            key,
+                            value,
+                            journal_epoch: 0,
+                        };
+                        (*ts).inline_len = inline_len + 1;
+                        *addr_of_mut!((*sub).clean_in_pool) = false;
+                        dispatch_next!(
+                            vm,
+                            code_ptr,
+                            ip,
+                            gas_rem - COST,
+                            sp_bytes + 2 * WORD_BYTES,
+                            stack_end,
+                            table
+                        )
+                    }
+                }
+                become op_tstore_slow(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+            }
+        }
+    }
+    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+}
+
+#[inline(never)]
+unsafe fn push_log_in_bounds(
+    vm: *mut VM<'_>,
+    topics: &[H256],
+    data_ptr: *const u8,
+    data_len: usize,
+) {
+    unsafe {
+        let data = if data_len == 0 {
+            Bytes::new()
+        } else {
+            Bytes::copy_from_slice(core::slice::from_raw_parts(data_ptr, data_len))
+        };
+        let log = Log {
+            address: *addr_of!((*vm).current_call_frame.to),
+            topics: topics.to_vec(),
+            data,
+        };
+        (*addr_of_mut!((*vm).substate)).add_log(log);
+    }
+}
+
+extern "rust-preserve-none" fn op_log<const N: usize>(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    stack_end: *mut U256,
+    table: *const TcoHandler,
+) -> TcoExit {
+    const { assert!(N <= 4) };
+    let pop_bytes = ((2 + N) as isize) * WORD_BYTES;
+    if sp_bytes <= -pop_bytes {
+        unsafe {
+            if !*addr_of!((*vm).current_call_frame.is_static) && !*addr_of!((*vm).tracer.active) {
+                let offset_u256 = *slot_ptr(stack_end, sp_bytes);
+                let len_u256 = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
+                let base_cost =
+                    (gas_cost::LOGN_STATIC + (N as u64) * gas_cost::LOGN_DYNAMIC_BASE) as i64;
+                if len_u256.is_zero() {
+                    if gas_rem >= base_cost {
+                        let mut topics = [H256::zero(); N];
+                        for (i, topic) in topics.iter_mut().enumerate() {
+                            *topic = u256_to_h256(*slot_ptr(
+                                stack_end,
+                                sp_bytes + ((2 + i) as isize) * WORD_BYTES,
+                            ));
+                        }
+                        push_log_in_bounds(vm, &topics, core::ptr::null(), 0);
+                        dispatch_next!(
+                            vm,
+                            code_ptr,
+                            ip,
+                            gas_rem - base_cost,
+                            sp_bytes + pop_bytes,
+                            stack_end,
+                            table
+                        )
+                    }
+                    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                }
+                let off = offset_u256.0[0];
+                let len = len_u256.0[0];
+                if ((off >> 32) | offset_u256.0[1] | offset_u256.0[2] | offset_u256.0[3]) == 0
+                    && ((len >> 32) | len_u256.0[1] | len_u256.0[2] | len_u256.0[3]) == 0
+                {
+                    let mem = &*addr_of!((*vm).current_call_frame.memory);
+                    let off_usize = off as usize;
+                    let len_usize = len as usize;
+                    if off_usize
+                        .checked_add(len_usize)
+                        .is_some_and(|end| end <= mem.len())
+                    {
+                        let cost = base_cost + (len * gas_cost::LOGN_DYNAMIC_BYTE_BASE) as i64;
+                        if gas_rem >= cost {
+                            let mut topics = [H256::zero(); N];
+                            for (i, topic) in topics.iter_mut().enumerate() {
+                                *topic = u256_to_h256(*slot_ptr(
+                                    stack_end,
+                                    sp_bytes + ((2 + i) as isize) * WORD_BYTES,
+                                ));
+                            }
+                            push_log_in_bounds(
+                                vm,
+                                &topics,
+                                mem.cached_base.add(off_usize),
+                                len_usize,
+                            );
+                            dispatch_next!(
+                                vm,
+                                code_ptr,
+                                ip,
+                                gas_rem - cost,
+                                sp_bytes + pop_bytes,
+                                stack_end,
+                                table
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -3626,9 +4793,10 @@ const fn build_table<const FORK_TIER: u8, const CANCEL_MODE: u8>() -> [TcoHandle
     t[0x07] = TcoHandler(op_smod);
     t[0x08] = TcoHandler(op_addmod);
     t[0x09] = TcoHandler(op_mulmod);
+    t[0x0A] = TcoHandler(op_exp);
     t[0x0B] = TcoHandler(op_signextend);
-    t[0x10] = TcoHandler(op_lt);
-    t[0x11] = TcoHandler(op_gt);
+    t[0x10] = TcoHandler(op_lt::<CANCEL_MODE>);
+    t[0x11] = TcoHandler(op_gt::<CANCEL_MODE>);
     t[0x12] = TcoHandler(op_slt);
     t[0x13] = TcoHandler(op_sgt);
     t[0x14] = TcoHandler(op_eq::<CANCEL_MODE>);
@@ -3647,6 +4815,7 @@ const fn build_table<const FORK_TIER: u8, const CANCEL_MODE: u8>() -> [TcoHandle
     t[0x20] = TcoHandler(op_keccak256);
 
     t[0x30] = TcoHandler(op_address);
+    t[0x31] = TcoHandler(op_warm_account_query::<QUERY_BALANCE>);
     t[0x32] = TcoHandler(op_origin);
     t[0x33] = TcoHandler(op_caller);
     t[0x34] = TcoHandler(op_callvalue);
@@ -3656,8 +4825,10 @@ const fn build_table<const FORK_TIER: u8, const CANCEL_MODE: u8>() -> [TcoHandle
     t[0x38] = TcoHandler(op_codesize);
     t[0x39] = TcoHandler(op_codecopy);
     t[0x3A] = TcoHandler(op_gasprice);
+    t[0x3B] = TcoHandler(op_warm_account_query::<QUERY_EXTCODESIZE>);
     t[0x3D] = TcoHandler(op_returndatasize);
     t[0x3E] = TcoHandler(op_returndatacopy);
+    t[0x3F] = TcoHandler(op_warm_account_query::<QUERY_EXTCODEHASH>);
 
     t[0x41] = TcoHandler(op_coinbase);
     t[0x42] = TcoHandler(op_timestamp);
@@ -3665,6 +4836,7 @@ const fn build_table<const FORK_TIER: u8, const CANCEL_MODE: u8>() -> [TcoHandle
     t[0x44] = TcoHandler(op_prevrandao);
     t[0x45] = TcoHandler(op_gaslimit);
     t[0x46] = TcoHandler(op_chainid);
+    t[0x47] = TcoHandler(op_selfbalance);
     t[0x48] = TcoHandler(op_basefee);
     if FORK_TIER >= FORK_CANCUN {
         t[0x4A] = TcoHandler(op_blobbasefee);
@@ -3756,6 +4928,12 @@ const fn build_table<const FORK_TIER: u8, const CANCEL_MODE: u8>() -> [TcoHandle
     t[0x9E] = TcoHandler(op_swap::<15>);
     t[0x9F] = TcoHandler(op_swap::<16>);
 
+    t[0xA0] = TcoHandler(op_log::<0>);
+    t[0xA1] = TcoHandler(op_log::<1>);
+    t[0xA2] = TcoHandler(op_log::<2>);
+    t[0xA3] = TcoHandler(op_log::<3>);
+    t[0xA4] = TcoHandler(op_log::<4>);
+
     t[0xF3] = TcoHandler(op_exit_mem::<false>);
     t[0xFD] = TcoHandler(op_exit_mem::<true>);
 
@@ -3815,15 +4993,32 @@ impl VM<'_> {
         self.tco_cache.clear_pointers();
 
         loop {
-            // Reacquire direct memory base pointer and root DB pointer before entering TCO
-            // (a child call or slow op may have reallocated the shared backing Vec<u8> or
-            // rehashed DB maps). Capture `has_tx_reads` BEFORE creating `db_ptr` so in-chain
-            // env opcodes never touch `VM::db` directly while `db_ptr` is live.
-            self.current_call_frame.memory.refresh_cached_base()?;
+            // Reacquire direct memory base pointer, shared calldata pointer (same provenance),
+            // and root DB pointer before entering TCO (a child call or slow op may have
+            // reallocated the shared backing Vec<u8> or rehashed DB maps). Capture observer
+            // flags BEFORE creating `db_ptr` so in-chain env opcodes never touch `VM::db`
+            // directly while `db_ptr` is live.
+            let (raw_buf_ptr, buf_len) = self
+                .current_call_frame
+                .memory
+                .refresh_cached_base_with_buf_ptr()?;
+            let jumpdests = self.current_call_frame.bytecode.jumpdests();
+            // Clamp cached bitmap length to the logical code length derived from `dispatch_buf`
+            // so even malformed `Code::from_parts_unchecked` bitmaps cannot authorize OOB `code_ptr.add`.
+            let max_jd_bytes = self
+                .current_call_frame
+                .bytecode
+                .dispatch_buf()
+                .len()
+                .saturating_sub(BYTECODE_PADDING)
+                .div_ceil(8);
+            let warm_extcodesize_cost = gas_cost::extcodesize(false, self.env.config.fork)? as i64;
             self.tco_cache.enter_chain(
                 self.db,
+                &jumpdests[..jumpdests.len().min(max_jd_bytes)],
                 self.tx_epoch,
                 gas_cost::cold_storage_access_cost(self.env.config.fork) as i64,
+                warm_extcodesize_cost,
                 self.substate.has_access_list_slots,
             );
 
@@ -3840,6 +5035,13 @@ impl VM<'_> {
             let vm_ptr: *mut VM<'_> = chain_guard.0;
             let exit = unsafe {
                 let frame_ptr = addr_of_mut!((*vm_ptr).current_call_frame);
+                init_calldata_cache(
+                    &mut *addr_of_mut!((*vm_ptr).tco_cache),
+                    &*addr_of!((*frame_ptr).calldata),
+                    &*addr_of!((*frame_ptr).memory),
+                    raw_buf_ptr,
+                    buf_len,
+                );
                 let pc = (*frame_ptr).pc;
                 let sp = (*frame_ptr).stack.offset;
                 let sp_bytes = ((sp as isize) - (STACK_LIMIT as isize)) * WORD_BYTES;
@@ -3848,6 +5050,7 @@ impl VM<'_> {
                 let stack_end = (*addr_of_mut!((*frame_ptr).stack.values))
                     .0
                     .as_mut_ptr()
+                    .cast::<U256>()
                     .add(STACK_LIMIT);
                 let first_op = *code_ptr.add(pc);
                 let first_ip = code_ptr.add(pc.wrapping_add(1));
@@ -9934,6 +11137,2209 @@ mod tests {
                     resumed, canonical,
                     "{name} (callback): resumed ContextResult (incl. gas_used) must match canonical"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn sp_in_range_matches_bounds_at_all_depths_and_extremes() {
+        for (min_depth, max_grow) in (0usize..=15).map(|d| (d + 1, 1usize)).chain([
+            (1, 2),
+            (1, 3),
+            (2, 1),
+            (0, 0),
+            (1, 0),
+            (0, 1),
+        ]) {
+            let lo = -(((STACK_LIMIT - max_grow) as isize) * WORD_BYTES);
+            let hi = -((min_depth as isize) * WORD_BYTES);
+            // Every valid stack depth `0..=1024`.
+            for depth in 0usize..=STACK_LIMIT {
+                let sp_bytes = -((depth as isize) * WORD_BYTES);
+                let expected = depth >= min_depth && depth <= STACK_LIMIT - max_grow;
+                assert_eq!(
+                    sp_in_range(sp_bytes, min_depth, max_grow),
+                    expected,
+                    "min_depth={min_depth} max_grow={max_grow} depth={depth}"
+                );
+            }
+            // Extreme / unaligned / boundary `isize` values.
+            for sp_bytes in [
+                isize::MIN,
+                isize::MIN + 1,
+                -STACK_BYTES - WORD_BYTES,
+                -STACK_BYTES - 1,
+                lo - 1,
+                lo,
+                lo + 1,
+                hi - 1,
+                hi,
+                hi + 1,
+                1,
+                WORD_BYTES,
+                isize::MAX - STACK_BYTES,
+                isize::MAX - STACK_BYTES + 1,
+                isize::MAX - 1,
+                isize::MAX,
+            ] {
+                let expected = sp_bytes >= lo && sp_bytes <= hi;
+                assert_eq!(
+                    sp_in_range(sp_bytes, min_depth, max_grow),
+                    expected,
+                    "min_depth={min_depth} max_grow={max_grow} sp_bytes={sp_bytes}"
+                );
+            }
+        }
+
+        // Execute real `DUP1..DUP16` at exact underflow/valid/overflow stack depths.
+        let target = Address::from_low_u64_be(0x7101);
+        for depth_op in 0usize..=15 {
+            let dup_opcode = 0x80u8 + (depth_op as u8);
+            let mut test_depths = vec![0usize, 1, depth_op, depth_op + 1, 1023, 1024];
+            if depth_op > 0 {
+                test_depths.push(depth_op - 1);
+            }
+            test_depths.sort_unstable();
+            test_depths.dedup();
+            for stack_depth in test_depths {
+                let mut bc = Vec::with_capacity(stack_depth * 2 + 10);
+                for i in 0..stack_depth {
+                    if i < 16 {
+                        bc.extend_from_slice(&[0x60, (i + 1) as u8]);
+                    } else {
+                        bc.push(0x5F);
+                    }
+                }
+                bc.push(dup_opcode);
+                // Store top of stack and return if stack didn't fault.
+                bc.extend_from_slice(&[0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3]);
+                run_both_dispatchers(&[(target, bc)], target, Fork::Osaka, 200_000, &[]);
+            }
+        }
+    }
+
+    #[test]
+    fn tco_push1_to_push32_exact_and_truncated_eof_match_canonical() {
+        let target = Address::from_low_u64_be(0x7102);
+        for n in 1usize..=32 {
+            let op = 0x5Fu8 + (n as u8);
+            // 1. Full immediate with distinct bytes -> return exact 32-byte value.
+            let mut full_bc = Vec::with_capacity(1 + n + 8);
+            full_bc.push(op);
+            for i in 0..n {
+                full_bc.push(0xA0u8.wrapping_add((i as u8).wrapping_mul(7).wrapping_add(1)));
+            }
+            full_bc.extend_from_slice(&[0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3]);
+            let (report, _) =
+                run_both_dispatchers(&[(target, full_bc)], target, Fork::Osaka, 100_000, &[]);
+            assert!(report.is_success(), "PUSH{n} full must succeed");
+            assert_eq!(report.output.len(), 32);
+
+            // 2. Truncated PUSHn at exact EOF (0, 1, n/2, n-1 bytes present).
+            let mut trunc_lens = vec![0usize, n - 1];
+            if n > 1 {
+                trunc_lens.push(1);
+            }
+            if n > 2 {
+                trunc_lens.push(n / 2);
+            }
+            trunc_lens.sort_unstable();
+            trunc_lens.dedup();
+            for present in trunc_lens {
+                let mut trunc_bc = Vec::with_capacity(1 + present);
+                trunc_bc.push(op);
+                for i in 0..present {
+                    trunc_bc.push(0x11u8.wrapping_add((i as u8).wrapping_mul(13)));
+                }
+                // Verify both execution report AND exact top-of-stack U256 vs canonical.
+                let sender = Address::from_low_u64_be(0x1001);
+                let code = Code::from_bytecode_unchecked(
+                    Bytes::copy_from_slice(&trunc_bc),
+                    H256(ethrex_crypto::keccak::keccak_hash(&trunc_bc)),
+                );
+                let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                    chain_id: 1,
+                    nonce: 0,
+                    max_priority_fee_per_gas: 0,
+                    max_fee_per_gas: 1,
+                    gas_limit: 100_000,
+                    to: TxKind::Call(target),
+                    ..Default::default()
+                });
+                let make_env = || {
+                    let mut env = Environment {
+                        origin: sender,
+                        gas_limit: 100_000,
+                        block_gas_limit: 30_000_000,
+                        ..Default::default()
+                    };
+                    env.config.fork = Fork::Osaka;
+                    env
+                };
+                let mut db_tco = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                    sender,
+                    contracts: vec![(target, code.clone())],
+                }));
+                let mut vm_tco = VM::new(
+                    make_env(),
+                    &mut db_tco,
+                    &tx,
+                    crate::tracing::LevmCallTracer::disabled(),
+                    VMType::L1,
+                    ethrex_crypto::native_crypto(),
+                    None,
+                )
+                .unwrap();
+                vm_tco.prepare_execution().unwrap();
+                let res_tco = vm_tco.run_dispatch_tco().unwrap();
+
+                let mut db_ref = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                    sender,
+                    contracts: vec![(target, code)],
+                }));
+                let mut vm_ref = VM::new(
+                    make_env(),
+                    &mut db_ref,
+                    &tx,
+                    crate::tracing::LevmCallTracer::disabled(),
+                    VMType::L1,
+                    ethrex_crypto::native_crypto(),
+                    None,
+                )
+                .unwrap();
+                vm_ref.opcode_tracer.active = true;
+                vm_ref.opcode_tracer.cfg.disable_storage = true;
+                vm_ref.prepare_execution().unwrap();
+                let res_ref = vm_ref.run_execution().unwrap();
+
+                assert_eq!(res_tco, res_ref, "truncated PUSH{n} present={present} res");
+                assert_eq!(
+                    vm_tco.current_call_frame.stack, vm_ref.current_call_frame.stack,
+                    "truncated PUSH{n} present={present} stack"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tco_phase2_superinstructions_exhaustive_edges_and_cancel() {
+        use crate::vm::AtomicCancel;
+        use std::sync::atomic::AtomicBool;
+
+        let sender = Address::from_low_u64_be(0x1001);
+        let target = Address::from_low_u64_be(0x7103);
+        let callee_addr = Address::from_low_u64_be(0x7104);
+        let jumpless_addr = Address::from_low_u64_be(0x7105);
+
+        // 1. Non-commutative `PUSH1 + {SUB, LT, GT, EQ, AND, SHL, SHR}` across full 256-bit edges.
+        let top_vals = [
+            U256::zero(),
+            U256::one(),
+            U256::from(5u64),
+            U256::from(255u64),
+            U256::from(256u64),
+            U256([u64::MAX, 0, 0, 0]),
+            U256([0, 1, 0, 0]),
+            U256([5, 0, 0, 1u64 << 63]),
+            U256::MAX,
+        ];
+        let imms = [0u8, 1, 5, 63, 64, 128, 224, 255];
+        for op in [0x03u8, 0x10, 0x11, 0x14, 0x16, 0x1B, 0x1C] {
+            for &val in &top_vals {
+                let val_be = val.to_big_endian();
+                for &imm in &imms {
+                    let mut bc = Vec::with_capacity(50);
+                    bc.push(0x7F);
+                    bc.extend_from_slice(&val_be);
+                    bc.extend_from_slice(&[
+                        0x5A, 0x50, // GAS; POP before
+                        0x60, imm, op, // PUSH1 imm; OP
+                        0x5A, 0x01, // GAS; ADD after (verifies exact gas)
+                        0x5F, 0x52, // PUSH0; MSTORE
+                        0x60, 0x20, 0x5F, 0xF3, // RETURN(0, 32)
+                    ]);
+                    run_both_dispatchers(&[(target, bc)], target, Fork::Osaka, 100_000, &[]);
+                }
+            }
+            // Stack depth 0 (underflow) and 1024 (PUSH1 overflow) + tight gas sweep.
+            let underflow_bc = vec![0x60, 0x07, op, 0x00];
+            for gas in 21_000..=21_015 {
+                run_both_dispatchers(
+                    &[(target, underflow_bc.clone())],
+                    target,
+                    Fork::Osaka,
+                    gas,
+                    &[],
+                );
+            }
+            let mut full_bc = vec![0x5F; STACK_LIMIT];
+            full_bc.extend_from_slice(&[0x60, 0x07, op, 0x00]);
+            run_both_dispatchers(&[(target, full_bc)], target, Fork::Osaka, 100_000, &[]);
+        }
+
+        // 2. All `PUSH0` superinstructions (PUSH0+PUSH0, PUSH0+PUSH0+REVERT, PUSH0+DUP1,
+        //    PUSH0+MLOAD, PUSH0+MSTORE, PUSH0+CALLDATALOAD (+PUSH1 0xE0+SHR), PUSH0+REVERT)
+        //    plus tight gas walks & stack boundary depths.
+        let push0_cases: &[Vec<u8>] = &[
+            // PUSH0; PUSH0; PUSH0; PUSH0; POP; POP; POP; PUSH0; MSTORE; RETURN(0,32)
+            vec![
+                0x5F, 0x5F, 0x5F, 0x5F, 0x50, 0x50, 0x50, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3,
+            ],
+            // PUSH0; PUSH0; REVERT
+            vec![0x5F, 0x5F, 0xFD],
+            // PUSH0; DUP1; REVERT
+            vec![0x5F, 0x80, 0xFD],
+            // PUSH0; DUP1; POP; PUSH0; MSTORE; PUSH0; MLOAD; PUSH0; MSTORE; RETURN(0,32)
+            vec![
+                0x5F, 0x80, 0x50, 0x5F, 0x52, 0x5F, 0x51, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3,
+            ],
+            // Cold PUSH0+MLOAD then warm PUSH0+MSTORE then warm PUSH0+MLOAD
+            vec![
+                0x5F, 0x51, 0x60, 0x42, 0x01, 0x5F, 0x52, 0x5F, 0x51, 0x5F, 0x52, 0x60, 0x20, 0x5F,
+                0xF3,
+            ],
+            // PUSH0; REVERT with non-zero size (falls back to op_exit_mem)
+            vec![0x60, 0x20, 0x5F, 0xFD],
+            // PUSH0; REVERT with zero size
+            vec![0x60, 0x00, 0x5F, 0xFD],
+            // PUSH0; CALLDATALOAD; PUSH1 0xE0; SHR; PUSH0; MSTORE; RETURN(0,32)
+            vec![
+                0x5F, 0x35, 0x60, 0xE0, 0x1C, 0x5A, 0x01, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3,
+            ],
+            // PUSH0; CALLDATALOAD; PUSH0; MSTORE; RETURN(0,32)
+            vec![0x5F, 0x35, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3],
+        ];
+        let calldata_samples: &[&[u8]] = &[
+            &[],
+            &[0xAA],
+            &[0xAA, 0xBB],
+            &[0xAA, 0xBB, 0xCC],
+            &[0xDE, 0xAD, 0xBE, 0xEF],
+            &[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02],
+            &[0x11; 31],
+            &[0x22; 32],
+            &[0x33; 64],
+        ];
+        let calldata_floor_gas = |cd: &[u8]| -> u64 {
+            let mut cost = 21_000u64;
+            for &b in cd {
+                cost += if b == 0 { 10 } else { 40 };
+            }
+            cost
+        };
+        for bc in push0_cases {
+            for &cd in &[
+                calldata_samples[0],
+                calldata_samples[3],
+                calldata_samples[4],
+                calldata_samples[7],
+            ] {
+                let base_gas = calldata_floor_gas(cd);
+                for extra in 0u64..=35 {
+                    run_both_dispatchers(
+                        &[(target, bc.clone())],
+                        target,
+                        Fork::Osaka,
+                        base_gas + extra,
+                        cd,
+                    );
+                }
+            }
+        }
+        // Stack depth 1022 / 1023 / 1024 on PUSH0 fusions (verifying exact overflow boundaries).
+        for depth in [1022usize, 1023, 1024] {
+            for suffix in [
+                vec![0x5F, 0x5F, 0xFD],
+                vec![0x5F, 0x5F, 0x00],
+                vec![0x5F, 0x80, 0x00],
+                vec![0x5F, 0x35, 0x60, 0xE0, 0x1C, 0x00],
+                vec![0x5F, 0x52, 0x00],
+                vec![0x5F, 0x51, 0x00],
+                vec![0x5F, 0xFD],
+            ] {
+                let mut bc = vec![0x5F; depth];
+                bc.extend_from_slice(&suffix);
+                run_both_dispatchers(
+                    &[(target, bc)],
+                    target,
+                    Fork::Osaka,
+                    100_000,
+                    &[0xDE, 0xAD, 0xBE, 0xEF],
+                );
+            }
+        }
+
+        // 3. `CALLDATALOAD + PUSH1 0xE0 + SHR` across all calldata lengths, offsets (incl. MAX),
+        //    stack depths 1023/1024, AND `CallData::CallerMemory` via nested STATICCALL.
+        for &cd in calldata_samples {
+            for offset in [0u8, 1, 2, 3, 4, 31, 32, 64] {
+                let bc = vec![
+                    0x60, offset, 0x35, 0x60, 0xE0, 0x1C, 0x5A, 0x01, 0x5F, 0x52, 0x60, 0x20, 0x5F,
+                    0xF3,
+                ];
+                run_both_dispatchers(&[(target, bc)], target, Fork::Osaka, 100_000, cd);
+            }
+            // Offset = U256::MAX
+            let mut max_off_bc = vec![0x7F];
+            max_off_bc.extend_from_slice(&[0xFF; 32]);
+            max_off_bc
+                .extend_from_slice(&[0x35, 0x60, 0xE0, 0x1C, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3]);
+            run_both_dispatchers(&[(target, max_off_bc)], target, Fork::Osaka, 100_000, cd);
+        }
+        // CALLDATALOAD + PUSH1 0xE0 + SHR at stack depth 1023 (succeeds) and 1024 (PUSH1 overflows).
+        for depth in [1023usize, 1024] {
+            let mut bc = vec![0x5F; depth];
+            bc.extend_from_slice(&[0x35, 0x60, 0xE0, 0x1C, 0x00]);
+            run_both_dispatchers(
+                &[(target, bc)],
+                target,
+                Fork::Osaka,
+                100_000,
+                &[0xCA, 0xFE, 0xBA, 0xBE],
+            );
+        }
+        // Nested STATICCALL testing `CallData::CallerMemory` AND cached `jumpdests_ptr` refresh
+        // across different-length callee + jumpless callee -> caller return + caller jump!
+        let callee_code = vec![
+            0x5F, 0x35, 0x60, 0xE0,
+            0x1C, // PUSH0; CALLDATALOAD; PUSH1 0xE0; SHR (CallerMemory!)
+            0x60, 0x00, 0x35, 0x60, 0xE0, 0x1C, // PUSH1 0; CALLDATALOAD; PUSH1 0xE0; SHR
+            0x14, // 11: EQ -> 1
+            0x60, 0x12, 0x57, // 12..15: PUSH1 18; JUMPI (callee jumpdest bitmap)
+            0x5F, 0x5F, 0xFD, // 15..18: revert
+            0x5B, // 18: JUMPDEST
+            0x60, 0x00, 0x35, 0x60, 0xE0, 0x1C, // load selector again
+            0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3, // RETURN(0, 32)
+        ];
+        // Jumpless callee: 0-length jumpdest bitmap (`empty_jumpdests()`).
+        let jumpless_code = vec![0x60, 0x99, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3];
+        let mut caller_code = vec![
+            0x63, 0xA9, 0x05, 0x9C, 0xBB, // selector 0xa9059cbb
+            0x60, 0xE0, 0x1B, // SHL 224 (top 4 bytes of mem[0..32])
+            0x5F, 0x52, // MSTORE(0, ...)
+            // STATICCALL jumpless_addr (0-length bitmap)
+            0x60, 0x20, 0x60, 0x40, 0x5F, 0x5F, 0x73,
+        ];
+        caller_code.extend_from_slice(jumpless_addr.as_bytes());
+        caller_code.extend_from_slice(&[
+            0x5A, 0xFA, 0x50, // GAS; STATICCALL; POP
+            // STATICCALL callee_addr (with 4-byte CallerMemory calldata!)
+            0x60, 0x20, 0x60, 0x20, 0x60, 0x04, 0x5F, 0x73,
+        ]);
+        caller_code.extend_from_slice(callee_addr.as_bytes());
+        caller_code.extend_from_slice(&[0x5A, 0xFA]); // GAS; STATICCALL -> pushes 1
+        // After returning from both callees, execute a caller JUMPI to prove caller's
+        // `jumpdests_ptr` / `jumpdests_len` was refreshed!
+        let caller_dest = caller_code.len() + 7;
+        caller_code.extend_from_slice(&[
+            0x80,
+            0x15, // DUP1; ISZERO (false -> untaken)
+            0x60,
+            0xFF,
+            0x57, // invalid dest (untaken)
+            0x60,
+            caller_dest as u8,
+            0x57, // taken jump to caller_dest
+            0x5F,
+            0x5F,
+            0xFD,
+        ]);
+        // Fixup `caller_dest` to exact PC of JUMPDEST below.
+        let jd_pc = caller_code.len();
+        let dest_slot = jd_pc - 5;
+        caller_code[dest_slot] = jd_pc as u8;
+        caller_code.extend_from_slice(&[
+            0x5B, // JUMPDEST
+            0x60, 0x20, 0x60, 0x20, 0xF3, // RETURN(0x20, 32)
+        ]);
+        let (nested_rep, _) = run_both_dispatchers(
+            &[
+                (target, caller_code),
+                (callee_addr, callee_code),
+                (jumpless_addr, jumpless_code),
+            ],
+            target,
+            Fork::Osaka,
+            500_000,
+            &[],
+        );
+        assert!(nested_rep.is_success());
+        assert_eq!(
+            U256::from_big_endian(&nested_rep.output),
+            U256::from(0xA905_9CBBu64)
+        );
+
+        // 4. `DUP1+ISZERO+PUSH1/2+JUMPI`, `LT/GT/EQ+ISZERO+PUSH1/2+JUMPI`, `LT/GT+PUSH1/2+JUMPI`:
+        //    taken, untaken, invalid jumpdest, stack boundaries (0, 1, 2, 1022, 1023, 1024),
+        //    tight gas sweep, AND `CANCEL_ATOMIC` + `CANCEL_CALLBACK` cancel & clean resume!
+        struct Phase2CancelCase {
+            name: &'static str,
+            bc: Vec<u8>,
+            expected_pc: usize,
+            expected_prefix_gas: i64,
+            expected_stack_depth: usize,
+            expected_cb_pc: usize,
+            expected_cb_prefix_gas: i64,
+            expected_cb_stack_depth: usize,
+            expected_val: u64,
+        }
+        let phase2_cancel_cases = [
+            Phase2CancelCase {
+                name: "dup1_iszero_push1_jumpi",
+                bc: vec![
+                    0x60,
+                    0x00, // 0..2: PUSH1 0 (3 gas) -> stack [0] (does not fuse with DUP1)
+                    0x80, 0x15, 0x60, 0x08,
+                    0x57, // 2..7: DUP1(3)+ISZERO(3)+PUSH1(3)+JUMPI(10)
+                    0x00, // 7: STOP
+                    0x5B, 0x60, 0x77, 0x01, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3, // 8
+                ],
+                expected_pc: 2,
+                expected_prefix_gas: 3,
+                expected_stack_depth: 1,
+                expected_cb_pc: 6,
+                expected_cb_prefix_gas: 12,
+                expected_cb_stack_depth: 3,
+                expected_val: 0x77,
+            },
+            Phase2CancelCase {
+                name: "dup1_iszero_push2_jumpi",
+                bc: vec![
+                    0x60, 0x00, // 0..2: PUSH1 0 (3 gas)
+                    0x80, 0x15, 0x61, 0x00, 0x09, 0x57, // 2..8: DUP1+ISZERO+PUSH2 9+JUMPI
+                    0x00, // 8
+                    0x5B, 0x60, 0x78, 0x01, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3, // 9
+                ],
+                expected_pc: 2,
+                expected_prefix_gas: 3,
+                expected_stack_depth: 1,
+                expected_cb_pc: 7,
+                expected_cb_prefix_gas: 12,
+                expected_cb_stack_depth: 3,
+                expected_val: 0x78,
+            },
+            Phase2CancelCase {
+                name: "lt_iszero_push2_jumpi",
+                bc: vec![
+                    0x60, 0x04, // 0..2: PUSH1 4 (3)
+                    0x60,
+                    0x09, // 2..4: PUSH1 9 (3) -> top=9, second=4 -> 9<4 is false -> ISZERO=1
+                    0x10, 0x15, 0x61, 0x00, 0x0B,
+                    0x57, // 4..10: LT(3)+ISZERO(3)+PUSH2 11(3)+JUMPI
+                    0x00, // 10
+                    0x5B, 0x60, 0x81, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3, // 11
+                ],
+                expected_pc: 4,
+                expected_prefix_gas: 6,
+                expected_stack_depth: 2,
+                expected_cb_pc: 9,
+                expected_cb_prefix_gas: 15,
+                expected_cb_stack_depth: 2,
+                expected_val: 0x81,
+            },
+            Phase2CancelCase {
+                name: "gt_iszero_push1_jumpi",
+                bc: vec![
+                    0x60, 0x09, // 0..2: PUSH1 9 (3)
+                    0x60,
+                    0x04, // 2..4: PUSH1 4 (3) -> top=4, second=9 -> 4>9 is false -> ISZERO=1
+                    0x11, 0x15, 0x60, 0x0A, 0x57, // 4..9: GT(3)+ISZERO(3)+PUSH1 10(3)+JUMPI
+                    0x00, // 9
+                    0x5B, 0x60, 0x82, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3, // 10
+                ],
+                expected_pc: 4,
+                expected_prefix_gas: 6,
+                expected_stack_depth: 2,
+                expected_cb_pc: 8,
+                expected_cb_prefix_gas: 15,
+                expected_cb_stack_depth: 2,
+                expected_val: 0x82,
+            },
+            Phase2CancelCase {
+                name: "eq_iszero_push2_jumpi",
+                bc: vec![
+                    0x60, 0x03, // 0..2: PUSH1 3 (3)
+                    0x60, 0x05, // 2..4: PUSH1 5 (3) -> 5==3 is false -> ISZERO=1
+                    0x14, 0x15, 0x61, 0x00, 0x0B,
+                    0x57, // 4..10: EQ(3)+ISZERO(3)+PUSH2 11(3)+JUMPI
+                    0x00, // 10
+                    0x5B, 0x60, 0x83, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3, // 11
+                ],
+                expected_pc: 4,
+                expected_prefix_gas: 6,
+                expected_stack_depth: 2,
+                expected_cb_pc: 9,
+                expected_cb_prefix_gas: 15,
+                expected_cb_stack_depth: 2,
+                expected_val: 0x83,
+            },
+            Phase2CancelCase {
+                name: "lt_push1_jumpi",
+                bc: vec![
+                    0x60, 0x09, // 0..2
+                    0x60, 0x04, // 2..4 -> 4<9 is true
+                    0x10, 0x60, 0x09, 0x57, // 4..8: LT+PUSH1 9+JUMPI
+                    0x00, // 8
+                    0x5B, 0x60, 0x84, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3, // 9
+                ],
+                expected_pc: 4,
+                expected_prefix_gas: 6,
+                expected_stack_depth: 2,
+                expected_cb_pc: 7,
+                expected_cb_prefix_gas: 12,
+                expected_cb_stack_depth: 2,
+                expected_val: 0x84,
+            },
+            Phase2CancelCase {
+                name: "gt_push2_jumpi",
+                bc: vec![
+                    0x60, 0x04, // 0..2
+                    0x60, 0x09, // 2..4 -> 9>4 is true
+                    0x11, 0x61, 0x00, 0x0A, 0x57, // 4..9: GT+PUSH2 10+JUMPI
+                    0x00, // 9
+                    0x5B, 0x60, 0x85, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3, // 10
+                ],
+                expected_pc: 4,
+                expected_prefix_gas: 6,
+                expected_stack_depth: 2,
+                expected_cb_pc: 8,
+                expected_cb_prefix_gas: 12,
+                expected_cb_stack_depth: 2,
+                expected_val: 0x85,
+            },
+        ];
+
+        for c in &phase2_cancel_cases {
+            // Tight gas sweep across every single gas unit from 0..=40 exec gas.
+            for extra in 0u64..=40 {
+                run_both_dispatchers(
+                    &[(target, c.bc.clone())],
+                    target,
+                    Fork::Osaka,
+                    21_000 + extra,
+                    &[],
+                );
+            }
+
+            let code = Code::from_bytecode_unchecked(
+                Bytes::copy_from_slice(&c.bc),
+                H256(ethrex_crypto::keccak::keccak_hash(&c.bc)),
+            );
+            let make_tx = || {
+                Transaction::EIP1559Transaction(EIP1559Transaction {
+                    chain_id: 1,
+                    nonce: 0,
+                    max_priority_fee_per_gas: 0,
+                    max_fee_per_gas: 1,
+                    gas_limit: 100_000,
+                    to: TxKind::Call(target),
+                    ..Default::default()
+                })
+            };
+            let make_env = || {
+                let mut env = Environment {
+                    origin: sender,
+                    gas_limit: 100_000,
+                    block_gas_limit: 30_000_000,
+                    ..Default::default()
+                };
+                env.config.fork = Fork::Osaka;
+                env
+            };
+
+            let canonical = {
+                let mut db_ref = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                    sender,
+                    contracts: vec![(target, code.clone())],
+                }));
+                let tx = make_tx();
+                let mut vm_ref = VM::new(
+                    make_env(),
+                    &mut db_ref,
+                    &tx,
+                    crate::tracing::LevmCallTracer::disabled(),
+                    VMType::L1,
+                    ethrex_crypto::native_crypto(),
+                    None,
+                )
+                .unwrap();
+                vm_ref.opcode_tracer.active = true;
+                vm_ref.opcode_tracer.cfg.disable_storage = true;
+                vm_ref.prepare_execution().unwrap();
+                vm_ref.run_execution().unwrap()
+            };
+
+            // CANCEL_ATOMIC cancel & clean resume.
+            {
+                let mut db = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                    sender,
+                    contracts: vec![(target, code.clone())],
+                }));
+                let tx = make_tx();
+                let flag = AtomicBool::new(true);
+                let mut vm = VM::new(
+                    make_env(),
+                    &mut db,
+                    &tx,
+                    crate::tracing::LevmCallTracer::disabled(),
+                    VMType::L1,
+                    ethrex_crypto::native_crypto(),
+                    None,
+                )
+                .unwrap();
+                vm.cancel_atomic = Some(AtomicCancel::from_flag(&flag));
+                vm.prepare_execution().unwrap();
+                let initial_gas = vm.current_call_frame.gas_remaining;
+                let err = vm.run_dispatch_tco().unwrap_err();
+                assert!(
+                    format!("{err:?}").contains("execution cancelled"),
+                    "{}",
+                    c.name
+                );
+                assert_eq!(
+                    vm.current_call_frame.pc, c.expected_pc,
+                    "{} atomic pc",
+                    c.name
+                );
+                assert_eq!(
+                    vm.current_call_frame.gas_remaining,
+                    initial_gas - c.expected_prefix_gas,
+                    "{} atomic gas",
+                    c.name
+                );
+                assert_eq!(
+                    vm.current_call_frame.stack.len(),
+                    c.expected_stack_depth,
+                    "{} atomic stack",
+                    c.name
+                );
+                flag.store(false, Ordering::Relaxed);
+                let resumed = vm.run_dispatch_tco().unwrap();
+                assert_eq!(
+                    U256::from_big_endian(&resumed.output),
+                    U256::from(c.expected_val)
+                );
+                assert_eq!(resumed, canonical, "{} atomic resume", c.name);
+            }
+
+            // CANCEL_CALLBACK cancel & clean resume.
+            {
+                let mut db = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                    sender,
+                    contracts: vec![(target, code)],
+                }));
+                let tx = make_tx();
+                let polls = AtomicUsize::new(0);
+                let cancel_cb = || {
+                    polls.fetch_add(1, Ordering::Relaxed);
+                    true
+                };
+                let mut vm = VM::new(
+                    make_env(),
+                    &mut db,
+                    &tx,
+                    crate::tracing::LevmCallTracer::disabled(),
+                    VMType::L1,
+                    ethrex_crypto::native_crypto(),
+                    None,
+                )
+                .unwrap();
+                vm.cancel_check = Some(&cancel_cb);
+                vm.prepare_execution().unwrap();
+                let initial_gas = vm.current_call_frame.gas_remaining;
+                let err = vm.run_dispatch_tco().unwrap_err();
+                assert!(
+                    format!("{err:?}").contains("execution cancelled"),
+                    "{}",
+                    c.name
+                );
+                assert_eq!(polls.load(Ordering::Relaxed), 1, "{} cb polls", c.name);
+                assert_eq!(
+                    vm.current_call_frame.pc, c.expected_cb_pc,
+                    "{} cb pc",
+                    c.name
+                );
+                assert_eq!(
+                    vm.current_call_frame.gas_remaining,
+                    initial_gas - c.expected_cb_prefix_gas,
+                    "{} cb gas",
+                    c.name
+                );
+                assert_eq!(
+                    vm.current_call_frame.stack.len(),
+                    c.expected_cb_stack_depth,
+                    "{} cb stack",
+                    c.name
+                );
+                vm.cancel_check = None;
+                let resumed = vm.run_dispatch_tco().unwrap();
+                assert_eq!(
+                    U256::from_big_endian(&resumed.output),
+                    U256::from(c.expected_val)
+                );
+                assert_eq!(resumed, canonical, "{} cb resume", c.name);
+            }
+        }
+
+        // Stack depth 1022 / 1023 / 1024 on `DUP1+ISZERO+PUSH1/2+JUMPI` and `LT/GT/EQ+ISZERO+PUSH2+JUMPI`.
+        for depth in [0usize, 1, 2, 1022, 1023, 1024] {
+            for suffix in [
+                vec![0x80, 0x15, 0x60, 0x00, 0x57, 0x00],
+                vec![0x80, 0x15, 0x61, 0x00, 0x00, 0x57, 0x00],
+                vec![0x10, 0x15, 0x61, 0x00, 0x00, 0x57, 0x00],
+                vec![0x11, 0x15, 0x61, 0x00, 0x00, 0x57, 0x00],
+                vec![0x14, 0x15, 0x61, 0x00, 0x00, 0x57, 0x00],
+                vec![0x10, 0x61, 0x00, 0x00, 0x57, 0x00],
+                vec![0x11, 0x61, 0x00, 0x00, 0x57, 0x00],
+            ] {
+                let mut bc = vec![0x5F; depth];
+                let dest = bc.len() + suffix.len();
+                bc.extend_from_slice(&suffix);
+                bc.push(0x5B);
+                bc.push(0x00);
+                // Patch jumpdest in PUSH2 cases (len-5..len-3) or PUSH1 case (len-4).
+                let len = bc.len();
+                if suffix.len() == 6 && suffix[2] == 0x60 {
+                    bc[len - 5] = (dest & 0xFF) as u8;
+                } else if suffix.len() == 7 {
+                    bc[len - 6] = ((dest >> 8) & 0xFF) as u8;
+                    bc[len - 5] = (dest & 0xFF) as u8;
+                } else if suffix.len() == 6 {
+                    bc[len - 6] = ((dest >> 8) & 0xFF) as u8;
+                    bc[len - 5] = (dest & 0xFF) as u8;
+                }
+                run_both_dispatchers(&[(target, bc)], target, Fork::Osaka, 200_000, &[]);
+            }
+        }
+    }
+
+    #[test]
+    fn tco_phase2_differential_fuzzer_5000_programs() {
+        use crate::vm::AtomicCancel;
+        use std::sync::atomic::AtomicBool;
+
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn u8(&mut self) -> u8 {
+                (self.next() & 0xFF) as u8
+            }
+            fn range(&mut self, max: usize) -> usize {
+                (self.next() as usize) % max
+            }
+        }
+
+        let sender = Address::from_low_u64_be(0x1001);
+        let target = Address::from_low_u64_be(0x7200);
+        let forks = [Fork::Shanghai, Fork::Cancun, Fork::Prague, Fork::Osaka];
+        let mut rng = Rng(0x7C0_2026_0000_5000);
+        let flag_false = AtomicBool::new(false);
+
+        const NUM_PROGRAMS: usize = 5_120;
+        for case_idx in 0..NUM_PROGRAMS {
+            let fork = forks[case_idx % forks.len()];
+            let cancel_kind = case_idx % 3; // 0 = NONE, 1 = ATOMIC, 2 = CALLBACK(false)
+
+            // Random calldata across empty, 1..3 (partial), 4 (selector), 5..31, 32, 64 bytes.
+            let cd_len = match rng.range(8) {
+                0 => 0,
+                1 => 1 + rng.range(3),
+                2 => 4,
+                3 => 5 + rng.range(27),
+                4 => 32,
+                5 => 36,
+                6 => 64,
+                _ => rng.range(48),
+            };
+            let mut calldata = vec![0u8; cd_len];
+            for b in &mut calldata {
+                *b = rng.u8();
+            }
+
+            let mut bc = Vec::with_capacity(128);
+            // Optional memory warm-up in half of programs so PUSH0/PUSH1+MLOAD/MSTORE hit fast path.
+            if rng.range(2) == 0 {
+                bc.extend_from_slice(&[0x60, rng.u8(), 0x5F, 0x52]);
+            }
+
+            let num_gadgets = 3 + rng.range(12);
+            let mut patch_push1_jumps: Vec<usize> = Vec::new();
+            let mut patch_push2_jumps: Vec<usize> = Vec::new();
+            let mut jumpdest_pcs: Vec<usize> = Vec::new();
+
+            for _ in 0..num_gadgets {
+                match rng.range(28) {
+                    // PUSH0 superinstructions
+                    0 => bc.extend_from_slice(&[0x5F, 0x5F]),
+                    1 => bc.extend_from_slice(&[0x5F, 0x80]),
+                    2 => bc.extend_from_slice(&[0x5F, 0x51]),
+                    3 => bc.extend_from_slice(&[0x5F, 0x52]),
+                    4 => bc.extend_from_slice(&[0x5F, 0x35]),
+                    5 => bc.extend_from_slice(&[0x5F, 0x35, 0x60, 0xE0, 0x1C]),
+                    6 => bc.extend_from_slice(&[0x5F, 0x5F, 0xFD]),
+                    7 => bc.extend_from_slice(&[0x5F, 0xFD]),
+                    // CALLDATALOAD + PUSH1 0xE0 + SHR (with random offset)
+                    8 => {
+                        let off = if rng.range(4) == 0 {
+                            0xFF
+                        } else {
+                            rng.range(40) as u8
+                        };
+                        bc.extend_from_slice(&[0x60, off, 0x35, 0x60, 0xE0, 0x1C]);
+                    }
+                    // PUSH1 + {ADD, SUB, LT, GT, EQ, AND, SHL, SHR}
+                    9 | 10 => {
+                        let ops = [0x01u8, 0x03, 0x10, 0x11, 0x14, 0x16, 0x1B, 0x1C];
+                        let op = ops[rng.range(ops.len())];
+                        let imm = match rng.range(6) {
+                            0 => 0,
+                            1 => 1,
+                            2 => 64,
+                            3 => 224,
+                            4 => 255,
+                            _ => rng.u8(),
+                        };
+                        bc.extend_from_slice(&[0x60, imm, op]);
+                    }
+                    // PUSH1 + PUSH1 / PUSH1 + DUP2 / PUSH1 + MLOAD / PUSH1 + MSTORE
+                    11 => bc.extend_from_slice(&[0x60, rng.u8(), 0x60, rng.u8()]),
+                    12 => bc.extend_from_slice(&[0x60, rng.u8(), 0x81]),
+                    13 => {
+                        let off = (rng.range(4) * 32) as u8;
+                        let op = if rng.range(2) == 0 { 0x51 } else { 0x52 };
+                        bc.extend_from_slice(&[0x60, off, op]);
+                    }
+                    // DUP1 + ISZERO + PUSH1/2 + JUMPI (forward jump patched to valid or invalid dest)
+                    14 => {
+                        if rng.range(2) == 0 {
+                            bc.extend_from_slice(&[0x80, 0x15, 0x60]);
+                            patch_push1_jumps.push(bc.len());
+                            bc.extend_from_slice(&[0x00, 0x57]);
+                        } else {
+                            bc.extend_from_slice(&[0x80, 0x15, 0x61]);
+                            patch_push2_jumps.push(bc.len());
+                            bc.extend_from_slice(&[0x00, 0x00, 0x57]);
+                        }
+                    }
+                    // LT / GT / EQ + ISZERO + PUSH1/2 + JUMPI
+                    15 | 16 => {
+                        let cmp_op = [0x10u8, 0x11, 0x14][rng.range(3)];
+                        bc.push(cmp_op);
+                        if rng.range(3) != 0 {
+                            bc.push(0x15);
+                        }
+                        if rng.range(2) == 0 {
+                            bc.push(0x60);
+                            patch_push1_jumps.push(bc.len());
+                            bc.extend_from_slice(&[0x00, 0x57]);
+                        } else {
+                            bc.push(0x61);
+                            patch_push2_jumps.push(bc.len());
+                            bc.extend_from_slice(&[0x00, 0x00, 0x57]);
+                        }
+                    }
+                    // DUP1 + PUSH4 + EQ + PUSH2 + JUMPI
+                    17 => {
+                        bc.extend_from_slice(&[
+                            0x80,
+                            0x63,
+                            rng.u8(),
+                            rng.u8(),
+                            rng.u8(),
+                            rng.u8(),
+                            0x14,
+                            0x61,
+                        ]);
+                        patch_push2_jumps.push(bc.len());
+                        bc.extend_from_slice(&[0x00, 0x00, 0x57]);
+                    }
+                    // PUSH3..PUSH32 (full random immediates!)
+                    18 | 19 => {
+                        let n = 3 + rng.range(30);
+                        bc.push(0x5Fu8 + (n as u8));
+                        for _ in 0..n {
+                            bc.push(rng.u8());
+                        }
+                    }
+                    // DUP1..DUP16
+                    20 => bc.push(0x80 + (rng.range(16) as u8)),
+                    // SWAP1..SWAP16 + optional POP
+                    21 => {
+                        bc.push(0x90 + (rng.range(16) as u8));
+                        if rng.range(2) == 0 {
+                            bc.push(0x50);
+                        }
+                    }
+                    // GAS opcode (observes exact cumulative gas!)
+                    22 => bc.push(0x5A),
+                    // JUMPDEST landing pad
+                    23 => {
+                        jumpdest_pcs.push(bc.len());
+                        bc.push(0x5B);
+                    }
+                    // Bitwise / ALU / ISZERO / MSIZE / CALLDATASIZE
+                    24 => {
+                        let ops = [
+                            0x01u8, 0x02, 0x03, 0x10, 0x11, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19,
+                            0x1B, 0x1C, 0x1D, 0x36, 0x59,
+                        ];
+                        bc.push(ops[rng.range(ops.len())]);
+                    }
+                    // LOG0(0, 32) to also compare logs!
+                    25 => bc.extend_from_slice(&[0x60, 0x20, 0x5F, 0xA0]),
+                    // Solidity bitmask `PUSH1 1; PUSH1 1; PUSH1 k; SHL; SUB; AND`
+                    26 => bc.extend_from_slice(&[
+                        0x60,
+                        0x01,
+                        0x60,
+                        0x01,
+                        0x60,
+                        rng.u8(),
+                        0x1B,
+                        0x03,
+                        0x16,
+                    ]),
+                    // POP / POP+POP / STOP
+                    _ => bc.extend_from_slice(&[0x50, 0x50]),
+                }
+            }
+
+            // Epilogue: JUMPDEST + commit top-of-stack + GAS into memory and RETURN(0, 32),
+            // OR truncated PUSHn at exact EOF (1 in 16 programs)!
+            let epilogue_jd = bc.len();
+            jumpdest_pcs.push(epilogue_jd);
+            bc.push(0x5B);
+            if case_idx % 16 == 15 {
+                // Truncated PUSH3..32 at exact EOF!
+                let n = 3 + rng.range(30);
+                let present = rng.range(n);
+                bc.push(0x5Fu8 + (n as u8));
+                for _ in 0..present {
+                    bc.push(rng.u8());
+                }
+            } else {
+                bc.extend_from_slice(&[0x5A, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3]);
+            }
+
+            // Patch forward jumps to either a valid forward JUMPDEST (80%) or an invalid target (20%).
+            for pos in patch_push1_jumps {
+                let forward: Vec<usize> = jumpdest_pcs
+                    .iter()
+                    .copied()
+                    .filter(|&jd| jd > pos + 1 && jd <= 255)
+                    .collect();
+                if !forward.is_empty() && rng.range(5) != 0 {
+                    bc[pos] = forward[rng.range(forward.len())] as u8;
+                } else {
+                    bc[pos] = (pos.saturating_add(1) & 0xFF) as u8;
+                }
+            }
+            for pos in patch_push2_jumps {
+                let forward: Vec<usize> = jumpdest_pcs
+                    .iter()
+                    .copied()
+                    .filter(|&jd| jd > pos + 2 && jd <= u16::MAX as usize)
+                    .collect();
+                let dest = if !forward.is_empty() && rng.range(5) != 0 {
+                    forward[rng.range(forward.len())]
+                } else {
+                    pos.saturating_add(2)
+                };
+                bc[pos] = ((dest >> 8) & 0xFF) as u8;
+                bc[pos + 1] = (dest & 0xFF) as u8;
+            }
+
+            // Tight gas budget: first 201 cases walk EVERY single execution gas unit `0..=200`
+            // directly via `gas_remaining` (independent of EIP-7623 calldata floor gas); remaining
+            // cases run full `vm.execute()` with EIP-7623-valid `gas_limit` (half tight `0..=200`,
+            // half generous `50_000`).
+            let mut floor_gas = 21_000u64;
+            for &b in &calldata {
+                floor_gas += if b == 0 { 10 } else { 40 };
+            }
+            let exact_exec_gas_mode = case_idx <= 200;
+            let exec_gas = if exact_exec_gas_mode {
+                case_idx as u64
+            } else if rng.range(2) == 0 {
+                rng.range(201) as u64
+            } else {
+                50_000
+            };
+            let gas_limit = if exact_exec_gas_mode {
+                floor_gas + 10_000
+            } else {
+                floor_gas + exec_gas
+            };
+
+            let code = Code::from_bytecode_unchecked(
+                Bytes::copy_from_slice(&bc),
+                H256(ethrex_crypto::keccak::keccak_hash(&bc)),
+            );
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 0,
+                max_fee_per_gas: 1,
+                gas_limit,
+                to: TxKind::Call(target),
+                value: U256::from(7),
+                data: Bytes::copy_from_slice(&calldata),
+                ..Default::default()
+            });
+            let make_env = || {
+                let mut env = Environment {
+                    origin: sender,
+                    gas_limit,
+                    block_gas_limit: 30_000_000,
+                    block_number: 22_000_123,
+                    chain_id: U256::from(1),
+                    base_fee_per_gas: U256::from(15_000_000_000u64),
+                    tx_max_fee_per_gas: Some(U256::from(20_000_000_000u64)),
+                    gas_price: U256::from(17_000_000_000u64),
+                    ..Default::default()
+                };
+                env.config.fork = fork;
+                env
+            };
+
+            // TCO execution (across NONE, ATOMIC, and CALLBACK(false) modes).
+            let mut db_tco = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                sender,
+                contracts: vec![(target, code.clone())],
+            }));
+            let mut vm_tco = VM::new(
+                make_env(),
+                &mut db_tco,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            let never_cancel = || false;
+            match cancel_kind {
+                1 => vm_tco.cancel_atomic = Some(AtomicCancel::from_flag(&flag_false)),
+                2 => vm_tco.cancel_check = Some(&never_cancel),
+                _ => {}
+            }
+
+            // Canonical execution (`run_dispatch::<true, false>` via opcode_tracer).
+            let mut db_ref = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                sender,
+                contracts: vec![(target, code)],
+            }));
+            let mut vm_ref = VM::new(
+                make_env(),
+                &mut db_ref,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            vm_ref.opcode_tracer.active = true;
+            vm_ref.opcode_tracer.cfg.disable_storage = true;
+
+            if exact_exec_gas_mode {
+                vm_tco.prepare_execution().unwrap();
+                vm_tco.current_call_frame.gas_limit = exec_gas;
+                vm_tco.current_call_frame.gas_remaining = exec_gas as i64;
+                let tco_ctx = vm_tco.run_dispatch_tco().unwrap();
+
+                vm_ref.prepare_execution().unwrap();
+                vm_ref.current_call_frame.gas_limit = exec_gas;
+                vm_ref.current_call_frame.gas_remaining = exec_gas as i64;
+                let ref_ctx = vm_ref.run_execution().unwrap();
+
+                assert_eq!(
+                    tco_ctx, ref_ctx,
+                    "exact-gas fuzz #{case_idx} fork={fork:?} cancel={cancel_kind} gas={exec_gas}"
+                );
+                assert_eq!(
+                    vm_tco.substate.refunded_gas, vm_ref.substate.refunded_gas,
+                    "exact-gas fuzz #{case_idx} refunded_gas mismatch"
+                );
+                assert_eq!(
+                    vm_tco.substate.extract_logs(),
+                    vm_ref.substate.extract_logs(),
+                    "exact-gas fuzz #{case_idx} logs mismatch"
+                );
+                continue;
+            }
+
+            let tco_rep = vm_tco.execute().unwrap();
+            let ref_rep = vm_ref.execute().unwrap();
+
+            assert_eq!(
+                tco_rep.result, ref_rep.result,
+                "fuzz #{case_idx} fork={fork:?} cancel={cancel_kind} gas={exec_gas} result mismatch"
+            );
+            assert_eq!(
+                tco_rep.gas_used, ref_rep.gas_used,
+                "fuzz #{case_idx} fork={fork:?} cancel={cancel_kind} gas={exec_gas} gas_used mismatch"
+            );
+            assert_eq!(
+                tco_rep.gas_spent, ref_rep.gas_spent,
+                "fuzz #{case_idx} fork={fork:?} cancel={cancel_kind} gas={exec_gas} gas_spent mismatch"
+            );
+            assert_eq!(
+                tco_rep.gas_refunded, ref_rep.gas_refunded,
+                "fuzz #{case_idx} fork={fork:?} cancel={cancel_kind} gas={exec_gas} gas_refunded mismatch"
+            );
+            assert_eq!(
+                tco_rep.state_gas_used, ref_rep.state_gas_used,
+                "fuzz #{case_idx} fork={fork:?} cancel={cancel_kind} gas={exec_gas} state_gas_used mismatch"
+            );
+            assert_eq!(
+                tco_rep.output, ref_rep.output,
+                "fuzz #{case_idx} fork={fork:?} cancel={cancel_kind} gas={exec_gas} output mismatch"
+            );
+            assert_eq!(
+                tco_rep.logs, ref_rep.logs,
+                "fuzz #{case_idx} fork={fork:?} cancel={cancel_kind} gas={exec_gas} logs mismatch"
+            );
+        }
+    }
+
+    struct RichEnvDb {
+        sender: Address,
+        accounts: BTreeMap<Address, (u64, U256, Option<Code>, BTreeMap<H256, U256>)>,
+    }
+
+    impl Database for RichEnvDb {
+        fn get_account_state(&self, addr: Address) -> Result<AccountState, DatabaseError> {
+            if addr == self.sender {
+                return Ok(AccountState {
+                    nonce: 0,
+                    balance: U256::from(10u64.pow(18)),
+                    storage_root: *ethrex_common::constants::EMPTY_TRIE_HASH,
+                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                });
+            }
+            if let Some((nonce, balance, code, _)) = self.accounts.get(&addr) {
+                return Ok(AccountState {
+                    nonce: *nonce,
+                    balance: *balance,
+                    storage_root: *ethrex_common::constants::EMPTY_TRIE_HASH,
+                    code_hash: code
+                        .as_ref()
+                        .map_or(*ethrex_common::constants::EMPTY_KECCAK_HASH, |c| c.hash),
+                });
+            }
+            Ok(AccountState::default())
+        }
+
+        fn get_storage_value(&self, addr: Address, key: H256) -> Result<U256, DatabaseError> {
+            Ok(self
+                .accounts
+                .get(&addr)
+                .and_then(|(_, _, _, s)| s.get(&key).copied())
+                .unwrap_or_default())
+        }
+
+        fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+            Ok(H256::zero())
+        }
+
+        fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+            Ok(ChainConfig::default())
+        }
+
+        fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+            for (_, _, code, _) in self.accounts.values() {
+                if let Some(c) = code
+                    && c.hash == code_hash
+                {
+                    return Ok(c.clone());
+                }
+            }
+            Ok(Code::default())
+        }
+
+        fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+            for (_, _, code, _) in self.accounts.values() {
+                if let Some(c) = code
+                    && c.hash == code_hash
+                {
+                    return Ok(CodeMetadata {
+                        length: c.len() as u64,
+                    });
+                }
+            }
+            Ok(CodeMetadata { length: 0 })
+        }
+    }
+
+    fn make_code(bc: &[u8]) -> Code {
+        Code::from_bytecode_unchecked(
+            Bytes::copy_from_slice(bc),
+            H256(ethrex_crypto::keccak::keccak_hash(bc)),
+        )
+    }
+
+    fn run_rich_three_way(
+        accounts: &BTreeMap<Address, (u64, U256, Option<Code>, BTreeMap<H256, U256>)>,
+        target: Address,
+        fork: Fork,
+        gas_limit: u64,
+        calldata: &[u8],
+        enable_bal: bool,
+        enable_tx_reads: bool,
+        enable_accessed_accounts: bool,
+        with_call_tracer: bool,
+    ) -> crate::errors::ExecutionReport {
+        let sender = Address::from_low_u64_be(0x1001);
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: 1,
+            nonce: 0,
+            max_priority_fee_per_gas: 0,
+            max_fee_per_gas: 1,
+            gas_limit,
+            to: TxKind::Call(target),
+            value: U256::from(123),
+            data: Bytes::copy_from_slice(calldata),
+            ..Default::default()
+        });
+        let make_db = || {
+            let mut db = GeneralizedDatabase::new(Arc::new(RichEnvDb {
+                sender,
+                accounts: accounts.clone(),
+            }));
+            if enable_bal {
+                db.bal_recorder =
+                    Some(ethrex_common::types::block_access_list::BlockAccessListRecorder::new());
+            }
+            if enable_tx_reads {
+                db.tx_reads = Some(Default::default());
+            }
+            if enable_accessed_accounts {
+                db.accessed_accounts = Some(Default::default());
+            }
+            db
+        };
+        let make_env = || {
+            let mut env = Environment {
+                origin: sender,
+                gas_limit,
+                block_gas_limit: 30_000_000,
+                block_number: 22_000_123,
+                chain_id: U256::from(1),
+                base_fee_per_gas: U256::from(15_000_000_000u64),
+                tx_max_fee_per_gas: Some(U256::from(20_000_000_000u64)),
+                gas_price: U256::from(17_000_000_000u64),
+                ..Default::default()
+            };
+            env.config.fork = fork;
+            env
+        };
+        let make_tracer = || {
+            if with_call_tracer {
+                crate::tracing::LevmCallTracer::new(false, true, 0)
+            } else {
+                crate::tracing::LevmCallTracer::disabled()
+            }
+        };
+
+        // 1. TCO
+        let mut db_tco = make_db();
+        let mut vm_tco = VM::new(
+            make_env(),
+            &mut db_tco,
+            &tx,
+            make_tracer(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )
+        .unwrap();
+        let tco_rep = vm_tco.execute().unwrap();
+
+        // 2. Canonical traced (`run_dispatch::<true, false>`)
+        let mut db_ref = make_db();
+        let mut vm_ref = VM::new(
+            make_env(),
+            &mut db_ref,
+            &tx,
+            make_tracer(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )
+        .unwrap();
+        vm_ref.opcode_tracer.active = true;
+        vm_ref.opcode_tracer.cfg.disable_storage = true;
+        let ref_rep = vm_ref.execute().unwrap();
+
+        assert_eq!(tco_rep.result, ref_rep.result, "result mismatch ({fork:?})");
+        assert_eq!(tco_rep.gas_used, ref_rep.gas_used, "gas_used ({fork:?})");
+        assert_eq!(tco_rep.gas_spent, ref_rep.gas_spent, "gas_spent ({fork:?})");
+        assert_eq!(
+            tco_rep.gas_refunded, ref_rep.gas_refunded,
+            "gas_refunded ({fork:?})"
+        );
+        assert_eq!(
+            tco_rep.state_gas_used, ref_rep.state_gas_used,
+            "state_gas_used ({fork:?})"
+        );
+        assert_eq!(tco_rep.output, ref_rep.output, "output ({fork:?})");
+        assert_eq!(tco_rep.logs, ref_rep.logs, "logs ({fork:?})");
+        if with_call_tracer {
+            assert_eq!(
+                format!("{:?}", vm_tco.tracer.callframes),
+                format!("{:?}", vm_ref.tracer.callframes),
+                "callTracer mismatch ({fork:?})"
+            );
+        }
+        if enable_tx_reads {
+            let r_tco = db_tco.tx_reads.as_ref().unwrap();
+            let r_ref = db_ref.tx_reads.as_ref().unwrap();
+            assert_eq!(
+                r_tco.balances, r_ref.balances,
+                "tx_reads.balances ({fork:?})"
+            );
+            assert_eq!(
+                r_tco
+                    .accounts
+                    .keys()
+                    .collect::<std::collections::BTreeSet<_>>(),
+                r_ref
+                    .accounts
+                    .keys()
+                    .collect::<std::collections::BTreeSet<_>>(),
+                "tx_reads.accounts ({fork:?})"
+            );
+            assert_eq!(r_tco.slots, r_ref.slots, "tx_reads.slots ({fork:?})");
+        }
+        if enable_accessed_accounts {
+            assert_eq!(
+                db_tco.accessed_accounts, db_ref.accessed_accounts,
+                "accessed_accounts ({fork:?})"
+            );
+        }
+        if enable_bal {
+            let b_tco = db_tco.bal_recorder.unwrap().build();
+            let b_ref = db_ref.bal_recorder.unwrap().build();
+            assert_eq!(b_tco, b_ref, "BAL mismatch ({fork:?})");
+        }
+        tco_rep
+    }
+
+    #[test]
+    fn tco_zero_bailout_exp_log_selfbalance_warm_account_queries_all_edges() {
+        let target = Address::from_low_u64_be(0x3001);
+        let delegate_lib = Address::from_low_u64_be(0x3002);
+        let eoa_nonempty = Address::from_low_u64_be(0x3003);
+        let eoa_empty = Address::from_low_u64_be(0x3004);
+        let reverting_logger = Address::from_low_u64_be(0x3005);
+
+        // Helper library for DELEGATECALL: checks EXTCODESIZE(address(this)) (must equal target's
+        // code size, NOT delegate_lib's code size!) and returns it.
+        let lib_bc = vec![
+            0x30, 0x3B, // EXTCODESIZE(ADDRESS)
+            0x5F, 0x52, // MSTORE(0, size)
+            0x60, 0x20, 0x5F, 0xF3, // RETURN(0, 32)
+        ];
+        // Helper child that emits LOG2 then REVERTs (logs must be rolled back).
+        let rev_log_bc = vec![
+            0x60, 0x80, 0x60, 0x40, 0x52, // prologue
+            0x60, 0xEE, 0x60, 0xDD, 0x60, 0x20, 0x60, 0x40, 0xA2, // LOG2
+            0x5F, 0x5F, 0xFD, // REVERT(0, 0)
+        ];
+
+        // Main test contract exercising EXP, LOG0..LOG4, SELFBALANCE, BALANCE, EXTCODESIZE,
+        // EXTCODEHASH across self, warm EOA, empty EOA, precompile 0x01, dirty high bits,
+        // cold->warm transitions, DELEGATECALL, and reverting child logs.
+        let mut main_bc = vec![
+            0x60, 0x80, 0x60, 0x40, 0x52, // Solidity prologue 0->96B
+            // 1. EXP edge cases: 0^0=1, 0^1=0, 1^MAX=1, 2^255, 2^256=0, MAX^2=1, MAX^3=MAX, 3^5=243
+            0x5F, 0x5F, 0x0A, // 0^0 = 1
+            0x60, 1, 0x5F, 0x0A, 0x01, // + 0^1 = 1
+            0x5F, 0x19, 0x60, 1, 0x0A, 0x01, // + 1^MAX = 2
+            0x60, 255, 0x60, 2, 0x0A, 0x01, // + 2^255
+            0x61, 0x01, 0x00, 0x60, 2, 0x0A, 0x01, // + 2^256 (=0)
+            0x60, 2, 0x5F, 0x19, 0x0A, 0x01, // + MAX^2 (=1)
+            0x60, 3, 0x5F, 0x19, 0x0A, 0x01, // + MAX^3 (=MAX)
+            0x60, 5, 0x60, 3, 0x0A, 0x01, // + 3^5 (=243)
+            0x5F, 0x52, // MSTORE(0x00, exp_acc)
+            // 2. LOG0..LOG4: size=0 with offset=U256::MAX, and size=32 in-bounds
+            0x5F, 0x5F, 0x19, 0xA0, // LOG0(MAX, 0)
+            0x60, 0x11, 0x60, 0x20, 0x5F, 0xA1, // LOG1(0, 32, 0x11)
+            0x60, 0x22, 0x60, 0x11, 0x60, 0x20, 0x60, 0x40,
+            0xA2, // LOG2(0x40, 32, 0x11, 0x22)
+            0x60, 0x33, 0x60, 0x22, 0x60, 0x11, 0x5F, 0x5F, 0x19, 0xA3, // LOG3(MAX, 0, ...)
+            0x60, 0x44, 0x60, 0x33, 0x60, 0x22, 0x60, 0x11, 0x60, 0x20, 0x5F, 0xA4, // LOG4
+            // 3. Reverting child emitting LOG2 (must be rolled back)
+            0x5F, 0x5F, 0x5F, 0x5F, 0x5F, 0x61, 0x30, 0x05, 0x61, 0x80, 0x00, 0xF1, 0x50,
+            // 4. SELFBALANCE before & after SLOAD/SSTORE
+            0x47, 0x60, 0x20, 0x52, // MSTORE(0x20, selfbalance)
+            0x60, 0x77, 0x60, 0x01, 0x55, // SSTORE(1, 0x77)
+            0x47, 0x60, 0x40, 0x52, // MSTORE(0x40, selfbalance)
+            // 5. Warm self BALANCE/EXTCODESIZE/EXTCODEHASH while last_slot_ptr is live
+            0x30, 0x31, 0x60, 0x60, 0x52, 0x30, 0x3B, 0x60, 0x80, 0x52, 0x30, 0x3F, 0x60, 0xA0,
+            0x52,
+            // 6. Cold->warm queries on non-empty EOA (0x3003) & empty EOA (0x3004) + precompile 0x01
+            0x61, 0x30, 0x03, 0x31, 0x50, // cold BALANCE(0x3003) -> warms 0x3003
+            0x61, 0x30, 0x03, 0x31, 0x60, 0xC0, 0x52, // warm BALANCE(0x3003)
+            0x61, 0x30, 0x03, 0x3B, 0x60, 0xE0, 0x52, // warm EXTCODESIZE(0x3003) == 0
+            0x61, 0x30, 0x03, 0x3F, 0x61, 0x01, 0x00,
+            0x52, // warm EXTCODEHASH(0x3003) == EMPTY_KECCAK
+            0x61, 0x30, 0x04, 0x3F, 0x50, // cold EXTCODEHASH(0x3004) -> warms empty account
+            0x61, 0x30, 0x04, 0x3F, 0x61, 0x01, 0x20,
+            0x52, // warm EXTCODEHASH(0x3004) == 0 (EIP-161!)
+            0x61, 0x30, 0x04, 0x3B, 0x61, 0x01, 0x40, 0x52, // warm EXTCODESIZE(0x3004) == 0
+            0x60, 0x01, 0x31, 0x61, 0x01, 0x60, 0x52, // warm precompile BALANCE(0x01)
+            // Dirty high bits on address word: ((MAX << 160) | 0x3003)
+            0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x30, 0x03, 0x31, 0x61, 0x01, 0x80,
+            0x52, // warm BALANCE with dirty high bits
+            // 7. DELEGATECALL to delegate_lib: checks EXTCODESIZE(address(this)) == main_bc.len()
+            0x60, 0x20, 0x61, 0x01, 0xA0, 0x5F, 0x5F, 0x61, 0x30, 0x02, 0x61, 0x80, 0x00, 0xF4,
+            0x50,
+            // 8. STATICCALL to self triggering LOG0 in static context -> must fail cleanly
+            0x5F, 0x5F, 0x5F, 0x5F, 0x61, 0x30, 0x05, 0x61, 0x80, 0x00, 0xFA, 0x61, 0x01, 0xC0,
+            0x52, // RETURN(0, 0x1E0)
+            0x61, 0x01, 0xE0, 0x5F, 0xF3,
+        ];
+        let _ = &mut main_bc;
+
+        let mut accounts = BTreeMap::new();
+        accounts.insert(
+            target,
+            (
+                1,
+                U256::from(5000),
+                Some(make_code(&main_bc)),
+                BTreeMap::new(),
+            ),
+        );
+        accounts.insert(
+            delegate_lib,
+            (1, U256::zero(), Some(make_code(&lib_bc)), BTreeMap::new()),
+        );
+        accounts.insert(eoa_nonempty, (1, U256::from(777), None, BTreeMap::new()));
+        accounts.insert(eoa_empty, (0, U256::zero(), None, BTreeMap::new()));
+        accounts.insert(
+            reverting_logger,
+            (
+                1,
+                U256::zero(),
+                Some(make_code(&rev_log_bc)),
+                BTreeMap::new(),
+            ),
+        );
+
+        for fork in [
+            Fork::Shanghai,
+            Fork::Cancun,
+            Fork::Prague,
+            Fork::Osaka,
+            Fork::Amsterdam,
+        ] {
+            // Default (no observers), with callTracer, with BAL, with tx_reads, with accessed_accounts
+            let rep = run_rich_three_way(
+                &accounts,
+                target,
+                fork,
+                500_000,
+                &[],
+                false,
+                false,
+                false,
+                false,
+            );
+            assert!(matches!(rep.result, crate::errors::TxResult::Success));
+            let expected_logs = if fork >= Fork::Amsterdam { 6 } else { 5 };
+            assert_eq!(
+                rep.logs.len(),
+                expected_logs,
+                "reverted child log must be rolled back (fork={fork:?})"
+            );
+            let _ = run_rich_three_way(
+                &accounts,
+                target,
+                fork,
+                500_000,
+                &[],
+                false,
+                false,
+                false,
+                true,
+            );
+            // Verify each DB observer individually so none can mask another's guard.
+            let _ = run_rich_three_way(
+                &accounts,
+                target,
+                fork,
+                500_000,
+                &[],
+                true,
+                false,
+                false,
+                false,
+            );
+            let _ = run_rich_three_way(
+                &accounts,
+                target,
+                fork,
+                500_000,
+                &[],
+                false,
+                true,
+                false,
+                false,
+            );
+            let _ = run_rich_three_way(
+                &accounts,
+                target,
+                fork,
+                500_000,
+                &[],
+                false,
+                false,
+                true,
+                false,
+            );
+        }
+
+        // Exact OOG boundaries for warm EXTCODESIZE(self):
+        // `ADDRESS` (2) + warm `EXTCODESIZE` (100 pre-Amsterdam / 200 Amsterdam) + `STOP` (0)
+        // => exact boundary 101 (OOG) vs 102 (success) on Prague, 201 (OOG) vs 202 (success) on Amsterdam.
+        let ext_warm_bc = vec![0x30, 0x3B, 0x00];
+        let mut ext_accounts = BTreeMap::new();
+        ext_accounts.insert(
+            target,
+            (
+                1,
+                U256::from(9),
+                Some(make_code(&ext_warm_bc)),
+                BTreeMap::new(),
+            ),
+        );
+        let sender = Address::from_low_u64_be(0x1001);
+        for (fork, threshold) in [(Fork::Prague, 102u64), (Fork::Amsterdam, 202u64)] {
+            for exec_gas in [threshold - 1, threshold] {
+                let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                    chain_id: 1,
+                    nonce: 0,
+                    max_priority_fee_per_gas: 0,
+                    max_fee_per_gas: 1,
+                    gas_limit: 50_000,
+                    to: TxKind::Call(target),
+                    value: U256::zero(),
+                    ..Default::default()
+                });
+                let make_env = || {
+                    let mut env = Environment {
+                        origin: sender,
+                        gas_limit: 50_000,
+                        block_gas_limit: 30_000_000,
+                        block_number: 22_000_123,
+                        chain_id: U256::from(1),
+                        base_fee_per_gas: U256::from(15_000_000_000u64),
+                        tx_max_fee_per_gas: Some(U256::from(20_000_000_000u64)),
+                        gas_price: U256::from(17_000_000_000u64),
+                        ..Default::default()
+                    };
+                    env.config.fork = fork;
+                    env
+                };
+                let mut db_tco = GeneralizedDatabase::new(Arc::new(RichEnvDb {
+                    sender,
+                    accounts: ext_accounts.clone(),
+                }));
+                let mut vm_tco = VM::new(
+                    make_env(),
+                    &mut db_tco,
+                    &tx,
+                    crate::tracing::LevmCallTracer::disabled(),
+                    VMType::L1,
+                    ethrex_crypto::native_crypto(),
+                    None,
+                )
+                .unwrap();
+                vm_tco.prepare_execution().unwrap();
+                vm_tco.current_call_frame.gas_limit = exec_gas;
+                vm_tco.current_call_frame.gas_remaining = exec_gas as i64;
+                let tco_ctx = vm_tco.run_dispatch_tco().unwrap();
+
+                let mut db_ref = GeneralizedDatabase::new(Arc::new(RichEnvDb {
+                    sender,
+                    accounts: ext_accounts.clone(),
+                }));
+                let mut vm_ref = VM::new(
+                    make_env(),
+                    &mut db_ref,
+                    &tx,
+                    crate::tracing::LevmCallTracer::disabled(),
+                    VMType::L1,
+                    ethrex_crypto::native_crypto(),
+                    None,
+                )
+                .unwrap();
+                vm_ref.opcode_tracer.active = true;
+                vm_ref.opcode_tracer.cfg.disable_storage = true;
+                vm_ref.prepare_execution().unwrap();
+                vm_ref.current_call_frame.gas_limit = exec_gas;
+                vm_ref.current_call_frame.gas_remaining = exec_gas as i64;
+                let ref_ctx = vm_ref.run_execution().unwrap();
+
+                assert_eq!(
+                    tco_ctx, ref_ctx,
+                    "warm EXTCODESIZE ({fork:?}, gas={exec_gas})"
+                );
+                if exec_gas < threshold {
+                    assert!(
+                        matches!(
+                            tco_ctx.result,
+                            crate::errors::TxResult::Revert(VMError::ExceptionalHalt(
+                                ExceptionalHalt::OutOfGas
+                            ))
+                        ),
+                        "expected OutOfGas at {exec_gas} for {fork:?}"
+                    );
+                } else {
+                    assert!(
+                        tco_ctx.is_success(),
+                        "expected success at {exec_gas} for {fork:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tco_slot4_cache_and_nested_calldata_ptr_and_prologue_edges() {
+        let target = Address::from_low_u64_be(0x4001);
+        let child = Address::from_low_u64_be(0x4002);
+        let rev_child = Address::from_low_u64_be(0x4003);
+
+        // Child called with CallerMemory calldata: runs `60 80 60 40 52` prologue (0->96B grow),
+        // reads selector + words + partial tail + past-end + U256::MAX, grows memory via
+        // MSTORE/MLOAD/MSTORE8, re-reads calldata & CALLDATACOPY, then executes a 5-slot
+        // SLOAD/SSTORE sequence (testing 4-slot hits + 5th-slot eviction + cross-account BALANCE).
+        let child_bc = vec![
+            0x60, 0x80, 0x60, 0x40, 0x52, // cold prologue 0 -> 96B
+            0x60, 0x80, 0x60, 0x40, 0x52, // warm prologue >= 96B (9 gas)
+            0x5F, 0x35, 0x60, 0xE0, 0x1C, 0x5F, 0x52, // PUSH0+CALLDATALOAD+PUSH1 0xE0+SHR
+            0x60, 0x20, 0x35, 0x60, 0x20, 0x52, // CALLDATALOAD(32)
+            0x60, 0x50, 0x35, 0x60, 0x40, 0x52, // CALLDATALOAD(80) partial tail (16B)
+            0x60, 0x60, 0x35, 0x60, 0x60, 0x52, // CALLDATALOAD(96) past end (0)
+            0x5F, 0x19, 0x35, 0x60, 0x80, 0x52, // CALLDATALOAD(U256::MAX) (0)
+            // Grow past Vec capacity via MSTORE(0x2000), MLOAD(0x4000), MSTORE8(0x6000)
+            0x60, 0xAA, 0x61, 0x20, 0x00, 0x52, 0x5F, 0x35, 0x60, 0xA0,
+            0x52, // CALLDATALOAD(0) after MSTORE grow
+            0x61, 0x40, 0x00, 0x51, 0x50, // MLOAD grow
+            0x60, 0x30, 0x60, 0x40, 0x60, 0xC0,
+            0x37, // CALLDATACOPY(0xC0, 0x40, 0x30) (partial+0pad)
+            0x60, 0xBB, 0x61, 0x60, 0x00, 0x53, // MSTORE8 grow
+            0x60, 0x20, 0x35, 0x61, 0x01, 0x00, 0x52, // CALLDATALOAD(32) after MSTORE8 grow
+            // 5-slot SLOAD/SSTORE sequence (fills 4 slots, hits all 4, updates slot 1, evicts on 5th)
+            0x60, 11, 0x60, 0, 0x55, 0x60, 22, 0x60, 1, 0x55, 0x60, 33, 0x60, 2, 0x55, 0x60, 44,
+            0x60, 3, 0x55, 0x60, 0, 0x54, 0x60, 1, 0x54, 0x01, 0x60, 2, 0x54, 0x01, 0x60, 3, 0x54,
+            0x01,
+            // Cross-account BALANCE(ORIGIN) then update slot 1 and insert 5th slot (eviction)
+            0x32, 0x31, 0x50, 0x60, 99, 0x60, 1, 0x55, 0x60, 55, 0x60, 4, 0x55,
+            // Re-read all 5 slots (slot 0 evicted -> re-probed; slots 1..4 hit!)
+            0x60, 0, 0x54, 0x01, 0x60, 1, 0x54, 0x01, 0x60, 2, 0x54, 0x01, 0x60, 3, 0x54, 0x01,
+            0x60, 4, 0x54, 0x01, 0x61, 0x01, 0x20, 0x52, 0x61, 0x01, 0x40, 0x5F, 0xF3,
+        ];
+        // Reverting child that mutates slot 0..1 then reverts (parent cache must not keep stale values)
+        let rev_child_bc = vec![
+            0x60, 0xFF, 0x60, 0, 0x55, 0x60, 0xEE, 0x60, 1, 0x55, 0x5F, 0x5F, 0xFD,
+        ];
+
+        // Parent populates 96 bytes in memory, calls child with CallerMemory, calls rev_child via
+        // DELEGATECALL (reverts storage mutations on parent!), re-reads parent slots 0..1, returns all.
+        let mut parent_bc = vec![
+            0x60, 0x80, 0x60, 0x40, 0x52, // prologue
+            // Seed parent slots 0..1
+            0x60, 7, 0x60, 0, 0x55, 0x60, 8, 0x60, 1, 0x55,
+            // Write 96B calldata payload to 0x00..0x60
+            0x63, 0xDE, 0xAD, 0xBE, 0xEF, 0x60, 0xE0, 0x1B, 0x5F, 0x52, 0x61, 0x12, 0x34, 0x60,
+            0x20, 0x52, 0x61, 0x56, 0x78, 0x60, 0x40, 0x52,
+            // CALL(child, args=0x00..0x60, ret=0x80..0x1C0)
+            0x61, 0x01, 0x40, 0x60, 0x80, 0x60, 0x60, 0x5F, 0x5F, 0x61, 0x40, 0x02, 0x62, 0x04,
+            0x00, 0x00, 0xF1, 0x50,
+            // DELEGATECALL(rev_child) -> reverts slot writes on parent!
+            0x5F, 0x5F, 0x5F, 0x5F, 0x61, 0x40, 0x03, 0x61, 0x80, 0x00, 0xF4, 0x50,
+            // Parent re-reads slot 0 & slot 1 (must still be 7 & 8!)
+            0x60, 0, 0x54, 0x60, 1, 0x54, 0x01, 0x61, 0x01, 0xC0, 0x52, 0x61, 0x01, 0xE0, 0x5F,
+            0xF3,
+        ];
+        let _ = &mut parent_bc;
+
+        let mut accounts = BTreeMap::new();
+        accounts.insert(
+            target,
+            (
+                1,
+                U256::from(100),
+                Some(make_code(&parent_bc)),
+                BTreeMap::new(),
+            ),
+        );
+        accounts.insert(
+            child,
+            (
+                1,
+                U256::from(50),
+                Some(make_code(&child_bc)),
+                BTreeMap::new(),
+            ),
+        );
+        accounts.insert(
+            rev_child,
+            (
+                1,
+                U256::zero(),
+                Some(make_code(&rev_child_bc)),
+                BTreeMap::new(),
+            ),
+        );
+
+        let rep = run_rich_three_way(
+            &accounts,
+            target,
+            Fork::Prague,
+            500_000,
+            &[0xAA, 0xBB, 0xCC],
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(matches!(rep.result, crate::errors::TxResult::Success));
+
+        // Exact gas walk for Solidity `60 80 60 40 52` prologue:
+        // (a) cold 0 -> 96 B (exact OOG at 17, success at 18 + 2 for GAS + ...)
+        // (b) warm >= 96 B (second prologue: 9 gas)
+        // (c) partial pre-expanded 32 B and 64 B memory before prologue
+        let prologue_cases: &[Vec<u8>] = &[
+            vec![0x60, 0x80, 0x60, 0x40, 0x52, 0x00],
+            vec![
+                0x60, 0x80, 0x60, 0x40, 0x52, 0x60, 0x80, 0x60, 0x40, 0x52, 0x00,
+            ],
+            vec![0x5F, 0x5F, 0x52, 0x60, 0x80, 0x60, 0x40, 0x52, 0x00], // mem_len == 32
+            vec![0x5F, 0x60, 0x20, 0x52, 0x60, 0x80, 0x60, 0x40, 0x52, 0x00], // mem_len == 64
+        ];
+        for bc in prologue_cases {
+            let mut accs = BTreeMap::new();
+            accs.insert(
+                target,
+                (1, U256::zero(), Some(make_code(bc)), BTreeMap::new()),
+            );
+            for exec_gas in 0..=40u64 {
+                let _ = run_rich_three_way(
+                    &accs,
+                    target,
+                    Fork::Prague,
+                    21_000 + exec_gas,
+                    &[],
+                    false,
+                    false,
+                    false,
+                    false,
+                );
+            }
+        }
+
+        // Stack depth boundary (1022 succeeds, 1023 overflows on 2nd PUSH1, 1024 overflows on 1st)
+        for depth in [1022usize, 1023, 1024] {
+            let mut bc = vec![0x5F; depth];
+            bc.extend_from_slice(&[0x60, 0x80, 0x60, 0x40, 0x52, 0x00]);
+            let mut accs = BTreeMap::new();
+            accs.insert(
+                target,
+                (1, U256::zero(), Some(make_code(&bc)), BTreeMap::new()),
+            );
+            let _ = run_rich_three_way(
+                &accs,
+                target,
+                Fork::Prague,
+                200_000,
+                &[],
+                false,
+                false,
+                false,
+                false,
+            );
+        }
+    }
+
+    #[test]
+    fn tco_zero_bailout_differential_fuzzer_5120_programs() {
+        use crate::vm::AtomicCancel;
+        use std::sync::atomic::AtomicBool;
+
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn u8(&mut self) -> u8 {
+                self.next() as u8
+            }
+            fn range(&mut self, n: usize) -> usize {
+                (self.next() as usize) % n
+            }
+        }
+
+        let sender = Address::from_low_u64_be(0x1001);
+        let target = Address::from_low_u64_be(0x5001);
+        let callee = Address::from_low_u64_be(0x5002);
+        let eoa_nonempty = Address::from_low_u64_be(0x5003);
+        let eoa_empty = Address::from_low_u64_be(0x5004);
+        let forks = [
+            Fork::Shanghai,
+            Fork::Cancun,
+            Fork::Prague,
+            Fork::Osaka,
+            Fork::Amsterdam,
+        ];
+        let flag_false = AtomicBool::new(false);
+
+        // Fixed nested callee exercising CallerMemory calldata, prologue grow, LOG1, EXP, SLOAD/SSTORE
+        let callee_bc = vec![
+            0x60, 0x80, 0x60, 0x40, 0x52, // prologue 0->96B
+            0x5F, 0x35, // CALLDATALOAD(0)
+            0x60, 0x20, 0x35, // CALLDATALOAD(32)
+            0x01, // ADD
+            0x60, 0x03, 0x90, 0x0A, // EXP(sum, 3)
+            0x60, 0x01, 0x55, // SSTORE(1, val)
+            0x60, 0x01, 0x54, // SLOAD(1)
+            0x5F, 0x52, // MSTORE(0, val)
+            0x60, 0xAB, 0x60, 0x20, 0x5F, 0xA1, // LOG1(0, 32, 0xAB)
+            0x47, 0x60, 0x20, 0x52, // MSTORE(32, SELFBALANCE)
+            // Revert iff CALLDATASIZE == 1 (tests log + storage rollback! JUMPDEST is at 0x2C.)
+            0x36, 0x60, 0x01, 0x14, 0x60, 0x2C, 0x57, 0x60, 0x40, 0x5F, 0xF3, // RETURN(0, 64)
+            0x5B, 0x5F, 0x5F, 0xFD, // JUMPDEST (0x2C); REVERT(0, 0)
+        ];
+        let callee_code = make_code(&callee_bc);
+
+        let mut rng = Rng(0x7922_C0DE_CAFE_BEEF);
+        for case_idx in 0..5_120usize {
+            let fork = forks[case_idx % forks.len()];
+            let cancel_kind = case_idx % 3;
+            let cd_len = match rng.range(6) {
+                0 => 0,
+                1 => 3,
+                2 => 4,
+                3 => 31,
+                4 => 64,
+                _ => 96,
+            };
+            let mut calldata = vec![0u8; cd_len];
+            for b in &mut calldata {
+                *b = rng.u8();
+            }
+
+            let mut bc = Vec::with_capacity(220);
+            // 75% start with Solidity's `60 80 60 40 52` prologue (cold 0 -> 96B)
+            if rng.range(4) != 0 {
+                bc.extend_from_slice(&[0x60, 0x80, 0x60, 0x40, 0x52]);
+            }
+            // Seed stack with 6 small/diverse values
+            for _ in 0..6 {
+                match rng.range(4) {
+                    0 => bc.push(0x5F),
+                    1 => bc.extend_from_slice(&[0x60, rng.u8()]),
+                    2 => bc.extend_from_slice(&[0x61, rng.u8(), rng.u8()]),
+                    _ => bc.extend_from_slice(&[0x5F, 0x19]), // U256::MAX
+                }
+            }
+
+            let num_ops = 10 + rng.range(24);
+            for _ in 0..num_ops {
+                match rng.range(22) {
+                    // EXP with diverse exponents (0, 1, small, large)
+                    0 | 1 => {
+                        let exp_imm = [0u8, 1, 2, 3, 7, 16, 255][rng.range(7)];
+                        let base_imm = [0u8, 1, 2, 3, 10, 255][rng.range(6)];
+                        bc.extend_from_slice(&[0x60, exp_imm, 0x60, base_imm, 0x0A]);
+                    }
+                    // LOG0..LOG4 (zero-size with MAX offset or in-bounds 0..64B)
+                    2 | 3 => {
+                        let topics = rng.range(5);
+                        for _ in 0..topics {
+                            bc.extend_from_slice(&[0x60, rng.u8()]);
+                        }
+                        if rng.range(3) == 0 {
+                            bc.extend_from_slice(&[0x5F, 0x5F, 0x19]); // offset=MAX, len=0
+                        } else {
+                            let off = (rng.range(3) * 32) as u8;
+                            let len = [0u8, 1, 16, 32][rng.range(4)];
+                            bc.extend_from_slice(&[0x60, len, 0x60, off]);
+                        }
+                        bc.push(0xA0 + topics as u8);
+                    }
+                    // SELFBALANCE
+                    4 => bc.push(0x47),
+                    // BALANCE / EXTCODESIZE / EXTCODEHASH on self, origin, precompile, callee, eoa_nonempty, eoa_empty
+                    5 | 6 | 7 => {
+                        match rng.range(6) {
+                            0 => bc.push(0x30),                             // ADDRESS (self)
+                            1 => bc.push(0x32),                             // ORIGIN (warm)
+                            2 => bc.extend_from_slice(&[0x60, 0x01]),       // precompile 0x01
+                            3 => bc.extend_from_slice(&[0x61, 0x50, 0x02]), // callee
+                            4 => bc.extend_from_slice(&[0x61, 0x50, 0x03]), // eoa_nonempty
+                            _ => bc.extend_from_slice(&[0x61, 0x50, 0x04]), // eoa_empty
+                        }
+                        let q = [0x31u8, 0x3B, 0x3F][rng.range(3)];
+                        bc.push(q);
+                    }
+                    // 4-slot + 5th-slot SLOAD/SSTORE
+                    8 | 9 | 10 => {
+                        let slot = rng.range(6) as u8;
+                        if rng.range(2) == 0 {
+                            bc.extend_from_slice(&[0x60, slot, 0x54]);
+                        } else {
+                            bc.extend_from_slice(&[0x60, rng.u8(), 0x60, slot, 0x55]);
+                        }
+                    }
+                    // CALLDATALOAD (+ selector fusion + PUSH0 + CALLDATACOPY)
+                    11 | 12 => match rng.range(4) {
+                        0 => bc.extend_from_slice(&[0x5F, 0x35, 0x60, 0xE0, 0x1C]),
+                        1 => bc.extend_from_slice(&[0x60, (rng.range(4) * 32) as u8, 0x35]),
+                        2 => bc.extend_from_slice(&[0x60, 0x20, 0x5F, 0x60, 0x40, 0x37]),
+                        _ => bc.extend_from_slice(&[0x5F, 0x19, 0x35]),
+                    },
+                    // Nested CALL / STATICCALL to callee (with CallerMemory calldata)
+                    13 => {
+                        let args_len = [0u8, 1, 32, 64][rng.range(4)];
+                        if rng.range(3) == 0 {
+                            // STATICCALL (callee's SSTORE/LOG1 will revert!)
+                            bc.extend_from_slice(&[
+                                0x60, 0x40, 0x5F, 0x60, args_len, 0x5F, 0x61, 0x50, 0x02, 0x62,
+                                0x01, 0x00, 0x00, 0xFA,
+                            ]);
+                        } else {
+                            bc.extend_from_slice(&[
+                                0x60, 0x40, 0x5F, 0x60, args_len, 0x5F, 0x5F, 0x61, 0x50, 0x02,
+                                0x62, 0x01, 0x00, 0x00, 0xF1,
+                            ]);
+                        }
+                    }
+                    // MLOAD / MSTORE / MSTORE8 (in-bounds & grow)
+                    14 | 15 => {
+                        let off = [0u8, 0x20, 0x40, 0x80, 0xFF][rng.range(5)];
+                        match rng.range(3) {
+                            0 => bc.extend_from_slice(&[0x60, off, 0x51]),
+                            1 => bc.extend_from_slice(&[0x60, rng.u8(), 0x60, off, 0x52]),
+                            _ => bc.extend_from_slice(&[0x60, rng.u8(), 0x60, off, 0x53]),
+                        }
+                    }
+                    // KECCAK256 (64B memo + other sizes)
+                    16 => {
+                        let len = [0u8, 32, 64][rng.range(3)];
+                        bc.extend_from_slice(&[0x60, len, 0x5F, 0x20]);
+                    }
+                    // Repeat Solidity prologue mid-execution (warm or partial)
+                    17 => bc.extend_from_slice(&[0x60, 0x80, 0x60, 0x40, 0x52]),
+                    // GAS + ALU
+                    18 | 19 => {
+                        let op = [0x01u8, 0x02, 0x03, 0x16, 0x17, 0x18, 0x5A][rng.range(7)];
+                        bc.push(op);
+                    }
+                    // POP / DUP1 / SWAP1
+                    _ => bc.push([0x50u8, 0x80, 0x90][rng.range(3)]),
+                }
+            }
+            // Epilogue: store GAS + top at 0x00..0x40 and RETURN(0, 64)
+            bc.extend_from_slice(&[0x5A, 0x5F, 0x52, 0x60, 0x20, 0x52, 0x60, 0x40, 0x5F, 0xF3]);
+
+            let mut initial_storage = BTreeMap::new();
+            for s in 0..4u64 {
+                initial_storage.insert(H256::from_low_u64_be(s), U256::from(100 + s));
+            }
+            let mut accounts = BTreeMap::new();
+            accounts.insert(
+                target,
+                (1, U256::from(9999), Some(make_code(&bc)), initial_storage),
+            );
+            accounts.insert(
+                callee,
+                (
+                    1,
+                    U256::from(500),
+                    Some(callee_code.clone()),
+                    BTreeMap::new(),
+                ),
+            );
+            accounts.insert(eoa_nonempty, (1, U256::from(42), None, BTreeMap::new()));
+            accounts.insert(eoa_empty, (0, U256::zero(), None, BTreeMap::new()));
+
+            let mut floor_gas = 21_000u64;
+            let token_mult = if fork >= Fork::Amsterdam {
+                16u64
+            } else {
+                10u64
+            };
+            for &b in &calldata {
+                let tokens = if b == 0 { 1u64 } else { 4u64 };
+                floor_gas += tokens * token_mult;
+            }
+            // Add Amsterdam intrinsic value/recipient margin
+            floor_gas += 10_000;
+            let gas_limit = if case_idx < 128 {
+                floor_gas + (case_idx as u64) * 50
+            } else if rng.range(3) == 0 {
+                floor_gas + (rng.range(5_000) as u64)
+            } else {
+                floor_gas + 300_000
+            };
+
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 0,
+                max_fee_per_gas: 1,
+                gas_limit,
+                to: TxKind::Call(target),
+                value: U256::from(7),
+                data: Bytes::copy_from_slice(&calldata),
+                ..Default::default()
+            });
+            let make_env = || {
+                let mut env = Environment {
+                    origin: sender,
+                    gas_limit,
+                    block_gas_limit: 30_000_000,
+                    block_number: 22_000_123,
+                    chain_id: U256::from(1),
+                    base_fee_per_gas: U256::from(15_000_000_000u64),
+                    tx_max_fee_per_gas: Some(U256::from(20_000_000_000u64)),
+                    gas_price: U256::from(17_000_000_000u64),
+                    ..Default::default()
+                };
+                env.config.fork = fork;
+                env
+            };
+            let make_db = || {
+                GeneralizedDatabase::new(Arc::new(RichEnvDb {
+                    sender,
+                    accounts: accounts.clone(),
+                }))
+            };
+
+            // 1. TCO
+            let mut db_tco = make_db();
+            let mut vm_tco = VM::new(
+                make_env(),
+                &mut db_tco,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            let never_cancel = || false;
+            match cancel_kind {
+                1 => vm_tco.cancel_atomic = Some(AtomicCancel::from_flag(&flag_false)),
+                2 => vm_tco.cancel_check = Some(&never_cancel),
+                _ => {}
+            }
+            let tco_rep = vm_tco.execute().unwrap();
+
+            // 2. Canonical traced (`run_dispatch::<true, false>`)
+            let mut db_ref = make_db();
+            let mut vm_ref = VM::new(
+                make_env(),
+                &mut db_ref,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            vm_ref.opcode_tracer.active = true;
+            vm_ref.opcode_tracer.cfg.disable_storage = true;
+            let ref_rep = vm_ref.execute().unwrap();
+
+            assert_eq!(
+                tco_rep.result, ref_rep.result,
+                "zero-bailout fuzz #{case_idx} fork={fork:?} cancel={cancel_kind} result"
+            );
+            assert_eq!(
+                tco_rep.gas_used, ref_rep.gas_used,
+                "zero-bailout fuzz #{case_idx} fork={fork:?} cancel={cancel_kind} gas_used"
+            );
+            assert_eq!(
+                tco_rep.gas_spent, ref_rep.gas_spent,
+                "zero-bailout fuzz #{case_idx} fork={fork:?} cancel={cancel_kind} gas_spent"
+            );
+            assert_eq!(
+                tco_rep.gas_refunded, ref_rep.gas_refunded,
+                "zero-bailout fuzz #{case_idx} fork={fork:?} cancel={cancel_kind} gas_refunded"
+            );
+            assert_eq!(
+                tco_rep.state_gas_used, ref_rep.state_gas_used,
+                "zero-bailout fuzz #{case_idx} fork={fork:?} cancel={cancel_kind} state_gas_used"
+            );
+            assert_eq!(
+                tco_rep.output, ref_rep.output,
+                "zero-bailout fuzz #{case_idx} fork={fork:?} cancel={cancel_kind} output"
+            );
+            assert_eq!(
+                tco_rep.logs, ref_rep.logs,
+                "zero-bailout fuzz #{case_idx} fork={fork:?} cancel={cancel_kind} logs"
+            );
+
+            // Also compare against non-TCO `run_dispatch_fast` on every 8th case (640 full 3-way checks)
+            if case_idx % 8 == 0 {
+                let mut db_fast = make_db();
+                let mut vm_fast = VM::new(
+                    make_env(),
+                    &mut db_fast,
+                    &tx,
+                    crate::tracing::LevmCallTracer::disabled(),
+                    VMType::L1,
+                    ethrex_crypto::native_crypto(),
+                    None,
+                )
+                .unwrap();
+                let fast_ctx = {
+                    if vm_fast.prepare_execution().is_ok() {
+                        Some(vm_fast.run_dispatch_fast().unwrap())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(fast_ctx) = fast_ctx {
+                    let mut db_tco2 = make_db();
+                    let mut vm_tco2 = VM::new(
+                        make_env(),
+                        &mut db_tco2,
+                        &tx,
+                        crate::tracing::LevmCallTracer::disabled(),
+                        VMType::L1,
+                        ethrex_crypto::native_crypto(),
+                        None,
+                    )
+                    .unwrap();
+                    vm_tco2.prepare_execution().unwrap();
+                    let tco_ctx = vm_tco2.run_dispatch_tco().unwrap();
+                    assert_eq!(
+                        tco_ctx, fast_ctx,
+                        "zero-bailout fuzz #{case_idx} TCO vs run_dispatch_fast mismatch"
+                    );
+                }
             }
         }
     }

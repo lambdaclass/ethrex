@@ -1571,9 +1571,7 @@ fn point_evaluation(
 
     // The first 32 bytes consist of the number of field elements in the blob, and the
     // other 32 bytes consist of the modulus used in the BLS signature scheme.
-    let output = POINT_EVALUATION_OUTPUT_BYTES.to_vec();
-
-    Ok(Bytes::from(output))
+    Ok(Bytes::from_static(&POINT_EVALUATION_OUTPUT_BYTES))
 }
 
 /// Signature verification in the "secp256r1" elliptic curve

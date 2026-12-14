@@ -33,7 +33,8 @@ use tracing::{Level, error, info, warn};
 
 use crate::{
     initializers::{
-        get_network, init_blockchain, init_store, init_tracing, load_store, regenerate_head_state,
+        get_network, init_blockchain, init_store, init_store_with_config, init_tracing, load_store,
+        regenerate_head_state,
     },
     utils::{
         self, default_datadir, get_client_version, get_client_version_string,
@@ -111,9 +112,10 @@ pub struct Options {
         help = "RocksDB shared block cache size in bytes, the effective ceiling on RocksDB's \
                 resident memory. Defaults to 40% of the memory available to the process \
                 (physical or cgroup limit, whichever is lower), clamped to 512 MiB..=12 GiB \
-                (..=10 GiB when that memory is 8 to 32 GiB, where the flat state cache takes \
-                the difference); where no limit can be detected (no readable /proc, e.g. \
-                outside Linux) it defaults to the 12 GiB ceiling.",
+                (..=10 GiB when that memory is 8 to 32 GiB; separately, the flat state cache \
+                defaults to 2 GiB on 8..<28 GiB hosts and 4 GiB on >=28 GiB hosts); where no \
+                limit can be detected (no readable /proc, e.g. outside Linux) it defaults to \
+                the 12 GiB ceiling.",
         help_heading = "Storage options",
         env = "ETHREX_ROCKSDB_BLOCK_CACHE_SIZE"
     )]
@@ -1054,10 +1056,18 @@ impl Subcommand {
                 } else {
                     BlockchainType::L1
                 };
-                import_blocks_bench(
+                let store_config = ethrex_storage::StoreConfig {
+                    code_cache_size: opts.code_cache_size,
+                    ..opts
+                        .rocksdb_block_cache_size
+                        .map(ethrex_storage::StoreConfig::with_rocksdb_block_cache_size)
+                        .unwrap_or_default()
+                };
+                import_blocks_bench_with_store_config(
                     &path,
                     &effective_datadir,
                     genesis,
+                    store_config,
                     BlockchainOptions {
                         r#type: blockchain_type,
                         perf_logs_enabled: true,
@@ -1559,9 +1569,30 @@ pub async fn import_blocks_bench(
     export_bal_path: Option<&str>,
     with_bal_path: Option<&str>,
 ) -> Result<(), ChainError> {
+    import_blocks_bench_with_store_config(
+        path,
+        datadir,
+        genesis,
+        ethrex_storage::StoreConfig::default(),
+        blockchain_opts,
+        export_bal_path,
+        with_bal_path,
+    )
+    .await
+}
+
+pub async fn import_blocks_bench_with_store_config(
+    path: &str,
+    datadir: &Path,
+    genesis: Genesis,
+    store_config: ethrex_storage::StoreConfig,
+    blockchain_opts: BlockchainOptions,
+    export_bal_path: Option<&str>,
+    with_bal_path: Option<&str>,
+) -> Result<(), ChainError> {
     let start_time = Instant::now();
     init_datadir(datadir);
-    let store = init_store(datadir, genesis).await?;
+    let store = init_store_with_config(datadir, genesis, store_config).await?;
     let blockchain = init_blockchain(store.clone(), blockchain_opts);
     regenerate_head_state(&store, &blockchain).await.unwrap();
     let path_metadata =

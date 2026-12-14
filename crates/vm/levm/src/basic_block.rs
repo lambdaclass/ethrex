@@ -814,6 +814,13 @@ pub(crate) struct FusedBlockEnv<'a> {
 
 /// Executes a verified fused basic block `[start_pc .. end_pc)` with zero per-opcode gas or
 /// stack bounds checks, taking `sp` directly and returning the updated `(pc, sp)` in registers.
+///
+/// # Safety
+/// - `sp <= STACK_LIMIT`, and every slot in `stack_values[sp..STACK_LIMIT]` must be initialized.
+/// - `STACK_LIMIT - sp >= bb.min_stack` and `(STACK_LIMIT - sp) + bb.max_growth <= STACK_LIMIT`
+///   for the analyzed fused block starting at `start_pc` and ending at `end_pc`.
+/// - `dispatch_buf` must be the padded bytecode buffer containing the validated block
+///   `[start_pc .. end_pc)`.
 #[cfg(not(feature = "perf_opcode_timings"))]
 #[inline]
 #[expect(
@@ -823,8 +830,8 @@ pub(crate) struct FusedBlockEnv<'a> {
     clippy::indexing_slicing,
     reason = "caller verified gas, stack depth bounds, and analyzed bytecode range"
 )]
-pub(crate) fn execute_fused_block_regs(
-    stack_values: &mut [U256; crate::constants::STACK_LIMIT],
+pub(crate) unsafe fn execute_fused_block_regs(
+    stack_values: &mut [core::mem::MaybeUninit<U256>; crate::constants::STACK_LIMIT],
     dispatch_buf: &[u8],
     env: &FusedBlockEnv<'_>,
     start_pc: usize,
@@ -847,13 +854,13 @@ pub(crate) fn execute_fused_block_regs(
             }
             0x5F => {
                 sp -= 1;
-                unsafe { store_u64(&mut *vals.add(sp), 0) };
+                unsafe { (*vals.add(sp)).write(U256([0, 0, 0, 0])) };
             }
             0x60 => {
                 let imm = unsafe { *buf.add(pc) } as u64;
                 pc += 1;
                 sp -= 1;
-                unsafe { store_u64(&mut *vals.add(sp), imm) };
+                unsafe { (*vals.add(sp)).write(U256([imm, 0, 0, 0])) };
             }
             0x61 => {
                 let b0 = unsafe { *buf.add(pc) };
@@ -861,26 +868,26 @@ pub(crate) fn execute_fused_block_regs(
                 pc += 2;
                 sp -= 1;
                 let imm = u16::from_be_bytes([b0, b1]) as u64;
-                unsafe { store_u64(&mut *vals.add(sp), imm) };
+                unsafe { (*vals.add(sp)).write(U256([imm, 0, 0, 0])) };
             }
             0x63 => {
                 let imm = u32::from_be_bytes(unsafe { *(buf.add(pc).cast::<[u8; 4]>()) }) as u64;
                 pc += 4;
                 sp -= 1;
-                unsafe { store_u64(&mut *vals.add(sp), imm) };
+                unsafe { (*vals.add(sp)).write(U256([imm, 0, 0, 0])) };
             }
             0x73 => {
                 let bytes = unsafe { *(buf.add(pc).cast::<[u8; 20]>()) };
                 pc += 20;
                 sp -= 1;
-                unsafe { *vals.add(sp) = u256_from_20_be(&bytes) };
+                unsafe { (*vals.add(sp)).write(u256_from_20_be(&bytes)) };
             }
             0x7F => {
                 let bytes = unsafe { *(buf.add(pc).cast::<[u8; 32]>()) };
                 pc += 32;
                 sp -= 1;
                 unsafe {
-                    *vals.add(sp) = ethrex_common::utils::u256_from_big_endian_const(bytes);
+                    (*vals.add(sp)).write(ethrex_common::utils::u256_from_big_endian_const(bytes));
                 }
             }
             0x62..=0x7E => {
@@ -891,17 +898,17 @@ pub(crate) fn execute_fused_block_regs(
                 if n <= 8 {
                     let mut tmp = [0u8; 8];
                     tmp[8 - n..].copy_from_slice(bytes);
-                    unsafe { store_u64(&mut *vals.add(sp), u64::from_be_bytes(tmp)) };
+                    unsafe { (*vals.add(sp)).write(U256([u64::from_be_bytes(tmp), 0, 0, 0])) };
                 } else {
-                    unsafe { *vals.add(sp) = U256::from_big_endian(bytes) };
+                    unsafe { (*vals.add(sp)).write(U256::from_big_endian(bytes)) };
                 }
             }
             0x80..=0x8F => {
                 let idx = usize::from(op - 0x80);
                 unsafe {
-                    let v = *vals.add(sp + idx);
+                    let v = (*vals.add(sp + idx)).assume_init();
                     sp -= 1;
-                    *vals.add(sp) = v;
+                    (*vals.add(sp)).write(v);
                 }
             }
             0x90..=0x9F => {
@@ -911,51 +918,51 @@ pub(crate) fn execute_fused_block_regs(
                 }
             }
             0x01 => unsafe {
-                let a = *vals.add(sp);
+                let a = (*vals.add(sp)).assume_init();
                 sp += 1;
-                let slot = &mut *vals.add(sp);
+                let slot = (*vals.add(sp)).assume_init_mut();
                 *slot = a.overflowing_add(*slot).0;
             },
             0x02 => unsafe {
-                let a = *vals.add(sp);
+                let a = (*vals.add(sp)).assume_init();
                 sp += 1;
-                let slot = &mut *vals.add(sp);
+                let slot = (*vals.add(sp)).assume_init_mut();
                 *slot = wrapping_mul(&a, slot);
             },
             0x03 => unsafe {
-                let a = *vals.add(sp);
+                let a = (*vals.add(sp)).assume_init();
                 sp += 1;
-                let slot = &mut *vals.add(sp);
+                let slot = (*vals.add(sp)).assume_init_mut();
                 *slot = a.overflowing_sub(*slot).0;
             },
             0x04 => unsafe {
-                let a = *vals.add(sp);
+                let a = (*vals.add(sp)).assume_init();
                 sp += 1;
-                let slot = &mut *vals.add(sp);
+                let slot = (*vals.add(sp)).assume_init_mut();
                 *slot = ethrex_crypto::u256_div::div(a, *slot);
             },
             0x06 => unsafe {
-                let a = *vals.add(sp);
+                let a = (*vals.add(sp)).assume_init();
                 sp += 1;
-                let slot = &mut *vals.add(sp);
+                let slot = (*vals.add(sp)).assume_init_mut();
                 *slot = ethrex_crypto::u256_div::rem(a, *slot);
             },
             0x10 => unsafe {
-                let a = *vals.add(sp);
+                let a = (*vals.add(sp)).assume_init();
                 sp += 1;
-                let slot = &mut *vals.add(sp);
+                let slot = (*vals.add(sp)).assume_init_mut();
                 store_u64(slot, u64::from(a < *slot));
             },
             0x11 => unsafe {
-                let a = *vals.add(sp);
+                let a = (*vals.add(sp)).assume_init();
                 sp += 1;
-                let slot = &mut *vals.add(sp);
+                let slot = (*vals.add(sp)).assume_init_mut();
                 store_u64(slot, u64::from(a > *slot));
             },
             0x12 => unsafe {
-                let lhs = *vals.add(sp);
+                let lhs = (*vals.add(sp)).assume_init();
                 sp += 1;
-                let slot = &mut *vals.add(sp);
+                let slot = (*vals.add(sp)).assume_init_mut();
                 let rhs = *slot;
                 let res = match (lhs.bit(255), rhs.bit(255)) {
                     (false, true) => 0,
@@ -965,9 +972,9 @@ pub(crate) fn execute_fused_block_regs(
                 store_u64(slot, res);
             },
             0x13 => unsafe {
-                let lhs = *vals.add(sp);
+                let lhs = (*vals.add(sp)).assume_init();
                 sp += 1;
-                let slot = &mut *vals.add(sp);
+                let slot = (*vals.add(sp)).assume_init_mut();
                 let rhs = *slot;
                 let res = match (lhs.bit(255), rhs.bit(255)) {
                     (false, true) => 1,
@@ -977,42 +984,42 @@ pub(crate) fn execute_fused_block_regs(
                 store_u64(slot, res);
             },
             0x14 => unsafe {
-                let a = *vals.add(sp);
+                let a = (*vals.add(sp)).assume_init();
                 sp += 1;
-                let slot = &mut *vals.add(sp);
+                let slot = (*vals.add(sp)).assume_init_mut();
                 store_u64(slot, u64::from(a == *slot));
             },
             0x15 => unsafe {
-                let slot = &mut *vals.add(sp);
+                let slot = (*vals.add(sp)).assume_init_mut();
                 let z = u64::from(slot.is_zero());
                 store_u64(slot, z);
             },
             0x16 => unsafe {
-                let a = *vals.add(sp);
+                let a = (*vals.add(sp)).assume_init();
                 sp += 1;
-                let slot = &mut *vals.add(sp);
+                let slot = (*vals.add(sp)).assume_init_mut();
                 *slot = a & *slot;
             },
             0x17 => unsafe {
-                let a = *vals.add(sp);
+                let a = (*vals.add(sp)).assume_init();
                 sp += 1;
-                let slot = &mut *vals.add(sp);
+                let slot = (*vals.add(sp)).assume_init_mut();
                 *slot = a | *slot;
             },
             0x18 => unsafe {
-                let a = *vals.add(sp);
+                let a = (*vals.add(sp)).assume_init();
                 sp += 1;
-                let slot = &mut *vals.add(sp);
+                let slot = (*vals.add(sp)).assume_init_mut();
                 *slot = a ^ *slot;
             },
             0x19 => unsafe {
-                let slot = &mut *vals.add(sp);
+                let slot = (*vals.add(sp)).assume_init_mut();
                 *slot = !*slot;
             },
             0x1A => unsafe {
-                let index = *vals.add(sp);
+                let index = (*vals.add(sp)).assume_init();
                 sp += 1;
-                let slot = &mut *vals.add(sp);
+                let slot = (*vals.add(sp)).assume_init_mut();
                 let byte_val: u64 =
                     if (index.0[1] | index.0[2] | index.0[3]) == 0 && index.0[0] < 32 {
                         let idx = index.0[0] as usize;
@@ -1025,27 +1032,27 @@ pub(crate) fn execute_fused_block_regs(
                 store_u64(slot, byte_val);
             },
             0x1B => unsafe {
-                let shift_amount = *vals.add(sp);
+                let shift_amount = (*vals.add(sp)).assume_init();
                 sp += 1;
-                let slot = &mut *vals.add(sp);
+                let slot = (*vals.add(sp)).assume_init_mut();
                 *slot = match u8::try_from(shift_amount) {
                     Ok(s) => shift_left(slot, s),
                     Err(_) => U256::zero(),
                 };
             },
             0x1C => unsafe {
-                let shift_amount = *vals.add(sp);
+                let shift_amount = (*vals.add(sp)).assume_init();
                 sp += 1;
-                let slot = &mut *vals.add(sp);
+                let slot = (*vals.add(sp)).assume_init_mut();
                 *slot = match u8::try_from(shift_amount) {
                     Ok(s) => shift_right(slot, s, 0),
                     Err(_) => U256::zero(),
                 };
             },
             0x1D => unsafe {
-                let shift_amount = *vals.add(sp);
+                let shift_amount = (*vals.add(sp)).assume_init();
                 sp += 1;
-                let slot = &mut *vals.add(sp);
+                let slot = (*vals.add(sp)).assume_init_mut();
                 let fill = 0u64.wrapping_sub(slot.0[3] >> 63);
                 *slot = match u8::try_from(shift_amount) {
                     Ok(s) => shift_right(slot, s, fill),
@@ -1054,35 +1061,35 @@ pub(crate) fn execute_fused_block_regs(
             },
             0x30 => {
                 sp -= 1;
-                unsafe { *vals.add(sp) = u256_from_20_be(env.to) };
+                unsafe { (*vals.add(sp)).write(u256_from_20_be(env.to)) };
             }
             0x33 => {
                 sp -= 1;
-                unsafe { *vals.add(sp) = u256_from_20_be(env.msg_sender) };
+                unsafe { (*vals.add(sp)).write(u256_from_20_be(env.msg_sender)) };
             }
             0x34 => {
                 sp -= 1;
-                unsafe { *vals.add(sp) = *env.msg_value };
+                unsafe { (*vals.add(sp)).write(*env.msg_value) };
             }
             0x36 => {
                 sp -= 1;
-                unsafe { store_u64(&mut *vals.add(sp), env.calldata_len as u64) };
+                unsafe { (*vals.add(sp)).write(U256([env.calldata_len as u64, 0, 0, 0])) };
             }
             0x38 => {
                 sp -= 1;
-                unsafe { store_u64(&mut *vals.add(sp), env.bytecode_len as u64) };
+                unsafe { (*vals.add(sp)).write(U256([env.bytecode_len as u64, 0, 0, 0])) };
             }
             0x3D => {
                 sp -= 1;
-                unsafe { store_u64(&mut *vals.add(sp), env.sub_return_data_len as u64) };
+                unsafe { (*vals.add(sp)).write(U256([env.sub_return_data_len as u64, 0, 0, 0])) };
             }
             0x58 => {
                 sp -= 1;
-                unsafe { store_u64(&mut *vals.add(sp), op_pc as u64) };
+                unsafe { (*vals.add(sp)).write(U256([op_pc as u64, 0, 0, 0])) };
             }
             0x59 => {
                 sp -= 1;
-                unsafe { store_u64(&mut *vals.add(sp), env.memory_len as u64) };
+                unsafe { (*vals.add(sp)).write(U256([env.memory_len as u64, 0, 0, 0])) };
             }
             _ => {
                 unreachable!("unexpected opcode {op:#x} inside fused basic block");
