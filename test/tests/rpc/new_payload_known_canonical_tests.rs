@@ -796,9 +796,11 @@ async fn forkchoice_to_a_header_only_head_claiming_a_reachable_root_is_syncing()
     );
 }
 
-/// The same for a block whose body is stored too, but which was never executed.
+/// The same for a block whose body is stored too, but which was never executed (and is
+/// not a stashed payload): with its parent's state at hand, forkchoice executes it rather
+/// than trust the root it claims, finds it invalid, and does not make it canonical.
 #[tokio::test]
-async fn forkchoice_to_a_stored_unexecuted_head_claiming_a_reachable_root_is_syncing() {
+async fn forkchoice_executes_a_stored_unexecuted_head_claiming_a_reachable_root() {
     let (built_1, _, _) = blocks_1_and_2().await;
     let store = setup_store().await;
     let genesis = store.get_block_header(0).unwrap().unwrap();
@@ -810,8 +812,36 @@ async fn forkchoice_to_a_stored_unexecuted_head_claiming_a_reachable_root_is_syn
 
     let ctx = default_context_with_storage(store.clone()).await;
     let status = forkchoice_updated(&ctx, claimant.hash()).await;
-    assert_eq!(status["status"], "SYNCING", "{status}");
+    assert_eq!(status["status"], "INVALID", "{status}");
+    assert_eq!(status["latestValidHash"], json!(genesis.hash()), "{status}");
     assert!(!is_canonical(&store, &claimant));
+}
+
+/// A valid block whose body is stored but which was never executed here, and is not a
+/// stashed payload (a body synced from peers, or a block whose record of execution a
+/// restart dropped), on a parent whose state is at hand: forkchoice executes it and makes
+/// it canonical, instead of answering SYNCING and asking peers for what it already holds.
+#[tokio::test]
+async fn forkchoice_executes_a_valid_stored_unexecuted_head() {
+    let (built_1, _, _) = blocks_1_and_2().await;
+    let block_1 = built_1.payload.clone();
+    let store = store_with_unexecuted_block_1(&block_1, false).await;
+
+    let ctx = default_context_with_storage(store.clone()).await;
+    let status = forkchoice_updated(&ctx, block_1.hash()).await;
+    assert_eq!(status["status"], "VALID", "{status}");
+    assert!(is_canonical(&store, &block_1));
+    assert!(
+        store
+            .is_block_validated_async(
+                block_1.header.number,
+                block_1.hash(),
+                block_1.header.state_root
+            )
+            .await
+            .unwrap(),
+        "the block was executed"
+    );
 }
 
 /// The execution-witness RPC holds deep reorgs off while it executes (`try_hold_off_deep_reorgs`).
