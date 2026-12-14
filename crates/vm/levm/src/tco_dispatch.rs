@@ -1215,7 +1215,6 @@ def_binop_u256!(op_sar, gas_cost::SAR as i64, |shift_amount, slot| {
     store_u256(slot, res);
 });
 
-#[cold]
 extern "rust-preserve-none" fn op_addmod(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -1241,7 +1240,6 @@ extern "rust-preserve-none" fn op_addmod(
     }
 }
 
-#[cold]
 extern "rust-preserve-none" fn op_mulmod(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -1266,17 +1264,8 @@ extern "rust-preserve-none" fn op_mulmod(
                 // `is_native_keccak` is cached from the sealed inherent `(dyn Crypto)::is_native_keccak256()`
                 // pointer-identity check, which returns `true` ONLY for the process-wide
                 // `NativeCrypto` singleton (no custom provider override is possible). Call
-                // `NativeCrypto::mulmod256` directly without vtable indirection.
-                let a_bytes = multiplicand.to_big_endian();
-                let b_bytes = multiplier.to_big_endian();
-                let m_bytes = modulus.to_big_endian();
-                let result_bytes = ethrex_crypto::Crypto::mulmod256(
-                    &ethrex_crypto::NativeCrypto,
-                    &a_bytes,
-                    &b_bytes,
-                    &m_bytes,
-                );
-                out.0 = U256::from_big_endian(&result_bytes);
+                // `u256_div::mul_mod` directly on limbs without big-endian byte round-trips.
+                out.0 = u256_div::mul_mod(multiplicand, multiplier, modulus);
             } else {
                 // Custom Crypto providers may touch a retained Memory clone or unwind: bail to
                 // the cold path so exact pre-opcode registers are spilled and `tco_cache` is

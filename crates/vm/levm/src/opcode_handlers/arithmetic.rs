@@ -199,39 +199,41 @@ impl OpcodeHandler for OpMulModHandler {
                 .increase_consumed_gas(gas_cost::MULMOD)?;
             let _ = vm.current_call_frame.stack.pop::<3>()?;
             vm.current_call_frame.stack.push_zero()?;
+        } else if vm.crypto.is_native_keccak256() {
+            let product_mod = u256_div::mul_mod(multiplicand, multiplier, modulus);
+            vm.current_call_frame
+                .increase_consumed_gas(gas_cost::MULMOD)?;
+            let _ = vm.current_call_frame.stack.pop::<3>()?;
+            vm.current_call_frame.stack.push(product_mod)?;
         } else {
             let a_bytes = multiplicand.to_big_endian();
             let b_bytes = multiplier.to_big_endian();
             let m_bytes = modulus.to_big_endian();
-            let result_bytes = if vm.crypto.is_native_keccak256() {
-                vm.crypto.mulmod256(&a_bytes, &b_bytes, &m_bytes)
-            } else {
-                struct MulModUnwindGuard<'a> {
-                    call_frame: &'a mut crate::call_frame::CallFrame,
-                    opcode_tracer: &'a mut crate::opcode_tracer::LevmOpcodeTracer,
-                    completed: bool,
-                }
-                impl Drop for MulModUnwindGuard<'_> {
-                    #[inline]
-                    fn drop(&mut self) {
-                        self.call_frame.memory.refresh_cached_base_no_alloc();
-                        if !self.completed {
-                            self.call_frame.pc = self.call_frame.pc.saturating_sub(1);
-                            self.opcode_tracer.rollback_last_step();
-                        }
+            struct MulModUnwindGuard<'a> {
+                call_frame: &'a mut crate::call_frame::CallFrame,
+                opcode_tracer: &'a mut crate::opcode_tracer::LevmOpcodeTracer,
+                completed: bool,
+            }
+            impl Drop for MulModUnwindGuard<'_> {
+                #[inline]
+                fn drop(&mut self) {
+                    self.call_frame.memory.refresh_cached_base_no_alloc();
+                    if !self.completed {
+                        self.call_frame.pc = self.call_frame.pc.saturating_sub(1);
+                        self.opcode_tracer.rollback_last_step();
                     }
                 }
-                let crypto = vm.crypto;
-                let mut guard = MulModUnwindGuard {
-                    call_frame: &mut vm.current_call_frame,
-                    opcode_tracer: &mut vm.opcode_tracer,
-                    completed: false,
-                };
-                let out = crypto.mulmod256(&a_bytes, &b_bytes, &m_bytes);
-                guard.call_frame.memory.refresh_cached_base()?;
-                guard.completed = true;
-                out
+            }
+            let crypto = vm.crypto;
+            let mut guard = MulModUnwindGuard {
+                call_frame: &mut vm.current_call_frame,
+                opcode_tracer: &mut vm.opcode_tracer,
+                completed: false,
             };
+            let result_bytes = crypto.mulmod256(&a_bytes, &b_bytes, &m_bytes);
+            guard.call_frame.memory.refresh_cached_base()?;
+            guard.completed = true;
+            drop(guard);
             vm.current_call_frame
                 .increase_consumed_gas(gas_cost::MULMOD)?;
             let _ = vm.current_call_frame.stack.pop::<3>()?;

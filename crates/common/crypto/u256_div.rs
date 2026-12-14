@@ -274,13 +274,56 @@ pub fn add_mod(a: U256, b: U256, m: U256) -> U256 {
     udivrem(numerator, m.0).1
 }
 
-/// `(a * b) % m` over the full 512-bit product, or zero when `m` is zero.
+/// BN254 scalar field modulus `Fr` (`254` bits).
+const BN254_FR: [u64; 4] = [
+    0x43e1_f593_f000_0001,
+    0x2833_e848_79b9_7091,
+    0xb850_45b6_8181_585d,
+    0x3064_4e72_e131_a029,
+];
+
+/// `floor(2^509 / BN254_FR)` for exact 4-limb Barrett reduction.
+const BN254_FR_MU: [u64; 4] = [
+    0xc40e_074d_7c3b_d24b,
+    0xe289_0a40_13d1_015c,
+    0x560e_94b0_d00e_6028,
+    0xa948_e8c4_c474_094f,
+];
+
+/// BN254 base field modulus `Fq` (`254` bits).
+const BN254_FQ: [u64; 4] = [
+    0x3c20_8c16_d87c_fd47,
+    0x9781_6a91_6871_ca8d,
+    0xb850_45b6_8181_585d,
+    0x3064_4e72_e131_a029,
+];
+
+/// `floor(2^509 / BN254_FQ)` for exact 4-limb Barrett reduction.
+const BN254_FQ_MU: [u64; 4] = [
+    0xde75_db14_337f_21ca,
+    0x5d2c_bc2e_cf9a_9810,
+    0x560e_94b0_d00e_6027,
+    0xa948_e8c4_c474_094f,
+];
+
+/// Shared top limb of `BN254_FR` and `BN254_FQ` for a single-compare fast-path guard.
+const BN254_TOP_LIMB: u64 = 0x3064_4e72_e131_a029;
+
 #[inline(always)]
-pub fn mul_mod(a: U256, b: U256, m: U256) -> U256 {
-    if m.is_zero() {
-        return U256::zero();
+fn sub_4_borrow(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], bool) {
+    let mut out = [0u64; 4];
+    let mut borrow = false;
+    for i in 0..4 {
+        let (d1, b1) = a[i].overflowing_sub(b[i]);
+        let (d2, b2) = d1.overflowing_sub(u64::from(borrow));
+        out[i] = d2;
+        borrow = b1 | b2;
     }
-    let (a, b) = (a.0, b.0);
+    (out, borrow)
+}
+
+#[inline(always)]
+fn mul_4x4(a: [u64; 4], b: [u64; 4]) -> [u64; 8] {
     let mut product = [0u64; 8];
     for i in 0..4 {
         let mut carry = 0u64;
@@ -291,12 +334,90 @@ pub fn mul_mod(a: U256, b: U256, m: U256) -> U256 {
         }
         product[i + 4] = carry;
     }
+    product
+}
+
+/// Low 256 bits of `a * b`.
+#[inline(always)]
+fn mul_4x4_lo(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    for i in 0..4 {
+        let mut carry = 0u64;
+        for j in 0..(4 - i) {
+            let t = umul(a[i], b[j]) + u128::from(out[i + j]) + u128::from(carry);
+            out[i + j] = t as u64;
+            carry = (t >> 64) as u64;
+        }
+    }
+    out
+}
+
+/// Exact division-free Barrett modular multiplication `(a * b) % m` for BN254 `Fr` and `Fq`.
+///
+/// For `m ∈ {BN254_FR, BN254_FQ}`: `1.512 * 2^253 < m < 0.757 * 2^254`, so after reducing
+/// `a, b < m`, `P = a * b < m^2 < 0.286 * 2^509`. With `mu = floor(2^509 / m) < 2^256` and
+/// `q_hat = floor((P >> 253) * mu / 2^256)`, the error satisfies:
+/// `q_true - 1 <= q_hat <= q_true` (since `P / 2^509 + 2^253 / m < 0.286 + 0.662 = 0.948 < 1`).
+/// Hence `0 <= P - q_hat * m < 2 * m < 2^255 < 2^256`, so subtracting the low 4 limbs of
+/// `q_hat * m` from `P[0..4]` and applying one conditional subtraction of `m` is exact.
+#[inline(always)]
+fn barrett_mul_mod_bn254(mut a: [u64; 4], mut b: [u64; 4], m: [u64; 4], mu: [u64; 4]) -> U256 {
+    if a[3] >= m[3] {
+        loop {
+            let (diff, borrow) = sub_4_borrow(a, m);
+            if borrow {
+                break;
+            }
+            a = diff;
+        }
+    }
+    if b[3] >= m[3] {
+        loop {
+            let (diff, borrow) = sub_4_borrow(b, m);
+            if borrow {
+                break;
+            }
+            b = diff;
+        }
+    }
+    let p = mul_4x4(a, b);
+    let p_hi = [
+        (p[3] >> 61) | (p[4] << 3),
+        (p[4] >> 61) | (p[5] << 3),
+        (p[5] >> 61) | (p[6] << 3),
+        (p[6] >> 61) | (p[7] << 3),
+    ];
+    let q_full = mul_4x4(p_hi, mu);
+    let q_hat = [q_full[4], q_full[5], q_full[6], q_full[7]];
+    let qm_lo = mul_4x4_lo(q_hat, m);
+    let (rem, _) = sub_4_borrow([p[0], p[1], p[2], p[3]], qm_lo);
+    let (rem_sub, borrow) = sub_4_borrow(rem, m);
+    U256(if borrow { rem } else { rem_sub })
+}
+
+/// `(a * b) % m` over the full 512-bit product, or zero when `m` is zero.
+#[inline(always)]
+pub fn mul_mod(a: U256, b: U256, m: U256) -> U256 {
+    if m.is_zero() {
+        return U256::zero();
+    }
+    if m.0[3] == BN254_TOP_LIMB {
+        if m.0 == BN254_FR {
+            return barrett_mul_mod_bn254(a.0, b.0, BN254_FR, BN254_FR_MU);
+        }
+        if m.0 == BN254_FQ {
+            return barrett_mul_mod_bn254(a.0, b.0, BN254_FQ, BN254_FQ_MU);
+        }
+    }
+    let product = mul_4x4(a.0, b.0);
     udivrem(product, m.0).1
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "std"))]
+    use alloc::vec;
     use ethereum_types::U512;
 
     /// SplitMix64: deterministic operands without a dev-dependency.
@@ -578,5 +699,101 @@ mod tests {
         assert_eq!(mul_mod(max, max, U256::one()), U256::zero());
         assert_eq!(mul_mod(max, U256::zero(), U256::from(7)), U256::zero());
         assert_eq!(mul_mod(max, max, U256::zero()), U256::zero());
+    }
+
+    #[test]
+    fn mul_mod_bn254_and_known_moduli_edge_cases() {
+        let bn254_fr = U256(BN254_FR);
+        let bn254_fq = U256(BN254_FQ);
+        let secp256k1_p = U256([
+            0xffff_fffe_ffff_fc2f,
+            0xffff_ffff_ffff_ffff,
+            0xffff_ffff_ffff_ffff,
+            0xffff_ffff_ffff_ffff,
+        ]);
+        let secp256k1_n = U256([
+            0xbfd2_5e8c_d036_4141,
+            0xbaae_dce6_af48_a03b,
+            0xffff_ffff_ffff_fffe,
+            0xffff_ffff_ffff_ffff,
+        ]);
+        let bls12_381_fr = U256([
+            0xffff_ffff_0000_0001,
+            0x53bd_a402_fffe_5bfe,
+            0x3339_d808_09a1_d805,
+            0x73ed_a753_299d_7d48,
+        ]);
+        let near_bn254 = U256([BN254_FR[0] ^ 1, BN254_FR[1], BN254_FR[2], BN254_FR[3]]);
+        let moduli = [
+            U256::zero(),
+            U256::one(),
+            U256::from(2),
+            bn254_fr,
+            bn254_fq,
+            near_bn254,
+            secp256k1_p,
+            secp256k1_n,
+            bls12_381_fr,
+            U256::MAX,
+        ];
+
+        let check = |a: U256, b: U256, m: U256| {
+            let expected = if m.is_zero() {
+                U256::zero()
+            } else {
+                truncate(a.full_mul(b) % U512::from(m))
+            };
+            assert_eq!(mul_mod(a, b, m), expected, "a={a:#x} b={b:#x} m={m:#x}");
+        };
+
+        for m in moduli {
+            let mut edges = vec![
+                U256::zero(),
+                U256::one(),
+                U256::from(2),
+                U256::from(u64::MAX),
+                U256::one() << 64,
+                U256::one() << 128,
+                U256::one() << 192,
+                U256::one() << 253,
+                U256::one() << 254,
+                U256::one() << 255,
+                U256::MAX - 1,
+                U256::MAX,
+            ];
+            if m > U256::from(2) {
+                edges.push(m - 2);
+                edges.push(m - 1);
+                edges.push(m);
+                edges.push(m.overflowing_add(U256::one()).0);
+                edges.push(m.overflowing_add(U256::from(2)).0);
+                let two_m = m.overflowing_add(m).0;
+                if two_m > m {
+                    edges.push(two_m - 1);
+                    edges.push(two_m);
+                    edges.push(two_m.overflowing_add(U256::one()).0);
+                }
+            }
+            for &a in &edges {
+                for &b in &edges {
+                    check(a, b, m);
+                }
+            }
+        }
+
+        // 120,000 randomized tuples specifically targeting BN254 Fr and Fq (both reduced and
+        // full-256-bit unreduced operands, plus near-modulus values).
+        let mut rng = Rng(0x0025_4ba7_7e77);
+        for m in [bn254_fr, bn254_fq] {
+            for i in 0..60_000 {
+                let (a, b) = match i % 4 {
+                    0 => (rng.word() % m, rng.word() % m),
+                    1 => (rng.word(), rng.word()),
+                    2 => (m - 1 - (rng.word() % U256::from(1024)), rng.word() % m),
+                    _ => (m + (rng.word() % m), m - 1 - (rng.word() % U256::from(64))),
+                };
+                check(a, b, m);
+            }
+        }
     }
 }
