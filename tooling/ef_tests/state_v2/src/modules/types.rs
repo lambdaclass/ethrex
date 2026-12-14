@@ -209,10 +209,25 @@ impl Tests {
             gas_price: raw_tx.gas_price,
             nonce: raw_tx.nonce,
             secret_key: raw_tx.secret_key,
-            sender: raw_tx.sender,
+            sender: match (raw_tx.sender, raw_tx.secret_key) {
+                (Some(sender), _) => sender,
+                (None, Some(key)) => {
+                    let key = secp256k1::SecretKey::from_slice(key.as_bytes())
+                        .map_err(|e| RunnerError::Custom(format!("invalid secretKey: {e}")))?;
+                    ethrex_l2_rpc::signer::LocalSigner::new(key).address
+                }
+                (None, None) => {
+                    return Err(RunnerError::Custom(
+                        "transaction has neither `sender` nor `secretKey`".to_string(),
+                    ));
+                }
+            },
             max_fee_per_blob_gas: raw_tx.max_fee_per_blob_gas,
             max_fee_per_gas: raw_tx.max_fee_per_gas,
-            max_priority_fee_per_gas: raw_tx.max_priority_fee_per_gas,
+            // geth: a fee-cap transaction without a tip cap pays up to its fee cap.
+            max_priority_fee_per_gas: raw_tx.max_priority_fee_per_gas.or(raw_tx
+                .max_fee_per_gas
+                .filter(|_| raw_tx.gas_price.is_none())),
             to: raw_tx.to.clone(),
             fork: *fork,
             authorization_list: raw_tx.authorization_list.clone(),
@@ -587,7 +602,9 @@ pub struct RawTransaction {
     // (no private key can produce a bad signature); the signed tx lives in `post[].txbytes`.
     #[serde(default)]
     pub secret_key: Option<H256>,
-    pub sender: Address,
+    /// geth derives it from `secretKey` when absent.
+    #[serde(default)]
+    pub sender: Option<Address>,
     pub to: TxKind,
     #[serde(with = "u256::vec")]
     pub value: Vec<U256>,

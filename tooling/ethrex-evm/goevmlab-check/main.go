@@ -313,7 +313,7 @@ func checkVerdicts(bins map[string]string, file string, timeout time.Duration) e
 	type result struct {
 		Name  string `json:"name"`
 		Fork  string `json:"fork"`
-		Pass  bool   `json:"pass"`
+		Pass  *bool  `json:"pass"`
 		Error string `json:"error"`
 	}
 	verdicts := make(map[string]map[string]result, len(bins))
@@ -333,13 +333,14 @@ func checkVerdicts(bins map[string]string, file string, timeout time.Duration) e
 		if err := json.Unmarshal(stdout.Bytes(), &results); err != nil {
 			return fmt.Errorf("%s statetest printed no result list: %v", name, err)
 		}
-		if len(results) == 0 {
-			return fmt.Errorf("%s statetest reported no result", name)
+		// Each split file holds one subtest: exactly one verdict, given explicitly.
+		if len(results) != 1 {
+			return fmt.Errorf("%s statetest reported %d results, want 1", name, len(results))
 		}
-		byTest := make(map[string]result, len(results))
-		for _, r := range results {
-			byTest[r.Name+" "+r.Fork] = r
+		if results[0].Pass == nil {
+			return fmt.Errorf("%s statetest reported no pass verdict", name)
 		}
+		byTest := map[string]result{results[0].Name + " " + results[0].Fork: results[0]}
 		verdicts[name] = byTest
 	}
 	geth, ethrex := verdicts["geth"], verdicts["ethrex"]
@@ -351,8 +352,8 @@ func checkVerdicts(bins map[string]string, file string, timeout time.Duration) e
 		if !ok {
 			return fmt.Errorf("ethrex reported no result for %s", key)
 		}
-		if g.Pass != e.Pass {
-			return fmt.Errorf("%s: geth pass=%v (%s), ethrex pass=%v (%s)", key, g.Pass, g.Error, e.Pass, e.Error)
+		if *g.Pass != *e.Pass {
+			return fmt.Errorf("%s: geth pass=%v (%s), ethrex pass=%v (%s)", key, *g.Pass, g.Error, *e.Pass, e.Error)
 		}
 	}
 	return nil

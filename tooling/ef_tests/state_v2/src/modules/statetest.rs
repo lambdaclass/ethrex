@@ -164,6 +164,11 @@ fn check_tx_bytes(test_case: &TestCase) -> Result<(), String> {
         Transaction::PrivilegedL2Transaction(_) | Transaction::FeeTokenTransaction(_) => {
             return Err("transaction type not supported: not an L1 transaction".into());
         }
+        // geth's state-test signer has no frame (EIP-8141) transactions, and ethrex's
+        // `sender()` returns their embedded address without recovering a signature.
+        Transaction::FrameTransaction(_) => {
+            return Err("transaction type not supported: frame transaction".into());
+        }
         _ => {}
     }
     tx.sender(&NativeCrypto)
