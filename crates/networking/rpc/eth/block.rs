@@ -284,13 +284,12 @@ impl TypedRpcHandler for GetBlockTransactionCountRequest {
             "Requested transaction count for block with number: {}",
             self.block
         );
-        let block_number = match self.block.resolve_block_number(&context.storage).await? {
-            Some(block_number) => block_number,
-            _ => return Ok(None),
+        // A hash names its own block, canonical or not.
+        let Some(block_hash) = block_hash_of(&context.storage, &self.block).await? else {
+            return Ok(None);
         };
-        let block_body = match get_block_body(&context.storage, block_number).await? {
-            Some(block_body) => block_body,
-            _ => return Ok(None),
+        let Some((_, block_body)) = block_parts(&context.storage, block_hash).await? else {
+            return Ok(None);
         };
         let transaction_count = block_body.transactions.len();
 
@@ -326,13 +325,12 @@ impl TypedRpcHandler for GetUncleCountRequest {
         // rather than hardcoded, so pre-merge history read from a synced archive
         // answers truthfully. An unknown block yields `null`, matching the
         // transaction-count getters and the other clients.
-        let block_number = match self.block.resolve_block_number(&context.storage).await? {
-            Some(block_number) => block_number,
-            _ => return Ok(None),
+        // A hash names its own block, canonical or not.
+        let Some(block_hash) = block_hash_of(&context.storage, &self.block).await? else {
+            return Ok(None);
         };
-        let block_body = match get_block_body(&context.storage, block_number).await? {
-            Some(block_body) => block_body,
-            _ => return Ok(None),
+        let Some((_, block_body)) = block_parts(&context.storage, block_hash).await? else {
+            return Ok(None);
         };
         let uncle_count = block_body.ommers.len();
 
@@ -648,7 +646,7 @@ async fn canonical_hash_at(
 
 /// The hash of the block `block` names: a hash names its own block, canonical or not, and a
 /// number or tag the canonical block at that height (see [`canonical_hash_at`]).
-async fn block_hash_of(
+pub(crate) async fn block_hash_of(
     storage: &Store,
     block: &BlockIdentifierOrHash,
 ) -> Result<Option<BlockHash>, RpcErr> {
@@ -662,7 +660,7 @@ async fn block_hash_of(
 
 /// The header and body of block `hash`, or `None` if either is missing. A body missing below
 /// the earliest block with history is pruned history.
-async fn block_parts(
+pub(crate) async fn block_parts(
     storage: &Store,
     hash: BlockHash,
 ) -> Result<Option<(BlockHeader, BlockBody)>, RpcErr> {
