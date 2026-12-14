@@ -15,7 +15,7 @@ use tokio::{
     sync::OwnedMutexGuard,
     time::{Instant, timeout_at},
 };
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     engine::in_flight::{self, InFlightPayloads, InFlightState},
@@ -921,7 +921,18 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
                         InvalidForkChoice::InvalidAncestor(last_valid_hash).to_string(),
                     ))
                 }
-                reason => {
+                // A database failure says nothing about the fork choice state. The
+                // execution-apis spec answers errors unrelated to the normal processing
+                // flow of the method with an error object, not INVALID.
+                InvalidForkChoice::StoreError(error) => {
+                    error!("Fork choice update failed on a storage error: {error}");
+                    return Err(RpcErr::Internal(error.to_string()));
+                }
+                reason @ (InvalidForkChoice::InvalidHeadHash
+                | InvalidForkChoice::PreMergeBlock
+                | InvalidForkChoice::Unordered
+                | InvalidForkChoice::InvalidHead
+                | InvalidForkChoice::UnlinkedHead) => {
                     warn!(
                         "Invalid fork choice payload. Reason: {}",
                         reason.to_string()

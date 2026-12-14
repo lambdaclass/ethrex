@@ -4107,6 +4107,7 @@ impl<'a> VM<'a> {
                             (false, gas_used)
                         }
                     }
+                    Err(e) if e.is_database() => return Err(e),
                     Err(_) => {
                         self.revert_substate_backup();
                         self.restore_cache_state()?;
@@ -4143,7 +4144,15 @@ impl<'a> VM<'a> {
                     self.transfer(sender, target, frame.value)?;
                 }
 
-                let frame_result = self.run_execution();
+                let frame_result = match self.run_execution() {
+                    // A database failure must not reject the transaction as invalid.
+                    Err(e) if e.is_database() => {
+                        self.current_call_frame = saved_call_frame;
+                        self.call_frames = saved_call_frames;
+                        return Err(e);
+                    }
+                    other => other,
+                };
 
                 let result = match frame_result {
                     Ok(ctx_result) => {
