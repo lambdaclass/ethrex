@@ -1212,9 +1212,12 @@ fn p256_gen(r: &mut Rng) -> Vec<u8> {
                 input[128..160].copy_from_slice(&be(&y));
             }
             8 => {
-                // The negated key: on the curve but the wrong one.
+                // The negated key: on the curve but the wrong one. An earlier mutation may
+                // have left y at or above p; keep that noncanonical coordinate as it is.
                 let y = BigUint::from_bytes_be(&input[128..160]);
-                input[128..160].copy_from_slice(&be(&((&p - y) % &p)));
+                if y < p {
+                    input[128..160].copy_from_slice(&be(&((&p - y) % &p)));
+                }
             }
             9 => {
                 // A coordinate at or above p: the same point mod p when it fits in 32 bytes.
