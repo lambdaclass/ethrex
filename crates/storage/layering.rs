@@ -106,17 +106,27 @@ use crate::{
 
 const FALSE_POSITIVE_RATE: f64 = 0.02;
 
+/// Encoded trie node updates for a single trie (`(path, rlp_or_empty_tombstone)`).
+pub type TrieNodeUpdates = Vec<(Nibbles, Vec<u8>)>;
+/// Per-account storage trie updates (`(hashed_account_address, storage_node_updates)`).
+pub type StorageTrieUpdates = Vec<(H256, TrieNodeUpdates)>;
+
 /// Immutable per-layer node table indexed by a compact `hashbrown::HashTable<u32>` keyed with
 /// the owning [`FlatIndex`]'s unmasked [`SeededState`] hash.
 ///
 /// Storing `u32` positions keeps the probe table ~10x smaller than `HashMap<Vec<u8>, Vec<u8>>`
 /// (fitting hot top-layer control bytes and indices in L2), lets lookups hash a key once across
-/// the top layer, [`FlatIndex`], and candidate layers, and moves `entries` out in O(1) on
-/// [`TrieLayerCache::commit`].
+/// the top layer, [`FlatIndex`], and candidate layers, and packs all deduplicated keys into one
+/// contiguous `key_arena` to eliminate per-node key allocations during `apply_trie_phase1` and
+/// eviction (`into_vec` materializes owned key buffers only when a layer commits to disk).
 #[derive(Debug, Clone)]
 struct LayerNodes {
     table: HashTable<u32>,
-    entries: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Single contiguous arena holding all deduplicated node keys for this layer, eliminating
+    /// thousands of per-node `Vec<u8>` heap allocations during `apply_trie_phase1` and frees
+    /// on layer commit/eviction while keeping key probes cache-local.
+    key_arena: Vec<u8>,
+    entries: Vec<(usize, usize, Vec<u8>)>,
 }
 
 impl LayerNodes {
@@ -124,63 +134,176 @@ impl LayerNodes {
     /// empty tombstones) and returns the deduplicated raw seeded hashes for [`FlatIndex`]
     /// indexing. Checked before index publication so an entry-count overflow or unwind never
     /// leaves orphaned index entries.
+    #[cfg(test)]
     fn from_key_values(
         key_values: Vec<(Nibbles, Vec<u8>)>,
         hasher: &SeededState,
     ) -> (Self, Vec<u64>) {
         let len = key_values.len();
+        let total_key_bytes: usize = key_values.iter().map(|(p, _)| p.len()).sum();
         let mut table: HashTable<u32> = HashTable::with_capacity(len);
-        let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(len);
+        let mut key_arena: Vec<u8> = Vec::with_capacity(total_key_bytes);
+        let mut entries: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(len);
         let mut hashes: Vec<u64> = Vec::with_capacity(len);
         for (path, value) in key_values {
-            let key = path.into_vec();
-            let raw_hash = hasher.hash_one(key.as_slice());
-            if let Some(&existing_idx) = table.find(raw_hash, |&idx| {
+            Self::insert_entry(
+                &mut table,
+                &mut key_arena,
+                &mut entries,
+                &mut hashes,
+                path.as_ref(),
+                value,
+                hasher,
+            );
+        }
+        (
+            Self {
+                table,
+                key_arena,
+                entries,
+            },
+            hashes,
+        )
+    }
+
+    /// Direct builder from `(account_updates, storage_updates)` that avoids allocating an
+    /// intermediate `Vec<(Nibbles, Vec<u8>)>` or per-key `Vec<u8>` heap buffers. Preserves
+    /// exact storage-then-account last-write-wins deduplication semantics.
+    fn from_trie_updates(
+        account_updates: TrieNodeUpdates,
+        storage_updates: StorageTrieUpdates,
+        hasher: &SeededState,
+    ) -> (Self, Vec<u64>) {
+        let mut len = account_updates.len();
+        let mut total_key_bytes: usize = account_updates.iter().map(|(p, _)| p.len()).sum();
+        for (_, nodes) in &storage_updates {
+            len = len.saturating_add(nodes.len());
+            for (path, _) in nodes {
+                total_key_bytes =
+                    total_key_bytes.saturating_add(66usize.saturating_add(path.len()));
+            }
+        }
+        let mut table: HashTable<u32> = HashTable::with_capacity(len);
+        let mut key_arena: Vec<u8> = Vec::with_capacity(total_key_bytes);
+        let mut entries: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(len);
+        let mut hashes: Vec<u64> = Vec::with_capacity(len);
+        let mut key_scratch: Vec<u8> = Vec::with_capacity(132);
+        for (account_hash, nodes) in storage_updates {
+            if nodes.is_empty() {
+                continue;
+            }
+            let head = account_leaf_key(&account_hash);
+            let mut prefix = [0u8; 66];
+            prefix[..65].copy_from_slice(&head);
+            prefix[65] = 17;
+            for (path, value) in nodes {
+                key_scratch.clear();
+                key_scratch.extend_from_slice(&prefix);
+                key_scratch.extend_from_slice(path.as_ref());
+                Self::insert_entry(
+                    &mut table,
+                    &mut key_arena,
+                    &mut entries,
+                    &mut hashes,
+                    key_scratch.as_slice(),
+                    value,
+                    hasher,
+                );
+            }
+        }
+        for (path, value) in account_updates {
+            Self::insert_entry(
+                &mut table,
+                &mut key_arena,
+                &mut entries,
+                &mut hashes,
+                path.as_ref(),
+                value,
+                hasher,
+            );
+        }
+        (
+            Self {
+                table,
+                key_arena,
+                entries,
+            },
+            hashes,
+        )
+    }
+
+    #[inline]
+    fn insert_entry(
+        table: &mut HashTable<u32>,
+        key_arena: &mut Vec<u8>,
+        entries: &mut Vec<(usize, usize, Vec<u8>)>,
+        hashes: &mut Vec<u64>,
+        key: &[u8],
+        value: Vec<u8>,
+        hasher: &SeededState,
+    ) {
+        let raw_hash = hasher.hash_one(key);
+        match table.entry(
+            raw_hash,
+            |&idx| {
                 usize::try_from(idx)
                     .ok()
                     .and_then(|i| entries.get(i))
-                    .is_some_and(|(k, _)| k.as_slice() == key.as_slice())
-            }) {
-                if let Ok(i) = usize::try_from(existing_idx)
-                    && let Some((_, slot_val)) = entries.get_mut(i)
-                {
-                    *slot_val = value;
-                }
-                continue;
-            }
-            let pos = u32::try_from(entries.len())
-                .expect("TrieLayer node count exceeds u32::MAX entries");
-            entries.push((key, value));
-            hashes.push(raw_hash);
-            table.insert_unique(raw_hash, pos, |&idx| {
+                    .is_some_and(|&(start, len, _)| &key_arena[start..start + len] == key)
+            },
+            |&idx| {
                 usize::try_from(idx)
                     .ok()
                     .and_then(|i| hashes.get(i).copied())
                     .unwrap_or(0)
-            });
+            },
+        ) {
+            hashbrown::hash_table::Entry::Occupied(occ) => {
+                let existing_idx = *occ.get();
+                if let Ok(i) = usize::try_from(existing_idx)
+                    && let Some((_, _, slot_val)) = entries.get_mut(i)
+                {
+                    *slot_val = value;
+                }
+            }
+            hashbrown::hash_table::Entry::Vacant(vac) => {
+                let pos = u32::try_from(entries.len())
+                    .expect("TrieLayer node count exceeds u32::MAX entries");
+                let key_start = key_arena.len();
+                key_arena.extend_from_slice(key);
+                entries.push((key_start, key.len(), value));
+                hashes.push(raw_hash);
+                vac.insert(pos);
+            }
         }
-        (Self { table, entries }, hashes)
     }
 
     #[inline]
     fn get_with_hash(&self, raw_hash: u64, key: &[u8]) -> Option<&Vec<u8>> {
         let entries = &self.entries;
+        let key_arena = &self.key_arena;
         let &pos = self.table.find(raw_hash, |&idx| {
             usize::try_from(idx)
                 .ok()
                 .and_then(|i| entries.get(i))
-                .is_some_and(|(k, _)| k.as_slice() == key)
+                .is_some_and(|&(start, len, _)| &key_arena[start..start + len] == key)
         })?;
         let idx = usize::try_from(pos).ok()?;
-        entries.get(idx).map(|(_, v)| v)
+        entries.get(idx).map(|(_, _, v)| v)
     }
 
     fn keys(&self) -> impl Iterator<Item = &[u8]> {
-        self.entries.iter().map(|(k, _)| k.as_slice())
+        self.entries
+            .iter()
+            .map(|&(start, len, _)| &self.key_arena[start..start + len])
     }
 
     fn into_vec(self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let key_arena = &self.key_arena;
         self.entries
+            .into_iter()
+            .map(|(start, len, value)| (key_arena[start..start + len].to_vec(), value))
+            .collect()
     }
 }
 
@@ -657,15 +780,15 @@ impl FlatIndex {
     /// Groups precomputed index hashes by shard: shard `s` gets
     /// `grouped[bounds[s]..bounds[s + 1]]`. Runs inline on the caller (persist worker) so
     /// trie-layer publication never depends on the global Rayon pool.
-    fn group_hashes_by_shard(hashes: Vec<u64>) -> (Vec<u64>, Vec<usize>) {
-        let mut bounds = vec![0usize; INDEX_SHARDS + 1];
+    fn group_hashes_by_shard(hashes: Vec<u64>) -> (Vec<u64>, [usize; INDEX_SHARDS + 1]) {
+        let mut bounds = [0usize; INDEX_SHARDS + 1];
         for hash in &hashes {
             bounds[Self::shard_index(*hash) + 1] += 1;
         }
         for shard in 0..INDEX_SHARDS {
             bounds[shard + 1] += bounds[shard];
         }
-        let mut next = bounds.clone();
+        let mut next = bounds;
         let mut grouped = vec![0u64; hashes.len()];
         for hash in hashes {
             let slot = &mut next[Self::shard_index(hash)];
@@ -710,7 +833,10 @@ impl FlatIndex {
     /// Indexes the deduplicated keys of layer `id` from their precomputed raw seeded hashes.
     /// Must run before the layer can be seen.
     fn insert_layer_raw_hashes(&self, id: usize, raw_hashes: Vec<u64>) {
+        #[cfg(test)]
         let index_hashes: Vec<u64> = raw_hashes.into_iter().map(|h| self.mask_hash(h)).collect();
+        #[cfg(not(test))]
+        let index_hashes = raw_hashes;
         self.update_shards_hashed(index_hashes, false, |map, hash| {
             map.entry(hash)
                 .and_modify(|versions| versions.insert(id))
@@ -1596,6 +1722,7 @@ impl TrieLayerCache {
     /// Like [`Self::put_batch`], also recording hashed account addresses whose storage trie was
     /// wiped in this layer so flat-KV readers observe an immediate wipe barrier and disk commits
     /// delete stale `STORAGE_FLATKEYVALUE` rows.
+    #[cfg(test)]
     pub fn put_batch_with_wipes(
         &mut self,
         parent: H256,
@@ -1603,10 +1730,59 @@ impl TrieLayerCache {
         block_number: BlockNumber,
         block_hash: H256,
         key_values: Vec<(Nibbles, Vec<u8>)>,
+        wiped_storages: Vec<H256>,
+    ) {
+        let has_updates = !key_values.is_empty();
+        self.put_layer_inner(
+            parent,
+            state_root,
+            block_number,
+            block_hash,
+            has_updates,
+            wiped_storages,
+            |hasher| LayerNodes::from_key_values(key_values, hasher),
+        );
+    }
+
+    /// Direct variant of [`Self::put_batch_with_wipes`] consuming `(account_updates, storage_updates)`
+    /// without building an intermediate `Vec<(Nibbles, Vec<u8>)>`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_trie_updates_with_wipes(
+        &mut self,
+        parent: H256,
+        state_root: H256,
+        block_number: BlockNumber,
+        block_hash: H256,
+        account_updates: TrieNodeUpdates,
+        storage_updates: StorageTrieUpdates,
+        wiped_storages: Vec<H256>,
+    ) {
+        let has_updates =
+            !account_updates.is_empty() || storage_updates.iter().any(|(_, n)| !n.is_empty());
+        self.put_layer_inner(
+            parent,
+            state_root,
+            block_number,
+            block_hash,
+            has_updates,
+            wiped_storages,
+            |hasher| LayerNodes::from_trie_updates(account_updates, storage_updates, hasher),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put_layer_inner(
+        &mut self,
+        parent: H256,
+        state_root: H256,
+        block_number: BlockNumber,
+        block_hash: H256,
+        has_updates: bool,
         mut wiped_storages: Vec<H256>,
+        build_nodes: impl FnOnce(&SeededState) -> (LayerNodes, Vec<u64>),
     ) {
         self.record_validated_block(block_hash, state_root);
-        if parent == state_root && key_values.is_empty() && wiped_storages.is_empty() {
+        if parent == state_root && !has_updates && wiped_storages.is_empty() {
             return;
         } else if parent == state_root {
             // L1 always changes the state root (system contracts run even on empty blocks), so
@@ -1623,7 +1799,7 @@ impl TrieLayerCache {
         // Build and deduplicate `LayerNodes` first (computing each key's raw seeded hash once
         // and validating `u32` positions) before publishing to the shared `FlatIndex`. The index
         // still names the layer before any lookup can reach it via `self.layers.insert`.
-        let (nodes, raw_hashes) = LayerNodes::from_key_values(key_values, &self.index.hasher);
+        let (nodes, raw_hashes) = build_nodes(&self.index.hasher);
         let id = self.index.next_layer_id();
         self.index.insert_layer_raw_hashes(id, raw_hashes);
 
@@ -5023,5 +5199,151 @@ mod seeded_map_tests {
         assert!(pin.chain.is_none());
         assert!(pin.overlay_serves());
         pin
+    }
+
+    #[test]
+    fn put_trie_updates_with_wipes_matches_put_batch_with_wipes() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let make_key = |b: u8| Nibbles::from_bytes(&[b; 32]);
+        let acct_a = H256::from_low_u64_be(0xA1);
+        let acct_b = H256::from_low_u64_be(0xB2);
+        let acct_empty = H256::from_low_u64_be(0xC3);
+        let wiped_acct = H256::from_low_u64_be(0xD4);
+        let parent = H256::from_low_u64_be(1);
+        let child = H256::from_low_u64_be(2);
+        let block_hash = H256::from_low_u64_be(3);
+
+        // Long path (> 132 bytes when prefixed with 66-byte storage head) to exercise scratch growth.
+        let long_path = Nibbles::from_hex(vec![7u8; 90]);
+        let dup_path = Nibbles::from_hex(vec![1u8, 2, 3, 4]);
+        let acct_override_key = {
+            let mut buf = super::account_leaf_key(&acct_a).to_vec();
+            buf.push(17);
+            buf.extend_from_slice(&[5u8, 6]);
+            Nibbles::from_hex(buf)
+        };
+
+        let storage_updates = vec![
+            (acct_empty, Vec::new()),
+            (
+                acct_a,
+                vec![
+                    (dup_path.clone(), vec![0x01]),
+                    (dup_path, vec![0x02]), // duplicate within same contract: last-write-wins
+                    (Nibbles::from_hex(vec![5u8, 6]), vec![0x10]), // overridden by account_updates
+                    (long_path, vec![0xEE; 16]),
+                ],
+            ),
+            (
+                acct_b,
+                vec![
+                    (Nibbles::from_hex(vec![9u8]), Vec::new()), // empty tombstone
+                    (Nibbles::from_hex(vec![8u8, 7]), vec![0x77]),
+                ],
+            ),
+        ];
+        let account_updates = vec![
+            (make_key(10), vec![0xAA]),
+            (make_key(10), vec![0xBB]), // duplicate account key: last-write-wins
+            (make_key(11), Vec::new()), // account tombstone
+            (acct_override_key.clone(), vec![0x20]), // account update applied after storage updates
+        ];
+        let wipes = vec![wiped_acct];
+
+        // Build legacy flattened batch via the original storage-then-account ordering.
+        let mut legacy_batch = Vec::new();
+        for (account_hash, nodes) in &storage_updates {
+            let head = super::account_leaf_key(account_hash);
+            for (path, node) in nodes {
+                let mut buf = Vec::with_capacity(66 + path.len());
+                buf.extend_from_slice(&head);
+                buf.push(17);
+                buf.extend_from_slice(path.as_ref());
+                legacy_batch.push((Nibbles::from_hex(buf), node.clone()));
+            }
+        }
+        legacy_batch.extend(account_updates.clone());
+
+        let mut cache_legacy =
+            TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
+        cache_legacy.put_batch_with_wipes(
+            parent,
+            child,
+            1,
+            block_hash,
+            legacy_batch.clone(),
+            wipes.clone(),
+        );
+
+        let mut cache_direct =
+            TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
+        cache_direct.put_trie_updates_with_wipes(
+            parent,
+            child,
+            1,
+            block_hash,
+            account_updates,
+            storage_updates,
+            wipes,
+        );
+
+        let layer_legacy = &cache_legacy.layers.get(&child).expect("legacy layer").layer;
+        let layer_direct = &cache_direct.layers.get(&child).expect("direct layer").layer;
+
+        let legacy_keys: BTreeSet<Vec<u8>> =
+            layer_legacy.nodes.keys().map(|k| k.to_vec()).collect();
+        let direct_keys: BTreeSet<Vec<u8>> =
+            layer_direct.nodes.keys().map(|k| k.to_vec()).collect();
+        assert_eq!(direct_keys, legacy_keys);
+
+        for k in &legacy_keys {
+            assert_eq!(
+                cache_direct.get(child, k.as_slice()),
+                cache_legacy.get(child, k.as_slice())
+            );
+            let direct_raw = cache_direct.index.hasher.hash_one(k.as_slice());
+            let legacy_raw = cache_legacy.index.hasher.hash_one(k.as_slice());
+            assert_eq!(
+                layer_direct.nodes.get_with_hash(direct_raw, k.as_slice()),
+                layer_legacy.nodes.get_with_hash(legacy_raw, k.as_slice()),
+            );
+        }
+        assert_eq!(
+            cache_direct.get(child, make_key(10).as_ref()),
+            Some(vec![0xBB])
+        );
+        assert_eq!(
+            cache_direct.get(child, make_key(11).as_ref()),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            cache_direct.get(child, acct_override_key.as_ref()),
+            Some(vec![0x20])
+        );
+        assert_eq!(layer_direct.wiped_storages, layer_legacy.wiped_storages);
+
+        let direct_map: BTreeMap<Vec<u8>, Vec<u8>> =
+            layer_direct.nodes.clone().into_vec().into_iter().collect();
+        let legacy_map: BTreeMap<Vec<u8>, Vec<u8>> =
+            layer_legacy.nodes.clone().into_vec().into_iter().collect();
+        assert_eq!(direct_map, legacy_map);
+
+        // Verify empty-storage-slice no-op guard when parent == state_root and wipes is empty.
+        let mut cache_noop =
+            TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
+        cache_noop.put_trie_updates_with_wipes(
+            parent,
+            parent,
+            2,
+            H256::from_low_u64_be(4),
+            Vec::new(),
+            vec![(acct_empty, Vec::new())],
+            Vec::new(),
+        );
+        assert!(
+            !cache_noop.layers.contains_key(&parent),
+            "empty storage slices with parent == state_root must not insert an empty layer"
+        );
     }
 }
