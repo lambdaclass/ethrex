@@ -59,13 +59,15 @@ impl RpcHandler for ExecutionWitnessByBlockHashRequest {
         //
         // Both store the block's state, which must not race a deep-reorg apply pass: it
         // swaps the layer cache, and a write landing across the swap would clobber the
-        // overlay. So the work claims the reorg slot (a pass in flight makes this request
-        // fail, to be retried), and runs on a task of its own that keeps the slot until
-        // the writes are done, even if this request is dropped.
+        // overlay. So the work holds deep reorgs off (a pass in flight or waiting makes
+        // this request fail, to be retried; a pass that starts meanwhile waits for it),
+        // and runs on a task of its own that keeps the hold until the writes are done,
+        // even if this request is dropped. The hold is not the reorg slot, so the Engine
+        // API keeps validating and canonicalizing blocks while it lives.
         let task_context = context.clone();
         let execution_witness = tokio::spawn(async move {
             let blockchain = task_context.blockchain.clone();
-            let Some(_reorg_slot) = blockchain.enter_reorg() else {
+            let Some(_deep_reorgs_held_off) = blockchain.try_hold_off_deep_reorgs() else {
                 return Err(RpcErr::Internal(
                     "A reorg is being applied; retry the request".to_string(),
                 ));

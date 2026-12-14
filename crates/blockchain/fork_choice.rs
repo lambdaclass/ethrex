@@ -610,6 +610,10 @@ async fn reorg_apply_deep(
     let Some(_reorg_guard) = blockchain.enter_reorg() else {
         return Err(InvalidForkChoice::Syncing);
     };
+    // Wait for work outside the Engine API that writes block state (an execution-witness
+    // request executing a block) to finish, and keep new such work out until this pass
+    // ends, so none of it straddles the layer-cache swap below.
+    let _no_state_writers = blockchain.exclude_deep_reorg_holds().await;
 
     metrics!(
         use ethrex_metrics::reorg::METRICS_REORG;

@@ -813,3 +813,82 @@ async fn forkchoice_to_a_stored_unexecuted_head_claiming_a_reachable_root_is_syn
     assert_eq!(status["status"], "SYNCING", "{status}");
     assert!(!is_canonical(&store, &claimant));
 }
+
+/// The execution-witness RPC holds deep reorgs off while it executes (`try_hold_off_deep_reorgs`).
+/// That hold must not make the Engine API short-circuit: with it live, a valid payload on
+/// our head is still executed and answered VALID, and a forkchoice update to it still
+/// makes it canonical.
+#[tokio::test]
+async fn the_witness_hold_on_deep_reorgs_leaves_the_engine_api_working() {
+    let store = setup_store().await;
+    let genesis_header = store.get_block_header(0).unwrap().unwrap();
+    let built_1 = build_on(&store, &genesis_header, 1);
+    let block_1 = built_1.payload.clone();
+    let ctx = default_context_with_storage(store.clone()).await;
+
+    let hold = ctx
+        .blockchain
+        .try_hold_off_deep_reorgs()
+        .expect("no deep reorg is in flight");
+    let status = send(&ctx, &block_1, &built_1).await;
+    assert_eq!(status["status"], "VALID", "{status}");
+    let status = forkchoice_updated(&ctx, block_1.hash()).await;
+    assert_eq!(status["status"], "VALID", "{status}");
+    assert!(is_canonical(&store, &block_1));
+    drop(hold);
+}
+
+/// While a deep-reorg pass excludes holds (it is about to swap the layer cache), the
+/// execution-witness RPC must not execute a block: it refuses, to be retried, and records
+/// nothing. A pass that starts while a hold lives waits for it.
+#[tokio::test]
+async fn execution_witness_by_hash_waits_out_a_deep_reorg() {
+    let (built_1, _, _) = blocks_1_and_2().await;
+    let block_1 = built_1.payload.clone();
+    let store = store_with_unexecuted_block_1(&block_1, false).await;
+    let ctx = default_context_with_storage(store.clone()).await;
+    let request =
+        ethrex_rpc::debug::execution_witness_by_hash::ExecutionWitnessByBlockHashRequest {
+            block_hash: block_1.hash(),
+        };
+
+    let exclusive = ctx.blockchain.exclude_deep_reorg_holds().await;
+    assert!(
+        request.handle(RpcApiContext::clone(&ctx)).await.is_err(),
+        "no witness while a deep reorg is swapping the layer cache"
+    );
+    assert!(
+        !store
+            .is_block_validated_async(
+                block_1.header.number,
+                block_1.hash(),
+                block_1.header.state_root
+            )
+            .await
+            .unwrap(),
+        "and the block was not executed"
+    );
+    drop(exclusive);
+
+    let hold = ctx
+        .blockchain
+        .try_hold_off_deep_reorgs()
+        .expect("the pass has ended");
+    let blockchain = ctx.blockchain.clone();
+    let pass = tokio::spawn(async move {
+        let _exclusive = blockchain.exclude_deep_reorg_holds().await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!pass.is_finished(), "a pass waits for the hold");
+    drop(hold);
+    tokio::time::timeout(std::time::Duration::from_secs(5), pass)
+        .await
+        .expect("the pass starts once the hold is dropped")
+        .unwrap();
+
+    let witness = request
+        .handle(RpcApiContext::clone(&ctx))
+        .await
+        .expect("a witness once no pass is in flight");
+    assert!(witness.get("state").is_some(), "{witness}");
+}
