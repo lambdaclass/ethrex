@@ -179,8 +179,8 @@ fn fe32<F: PrimeField<BigInt = BigInt<4>>>(f: &F) -> [u8; 32] {
 }
 fn from_be(b: &[u8; 32]) -> BigInt<4> {
     let mut l = [0u64; 4];
-    for (i, chunk) in b.chunks_exact(8).enumerate() {
-        l[3 - i] = u64::from_be_bytes(chunk.try_into().unwrap());
+    for (i, chunk) in b.as_chunks::<8>().0.iter().enumerate() {
+        l[3 - i] = u64::from_be_bytes(*chunk);
     }
     BigInt(l)
 }

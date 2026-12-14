@@ -742,9 +742,7 @@ fn tco_uninit_stack_pushes_and_tstore_soundness() {
     // Fold every single pushed word into one accumulator via XOR so Miri validates every read
     // of every formerly-uninitialized slot (except `GAS` which varies across dispatchers? No:
     // gas is identical across TCO, Fast, and Traced!).
-    for _ in 1..depth {
-        bc.push(0x18); // XOR
-    }
+    bc.extend(std::iter::repeat_n(0x18, depth - 1)); // XOR
 
     // Exercise PUSH0 + MSTORE, warm prologue, EXP, LOG0..LOG4, warm account queries,
     // and TLOAD/TSTORE (empty, inline hit/miss/update, overflow spill past 8 keys):

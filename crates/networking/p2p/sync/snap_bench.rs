@@ -25,7 +25,7 @@ use std::{
 use tokio::sync::RwLock;
 use tokio_util::task::TaskTracker;
 
-fn context(key: u8, store: Store) -> P2PContext {
+pub(super) fn context(key: u8, store: Store) -> P2PContext {
     let signer = SecretKey::from_byte_array(&[key; 32]).expect("test key");
     let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .expect("bind")
@@ -91,7 +91,19 @@ async fn snap_loopback() {
         .add_initial_state(genesis.clone())
         .await
         .expect("genesis");
-    let mut store = Store::new(dir.path().join("client"), EngineType::RocksDB).expect("client");
+    #[cfg(feature = "ethrexdb")]
+    let full = std::env::var_os("SNAP_BENCH_HISTORY").is_some();
+    #[cfg(not(feature = "ethrexdb"))]
+    let full = false;
+    let engine = match full {
+        #[cfg(feature = "ethrexdb")]
+        true => EngineType::EthrexDbHybrid,
+        _ => EngineType::RocksDB,
+    };
+    let mut store = Store::new(dir.path().join("client"), engine).expect("client");
+    if full {
+        assert!(store.is_inline_merkle_v2());
+    }
     store
         .add_initial_state(genesis.clone())
         .await
@@ -115,49 +127,50 @@ async fn snap_loopback() {
             )
         })
         .collect();
+    let count: u64 = if full {
+        std::env::var("SNAP_BENCH_HISTORY")
+            .unwrap()
+            .parse()
+            .unwrap()
+    } else {
+        1
+    };
+    let now = current_unix_time();
+    let mut history = Vec::new();
+    for number in 1..count {
+        pivot.header.parent_hash = pivot.hash();
+        pivot.header.number = number;
+        pivot.header.timestamp = now - (count - number) * 12;
+        pivot.header.hash = Default::default();
+        history.push(pivot.header.clone());
+    }
+    let mut canonical: Vec<_> = history.iter().map(|h| (h.number, h.hash())).collect();
+    if full {
+        provider.add_block_headers(history).await.expect("history");
+    }
     pivot.header.parent_hash = pivot.hash();
     pivot.header.hash = Default::default();
-    pivot.header.number = 1;
+    pivot.header.number = count;
     pivot.header.state_root = provider
         .setup_genesis_state_trie(accounts)
         .await
         .expect("seed state");
-    pivot.header.timestamp = current_unix_time();
+    pivot.header.timestamp = now;
     let hash = pivot.hash();
     provider.add_block(pivot.clone()).await.expect("pivot");
+    canonical.push((count, hash));
     provider
-        .forkchoice_update(vec![(1, hash)], 1, hash, None, None)
+        .forkchoice_update(canonical, count, hash, None, None)
         .await
         .expect("fcu");
     let mut state = SnapBlockSyncState::new(store.clone());
-    state
-        .process_incoming_headers(std::iter::once(pivot.header.clone()))
-        .await
-        .expect("header");
-    // A single server cannot serve all 800 account ranges within one
-    // rate-limit window. Share the same immutable pivot across six peers.
-    let mut targets = Vec::new();
-    for key in 1..=6 {
-        let server = context(key, provider.clone());
-        server.blockchain.set_synced();
-        targets.push(server.local_node.clone());
-        tokio::spawn(serve_p2p_requests(server));
+    if !full {
+        state
+            .process_incoming_headers(std::iter::once(pivot.header.clone()))
+            .await
+            .expect("header");
     }
-    let client = context(12, store.clone());
-    client.blockchain.set_state_sync_needs_trie_nodes(true);
-    let initiator = RLPxInitiator::spawn(client.clone());
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    for target in targets {
-        initiator.initiate(target).expect("dial");
-    }
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while client.table.peer_count().await.expect("peer count") < 6 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("connect");
-    let mut peers = PeerHandler::new(client.table, initiator);
+    let (mut peers, blockchain) = connect_peers(&provider, store.clone()).await;
     let diagnostics = Arc::new(RwLock::new(SyncDiagnostics::default()));
     let progress = diagnostics.clone();
     let start = Instant::now();
@@ -182,17 +195,38 @@ async fn snap_loopback() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     });
-    tokio::time::timeout(
-        Duration::from_secs(120),
-        snap_sync::snap_sync(
-            &mut peers,
-            &store,
-            &mut state,
-            client.blockchain,
-            dir.path(),
-            &diagnostics,
-        ),
-    )
+    tokio::time::timeout(Duration::from_secs(120), async {
+        if full {
+            let enabled = std::sync::atomic::AtomicBool::new(true);
+            let probe = super::probe_sync_head(&mut peers, hash)
+                .await
+                .expect("probe");
+            assert!(probe.block_access_list_hash.is_none());
+            snap_sync::sync_cycle_snap(
+                &mut peers,
+                blockchain,
+                &enabled,
+                hash,
+                Some(probe),
+                store.clone(),
+                dir.path(),
+                &diagnostics,
+            )
+            .await?;
+            assert!(!enabled.load(std::sync::atomic::Ordering::Relaxed));
+            Ok::<_, super::SyncError>(())
+        } else {
+            snap_sync::snap_sync(
+                &mut peers,
+                &store,
+                &mut state,
+                blockchain,
+                dir.path(),
+                &diagnostics,
+            )
+            .await
+        }
+    })
     .await
     .expect("sync timeout")
     .expect("snap sync");
@@ -207,12 +241,123 @@ async fn snap_loopback() {
         store.get_latest_canonical_block_hash().await.expect("head"),
         Some(hash)
     );
+    if full {
+        assert!(
+            store
+                .get_header_download_checkpoint()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        for height in [1, count / 2, count] {
+            assert_eq!(
+                store.get_canonical_block_hash(height).await.unwrap(),
+                provider.get_canonical_block_hash(height).await.unwrap()
+            );
+        }
+    }
     assert!(snap_sync::validate_state_root(store.clone(), root).await);
     assert!(snap_sync::validate_storage_root(store.clone(), root).await);
     assert!(snap_sync::validate_bytecodes(store, root));
     eprintln!(
         "validated accounts={n} root={root:?} sync_ms={}",
         elapsed.as_millis()
+    );
+}
+
+async fn connect_peers(provider: &Store, store: Store) -> (PeerHandler, Arc<Blockchain>) {
+    // A single server cannot serve all 800 account ranges within one
+    // rate-limit window. Share the same immutable pivot across six peers.
+    let mut targets = Vec::new();
+    for key in 1..=6 {
+        let server = context(key, provider.clone());
+        server.blockchain.set_synced();
+        targets.push(server.local_node.clone());
+        tokio::spawn(serve_p2p_requests(server));
+    }
+    let client = context(12, store);
+    client.blockchain.set_state_sync_needs_trie_nodes(true);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let dial_start = Instant::now();
+    let initiator = if std::env::var_os("SNAP_BENCH_AUTO_DIAL").is_some() {
+        client
+            .table
+            .new_contacts(targets, crate::peer_table::DiscoveryProtocol::Discv4)
+            .expect("seed candidates");
+        RLPxInitiator::spawn(client.clone())
+    } else {
+        let actor = RLPxInitiator::spawn(client.clone());
+        for target in targets {
+            actor.initiate(target).expect("dial");
+        }
+        actor
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while client.table.peer_count().await.expect("peer count") < 6 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("connect");
+    eprintln!("connected=6 dial_us={}", dial_start.elapsed().as_micros());
+    (PeerHandler::new(client.table, initiator), client.blockchain)
+}
+
+/// Time the production snap header download, including sync head resolution.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "loopback header download performance benchmark"]
+async fn snap_header_loopback() {
+    const COUNT: u64 = 32_000;
+    let mut genesis = Genesis::try_from(std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../fixtures/genesis/l1.json"
+    )))
+    .expect("genesis");
+    genesis.alloc.clear();
+    let mut provider = Store::new("", EngineType::InMemory).expect("provider");
+    let mut client = Store::new("", EngineType::InMemory).expect("client");
+    provider
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("provider genesis");
+    client
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("client genesis");
+    let mut header = genesis.get_block().header;
+    let headers: Vec<_> = (1..=COUNT)
+        .map(|number| {
+            header.parent_hash = header.hash();
+            header.number = number;
+            header.timestamp += 12;
+            header.hash = Default::default();
+            header.clone()
+        })
+        .collect();
+    let head = header.hash();
+    let hashes = headers.iter().map(|h| (h.number, h.hash())).collect();
+    provider.add_block_headers(headers).await.expect("headers");
+    provider
+        .forkchoice_update(hashes, COUNT, head, None, None)
+        .await
+        .expect("forkchoice");
+    let (mut peers, _) = connect_peers(&provider, client).await;
+    let start = Instant::now();
+    let received = tokio::time::timeout(
+        Duration::from_secs(30),
+        peers.request_block_headers(1, head),
+    )
+    .await
+    .expect("timeout")
+    .expect("request")
+    .expect("headers");
+    let micros = start.elapsed().as_micros();
+    assert_eq!(received.len() as u64, COUNT);
+    assert_eq!(received.last().expect("last header").hash(), head);
+    assert!(received.windows(2).all(|w| w[0].hash() == w[1].parent_hash));
+    eprintln!(
+        "headers={COUNT} elapsed_us={micros} selections={}",
+        crate::peer_table::SELECTIONS.load(std::sync::atomic::Ordering::Relaxed)
     );
 }
 

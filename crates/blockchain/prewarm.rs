@@ -1848,6 +1848,66 @@ fn warm_dirty_trie_nodes_chunked(
     if slots.is_empty() && accounts.is_empty() {
         return (0, true);
     }
+    if storage.is_inline_merkle_v2() {
+        static V2_IDLE_PREMERKLE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *V2_IDLE_PREMERKLE_ENABLED.get_or_init(|| {
+            std::env::var("ETHREXDB_IDLE_PREMERKLE")
+                .ok()
+                .is_none_or(|v| !matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"))
+        });
+        if !enabled {
+            return (0, true);
+        }
+        let acct_chunk = _acct_chunk_size.max(64);
+        let slot_chunk = _slot_chunk_size.max(256);
+        let mut total_warmed: u64 = 0;
+        let mut acct_idx = 0usize;
+        let mut slot_idx = 0usize;
+        while acct_idx < accounts.len() || slot_idx < slots.len() {
+            if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
+                return (total_warmed, false);
+            }
+            let acct_end = (acct_idx + acct_chunk).min(accounts.len());
+            let slot_end = (slot_idx + slot_chunk).min(slots.len());
+            let acct_slice = &accounts[acct_idx..acct_end];
+            let slot_slice = &slots[slot_idx..slot_end];
+            let hashed_accts: Vec<[u8; 32]> = acct_slice
+                .iter()
+                .map(|a| ethrex_common::utils::keccak(*a).0)
+                .collect();
+            let mut hashed_slots: Vec<([u8; 32], [u8; 32])> = Vec::with_capacity(slot_slice.len());
+            let mut last_addr: Option<(Address, [u8; 32])> = None;
+            for &(addr, slot) in slot_slice {
+                let ah = match last_addr {
+                    Some((prev, h)) if prev == addr => h,
+                    _ => {
+                        let h = ethrex_common::utils::keccak(addr).0;
+                        last_addr = Some((addr, h));
+                        h
+                    }
+                };
+                hashed_slots.push((ah, ethrex_common::utils::keccak(slot).0));
+            }
+            let (warmed, completed) = storage.prewarm_merkle_working_set(
+                &hashed_accts,
+                &hashed_slots,
+                Some(cancel_flag.as_ref()),
+            );
+            total_warmed = total_warmed.saturating_add(warmed);
+            if !completed || should_stop() {
+                return (total_warmed, false);
+            }
+            for &acct in acct_slice {
+                walked_accounts.insert(acct);
+            }
+            for &slot in slot_slice {
+                walked_slots.insert(slot);
+            }
+            acct_idx = acct_end;
+            slot_idx = slot_end;
+        }
+        return (total_warmed, !should_stop());
+    }
     // Run one unified authenticated state-then-storage BFS over one short-lived non-blocking
     // snapshot bind so upper trie levels are visited once and disk misses batch across all
     // pending accounts and contracts while honoring cancel/seal/deadline on every BFS level

@@ -1,4 +1,5 @@
 use crate::rlpx::initiator::RLPxInitiator;
+use crate::snap::client::next_response;
 use crate::{
     metrics::{CurrentStepValue, METRICS},
     peer_table::{
@@ -204,8 +205,6 @@ impl PeerHandler {
             .current_step
             .set(CurrentStepValue::DownloadingHeaders);
 
-        let mut ret = Vec::<BlockHeader>::new();
-
         let mut sync_head_number = 0_u64;
 
         let sync_head_number_retrieval_start = SystemTime::now();
@@ -261,12 +260,6 @@ impl PeerHandler {
 
             retries += 1;
         }
-        METRICS
-            .sync_head_block
-            .store(sync_head_number, Ordering::Relaxed);
-        let resolved_sync_head_number = sync_head_number;
-        sync_head_number = sync_head_number.min(start + MAX_HEADER_CHUNK);
-
         let sync_head_number_retrieval_elapsed = sync_head_number_retrieval_start
             .elapsed()
             .unwrap_or_default();
@@ -275,6 +268,24 @@ impl PeerHandler {
 
         *METRICS.time_to_retrieve_sync_head_block.lock().await =
             Some(sync_head_number_retrieval_elapsed);
+        self.request_headers_at_height(start, sync_head, sync_head_number, start_time)
+            .await
+    }
+
+    /// A hash-checked probe already fixes the height for every historical batch.
+    pub(crate) async fn request_headers_at_height(
+        &mut self,
+        start: u64,
+        sync_head: H256,
+        resolved_sync_head_number: u64,
+        start_time: SystemTime,
+    ) -> Result<Option<Vec<BlockHeader>>, PeerHandlerError> {
+        let mut ret = Vec::<BlockHeader>::new();
+        METRICS
+            .sync_head_block
+            .store(resolved_sync_head_number, Ordering::Relaxed);
+        let sync_head_number =
+            resolved_sync_head_number.min(start.saturating_add(MAX_HEADER_CHUNK));
         *METRICS.sync_head_hash.lock().await = sync_head;
 
         // A start past the sync head means the headers we already stored are not on the
@@ -315,7 +326,7 @@ impl PeerHandler {
 
         // channel to send the tasks to the peers
         let (task_sender, mut task_receiver) =
-            tokio::sync::mpsc::channel::<(Vec<BlockHeader>, H256, PeerConnection, u64, u64)>(1000);
+            tokio::sync::mpsc::channel::<(Vec<BlockHeader>, H256, u64, u64)>(1000);
 
         let mut current_show = 0;
 
@@ -325,11 +336,16 @@ impl PeerHandler {
 
         *METRICS.headers_download_start_time.lock().await = Some(SystemTime::now());
 
-        let mut logged_no_free_peers_count = 0;
-
-        loop {
-            if let Ok((headers, peer_id, _connection, startblock, previous_chunk_limit)) =
-                task_receiver.try_recv()
+        let mut peers_busy = false;
+        while downloaded_count < block_count || !tasks_queue_not_started.is_empty() {
+            // Once all ranges are in flight, there is no work for another
+            // peer. A partial reply will put its suffix back on the queue.
+            if let Some((headers, peer_id, startblock, previous_chunk_limit)) = next_response(
+                &mut task_receiver,
+                tasks_queue_not_started.is_empty(),
+                peers_busy,
+            )
+            .await
             {
                 trace!("We received a download chunk from peer");
                 if headers.is_empty() {
@@ -357,16 +373,14 @@ impl PeerHandler {
                     );
                     current_show += 1;
                 }
-                // store headers!!!!
-                ret.extend_from_slice(&headers);
-
                 let downloaded_headers = headers.len() as u64;
+                ret.extend(headers);
 
                 // reinsert the task to the queue if it was not completed
                 if downloaded_headers < previous_chunk_limit {
-                    let new_start = startblock + headers.len() as u64;
+                    let new_start = startblock + downloaded_headers;
 
-                    let new_chunk_limit = previous_chunk_limit - headers.len() as u64;
+                    let new_chunk_limit = previous_chunk_limit - downloaded_headers;
 
                     debug!(
                         "Task for ({startblock}, {new_chunk_limit}) was not completed, re-adding to the queue, {new_chunk_limit} remaining headers"
@@ -378,40 +392,22 @@ impl PeerHandler {
                 self.peer_table.record_success(peer_id)?;
                 debug!("Downloader {peer_id} freed");
             }
+            let Some(&(startblock, chunk_limit)) = tasks_queue_not_started.front() else {
+                continue;
+            };
             let Some((peer_id, mut connection, permit)) = self
                 .peer_table
                 .get_best_peer(SUPPORTED_ETH_CAPABILITIES.to_vec())
                 .await?
             else {
-                // Log ~ once every 10 seconds
-                if logged_no_free_peers_count == 0 {
+                if !peers_busy {
                     trace!("We are missing peers in request_block_headers");
-                    logged_no_free_peers_count = 1000;
                 }
-                logged_no_free_peers_count -= 1;
-                // Sleep a bit to avoid busy polling
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                peers_busy = true;
                 continue;
             };
-
-            let Some((startblock, chunk_limit)) = tasks_queue_not_started.pop_front() else {
-                if downloaded_count >= block_count {
-                    debug!("All headers downloaded successfully");
-                    break;
-                }
-
-                let batch_show = downloaded_count / 10_000;
-
-                if current_show < batch_show {
-                    current_show += 1;
-                }
-
-                // Queue drained but in-flight tasks haven't returned yet.
-                // Drop the permit we just acquired (end of scope) and yield
-                // so the result receive path gets a chance to run.
-                tokio::task::yield_now().await;
-                continue;
-            };
+            peers_busy = false;
+            tasks_queue_not_started.pop_front();
             let tx = task_sender.clone();
             debug!("Downloader {peer_id} is now busy");
 
@@ -430,7 +426,7 @@ impl PeerHandler {
                 .inspect_err(|err| trace!("Sync Log 6: {peer_id} failed to download chunk: {err}"))
                 .unwrap_or_default();
 
-                tx.send((headers, peer_id, connection, startblock, chunk_limit))
+                tx.send((headers, peer_id, startblock, chunk_limit))
                     .await
                     .inspect_err(|err| {
                         error!("Failed to send headers result through channel. Error: {err}")
@@ -446,33 +442,16 @@ impl PeerHandler {
             format_duration(elapsed)
         );
 
-        {
-            let downloaded_headers = ret.len();
-            let unique_headers = ret.iter().map(|h| h.hash()).collect::<HashSet<_>>();
-
+        // Uniqueness is diagnostic only. Chain and head checks below
+        // always run, independent of the tracing level.
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let unique = ret.iter().map(|h| h.hash()).collect::<HashSet<_>>().len();
             debug!(
-                "Downloaded {} headers, unique: {}, duplicates: {}",
-                downloaded_headers,
-                unique_headers.len(),
-                downloaded_headers - unique_headers.len()
+                downloaded = ret.len(),
+                unique,
+                duplicates = ret.len() - unique,
+                "Downloaded block headers"
             );
-
-            match downloaded_headers.cmp(&unique_headers.len()) {
-                std::cmp::Ordering::Equal => {
-                    debug!("All downloaded headers are unique");
-                }
-                std::cmp::Ordering::Greater => {
-                    debug!(
-                        "Downloaded headers contain duplicates, {} duplicates found",
-                        downloaded_headers - unique_headers.len()
-                    );
-                }
-                std::cmp::Ordering::Less => {
-                    debug!(
-                        "Downloaded headers are less than unique headers, this should not happen"
-                    );
-                }
-            }
         }
 
         ret.sort_by_key(|x| x.number);
@@ -609,7 +588,13 @@ impl PeerHandler {
             block_headers,
         })) = response
         {
-            if are_block_headers_chained(&block_headers, &BlockRequestOrder::OldToNew) {
+            if block_headers.len() as u64 <= chunk_limit
+                && block_headers
+                    .iter()
+                    .enumerate()
+                    .all(|(i, h)| startblock.checked_add(i as u64) == Some(h.number))
+                && are_block_headers_chained(&block_headers, &BlockRequestOrder::OldToNew)
+            {
                 Ok(block_headers)
             } else {
                 debug!("Received invalid headers from peer: {peer_id}");

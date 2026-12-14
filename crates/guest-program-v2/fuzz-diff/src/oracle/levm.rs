@@ -251,7 +251,7 @@ impl VmDatabase for Store {
     }
 
     fn get_chain_config(&self) -> Result<ChainConfig, EvmError> {
-        Ok(ChainConfig::clone(&self.config))
+        Ok(*self.config)
     }
 
     fn get_account_code(&self, code_hash: H256) -> Result<Code, EvmError> {

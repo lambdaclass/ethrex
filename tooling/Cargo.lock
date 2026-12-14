@@ -3885,6 +3885,7 @@ dependencies = [
  "ethrex-rlp 33.0.0",
  "ethrex-trie 33.0.0",
  "fastbloom",
+ "hashbrown 0.16.1",
  "indexmap 2.14.0",
  "lru 0.16.3",
  "rayon",

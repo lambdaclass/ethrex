@@ -313,6 +313,15 @@ pub fn open_store_with_config(datadir: &Path, config: StoreConfig) -> Result<Sto
     if is_memory_datadir(datadir) {
         Store::new_with_config(datadir, EngineType::InMemory, config)
     } else {
+        #[cfg(feature = "ethrexdb")]
+        {
+            let use_ethrexdb = std::env::var("ETHREX_STORAGE_BACKEND")
+                .ok()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("ethrexdb"));
+            if use_ethrexdb {
+                return Store::new_with_config(datadir, EngineType::EthrexDbHybrid, config);
+            }
+        }
         #[cfg(feature = "rocksdb")]
         let engine_type = EngineType::RocksDB;
         Store::new_with_config(datadir, engine_type, config)
@@ -1327,6 +1336,17 @@ pub async fn regenerate_head_state(
     }
 
     info!("Finished regenerating state");
+
+    if store.is_inline_merkle_v2()
+        && std::env::var("ETHREX_VERIFY_V2_FINAL")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+    {
+        let verified_root = store.verify_inline_merkle_v2()?;
+        if let Some(root) = verified_root {
+            info!("[VERIFY_V2_FINAL] PASS state_root={root:#x}");
+        }
+    }
 
     Ok(())
 }

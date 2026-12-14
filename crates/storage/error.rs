@@ -52,4 +52,6 @@ pub enum StoreError {
     IncompatibleDBVersion { found: u64, expected: u64 },
     #[error("Migration from v{from} to v{to} failed: {reason}")]
     MigrationFailed { from: u64, to: u64, reason: String },
+    #[error("State root mismatch: expected {:#x}, got {:#x}", .0.0, .0.1)]
+    StateRootMismatch(Box<(ethrex_common::H256, ethrex_common::H256)>),
 }

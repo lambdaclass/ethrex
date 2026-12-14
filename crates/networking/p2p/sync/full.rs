@@ -98,7 +98,7 @@ pub fn is_resume_point(store: &Store, header: &BlockHeader) -> Result<bool, Sync
     let hash = header.hash();
     Ok(!store.is_block_stashed_accepted(hash)
         && store.is_canonical_sync(hash)?
-        && store.has_state_root(header.state_root)?)
+        && store.has_block_state(header)?)
 }
 
 /// Whether the forkchoice head is already executed locally: its header is known and its
@@ -119,7 +119,7 @@ pub fn sync_head_executed(store: &Store, sync_head: H256) -> Result<bool, SyncEr
     if store.is_block_stashed_accepted(sync_head) {
         return Ok(false);
     }
-    Ok(store.has_state_root(header.state_root)?)
+    Ok(store.has_block_state(&header)?)
 }
 
 /// Index of the first resume point in a single newest->oldest header batch, or `None` if the
@@ -219,7 +219,7 @@ pub async fn sync_cycle_full(
     // indefinitely, never reporting synced and answering every newPayload with SYNCING.
     if !pending_blocks.is_empty() && store.is_canonical_sync(sync_head)? {
         let parent_has_state = match store.get_block_header_by_hash(sync_head)? {
-            Some(parent) => store.has_state_root(parent.state_root)?,
+            Some(parent) => store.has_block_state(&parent)?,
             None => false,
         };
         if parent_has_state {
@@ -405,7 +405,7 @@ pub async fn sync_cycle_full(
             // past it to genesis, so this guard is required to avoid a doomed re-exec from block 0.)
             let resume_parent_number = start_block_number.saturating_sub(1);
             let resume_parent_has_state = match store.get_block_header(resume_parent_number)? {
-                Some(parent) => store.has_state_root(parent.state_root)?,
+                Some(parent) => store.has_block_state(&parent)?,
                 None => false,
             };
             if !resume_parent_has_state {
@@ -625,7 +625,7 @@ pub async fn sync_cycle_full(
     if let Some(oldest_pending) = pending_blocks.first() {
         let parent_has_state =
             match store.get_block_header_by_hash(oldest_pending.header.parent_hash)? {
-                Some(parent) => store.has_state_root(parent.state_root)?,
+                Some(parent) => store.has_block_state(&parent)?,
                 None => false,
             };
         if !parent_has_state {
@@ -729,42 +729,134 @@ async fn add_blocks_in_batch(
             vec![None; blocks.len()]
         }
     };
-    // Run the batch
-    if let Err((err, batch_failure)) =
-        add_blocks(blockchain.clone(), blocks, bals, final_batch, cancel_token).await
-    {
-        if let Some(batch_failure) = batch_failure {
-            warn!("Failed to add block during FullSync: {err}");
-            // Since running the batch failed we set the failing block and its descendants
-            // with having an invalid ancestor on the following cases.
-            if let ChainError::InvalidBlock(_) = err {
-                let mut block_hashes_with_invalid_ancestor: Vec<H256> = vec![];
-                if let Some(index) = blocks_hashes
-                    .iter()
-                    .position(|x| x == &batch_failure.failed_block_hash)
-                {
-                    block_hashes_with_invalid_ancestor = blocks_hashes[index..].to_vec();
-                }
+    // On Format v2 inline-Merkle (`EthrexDB`), bound each speculative execution chunk strictly
+    // within the available unsealed headroom (`rollback_window - fcu_lag`) so consecutive full-sync
+    // chunks never stall waiting for an FCU checkpoint and a failed chunk can never seal its
+    // canonical rollback target.
+    let chunk_limit = if store.is_inline_merkle_v2() {
+        let rollback_window = store.inline_merkle_v2_rollback_window();
+        let fcu_lag = store.inline_merkle_v2_fcu_checkpoint_lag() as usize;
+        rollback_window.saturating_sub(fcu_lag).clamp(1, 64)
+    } else {
+        blocks.len().max(1)
+    };
+    let mut blocks_iter = blocks.into_iter();
+    let mut bals_iter = bals.into_iter();
+    let mut offset = 0usize;
+    while offset < blocks_len {
+        let take = chunk_limit.min(blocks_len - offset);
+        let chunk_blocks: Vec<Block> = blocks_iter.by_ref().take(take).collect();
+        let chunk_bals: Vec<Option<BlockAccessList>> = bals_iter.by_ref().take(take).collect();
+        let chunk_numbers_and_hashes = numbers_and_hashes[offset..offset + take].to_vec();
+        let (chunk_last_number, chunk_last_hash) = chunk_numbers_and_hashes
+            .last()
+            .cloned()
+            .ok_or(SyncError::InvalidRangeReceived)?;
+        let is_last_chunk = offset + take == blocks_len;
+        let chunk_prev_v2_head = store.inline_merkle_v2_head_block();
+        let chunk_v2_gen = store.inline_merkle_v2_generation();
+        let restore_chunk_v2_head = |prev_head: Option<(u64, H256, H256)>| {
+            let Ok(_v2_guard) = store.lock_v2_branch_mutation() else {
+                return;
+            };
+            if !store.is_inline_merkle_v2() || store.inline_merkle_v2_generation() != chunk_v2_gen {
+                return;
+            }
+            let Some((prev_num, prev_hash, prev_root)) = prev_head else {
+                return;
+            };
+            let Some((cur_num, cur_hash, cur_root)) = store.inline_merkle_v2_head_block() else {
+                return;
+            };
+            if (cur_num, cur_hash, cur_root) == (prev_num, prev_hash, prev_root) {
+                return;
+            }
+            // Only restore `prev_head` if EthrexDB's current head actually belongs to this failed
+            // chunk; if another writer moved EthrexDB onto an unrelated block, do not overwrite it.
+            if !numbers_and_hashes[offset..offset + take]
+                .iter()
+                .any(|&(n, h)| n == cur_num && h == cur_hash)
+            {
+                return;
+            }
+            let restored = if prev_hash != H256::zero()
+                && let Ok(Some(prev_header)) = store.get_block_header_by_hash(prev_hash)
+            {
+                blockchain
+                    .reconcile_v2_state_to_block(&prev_header)
+                    .map_err(|e| e.to_string())
+            } else {
+                store
+                    .rollback_inline_merkle_v2_to_block(prev_num, prev_hash, prev_root)
+                    .map_err(|e| e.to_string())
+            };
+            if let Err(rb_err) = restored {
+                warn!(
+                    prev_num,
+                    prev_hash = %prev_hash,
+                    error = %rb_err,
+                    "Failed to restore EthrexDB v2 head after FullSync chunk failure"
+                );
+            }
+        };
 
-                for hash in block_hashes_with_invalid_ancestor {
-                    store
-                        .set_latest_valid_ancestor(hash, batch_failure.last_valid_hash)
-                        .await?;
+        if let Err((err, batch_failure)) = add_blocks(
+            blockchain.clone(),
+            chunk_blocks,
+            chunk_bals,
+            final_batch && is_last_chunk,
+            cancel_token.clone(),
+        )
+        .await
+        {
+            restore_chunk_v2_head(chunk_prev_v2_head);
+            if let Some(batch_failure) = batch_failure {
+                warn!("Failed to add block during FullSync: {err}");
+                // Since running the batch failed we set the failing block and its descendants
+                // with having an invalid ancestor on the following cases.
+                if let ChainError::InvalidBlock(_) = err {
+                    let mut block_hashes_with_invalid_ancestor: Vec<H256> = vec![];
+                    if let Some(index) = blocks_hashes
+                        .iter()
+                        .position(|x| x == &batch_failure.failed_block_hash)
+                    {
+                        block_hashes_with_invalid_ancestor = blocks_hashes[index..].to_vec();
+                    }
+
+                    for hash in block_hashes_with_invalid_ancestor {
+                        store
+                            .set_latest_valid_ancestor(hash, batch_failure.last_valid_hash)
+                            .await?;
+                    }
                 }
             }
+            return Err(err.into());
         }
-        return Err(err.into());
-    }
 
-    store
-        .forkchoice_update(
-            numbers_and_hashes,
-            last_block_number,
-            last_block_hash,
-            None,
-            None,
-        )
-        .await?;
+        if let Err(err) = store
+            .forkchoice_update(
+                chunk_numbers_and_hashes,
+                chunk_last_number,
+                chunk_last_hash,
+                None,
+                None,
+            )
+            .await
+        {
+            // Only restore the previous EthrexDB head if FCU failed BEFORE committing
+            // `chunk_last_hash` as canonical.
+            let committed = store
+                .get_canonical_block_hash_sync(chunk_last_number)
+                .ok()
+                .flatten()
+                == Some(chunk_last_hash);
+            if !committed {
+                restore_chunk_v2_head(chunk_prev_v2_head);
+            }
+            return Err(err.into());
+        }
+        offset += take;
+    }
 
     blockchain.cancel_superseded_payload_builds().await;
 

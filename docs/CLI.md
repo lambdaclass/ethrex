@@ -54,6 +54,11 @@ Node options:
           
           [env: ETHREX_METRICS=]
 
+      --metrics.profiling
+          Also time every state read during block execution (`function_duration_seconds` for Account read, Storage read, ...). Adds work to each read, so it is off by default; block-level timings come with --metrics alone.
+
+          [env: ETHREX_METRICS_PROFILING=]
+
       --dev
           If set it will be considered as `true`. If `--network` is not specified, it will default to a custom local devnet. The Binary has to be built with the `dev` feature enabled.
           
@@ -295,6 +300,11 @@ RPC options:
           
           [env: ETHREX_WS_PORT=]
 
+      --ipcpath <PATH>
+          Also serve the JSON-RPC API, `eth_subscribe` included, on a Unix domain socket at this path, readable and writable only by the node's user. It serves the namespaces `--http.api` enables. A stale socket file left at the path is replaced; the file is removed on shutdown. Off unless set.
+
+          [env: ETHREX_IPCPATH=]
+
       --rpc.max-blocks-per-filter <BLOCKS>
           Maximum block range (toBlock - fromBlock) of an eth_getLogs query or log filter poll. A wider query fails with error -32602 before any block is read; a wider poll reports the first part of its range and leaves the rest to the next poll. 0 means no limit.
           
@@ -426,6 +436,11 @@ Node options:
 
           [env: ETHREX_METRICS=]
 
+      --metrics.profiling
+          Also time every state read during block execution (`function_duration_seconds` for Account read, Storage read, ...). Adds work to each read, so it is off by default; block-level timings come with --metrics alone.
+
+          [env: ETHREX_METRICS_PROFILING=]
+
       --dev
           If set it will be considered as `true`. If `--network` is not specified, it will default to a custom local devnet. The Binary has to be built with the `dev` feature enabled.
 
@@ -544,6 +559,11 @@ RPC options:
           Listening port for the WebSocket JSON-RPC server. When unset it inherits `--http.port`, so an enabled WebSocket shares the HTTP listener unless a different port is given.
 
           [env: ETHREX_WS_PORT=]
+
+      --ipcpath <PATH>
+          Also serve the JSON-RPC API, `eth_subscribe` included, on a Unix domain socket at this path, readable and writable only by the node's user. It serves the namespaces `--http.api` enables. A stale socket file left at the path is replaced; the file is removed on shutdown. Off unless set.
+
+          [env: ETHREX_IPCPATH=]
 
       --rpc.max-blocks-per-filter <BLOCKS>
           Maximum block range (toBlock - fromBlock) of an eth_getLogs query or log filter poll. A wider query fails with error -32602 before any block is read; a wider poll reports the first part of its range and leaves the rest to the next poll. 0 means no limit.

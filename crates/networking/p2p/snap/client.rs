@@ -50,7 +50,7 @@ pub use super::error::DumpError;
 /// asking the peer-table actor for a permit we would immediately drop.
 /// If peers were busy, wake on the first result or retry selection after
 /// 10 ms (also covers having no connected peers yet).
-async fn next_response<T>(
+pub(crate) async fn next_response<T>(
     rx: &mut tokio::sync::mpsc::Receiver<T>,
     wait_for_response: bool,
     peers_busy: bool,
@@ -390,12 +390,14 @@ pub async fn request_account_range(
         block_sync_state,
         diagnostics,
         None,
+        &mut None,
     )
     .await
     .map(|_| ())
 }
 
 /// Returns true only when every range used the original pivot.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn download_account_ranges(
     peers: &mut PeerHandler,
     range: std::ops::RangeInclusive<H256>,
@@ -404,6 +406,7 @@ pub(crate) async fn download_account_ranges(
     block_sync_state: &mut SnapBlockSyncState,
     diagnostics: &std::sync::Arc<tokio::sync::RwLock<crate::sync::SyncDiagnostics>>,
     mut metadata: Option<(&mut AccountStorageRoots, &mut CodeHashCollector)>,
+    history: &mut Option<tokio::sync::oneshot::Receiver<Vec<H256>>>,
 ) -> Result<bool, SnapError> {
     let mut single_pivot = true;
     let (start, limit) = range.into_inner();
@@ -451,6 +454,10 @@ pub(crate) async fn download_account_ranges(
 
     *METRICS.account_tries_download_start_time.lock().await = Some(SystemTime::now());
 
+    let mut serving_peers = std::collections::HashSet::new();
+    let mut window = tokio::time::Instant::now();
+    let mut window_start = 0;
+    let mut failed_ranges = 0u64;
     let mut completed_tasks = 0;
     let mut chunk_file = 0;
     let mut last_update: SystemTime = SystemTime::now();
@@ -459,6 +466,23 @@ pub(crate) async fn download_account_ranges(
     let mut peers_busy = false;
 
     loop {
+        if let Some(rx) = history.as_mut() {
+            match rx.try_recv() {
+                Ok(hashes) => {
+                    block_sync_state.block_hashes = hashes;
+                    *history = None;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    while let Some(result) = write_set.join_next().await {
+                        result??;
+                    }
+                    return Err(SnapError::ValidationError(
+                        "snap header download failed".into(),
+                    ));
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
         let done = completed_tasks >= chunk_count;
         if !chunk.is_empty()
             && (done || chunk.len() * size_of::<(H256, AccountState)>() >= RANGE_FILE_CHUNK_SIZE)
@@ -487,6 +511,28 @@ pub(crate) async fn download_account_ranges(
                 .downloaded_account_tries
                 .store(downloaded_count, Ordering::Relaxed);
             last_update = SystemTime::now();
+            if window.elapsed() >= Duration::from_secs(10) {
+                let secs = window.elapsed().as_secs_f64();
+                let snap_peers = peers
+                    .peer_table
+                    .peer_count_by_capabilities(SUPPORTED_SNAP_CAPABILITIES.to_vec())
+                    .await
+                    .ok();
+                tracing::info!(
+                    ?snap_peers,
+                    serving_peers = serving_peers.len(),
+                    failed_ranges,
+                    verified_accounts_per_sec =
+                        ((downloaded_count - window_start) as f64 / secs) as u64,
+                    waiting_ranges = tasks_queue_not_started.len(),
+                    writers = write_set.len(),
+                    "Snap account download over the last interval"
+                );
+                serving_peers.clear();
+                window_start = downloaded_count;
+                window = tokio::time::Instant::now();
+                failed_ranges = 0;
+            }
         }
 
         if let Some((accounts, peer_id, chunk_start_end)) = next_response(
@@ -507,11 +553,19 @@ pub(crate) async fn download_account_ranges(
                 completed_tasks += 1;
             }
             if accounts.is_empty() {
-                peers.peer_table.record_failure(peer_id)?;
+                // An authenticated empty suffix or a boundary leaf past
+                // this interval completes the range without a local leaf.
+                if chunk_start_end.is_some_and(|(start, end)| start <= end) {
+                    failed_ranges += 1;
+                    peers.peer_table.record_failure(peer_id)?;
+                } else {
+                    peers.peer_table.record_success(peer_id)?;
+                }
                 continue;
             }
             peers.peer_table.record_success(peer_id)?;
 
+            serving_peers.insert(peer_id);
             downloaded_count += accounts.len() as u64;
 
             debug!(
@@ -541,6 +595,33 @@ pub(crate) async fn download_account_ranges(
         if tasks_queue_not_started.is_empty() {
             continue;
         }
+        // A pivot update also needs a free peer. Never hold a request
+        // permit while waiting on the history barrier or updating the pivot.
+        if block_is_stale(pivot_header) {
+            debug!("Pivot became stale during account range download, updating pivot");
+            if let Some(rx) = history.take() {
+                let Ok(hashes) = rx.await else {
+                    while let Some(result) = write_set.join_next().await {
+                        result??;
+                    }
+                    return Err(SnapError::ValidationError(
+                        "snap header download failed".into(),
+                    ));
+                };
+                block_sync_state.block_hashes = hashes;
+            }
+            single_pivot = false;
+            *pivot_header = update_pivot(
+                pivot_header.number,
+                pivot_header.timestamp,
+                peers,
+                block_sync_state,
+                diagnostics,
+            )
+            .await
+            .map_err(|err| SnapError::InternalError(err.to_string()))?
+        }
+
         let Some((peer_id, connection, permit)) = peers
             .peer_table
             .get_best_peer(SUPPORTED_SNAP_CAPABILITIES.to_vec())
@@ -561,20 +642,6 @@ pub(crate) async fn download_account_ranges(
         };
 
         let tx = task_sender.clone();
-
-        if block_is_stale(pivot_header) {
-            debug!("Pivot became stale during account range download, updating pivot");
-            single_pivot = false;
-            *pivot_header = update_pivot(
-                pivot_header.number,
-                pivot_header.timestamp,
-                peers,
-                block_sync_state,
-                diagnostics,
-            )
-            .await
-            .expect("Should be able to update pivot")
-        }
 
         tokio::spawn(request_account_range_worker(
             peer_id,
@@ -817,7 +884,7 @@ async fn download_storage_ranges(
     debug!("Starting request_storage_ranges function");
     let (groups, has_intervals) = group_storage_accounts(account_storage_roots, |account| {
         store
-            .get_account_state_by_acc_hash(pivot_header.hash(), account)?
+            .get_account_state_by_root_and_acc_hash(pivot_header.state_root, account)?
             .map(|state| state.storage_root)
             .ok_or_else(|| {
                 SnapError::InternalError(
@@ -1308,6 +1375,14 @@ pub async fn request_storage_trienodes(
     }
 }
 
+fn verified_empty_suffix(root: H256, start: H256, proof: &[Bytes]) -> bool {
+    !proof.is_empty()
+        && matches!(
+            verify_range(root, &start, &[], &[], &encodable_to_proof(proof)),
+            Ok(false)
+        )
+}
+
 #[allow(clippy::type_complexity)]
 async fn request_account_range_worker(
     peer_id: H256,
@@ -1348,7 +1423,13 @@ async fn request_account_range_worker(
     })) = response
     {
         if accounts.is_empty() {
-            retry()
+            // A proof of no further keys is a complete answer for a sparse
+            // trie. An empty refusal without proof must still be retried.
+            if verified_empty_suffix(state_root, chunk_start, &proof) {
+                (Vec::new(), None)
+            } else {
+                retry()
+            }
         } else {
             // Validate response — build the verification inputs by borrowing
             // `accounts` so we can still consume it for the filtered output.
@@ -1567,6 +1648,29 @@ mod tests {
     use super::*;
     use ethrex_storage::EngineType;
     use ethrex_trie::{Trie, verify_complete_range};
+
+    #[test]
+    fn empty_account_suffix_requires_proof_that_no_keys_remain() {
+        let mut trie = Trie::empty_in_memory();
+        let key = H256::repeat_byte(0x44);
+        trie.insert(key.0.to_vec(), vec![1; 32]).unwrap();
+        let root = trie.hash_no_commit(&NativeCrypto);
+        let end = H256::repeat_byte(0xff);
+        let proof = crate::snap::proof_to_encodable(trie.get_proof(&end.0).unwrap());
+        assert!(verified_empty_suffix(root, end, &proof));
+        assert!(!verified_empty_suffix(root, end, &[]));
+        assert!(!verified_empty_suffix(root, key, &proof));
+        assert!(!verified_empty_suffix(root, H256::zero(), &proof));
+        assert!(!verified_empty_suffix(H256::zero(), end, &proof));
+
+        trie.insert(H256::zero().0.to_vec(), vec![2; 32]).unwrap();
+        let root = trie.hash_no_commit(&NativeCrypto);
+        let before = H256::repeat_byte(0x43);
+        let proof = crate::snap::proof_to_encodable(trie.get_proof(&before.0).unwrap());
+        assert!(!verified_empty_suffix(root, before, &proof));
+        let proof = crate::snap::proof_to_encodable(trie.get_proof(&end.0).unwrap());
+        assert!(verified_empty_suffix(root, end, &proof));
+    }
 
     #[test]
     fn scheduling_preserves_shared_root_priority_and_address_order() {

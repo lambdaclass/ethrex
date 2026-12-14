@@ -266,6 +266,7 @@ fn process_proof_nodes(
     bounds: (H256, Option<H256>),
     first_key: Option<H256>,
 ) -> Result<ProofProcessingResult, TrieError> {
+    let empty_suffix = bounds.1.is_none();
     // Convert `H256` bounds into `Nibble` bounds for convenience.
     let bounds = (
         Nibbles::from_bytes(&bounds.0.0),
@@ -326,7 +327,21 @@ fn process_proof_nodes(
                 )?;
                 Vec::new()
             }
-            Node::Leaf(node) => node.value,
+            Node::Leaf(node) => {
+                // Child leaves arrive with their partial path appended by
+                // visit_child_node. A root leaf has no parent to do that.
+                if current_path.as_ref().is_empty() {
+                    current_path.extend(&node.partial);
+                }
+                // A right sibling is counted while walking branches. A leaf
+                // sharing the requested prefix may diverge only in its suffix.
+                if empty_suffix && bounds.0.compare_prefix(&current_path).is_le() {
+                    return Err(TrieError::Verify(
+                        "empty suffix proof contains a key at or after the requested start".into(),
+                    ));
+                }
+                node.value
+            }
         };
 
         if !value.is_empty() && current_path == bounds.0 {
