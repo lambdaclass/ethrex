@@ -8,6 +8,7 @@ mod backfill;
 pub mod bal_healing;
 mod code_collector;
 mod full;
+pub(crate) use full::SyncTargetGuard;
 mod healing;
 pub mod snap2;
 mod snap_sync;
@@ -24,6 +25,7 @@ pub use full::{first_resume_point_in_batch, is_resume_point};
 
 /// Re-exported for the sync manager's pre-cycle heal wait and for integration tests.
 pub use full::sync_head_executed;
+pub(crate) use full::sync_head_executed_verified;
 
 use crate::metrics::METRICS;
 use crate::peer_handler::{BlockRequestOrder, HeaderFetchOutcome, PeerHandler, PeerHandlerError};
@@ -208,6 +210,10 @@ pub struct Syncer {
     /// unreachable-state recovery only escalates to snap when the operator did not opt out
     /// of it — escalating a `--syncmode full` node would wipe state it was told to keep.
     snap_permitted: bool,
+    /// Set when destructive Snap recovery has begun (durable `SNAP_RECOVERY_IN_PROGRESS_KEY`
+    /// committed on disk) and cleared atomically inside the pivot publication commit callback.
+    /// Suppresses Snap->Full short-chain fallbacks until Snap finishes publishing a pivot.
+    snap_recovery_in_progress: Arc<AtomicBool>,
     peers: PeerHandler,
     // Used for cancelling long-living tasks upon shutdown
     cancel_token: CancellationToken,
@@ -231,12 +237,18 @@ impl Syncer {
         Self {
             snap_enabled,
             snap_permitted,
+            snap_recovery_in_progress: Arc::new(AtomicBool::new(false)),
             peers,
             cancel_token,
             blockchain,
             datadir,
             diagnostics,
         }
+    }
+
+    pub(crate) fn set_snap_recovery_in_progress(&self, active: bool) {
+        self.snap_recovery_in_progress
+            .store(active, Ordering::Release);
     }
 
     /// Starts a sync cycle, updating the state with all blocks between the current head and the sync head
@@ -248,11 +260,31 @@ impl Syncer {
     /// [WARNING] Sync is done optimistically, so headers and bodies may be stored even if their data has not been fully synced if the sync is aborted halfway
     /// [WARNING] Sync is currenlty simplified and will not download bodies + receipts previous to the pivot during snap sync
     pub async fn start_sync(&mut self, sync_head: H256, store: Store) {
+        let target = full::SyncTargetGuard::from_epoch(store.fcu_epoch(), sync_head);
+        self.start_sync_with_target(sync_head, store, target).await;
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel_token.is_cancelled()
+    }
+
+    pub(crate) fn cancel_token(&self) -> &CancellationToken {
+        &self.cancel_token
+    }
+
+    pub(crate) async fn start_sync_with_target(
+        &mut self,
+        sync_head: H256,
+        store: Store,
+        target: full::SyncTargetGuard,
+    ) {
         // Keep speculative warm-start paused across the entire sync cycle (full sync,
         // snap/1, and snap/2 download + reconstruction).
         let _sync_fg_guard = self.blockchain.enter_foreground_activity();
         let start_time = Instant::now();
-        let sync_res = self.sync_cycle(sync_head, store.clone()).await;
+        let sync_res = self
+            .sync_cycle_with_target(sync_head, store.clone(), target)
+            .await;
         let (head_version, head_header) = store.canonical_head_snapshot();
         if head_version > 0 {
             self.blockchain
@@ -311,9 +343,30 @@ impl Syncer {
     }
 
     /// Performs the sync cycle described in `start_sync`, returns an error if the sync fails at any given step and aborts all active processes
-    async fn sync_cycle(&mut self, sync_head: H256, store: Store) -> Result<(), SyncError> {
+    async fn sync_cycle_with_target(
+        &mut self,
+        sync_head: H256,
+        store: Store,
+        target: full::SyncTargetGuard,
+    ) -> Result<(), SyncError> {
         // Take picture of the current sync mode, we will update the original value when we need to
-        if self.snap_enabled.load(Ordering::Relaxed) {
+        if self.snap_enabled.load(Ordering::Acquire)
+            || self.snap_recovery_in_progress.load(Ordering::Acquire)
+        {
+            // Require an explicit Engine API FCU target matching THIS cycle's target BEFORE
+            // running the short-chain probe or fallback: a non-explicit `newPayload` download
+            // hint must never disable Snap mode, erase a retained checkpoint, or enter Snap
+            // header download (even if an unrelated explicit FCU for another branch raced in).
+            {
+                let auth_guard = store.lock_fcu().await;
+                if !target.is_target_explicit_fcu_under_fcu_lock(&store, &auth_guard) {
+                    debug!(
+                        %sync_head,
+                        "Deferring Snap probe/cycle: active sync target is not an explicit FCU for this target, waiting for explicit FCU"
+                    );
+                    return Ok(());
+                }
+            }
             // Probe the sync head's block number before committing to snap sync.
             // On a fresh devnet the chain head may be only a few blocks deep; the
             // existing in-loop `head_close_to_0` guard in `sync_cycle_snap`
@@ -322,99 +375,282 @@ impl Syncer {
             // barely synced themselves. Pre-checking avoids that. The probe
             // response is intentionally discarded; on the snap path the loop
             // re-fetches headers, which keeps `sync_cycle_snap`'s entry simple.
-            if let Some(sync_head_number) = probe_sync_head_number(&mut self.peers, sync_head).await
-                && sync_head_number < *MIN_FULL_BLOCKS
+            // Skip the short-chain FullSync pre-check while state-recovery Snap is in progress
+            // (a competing branch may diverge below retained state even when the old canonical
+            // tip is still extendable).
+            let mut target = target;
+            let mut sync_head = sync_head;
+            if !self.snap_recovery_in_progress.load(Ordering::Acquire)
+                && !store.is_snap_recovery_in_progress()?
             {
-                info!(
-                    sync_head_number,
-                    "Sync head below MIN_FULL_BLOCKS ({}), using full sync", *MIN_FULL_BLOCKS
-                );
-                self.snap_enabled.store(false, Ordering::Relaxed);
-                self.blockchain.set_state_sync_needs_trie_nodes(false);
-                // Clear any stale snap checkpoint so the manager loop in
-                // `sync_manager.rs` doesn't keep re-entering this branch
-                // after the full sync completes. Mirrors the cleanup done
-                // when the manager auto-switches to full on startup.
-                if let Err(e) = store.clear_snap_state().await {
-                    warn!("Failed to clear stale snap state: {e}");
+                // Bounded re-probe loop: if an advancing FCU at the same `fcu_epoch` arrives
+                // while probing a short chain (< MIN_FULL_BLOCKS), re-probe the replacement head
+                // directly instead of returning early and starving short-chain FullSync fallback.
+                const MAX_SHORT_CHAIN_REPROBES: usize = 3;
+                for _ in 0..MAX_SHORT_CHAIN_REPROBES {
+                    let Some(sync_head_number) =
+                        probe_sync_head_number(&mut self.peers, sync_head).await
+                    else {
+                        break;
+                    };
+                    if sync_head_number >= *MIN_FULL_BLOCKS {
+                        break;
+                    }
+                    let _fcu_guard = store.lock_fcu().await;
+                    if self.cancel_token.is_cancelled()
+                        || self.snap_recovery_in_progress.load(Ordering::Acquire)
+                        || store.is_snap_recovery_in_progress()?
+                        || store.fcu_epoch() != target.target_fcu_epoch
+                    {
+                        info!(
+                            sync_head_number,
+                            %sync_head,
+                            "Short-chain Snap->Full fallback superseded during probe; preserving Snap state"
+                        );
+                        return Ok(());
+                    }
+                    let (cur_rev, cur_head) = target.current_rev_and_head();
+                    if cur_rev != target.target_rev {
+                        if !cur_head.is_zero() && target.is_explicit_fcu_under_fcu_lock(&_fcu_guard)
+                        {
+                            // If the replacement head is already known locally to also sit below
+                            // `MIN_FULL_BLOCKS`, proceed directly to FullSync fallback without
+                            // requiring an unchanged revision across another network probe.
+                            let replacement_known_short = store
+                                .get_block_header_by_hash(cur_head)?
+                                .is_some_and(|hdr| hdr.number < *MIN_FULL_BLOCKS);
+                            target.rebind_target(cur_rev, cur_head);
+                            sync_head = cur_head;
+                            if !replacement_known_short {
+                                drop(_fcu_guard);
+                                continue;
+                            }
+                        } else {
+                            info!(
+                                sync_head_number,
+                                %sync_head,
+                                "Short-chain Snap->Full fallback superseded during probe; preserving Snap state"
+                            );
+                            return Ok(());
+                        }
+                    }
+                    info!(
+                        sync_head_number,
+                        "Sync head below MIN_FULL_BLOCKS ({}), using full sync", *MIN_FULL_BLOCKS
+                    );
+                    self.snap_enabled.store(false, Ordering::Release);
+                    self.snap_recovery_in_progress
+                        .store(false, Ordering::Release);
+                    self.blockchain.set_state_sync_needs_trie_nodes(false);
+                    // Clear any stale snap checkpoint so the manager loop in
+                    // `sync_manager.rs` doesn't keep re-entering this branch
+                    // after the full sync completes. Mirrors the cleanup done
+                    // when the manager auto-switches to full on startup.
+                    if let Err(e) = store.clear_snap_state_locked(_fcu_guard).await {
+                        warn!("Failed to clear stale snap state: {e}");
+                    }
+                    return full::sync_cycle_full_with_target(
+                        &mut self.peers,
+                        self.blockchain.clone(),
+                        self.cancel_token.clone(),
+                        sync_head,
+                        store,
+                        &self.diagnostics,
+                        target,
+                        false,
+                    )
+                    .await;
                 }
-                return full::sync_cycle_full(
-                    &mut self.peers,
-                    self.blockchain.clone(),
-                    self.cancel_token.clone(),
-                    sync_head,
-                    store,
-                    &self.diagnostics,
-                )
-                .await;
             }
-            self.run_snap_cycle(sync_head, store).await
+            // If an advancing explicit FCU arrived during the short-chain peer probe at the SAME
+            // `fcu_epoch`, adopt its latest `(rev, head)` before entering ordinary Snap sync so
+            // slow probes do not get rejected on entry and starve Snap synchronization.
+            if store.fcu_epoch() == target.target_fcu_epoch {
+                let (cur_rev, cur_head) = target.current_rev_and_head();
+                if cur_rev != target.target_rev && !cur_head.is_zero() {
+                    target.rebind_target(cur_rev, cur_head);
+                    sync_head = cur_head;
+                }
+            }
+            self.run_snap_cycle(sync_head, store, target, None, false)
+                .await
         } else {
-            let result = full::sync_cycle_full(
+            let result = full::sync_cycle_full_with_target(
                 &mut self.peers,
                 self.blockchain.clone(),
                 self.cancel_token.clone(),
                 sync_head,
                 store.clone(),
                 &self.diagnostics,
+                target.clone(),
+                self.snap_permitted,
             )
             .await;
             if !matches!(result, Err(SyncError::StateUnrecoverable)) {
                 return result;
             }
-            // Full sync walked all the way to genesis without finding a single block whose
-            // post-state we can still read, so it has no base to execute from. This happens
-            // when the layered store drops the state of every canonical block we hold —
-            // typically after a deep reorg unwinds past the retained window, leaving the
-            // canonical chain and the state history pointing at different branches.
-            //
-            // Full sync cannot dig itself out: it needs a stateful parent and there is none,
-            // so every later cycle repeats the same walk and pauses again while the chain
-            // moves on — the node goes quiet indefinitely. Snap sync is the only in-protocol
-            // way to obtain state we do not have.
-            //
-            // Only escalate when snap sync is permitted (`--syncmode snap`, the default). A
-            // node explicitly run with `--syncmode full` opted out of snap, and the snap
-            // cycle wipes the leaves folder to re-heal state from a pivot — silently doing
-            // that would discard data the operator chose to keep. For those nodes, surface
-            // the unrecoverable state so the operator can act (e.g. `ethrex removedb`)
-            // rather than trading a stall for data loss.
-            if !self.snap_permitted {
+            // Verify OUTSIDE `fcu_lock` that the current sync target is still `sync_head` or
+            // positively extends it (so advancing consensus slots never starve Snap recovery,
+            // while competing branches are rejected), then revalidate under `Store::lock_fcu`
+            // alongside local state BEFORE enabling Snap and raising `store.snap_sync_active`.
+            let target = target.with_cancel_token(self.cancel_token.clone());
+            let active_guard = {
+                let fcu_guard = if let Some(head_number) = target.unrecoverable_head_number() {
+                    target
+                        .acquire_fcu_if_extending(
+                            &store,
+                            Some(&mut self.peers),
+                            sync_head,
+                            head_number,
+                        )
+                        .await?
+                } else {
+                    let guard = store.lock_fcu().await;
+                    if target.is_replaced_under_fcu_lock(&store, &guard) {
+                        None
+                    } else {
+                        Some(guard)
+                    }
+                };
+                let Some(fcu_guard) = fcu_guard else {
+                    info!(
+                        %sync_head,
+                        target_rev = target.target_rev,
+                        target_fcu_epoch = target.target_fcu_epoch,
+                        "Sync target superseded before snap escalation; aborting stale recovery"
+                    );
+                    let _ = store.clear_fullsync_headers().await;
+                    return Ok(());
+                };
+                if !target.is_explicit_fcu_under_fcu_lock(&fcu_guard) {
+                    info!(
+                        %sync_head,
+                        "Skipping destructive Snap escalation for non-explicit newPayload download hint"
+                    );
+                    drop(fcu_guard);
+                    let _ = store.clear_fullsync_headers().await;
+                    return Ok(());
+                }
+                if full::sync_head_executed_verified(&store, sync_head)? {
+                    info!(
+                        %sync_head,
+                        "Sync head became locally executed before snap escalation; skipping snap"
+                    );
+                    drop(fcu_guard);
+                    let _ = store.clear_fullsync_headers().await;
+                    return Ok(());
+                }
+                if let Some(resume_parent_number) = target.unrecoverable_resume_parent()
+                    && let Some(parent) = store.get_block_header(resume_parent_number)?
+                    && store.can_extend_state_root(parent.state_root)?
+                {
+                    info!(
+                        %sync_head,
+                        resume_parent_number,
+                        "Resume parent state became reachable before snap escalation; skipping snap"
+                    );
+                    drop(fcu_guard);
+                    let _ = store.clear_fullsync_headers().await;
+                    return Ok(());
+                }
+                if !self.snap_permitted {
+                    warn!(
+                        %sync_head,
+                        "Full sync has no reachable state to resume from, and snap sync is disabled \
+                         (--syncmode full). Cannot recover in-protocol without discarding retained \
+                         state; operator intervention required (e.g. `ethrex removedb`)."
+                    );
+                    drop(fcu_guard);
+                    let _ = store.clear_fullsync_headers().await;
+                    return result;
+                }
                 warn!(
                     %sync_head,
-                    "Full sync has no reachable state to resume from, and snap sync is disabled \
-                     (--syncmode full). Cannot recover in-protocol without discarding retained \
-                     state; operator intervention required (e.g. `ethrex removedb`)."
+                    "Full sync has no reachable state to resume from; switching to snap sync"
                 );
-                return result;
-            }
-            warn!(
-                %sync_head,
-                "Full sync has no reachable state to resume from; switching to snap sync"
-            );
-            self.snap_enabled.store(true, Ordering::Relaxed);
-            self.run_snap_cycle(sync_head, store).await
+                // Keep preflight escalation scoped to this target: do NOT flip persistent
+                // `snap_enabled` / `snap_recovery_in_progress` until destructive invalidation
+                // actually commits `SNAP_RECOVERY_IN_PROGRESS_KEY` on disk, so a competing FCU
+                // superseding this target during preflight leaves healthy Full mode intact.
+                SnapSyncActiveGuard::activate(store.clone())
+            };
+            self.run_snap_cycle(sync_head, store, target, Some(active_guard), true)
+                .await
         }
     }
 
-    /// Runs one snap-sync cycle, enabling snap metrics for its duration.
-    async fn run_snap_cycle(&mut self, sync_head: H256, store: Store) -> Result<(), SyncError> {
+    /// Runs one snap-sync cycle, enabling snap metrics and `store.snap_sync_active` for its
+    /// duration.
+    async fn run_snap_cycle(
+        &mut self,
+        sync_head: H256,
+        store: Store,
+        target: full::SyncTargetGuard,
+        active_guard: Option<SnapSyncActiveGuard>,
+        is_escalation_attempt: bool,
+    ) -> Result<(), SyncError> {
+        let _active_guard = {
+            let _fcu_guard = store.lock_fcu().await;
+            if store.fcu_epoch() != target.target_fcu_epoch
+                || (!is_escalation_attempt
+                    && !self.snap_enabled.load(Ordering::Acquire)
+                    && !self.snap_recovery_in_progress.load(Ordering::Acquire))
+            {
+                info!(
+                    %sync_head,
+                    expected_fcu_epoch = target.target_fcu_epoch,
+                    current_fcu_epoch = store.fcu_epoch(),
+                    "Snap cycle superseded before destructive cleanup; aborting"
+                );
+                drop(_fcu_guard);
+                if is_escalation_attempt && !self.snap_recovery_in_progress.load(Ordering::Acquire)
+                {
+                    let _ = store.clear_fullsync_headers().await;
+                }
+                return Ok(());
+            }
+            active_guard.unwrap_or_else(|| SnapSyncActiveGuard::activate(store.clone()))
+        };
+        // Release `Store::lock_fcu` BEFORE recursive directory cleanup and offload it to
+        // `spawn_blocking` while retaining exclusive `Syncer` and `SnapSyncActiveGuard`
+        // ownership so FCU admission and Tokio workers are never blocked by filesystem I/O.
+        let datadir_for_cleanup = self.datadir.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || delete_leaves_folder(&datadir_for_cleanup)).await;
         METRICS.enable().await;
-        // We validate that we have the folders that are being used empty, as we currently assume
-        // they are. If they are not empty we empty the folder
-        delete_leaves_folder(&self.datadir);
-        let sync_cycle_result = snap_sync::sync_cycle_snap(
+        let sync_cycle_result = snap_sync::sync_cycle_snap_with_target(
             &mut self.peers,
             self.blockchain.clone(),
-            &self.snap_enabled,
+            self.snap_enabled.clone(),
+            self.snap_recovery_in_progress.clone(),
+            is_escalation_attempt,
+            self.cancel_token.clone(),
             sync_head,
             store,
             &self.datadir,
             &self.diagnostics,
+            target,
         )
         .await;
         METRICS.disable().await;
         sync_cycle_result
+    }
+}
+
+/// RAII guard keeping `store.is_snap_sync_active()` true for the duration of an active Snap
+/// cycle or Full->Snap escalation, and resetting it on exit, cancellation, or panic.
+struct SnapSyncActiveGuard(Store);
+
+impl SnapSyncActiveGuard {
+    fn activate(store: Store) -> Self {
+        store.set_snap_sync_active(true);
+        Self(store)
+    }
+}
+
+impl Drop for SnapSyncActiveGuard {
+    fn drop(&mut self) {
+        self.0.set_snap_sync_active(false);
     }
 }
 
@@ -500,6 +736,8 @@ pub enum SyncError {
     NoLatestCanonical,
     #[error("No block with a reachable post-state to resume full sync from, down to genesis")]
     StateUnrecoverable,
+    #[error("Snap sync target superseded or rejected by configured reorg policy")]
+    TargetSuperseded,
     #[error("Range received is invalid")]
     InvalidRangeReceived,
     #[error("Failed to fetch block number for head {0}")]
@@ -646,7 +884,7 @@ impl SyncError {
             // classifier, so reaching here means the escalation itself failed to run.
             // Retry rather than exit: killing the process does not restore the missing
             // state, and the restart path refuses to boot without it.
-            SyncError::StateUnrecoverable => true,
+            SyncError::StateUnrecoverable | SyncError::TargetSuperseded => true,
             // PeerHandler handled above by delegation
             SyncError::PeerHandler(_) => unreachable!(),
         }

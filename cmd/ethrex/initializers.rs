@@ -956,7 +956,7 @@ pub async fn init_l1(
         Err(error) => return Err(eyre::eyre!("Failed to create Store: {error}")),
     };
 
-    if opts.syncmode == SyncMode::Full {
+    if opts.syncmode == SyncMode::Full && !store.is_snap_recovery_in_progress()? {
         store.generate_flatkeyvalue()?;
     }
 
@@ -1227,6 +1227,14 @@ pub async fn regenerate_head_state(
     // would break this assumption.
     let head_block_number = store.get_latest_block_number()?;
     debug!("regenerate_head_state head clamped to durable block {head_block_number}");
+
+    if store.is_snap_recovery_in_progress()? {
+        warn!(
+            head_block_number,
+            "Interrupted Snap state recovery detected on disk; deferring state regeneration so SnapSync can resume cleanly"
+        );
+        return Ok(());
+    }
 
     let Some(last_header) = store.get_block_header(head_block_number)? else {
         unreachable!("Database is empty, genesis block should be present");

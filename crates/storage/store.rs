@@ -25,7 +25,7 @@ use crate::{
     recent_headers::{RECENT_HEADER_SLOTS, RecentHeaders},
     reorg_marker::{DEEP_REORG_MARKER_KEY, DeepReorgMarker},
     rlp::{BlockBodyRLP, BlockHeaderRLP, BlockRLP},
-    trie::{BackendTrieDB, BackendTrieDBLocked, classify_trie_key},
+    trie::{BackendTrieDB, classify_trie_key},
     utils::{ChainDataIndex, SnapStateIndex},
 };
 
@@ -2201,6 +2201,234 @@ impl ShardedCodeMetadataCache {
     }
 }
 
+/// Zero-RMW, zero-allocation seqlock for caching `(commit_generation, disk_state_root)`.
+/// Writers hold `TrieCommits::inner` (single writer); readers perform only plain Acquire/Relaxed
+/// atomic loads with no atomic RMWs, no heap allocations, and no `Arc` refcount traffic.
+#[derive(Debug)]
+struct DiskRootSeqlock {
+    /// Even when idle/stable, odd while a writer is updating the payload words.
+    seq: AtomicU64,
+    /// Commit generation of the cached root, or `u64::MAX` when empty/invalidated.
+    commit_gen: AtomicU64,
+    /// `H256` stored as four `u64` words (native endian).
+    words: [AtomicU64; 4],
+}
+
+impl DiskRootSeqlock {
+    fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            commit_gen: AtomicU64::new(u64::MAX),
+            words: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+        }
+    }
+
+    #[inline]
+    fn h256_to_words(root: H256) -> [u64; 4] {
+        let b = root.as_fixed_bytes();
+        [
+            u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            u64::from_ne_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+            u64::from_ne_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+            u64::from_ne_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
+        ]
+    }
+
+    #[inline]
+    fn words_to_h256(w: [u64; 4]) -> H256 {
+        let mut out = [0u8; 32];
+        out[0..8].copy_from_slice(&w[0].to_ne_bytes());
+        out[8..16].copy_from_slice(&w[1].to_ne_bytes());
+        out[16..24].copy_from_slice(&w[2].to_ne_bytes());
+        out[24..32].copy_from_slice(&w[3].to_ne_bytes());
+        H256::from(out)
+    }
+
+    /// Writes a new `(commit_gen, root)` or clears (`None`). Caller MUST hold `TrieCommits::inner`.
+    fn store(&self, value: Option<(u64, H256)>) {
+        let s = self.seq.load(Ordering::Relaxed);
+        debug_assert!(s.is_multiple_of(2));
+        self.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        match value {
+            Some((g, root)) => {
+                let w = Self::h256_to_words(root);
+                self.commit_gen.store(g, Ordering::Relaxed);
+                for (dst, src) in self.words.iter().zip(w) {
+                    dst.store(src, Ordering::Relaxed);
+                }
+            }
+            None => {
+                self.commit_gen.store(u64::MAX, Ordering::Relaxed);
+            }
+        }
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Zero-RMW read of the cached root iff its generation equals `expected_generation`.
+    #[inline]
+    fn load_for_generation(&self, expected_generation: u64) -> Option<H256> {
+        let s1 = self.seq.load(Ordering::Acquire);
+        if !s1.is_multiple_of(2) {
+            return None;
+        }
+        let g = self.commit_gen.load(Ordering::Relaxed);
+        if g != expected_generation {
+            return None;
+        }
+        let w = [
+            self.words[0].load(Ordering::Relaxed),
+            self.words[1].load(Ordering::Relaxed),
+            self.words[2].load(Ordering::Relaxed),
+            self.words[3].load(Ordering::Relaxed),
+        ];
+        std::sync::atomic::fence(Ordering::Acquire);
+        if self.seq.load(Ordering::Relaxed) != s1 {
+            return None;
+        }
+        Some(Self::words_to_h256(w))
+    }
+}
+
+/// Single slot in [`VerifiedFlatRootsSeqlock`]: independent per-slot seqlock holding
+/// `(commit_gen, state_root_words)`. Because `TrieCommits::generation` is strictly monotonic,
+/// entries automatically expire in O(1) whenever `generation` advances without scanning or
+/// clearing the table.
+#[derive(Debug)]
+struct VerifiedFlatRootSlot {
+    seq: AtomicU64,
+    commit_gen: AtomicU64,
+    words: [AtomicU64; 4],
+}
+
+impl VerifiedFlatRootSlot {
+    fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            commit_gen: AtomicU64::new(u64::MAX),
+            words: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+        }
+    }
+}
+
+const VERIFIED_FLAT_ROOT_SETS: usize = 64;
+const VERIFIED_FLAT_ROOT_WAYS: usize = 2;
+const VERIFIED_FLAT_ROOT_SLOTS: usize = VERIFIED_FLAT_ROOT_SETS * VERIFIED_FLAT_ROOT_WAYS;
+
+/// Zero-RMW, O(1) 2-way set-associative (64 sets x 2 ways = 128 slots) seqlock cache of
+/// `(commit_gen, state_root)` entries proven eligible for the direct flat-KV fast path.
+/// Lookups inspect at most 2 slots (strictly O(1), zero locks, zero atomic RMWs), avoid
+/// thrashing across >4 concurrent layered roots, and expire in O(1) whenever `commit_gen`
+/// advances. Writers hold `TrieCommits::inner`.
+#[derive(Debug)]
+struct VerifiedFlatRootsSeqlock {
+    slots: Box<[VerifiedFlatRootSlot; VERIFIED_FLAT_ROOT_SLOTS]>,
+    victim: AtomicU64,
+}
+
+impl VerifiedFlatRootsSeqlock {
+    fn new() -> Self {
+        let slots: Vec<VerifiedFlatRootSlot> = (0..VERIFIED_FLAT_ROOT_SLOTS)
+            .map(|_| VerifiedFlatRootSlot::new())
+            .collect();
+        let boxed: Box<[VerifiedFlatRootSlot; VERIFIED_FLAT_ROOT_SLOTS]> =
+            match slots.into_boxed_slice().try_into() {
+                Ok(arr) => arr,
+                Err(_) => unreachable!("length matches VERIFIED_FLAT_ROOT_SLOTS"),
+            };
+        Self {
+            slots: boxed,
+            victim: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn set_base(words: &[u64; 4]) -> usize {
+        (((words[0] ^ words[1]) as usize) & (VERIFIED_FLAT_ROOT_SETS - 1)) * VERIFIED_FLAT_ROOT_WAYS
+    }
+
+    /// O(1) no-op invalidation hook: because every slot is tagged with `commit_gen` and
+    /// `TrieCommits::generation` is strictly monotonic (never reused), advancing `generation`
+    /// invalidates every prior entry in O(1) without touching the table.
+    #[inline]
+    fn clear(&self) {}
+
+    /// Records `state_root` for `expected_generation` into its 2-way set.
+    /// Caller MUST hold `TrieCommits::inner`.
+    fn record(&self, expected_generation: u64, state_root: H256) {
+        let target = DiskRootSeqlock::h256_to_words(state_root);
+        let base = Self::set_base(&target);
+        let mut stale_idx = None;
+        for way in 0..VERIFIED_FLAT_ROOT_WAYS {
+            let slot = &self.slots[base + way];
+            let g = slot.commit_gen.load(Ordering::Relaxed);
+            if g == expected_generation {
+                if slot.words[0].load(Ordering::Relaxed) == target[0]
+                    && slot.words[1].load(Ordering::Relaxed) == target[1]
+                    && slot.words[2].load(Ordering::Relaxed) == target[2]
+                    && slot.words[3].load(Ordering::Relaxed) == target[3]
+                {
+                    return;
+                }
+            } else if stale_idx.is_none() {
+                stale_idx = Some(base + way);
+            }
+        }
+        let dst_idx = stale_idx.unwrap_or_else(|| {
+            base + ((self.victim.fetch_add(1, Ordering::Relaxed) as usize)
+                & (VERIFIED_FLAT_ROOT_WAYS - 1))
+        });
+        let slot = &self.slots[dst_idx];
+        let s = slot.seq.load(Ordering::Relaxed);
+        debug_assert!(s.is_multiple_of(2));
+        slot.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        slot.commit_gen
+            .store(expected_generation, Ordering::Relaxed);
+        for (dst, src) in slot.words.iter().zip(target) {
+            dst.store(src, Ordering::Relaxed);
+        }
+        slot.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Zero-RMW O(1) lookup (at most 2 slot probes) for whether `state_root` is verified for
+    /// `expected_generation`.
+    #[inline]
+    fn contains(&self, expected_generation: u64, state_root: H256) -> bool {
+        let target = DiskRootSeqlock::h256_to_words(state_root);
+        let base = Self::set_base(&target);
+        for way in 0..VERIFIED_FLAT_ROOT_WAYS {
+            let slot = &self.slots[base + way];
+            let s1 = slot.seq.load(Ordering::Acquire);
+            if !s1.is_multiple_of(2) {
+                continue;
+            }
+            if slot.commit_gen.load(Ordering::Relaxed) != expected_generation {
+                continue;
+            }
+            let matched = slot.words[0].load(Ordering::Relaxed) == target[0]
+                && slot.words[1].load(Ordering::Relaxed) == target[1]
+                && slot.words[2].load(Ordering::Relaxed) == target[2]
+                && slot.words[3].load(Ordering::Relaxed) == target[3];
+            std::sync::atomic::fence(Ordering::Acquire);
+            if matched && slot.seq.load(Ordering::Relaxed) == s1 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Commits of trie layers to disk, so a reader can tell whether the layer cache it cloned and
 /// the disk it reads describe the same state.
 #[derive(Debug)]
@@ -2225,6 +2453,25 @@ pub(crate) struct TrieCommits {
     /// caller-supplied test backends (`Store::from_backend_for_test`) where callers may retain
     /// independent handles to the underlying backend.
     allow_disk_root_cache: bool,
+    /// Zero-RMW seqlock mirror of `(marker.generation, root)` valid ONLY when `generation` is
+    /// even and matches both before and after a live read. Updated strictly under `inner` lock.
+    cached_disk_root: DiskRootSeqlock,
+    /// Zero-RMW O(1) 2-way set-associative (128-slot) seqlock cache of `(generation, state_root)`
+    /// entries proven eligible for the direct flat-KV fast path (`!overlay_serves && reaches
+    /// disk_root && !chain_passes_through(EMPTY_TRIE_HASH)`). Pre-populated on layer install
+    /// in O(1) and automatically invalidated in O(1) when `generation` advances.
+    verified_flat_roots: VerifiedFlatRootsSeqlock,
+    /// Latched permanently to `true` if `write_tx.commit()` returns an error in
+    /// `commit_to_disk_with_fkv_trust`. Because an ambiguous backend commit error may have
+    /// durably landed on disk, retrying with the same layers would read post-state as pre-state
+    /// and corrupt `STATE_HISTORY` reverse journals; latching fences all future trie commits
+    /// until process restart recovers disk state.
+    commit_indeterminate: std::sync::atomic::AtomicBool,
+    /// Serializes `write_tx.commit()` + `mark_indeterminate()` in `commit_to_disk_with_fkv_trust`
+    /// (write lock) against the final determinacy check + canonical commit in
+    /// `forkchoice_update_commit_owned` (read lock) so no forward FCU can overlap an ambiguous
+    /// trie commit failure and publish a new canonical head after trie state turned indeterminate.
+    commit_outcome_lock: RwLock<()>,
 }
 
 impl Default for TrieCommits {
@@ -2267,7 +2514,41 @@ impl TrieCommits {
             writer_done: std::sync::Condvar::new(),
             generation: AtomicU64::new(0),
             allow_disk_root_cache,
+            cached_disk_root: DiskRootSeqlock::new(),
+            verified_flat_roots: VerifiedFlatRootsSeqlock::new(),
+            commit_indeterminate: std::sync::atomic::AtomicBool::new(false),
+            commit_outcome_lock: RwLock::new(()),
         }
+    }
+
+    fn lock_commit_outcome_write(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.commit_outcome_lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_commit_outcome_read(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.commit_outcome_lock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn mark_indeterminate(&self) {
+        self.commit_indeterminate.store(true, Ordering::SeqCst);
+    }
+
+    fn is_indeterminate(&self) -> bool {
+        self.commit_indeterminate.load(Ordering::Acquire)
+    }
+
+    fn check_determinate(&self) -> Result<(), StoreError> {
+        if self.is_indeterminate() {
+            return Err(StoreError::Custom(
+                "trie persistence state is indeterminate after prior ambiguous commit; restart required"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, TrieCommitMarker> {
@@ -2292,7 +2573,9 @@ impl TrieCommits {
         marker.generation += 1;
         marker.committing = Some(root);
         marker.disk_state_root = None;
-        self.generation.store(marker.generation, Ordering::Release);
+        self.cached_disk_root.store(None);
+        self.verified_flat_roots.clear();
+        self.generation.store(marker.generation, Ordering::SeqCst);
         drop(marker);
         TrieCommitInProgress {
             commits: self,
@@ -2312,7 +2595,9 @@ impl TrieCommits {
         marker.generation += 1;
         marker.committing = None;
         marker.disk_state_root = None;
-        self.generation.store(marker.generation, Ordering::Release);
+        self.cached_disk_root.store(None);
+        self.verified_flat_roots.clear();
+        self.generation.store(marker.generation, Ordering::SeqCst);
         drop(marker);
         TrieCommitInProgress {
             commits: self,
@@ -2347,6 +2632,48 @@ impl TrieCommits {
         self.generation.load(Ordering::Acquire)
     }
 
+    fn generation_seqcst(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Zero-RMW lookup of the cached `disk_state_root` for `expected_generation` (which must be
+    /// even). Returns `None` if no root is cached yet or if the cached entry belongs to another
+    /// generation.
+    fn cached_disk_state_root(&self, expected_generation: u64) -> Option<H256> {
+        if !expected_generation.is_multiple_of(2) {
+            return None;
+        }
+        self.cached_disk_root
+            .load_for_generation(expected_generation)
+    }
+
+    /// Returns `true` if `state_root` was already verified reachable from `disk_root` (with no
+    /// active overlay and without passing through `EMPTY_TRIE_HASH`) during the exact even
+    /// `expected_generation`.
+    fn is_verified_flat_root(&self, expected_generation: u64, state_root: H256) -> bool {
+        if !expected_generation.is_multiple_of(2) {
+            return false;
+        }
+        self.verified_flat_roots
+            .contains(expected_generation, state_root)
+    }
+
+    /// Records `state_root` in the 4-slot flat-KV-eligible memo for the exact even
+    /// `expected_generation`. Only commits the entry if `self.allow_disk_root_cache` is true
+    /// and `generation` is still `expected_generation` so a racing commit/epoch bump can never
+    /// be overwritten.
+    fn record_verified_flat_root(&self, expected_generation: u64, state_root: H256) {
+        if !self.allow_disk_root_cache || !expected_generation.is_multiple_of(2) {
+            return;
+        }
+        if let Ok(marker) = self.inner.try_lock()
+            && marker.generation == expected_generation
+        {
+            self.verified_flat_roots
+                .record(expected_generation, state_root);
+        }
+    }
+
     /// Caches `root` iff caching is enabled and `generation` is still the exact even
     /// `expected_generation` observed when the snapshot that read `root` was bound.
     fn cache_disk_state_root(&self, expected_generation: u64, root: H256) {
@@ -2356,6 +2683,8 @@ impl TrieCommits {
         let mut marker = self.lock();
         if marker.generation == expected_generation {
             marker.disk_state_root = Some(root);
+            self.cached_disk_root
+                .store(Some((expected_generation, root)));
         }
     }
 
@@ -2368,6 +2697,8 @@ impl TrieCommits {
             && marker.generation == expected_generation
         {
             marker.disk_state_root = Some(root);
+            self.cached_disk_root
+                .store(Some((expected_generation, root)));
         }
     }
 
@@ -2380,7 +2711,9 @@ impl TrieCommits {
         let mut marker = self.lock();
         marker.generation += 2;
         marker.disk_state_root = None;
-        self.generation.store(marker.generation, Ordering::Release);
+        self.cached_disk_root.store(None);
+        self.verified_flat_roots.clear();
+        self.generation.store(marker.generation, Ordering::SeqCst);
     }
 }
 
@@ -2400,8 +2733,12 @@ impl TrieCommitInProgress<'_> {
             None
         };
         self.commits
+            .cached_disk_root
+            .store(marker.disk_state_root.map(|root| (marker.generation, root)));
+        self.commits.verified_flat_roots.clear();
+        self.commits
             .generation
-            .store(marker.generation, Ordering::Release);
+            .store(marker.generation, Ordering::SeqCst);
         self.commits.writer_done.notify_all();
     }
 }
@@ -2416,9 +2753,11 @@ impl Drop for TrieCommitInProgress<'_> {
         marker.generation += 1;
         marker.committing = None;
         marker.disk_state_root = None;
+        self.commits.cached_disk_root.store(None);
+        self.commits.verified_flat_roots.clear();
         self.commits
             .generation
-            .store(marker.generation, Ordering::Release);
+            .store(marker.generation, Ordering::SeqCst);
         self.commits.writer_done.notify_all();
     }
 }
@@ -2703,6 +3042,80 @@ type StashedAcceptedBlocks = Arc<
     )>,
 >;
 
+/// Bounded direct-mapped positive body-presence cache (1024 independent slots, zero
+/// allocations on insert/lookup/remove) populated ONLY after a block body has been durably
+/// persisted to `BODIES` (or observed on a positive `BODIES` lookup). Strictly distinct from
+/// `RecentHeaders`: header-only downloads never enter this cache, while direct-child FCUs
+/// arriving after `flush_block_data` evicts the block from `block_data_buffer` still hit in
+/// memory with zero RocksDB I/O.
+const RECENT_BODY_HASH_SLOTS: usize = 1024;
+
+#[derive(Debug)]
+struct RecentBodyHashes {
+    slots: Box<[RwLock<Option<BlockHash>>]>,
+    /// Monotonic counter bumped (`SeqCst`) on every `remove_block` commit so a concurrent
+    /// DB read or `flush_block_data` that started before removal can never resurrect a deleted
+    /// hash into the cache.
+    removal_gen: AtomicU64,
+}
+
+impl Default for RecentBodyHashes {
+    fn default() -> Self {
+        Self {
+            slots: (0..RECENT_BODY_HASH_SLOTS)
+                .map(|_| RwLock::new(None))
+                .collect(),
+            removal_gen: AtomicU64::new(0),
+        }
+    }
+}
+
+impl RecentBodyHashes {
+    #[inline]
+    fn slot(&self, hash: BlockHash) -> &RwLock<Option<BlockHash>> {
+        &self.slots[(hash.to_low_u64_le() as usize) & (RECENT_BODY_HASH_SLOTS - 1)]
+    }
+
+    #[inline]
+    fn generation(&self) -> u64 {
+        self.removal_gen.load(Ordering::SeqCst)
+    }
+
+    #[inline]
+    fn contains(&self, hash: BlockHash) -> bool {
+        self.slot(hash)
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|cached| cached == hash)
+    }
+
+    #[inline]
+    fn insert_if_gen(&self, hash: BlockHash, expected_gen: u64) {
+        let mut slot = self
+            .slot(hash)
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.removal_gen.load(Ordering::SeqCst) == expected_gen {
+            *slot = Some(hash);
+        }
+    }
+
+    #[inline]
+    fn remove(&self, hash: BlockHash) {
+        // Bump generation BEFORE acquiring the slot write lock so any concurrent `insert_if_gen`
+        // either observes the new generation under the lock (skipping insertion) or finishes
+        // before we acquire the lock and clear `*slot`.
+        self.removal_gen.fetch_add(1, Ordering::SeqCst);
+        let mut slot = self
+            .slot(hash)
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *slot == Some(hash) {
+            *slot = None;
+        }
+    }
+}
+
 const MAX_STASHED_TRACKED: usize = 16_384;
 
 /// Test-only hooks the persist worker runs on a message that rebuilds the layer cache (a
@@ -2805,6 +3218,470 @@ impl std::fmt::Debug for OverlaySwapHook {
     }
 }
 
+/// Key in `MISC_VALUES` persisted while a destructive Snap state recovery is actively
+/// overwriting on-disk state trie nodes, and atomically deleted when the recovered pivot
+/// is canonically published via [`Store::forkchoice_update_from_snap_locked`].
+pub const SNAP_RECOVERY_IN_PROGRESS_KEY: &[u8] = b"snap_recovery_in_progress";
+
+#[cfg(test)]
+struct PersistBeforeSwapHook(Mutex<Option<Arc<dyn Fn() + Send + Sync>>>);
+
+#[cfg(test)]
+impl std::fmt::Debug for PersistBeforeSwapHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PersistBeforeSwapHook")
+    }
+}
+
+/// RAII subscription to authoritative [`Store::fcu_epoch`] updates. Maintains an atomic
+/// waiter count so [`Store::bump_fcu_epoch`] skips Tokio watch's write-lock and notification
+/// completely on ordinary FCUs when no sync cycle is waiting (paired with subscribe-then-recheck
+/// under `SeqCst` ordering).
+pub struct FcuEpochSubscription {
+    rx: tokio::sync::watch::Receiver<u64>,
+    waiters: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl FcuEpochSubscription {
+    pub async fn changed(&mut self) -> Result<(), tokio::sync::watch::error::RecvError> {
+        self.rx.changed().await
+    }
+}
+
+impl Drop for FcuEpochSubscription {
+    fn drop(&mut self) {
+        self.waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Compact shared commit context captured as a single `Arc::clone` by committing FCU blocking
+/// tasks (avoiding cloning `Store`'s `PathBuf`, `ChainConfig`, and unrelated handles on every
+/// forkchoice update).
+#[derive(Debug)]
+struct FcuCommitContext {
+    backend: Arc<dyn StorageBackend>,
+    latest_block_header: LatestBlockHeaderCache,
+    recent_headers: Arc<RecentHeaders>,
+    block_data_buffer: Arc<RwLock<BlockDataBuffer>>,
+    trie_cache: Arc<RwLock<Arc<TrieLayerCache>>>,
+    persist_tx: Arc<Mutex<Option<SyncSender<PersistMessage>>>>,
+    fcu_epoch: Arc<AtomicU64>,
+    fcu_epoch_waiters: Arc<std::sync::atomic::AtomicUsize>,
+    fcu_epoch_tx: Arc<tokio::sync::watch::Sender<u64>>,
+    safe_commit_root: Arc<RwLock<H256>>,
+    journal_pruning_paused: Arc<std::sync::atomic::AtomicBool>,
+    sync_status_changed: Arc<tokio::sync::watch::Sender<()>>,
+    canonical: Arc<CanonicalChainCache>,
+    deep_reorg_marker_active: Arc<std::sync::atomic::AtomicBool>,
+    deep_reorg_marker_lock: Arc<Mutex<()>>,
+    stashed_accepted_blocks: StashedAcceptedBlocks,
+    persist_gate: Arc<Mutex<()>>,
+    snap_recovery_latched: Arc<std::sync::atomic::AtomicBool>,
+    fcu_state_indeterminate: Arc<std::sync::atomic::AtomicBool>,
+    trie_commits: Arc<TrieCommits>,
+    fcu_commit_gen: Arc<AtomicU64>,
+    flatkeyvalue_control_tx: std::sync::mpsc::SyncSender<FKVGeneratorControlMessage>,
+}
+
+impl FcuCommitContext {
+    #[inline]
+    fn bump_fcu_epoch(&self) -> u64 {
+        let next = self.fcu_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        // Skip Tokio watch's internal write-lock + notify on ordinary/no-op FCUs when no
+        // full-sync task is subscribed. Paired with subscribe-then-recheck in
+        // `Store::subscribe_fcu_epoch` (`subscribe()` -> `waiters.fetch_add(1, SeqCst)` ->
+        // `fcu_epoch.load(SeqCst)`).
+        if self.fcu_epoch_waiters.load(Ordering::SeqCst) > 0 {
+            let _ = self.fcu_epoch_tx.send(next);
+        }
+        next
+    }
+
+    #[inline]
+    fn notify_sync_status_changed(&self) {
+        let _ = self.sync_status_changed.send(());
+    }
+
+    fn set_safe_commit_root(&self, root: H256) -> Result<bool, StoreError> {
+        let mut guard = self
+            .safe_commit_root
+            .write()
+            .map_err(|_| StoreError::LockError)?;
+        let changed = *guard != root;
+        *guard = root;
+        Ok(changed)
+    }
+
+    fn compute_safe_commit_root(&self, head: BlockNumber) -> Result<Option<H256>, StoreError> {
+        let commit_threshold = self
+            .trie_cache
+            .read()
+            .map_err(|_| StoreError::LockError)?
+            .commit_threshold;
+        let Some(target) = head.checked_sub(commit_threshold as u64) else {
+            return Ok(None);
+        };
+        let last = self.latest_block_header.get();
+        let hash = if target == last.number && self.canonical.is_committed_head(target, last.hash())
+        {
+            Some(last.hash())
+        } else if let Some(cached) = self.canonical.get(target) {
+            Some(cached)
+        } else {
+            read_canonical_block_hash(self.backend.as_ref(), &self.canonical, target, last.number)?
+        };
+        let Some(hash) = hash else {
+            return Ok(None);
+        };
+        let header = if hash == last.hash() {
+            Some((*last).clone())
+        } else if let Some(h) = self
+            .block_data_buffer
+            .read()
+            .map_err(|_| StoreError::LockError)?
+            .get_header(&hash)
+        {
+            Some(h)
+        } else if let Some(header) = self.recent_headers.get(target, &hash) {
+            Some((*header).clone())
+        } else {
+            let raw = self
+                .backend
+                .begin_read()?
+                .get(HEADERS, &hash.encode_to_vec())?;
+            raw.map(|bytes| BlockHeaderRLP::from_bytes(bytes).to())
+                .transpose()?
+        };
+        Ok(header.map(|h| h.state_root))
+    }
+
+    /// Reconciles unspecified (`None`) safe/finalized heights against a canonical branch update
+    /// or truncation so sync/FCU updates that omit `safe` or `finalized` never silently transfer
+    /// previously stored safe/finalized heights onto a competing branch or beyond the new head.
+    ///
+    /// Zero DB reads on steady-state Engine API FCUs (`safe.is_some() && finalized.is_some()`)
+    /// and zero DB reads on normal forward sync (where all written heights lie strictly above
+    /// the stored safe/finalized heights).
+    fn reconcile_unspecified_forkchoice_pointers(
+        &self,
+        new_canonical_blocks: &[(BlockNumber, BlockHash)],
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+    ) -> Result<(Option<BlockNumber>, Option<BlockNumber>), StoreError> {
+        if safe.is_some() && finalized.is_some() {
+            return Ok((safe, finalized));
+        }
+        let read_chain_ptr = |cached: Option<Option<BlockNumber>>,
+                              index: ChainDataIndex|
+         -> Result<Option<BlockNumber>, StoreError> {
+            match cached {
+                Some(val) => Ok(val),
+                None => self
+                    .backend
+                    .begin_read()?
+                    .get(CHAIN_DATA, &chain_data_key(index))?
+                    .map(decode_block_number)
+                    .transpose(),
+            }
+        };
+        let prev_safe = if safe.is_none() {
+            read_chain_ptr(self.canonical.safe(), ChainDataIndex::SafeBlockNumber)?
+        } else {
+            None
+        };
+        let prev_finalized = if finalized.is_none() {
+            read_chain_ptr(
+                self.canonical.finalized(),
+                ChainDataIndex::FinalizedBlockNumber,
+            )?
+        } else {
+            None
+        };
+        let Some(max_ptr) = prev_safe
+            .into_iter()
+            .chain(prev_finalized)
+            .chain(safe)
+            .chain(finalized)
+            .max()
+        else {
+            return Ok((safe, finalized));
+        };
+        let min_written = new_canonical_blocks
+            .iter()
+            .map(|(n, _)| *n)
+            .chain(std::iter::once(head_number))
+            .min()
+            .unwrap_or(head_number);
+        if min_written > max_ptr && head_number >= max_ptr {
+            // Even without branch divergence, keep `finalized <= safe` for mixed explicit/omitted
+            // updates in both directions.
+            let effective_safe = match (safe, prev_safe, finalized) {
+                (None, Some(s), Some(f)) if s < f => Some(f),
+                _ => safe,
+            };
+            let effective_finalized = match (finalized, prev_finalized, safe) {
+                (None, Some(f), Some(s)) if f > s => Some(s),
+                _ => finalized,
+            };
+            return Ok((effective_safe, effective_finalized));
+        }
+
+        let mut affected: Vec<(BlockNumber, BlockHash)> = new_canonical_blocks
+            .iter()
+            .copied()
+            .chain(std::iter::once((head_number, head_hash)))
+            .filter(|(n, _)| *n <= max_ptr)
+            .collect();
+        affected.sort_unstable_by_key(|(n, _)| *n);
+        affected.dedup_by_key(|(n, _)| *n);
+
+        let read = self.backend.begin_read()?;
+        let mut first_diverged: Option<BlockNumber> = None;
+        for (number, new_hash) in affected {
+            let old_hash = read
+                .get(CANONICAL_BLOCK_HASHES, number.to_le_bytes().as_slice())?
+                .map(|bytes| H256::decode(bytes.as_slice()))
+                .transpose()?;
+            if old_hash != Some(new_hash) {
+                first_diverged = Some(number);
+                break;
+            }
+        }
+        let preserved_ancestor = match first_diverged {
+            Some(diverged) => diverged.saturating_sub(1).min(head_number),
+            None => head_number,
+        };
+        let effective_finalized = match finalized {
+            Some(f) => Some(f),
+            None => {
+                let mut target = prev_finalized
+                    .filter(|&f| f > preserved_ancestor)
+                    .map(|_| preserved_ancestor);
+                if let (Some(explicit_safe), Some(cur_f)) = (safe, target.or(prev_finalized))
+                    && cur_f > explicit_safe
+                {
+                    target = Some(explicit_safe);
+                }
+                target
+            }
+        };
+        let effective_safe = match safe {
+            Some(s) => Some(s),
+            None if prev_safe.is_some_and(|s| s > preserved_ancestor) => {
+                // Keep `safe >= finalized` when `finalized` is explicitly supplied alongside
+                // an omitted `safe` pointer.
+                let floor = effective_finalized.unwrap_or(0);
+                Some(preserved_ancestor.max(floor))
+            }
+            None => match (prev_safe, effective_finalized) {
+                (Some(s), Some(f)) if s < f => Some(f),
+                _ => None,
+            },
+        };
+        Ok((effective_safe, effective_finalized))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forkchoice_update_inner_with_sync(
+        &self,
+        new_canonical_blocks: &[(BlockNumber, BlockHash)],
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+        reorg_marker: Option<&DeepReorgMarker>,
+        retire_stashed_accepted: Option<BlockHash>,
+        commit_attempted: &mut bool,
+        prev_durable_latest: &mut BlockNumber,
+    ) -> Result<u64, StoreError> {
+        let db = &self.backend;
+        let journal_pruning_paused = &self.journal_pruning_paused;
+        let canonical = &self.canonical;
+        let deep_reorg_marker_active = &self.deep_reorg_marker_active;
+        let deep_reorg_marker_lock = &self.deep_reorg_marker_lock;
+        let known_latest = self.canonical.committed_head_number();
+        let known_finalized = self.canonical.finalized();
+        {
+            let latest = match known_latest {
+                Some(latest) => latest,
+                None => db
+                    .begin_read()?
+                    .get(
+                        CHAIN_DATA,
+                        &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                    )?
+                    .map(decode_block_number)
+                    .transpose()?
+                    .unwrap_or(0),
+            };
+            *prev_durable_latest = latest;
+            let mut txn = db.begin_write()?;
+
+            for (block_number, block_hash) in new_canonical_blocks {
+                let head_key = block_number.to_le_bytes();
+                let head_value = block_hash.encode_to_vec();
+                txn.put(CANONICAL_BLOCK_HASHES, &head_key, &head_value)?;
+            }
+
+            for number in (head_number + 1)..=(latest) {
+                txn.delete(CANONICAL_BLOCK_HASHES, number.to_le_bytes().as_slice())?;
+            }
+
+            let head_key = head_number.to_le_bytes();
+            let head_value = head_hash.encode_to_vec();
+            txn.put(CANONICAL_BLOCK_HASHES, &head_key, &head_value)?;
+
+            let latest_key = chain_data_key(ChainDataIndex::LatestBlockNumber);
+            txn.put(CHAIN_DATA, &latest_key, &head_number.to_le_bytes())?;
+
+            if let Some(safe) = safe {
+                let safe_key = chain_data_key(ChainDataIndex::SafeBlockNumber);
+                txn.put(CHAIN_DATA, &safe_key, &safe.to_le_bytes())?;
+            }
+
+            if let Some(finalized) = finalized {
+                let finalized_key = chain_data_key(ChainDataIndex::FinalizedBlockNumber);
+                let prev_finalized = match known_finalized {
+                    Some(known) => known.unwrap_or(0),
+                    None => match db.begin_read()?.get(CHAIN_DATA, &finalized_key)? {
+                        Some(bytes) => {
+                            let arr: [u8; 8] = bytes.as_slice().try_into().map_err(|_| {
+                                StoreError::Custom(format!(
+                                    "FinalizedBlockNumber has unexpected length {} (want 8)",
+                                    bytes.len()
+                                ))
+                            })?;
+                            BlockNumber::from_le_bytes(arr)
+                        }
+                        None => 0,
+                    },
+                };
+
+                txn.put(CHAIN_DATA, &finalized_key, &finalized.to_le_bytes())?;
+
+                if finalized > prev_finalized
+                    && !journal_pruning_paused.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    let read = db.begin_read()?;
+                    let pinned_from = match reorg_marker {
+                        Some(marker) => Some(marker.pivot_number),
+                        None => DeepReorgMarker::read(read.as_ref())?.map(|m| m.pivot_number),
+                    };
+                    let prune_upto = pinned_from.map_or(finalized, |pivot| finalized.min(pivot));
+                    if let Some(lowest) = read.first_key(STATE_HISTORY)? {
+                        let lowest = state_history_key_number(&lowest)?;
+                        if lowest <= prune_upto {
+                            let highest = match read.last_key(STATE_HISTORY)? {
+                                Some(key) => state_history_key_number(&key)?,
+                                None => prune_upto,
+                            };
+                            let end = prune_upto.min(highest).saturating_add(1);
+                            txn.delete_range(
+                                STATE_HISTORY,
+                                &lowest.to_be_bytes(),
+                                &end.to_be_bytes(),
+                            )?;
+                        }
+                    }
+                }
+            }
+
+            #[cfg(any(test, feature = "testing"))]
+            let detail = || {
+                format!(
+                    "hash={head_hash:#x} safe={} finalized={} prev_latest={latest}",
+                    number_or_dash(safe),
+                    number_or_dash(finalized)
+                )
+            };
+            crash_point!(ForkchoiceBeforeWrite, Some(head_number), detail);
+            let written = new_canonical_blocks
+                .iter()
+                .copied()
+                .chain(std::iter::once((head_number, head_hash)));
+            struct MarkerPublishGuard<'a> {
+                db: &'a dyn StorageBackend,
+                active: &'a std::sync::atomic::AtomicBool,
+                disarmed: bool,
+            }
+            impl Drop for MarkerPublishGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.disarmed {
+                        let still_present = self
+                            .db
+                            .begin_read()
+                            .ok()
+                            .and_then(|r| r.get(MISC_VALUES, DEEP_REORG_MARKER_KEY).ok())
+                            .is_none_or(|v| v.is_some());
+                        self.active.store(still_present, Ordering::SeqCst);
+                    }
+                }
+            }
+            let _marker_lock = reorg_marker.as_ref().map(|_| {
+                deep_reorg_marker_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            });
+            let mut marker_publish_guard = if let Some(marker) = reorg_marker {
+                deep_reorg_marker_active.store(true, Ordering::SeqCst);
+                let guard = MarkerPublishGuard {
+                    db: db.as_ref(),
+                    active: deep_reorg_marker_active,
+                    disarmed: false,
+                };
+                txn.put(MISC_VALUES, DEEP_REORG_MARKER_KEY, &marker.encode())?;
+                Some(guard)
+            } else {
+                None
+            };
+            if let Some(stashed_hash) = retire_stashed_accepted {
+                txn.delete(MISC_VALUES, &stashed_accepted_key(stashed_hash))?;
+                txn.delete(MISC_VALUES, SNAP_RECOVERY_IN_PROGRESS_KEY)?;
+                // Retire the Snap header checkpoint atomically with canonical pivot publication
+                // so a failure in best-effort post-publication maintenance cannot leave a stale
+                // checkpoint that re-triggers Snap recovery.
+                txn.delete(
+                    SNAP_STATE,
+                    &snap_state_key(SnapStateIndex::HeaderDownloadCheckpoint),
+                )?;
+                // Advance the durable `flushed_upto` watermark atomically with Snap pivot
+                // publication so a restart before the next block flush never rewinds below the
+                // recovered pivot after `STATE_HISTORY` and `SNAP_RECOVERY_IN_PROGRESS_KEY` were
+                // cleared.
+                let current_flushed = db
+                    .begin_read()?
+                    .get(MISC_VALUES, FLUSHED_UPTO_KEY)?
+                    .map(|bytes| decode_flushed_upto(&bytes))
+                    .transpose()?
+                    .unwrap_or(0);
+                if current_flushed < head_number {
+                    write_flushed_upto(txn.as_mut(), head_number)?;
+                }
+            }
+            *commit_attempted = true;
+            if let Err(err) = txn.commit() {
+                canonical.invalidate(
+                    written
+                        .map(|(number, _)| number)
+                        .chain((head_number + 1)..=latest),
+                );
+                return Err(err);
+            }
+            if let Some(guard) = marker_publish_guard.as_mut() {
+                guard.disarmed = true;
+            }
+            drop(marker_publish_guard);
+            drop(_marker_lock);
+            crash_point!(ForkchoiceAfterWrite, Some(head_number), detail);
+            let epoch = canonical.committed(written, (head_number + 1)..=latest);
+            canonical.set_forkchoice_numbers(safe, finalized);
+            Ok(epoch)
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     /// Path to the database directory.
@@ -2825,6 +3702,86 @@ pub struct Store {
     trie_cache: Arc<RwLock<Arc<TrieLayerCache>>>,
     /// Commits of `trie_cache` layers to disk.
     trie_commits: Arc<TrieCommits>,
+    /// Serializes every `trie_cache` writer — the persist worker's `Block`/`Commit` RCU
+    /// read-modify-write passes and deep-reorg overlay swaps (`install_overlay_for_reorg`,
+    /// `clear_reorg_overlay`, `abort_reorg`) — so a pre-swap persist snapshot can never clobber
+    /// a newly installed or aborted overlay (U2/U4). Never acquired on read or block-execution
+    /// hot paths.
+    persist_gate: Arc<Mutex<()>>,
+    /// Monotonic epoch incremented on every authoritative Engine API forkchoice update
+    /// (including no-op reaffirmations and `NewHeadAlreadyCanonical`), allowing full sync
+    /// to detect superseded sync targets without invalidating pending targets on sync's own
+    /// canonical batch publications.
+    fcu_epoch: Arc<AtomicU64>,
+    /// Active subscriber count for `fcu_epoch_tx` so ordinary FCUs skip Tokio watch's write
+    /// lock and notification when zero sync tasks are listening.
+    fcu_epoch_waiters: Arc<std::sync::atomic::AtomicUsize>,
+    /// Watch channel publishing increments of `fcu_epoch` when `fcu_epoch_waiters > 0`.
+    fcu_epoch_tx: Arc<tokio::sync::watch::Sender<u64>>,
+    /// Latched to `true` if a forkchoice update commit returned an error AND the subsequent
+    /// snapshot reconciliation read also failed, leaving the durable canonical head unknown.
+    /// While latched, further canonical updates are refused and deep-reorg abort cleanup is
+    /// suppressed until restart/recovery reconciles disk state.
+    fcu_state_indeterminate: Arc<std::sync::atomic::AtomicBool>,
+    /// Seqlock-style publication generation covering `txn.commit()` through reconciliation and
+    /// cache publication in `forkchoice_update_commit_owned` (even when quiescent, odd while
+    /// a commit/reconciliation is in flight) so concurrent DB canonical reads can never observe
+    /// an unconfirmed canonical mapping from an indeterminate commit.
+    fcu_commit_gen: Arc<AtomicU64>,
+    /// Tracks whether `FLUSHED_UPTO_KEY` has already been observed/seeded on disk before the
+    /// first live deferred-persistence block is staged, closing the fresh-DB crash window
+    /// without disturbing legacy markerless DBs that only wrote blocks synchronously.
+    flushed_upto_seeded: Arc<std::sync::atomic::AtomicBool>,
+    /// Compact shared context captured by committing FCU blocking tasks (1 `Arc::clone`).
+    fcu_commit_ctx: Arc<FcuCommitContext>,
+    /// Flag indicating whether an active Snap sync or Full->Snap recovery cycle is currently
+    /// running (distinct from merely configuring `SyncMode::Snap` on an idle node or fresh L2
+    /// sequencer). Set under `Store::lock_fcu` upon Snap escalation/entry and revalidated under
+    /// `Store::lock_fcu` by Engine API FCU and deep-reorg admission so Snap recovery is atomic
+    /// against concurrent FCU commits without blocking fresh L2 first-block canonicalization.
+    snap_sync_active: Arc<std::sync::atomic::AtomicBool>,
+    /// Recovery latch raised BEFORE destructive Snap invalidation commits and cleared ONLY
+    /// once Snap pivot publication is durably confirmed. Independent of `SnapSyncActiveGuard`,
+    /// so dropping/cancelling the awaiting Snap cycle future can never release FCU gating while
+    /// destructive invalidation is committing or durable recovery state is on disk.
+    snap_recovery_latched: Arc<std::sync::atomic::AtomicBool>,
+    /// Monotonic generation bumped under `persist_gate` whenever destructive Snap invalidation
+    /// commits (or fails with unknown durable outcome). Every `BlockPersist` job captures this
+    /// generation before staging; the persist worker rejects any job from an older generation
+    /// (and rolls back any already-staged buffer entries) even after `snap_recovery_latched` is
+    /// cleared by Snap pivot publication.
+    snap_persist_gen: Arc<AtomicU64>,
+    /// Coalesced flag indicating a `SafeCommit` could not fit into the bounded persist channel
+    /// (e.g. `TrySendError::Full` during quiescence restoration or backfill) so the persist
+    /// worker picks up the current `safe_commit_root` immediately after finishing its in-flight
+    /// message without ever dropping the request or spawning a detached sender.
+    safe_commit_pending: Arc<std::sync::atomic::AtomicBool>,
+    /// Refcounted suppression counter held while speculative full-sync batches are executing.
+    /// While `> 0`, depth-based disk commits (`commit_depth: Some(_)`) are downgraded to the
+    /// canonical safe-commit gate (`None`) both at submission time and on the persist worker
+    /// so unvalidated or losing speculative branches can never advance disk state or prune
+    /// winning layers before atomic canonical publication.
+    speculative_depth_commit_suppressors: Arc<std::sync::atomic::AtomicUsize>,
+    /// Test-only hook invoked on the persist worker while holding `persist_gate`, after
+    /// snapshotting `trie_cache` and immediately before swapping/reconciling it, so U2/U4
+    /// concurrency tests can deterministically exercise the protected interleaving.
+    #[cfg(test)]
+    persist_before_swap_hook: Arc<PersistBeforeSwapHook>,
+    /// Test-only hook invoked inside `install_overlay_for_reorg_inner` immediately AFTER
+    /// `rendezvous_persist_worker` returns and BEFORE `persist_gate.lock()` so U2/U4 tests
+    /// can deterministically force contention on `persist_gate` itself.
+    #[cfg(test)]
+    after_rendezvous_hook: Arc<PersistBeforeSwapHook>,
+    /// Test-only hook invoked inside `install_overlay_for_reorg_inner` when
+    /// `persist_gate.try_lock()` observes `WouldBlock`, proving real gate contention before
+    /// blocking on `persist_gate.lock()`.
+    #[cfg(test)]
+    persist_gate_contended_hook: Arc<PersistBeforeSwapHook>,
+    /// Test-only hook invoked inside `get_account_state_by_root` immediately AFTER
+    /// `gated_snapshot(state_root)` returns so tests can deterministically install a child
+    /// layer + verification entry between snapshot acquisition and eligibility evaluation.
+    #[cfg(test)]
+    flat_read_after_snapshot_hook: Arc<PersistBeforeSwapHook>,
     /// Channel for controlling the FlatKeyValue generator background task.
     flatkeyvalue_control_tx: std::sync::mpsc::SyncSender<FKVGeneratorControlMessage>,
     /// In-memory overlay of block data not yet flushed to disk.
@@ -2834,10 +3791,10 @@ pub struct Store {
     /// so [`Store::shutdown`] atomically closes new submissions and queues `Shutdown` with
     /// respect to concurrent `apply_updates` calls.
     persist_tx: Arc<Mutex<Option<std::sync::mpsc::SyncSender<PersistMessage>>>>,
-    /// Deferred error from the most recent asynchronous flush/trie-phase1 on the persist
-    /// worker; drained on the next `apply_updates`, `Ping`, or `Shutdown` so live-path
-    /// disk failures are never silently dropped.
-    last_flush_error: Arc<Mutex<Option<StoreError>>>,
+    /// Deferred error from the most recent asynchronous flush/trie-phase1/commit on the
+    /// persist worker, paired with a monotonic error epoch so a concurrent caller consuming
+    /// the error slot cannot hide a batch failure from another waiter.
+    last_flush_error: Arc<DeferredFlushError>,
     /// Backlog and timing of the persist worker, for metrics.
     persist_stats: Arc<PersistStats>,
     /// Roots whose trie diff-layer is being built but not yet installed in
@@ -2850,6 +3807,9 @@ pub struct Store {
     /// Headers of recent heights the database holds, kept in memory (see
     /// [`RecentHeaders`]).
     recent_headers: Arc<RecentHeaders>,
+    /// Bounded positive cache of block hashes whose bodies are confirmed persisted in `BODIES`
+    /// (distinct from `recent_headers`, which may cache header-only entries).
+    recent_body_hashes: Arc<RecentBodyHashes>,
     /// Last computed FlatKeyValue for incremental updates.
     last_computed_flatkeyvalue: Arc<RwLock<Vec<u8>>>,
     /// Latched to `true` once FlatKeyValue generation has durably reached `[0xff]`.
@@ -2880,6 +3840,9 @@ pub struct Store {
     /// and live flat reads check this counter across reads so no reader ever trusts stale
     /// completion flags against a cleared or invalidated flat table.
     fkv_table_gen: Arc<AtomicU64>,
+    /// Whether a flat-KV generation/rebuild pass is actively running (or paused mid-work in
+    /// `fkv_wait_for_continue`) vs parked in the initial or post-completion wait loop.
+    fkv_generator_active: Arc<std::sync::atomic::AtomicBool>,
     /// Set to `true` when a deep reorg invalidates flat-KV trust, forcing `flatkeyvalue_generator`
     /// to clear both flat tables and rebuild cleanly from scratch before certifying again.
     fkv_rebuild_required: Arc<std::sync::atomic::AtomicBool>,
@@ -3164,7 +4127,33 @@ impl Store {
                 .map_err(|e| StoreError::Custom(format!("wait_for_persistence_idle ack: {e}")))?
         })
         .await
-        .map_err(|e| StoreError::Custom(format!("wait_for_persistence_idle join: {e}")))?
+        .map_err(|e| StoreError::Custom(format!("wait_for_persistence_idle join: {e}")))??;
+        self.trie_commits.check_determinate()
+    }
+
+    /// Returns the current monotonic deferred-persistence error epoch. Callers that enqueue
+    /// asynchronous persist jobs and later drain via [`Self::wait_for_persistence_idle_since`]
+    /// capture this epoch before submission so a concurrent caller consuming `last_flush_error`
+    /// cannot mask a failure that occurred while their batch was draining.
+    pub fn persistence_error_epoch(&self) -> u64 {
+        self.last_flush_error.epoch.load(Ordering::SeqCst)
+    }
+
+    /// Like [`Self::wait_for_persistence_idle`], also failing if any deferred persistence error
+    /// was recorded since `prior_error_epoch` (even if another concurrent caller already
+    /// consumed `last_flush_error`).
+    pub async fn wait_for_persistence_idle_since(
+        &self,
+        prior_error_epoch: u64,
+    ) -> Result<(), StoreError> {
+        self.wait_for_persistence_idle().await?;
+        if self.persistence_error_epoch() != prior_error_epoch {
+            return Err(StoreError::Custom(
+                "deferred persistence error occurred during batch (consumed by another caller)"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Flushes all in-memory state to disk for a clean shutdown.
@@ -3281,6 +4270,7 @@ impl Store {
         &self,
         block_number: BlockNumber,
     ) -> Result<Option<BlockHeader>, StoreError> {
+        self.check_fcu_state_determinate()?;
         let latest = self.latest_block_header.get();
         if block_number == latest.number {
             return Ok(Some((*latest).clone()));
@@ -3327,17 +4317,41 @@ impl Store {
         K: FnMut(BlockNumber, BlockHash) -> bool,
         F: FnMut(&BlockHeader) -> bool,
     {
-        let txn = self.backend.begin_read()?;
-        let latest = self.latest_block_header.get();
+        // Resolve the canonical height->hash mapping under the FCU commit seqlock first so
+        // `known` and `keep` (which may mutate caller state, e.g. eth_getLogs caches/results)
+        // are invoked at most once per height and never on retried or indeterminate views.
+        let (canonical_hashes, missing_canonical) = read_canonical_under_fcu_gen(
+            &self.fcu_state_indeterminate,
+            &self.fcu_commit_gen,
+            || {
+                let txn = self.backend.begin_read()?;
+                let latest = self.latest_block_header.get();
+                let mut hashes = Vec::new();
+                for block_number in first..=last {
+                    let Some(block_hash) =
+                        self.canonical_hash_in(txn.as_ref(), &latest, block_number)?
+                    else {
+                        return Ok((hashes, Some(block_number)));
+                    };
+                    hashes.push((block_number, block_hash));
+                }
+                Ok((hashes, None))
+            },
+        )?;
+
         let mut kept = Vec::new();
-        for block_number in first..=last {
-            let Some(block_hash) = self.canonical_hash_in(txn.as_ref(), &latest, block_number)?
-            else {
-                return Ok((kept, Some(block_number)));
-            };
+        let mut header_txn: Option<Arc<dyn StorageReadView>> = None;
+        let latest = self.latest_block_header.get();
+        for (block_number, block_hash) in canonical_hashes {
             if known(block_number, block_hash) {
                 continue;
             }
+            if header_txn.is_none() {
+                header_txn = Some(self.backend.begin_read()?);
+            }
+            let Some(txn) = header_txn.as_ref() else {
+                continue;
+            };
             let Some(header) =
                 self.block_header_in(txn.as_ref(), &latest, block_number, block_hash)?
             else {
@@ -3347,7 +4361,7 @@ impl Store {
                 kept.push(header);
             }
         }
-        Ok((kept, None))
+        Ok((kept, missing_canonical))
     }
 
     /// The canonical hash of `block_number`, `latest` being the latest header: from memory
@@ -3536,6 +4550,7 @@ impl Store {
         let backend = self.backend.clone();
         let canonical = self.canonical.clone();
         let recent_headers = self.recent_headers.clone();
+        let recent_body_hashes = self.recent_body_hashes.clone();
         tokio::task::spawn_blocking(move || {
             let hash_key = hash.encode_to_vec();
 
@@ -3552,6 +4567,7 @@ impl Store {
             // no longer known to be the table's.
             canonical.invalidate([block_number]);
             recent_headers.remove(block_number, &hash);
+            recent_body_hashes.remove(hash);
             committed
         })
         .await
@@ -3564,20 +4580,27 @@ impl Store {
         from: BlockNumber,
         to: BlockNumber,
     ) -> Result<Vec<Option<BlockBody>>, StoreError> {
+        self.check_fcu_state_determinate()?;
         // TODO: Implement read bulk
         let block_buffer = self.block_data_buffer.clone();
         let backend = self.backend.clone();
+        let fcu_state_indeterminate = self.fcu_state_indeterminate.clone();
+        let fcu_commit_gen = self.fcu_commit_gen.clone();
         tokio::task::spawn_blocking(move || {
-            let numbers: Vec<BlockNumber> = (from..=to).collect();
-            let txn = backend.begin_read()?;
-            let mut hashes: Vec<Option<BlockHash>> = Vec::with_capacity(numbers.len());
-            for number in numbers {
-                let hash = txn
-                    .get(CANONICAL_BLOCK_HASHES, number.to_le_bytes().as_slice())?
-                    .map(|bytes| H256::decode(bytes.as_slice()))
-                    .transpose()?;
-                hashes.push(hash);
-            }
+            let (txn, hashes) =
+                read_canonical_under_fcu_gen(&fcu_state_indeterminate, &fcu_commit_gen, || {
+                    let numbers: Vec<BlockNumber> = (from..=to).collect();
+                    let txn = backend.begin_read()?;
+                    let mut hashes: Vec<Option<BlockHash>> = Vec::with_capacity(numbers.len());
+                    for number in numbers {
+                        let hash = txn
+                            .get(CANONICAL_BLOCK_HASHES, number.to_le_bytes().as_slice())?
+                            .map(|bytes| H256::decode(bytes.as_slice()))
+                            .transpose()?;
+                        hashes.push(hash);
+                    }
+                    Ok((txn, hashes))
+                })?;
 
             // Collect lightweight `Arc<BufferedBlock>` handles under a brief read lock so
             // cloning full `BlockBody`s happens completely outside the buffer lock.
@@ -3704,6 +4727,35 @@ impl Store {
             .map(|bytes| BlockBodyRLP::from_bytes(bytes).to())
             .transpose()
             .map_err(StoreError::from)
+    }
+
+    /// Fast existence check for a block body in the positive persisted-body cache, the
+    /// in-memory write buffer, or `BODIES` table without RLP-decoding the body payload. Used on
+    /// the Engine API FCU path so unexecuted header-only downloads (e.g. Snap header sync) can
+    /// never masquerade as executed blocks while avoiding synchronous RocksDB lookups after
+    /// `flush_block_data` evicts a flushed block from `block_data_buffer`.
+    pub fn has_block_body_sync(&self, block_hash: BlockHash) -> Result<bool, StoreError> {
+        if self.recent_body_hashes.contains(block_hash) {
+            return Ok(true);
+        }
+        if self.buffer()?.get_buffered_block(&block_hash).is_some() {
+            return Ok(true);
+        }
+        // Recheck the positive persisted-body cache in case `flush_block_data` evicted the
+        // block from `block_data_buffer` right after publishing its hash to `recent_body_hashes`.
+        if self.recent_body_hashes.contains(block_hash) {
+            return Ok(true);
+        }
+        let body_gen = self.recent_body_hashes.generation();
+        let mut found = false;
+        self.backend
+            .get_pinned_with(BODIES, block_hash.encode_to_vec().as_slice(), &mut |_| {
+                found = true
+            })?;
+        if found {
+            self.recent_body_hashes.insert_if_gen(block_hash, body_gen);
+        }
+        Ok(found)
     }
 
     /// Obtain any block body using the hash
@@ -3885,13 +4937,18 @@ impl Store {
         &self,
         transaction_hash: H256,
     ) -> Result<Option<(BlockNumber, BlockHash, Index)>, StoreError> {
+        self.check_fcu_state_determinate()?;
         let buffered = self.buffer()?.get_tx_locations(&transaction_hash);
         if let Some(location) = self.location_on_buffered_head_chain(&buffered)? {
             return Ok(Some(location));
         }
         let db = self.backend.clone();
+        let fcu_state_indeterminate = self.fcu_state_indeterminate.clone();
+        let fcu_commit_gen = self.fcu_commit_gen.clone();
         tokio::task::spawn_blocking(move || {
-            canonical_transaction_location(db.as_ref(), transaction_hash, buffered)
+            read_canonical_under_fcu_gen(&fcu_state_indeterminate, &fcu_commit_gen, || {
+                canonical_transaction_location(db.as_ref(), transaction_hash, &buffered)
+            })
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
@@ -3904,11 +4961,14 @@ impl Store {
         &self,
         transaction_hash: H256,
     ) -> Result<Option<(BlockNumber, BlockHash, Index)>, StoreError> {
+        self.check_fcu_state_determinate()?;
         let buffered = self.buffer()?.get_tx_locations(&transaction_hash);
         if let Some(location) = self.location_on_buffered_head_chain(&buffered)? {
             return Ok(Some(location));
         }
-        canonical_transaction_location(self.backend.as_ref(), transaction_hash, buffered)
+        read_canonical_under_fcu_gen(&self.fcu_state_indeterminate, &self.fcu_commit_gen, || {
+            canonical_transaction_location(self.backend.as_ref(), transaction_hash, &buffered)
+        })
     }
 
     /// The one of `locations` in the head block or in an ancestor of it still buffered,
@@ -3919,6 +4979,7 @@ impl Store {
         &self,
         locations: &[(BlockNumber, BlockHash, Index)],
     ) -> Result<Option<(BlockNumber, BlockHash, Index)>, StoreError> {
+        self.check_fcu_state_determinate()?;
         let Some(lowest) = locations.iter().map(|(number, _, _)| *number).min() else {
             return Ok(None);
         };
@@ -4801,6 +5862,22 @@ impl Store {
             .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
     }
 
+    /// Cancellation-safe variant of [`Self::clear_snap_state`] that moves `fcu_guard` into the
+    /// blocking task so dropping the awaiting future cannot release `fcu_lock` before the table
+    /// clear finishes.
+    pub async fn clear_snap_state_locked(
+        &self,
+        fcu_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(), StoreError> {
+        let db = self.backend.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = fcu_guard;
+            db.clear_table(SNAP_STATE)
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
+    }
+
     pub async fn get_transaction_by_hash(
         &self,
         transaction_hash: H256,
@@ -4946,6 +6023,7 @@ impl Store {
         &self,
         block_number: BlockNumber,
     ) -> Result<Option<BlockHash>, StoreError> {
+        self.check_fcu_state_determinate()?;
         let last = self.latest_block_header.get();
         if last.number == block_number {
             return Ok(Some(last.hash()));
@@ -4955,9 +6033,23 @@ impl Store {
         }
         let backend = self.backend.clone();
         let canonical = self.canonical.clone();
+        let fcu_state_indeterminate = self.fcu_state_indeterminate.clone();
+        let fcu_commit_gen = self.fcu_commit_gen.clone();
         let latest_number = last.number;
         tokio::task::spawn_blocking(move || {
-            read_canonical_block_hash(backend.as_ref(), &canonical, block_number, latest_number)
+            let (epoch, hash) =
+                read_canonical_under_fcu_gen(&fcu_state_indeterminate, &fcu_commit_gen, || {
+                    let epoch = canonical.epoch();
+                    let hash = read_canonical_block_hash_raw(backend.as_ref(), block_number)?;
+                    Ok((epoch, hash))
+                })?;
+            if let Some(hash) = hash
+                && block_number.saturating_add(CANONICAL_HASH_SLOTS as u64) > latest_number
+                && !fcu_state_indeterminate.load(Ordering::Acquire)
+            {
+                canonical.fill(epoch, block_number, hash);
+            }
+            Ok(hash)
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
@@ -5049,63 +6141,97 @@ impl Store {
 
     /// Obtain finalized block number, from memory once read or written.
     pub async fn get_finalized_block_number(&self) -> Result<Option<BlockNumber>, StoreError> {
+        self.check_fcu_state_determinate()?;
         if let Some(finalized) = self.canonical.finalized() {
             return Ok(finalized);
         }
-        let finalized = self
-            .read_chain_data_block_number(ChainDataIndex::FinalizedBlockNumber)
-            .await?;
+        let backend = self.backend.clone();
+        let fcu_state_indeterminate = self.fcu_state_indeterminate.clone();
+        let fcu_commit_gen = self.fcu_commit_gen.clone();
+        let finalized = tokio::task::spawn_blocking(move || {
+            read_canonical_under_fcu_gen(&fcu_state_indeterminate, &fcu_commit_gen, || {
+                backend
+                    .begin_read()?
+                    .get(
+                        CHAIN_DATA,
+                        &chain_data_key(ChainDataIndex::FinalizedBlockNumber),
+                    )?
+                    .map(decode_block_number)
+                    .transpose()
+            })
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))??;
+        self.check_fcu_state_determinate()?;
         self.canonical.fill_finalized(finalized);
         Ok(finalized)
     }
 
     /// Obtain safe block number, from memory once read or written.
     pub async fn get_safe_block_number(&self) -> Result<Option<BlockNumber>, StoreError> {
+        self.check_fcu_state_determinate()?;
         if let Some(safe) = self.canonical.safe() {
             return Ok(safe);
         }
-        let safe = self
-            .read_chain_data_block_number(ChainDataIndex::SafeBlockNumber)
-            .await?;
+        let backend = self.backend.clone();
+        let fcu_state_indeterminate = self.fcu_state_indeterminate.clone();
+        let fcu_commit_gen = self.fcu_commit_gen.clone();
+        let safe = tokio::task::spawn_blocking(move || {
+            read_canonical_under_fcu_gen(&fcu_state_indeterminate, &fcu_commit_gen, || {
+                backend
+                    .begin_read()?
+                    .get(CHAIN_DATA, &chain_data_key(ChainDataIndex::SafeBlockNumber))?
+                    .map(decode_block_number)
+                    .transpose()
+            })
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))??;
+        self.check_fcu_state_determinate()?;
         self.canonical.fill_safe(safe);
         Ok(safe)
     }
 
     /// Obtain latest block number
     pub fn get_latest_block_number(&self) -> Result<BlockNumber, StoreError> {
+        self.check_fcu_state_determinate()?;
         Ok(self.latest_block_header.number())
     }
 
     /// The hash of the canonical head as the database holds it, read from one snapshot of
-    /// the backend ([`StorageBackend::begin_snapshot_read`]) and past every in-memory copy
-    /// of the head. A forkchoice update moves the
-    /// in-memory head before its write commits, and publishes
-    /// [`Self::canonical_head_snapshot`] only once the write returns to it, so neither names
-    /// the durable head while an update is being written, or after an update whose caller
-    /// was dropped mid-write committed. `None` on a store with no head yet.
+    /// the backend ([`StorageBackend::begin_snapshot_read`]) under the FCU commit seqlock
+    /// (`fcu_commit_gen`) and determinacy guard (`fcu_state_indeterminate`) so a reader never
+    /// observes an unconfirmed or indeterminate commit. `None` on a store with no head yet.
     pub async fn durable_canonical_head_hash(&self) -> Result<Option<BlockHash>, StoreError> {
+        self.check_fcu_state_determinate()?;
         let backend = self.backend.clone();
-        tokio::task::spawn_blocking(move || {
-            // Both reads from one snapshot: on RocksDB `begin_read` is a live view, so a
-            // forkchoice update committing between them could pair the old head's height
-            // with the new chain's block at that height.
-            let read = backend.begin_snapshot_read()?;
-            let Some(latest) = read
-                .get(
-                    CHAIN_DATA,
-                    &chain_data_key(ChainDataIndex::LatestBlockNumber),
-                )?
-                .map(decode_block_number)
-                .transpose()?
-            else {
-                return Ok(None);
-            };
-            read.get(CANONICAL_BLOCK_HASHES, latest.to_le_bytes().as_slice())?
-                .map(|bytes| H256::decode(&bytes).map_err(StoreError::from))
-                .transpose()
+        let fcu_state_indeterminate = self.fcu_state_indeterminate.clone();
+        let fcu_commit_gen = self.fcu_commit_gen.clone();
+        let hash = tokio::task::spawn_blocking(move || {
+            read_canonical_under_fcu_gen(&fcu_state_indeterminate, &fcu_commit_gen, || {
+                // Both reads from one snapshot: on RocksDB `begin_read` is a live view, so a
+                // forkchoice update committing between them could pair the old head's height
+                // with the new chain's block at that height.
+                let read = backend.begin_snapshot_read()?;
+                let Some(latest) = read
+                    .get(
+                        CHAIN_DATA,
+                        &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                    )?
+                    .map(decode_block_number)
+                    .transpose()?
+                else {
+                    return Ok(None);
+                };
+                read.get(CANONICAL_BLOCK_HASHES, latest.to_le_bytes().as_slice())?
+                    .map(|bytes| H256::decode(&bytes).map_err(StoreError::from))
+                    .transpose()
+            })
         })
         .await
-        .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))??;
+        self.check_fcu_state_determinate()?;
+        Ok(hash)
     }
 
     /// Returns a lock-free, atomically versioned snapshot of the last durably committed
@@ -5113,6 +6239,322 @@ impl Store {
     /// warm-start) can discard out-of-order notifications from concurrent sync vs FCU updates.
     pub fn canonical_head_snapshot(&self) -> (u64, BlockHeader) {
         self.latest_block_header.committed_snapshot()
+    }
+
+    /// Monotonic epoch incremented on every authoritative forkchoice update (including
+    /// no-op reaffirmations and `NewHeadAlreadyCanonical`).
+    /// Returns `true` iff a prior ambiguous forkchoice commit could not be verified due to a
+    /// concurrent reconciliation read failure, leaving the durable canonical head unknown.
+    pub fn is_fcu_state_indeterminate(&self) -> bool {
+        self.fcu_state_indeterminate.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn check_fcu_state_determinate(&self) -> Result<(), StoreError> {
+        if self.fcu_state_indeterminate.load(Ordering::Acquire) {
+            return Err(StoreError::Custom(
+                "canonical forkchoice state is indeterminate after prior ambiguous commit; restart required"
+                    .to_string(),
+            ));
+        }
+        self.trie_commits.check_determinate()?;
+        self.trie_commits.check_determinate()
+    }
+
+    pub fn fcu_epoch(&self) -> u64 {
+        self.fcu_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Subscribes to changes in [`Self::fcu_epoch`] so speculative full-sync batches can
+    /// cancel immediately when a competing authoritative FCU arrives.
+    ///
+    /// Callers MUST re-check [`Self::fcu_epoch`] after subscribing and before awaiting
+    /// `.changed().await` (Dekker subscribe-then-recheck protocol).
+    pub fn subscribe_fcu_epoch(&self) -> FcuEpochSubscription {
+        let rx = self.fcu_epoch_tx.subscribe();
+        self.fcu_epoch_waiters.fetch_add(1, Ordering::SeqCst);
+        FcuEpochSubscription {
+            rx,
+            waiters: self.fcu_epoch_waiters.clone(),
+        }
+    }
+
+    /// Increments [`Self::fcu_epoch`] and wakes subscribed sync watchers only when at least one
+    /// [`FcuEpochSubscription`] is active (zero watch lock/notify overhead on ordinary FCUs).
+    pub fn bump_fcu_epoch(&self) -> u64 {
+        self.fcu_commit_ctx.bump_fcu_epoch()
+    }
+
+    /// Sets whether an active Snap sync / recovery cycle is running (called under
+    /// [`Self::lock_fcu`] when entering/escalating into Snap, and cleared via RAII guard when
+    /// the Snap cycle finishes or falls back to FullSync).
+    pub fn set_snap_sync_active(&self, active: bool) {
+        self.snap_sync_active.store(active, Ordering::SeqCst);
+    }
+
+    /// Returns `true` when an active Snap sync / recovery cycle is running OR destructive Snap
+    /// recovery is latched on disk/in-flight (fail-closed across async cancellation).
+    #[inline]
+    pub fn is_snap_sync_active(&self) -> bool {
+        self.snap_sync_active.load(Ordering::Acquire)
+            || self.snap_recovery_latched.load(Ordering::Acquire)
+    }
+
+    /// Sets or clears the persistent recovery latch (used on startup fail-closed verification
+    /// when reading `SNAP_RECOVERY_IN_PROGRESS_KEY` fails and later resolves cleanly).
+    #[inline]
+    pub fn set_snap_recovery_latched(&self, latched: bool) {
+        self.snap_recovery_latched.store(latched, Ordering::SeqCst);
+    }
+
+    /// Returns `true` when an interrupted destructive Snap state recovery marker is present
+    /// in `MISC_VALUES` (set before Snap overwrites on-disk state trie nodes and atomically
+    /// retired upon canonical pivot publication).
+    pub fn is_snap_recovery_in_progress(&self) -> Result<bool, StoreError> {
+        let tx = self.backend.begin_read()?;
+        Ok(tx
+            .get(MISC_VALUES, SNAP_RECOVERY_IN_PROGRESS_KEY)?
+            .is_some())
+    }
+
+    /// Drains any in-flight persistence work and runs destructive Snap recovery invalidation
+    /// (quiescing flat-KV generation, clearing overlays/layers/journal/deep-reorg/flat-KV
+    /// metadata, and persisting `SNAP_RECOVERY_IN_PROGRESS_KEY`).
+    pub async fn invalidate_flatkeyvalue_for_snap_recovery(&self) -> Result<(), StoreError> {
+        self.wait_for_persistence_idle().await?;
+        let guard = self.lock_fcu().await;
+        self.invalidate_flatkeyvalue_for_snap_recovery_locked(guard)
+            .await
+    }
+
+    /// Runs destructive Snap recovery invalidation while keeping the caller's `Store::lock_fcu`
+    /// guard held inside the blocking task through completion (caller must have already drained
+    /// `wait_for_persistence_idle()` and revalidated target eligibility under `fcu_guard`).
+    pub async fn invalidate_flatkeyvalue_for_snap_recovery_locked(
+        &self,
+        fcu_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(), StoreError> {
+        self.invalidate_flatkeyvalue_for_snap_recovery_locked_with_callback(fcu_guard, None)
+            .await
+    }
+
+    /// Commit-first, cancellation-safe destructive Snap recovery invalidation:
+    /// 1. Acquires `_persist_gate` and `_marker_lock`, stages the replacement `TrieLayerCache`,
+    ///    and pauses the flat-KV generator with a double-rendezvous `Stop` barrier WITHOUT
+    ///    mutating live in-memory state yet.
+    /// 2. Commits the durable DB transaction (`SNAP_RECOVERY_IN_PROGRESS_KEY`, deleting
+    ///    `DEEP_REORG_MARKER_KEY`, flat-KV markers, and `STATE_HISTORY`) FIRST.
+    /// 3. If commit fails and the recovery marker is confirmed absent on disk, leaves live
+    ///    `trie_cache`, overlay, and markers intact, restores flat-KV generation if it was
+    ///    active, invokes `on_invalidated(false)`, and returns the error.
+    /// 4. Once the durable marker is confirmed committed (including ambiguous-error
+    ///    reconciliation where the write landed on disk), publishes the staged `trie_cache`,
+    ///    clears in-memory flat-KV / deep-reorg flags under `FkvTableGenGuard`, and invokes
+    ///    `on_invalidated(true)` BEFORE dropping `_fcu_guard` so dropping/cancelling the
+    ///    awaiting Snap future can never leave durable and in-memory recovery states out of sync.
+    pub async fn invalidate_flatkeyvalue_for_snap_recovery_locked_with_callback(
+        &self,
+        fcu_guard: tokio::sync::OwnedMutexGuard<()>,
+        on_invalidated: Option<Box<dyn FnOnce(bool) + Send + 'static>>,
+    ) -> Result<(), StoreError> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _fcu_guard = fcu_guard;
+            if store.fcu_state_indeterminate.load(Ordering::Acquire) {
+                return Err(StoreError::Custom(
+                    "canonical forkchoice state is indeterminate after prior ambiguous commit; refusing destructive Snap invalidation until restart"
+                        .to_string(),
+                ));
+            }
+            let _persist_gate = store
+                .persist_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _marker_lock = store
+                .deep_reorg_marker_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            // Stage replacement cache before touching disk or mutating live state.
+            let staged_cache = {
+                let threshold = {
+                    let current = store.trie_cache.read().map_err(|_| StoreError::LockError)?;
+                    current.commit_threshold()
+                };
+                Arc::new(TrieLayerCache::new_with_safe_commit(
+                    threshold,
+                    store.safe_commit_root.clone(),
+                ))
+            };
+
+            // Double-rendezvous on the zero-capacity `sync_channel(0)` to quiesce the FKV
+            // generator before the DB write without forcing a rebuild if the DB write fails.
+            let _ = store
+                .flatkeyvalue_control_tx
+                .send(FKVGeneratorControlMessage::Stop);
+            let _ = store
+                .flatkeyvalue_control_tx
+                .send(FKVGeneratorControlMessage::Stop);
+            // After the double-rendezvous barrier, `fkv_generator_active` is `true` iff the
+            // generator was actively clearing/scanning and is now paused in `fkv_wait_for_continue`
+            // (as opposed to parked in the initial or post-completion wait loop).
+            let fkv_was_active = store.fkv_generator_active.load(Ordering::SeqCst);
+
+            // Latch FCU exclusion BEFORE committing the destructive DB write so even if the
+            // awaiting async Snap future is dropped/cancelled mid-commit (dropping
+            // `SnapSyncActiveGuard`), `Store::is_snap_sync_active()` remains `true` until
+            // rollback is confirmed or Snap pivot publication completes.
+            let prev_latched = store.snap_recovery_latched.swap(true, Ordering::SeqCst);
+
+            let commit_res: Result<(), StoreError> = (|| {
+                let mut tx = store.backend.begin_write()?;
+                tx.put(MISC_VALUES, SNAP_RECOVERY_IN_PROGRESS_KEY, &[1])?;
+                tx.delete(MISC_VALUES, DEEP_REORG_MARKER_KEY)?;
+                tx.delete(MISC_VALUES, "last_written".as_bytes())?;
+                tx.delete(MISC_VALUES, FKV_WIPE_CLEAN_GEN_KEY)?;
+                tx.delete(MISC_VALUES, FKV_WIPE_CLEAN_VERSION_KEY)?;
+                tx.delete(MISC_VALUES, FKV_COMPLETE_AT_HEIGHT_KEY)?;
+                // Discard stale old-chain journal entries so startup cannot misread them via
+                // `adopt_committed_head_above` or a future deep reorg after Snap overwrites disk state.
+                tx.delete_range(STATE_HISTORY, &0u64.to_be_bytes(), &u64::MAX.to_be_bytes())?;
+                tx.delete(STATE_HISTORY, &u64::MAX.to_be_bytes())?;
+                tx.commit()
+            })();
+
+            enum InvalidationOutcome {
+                ConfirmedPresent,
+                ConfirmedAbsent,
+                Unknown,
+            }
+            // Reconcile ambiguous commit outcomes explicitly: distinguish confirmed absence
+            // (safe to roll back) from confirmed presence or unreadable/unknown state (fail closed).
+            let outcome = match &commit_res {
+                Ok(()) => InvalidationOutcome::ConfirmedPresent,
+                Err(_) => match store
+                    .backend
+                    .begin_read()
+                    .and_then(|r| r.get(MISC_VALUES, SNAP_RECOVERY_IN_PROGRESS_KEY))
+                {
+                    Ok(Some(_)) => InvalidationOutcome::ConfirmedPresent,
+                    Ok(None) => InvalidationOutcome::ConfirmedAbsent,
+                    Err(_) => InvalidationOutcome::Unknown,
+                },
+            };
+            match outcome {
+                InvalidationOutcome::ConfirmedAbsent => {
+                    store
+                        .snap_recovery_latched
+                        .store(prev_latched, Ordering::SeqCst);
+                    if fkv_was_active {
+                        let _ = store
+                            .flatkeyvalue_control_tx
+                            .send(FKVGeneratorControlMessage::Continue);
+                    }
+                    drop(_marker_lock);
+                    drop(_persist_gate);
+                    // Drop `store` (releasing channel senders) BEFORE invoking `on_invalidated`
+                    // so a callback holding the last `Store` clone cannot deadlock `ThreadList::drop`.
+                    drop(store);
+                    if let Some(cb) = on_invalidated {
+                        cb(false);
+                    }
+                    commit_res
+                }
+                InvalidationOutcome::Unknown => {
+                    // Fail CLOSED: keep `snap_recovery_latched == true` (gating FCU), bump
+                    // `snap_persist_gen` (rejecting any pre-recovery persist jobs), keep the
+                    // FKV generator paused, revoke in-memory flat-KV trust, and notify the
+                    // caller callback to keep recovery active until status can be reconciled.
+                    store.snap_persist_gen.fetch_add(1, Ordering::SeqCst);
+                    store.safe_commit_pending.store(false, Ordering::SeqCst);
+                    if let Ok(mut sc) = store.safe_commit_root.write() {
+                        *sc = H256::zero();
+                    }
+                    store.latest_block_header.forget_state_root_on_disk();
+                    {
+                        let _gen_guard = FkvTableGenGuard::enter(&store.fkv_table_gen);
+                        store.fkv_wipe_clean.store(false, Ordering::SeqCst);
+                        store
+                            .fkv_legacy_storage_reads_allowed
+                            .store(false, Ordering::SeqCst);
+                        store.fkv_complete.store(false, Ordering::SeqCst);
+                        store.fkv_rebuild_required.store(true, Ordering::SeqCst);
+                        if let Ok(mut lw) = store.last_computed_flatkeyvalue.write() {
+                            *lw = Vec::new();
+                        }
+                    }
+                    drop(_marker_lock);
+                    drop(_persist_gate);
+                    drop(store);
+                    if let Some(cb) = on_invalidated {
+                        cb(true);
+                    }
+                    commit_res
+                }
+                InvalidationOutcome::ConfirmedPresent => {
+                    store.snap_persist_gen.fetch_add(1, Ordering::SeqCst);
+                    store.safe_commit_pending.store(false, Ordering::SeqCst);
+                    if let Ok(mut sc) = store.safe_commit_root.write() {
+                        *sc = H256::zero();
+                    }
+                    {
+                        let _gen_guard = FkvTableGenGuard::enter(&store.fkv_table_gen);
+                        if let Ok(mut guard) = store.trie_cache.write() {
+                            *guard = staged_cache;
+                            store.trie_commits.bump_epoch();
+                        }
+                        store.latest_block_header.forget_state_root_on_disk();
+                        store.fkv_wipe_clean.store(false, Ordering::SeqCst);
+                        store
+                            .fkv_legacy_storage_reads_allowed
+                            .store(false, Ordering::SeqCst);
+                        store.fkv_complete.store(false, Ordering::SeqCst);
+                        store.fkv_rebuild_required.store(true, Ordering::SeqCst);
+                        store
+                            .deep_reorg_marker_active
+                            .store(false, Ordering::SeqCst);
+                        if let Ok(mut lw) = store.last_computed_flatkeyvalue.write() {
+                            *lw = Vec::new();
+                        }
+                    }
+                    drop(_marker_lock);
+                    drop(_persist_gate);
+                    drop(store);
+                    if let Some(cb) = on_invalidated {
+                        cb(true);
+                    }
+                    commit_res
+                }
+            }
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("invalidate_flatkeyvalue join error: {e}")))?
+    }
+
+    /// Increments the speculative depth-commit suppression counter so depth-based disk
+    /// commits (`commit_depth: Some(_)`) are downgraded to the canonical safe-commit gate
+    /// while speculative full-sync execution is active.
+    pub fn suppress_speculative_depth_commits(&self) {
+        self.speculative_depth_commit_suppressors
+            .fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Decrements the speculative depth-commit suppression counter.
+    pub fn release_speculative_depth_commits(&self) {
+        let prev = self
+            .speculative_depth_commit_suppressors
+            .fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(
+            prev > 0,
+            "release_speculative_depth_commits called without matching suppress"
+        );
+    }
+
+    /// Returns `true` when at least one speculative depth-commit suppressor is active.
+    pub fn is_speculative_depth_commit_suppressed(&self) -> bool {
+        self.speculative_depth_commit_suppressors
+            .load(Ordering::SeqCst)
+            > 0
     }
 
     /// Returns the anchored directory descriptor captured when this Store opened `db_path`,
@@ -5132,20 +6574,29 @@ impl Store {
         self.latest_block_header.get()
     }
 
+    /// Fallible variant of [`Self::get_latest_block_header`] that fails closed if a prior
+    /// ambiguous forkchoice commit left the durable canonical head indeterminate.
+    pub fn try_get_latest_block_header(&self) -> Result<Arc<BlockHeader>, StoreError> {
+        self.check_fcu_state_determinate()?;
+        Ok(self.latest_block_header.get())
+    }
+
     /// [`Self::has_state_root`], answered from memory for a root already found on disk
     /// since the canonical head last changed. Meant for the head's own state root, which
     /// pollers such as `eth_syncing` ask about over and over.
     pub fn has_state_root_memoized(&self, state_root: H256) -> Result<bool, StoreError> {
+        self.trie_commits.check_determinate()?;
         if self
             .latest_block_header
             .state_root_known_on_disk(state_root)
         {
             return Ok(true);
         }
+        let gen_before = self.latest_block_header.state_root_generation();
         let on_disk = self.has_state_root(state_root)?;
         if on_disk {
             self.latest_block_header
-                .remember_state_root_on_disk(state_root);
+                .remember_state_root_on_disk(state_root, gen_before);
         }
         Ok(on_disk)
     }
@@ -5163,7 +6614,9 @@ impl Store {
     /// check change here; the forkchoice target and the synced latch, kept elsewhere, call
     /// [`Self::forget_synced`] when they change.
     pub fn is_known_synced(&self) -> bool {
-        self.latest_block_header.is_known_synced()
+        !self.is_fcu_state_indeterminate()
+            && !self.trie_commits.is_indeterminate()
+            && self.latest_block_header.is_known_synced()
     }
 
     /// The count of changes to what `eth_syncing` depends on, to take before computing an
@@ -5252,6 +6705,7 @@ impl Store {
     ///
     /// Also writes `reorg_marker` (see [`crate::reorg_marker`]) in the same batch when
     /// it is given.
+    #[cfg(test)]
     async fn forkchoice_update_inner_with(
         &self,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
@@ -5261,227 +6715,28 @@ impl Store {
         finalized: Option<BlockNumber>,
         reorg_marker: Option<DeepReorgMarker>,
     ) -> Result<u64, StoreError> {
-        let db = self.backend.clone();
-        let journal_pruning_paused = self.journal_pruning_paused.clone();
-        let canonical = self.canonical.clone();
-        let deep_reorg_marker_active = self.deep_reorg_marker_active.clone();
-        let deep_reorg_marker_lock = self.deep_reorg_marker_lock.clone();
-        // The stored latest and finalized numbers, when kept in memory: the caller holds
-        // `fcu_lock`, and only a forkchoice update writes them while the node runs, so what
-        // the last one committed is what the database holds. Read from the database
-        // otherwise, as on the first update after a start.
-        let known_latest = self.canonical.committed_head_number();
-        let known_finalized = self.canonical.finalized();
+        let ctx = Arc::clone(&self.fcu_commit_ctx);
         tokio::task::spawn_blocking(move || {
-            // Read in the same hop as the write: the caller holds `fcu_lock`, so no other
-            // forkchoice update moves it in between.
-            let latest = match known_latest {
-                Some(latest) => latest,
-                None => db
-                    .begin_read()?
-                    .get(
-                        CHAIN_DATA,
-                        &chain_data_key(ChainDataIndex::LatestBlockNumber),
-                    )?
-                    .map(decode_block_number)
-                    .transpose()?
-                    .unwrap_or(0),
-            };
-            let mut txn = db.begin_write()?;
-
-            for (block_number, block_hash) in &new_canonical_blocks {
-                let head_key = block_number.to_le_bytes();
-                let head_value = block_hash.encode_to_vec();
-                txn.put(CANONICAL_BLOCK_HASHES, &head_key, &head_value)?;
-            }
-
-            // Delete canonical entries above the new head by enumerating each key.
-            // `delete_range` is not safe here: keys are `u64::to_le_bytes()`, and
-            // RocksDB's lexicographic comparator does not match LE numeric order
-            // (e.g. block 256 = [0x00, 0x01, ..] sorts before block 11 = [0x0B, ..]),
-            // so a range-delete would silently miss blocks whose LE first byte is
-            // smaller than `head+1`'s first byte.
-            for number in (head_number + 1)..=(latest) {
-                txn.delete(CANONICAL_BLOCK_HASHES, number.to_le_bytes().as_slice())?;
-            }
-
-            // Make head canonical
-            let head_key = head_number.to_le_bytes();
-            let head_value = head_hash.encode_to_vec();
-            txn.put(CANONICAL_BLOCK_HASHES, &head_key, &head_value)?;
-
-            // Update chain data
-            let latest_key = chain_data_key(ChainDataIndex::LatestBlockNumber);
-            txn.put(CHAIN_DATA, &latest_key, &head_number.to_le_bytes())?;
-
-            if let Some(safe) = safe {
-                let safe_key = chain_data_key(ChainDataIndex::SafeBlockNumber);
-                txn.put(CHAIN_DATA, &safe_key, &safe.to_le_bytes())?;
-            }
-
-            if let Some(finalized) = finalized {
-                let finalized_key = chain_data_key(ChainDataIndex::FinalizedBlockNumber);
-
-                // The previous finalized number, kept in memory or read from the same
-                // backend before we overwrite it. The journal can only be pruned when
-                // finality actually advances; a no-op or backwards FCU must not touch
-                // STATE_HISTORY. Pre-merge or fresh chains have no entry; treat as 0.
-                //
-                // A length mismatch is treated as a hard error rather than a silent
-                // fallback to 0: if a future schema change stores this field with a
-                // different width, the silent default would make `finalized > 0` true
-                // for every FCU and prune the entire journal. Bail out instead.
-                let prev_finalized = match known_finalized {
-                    Some(known) => known.unwrap_or(0),
-                    None => match db.begin_read()?.get(CHAIN_DATA, &finalized_key)? {
-                        Some(bytes) => {
-                            let arr: [u8; 8] = bytes.as_slice().try_into().map_err(|_| {
-                                StoreError::Custom(format!(
-                                    "FinalizedBlockNumber has unexpected length {} (want 8)",
-                                    bytes.len()
-                                ))
-                            })?;
-                            BlockNumber::from_le_bytes(arr)
-                        }
-                        None => 0,
-                    },
-                };
-
-                txn.put(CHAIN_DATA, &finalized_key, &finalized.to_le_bytes())?;
-
-                // Prune every STATE_HISTORY entry at or below the new finalized number
-                // in the same atomic txn. STATE_HISTORY uses big-endian keys, so
-                // lexicographic byte order matches numeric order, and `delete_range`
-                // is half-open `[start, end)`.
-                //
-                // The range covers only entries that exist: it starts at the lowest
-                // entry present and ends at the highest one at or below finality, and
-                // is skipped when the lowest entry is above finality. Entries are
-                // written ~DB_COMMIT_THRESHOLD blocks behind head, in increasing block
-                // order, while finality can be ahead of them (an L2 finalizes head on
-                // every block), so a range ending at `finalized` would cover block
-                // numbers whose entries land later. A range delete only hides keys
-                // written before it, so those entries would survive and the next
-                // prune would overlap this one. Ending at the highest existing entry
-                // keeps every range disjoint from the previous ones, and none is
-                // written when there is nothing to prune. That matters because
-                // RocksDB keeps unflushed range deletes in the memtable and fragments
-                // them against each other on reads and flushes: N ranges that all
-                // start at 0 overlap pairwise, so the fragmented form grows as N², and
-                // a memtable holding a few thousand of them takes seconds and GBs to
-                // flush or replay from the WAL. Disjoint ranges fragment in linear
-                // time and memory.
-                //
-                // Skipped while a deep-reorg apply pass is in flight
-                // (`journal_pruning_paused`): `Overlay::from_journal` reads entries
-                // with no snapshot isolation, so pruning mid-construction fails it
-                // with a spurious `MissingEntry`. The finalized-number update above
-                // still lands; pruning catches up on the next advance after the
-                // pass ends, because the range starts at whatever entry is lowest.
-                //
-                // While a deep reorg awaits its reconciliation commit, the entries above its
-                // pivot are what a restart unwinds the disk state with (see
-                // `crate::reorg_marker`): pruning stops at the pivot until the marker is gone.
-                // The marker is read only when finality advances, the only time it is used.
-                if finalized > prev_finalized
-                    && !journal_pruning_paused.load(std::sync::atomic::Ordering::Acquire)
-                {
-                    let read = db.begin_read()?;
-                    let pinned_from = match &reorg_marker {
-                        Some(marker) => Some(marker.pivot_number),
-                        None => DeepReorgMarker::read(read.as_ref())?.map(|m| m.pivot_number),
-                    };
-                    let prune_upto = pinned_from.map_or(finalized, |pivot| finalized.min(pivot));
-                    if let Some(lowest) = read.first_key(STATE_HISTORY)? {
-                        let lowest = state_history_key_number(&lowest)?;
-                        if lowest <= prune_upto {
-                            // `first_key` returned an entry, so `last_key` returns one too.
-                            let highest = match read.last_key(STATE_HISTORY)? {
-                                Some(key) => state_history_key_number(&key)?,
-                                None => prune_upto,
-                            };
-                            let end = prune_upto.min(highest).saturating_add(1);
-                            txn.delete_range(
-                                STATE_HISTORY,
-                                &lowest.to_be_bytes(),
-                                &end.to_be_bytes(),
-                            )?;
-                        }
-                    }
-                }
-            }
-
-            #[cfg(any(test, feature = "testing"))]
-            let detail = || {
-                format!(
-                    "hash={head_hash:#x} safe={} finalized={} prev_latest={latest}",
-                    number_or_dash(safe),
-                    number_or_dash(finalized)
-                )
-            };
-            crash_point!(ForkchoiceBeforeWrite, Some(head_number), detail);
-            let written = new_canonical_blocks
-                .iter()
-                .copied()
-                .chain(std::iter::once((head_number, head_hash)));
-            // Stage `DEEP_REORG_MARKER_KEY` after all other fallible FCU work, serialized under
-            // `deep_reorg_marker_lock` with `commit_to_disk_with_fkv_trust`'s deletion so the
-            // durable marker and `deep_reorg_marker_active` stay totally ordered. If `txn.put` or
-            // `txn.commit` fails, re-sync `deep_reorg_marker_active` from the backend's actual
-            // marker state (handling both RocksDB rollback and `InMemoryBackend` immediate writes).
-            struct MarkerPublishGuard<'a> {
-                db: &'a dyn StorageBackend,
-                active: &'a std::sync::atomic::AtomicBool,
-                disarmed: bool,
-            }
-            impl Drop for MarkerPublishGuard<'_> {
-                fn drop(&mut self) {
-                    if !self.disarmed {
-                        let still_present = self
-                            .db
-                            .begin_read()
-                            .ok()
-                            .and_then(|r| r.get(MISC_VALUES, DEEP_REORG_MARKER_KEY).ok())
-                            .is_none_or(|v| v.is_some());
-                        self.active.store(still_present, Ordering::SeqCst);
-                    }
-                }
-            }
-            let _marker_lock = reorg_marker.as_ref().map(|_| {
-                deep_reorg_marker_lock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-            });
-            let mut marker_publish_guard = if let Some(marker) = &reorg_marker {
-                deep_reorg_marker_active.store(true, Ordering::SeqCst);
-                let guard = MarkerPublishGuard {
-                    db: db.as_ref(),
-                    active: &deep_reorg_marker_active,
-                    disarmed: false,
-                };
-                txn.put(MISC_VALUES, DEEP_REORG_MARKER_KEY, &marker.encode())?;
-                Some(guard)
-            } else {
-                None
-            };
-            if let Err(err) = txn.commit() {
-                // The heights this write touched are read from the table again.
-                canonical.invalidate(
-                    written
-                        .map(|(number, _)| number)
-                        .chain((head_number + 1)..=latest),
-                );
-                return Err(err);
-            }
-            if let Some(guard) = marker_publish_guard.as_mut() {
-                guard.disarmed = true;
-            }
-            drop(marker_publish_guard);
-            drop(_marker_lock);
-            crash_point!(ForkchoiceAfterWrite, Some(head_number), detail);
-            let epoch = canonical.committed(written, (head_number + 1)..=latest);
-            canonical.set_forkchoice_numbers(safe, finalized);
-            Ok(epoch)
+            let (safe, finalized) = ctx.reconcile_unspecified_forkchoice_pointers(
+                &new_canonical_blocks,
+                head_number,
+                head_hash,
+                safe,
+                finalized,
+            )?;
+            let mut commit_attempted = false;
+            let mut prev_durable_latest = 0;
+            ctx.forkchoice_update_inner_with_sync(
+                &new_canonical_blocks,
+                head_number,
+                head_hash,
+                safe,
+                finalized,
+                reorg_marker.as_ref(),
+                None,
+                &mut commit_attempted,
+                &mut prev_durable_latest,
+            )
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
@@ -5678,6 +6933,27 @@ impl Store {
         self.write_async(SNAP_STATE, key, value).await
     }
 
+    /// Cancellation-safe variant of [`Self::set_header_download_checkpoint`] that moves
+    /// `fcu_guard` into the blocking write task so dropping the awaiting future cannot release
+    /// `fcu_lock` before the durable checkpoint write completes.
+    pub async fn set_header_download_checkpoint_locked(
+        &self,
+        fcu_guard: tokio::sync::OwnedMutexGuard<()>,
+        block_hash: BlockHash,
+    ) -> Result<(), StoreError> {
+        let backend = self.backend.clone();
+        let key = snap_state_key(SnapStateIndex::HeaderDownloadCheckpoint);
+        let value = block_hash.encode_to_vec();
+        tokio::task::spawn_blocking(move || {
+            let _guard = fcu_guard;
+            let mut tx = backend.begin_write()?;
+            tx.put(SNAP_STATE, &key, &value)?;
+            tx.commit()
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
+    }
+
     /// Gets the hash of the last header downloaded during a snap sync
     pub async fn get_header_download_checkpoint(&self) -> Result<Option<BlockHash>, StoreError> {
         let key = snap_state_key(SnapStateIndex::HeaderDownloadCheckpoint);
@@ -5810,6 +7086,7 @@ impl Store {
         &self,
         block_number: BlockNumber,
     ) -> Result<Option<BlockHash>, StoreError> {
+        self.check_fcu_state_determinate()?;
         let last = self.latest_block_header.get();
         if last.number == block_number {
             return Ok(Some(last.hash()));
@@ -5817,12 +7094,22 @@ impl Store {
         if let Some(hash) = self.canonical.get(block_number) {
             return Ok(Some(hash));
         }
-        read_canonical_block_hash(
-            self.backend.as_ref(),
-            &self.canonical,
-            block_number,
-            last.number,
-        )
+        let (epoch, hash) = read_canonical_under_fcu_gen(
+            &self.fcu_state_indeterminate,
+            &self.fcu_commit_gen,
+            || {
+                let epoch = self.canonical.epoch();
+                let hash = read_canonical_block_hash_raw(self.backend.as_ref(), block_number)?;
+                Ok((epoch, hash))
+            },
+        )?;
+        if let Some(hash) = hash
+            && block_number.saturating_add(CANONICAL_HASH_SLOTS as u64) > last.number
+            && !self.fcu_state_indeterminate.load(Ordering::Acquire)
+        {
+            self.canonical.fill(epoch, block_number, hash);
+        }
+        Ok(hash)
     }
 
     /// CAUTION: This method writes directly to the underlying database, bypassing any caching layer.
@@ -6008,6 +7295,19 @@ impl Store {
         Ok(res)
     }
 
+    /// Reads a single staged header from `FULLSYNC_HEADERS` by block number.
+    pub fn get_fullsync_header_sync(
+        &self,
+        number: BlockNumber,
+    ) -> Result<Option<BlockHeader>, StoreError> {
+        let read_tx = self.backend.begin_read()?;
+        read_tx
+            .get(FULLSYNC_HEADERS, &number.to_le_bytes())?
+            .map(|header| BlockHeader::decode(&header))
+            .transpose()
+            .map_err(StoreError::from)
+    }
+
     pub async fn clear_fullsync_headers(&self) -> Result<(), StoreError> {
         self.backend.clear_table(FULLSYNC_HEADERS)
     }
@@ -6018,7 +7318,17 @@ impl Store {
             (table == ACCOUNT_TRIE_NODES).then(|| self.trie_commits.begin_disk_write());
         let mut txn = self.backend.begin_write()?;
         txn.delete(table, &key)?;
-        txn.commit()
+        let committed = txn.commit();
+        if table == BODIES {
+            // Invalidate unconditionally (even on ambiguous commit error) so
+            // `has_block_body_sync` never serves a stale positive hit for a deleted body.
+            if let Ok(hash) = BlockHash::decode(&key) {
+                self.recent_body_hashes.remove(hash);
+            } else if key.len() == 32 {
+                self.recent_body_hashes.remove(H256::from_slice(&key));
+            }
+        }
+        committed
     }
 
     pub fn store_block_updates(&self, update_batch: UpdateBatch) -> Result<(), StoreError> {
@@ -6197,9 +7507,37 @@ impl Store {
         commit_depth: Option<usize>,
         wait_for_flush: bool,
     ) -> Result<(), StoreError> {
+        self.trie_commits.check_determinate()?;
         if !wait_for_flush {
             // Surface any deferred failure from the prior async flush before staging new data.
             take_last_flush_error(&self.last_flush_error)?;
+
+            // On a fresh DB using deferred persistence, durably seed `FLUSHED_UPTO_KEY` before
+            // staging the very first buffered block so a crash before the first flush cannot be
+            // mistaken for a legacy markerless DB during startup recovery.
+            if !self.flushed_upto_seeded.load(Ordering::Acquire) {
+                let _guard = self
+                    .persist_gate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !self.flushed_upto_seeded.load(Ordering::Acquire) {
+                    let baseline = match self.read_flushed_upto_opt()? {
+                        Some(existing) => existing,
+                        None => {
+                            let baseline = self.latest_block_header.number();
+                            let mut tx = self.backend.begin_write()?;
+                            write_flushed_upto(tx.as_mut(), baseline)?;
+                            tx.commit()?;
+                            baseline
+                        }
+                    };
+                    let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
+                        let target = b.flushed_upto().max(baseline);
+                        b.set_flushed_upto(target);
+                    });
+                    self.flushed_upto_seeded.store(true, Ordering::Release);
+                }
+            }
 
             // Hold `persist_tx` across staging + enqueue so `shutdown()` cannot close the
             // channel and enqueue `Shutdown` between staging and sending.
@@ -6207,6 +7545,12 @@ impl Store {
             let tx = persist_guard.as_ref().ok_or_else(|| {
                 StoreError::Custom("store persist worker is shutting down".to_string())
             })?;
+            if self.snap_recovery_latched.load(Ordering::SeqCst) {
+                return Err(StoreError::Custom(
+                    "snap recovery in progress; refusing block persistence".to_string(),
+                ));
+            }
+            let persist_gen = self.snap_persist_gen.load(Ordering::SeqCst);
 
             // Register before staging and returning so any reader opening `last_state_root`
             // blocks in `gated_snapshot` until the worker installs the trie layer.
@@ -6215,7 +7559,8 @@ impl Store {
             // Stage inline under a brief write lock so `newPayload` returns immediately even
             // when the persist worker is currently busy committing an earlier forkchoice root
             // or flushing the prior block to disk. Record newly inserted entries so a failed
-            // channel send rolls them back cleanly without exposing orphaned buffered data.
+            // channel send or stale-generation discard rolls them back cleanly without exposing
+            // orphaned buffered data.
             let mut staged_entries: Vec<(BlockHash, Vec<H256>)> = Vec::new();
             if let Err(e) = mutate_block_buffer(&self.block_data_buffer, |b| {
                 let mut codes = Some(code_updates);
@@ -6230,16 +7575,27 @@ impl Store {
                 return Err(e);
             }
 
+            let effective_commit_depth = if self
+                .speculative_depth_commit_suppressors
+                .load(Ordering::SeqCst)
+                > 0
+            {
+                None
+            } else {
+                commit_depth
+            };
             let mut job = Box::new(BlockPersist {
                 blocks: Vec::new(),
                 codes: Vec::new(),
                 blocks_already_staged: true,
+                staged_entries,
+                persist_gen,
                 parent_state_root,
                 child_state_root: last_state_root,
                 account_updates,
                 storage_updates,
                 wiped_storages,
-                commit_depth,
+                commit_depth: effective_commit_depth,
                 wait_for_flush: false,
                 block_number: last_block_number,
                 block_hash: last_block_hash,
@@ -6255,13 +7611,15 @@ impl Store {
                 if tracked {
                     self.persist_stats.not_sent();
                 }
-                let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
-                    b.rollback_staged(&staged_entries);
-                });
+                if let PersistMessage::Block(returned_job) = e.0 {
+                    let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
+                        b.rollback_staged(&returned_job.staged_entries);
+                    });
+                }
                 self.pending_trie_roots.clear(last_state_root);
-                return Err(StoreError::Custom(format!(
-                    "failed to send block persist: {e}"
-                )));
+                return Err(StoreError::Custom(
+                    "failed to send block persist: channel disconnected".to_string(),
+                ));
             }
             return Ok(());
         }
@@ -6273,17 +7631,34 @@ impl Store {
             let tx = persist_guard.as_ref().ok_or_else(|| {
                 StoreError::Custom("store persist worker is shutting down".to_string())
             })?;
+            if self.snap_recovery_latched.load(Ordering::SeqCst) {
+                return Err(StoreError::Custom(
+                    "snap recovery in progress; refusing block persistence".to_string(),
+                ));
+            }
+            let persist_gen = self.snap_persist_gen.load(Ordering::SeqCst);
             self.pending_trie_roots.register(last_state_root)?;
+            let effective_commit_depth = if self
+                .speculative_depth_commit_suppressors
+                .load(Ordering::SeqCst)
+                > 0
+            {
+                None
+            } else {
+                commit_depth
+            };
             let mut job = Box::new(BlockPersist {
                 blocks: blocks_with_receipts,
                 codes: code_updates,
                 blocks_already_staged: false,
+                staged_entries: Vec::new(),
+                persist_gen,
                 parent_state_root,
                 child_state_root: last_state_root,
                 account_updates,
                 storage_updates,
                 wiped_storages,
-                commit_depth,
+                commit_depth: effective_commit_depth,
                 wait_for_flush: true,
                 block_number: last_block_number,
                 block_hash: last_block_hash,
@@ -6523,6 +7898,7 @@ impl Store {
             fkv_is_wipe_clean,
             fkv_legacy_allowed,
             has_deep_reorg_marker,
+            has_snap_recovery_marker,
             initial_flushed_upto,
             initial_has_invalid_chains,
             raw_stashed_hashes,
@@ -6538,6 +7914,9 @@ impl Store {
                     .as_deref()
                     .is_some_and(|v| v == [FKV_WIPE_CLEAN_VERSION]);
             let has_deep_reorg_marker = tx.get(MISC_VALUES, DEEP_REORG_MARKER_KEY)?.is_some();
+            let has_snap_recovery_marker = tx
+                .get(MISC_VALUES, SNAP_RECOVERY_IN_PROGRESS_KEY)?
+                .is_some();
             // Upgraded legacy databases have `last_written == [0xff]` with no version marker and
             // park `flatkeyvalue_generator` on boot instead of running an intrusive multi-hour
             // rebuild. Keep serving their existing `STORAGE_FLATKEYVALUE` table unless strict
@@ -6571,6 +7950,7 @@ impl Store {
                 fkv_is_wipe_clean,
                 fkv_legacy_allowed,
                 has_deep_reorg_marker,
+                has_snap_recovery_marker,
                 initial_flushed_upto,
                 initial_has_invalid_chains,
                 raw_stashed_hashes,
@@ -6601,6 +7981,59 @@ impl Store {
         } else {
             None
         };
+        let latest_block_header = LatestBlockHeaderCache::default();
+        let recent_headers: Arc<RecentHeaders> = Arc::default();
+        let recent_body_hashes: Arc<RecentBodyHashes> = Arc::default();
+        let trie_cache = Arc::new(RwLock::new(Arc::new(TrieLayerCache::new_with_safe_commit(
+            commit_threshold,
+            safe_commit_root.clone(),
+        ))));
+        let block_data_buffer = Arc::new(RwLock::new(initial_buffer));
+        let persist_tx = Arc::new(Mutex::new(Some(persist_tx)));
+        let fcu_epoch = Arc::new(AtomicU64::new(0));
+        let fcu_epoch_waiters = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fcu_epoch_tx = Arc::new(tokio::sync::watch::Sender::new(0));
+        let journal_pruning_paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sync_status_changed = Arc::new(tokio::sync::watch::Sender::new(()));
+        let canonical: Arc<CanonicalChainCache> = Arc::default();
+        let deep_reorg_marker_active =
+            Arc::new(std::sync::atomic::AtomicBool::new(has_deep_reorg_marker));
+        let deep_reorg_marker_lock = Arc::new(Mutex::new(()));
+        let stashed_accepted_blocks: StashedAcceptedBlocks = Arc::new(RwLock::new((
+            SeededHashSet::default(),
+            std::collections::VecDeque::new(),
+            false,
+        )));
+        let persist_gate = Arc::new(Mutex::new(()));
+        let snap_recovery_latched =
+            Arc::new(std::sync::atomic::AtomicBool::new(has_snap_recovery_marker));
+        let fcu_state_indeterminate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fcu_commit_gen = Arc::new(AtomicU64::new(0));
+        let trie_commits = Arc::new(TrieCommits::new(allow_disk_root_cache));
+        let fcu_commit_ctx = Arc::new(FcuCommitContext {
+            backend: backend.clone(),
+            latest_block_header: latest_block_header.clone(),
+            recent_headers: recent_headers.clone(),
+            block_data_buffer: block_data_buffer.clone(),
+            trie_cache: trie_cache.clone(),
+            persist_tx: persist_tx.clone(),
+            fcu_epoch: fcu_epoch.clone(),
+            fcu_epoch_waiters: fcu_epoch_waiters.clone(),
+            fcu_epoch_tx: fcu_epoch_tx.clone(),
+            safe_commit_root: safe_commit_root.clone(),
+            journal_pruning_paused: journal_pruning_paused.clone(),
+            sync_status_changed: sync_status_changed.clone(),
+            canonical: canonical.clone(),
+            deep_reorg_marker_active: deep_reorg_marker_active.clone(),
+            deep_reorg_marker_lock: deep_reorg_marker_lock.clone(),
+            stashed_accepted_blocks: stashed_accepted_blocks.clone(),
+            persist_gate: persist_gate.clone(),
+            snap_recovery_latched: snap_recovery_latched.clone(),
+            fcu_state_indeterminate: fcu_state_indeterminate.clone(),
+            trie_commits: trie_commits.clone(),
+            fcu_commit_gen: fcu_commit_gen.clone(),
+            flatkeyvalue_control_tx: fkv_tx.clone(),
+        });
         let mut store = Self {
             db_path,
             #[cfg(unix)]
@@ -6608,17 +8041,36 @@ impl Store {
             backend,
             uses_cow_snapshots: true,
             chain_config: Default::default(),
-            latest_block_header: Default::default(),
-            recent_headers: Arc::default(),
-            trie_cache: Arc::new(RwLock::new(Arc::new(TrieLayerCache::new_with_safe_commit(
-                commit_threshold,
-                safe_commit_root.clone(),
-            )))),
-            trie_commits: Arc::new(TrieCommits::new(allow_disk_root_cache)),
+            latest_block_header,
+            recent_headers,
+            recent_body_hashes,
+            trie_cache,
+            trie_commits,
+            persist_gate,
+            fcu_epoch,
+            fcu_epoch_waiters,
+            fcu_epoch_tx,
+            fcu_state_indeterminate,
+            fcu_commit_gen,
+            flushed_upto_seeded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fcu_commit_ctx,
+            snap_sync_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            snap_recovery_latched,
+            snap_persist_gen: Arc::new(AtomicU64::new(0)),
+            safe_commit_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            speculative_depth_commit_suppressors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            persist_before_swap_hook: Arc::new(PersistBeforeSwapHook(Mutex::new(None))),
+            #[cfg(test)]
+            after_rendezvous_hook: Arc::new(PersistBeforeSwapHook(Mutex::new(None))),
+            #[cfg(test)]
+            persist_gate_contended_hook: Arc::new(PersistBeforeSwapHook(Mutex::new(None))),
+            #[cfg(test)]
+            flat_read_after_snapshot_hook: Arc::new(PersistBeforeSwapHook(Mutex::new(None))),
             flatkeyvalue_control_tx: fkv_tx,
-            block_data_buffer: Arc::new(RwLock::new(initial_buffer)),
-            persist_tx: Arc::new(Mutex::new(Some(persist_tx))),
-            last_flush_error: Arc::new(Mutex::new(None)),
+            block_data_buffer,
+            persist_tx,
+            last_flush_error: Arc::new(DeferredFlushError::new()),
             persist_stats: Arc::default(),
             pending_trie_roots: Arc::new(PendingTrieRoots::default()),
             last_computed_flatkeyvalue: Arc::new(RwLock::new(last_written)),
@@ -6627,30 +8079,25 @@ impl Store {
             fkv_legacy_storage_reads_allowed: Arc::new(std::sync::atomic::AtomicBool::new(
                 fkv_legacy_allowed,
             )),
-            deep_reorg_marker_active: Arc::new(std::sync::atomic::AtomicBool::new(
-                has_deep_reorg_marker,
-            )),
-            deep_reorg_marker_lock: Arc::new(Mutex::new(())),
+            deep_reorg_marker_active,
+            deep_reorg_marker_lock,
             #[cfg(test)]
             overlay_swap_hook: Arc::default(),
             fkv_table_gen: Arc::new(AtomicU64::new(0)),
+            fkv_generator_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fkv_rebuild_required: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             has_invalid_chains: Arc::new(std::sync::atomic::AtomicBool::new(
                 initial_has_invalid_chains,
             )),
-            stashed_accepted_blocks: Arc::new(RwLock::new((
-                SeededHashSet::default(),
-                std::collections::VecDeque::new(),
-                false,
-            ))),
+            stashed_accepted_blocks,
             account_code_cache: Arc::new(ShardedCodeCache::new(CODE_CACHE_MAX_SIZE)),
             flat_state_cache_budget: FlatStateCacheBudget::default(),
             code_metadata_cache: Arc::new(ShardedCodeMetadataCache::default()),
             fcu_lock: Arc::new(tokio::sync::Mutex::new(())),
             safe_commit_root,
-            journal_pruning_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            sync_status_changed: Arc::new(tokio::sync::watch::Sender::new(())),
-            canonical: Arc::default(),
+            journal_pruning_paused,
+            sync_status_changed,
+            canonical,
             background_threads: Default::default(),
             #[cfg(any(test, feature = "testing"))]
             injected_account_read_failure: Arc::default(),
@@ -6681,13 +8128,17 @@ impl Store {
         let fkv_wipe_clean_clone = store.fkv_wipe_clean.clone();
         let fkv_legacy_allowed_clone = store.fkv_legacy_storage_reads_allowed.clone();
         let fkv_table_gen_clone = store.fkv_table_gen.clone();
+        let fkv_active_clone = store.fkv_generator_active.clone();
         let fkv_rebuild_clone = store.fkv_rebuild_required.clone();
         background_threads.push(std::thread::spawn(move || {
             let rx = fkv_rx;
             // Wait for the first Continue to start generation
             loop {
                 match rx.recv() {
-                    Ok(FKVGeneratorControlMessage::Continue) => break,
+                    Ok(FKVGeneratorControlMessage::Continue) => {
+                        fkv_active_clone.store(true, Ordering::SeqCst);
+                        break;
+                    }
                     Ok(FKVGeneratorControlMessage::Stop) => {}
                     Err(std::sync::mpsc::RecvError) => {
                         debug!("Closing FlatKeyValue generator.");
@@ -6703,18 +8154,29 @@ impl Store {
                 &fkv_wipe_clean_clone,
                 &fkv_legacy_allowed_clone,
                 &fkv_table_gen_clone,
+                &fkv_active_clone,
                 &fkv_rebuild_clone,
                 &rx,
             )
             .inspect_err(|err| error!("Error while generating FlatKeyValue: {err}"));
+            fkv_active_clone.store(false, Ordering::SeqCst);
         }));
         // The single persist worker: sole swapper of `block_data_buffer`, sole
         // builder of trie diff-layers. One DB transaction per `Block` message.
         let persist_backend = store.backend.clone();
         let persist_buffer = store.block_data_buffer.clone();
         let persist_recent_headers = store.recent_headers.clone();
+        let persist_recent_body_hashes = store.recent_body_hashes.clone();
         let persist_trie_cache = store.trie_cache.clone();
         let persist_trie_commits = store.trie_commits.clone();
+        let persist_gate = store.persist_gate.clone();
+        let persist_snap_recovery_latched = store.snap_recovery_latched.clone();
+        let persist_snap_persist_gen = store.snap_persist_gen.clone();
+        let persist_safe_commit_root = store.safe_commit_root.clone();
+        let persist_safe_commit_pending = store.safe_commit_pending.clone();
+        let persist_depth_commit_suppressors = store.speculative_depth_commit_suppressors.clone();
+        #[cfg(test)]
+        let persist_before_swap_hook = store.persist_before_swap_hook.clone();
         let persist_pending_roots = store.pending_trie_roots.clone();
         let persist_stashed_accepted = store.stashed_accepted_blocks.clone();
         let persist_fkv_ctl = store.flatkeyvalue_control_tx.clone();
@@ -6730,11 +8192,97 @@ impl Store {
         let persist_stats = store.persist_stats.clone();
         background_threads.push(std::thread::spawn(move || {
             let rx = persist_rx;
+            let drain_pending_safe_commit = || {
+                while persist_safe_commit_pending.load(Ordering::SeqCst) {
+                    let _persist_guard = persist_gate
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if persist_snap_recovery_latched.load(Ordering::SeqCst) {
+                        persist_safe_commit_pending.store(false, Ordering::SeqCst);
+                        break;
+                    }
+                    if !persist_safe_commit_pending.swap(false, Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(root_guard) = persist_safe_commit_root.read() else {
+                        break;
+                    };
+                    let root = *root_guard;
+                    drop(root_guard);
+                    if root.is_zero() {
+                        continue;
+                    }
+                    let Ok(guard) = persist_trie_cache.read() else {
+                        continue;
+                    };
+                    let trie = guard.clone();
+                    drop(guard);
+                    if let Err(err) = commit_to_disk_with_fkv_trust(
+                        persist_backend.as_ref(),
+                        &persist_fkv_ctl,
+                        &persist_trie_cache,
+                        &persist_trie_commits,
+                        Some(FkvTrustRefs {
+                            last_computed: &persist_last_fkv,
+                            complete: &persist_fkv_complete,
+                            wipe_clean: &persist_fkv_wipe_clean,
+                            legacy_allowed: &persist_fkv_legacy_allowed,
+                            deep_reorg_marker_active: &persist_deep_reorg_marker_active,
+                            deep_reorg_marker_lock: &persist_deep_reorg_marker_lock,
+                            table_gen: &persist_fkv_table_gen,
+                            rebuild_required: &persist_fkv_rebuild,
+                        }),
+                        &trie,
+                        root,
+                        false,
+                    ) {
+                        error!("commit_to_disk failed: {err}");
+                        record_flush_error(&persist_last_flush_error, err);
+                    }
+                }
+            };
             loop {
+                // Drain any coalesced pending safe-commit BEFORE blocking on `rx.recv()` so
+                // neither a full channel (`TrySendError::Full`) nor any `continue` path can
+                // ever lose a wakeup.
+                drain_pending_safe_commit();
                 match rx.recv() {
                     Ok(PersistMessage::Block(bp)) => {
                         let mut finished = bp.enqueued_at.map(|at| persist_stats.start_block(at));
                         let bp = *bp;
+                        // Hold `persist_gate` across buffer staging, trie phase-1, block flush,
+                        // and due commit so a concurrent overlay swap (`install_overlay_for_reorg`,
+                        // `clear_reorg_overlay`, `abort_reorg`) or Snap recovery invalidation
+                        // cannot interleave between our RCU snapshot of `trie_cache` and our
+                        // write-back (U2/U4).
+                        let persist_guard = persist_gate
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        // If Snap recovery invalidation has latched OR bumped `snap_persist_gen`
+                        // since this job was created, refuse to stage/apply stale pre-recovery
+                        // trie layers or commits AND roll back any already-staged buffer entries.
+                        if persist_snap_recovery_latched.load(Ordering::SeqCst)
+                            || bp.persist_gen != persist_snap_persist_gen.load(Ordering::SeqCst)
+                        {
+                            if !bp.staged_entries.is_empty() {
+                                let _ = mutate_block_buffer(&persist_buffer, |b| {
+                                    b.rollback_staged(&bp.staged_entries);
+                                });
+                            }
+                            persist_pending_roots.clear(bp.child_state_root);
+                            drop(persist_guard);
+                            drop(finished.take());
+                            let err = StoreError::Custom(
+                                "snap recovery in progress; discarding pre-recovery block persistence"
+                                    .to_string(),
+                            );
+                            if let Some(ack) = bp.ack {
+                                let _ = ack.send(Err(err));
+                            } else {
+                                record_flush_error(&persist_last_flush_error, err);
+                            }
+                            continue;
+                        }
                         if !bp.blocks_already_staged {
                             let staged = mutate_block_buffer(&persist_buffer, move |b| {
                                 let mut codes = Some(bp.codes);
@@ -6744,6 +8292,7 @@ impl Store {
                             });
                             if let Err(e) = staged {
                                 persist_pending_roots.clear(bp.child_state_root);
+                                drop(persist_guard);
                                 drop(finished.take());
                                 if let Some(ack) = bp.ack {
                                     let _ = ack.send(Err(e));
@@ -6757,6 +8306,7 @@ impl Store {
                         let needs_durable_stash_clear = match apply_trie_phase1(
                             persist_backend.as_ref(),
                             &persist_trie_cache,
+                            &persist_trie_commits,
                             &persist_pending_roots,
                             &persist_stashed_accepted,
                             bp.parent_state_root,
@@ -6766,9 +8316,12 @@ impl Store {
                             bp.account_updates,
                             bp.storage_updates,
                             bp.wiped_storages,
+                            #[cfg(test)]
+                            &persist_before_swap_hook,
                         ) {
                             Ok(needs_clear) => needs_clear,
                             Err(err) => {
+                                drop(persist_guard);
                                 error!("persist worker trie phase-1 failed: {err}");
                                 drop(finished.take());
                                 if let Some(ack) = bp.ack {
@@ -6784,6 +8337,7 @@ impl Store {
                             persist_backend.as_ref(),
                             &persist_buffer,
                             &persist_recent_headers,
+                            &persist_recent_body_hashes,
                         )
                         .inspect_err(|err| error!("flush_block_data failed: {err}"))
                         .and_then(|_| {
@@ -6799,6 +8353,17 @@ impl Store {
                             Ok(())
                         })
                         .and_then(|_| {
+                            // While any speculative full-sync batch is active, refuse
+                            // depth-based disk promotion (downgrade to the canonical
+                            // safe-commit gate) so unvalidated or losing speculative
+                            // branches can never overwrite disk state or prune winning
+                            // layers before atomic canonical publication.
+                            let effective_commit_depth =
+                                if persist_depth_commit_suppressors.load(Ordering::SeqCst) > 0 {
+                                    None
+                                } else {
+                                    bp.commit_depth
+                                };
                             commit_trie_if_due(
                                 persist_backend.as_ref(),
                                 &persist_trie_cache,
@@ -6815,10 +8380,11 @@ impl Store {
                                     rebuild_required: &persist_fkv_rebuild,
                                 }),
                                 bp.parent_state_root,
-                                bp.commit_depth,
+                                effective_commit_depth,
                                 bp.wait_for_flush,
                             )
                         });
+                        drop(persist_guard);
                         // Publish completion timings & decremented backlog *before* sending
                         // the flush ACK so waking callers observe the updated snapshot and
                         // post-ACK descheduling is never charged to persist duration.
@@ -6832,42 +8398,86 @@ impl Store {
                             record_flush_error(&persist_last_flush_error, err);
                         }
                     }
-                    Ok(PersistMessage::Commit(root)) => match persist_trie_cache.read() {
-                        Ok(guard) => {
-                            let trie = guard.clone();
-                            drop(guard);
-                            #[cfg(test)]
-                            publish_hook::run(
-                                publish_hook::Point::Snapshot,
-                                &persist_trie_cache,
-                                &trie,
-                            );
-                            // Forkchoice-driven flush is the live (non-batch) path, so
-                            // journaling is enabled: pass `is_batch = false`.
-                            let _ = commit_to_disk_with_fkv_trust(
-                                persist_backend.as_ref(),
-                                &persist_fkv_ctl,
-                                &persist_trie_cache,
-                                &persist_trie_commits,
-                                Some(FkvTrustRefs {
-                                    last_computed: &persist_last_fkv,
-                                    complete: &persist_fkv_complete,
-                                    wipe_clean: &persist_fkv_wipe_clean,
-                                    legacy_allowed: &persist_fkv_legacy_allowed,
-                                    deep_reorg_marker_active: &persist_deep_reorg_marker_active,
-                                    deep_reorg_marker_lock: &persist_deep_reorg_marker_lock,
-                                    table_gen: &persist_fkv_table_gen,
-                                    rebuild_required: &persist_fkv_rebuild,
-                                }),
-                                &trie,
-                                root,
-                                false,
-                            )
-                            .inspect_err(|err| error!("commit_to_disk failed: {err}"));
+                    Ok(msg @ (PersistMessage::Commit(_) | PersistMessage::SafeCommit(_))) => {
+                        let (root, require_current_safe_root) = match msg {
+                            PersistMessage::Commit(r) => (r, false),
+                            PersistMessage::SafeCommit(r) => (r, true),
+                            _ => unreachable!(),
+                        };
+                        let _persist_guard = persist_gate
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if persist_snap_recovery_latched.load(Ordering::SeqCst) {
+                            continue;
                         }
-                        Err(_) => error!("trie cache lock poisoned during commit"),
-                    },
+                        if require_current_safe_root
+                            && persist_safe_commit_root
+                                .read()
+                                .is_ok_and(|cur| *cur != root)
+                        {
+                            continue;
+                        }
+                        match persist_trie_cache.read() {
+                            Ok(guard) => {
+                                let trie = guard.clone();
+                                drop(guard);
+                                #[cfg(test)]
+                                publish_hook::run(
+                                    publish_hook::Point::Snapshot,
+                                    &persist_trie_cache,
+                                    &trie,
+                                );
+                                #[cfg(test)]
+                                if let Some(hook) = persist_before_swap_hook
+                                    .0
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .clone()
+                                {
+                                    hook();
+                                }
+                                // Forkchoice-driven flush is the live (non-batch) path, so
+                                // journaling is enabled: pass `is_batch = false`. Record any
+                                // error in `persist_last_flush_error` so subsequent drains
+                                // observe commit failures instead of silently swallowing them.
+                                if let Err(err) = commit_to_disk_with_fkv_trust(
+                                    persist_backend.as_ref(),
+                                    &persist_fkv_ctl,
+                                    &persist_trie_cache,
+                                    &persist_trie_commits,
+                                    Some(FkvTrustRefs {
+                                        last_computed: &persist_last_fkv,
+                                        complete: &persist_fkv_complete,
+                                        wipe_clean: &persist_fkv_wipe_clean,
+                                        legacy_allowed: &persist_fkv_legacy_allowed,
+                                        deep_reorg_marker_active: &persist_deep_reorg_marker_active,
+                                        deep_reorg_marker_lock: &persist_deep_reorg_marker_lock,
+                                        table_gen: &persist_fkv_table_gen,
+                                        rebuild_required: &persist_fkv_rebuild,
+                                    }),
+                                    &trie,
+                                    root,
+                                    false,
+                                ) {
+                                    error!("commit_to_disk failed: {err}");
+                                    record_flush_error(&persist_last_flush_error, err);
+                                }
+                            }
+                            Err(_) => {
+                                error!("trie cache lock poisoned during commit");
+                                record_flush_error(
+                                    &persist_last_flush_error,
+                                    StoreError::LockError,
+                                );
+                            }
+                        }
+                    }
                     Ok(PersistMessage::Ping(ack)) => {
+                        // Drain any coalesced `safe_commit_pending` before acking `Ping` so
+                        // `wait_for_persistence_idle()` observes restored/backfill safe commits
+                        // as complete (during `quiesce_safe_commits_for_reorg` both
+                        // `safe_commit_pending` and `safe_commit_root` are cleared first).
+                        drain_pending_safe_commit();
                         // Idle handshake: reached only after all earlier Block
                         // messages are fully processed. Carry the pending flush
                         // result so a live-path failure is not silently dropped.
@@ -6884,6 +8494,32 @@ impl Store {
                                     let mut finished =
                                         bp.enqueued_at.map(|at| persist_stats.start_block(at));
                                     let bp = *bp;
+                                    let persist_guard = persist_gate
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if persist_snap_recovery_latched.load(Ordering::SeqCst)
+                                        || bp.persist_gen
+                                            != persist_snap_persist_gen.load(Ordering::SeqCst)
+                                    {
+                                        if !bp.staged_entries.is_empty() {
+                                            let _ = mutate_block_buffer(&persist_buffer, |b| {
+                                                b.rollback_staged(&bp.staged_entries);
+                                            });
+                                        }
+                                        persist_pending_roots.clear(bp.child_state_root);
+                                        drop(persist_guard);
+                                        drop(finished.take());
+                                        let err = StoreError::Custom(
+                                            "snap recovery in progress; discarding pre-recovery block persistence"
+                                                .to_string(),
+                                        );
+                                        if let Some(block_ack) = bp.ack {
+                                            let _ = block_ack.send(Err(err));
+                                        } else {
+                                            record_flush_error(&persist_last_flush_error, err);
+                                        }
+                                        continue;
+                                    }
                                     if !bp.blocks_already_staged {
                                         let staged =
                                             mutate_block_buffer(&persist_buffer, move |b| {
@@ -6898,6 +8534,7 @@ impl Store {
                                             });
                                         if let Err(e) = staged {
                                             persist_pending_roots.clear(bp.child_state_root);
+                                            drop(persist_guard);
                                             drop(finished.take());
                                             if let Some(block_ack) = bp.ack {
                                                 let _ = block_ack.send(Err(e));
@@ -6907,9 +8544,10 @@ impl Store {
                                             continue;
                                         }
                                     }
-                                    match apply_trie_phase1(
+                                    let phase1_res = apply_trie_phase1(
                                         persist_backend.as_ref(),
                                         &persist_trie_cache,
+                                        &persist_trie_commits,
                                         &persist_pending_roots,
                                         &persist_stashed_accepted,
                                         bp.parent_state_root,
@@ -6919,7 +8557,11 @@ impl Store {
                                         bp.account_updates,
                                         bp.storage_updates,
                                         bp.wiped_storages,
-                                    ) {
+                                        #[cfg(test)]
+                                        &persist_before_swap_hook,
+                                    );
+                                    drop(persist_guard);
+                                    match phase1_res {
                                         Ok(needs_clear) => {
                                             if needs_clear {
                                                 shutdown_durable_clears.push(bp.block_hash);
@@ -6943,7 +8585,9 @@ impl Store {
                                     let _ = ping_ack
                                         .send(take_last_flush_error(&persist_last_flush_error));
                                 }
-                                PersistMessage::Commit(_) | PersistMessage::Shutdown { .. } => {}
+                                PersistMessage::Commit(_)
+                                | PersistMessage::SafeCommit(_)
+                                | PersistMessage::Shutdown { .. } => {}
                             }
                         }
                         // Graceful shutdown: drain (already guaranteed by FIFO) and
@@ -6956,6 +8600,7 @@ impl Store {
                             persist_backend.as_ref(),
                             &persist_buffer,
                             &persist_recent_headers,
+                            &persist_recent_body_hashes,
                         )
                         .and_then(|_| {
                             if !shutdown_durable_clears.is_empty() {
@@ -7962,29 +9607,18 @@ impl Store {
         address: Address,
         storage_key: H256,
     ) -> Result<Option<U256>, StoreError> {
-        // Bind a snapshot-consistent read context under `fkv_table_gen` so flat-KV reads can
-        // never observe a concurrent flat-table clear; fall back to trie-only when unreachable.
-        if let Ok(ctx) = self.open_trie_read_context(state_root) {
-            return self.storage_at_with(
-                state_root,
-                address,
-                storage_key,
-                ctx.read_view,
-                ctx.cache,
-                ctx.last_written,
-                ctx.storage_flat_trusted,
-            );
-        }
-        let read_view = self.backend.begin_read()?;
-        let cache = self.gated_snapshot(state_root)?;
+        // Bind a snapshot-consistent read context under `trie_commits` and `fkv_table_gen` so
+        // unreachable side-fork or pruned roots never silently fall through to canonical disk
+        // state, and flat-KV reads can never observe a concurrent flat-table clear.
+        let ctx = self.open_trie_read_context(state_root)?;
         self.storage_at_with(
             state_root,
             address,
             storage_key,
-            read_view,
-            cache,
-            Vec::new(),
-            false,
+            ctx.read_view,
+            ctx.cache,
+            ctx.last_written,
+            ctx.storage_flat_trusted,
         )
     }
 
@@ -8133,24 +9767,27 @@ impl Store {
     }
 
     pub async fn get_latest_canonical_block_hash(&self) -> Result<Option<BlockHash>, StoreError> {
+        self.check_fcu_state_determinate()?;
         Ok(Some(self.latest_block_header.get().hash()))
     }
 
     /// Acquires the forkchoice serialization lock so callers (such as
     /// `ethrex_blockchain::fork_choice`) can run ancestry validation, head
     /// invalidation, and `forkchoice_update_locked` atomically with respect to
-    /// concurrent forkchoice updates.
-    pub async fn lock_fcu(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.fcu_lock.lock().await
+    /// concurrent forkchoice updates. Returns an [`OwnedMutexGuard`] so the lock
+    /// ownership transfers into the blocking commit task and stays held through
+    /// DB completion, canonical snapshot publication, and epoch advancement even
+    /// if the awaiting RPC future is cancelled.
+    pub async fn lock_fcu(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.fcu_lock.clone().lock_owned().await
     }
 
-    /// Updates the canonical chain while the caller already holds [`Self::lock_fcu`].
-    /// Inserts new canonical blocks, removes blocks beyond the new head,
-    /// and updates the head, safe, and finalized block pointers.
-    /// All operations are performed in a single database transaction.
+    /// Updates the canonical chain while the caller already holds [`Self::lock_fcu`],
+    /// consuming the guard so serialization ownership stays held across the blocking
+    /// DB commit, canonical snapshot publication, and authoritative `fcu_epoch` bump.
     pub async fn forkchoice_update_locked(
         &self,
-        guard: &tokio::sync::MutexGuard<'_, ()>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
         head_number: BlockNumber,
         head_hash: BlockHash,
@@ -8169,13 +9806,123 @@ impl Store {
         .await
     }
 
+    /// Like [`Self::forkchoice_update_locked`], for full-sync batch publication: commits
+    /// the canonical chain update under `guard` WITHOUT advancing the authoritative Engine
+    /// API `fcu_epoch`, so pending replacement sync targets captured at the current epoch
+    /// are not spuriously invalidated by sync's own progress.
+    pub async fn forkchoice_update_from_sync_locked(
+        &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+    ) -> Result<(), StoreError> {
+        let new_head = self
+            .get_block_header_by_hash(head_hash)?
+            .ok_or_else(|| StoreError::MissingLatestBlockNumber)?;
+        self.forkchoice_update_commit_owned(
+            guard,
+            new_canonical_blocks,
+            head_number,
+            head_hash,
+            new_head,
+            safe,
+            finalized,
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::forkchoice_update_from_sync_locked`], for Snap pivot publication: commits
+    /// the canonical chain update under `guard` without advancing the Engine API `fcu_epoch` AND
+    /// atomically retires any durable and in-memory `ACCEPTED` stash marker for `head_hash` on
+    /// commit success (preserving the marker if publication fails).
+    pub async fn forkchoice_update_from_snap_locked(
+        &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+    ) -> Result<(), StoreError> {
+        self.forkchoice_update_from_snap_locked_with_callback(
+            guard,
+            new_canonical_blocks,
+            head_number,
+            head_hash,
+            safe,
+            finalized,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::forkchoice_update_from_snap_locked`], invoking `on_commit_finished(ok)`
+    /// inside the cancellation-safe blocking commit task BEFORE releasing `guard` so in-memory
+    /// recovery flags transition in lockstep with durable pivot publication.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forkchoice_update_from_snap_locked_with_callback(
+        &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+        on_commit_finished: Option<Box<dyn FnOnce(bool) + Send + 'static>>,
+    ) -> Result<(), StoreError> {
+        // Ensure no persist worker flush is racing with advancing `FLUSHED_UPTO_KEY` and its
+        // in-memory `block_data_buffer` mirror during Snap pivot publication.
+        if let Err(err) = self.wait_for_persistence_idle().await {
+            if let Some(cb) = on_commit_finished {
+                cb(false);
+            }
+            return Err(err);
+        }
+        let new_head = match self.get_block_header_by_hash(head_hash) {
+            Ok(Some(header)) => header,
+            Ok(None) => {
+                if let Some(cb) = on_commit_finished {
+                    cb(false);
+                }
+                return Err(StoreError::MissingLatestBlockNumber);
+            }
+            Err(err) => {
+                if let Some(cb) = on_commit_finished {
+                    cb(false);
+                }
+                return Err(err);
+            }
+        };
+        self.forkchoice_update_commit_owned(
+            guard,
+            new_canonical_blocks,
+            head_number,
+            head_hash,
+            new_head,
+            safe,
+            finalized,
+            None,
+            false,
+            Some(head_hash),
+            on_commit_finished,
+        )
+        .await
+    }
+
     /// [`Self::forkchoice_update_locked`] for a deep reorg: writes `reorg_marker` in
     /// the same batch, so a restart before the reconciliation commit can rebuild the
     /// pivot's state (see [`crate::reorg_marker`]).
     #[allow(clippy::too_many_arguments)]
     pub async fn forkchoice_update_locked_with_marker(
         &self,
-        guard: &tokio::sync::MutexGuard<'_, ()>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
         head_number: BlockNumber,
         head_hash: BlockHash,
@@ -8183,10 +9930,68 @@ impl Store {
         finalized: Option<BlockNumber>,
         reorg_marker: Option<DeepReorgMarker>,
     ) -> Result<(), StoreError> {
-        let new_head = self
-            .get_block_header_by_hash(head_hash)?
-            .ok_or_else(|| StoreError::MissingLatestBlockNumber)?;
-        self.forkchoice_update_locked_with_head(
+        self.forkchoice_update_locked_with_marker_and_callback(
+            guard,
+            new_canonical_blocks,
+            head_number,
+            head_hash,
+            safe,
+            finalized,
+            reorg_marker,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::forkchoice_update_locked_with_marker`], invoking `on_commit_finished(ok)`
+    /// inside the blocking commit task BEFORE releasing `guard` so deep-reorg overlay
+    /// resolution and safe-commit quiescence stay cancellation-safe if the awaiting future is
+    /// dropped mid-commit.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forkchoice_update_locked_with_marker_and_callback(
+        &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+        reorg_marker: Option<DeepReorgMarker>,
+        on_commit_finished: Option<Box<dyn FnOnce(bool) + Send + 'static>>,
+        mut quiesce_guard: Option<SafeCommitQuiesceGuard>,
+    ) -> Result<(), StoreError> {
+        let new_head = match self.get_block_header_by_hash(head_hash) {
+            Ok(Some(header)) => header,
+            Ok(None) => {
+                if let Some(cb) = on_commit_finished {
+                    cb(false);
+                }
+                return Err(StoreError::MissingLatestBlockNumber);
+            }
+            Err(err) => {
+                if let Some(cb) = on_commit_finished {
+                    cb(false);
+                }
+                return Err(err);
+            }
+        };
+        let combined_callback: Option<Box<dyn FnOnce(bool) + Send + 'static>> =
+            if on_commit_finished.is_some() || quiesce_guard.is_some() {
+                Some(Box::new(move |committed| {
+                    if let Some(cb) = on_commit_finished {
+                        cb(committed);
+                    }
+                    if committed && let Some(ref mut q) = quiesce_guard {
+                        q.disarm();
+                    }
+                    // On `!committed`, `quiesce_guard` drops here AFTER `on_commit_finished(false)`
+                    // (which aborts the deep-reorg overlay) while `guard` is STILL held.
+                }))
+            } else {
+                None
+            };
+        self.forkchoice_update_commit_owned(
             guard,
             new_canonical_blocks,
             head_number,
@@ -8195,6 +10000,9 @@ impl Store {
             safe,
             finalized,
             reorg_marker,
+            true,
+            None,
+            combined_callback,
         )
         .await
     }
@@ -8212,6 +10020,9 @@ impl Store {
         safe: Option<BlockNumber>,
         finalized: Option<BlockNumber>,
     ) -> bool {
+        if self.fcu_state_indeterminate.load(Ordering::Acquire) {
+            return false;
+        }
         let unchanged = |given: Option<BlockNumber>, stored: Option<Option<BlockNumber>>| {
             given.is_none() || stored == Some(given)
         };
@@ -8232,7 +10043,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     pub async fn forkchoice_update_locked_with_head(
         &self,
-        _guard: &tokio::sync::MutexGuard<'_, ()>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
         head_number: BlockNumber,
         head_hash: BlockHash,
@@ -8241,7 +10052,89 @@ impl Store {
         finalized: Option<BlockNumber>,
         reorg_marker: Option<DeepReorgMarker>,
     ) -> Result<(), StoreError> {
+        self.forkchoice_update_commit_owned(
+            guard,
+            new_canonical_blocks,
+            head_number,
+            head_hash,
+            new_head,
+            safe,
+            finalized,
+            reorg_marker,
+            true,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::forkchoice_update_locked_with_head`], taking ownership of an active
+    /// [`SafeCommitQuiesceGuard`] so failure restoration happens inside the blocking commit task
+    /// while still holding `guard` (`Store::lock_fcu`) — both serialized against subsequent
+    /// reorgs and cancellation-safe if the awaiting RPC future is dropped mid-commit.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forkchoice_update_locked_with_head_and_quiesce(
+        &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        new_head: BlockHeader,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+        reorg_marker: Option<DeepReorgMarker>,
+        quiesce: Option<SafeCommitQuiesceGuard>,
+    ) -> Result<(), StoreError> {
+        let on_commit_finished = quiesce.map(|mut q| -> Box<dyn FnOnce(bool) + Send + 'static> {
+            Box::new(move |committed| {
+                if committed {
+                    q.disarm();
+                }
+                // On `!committed`, `q` drops here while `_guard` (`Store::lock_fcu`) is STILL
+                // held, atomically restoring `prev_root` without racing any subsequent reorg.
+            })
+        });
+        self.forkchoice_update_commit_owned(
+            guard,
+            new_canonical_blocks,
+            head_number,
+            head_hash,
+            new_head,
+            safe,
+            finalized,
+            reorg_marker,
+            true,
+            None,
+            on_commit_finished,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn forkchoice_update_commit_owned(
+        &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        new_head: BlockHeader,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+        reorg_marker: Option<DeepReorgMarker>,
+        bump_engine_fcu_epoch: bool,
+        retire_stashed_accepted: Option<BlockHash>,
+        on_commit_finished: Option<Box<dyn FnOnce(bool) + Send + 'static>>,
+    ) -> Result<(), StoreError> {
+        if self.fcu_state_indeterminate.load(Ordering::Acquire) {
+            return Err(StoreError::Custom(
+                "canonical forkchoice state is indeterminate after prior ambiguous commit; restart required"
+                    .to_string(),
+            ));
+        }
+        self.trie_commits.check_determinate()?;
         if reorg_marker.is_none()
+            && retire_stashed_accepted.is_none()
+            && on_commit_finished.is_none()
             && self.forkchoice_update_is_noop(
                 &new_canonical_blocks,
                 head_number,
@@ -8250,77 +10143,387 @@ impl Store {
                 finalized,
             )
         {
+            if bump_engine_fcu_epoch {
+                self.bump_fcu_epoch();
+            }
             self.notify_sync_status_changed();
+            if let Some(cb) = on_commit_finished {
+                cb(true);
+            }
+            drop(guard);
             return Ok(());
         }
-        // Updates first the latest_block_header to avoid nonce inconsistencies #3927.
-        // Snapshot the previous header so we can roll the cache back if the DB
-        // write fails — otherwise the cache would point at a block the DB does
-        // not consider canonical.
-        let previous_head = self.latest_block_header.get();
-        self.latest_block_header.update(new_head.clone());
-        let epoch = match self
-            .forkchoice_update_inner_with(
-                new_canonical_blocks,
-                head_number,
-                head_hash,
-                safe,
-                finalized,
-                reorg_marker,
-            )
-            .await
-        {
-            Ok(epoch) => epoch,
-            Err(err) => {
-                self.latest_block_header.update((*previous_head).clone());
-                return Err(err);
-            }
-        };
-        // Only publish the versioned canonical snapshot AFTER the DB write succeeded so
-        // subscribers (`canonical_head_snapshot`) can never observe a provisional head.
-        self.latest_block_header.commit_canonical(new_head);
-        self.canonical
-            .set_committed_head(head_number, head_hash, epoch);
-        self.notify_sync_status_changed();
 
-        // Refresh the canonical safe-commit root now that the canonical tables reflect the new
-        // head. `None` (chain shorter than the threshold, e.g. genesis init at head 0) leaves the
-        // cell unchanged so genesis-on-disk is never gated away.
-        // No `latest_block_header` rollback on error here (unlike the `inner` failure above): the
-        // only error is a poisoned safe-commit `RwLock`, which is an unrecoverable process state.
-        if let Some(root) = self.compute_safe_commit_root(head_number)? {
-            // Advancing the cell alone does not flush: the commit step (Phase 2) only runs
-            // while blocks execute, so an execute-all-then-one-forkchoice flow (e.g. block
-            // import) would accumulate every layer and never persist. When the safe-commit
-            // root advances, poke the worker to flush the now-committable backlog up to it.
-            if self.set_safe_commit_root(root)? {
-                // Queued without blocking when the worker's queue has room, which it
-                // nearly always has; only a full queue waits for room off the async workers.
-                let full = match self.persist_tx.lock() {
-                    Ok(guard) => match guard.as_ref() {
-                        Some(tx) => match tx.try_send(PersistMessage::Commit(root)) {
-                            Err(std::sync::mpsc::TrySendError::Full(message)) => Some(message),
-                            Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => None,
-                        },
-                        None => None,
-                    },
-                    Err(_) => None,
-                };
-                if let Some(message) = full {
-                    let persist_tx = self.persist_tx.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Ok(guard) = persist_tx.lock()
-                            && let Some(tx) = guard.as_ref()
-                        {
-                            let _ = tx.send(message);
-                        }
-                    })
-                    .await;
+        // Move `guard`, the DB write, canonical publication, `fcu_epoch` bump, safe-commit
+        // queueing, and `on_commit_finished` into a single blocking task capturing only a single
+        // `Arc<FcuCommitContext>` clone (zero `PathBuf` / `ChainConfig` cloning) so cancelling
+        // the awaiting RPC future can never release `fcu_lock` early, drop the epoch bump after
+        // a durable commit, or abort an already-committed deep-reorg overlay.
+        let ctx = Arc::clone(&self.fcu_commit_ctx);
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let mut commit_indeterminate = false;
+            let commit_result: Result<(), StoreError> = (|| {
+                // Serialize final trie-determinacy check, canonical DB commit, and head
+                // publication against trie `write_tx.commit()` + `mark_indeterminate()` so no
+                // concurrent ambiguous trie commit can slip between check and FCU publication.
+                let _trie_outcome_guard = ctx.trie_commits.lock_commit_outcome_read();
+                if ctx.fcu_state_indeterminate.load(Ordering::Acquire) {
+                    commit_indeterminate = true;
+                    return Err(StoreError::Custom(
+                        "canonical forkchoice state is indeterminate after prior ambiguous commit; restart required"
+                            .to_string(),
+                    ));
                 }
+                if let Err(err) = ctx.trie_commits.check_determinate() {
+                    commit_indeterminate = true;
+                    return Err(err);
+                }
+                // Restrict persist-gate + stash write locking strictly to Snap pivot publication
+                // (`retire_stashed_accepted.is_some()`): serializes `flushed_upto` advancement
+                // against block flushing and serializes provisional head publication + durable
+                // deletion + in-memory retirement against delayed `stash_accepted_block` writers.
+                let _persist_gate = retire_stashed_accepted.map(|_| {
+                    ctx.persist_gate
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                });
+                let mut stash_guard = retire_stashed_accepted
+                    .map(|_| {
+                        ctx.stashed_accepted_blocks
+                            .write()
+                            .map_err(|_| StoreError::LockError)
+                    })
+                    .transpose()?;
+                let previous_head = ctx.latest_block_header.get();
+                let (safe, finalized) = ctx.reconcile_unspecified_forkchoice_pointers(
+                    &new_canonical_blocks,
+                    head_number,
+                    head_hash,
+                    safe,
+                    finalized,
+                )?;
+                let mut commit_attempted = false;
+                let mut prev_durable_latest = previous_head.number;
+                // Bracket `txn.commit()`, ambiguous-commit snapshot reconciliation, and in-memory
+                // canonical cache publication with an odd `fcu_commit_gen` so concurrent DB
+                // canonical reads wait for reconciliation to complete and fail closed if
+                // `fcu_state_indeterminate` is latched.
+                let commit_gen_guard = FcuCommitGenGuard::enter(&ctx.fcu_commit_gen);
+                let epoch = match ctx.forkchoice_update_inner_with_sync(
+                    &new_canonical_blocks,
+                    head_number,
+                    head_hash,
+                    safe,
+                    finalized,
+                    reorg_marker.as_ref(),
+                    retire_stashed_accepted,
+                    &mut commit_attempted,
+                    &mut prev_durable_latest,
+                ) {
+                    Ok(epoch) => epoch,
+                    Err(err) => {
+                        // Reconcile ambiguous commit errors ONLY when `txn.commit()` was actually
+                        // invoked (never when `begin_write()` / pre-commit setup failed), verifying
+                        // every requested durable artifact from one consistent snapshot
+                        // (`begin_snapshot_read`):
+                        // - ConfirmedLanded: publish the new in-memory head and return `Ok`.
+                        // - ConfirmedNotLanded: restore `previous_head` and propagate `err`.
+                        // - Indeterminate(read_err): latch `fcu_state_indeterminate`, skip rollback
+                        //   and failure cleanup (preventing deep-reorg overlay abortion over a
+                        //   possibly-committed durable chain), and refuse further canonical writes.
+                        enum CommitReconcile {
+                            ConfirmedLanded,
+                            ConfirmedNotLanded,
+                            Indeterminate(StoreError),
+                        }
+                        let reconcile = if commit_attempted {
+                            match ctx.backend.begin_snapshot_read().and_then(|r| {
+                                let latest_matches = r
+                                    .get(
+                                        CHAIN_DATA,
+                                        &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                                    )?
+                                    .map(decode_block_number)
+                                    .transpose()?
+                                    == Some(head_number);
+                                let canon_matches = r
+                                    .get(CANONICAL_BLOCK_HASHES, &head_number.to_le_bytes())?
+                                    .map(|bytes| H256::decode(bytes.as_slice()))
+                                    .transpose()?
+                                    == Some(head_hash);
+                                let mut branch_matches = true;
+                                for &(num, hash) in &new_canonical_blocks {
+                                    let stored = r
+                                        .get(CANONICAL_BLOCK_HASHES, &num.to_le_bytes())?
+                                        .map(|bytes| H256::decode(bytes.as_slice()))
+                                        .transpose()?;
+                                    if stored != Some(hash) {
+                                        branch_matches = false;
+                                        break;
+                                    }
+                                }
+                                let safe_matches = match safe {
+                                    Some(expected_safe) => {
+                                        r.get(
+                                            CHAIN_DATA,
+                                            &chain_data_key(ChainDataIndex::SafeBlockNumber),
+                                        )?
+                                        .map(decode_block_number)
+                                        .transpose()?
+                                            == Some(expected_safe)
+                                    }
+                                    None => true,
+                                };
+                                let finalized_matches = match finalized {
+                                    Some(expected_finalized) => {
+                                        r.get(
+                                            CHAIN_DATA,
+                                            &chain_data_key(ChainDataIndex::FinalizedBlockNumber),
+                                        )?
+                                        .map(decode_block_number)
+                                        .transpose()?
+                                            == Some(expected_finalized)
+                                    }
+                                    None => true,
+                                };
+                                let mut rewind_truncated = true;
+                                let suffix_end = prev_durable_latest.max(previous_head.number);
+                                if head_number < suffix_end {
+                                    for num in (head_number + 1)..=suffix_end {
+                                        if r.get(CANONICAL_BLOCK_HASHES, &num.to_le_bytes())?
+                                            .is_some()
+                                        {
+                                            rewind_truncated = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                let reorg_marker_matches = match reorg_marker.as_ref() {
+                                    Some(marker) => {
+                                        r.get(MISC_VALUES, DEEP_REORG_MARKER_KEY)?.as_deref()
+                                            == Some(marker.encode().as_slice())
+                                    }
+                                    None => true,
+                                };
+                                let snap_artifacts_match =
+                                    if let Some(stashed_hash) = retire_stashed_accepted {
+                                        let recovery_cleared = r
+                                            .get(MISC_VALUES, SNAP_RECOVERY_IN_PROGRESS_KEY)?
+                                            .is_none();
+                                        let checkpoint_cleared = r
+                                            .get(
+                                                SNAP_STATE,
+                                                &snap_state_key(
+                                                    SnapStateIndex::HeaderDownloadCheckpoint,
+                                                ),
+                                            )?
+                                            .is_none();
+                                        let stash_cleared = r
+                                            .get(MISC_VALUES, &stashed_accepted_key(stashed_hash))?
+                                            .is_none();
+                                        let flushed_upto_ok = r
+                                            .get(MISC_VALUES, FLUSHED_UPTO_KEY)?
+                                            .map(|bytes| decode_flushed_upto(&bytes))
+                                            .transpose()?
+                                            .is_some_and(|n| n >= head_number);
+                                        recovery_cleared
+                                            && checkpoint_cleared
+                                            && stash_cleared
+                                            && flushed_upto_ok
+                                    } else {
+                                        true
+                                    };
+                                Ok(latest_matches
+                                    && canon_matches
+                                    && branch_matches
+                                    && safe_matches
+                                    && finalized_matches
+                                    && rewind_truncated
+                                    && reorg_marker_matches
+                                    && snap_artifacts_match)
+                            }) {
+                                Ok(true) => CommitReconcile::ConfirmedLanded,
+                                Ok(false) => CommitReconcile::ConfirmedNotLanded,
+                                Err(read_err) => CommitReconcile::Indeterminate(read_err),
+                            }
+                        } else {
+                            CommitReconcile::ConfirmedNotLanded
+                        };
+                        match reconcile {
+                            CommitReconcile::ConfirmedLanded => {
+                                ctx.canonical.set_forkchoice_numbers(safe, finalized);
+                                ctx.canonical.epoch()
+                            }
+                            CommitReconcile::ConfirmedNotLanded => {
+                                return Err(err);
+                            }
+                            CommitReconcile::Indeterminate(read_err) => {
+                                ctx.fcu_state_indeterminate.store(true, Ordering::SeqCst);
+                                commit_indeterminate = true;
+                                return Err(StoreError::Custom(format!(
+                                    "ambiguous forkchoice commit outcome (commit_err={err}, verify_err={read_err})"
+                                )));
+                            }
+                        }
+                    }
+                };
+                // Publish both `latest_block_header` and the versioned canonical snapshot ONLY
+                // AFTER the DB write is confirmed durable so readers can never observe an
+                // unconfirmed provisional head on failed or indeterminate commits.
+                ctx.latest_block_header.update(new_head.clone());
+                ctx.latest_block_header.commit_canonical(new_head);
+                ctx.canonical
+                    .set_committed_head(head_number, head_hash, epoch);
+                drop(commit_gen_guard);
+                // Release `_trie_outcome_guard` immediately after protected canonical publication
+                // and strictly BEFORE locking `persist_tx` or sending `SafeCommit` to the bounded
+                // persistence channel, preventing a lock/channel deadlock with a persist worker
+                // waiting to acquire `commit_outcome_lock.write()`.
+                drop(_trie_outcome_guard);
+                if let Some(stashed_hash) = retire_stashed_accepted {
+                    if let Some(guard) = stash_guard.as_mut() {
+                        guard.0.remove(&stashed_hash);
+                    }
+                    let _ = mutate_block_buffer(&ctx.block_data_buffer, |b| {
+                        let target_flushed = b.flushed_upto().max(head_number);
+                        b.set_flushed_upto(target_flushed);
+                    });
+                    ctx.snap_recovery_latched.store(false, Ordering::SeqCst);
+                }
+                drop(stash_guard);
+                drop(_persist_gate);
+                if retire_stashed_accepted.is_some() {
+                    // Wake flat-KV generation inside the cancellation-safe commit task so
+                    // dropping/cancelling the awaiting Snap future right after publication
+                    // cannot leave flat-KV generation permanently paused.
+                    let _ = ctx
+                        .flatkeyvalue_control_tx
+                        .send(FKVGeneratorControlMessage::Continue);
+                }
+                if bump_engine_fcu_epoch {
+                    ctx.bump_fcu_epoch();
+                }
+                ctx.notify_sync_status_changed();
+
+                // Refresh the canonical safe-commit root now that the canonical tables reflect the
+                // new head. Because the canonical DB transaction above has ALREADY durably
+                // committed, any error here is best-effort maintenance and MUST NOT fail the
+                // forkchoice update.
+                match ctx.compute_safe_commit_root(head_number) {
+                    Ok(Some(root)) => match ctx.set_safe_commit_root(root) {
+                        Ok(true) => {
+                            if let Ok(tx_guard) = ctx.persist_tx.lock()
+                                && let Some(tx) = tx_guard.as_ref()
+                            {
+                                let _ = tx.send(PersistMessage::SafeCommit(root));
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            warn!(
+                                head_number,
+                                error = %err,
+                                "Post-commit safe_commit_root update failed; canonical update already committed"
+                            );
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(err) => {
+                        warn!(
+                            head_number,
+                            error = %err,
+                            "Post-commit compute_safe_commit_root failed; canonical update already committed"
+                        );
+                    }
+                }
+                Ok(())
+            })();
+            // Drop `ctx` (releasing worker channel senders) BEFORE invoking `on_commit_finished`
+            // so a callback owning the last `Store` clone after cancellation cannot deadlock
+            // `ThreadList::drop`, while still keeping `_guard` held until the callback finishes.
+            drop(ctx);
+            if !commit_indeterminate
+                && let Some(cb) = on_commit_finished
+            {
+                cb(commit_result.is_ok());
+            }
+            commit_result
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
+    }
+
+    /// Advances the canonical safe-commit root during an FCU-ahead canonical backfill
+    /// (where blocks at or below `latest_block_number` were just executed to backfill state
+    /// without calling `forkchoice_update`). Bounds in-memory trie layers by `commit_threshold`
+    /// along the already-canonical chain without moving `latest_block_number` backward.
+    pub async fn advance_canonical_backfill_commit_root(
+        &self,
+        _guard: &tokio::sync::OwnedMutexGuard<()>,
+        executed_canonical_head: BlockNumber,
+    ) -> Result<(), StoreError> {
+        if self.fcu_state_indeterminate.load(Ordering::Acquire) {
+            return Err(StoreError::Custom(
+                "canonical forkchoice state is indeterminate after prior ambiguous commit; restart required"
+                    .to_string(),
+            ));
+        }
+        self.trie_commits.check_determinate()?;
+        let Some(root) = self.compute_safe_commit_root(executed_canonical_head)? else {
+            return Ok(());
+        };
+        // Only advance `safe_commit_root` when the computed canonical ancestor actually has
+        // extendable state in the current trie/cache so we never point the commit gate at an
+        // unexecuted block.
+        if !self.can_extend_state_root(root)? {
+            return Ok(());
+        }
+        if self.set_safe_commit_root(root)? {
+            // Publish `safe_commit_pending` BEFORE attempting channel notification so a worker
+            // draining the last queued message before blocking in `recv()` always observes the
+            // flag even if `try_send` returns `Full`.
+            self.safe_commit_pending.store(true, Ordering::SeqCst);
+            if let Ok(tx_guard) = self.persist_tx.lock()
+                && let Some(tx) = tx_guard.as_ref()
+            {
+                let _ = tx.try_send(PersistMessage::SafeCommit(root));
             }
         }
-
         Ok(())
+    }
+
+    /// Quiesces competing canonical safe-commit writes before validating and committing a
+    /// shallow rewind or side-branch reorg FCU (never needed on steady-state forward head
+    /// extension).
+    ///
+    /// Clears `safe_commit_root` to `H256::zero()` (and `safe_commit_pending = false`, causing
+    /// any queued `PersistMessage::SafeCommit` to skip) and drains `wait_for_persistence_idle()`
+    /// so any already-started trie commit finishes BEFORE `can_extend_state_root` runs. The
+    /// returned [`SafeCommitQuiesceGuard`] restores the previous `safe_commit_root` and
+    /// re-enqueues it if the FCU is rejected or cancelled before commit.
+    pub async fn quiesce_safe_commits_for_reorg(
+        &self,
+        _fcu_guard: &tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<SafeCommitQuiesceGuard, StoreError> {
+        let prev_root = {
+            let mut guard = self
+                .safe_commit_root
+                .write()
+                .map_err(|_| StoreError::LockError)?;
+            std::mem::replace(&mut *guard, H256::zero())
+        };
+        self.safe_commit_pending.store(false, Ordering::SeqCst);
+        let guard = SafeCommitQuiesceGuard {
+            safe_commit_root: self.safe_commit_root.clone(),
+            safe_commit_pending: self.safe_commit_pending.clone(),
+            fcu_state_indeterminate: self.fcu_state_indeterminate.clone(),
+            persist_tx: Arc::downgrade(&self.persist_tx),
+            prev_root,
+            disarmed: false,
+        };
+        self.wait_for_persistence_idle().await?;
+        Ok(guard)
     }
 
     /// Updates the canonical chain.
@@ -8340,9 +10543,9 @@ impl Store {
         // other's DB writes, leaving the cache inconsistent with the DB or
         // letting a later caller's write reorder relative to the cache update
         // order (see the TOCTOU discussion around canonical/latest drift).
-        let guard = self.fcu_lock.lock().await;
+        let guard = self.lock_fcu().await;
         self.forkchoice_update_locked(
-            &guard,
+            guard,
             new_canonical_blocks,
             head_number,
             head_hash,
@@ -8500,13 +10703,61 @@ impl Store {
         address: Address,
     ) -> Result<Option<AccountState>, StoreError> {
         self.injected_account_read_failure(address)?;
-        // Zero-allocation direct FlatKeyValue fast path when FKV generation is complete,
-        // no table clear/invalidation overlaps (`fkv_table_gen` seqlock), and no deep-reorg
+        if state_root == EMPTY_TRIE_HASH {
+            return Ok(None);
+        }
+        // Zero-allocation direct FlatKeyValue fast path (acquiring only the shared `trie_cache`
+        // read lock via `gated_snapshot`; seqlock and verified-root checks add no extra locks on
+        // memo hits) when FKV generation is complete, no table clear/invalidation (`fkv_table_gen`)
+        // or trie commit/overlay swap (`trie_commits`) overlaps, `state_root` is proven to reach
+        // the cached `disk_root` (never silently falling through to canonical disk for an orphaned
+        // side-fork below disk — U1), does not pass through `EMPTY_TRIE_HASH`, and no deep-reorg
         // overlay serves `state_root`.
         let fkv_gen_before = self.fkv_table_gen.load(Ordering::SeqCst);
-        if fkv_gen_before.is_multiple_of(2) && self.flat_key_values_complete() {
+        let commit_gen_before = self.trie_commits.generation_seqcst();
+        if fkv_gen_before.is_multiple_of(2)
+            && commit_gen_before.is_multiple_of(2)
+            && self.flat_key_values_complete()
+            && let Some(disk_root) = self.trie_commits.cached_disk_state_root(commit_gen_before)
+        {
+            // O(1) memoized reachability check: MUST run BEFORE `gated_snapshot(state_root)`.
+            // `apply_trie_phase1` publishes the new layer into `trie_cache` (Release) BEFORE
+            // calling `record_verified_flat_root` (Release). Checking `is_verified_flat_root`
+            // (Acquire) BEFORE `gated_snapshot` (Acquire) guarantees that any snapshot paired
+            // with `was_verified == true` is at least as new as the layer install that published
+            // `state_root` (never an older pre-install snapshot that would miss the child's
+            // account update and fall through to canonical disk).
+            let was_verified = self
+                .trie_commits
+                .is_verified_flat_root(commit_gen_before, state_root);
             let cache = self.gated_snapshot(state_root)?;
-            if !cache.overlay_serves(state_root) {
+            #[cfg(test)]
+            {
+                let hook = self
+                    .flat_read_after_snapshot_hook
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            let flat_eligible = if was_verified {
+                true
+            } else {
+                let eligible = (state_root == disk_root && cache.overlay().is_none())
+                    || (!cache.overlay_serves(state_root)
+                        && cache.chain_passes_through(state_root, disk_root)
+                        && ((disk_root != EMPTY_TRIE_HASH && !cache.contains(EMPTY_TRIE_HASH))
+                            || !cache.chain_passes_through(state_root, EMPTY_TRIE_HASH)));
+                if eligible {
+                    self.trie_commits
+                        .record_verified_flat_root(commit_gen_before, state_root);
+                }
+                eligible
+            };
+            if flat_eligible {
                 let hashed_address = hash_address_fixed(&address);
                 let mut key = [0u8; 65];
                 for (i, &b) in hashed_address.as_bytes().iter().enumerate() {
@@ -8522,7 +10773,8 @@ impl Store {
                             .map(Some)
                             .map_err(StoreError::RLPDecode)
                     }
-                }) {
+                }) && self.trie_commits.generation_seqcst() == commit_gen_before
+                {
                     return decoded;
                 }
                 let mut decoded: Result<Option<AccountState>, StoreError> = Ok(None);
@@ -8546,27 +10798,50 @@ impl Store {
                         io_elapsed.unwrap_or_else(|| start.elapsed()),
                     );
                 }
-                // Revalidate `fkv_table_gen` and `flat_key_values_complete` after the live read
-                // so a table clear/invalidation can never turn an existing account into None.
+                // Revalidate `fkv_table_gen`, `flat_key_values_complete`, and `trie_commits`
+                // after the live read so neither a table clear/invalidation nor a concurrent
+                // disk commit or overlay swap can return wrong-branch or missing state.
                 if self.fkv_table_gen.load(Ordering::SeqCst) == fkv_gen_before
                     && self.flat_key_values_complete()
+                    && self.trie_commits.generation_seqcst() == commit_gen_before
                 {
+                    return decoded;
+                }
+            }
+        } else if !commit_gen_before.is_multiple_of(2) {
+            // An ordinary trie commit is in flight: still serve hits directly from the in-memory
+            // diff-layer chain for `state_root` (zero backend I/O, never falling through to disk
+            // on a miss) so canonical account reads overlapping commits keep their layer-hit
+            // fast path without constructing a snapshot-bound trie context.
+            let cache = self.gated_snapshot(state_root)?;
+            if !cache.overlay_serves(state_root) && cache.has_layer(state_root) {
+                let hashed_address = hash_address_fixed(&address);
+                let mut key = [0u8; 65];
+                for (i, &b) in hashed_address.as_bytes().iter().enumerate() {
+                    key[i * 2] = b >> 4;
+                    key[i * 2 + 1] = b & 0x0f;
+                }
+                key[64] = 16;
+                if let Some(decoded) = cache.get_with(state_root, &key, |bytes| {
+                    if bytes.is_empty() {
+                        Ok(None)
+                    } else {
+                        AccountState::decode(bytes)
+                            .map(Some)
+                            .map_err(StoreError::RLPDecode)
+                    }
+                }) {
                     return decoded;
                 }
             }
         }
 
-        // Fallback walks the authoritative state trie with flat-KV leaf shortcuts disabled.
-        let trie_db = TrieWrapper::new(
-            state_root,
-            self.gated_snapshot(state_root)?,
-            Box::new(BackendTrieDB::new_for_accounts(
-                self.backend.clone(),
-                Vec::new(),
-            )?),
-            None,
-        );
-        let state_trie = Trie::open(Box::new(trie_db), state_root);
+        // Snapshot-bound fallback: verifies `state_root` reaches `disk_root` or an active
+        // deep-reorg overlay (returning `StoreError::StateUnavailable` for unreachable/orphaned
+        // roots instead of reading canonical disk state), and populates `cached_disk_root` on
+        // the first read so subsequent canonical calls hit the direct FlatKeyValue fast path above.
+        let ctx = self.open_trie_read_context(state_root)?;
+        let state_trie = ctx.open_state_trie()?;
         self.get_account_state_from_trie(&state_trie, address)
     }
 
@@ -10678,23 +12953,12 @@ impl Store {
             .clone())
     }
 
-    /// Obtain a state trie from the given state root
-    /// Doesn't check if the state root is valid
-    /// Used for internal store operations
+    /// Obtain a snapshot-bound state trie from the given state root.
+    /// Rejects unreachable / orphaned roots (e.g., side forks below the disk layer) with
+    /// [`StoreError::StateUnavailable`] instead of silently falling through to canonical disk
+    /// state.
     pub fn open_state_trie(&self, state_root: H256) -> Result<Trie, StoreError> {
-        if let Ok(ctx) = self.open_trie_read_context(state_root) {
-            return ctx.open_state_trie();
-        }
-        let trie_db = TrieWrapper::new(
-            state_root,
-            self.gated_snapshot(state_root)?,
-            Box::new(
-                BackendTrieDB::new_for_accounts(self.backend.clone(), Vec::new())?
-                    .with_trie_commits(self.trie_commits.clone()),
-            ),
-            None,
-        );
-        Ok(Trie::open(Box::new(trie_db), state_root))
+        self.open_trie_read_context(state_root)?.open_state_trie()
     }
 
     /// Obtain a state trie from the given state root
@@ -10710,49 +12974,23 @@ impl Store {
         ))
     }
 
-    /// Obtain a state trie locked for reads from the given state root
-    /// Doesn't check if the state root is valid
-    /// Used for internal store operations
+    /// Obtain a snapshot-bound state trie locked for reads from the given state root.
+    /// Rejects unreachable / orphaned roots with [`StoreError::StateUnavailable`].
     pub fn open_locked_state_trie(&self, state_root: H256) -> Result<Trie, StoreError> {
-        if let Ok(ctx) = self.open_trie_read_context(state_root) {
-            return ctx.open_state_trie();
-        }
-        let trie_db = TrieWrapper::new(
-            state_root,
-            self.gated_snapshot(state_root)?,
-            Box::new(state_trie_locked_backend(
-                self.backend.as_ref(),
-                Vec::new(),
-            )?),
-            None,
-        );
-        Ok(Trie::open(Box::new(trie_db), state_root))
+        self.open_trie_read_context(state_root)?.open_state_trie()
     }
 
-    /// Obtain a storage trie from the given address and storage_root.
-    /// Doesn't check if the account is stored. Uses a snapshot-bound [`TrieReadContext`] when
-    /// `state_root` is reachable (binding flat-KV trust cleanly to the snapshot under
-    /// `fkv_table_gen`), or falls back to trie-only (`Vec::new()` frontier) so a live unpinned
-    /// handle can NEVER read a flat table across a clear/invalidation.
+    /// Obtain a snapshot-bound storage trie from the given address and storage_root.
+    /// Rejects unreachable / orphaned roots with [`StoreError::StateUnavailable`] so reads
+    /// never fall through to canonical disk state or cross a flat-table clear.
     pub fn open_storage_trie(
         &self,
         account_hash: H256,
         state_root: H256,
         storage_root: H256,
     ) -> Result<Trie, StoreError> {
-        if let Ok(ctx) = self.open_trie_read_context(state_root) {
-            return ctx.open_storage_trie(account_hash, storage_root);
-        }
-        let trie_db = TrieWrapper::new(
-            state_root,
-            self.gated_snapshot(state_root)?,
-            Box::new(BackendTrieDB::new_for_storages(
-                self.backend.clone(),
-                Vec::new(),
-            )?),
-            Some(account_hash),
-        );
-        Ok(Trie::open(Box::new(trie_db), storage_root))
+        self.open_trie_read_context(state_root)?
+            .open_storage_trie(account_hash, storage_root)
     }
 
     /// Lock-free commit generation counter for trie-layer disk flushes: even when no commit is
@@ -10869,7 +13107,8 @@ impl Store {
     }
 
     /// Pins the iterator and proof reads for a Snap range request to the same snapshot.
-    /// Unreachable roots are examined through the trie with flat-KV shortcuts disabled.
+    /// Unreachable/pruned side-fork roots are rejected with `StoreError::StateUnavailable`
+    /// so path-based account/storage trie lookups can never silently serve canonical disk state.
     pub fn open_snap_range_read_context(
         &self,
         state_root: H256,
@@ -10877,7 +13116,7 @@ impl Store {
         self.open_trie_read_context_inner(
             state_root,
             ReadViewMode::NoCache,
-            UnreachableState::TrieOnly,
+            UnreachableState::Reject,
         )
     }
 
@@ -10887,6 +13126,7 @@ impl Store {
         view_mode: ReadViewMode,
         unreachable: UnreachableState,
     ) -> Result<TrieReadContext, StoreError> {
+        self.trie_commits.check_determinate()?;
         if state_root == EMPTY_TRIE_HASH {
             let FlatReadView {
                 last_written,
@@ -10924,7 +13164,6 @@ impl Store {
         // For an uncached overlay pivot (`!reaches_disk_root && !trie_cache.contains(state_root)`),
         // verify that the overlay actually reconstructs `state_root` (matching
         // `has_state_root` and `pin_state`).
-        let mut trie_only = false;
         if !reaches_disk_root && !trie_cache.contains(state_root) {
             let check_trie = self.open_state_trie_shared(
                 state_root,
@@ -10933,19 +13172,17 @@ impl Store {
                 Vec::new(),
             )?;
             if !trie_holds_root(&check_trie, state_root)? {
-                if unreachable != UnreachableState::TrieOnly {
-                    return Err(StoreError::Custom(format!(
-                        "cannot read state {state_root:#x}: overlay does not reconstruct root"
-                    )));
-                }
-                trie_only = true;
+                return Err(StoreError::state_unavailable(
+                    state_root,
+                    "overlay does not reconstruct root",
+                ));
             }
         }
         // Even when `disk_root == EMPTY_TRIE_HASH`, a descendant whose layer chain passes through
         // `EMPTY_TRIE_HASH` must disable flat-KV and live-read cache reuse so stale flat-KV rows
         // from a previously-emptied disk state never leak into recreated accounts.
         let (last_written, storage_flat_trusted, live_reads_safe) =
-            if trie_only || trie_cache.chain_passes_through(state_root, EMPTY_TRIE_HASH) {
+            if trie_cache.chain_passes_through(state_root, EMPTY_TRIE_HASH) {
                 (Vec::new(), false, false)
             } else {
                 (
@@ -10954,8 +13191,7 @@ impl Store {
                     reaches_disk_root && trie_cache.overlay().is_none(),
                 )
             };
-        let state_root_pinned =
-            reaches_disk_root || (trie_cache.overlay_serves(state_root) && !trie_only);
+        let state_root_pinned = reaches_disk_root || trie_cache.overlay_serves(state_root);
         let pinned_root = trie_cache.pin_root(state_root);
         Ok(TrieReadContext {
             store: self.clone(),
@@ -10982,8 +13218,17 @@ impl Store {
         cache: Arc<TrieLayerCache>,
         last_written: Vec<u8>,
     ) -> Result<Trie, StoreError> {
-        let pinned_root = cache.pin_root(state_root);
-        self.open_state_trie_pinned(state_root, read_view, pinned_root, last_written)
+        let trie_db = TrieWrapper::new(
+            state_root,
+            cache,
+            Box::new(BackendTrieDB::new_for_accounts_with_view(
+                self.backend.clone(),
+                read_view,
+                last_written,
+            )?),
+            None,
+        );
+        Ok(Trie::open(Box::new(trie_db), state_root))
     }
 
     fn open_state_trie_pinned(
@@ -11062,30 +13307,20 @@ impl Store {
         ))
     }
 
-    /// Obtain a read-locked storage trie from the given address and storage_root.
-    /// Doesn't check if the account is stored
+    /// Obtain a snapshot-bound read-locked storage trie from the given address and storage_root.
+    /// Rejects unreachable / orphaned roots with [`StoreError::StateUnavailable`].
     pub fn open_locked_storage_trie(
         &self,
         account_hash: H256,
         state_root: H256,
         storage_root: H256,
     ) -> Result<Trie, StoreError> {
-        if let Ok(ctx) = self.open_trie_read_context(state_root) {
-            return ctx.open_storage_trie(account_hash, storage_root);
-        }
-        let trie_db = TrieWrapper::new(
-            state_root,
-            self.gated_snapshot(state_root)?,
-            Box::new(state_trie_locked_backend(
-                self.backend.as_ref(),
-                Vec::new(),
-            )?),
-            Some(account_hash),
-        );
-        Ok(Trie::open(Box::new(trie_db), storage_root))
+        self.open_trie_read_context(state_root)?
+            .open_storage_trie(account_hash, storage_root)
     }
 
     pub fn has_state_root(&self, state_root: H256) -> Result<bool, StoreError> {
+        self.trie_commits.check_determinate()?;
         // Empty state trie is always readable in isolation.
         if state_root == EMPTY_TRIE_HASH {
             return Ok(true);
@@ -11102,6 +13337,7 @@ impl Store {
     /// empty state is always readable in isolation, executing a fork child against it without a
     /// reorg overlay would install an unreachable layer that cannot be extended or flushed.
     pub fn can_extend_state_root(&self, state_root: H256) -> Result<bool, StoreError> {
+        self.trie_commits.check_determinate()?;
         // Snapshot-free fast path: when no commit is in progress (even generation) and
         // `disk_state_root` is cached, verify reachability & presence purely under
         // `trie_cache.read()` and re-check `trie_commits.generation()` (0 RocksDB snapshots,
@@ -11243,15 +13479,17 @@ impl Store {
         &self,
         block_number: BlockNumber,
     ) -> Result<Option<BlockHash>, StoreError> {
-        let mut decoded: Option<Result<BlockHash, StoreError>> = None;
-        self.backend.get_pinned_no_cache_with(
-            CANONICAL_BLOCK_HASHES,
-            block_number.to_le_bytes().as_slice(),
-            &mut |bytes| {
-                decoded = Some(H256::decode(bytes).map_err(StoreError::from));
-            },
-        )?;
-        decoded.transpose()
+        read_canonical_under_fcu_gen(&self.fcu_state_indeterminate, &self.fcu_commit_gen, || {
+            let mut decoded: Option<Result<BlockHash, StoreError>> = None;
+            self.backend.get_pinned_no_cache_with(
+                CANONICAL_BLOCK_HASHES,
+                block_number.to_le_bytes().as_slice(),
+                &mut |bytes| {
+                    decoded = Some(H256::decode(bytes).map_err(StoreError::from));
+                },
+            )?;
+            decoded.transpose()
+        })
     }
 
     /// Like [`Self::unshared_state_view`], but requires `state_root` to be extendable on the
@@ -11323,6 +13561,7 @@ impl Store {
         state_root: H256,
         or_unshared: bool,
     ) -> Result<Option<StateView>, StoreError> {
+        self.trie_commits.check_determinate()?;
         let head = &self.latest_block_header;
         if let Some(pinned) = head.pinned_state(state_root)
             && self.pinned_storage_flat_reads_valid(&pinned)
@@ -11664,7 +13903,15 @@ impl Store {
             if !already_validated {
                 tx.put(MISC_VALUES, &stashed_accepted_key(block_hash), &[1])?;
             }
-            tx.commit()?;
+            if let Err(err) = tx.commit() {
+                if !already_validated {
+                    // Ambiguous commit error may have landed on disk (`BODIES` + durable marker);
+                    // force subsequent cache misses to verify the durable marker in `MISC_VALUES`
+                    // so an unexecuted stashed block can never bypass stash protection.
+                    guard.2 = true;
+                }
+                return Err(err);
+            }
             if !already_validated {
                 let (set, order, overflowed) = &mut *guard;
                 if set.insert(block_hash) {
@@ -11689,33 +13936,45 @@ impl Store {
         .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
     }
 
-    /// Returns `true` iff `block_hash` was stashed as `ACCEPTED` and has not since been executed.
-    pub fn is_block_stashed_accepted(&self, block_hash: BlockHash) -> bool {
+    /// Fallible check returning `Ok(true)` iff `block_hash` was stashed as `ACCEPTED` and has not
+    /// since been executed. Propagates storage errors instead of failing open so DB read failures
+    /// can never cause an unexecuted stashed block to be canonicalized.
+    pub fn try_is_block_stashed_accepted(&self, block_hash: BlockHash) -> Result<bool, StoreError> {
         let (in_mem, overflowed) = match self.stashed_accepted_blocks.read() {
             Ok(guard) => (guard.0.contains(&block_hash), guard.2),
-            Err(_) => (false, true),
+            Err(_) => return Err(StoreError::LockError),
         };
         if in_mem {
-            return true;
+            return Ok(true);
         }
         if !overflowed {
-            return false;
+            return Ok(false);
         }
-        if self.is_canonical_sync(block_hash).unwrap_or(false)
+        if self.is_canonical_sync(block_hash)?
             || self
                 .trie_cache
                 .read()
-                .is_ok_and(|t| t.has_validated_block(block_hash))
+                .map_err(|_| StoreError::LockError)?
+                .has_validated_block(block_hash)
         {
-            return false;
+            return Ok(false);
         }
-        self.backend
-            .begin_read()
-            .and_then(|tx| tx.get(MISC_VALUES, &stashed_accepted_key(block_hash)))
-            .is_ok_and(|v| v.is_some())
+        Ok(self
+            .backend
+            .begin_read()?
+            .get(MISC_VALUES, &stashed_accepted_key(block_hash))?
+            .is_some())
     }
 
-    /// Async variant of [`Self::is_block_stashed_accepted`] for Auth-RPC Tokio workers: uses a
+    /// Returns `true` iff `block_hash` was stashed as `ACCEPTED` and has not since been executed.
+    /// Fails closed (`true`) on storage or lock errors; consensus callers that can return
+    /// `Result` should prefer [`Self::try_is_block_stashed_accepted`].
+    pub fn is_block_stashed_accepted(&self, block_hash: BlockHash) -> bool {
+        self.try_is_block_stashed_accepted(block_hash)
+            .unwrap_or(true)
+    }
+
+    /// Async variant of [`Self::try_is_block_stashed_accepted`] for Auth-RPC Tokio workers: uses a
     /// non-blocking `try_read()` fast path when uncontended and not overflowed, offloading lock
     /// waits (during a concurrent `stash_accepted_block` commit) or overflow disk lookups to
     /// `spawn_blocking` so Tokio workers never block.
@@ -11732,9 +13991,9 @@ impl Store {
             }
         }
         let store = self.clone();
-        tokio::task::spawn_blocking(move || store.is_block_stashed_accepted(block_hash))
+        tokio::task::spawn_blocking(move || store.try_is_block_stashed_accepted(block_hash))
             .await
-            .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))
+            .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
     }
 
     /// Returns `true` iff `(block_number, block_hash, state_root)` has been validated (either
@@ -11895,25 +14154,112 @@ impl Store {
         to_block: BlockNumber,
         expected_hash: impl Fn(BlockNumber) -> Option<H256>,
     ) -> Result<(), InstallOverlayError> {
-        // Wait for the persist worker to be idle BEFORE reading STATE_HISTORY so any
-        // queued commit (and its journal entries) has already landed on disk (see
+        // Pre-evaluate caller callback BEFORE acquiring `persist_gate` so an arbitrary
+        // callback can never wait on the persist worker or re-enter `persist_gate`.
+        let mut expected_hashes = HashMap::new();
+        if to_block <= from_block {
+            for n in to_block..=from_block {
+                if let Some(hash) = expected_hash(n) {
+                    expected_hashes.insert(n, hash);
+                }
+            }
+        }
+        self.install_overlay_for_reorg_inner(from_block, to_block, &expected_hashes, false)
+    }
+
+    /// Like [`Self::install_overlay_for_reorg`], but additionally re-verifies under
+    /// `persist_gate` that `STATE_HISTORY`'s highest journaled block is still `from_block`,
+    /// preventing a stale journal edge (advanced by a late commit before the gate was
+    /// acquired) from constructing a partial overlay over a newer disk root.
+    pub fn install_overlay_for_reorg_at_current_edge(
+        &self,
+        from_block: BlockNumber,
+        to_block: BlockNumber,
+        expected_hashes: &HashMap<BlockNumber, H256>,
+    ) -> Result<(), InstallOverlayError> {
+        self.install_overlay_for_reorg_inner(from_block, to_block, expected_hashes, true)
+    }
+
+    fn install_overlay_for_reorg_inner(
+        &self,
+        from_block: BlockNumber,
+        to_block: BlockNumber,
+        expected_hashes: &HashMap<BlockNumber, H256>,
+        require_current_edge: bool,
+    ) -> Result<(), InstallOverlayError> {
+        // Wait for the persist worker to drain any already-queued commits BEFORE reading
+        // STATE_HISTORY so their journal entries have landed on disk (see
         // [`Self::rendezvous_persist_worker`]).
         self.rendezvous_persist_worker("install_overlay_for_reorg")?;
+
+        #[cfg(test)]
+        if let Some(hook) = self
+            .after_rendezvous_hook
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            hook();
+        }
+
+        // Hold `persist_gate` across the journal read and `trie_cache` swap so the persist
+        // worker cannot start a `Block` or `Commit` RCU snapshot between our rendezvous and
+        // our swap and later clobber the newly installed overlay (U2/U4), nor mutate disk /
+        // STATE_HISTORY while the overlay is being constructed.
+        let _persist_guard = {
+            #[cfg(test)]
+            match self.persist_gate.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if let Some(hook) = self
+                        .persist_gate_contended_hook
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                    {
+                        hook();
+                    }
+                    self.persist_gate
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                }
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            }
+            #[cfg(not(test))]
+            self.persist_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+
+        if require_current_edge {
+            let current_edge = self.highest_state_history_block_number()?;
+            if current_edge != Some(from_block) {
+                return Err(InstallOverlayError::Store(StoreError::state_unavailable(
+                    H256::zero(),
+                    format!(
+                        "overlay construction aborted: STATE_HISTORY edge moved from {from_block} to {current_edge:?}"
+                    ),
+                )));
+            }
+        }
 
         // Build the overlay before mutating the cache so any failure leaves the existing
         // layer cache intact. A failed read stays a storage error: only a journal that
         // does not lead to the pivot makes its state unreachable.
-        let overlay =
-            Overlay::from_journal(self.backend.as_ref(), from_block, to_block, expected_hash)
-                .map_err(|e| match e {
-                    OverlayError::Store(e) => InstallOverlayError::Store(e),
-                    // An entry this node wrote that no longer decodes is local corruption,
-                    // not missing data: a storage error, not an unreachable state.
-                    OverlayError::Decode(e) => InstallOverlayError::Store(StoreError::Custom(
-                        format!("state journal entry does not decode: {e}"),
-                    )),
-                    unreachable => InstallOverlayError::Unreachable(unreachable),
-                })?;
+        let overlay = Overlay::from_journal(self.backend.as_ref(), from_block, to_block, |n| {
+            expected_hashes.get(&n).copied()
+        })
+        .map_err(|e| match e {
+            OverlayError::Store(e) => InstallOverlayError::Store(e),
+            // An entry this node wrote that no longer decodes is local corruption,
+            // not missing data: a storage error, not an unreachable state.
+            OverlayError::Decode(e) => InstallOverlayError::Store(StoreError::Custom(format!(
+                "state journal entry does not decode: {e}"
+            ))),
+            unreachable => InstallOverlayError::Unreachable(unreachable),
+        })?;
 
         let threshold = {
             let current = self.trie_cache.read().map_err(|_| StoreError::LockError)?;
@@ -11925,9 +14271,6 @@ impl Store {
             TrieLayerCache::new_with_safe_commit(threshold, self.safe_commit_root.clone());
         fresh.set_overlay(Arc::new(overlay));
 
-        // Rendezvous a second time after scanning STATE_HISTORY so any block enqueued during
-        // the journal scan drains before swapping `trie_cache`.
-        self.rendezvous_persist_worker("install_overlay_for_reorg")?;
         #[cfg(test)]
         self.overlay_swap_hook.run();
 
@@ -11945,6 +14288,12 @@ impl Store {
     /// the state to re-execute from.
     pub fn recover_interrupted_deep_reorg(&self) -> Result<Option<DeepReorgMarker>, StoreError> {
         let read = self.backend.begin_read()?;
+        if read
+            .get(MISC_VALUES, SNAP_RECOVERY_IN_PROGRESS_KEY)?
+            .is_some()
+        {
+            return Ok(None);
+        }
         let Some(marker) = DeepReorgMarker::read(read.as_ref())? else {
             return Ok(None);
         };
@@ -12020,6 +14369,10 @@ impl Store {
     /// reconciliation path after the first new-chain commit folds
     /// the overlay into disk. Idempotent.
     pub fn clear_reorg_overlay(&self) -> Result<(), StoreError> {
+        let _persist_guard = self
+            .persist_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
         let mut updated = (**guard).clone();
         updated.clear_overlay();
@@ -12034,14 +14387,16 @@ impl Store {
     /// untouched (still at the OLD chain's `D`), so subsequent FCU evaluations
     /// start from a clean foundation.
     pub fn abort_reorg(&self) -> Result<(), StoreError> {
-        // Rendezvous with the persist worker before swapping, exactly like
-        // `install_overlay_for_reorg`: the live-path ack fires BEFORE
-        // `apply_trie_phase1` installs the layer, so the worker can still be
-        // mid-flight with a pre-abort RCU snapshot. Without the rendezvous its
-        // write-back could install a side-chain layer into the fresh cache with
-        // no overlay underneath — reads at that root would then cascade into
-        // old-chain disk state.
-        self.rendezvous_persist_worker("abort_reorg")?;
+        // Rendezvous with the persist worker and acquire `persist_gate` before swapping,
+        // matching `install_overlay_for_reorg`, so no mid-flight RCU snapshot from a
+        // concurrent `Block` or `Commit` message can write back into the reset cache.
+        // Always perform the cache reset even if the worker reports a deferred flush error
+        // so a failed deep reorg can never leave a half-installed overlay active.
+        let drain_result = self.rendezvous_persist_worker("abort_reorg");
+        let _persist_guard = self
+            .persist_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
         let threshold = guard.commit_threshold();
         *guard = Arc::new(TrieLayerCache::new_with_safe_commit(
@@ -12049,7 +14404,8 @@ impl Store {
             self.safe_commit_root.clone(),
         ));
         self.trie_commits.bump_epoch();
-        Ok(())
+        self.latest_block_header.forget_state_root_on_disk();
+        drain_result
     }
 
     /// Takes a block hash and returns an iterator to its ancestors. Block headers are returned
@@ -12285,9 +14641,10 @@ impl Store {
     ) -> Result<FlatReadView, StoreError> {
         match self.try_bind_flat_reads_inner(state_root, unreachable, view_mode, None)? {
             BindFlatReadsOutcome::Ready(view) => Ok(view),
-            _ => Err(StoreError::Custom(format!(
-                "cannot read state {state_root:#x}: its layers do not lead to the disk root"
-            ))),
+            _ => Err(StoreError::state_unavailable(
+                state_root,
+                "its layers do not lead to the disk root",
+            )),
         }
     }
 
@@ -12320,6 +14677,7 @@ impl Store {
         view_mode: ReadViewMode,
         should_stop: Option<&dyn Fn() -> bool>,
     ) -> Result<BindFlatReadsOutcome, StoreError> {
+        self.trie_commits.check_determinate()?;
         let non_blocking = should_stop.is_some();
         if non_blocking {
             match self.pending_trie_roots.try_is_pending(state_root) {
@@ -12332,6 +14690,7 @@ impl Store {
         }
         let mut attempts = 0u32;
         loop {
+            self.trie_commits.check_determinate()?;
             if should_stop.is_some_and(|f| f()) {
                 return Ok(BindFlatReadsOutcome::Cancelled);
             }
@@ -12480,19 +14839,17 @@ impl Store {
             if !(reaches_disk_root || reaches_overlay) {
                 match unreachable {
                     UnreachableState::Reject => {
-                        return Err(StoreError::Custom(format!(
-                            "cannot read state {state_root:#x}: the disk holds state {disk_root:#x}, \
-                             which its layers do not lead to"
-                        )));
+                        return Err(StoreError::state_unavailable(
+                            state_root,
+                            format!(
+                                "the disk holds state {disk_root:#x}, which its layers do not lead to"
+                            ),
+                        ));
                     }
                     UnreachableState::Skip => return Ok(BindFlatReadsOutcome::Unavailable),
-                    UnreachableState::TrieOnly => {
-                        last_written.clear();
-                        fkv_complete = false;
-                        storage_flat_trusted = false;
-                    }
                 }
             }
+            self.trie_commits.check_determinate()?;
             #[cfg(test)]
             flat_read_view_bound();
             return Ok(BindFlatReadsOutcome::Ready(FlatReadView {
@@ -12618,6 +14975,7 @@ impl Store {
             self.backend.as_ref(),
             &self.block_data_buffer,
             &self.recent_headers,
+            &self.recent_body_hashes,
         )
     }
 
@@ -12770,7 +15128,27 @@ impl Store {
         let mut head = start;
         let latest_block_header = loop {
             match self.load_block_header(head)? {
-                Some(header) => break header,
+                Some(header) => {
+                    // On deferred-persistence DBs (`marker.is_some()`), a Snap-persisted header
+                    // can exist on disk while its replacement body was still buffered and lost on
+                    // crash; require durable body presence above genesis so startup state
+                    // regeneration never selects a header-only unreplayable head.
+                    if marker.is_some() && head > 0 {
+                        let hash_key = header.hash().encode_to_vec();
+                        let has_body =
+                            self.backend
+                                .get_pinned_with(BODIES, &hash_key, &mut |_| {})?;
+                        if !has_body {
+                            warn!(
+                                "durable head {head}: canonical header has no on-disk body \
+                                 (reorg inside flush window); rewinding"
+                            );
+                            head -= 1;
+                            continue;
+                        }
+                    }
+                    break header;
+                }
                 // Legacy/fresh DB: everything is supposed to be durable, so a
                 // missing header is real corruption — surface it, don't rewind.
                 None if marker.is_none() => return Err(StoreError::MissingLatestBlockNumber),
@@ -12795,12 +15173,49 @@ impl Store {
         let reanchor = head != latest;
         let rewrite_marker = marker != Some(head);
         if reanchor || rewrite_marker {
+            let mut clamped_safe: Option<BlockNumber> = None;
+            let mut clamped_finalized: Option<BlockNumber> = None;
             let mut tx = self.backend.begin_write()?;
             if reanchor {
                 // Re-anchor the persisted head so `get_latest_block_number` and
-                // every downstream consumer agree with the clamped head.
+                // every downstream consumer agree with the clamped head, and
+                // atomically truncate stale canonical mappings and clamp safe/finalized
+                // metadata above the recovered durable head.
                 let latest_key = chain_data_key(ChainDataIndex::LatestBlockNumber);
                 tx.put(CHAIN_DATA, &latest_key, &head.to_le_bytes())?;
+                for stale_num in (head + 1)..=latest {
+                    tx.delete(CANONICAL_BLOCK_HASHES, stale_num.to_le_bytes().as_slice())?;
+                }
+                let read = self.backend.begin_read()?;
+                if let Some(prev_safe) = read
+                    .get(CHAIN_DATA, &chain_data_key(ChainDataIndex::SafeBlockNumber))?
+                    .map(decode_block_number)
+                    .transpose()?
+                    && prev_safe > head
+                {
+                    tx.put(
+                        CHAIN_DATA,
+                        &chain_data_key(ChainDataIndex::SafeBlockNumber),
+                        &head.to_le_bytes(),
+                    )?;
+                    clamped_safe = Some(head);
+                }
+                if let Some(prev_finalized) = read
+                    .get(
+                        CHAIN_DATA,
+                        &chain_data_key(ChainDataIndex::FinalizedBlockNumber),
+                    )?
+                    .map(decode_block_number)
+                    .transpose()?
+                    && prev_finalized > head
+                {
+                    tx.put(
+                        CHAIN_DATA,
+                        &chain_data_key(ChainDataIndex::FinalizedBlockNumber),
+                        &head.to_le_bytes(),
+                    )?;
+                    clamped_finalized = Some(head);
+                }
             }
             if rewrite_marker {
                 write_flushed_upto(tx.as_mut(), head)?;
@@ -12809,12 +15224,21 @@ impl Store {
             let detail = || format!("reanchor={reanchor} prev_latest={latest}");
             crash_point!(AnchorBeforeWrite, Some(head), detail);
             let committed = tx.commit();
-            // The stored latest number may have moved: the committed head kept in memory is
-            // no longer known to be it.
-            self.canonical.invalidate(std::iter::empty());
+            // The stored latest number and truncated suffix may have moved: drop cached
+            // canonical entries in `(head + 1)..=latest` and sync any clamped pointers.
+            self.canonical.invalidate((head + 1)..=latest);
             committed?;
+            self.canonical
+                .set_forkchoice_numbers(clamped_safe, clamped_finalized);
             crash_point!(AnchorAfterWrite, Some(head), detail);
         }
+        // Always synchronize the in-memory buffer watermark with the durable resolved head (even
+        // when `anchor_to_durable_head` seeded a legacy DB's marker) so a subsequent deferred
+        // flush at a lower height can never regress `flushed_upto` below the durable baseline.
+        mutate_block_buffer(&self.block_data_buffer, |b| {
+            let target = b.flushed_upto().max(head);
+            b.set_flushed_upto(target);
+        })?;
         Ok(())
     }
 }
@@ -12867,19 +15291,164 @@ fn mutate_block_buffer(
     Ok(())
 }
 
-fn take_last_flush_error(slot: &Mutex<Option<StoreError>>) -> Result<(), StoreError> {
-    let mut guard = slot.lock().map_err(|_| StoreError::LockError)?;
+#[derive(Debug)]
+struct DeferredFlushError {
+    slot: Mutex<Option<StoreError>>,
+    epoch: AtomicU64,
+}
+
+impl DeferredFlushError {
+    fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
+            epoch: AtomicU64::new(0),
+        }
+    }
+}
+
+fn take_last_flush_error(deferred: &DeferredFlushError) -> Result<(), StoreError> {
+    let mut guard = deferred.slot.lock().map_err(|_| StoreError::LockError)?;
     match guard.take() {
         Some(err) => Err(err),
         None => Ok(()),
     }
 }
 
-fn record_flush_error(slot: &Mutex<Option<StoreError>>, err: StoreError) {
-    if let Ok(mut guard) = slot.lock()
+fn record_flush_error(deferred: &DeferredFlushError, err: StoreError) {
+    deferred.epoch.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut guard) = deferred.slot.lock()
         && guard.is_none()
     {
         *guard = Some(err);
+    }
+}
+
+/// RAII guard marking `fcu_commit_gen` odd across `txn.commit()`, ambiguous-commit snapshot
+/// reconciliation, and canonical cache publication so concurrent DB canonical readers never
+/// return an unconfirmed mapping before indeterminate-state latching finishes.
+struct FcuCommitGenGuard<'a>(&'a AtomicU64);
+
+impl<'a> FcuCommitGenGuard<'a> {
+    #[inline]
+    fn enter(commit_gen: &'a AtomicU64) -> Self {
+        commit_gen.fetch_add(1, Ordering::SeqCst);
+        Self(commit_gen)
+    }
+}
+
+impl Drop for FcuCommitGenGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Test-only hook fired inside `read_canonical_under_fcu_gen` immediately after sampling an
+    /// even `fcu_commit_gen` and before invoking `read_fn`, allowing deterministic interleaving
+    /// tests of ambiguous FCU commits vs concurrent canonical DB reads.
+    static CANONICAL_READ_AFTER_GEN_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+    /// Test-only hook fired inside `read_canonical_under_fcu_gen` immediately after `read_fn()`
+    /// returns and before validating `fcu_state_indeterminate` / `fcu_commit_gen`.
+    static CANONICAL_READ_AFTER_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) fn set_canonical_read_after_gen_hook(hook: Option<Box<dyn FnMut()>>) {
+    CANONICAL_READ_AFTER_GEN_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+pub(crate) fn set_canonical_read_after_read_hook(hook: Option<Box<dyn FnMut()>>) {
+    CANONICAL_READ_AFTER_READ_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+/// Runs a canonical database read under the `fcu_commit_gen` seqlock: retries if an FCU commit or
+/// ambiguous-commit reconciliation overlaps, and fails closed if `fcu_state_indeterminate` is set.
+fn read_canonical_under_fcu_gen<T>(
+    fcu_state_indeterminate: &std::sync::atomic::AtomicBool,
+    fcu_commit_gen: &AtomicU64,
+    mut read_fn: impl FnMut() -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    loop {
+        if fcu_state_indeterminate.load(Ordering::Acquire) {
+            return Err(StoreError::Custom(
+                "canonical forkchoice state is indeterminate after prior ambiguous commit; restart required"
+                    .to_string(),
+            ));
+        }
+        let gen_before = fcu_commit_gen.load(Ordering::SeqCst);
+        if !gen_before.is_multiple_of(2) {
+            std::thread::yield_now();
+            continue;
+        }
+        #[cfg(test)]
+        CANONICAL_READ_AFTER_GEN_HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+        let value = read_fn()?;
+        #[cfg(test)]
+        CANONICAL_READ_AFTER_READ_HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+        if fcu_state_indeterminate.load(Ordering::Acquire) {
+            return Err(StoreError::Custom(
+                "canonical forkchoice state is indeterminate after prior ambiguous commit; restart required"
+                    .to_string(),
+            ));
+        }
+        if fcu_commit_gen.load(Ordering::SeqCst) == gen_before {
+            return Ok(value);
+        }
+    }
+}
+
+/// RAII guard returned by [`Store::quiesce_safe_commits_for_reorg`]. Restores the previous
+/// `safe_commit_root` (and re-enqueues its `SafeCommit` persistence request) if the shallow
+/// rewind/reorg FCU aborts, fails, or is cancelled before committing.
+pub struct SafeCommitQuiesceGuard {
+    safe_commit_root: Arc<RwLock<H256>>,
+    safe_commit_pending: Arc<std::sync::atomic::AtomicBool>,
+    fcu_state_indeterminate: Arc<std::sync::atomic::AtomicBool>,
+    persist_tx: std::sync::Weak<Mutex<Option<SyncSender<PersistMessage>>>>,
+    prev_root: H256,
+    disarmed: bool,
+}
+
+impl SafeCommitQuiesceGuard {
+    /// Prevents `Drop` from restoring `prev_root` once the FCU commit succeeded.
+    pub fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for SafeCommitQuiesceGuard {
+    fn drop(&mut self) {
+        if self.disarmed || self.fcu_state_indeterminate.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut guard) = self.safe_commit_root.write()
+            && guard.is_zero()
+        {
+            *guard = self.prev_root;
+            drop(guard);
+            if !self.prev_root.is_zero() {
+                self.safe_commit_pending.store(true, Ordering::SeqCst);
+                if let Some(persist_tx) = self.persist_tx.upgrade()
+                    && let Ok(tx_guard) = persist_tx.lock()
+                    && let Some(tx) = tx_guard.as_ref()
+                {
+                    let _ = tx.try_send(PersistMessage::SafeCommit(self.prev_root));
+                }
+            }
+        }
     }
 }
 
@@ -12894,6 +15463,12 @@ struct BlockPersist {
     blocks: Vec<(Arc<Block>, Vec<Receipt>)>,
     codes: Vec<(H256, Code)>,
     blocks_already_staged: bool,
+    /// Entries staged inline into `block_data_buffer` when `blocks_already_staged == true`,
+    /// rolled back if this job is discarded due to Snap recovery invalidation.
+    staged_entries: Vec<(BlockHash, Vec<H256>)>,
+    /// `Store::snap_persist_gen` captured before staging; jobs from older generations are
+    /// discarded under `persist_gate` even after `snap_recovery_latched` is cleared.
+    persist_gen: u64,
     parent_state_root: H256,
     child_state_root: H256,
     account_updates: TrieNodesUpdate,
@@ -12932,6 +15507,10 @@ enum PersistMessage {
     /// execute-all-then-one-forkchoice flow (e.g. block import) would accumulate every
     /// layer and never persist anything to disk.
     Commit(H256),
+    /// Like [`Self::Commit`], revalidating under `persist_gate` that the root still matches the
+    /// current canonical `safe_commit_root` so delayed backfill/FCU commits cannot persist a
+    /// superseded root after a competing fork-choice update.
+    SafeCommit(H256),
     Ping(std::sync::mpsc::SyncSender<Result<(), StoreError>>),
     /// Graceful-shutdown handshake. Handled only after every earlier `Block`
     /// (FIFO), so it both drains in-flight work and force-flushes the block-data
@@ -12986,6 +15565,7 @@ fn flush_block_data(
     backend: &dyn StorageBackend,
     buffer: &Arc<RwLock<BlockDataBuffer>>,
     recent_headers: &RecentHeaders,
+    recent_body_hashes: &RecentBodyHashes,
 ) -> Result<(), StoreError> {
     let (to_flush, hashes, codes, mut max_number) = {
         let guard = buffer.read().map_err(|_| StoreError::LockError)?;
@@ -13035,12 +15615,16 @@ fn flush_block_data(
             .collect();
         format!("prev_flushed={prev_flushed} blocks={}", blocks.join(","))
     };
+    let body_cache_gen = recent_body_hashes.generation();
     crash_point!(BlockDataBeforeWrite, Some(max_number), detail);
     tx.commit()?;
     crash_point!(BlockDataAfterWrite, Some(max_number), detail);
 
     for b in &to_flush {
         recent_headers.insert(Arc::new(b.header().clone()));
+    }
+    for &hash in &hashes {
+        recent_body_hashes.insert_if_gen(hash, body_cache_gen);
     }
 
     // Phase 3: evict only the exact committed hashes after the commit succeeded.
@@ -14366,7 +16950,6 @@ enum PendingCheck {
 enum UnreachableState {
     Reject,
     Skip,
-    TrieOnly,
 }
 
 enum BindFlatReadsOutcome {
@@ -16240,6 +18823,7 @@ fn release_off_thread(pinned: Option<Arc<PinnedState>>) {
 fn apply_trie_phase1(
     backend: &dyn StorageBackend,
     trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>,
+    trie_commits: &Arc<TrieCommits>,
     pending_roots: &PendingTrieRoots,
     stashed_accepted_blocks: &StashedAcceptedBlocks,
     parent_state_root: H256,
@@ -16249,6 +18833,7 @@ fn apply_trie_phase1(
     account_updates: TrieNodesUpdate,
     storage_updates: Vec<(H256, TrieNodesUpdate)>,
     wiped_storages: Vec<H256>,
+    #[cfg(test)] before_swap_hook: &Arc<PersistBeforeSwapHook>,
 ) -> Result<bool, StoreError> {
     let build: Result<bool, StoreError> = (|| {
         let trie = trie_cache
@@ -16287,7 +18872,33 @@ fn apply_trie_phase1(
         );
         #[cfg(test)]
         publish_hook::run(publish_hook::Point::Publish, trie_cache, &trie);
+        #[cfg(test)]
+        if let Some(hook) = before_swap_hook
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            hook();
+        }
+        let has_overlay = trie_mut.overlay().is_some();
         *trie_cache.write().map_err(|_| StoreError::LockError)? = Arc::new(trie_mut);
+        // O(1) incremental reachability propagation: if `parent_state_root` is already proven
+        // to reach `disk_root` for the current even generation (without overlay or empty trie),
+        // then `child_state_root` is also eligible immediately — avoiding ANY ancestry walk on
+        // subsequent `get_account_state_by_root` calls for newly executed blocks!
+        if !has_overlay
+            && child_state_root != EMPTY_TRIE_HASH
+            && parent_state_root != EMPTY_TRIE_HASH
+        {
+            let commit_gen = trie_commits.generation();
+            if commit_gen.is_multiple_of(2)
+                && (trie_commits.cached_disk_state_root(commit_gen) == Some(parent_state_root)
+                    || trie_commits.is_verified_flat_root(commit_gen, parent_state_root))
+            {
+                trie_commits.record_verified_flat_root(commit_gen, child_state_root);
+            }
+        }
         let needs_durable_clear = if let Ok(mut stashed) = stashed_accepted_blocks.write() {
             let (set, order, overflowed) = &mut *stashed;
             let removed = set.remove(&block_hash);
@@ -16417,6 +19028,11 @@ fn commit_to_disk_with_fkv_trust(
     root: H256,
     is_batch: bool,
 ) -> Result<(), StoreError> {
+    // Fail closed if a prior `write_tx.commit()` returned an ambiguous error: retrying with
+    // unpopped layers could read already-landed post-state as pre-state and corrupt reverse
+    // journals in `STATE_HISTORY`.
+    commits.check_determinate()?;
+
     // `root` need not have a layer: the forkchoice `PersistMessage::Commit(root)` path
     // forwards the safe-commit root without consulting the cache, and `put_batch` skips
     // blocks whose state root equals their parent's. Bail before the side effects below.
@@ -16433,7 +19049,15 @@ fn commit_to_disk_with_fkv_trust(
 
     // Stop the flat-key-value generator thread, as the underlying trie is about to change.
     // Ignore the error, if the channel is closed it means there is no worker to notify.
+    // Use an RAII guard so every early `?` or error exit resumes the generator.
     let _ = fkv_ctl.send(FKVGeneratorControlMessage::Stop);
+    struct FkvResumeGuard<'a>(&'a SyncSender<FKVGeneratorControlMessage>);
+    impl Drop for FkvResumeGuard<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.send(FKVGeneratorControlMessage::Continue);
+        }
+    }
+    let _fkv_resume_guard = FkvResumeGuard(fkv_ctl);
 
     // RCU to remove the bottom layer: update step needs to happen after disk layer is updated.
     let mut trie_mut = (**trie).clone();
@@ -16462,13 +19086,12 @@ fn commit_to_disk_with_fkv_trust(
     // overwrite untouched subtrees from the wrong pivot; instead we commit the disk-rooted branch
     // directly (only after verifying it actually reaches `disk_root`, so a detached orphan can
     // neither corrupt disk nor drop a live overlay) and clear the invalidated overlay below.
-    let overlay_for_reconciliation = if !is_batch && trie.overlay_serves(root) {
+    let overlay_for_reconciliation = if trie.overlay_serves(root) {
         trie.overlay().cloned()
     } else {
         None
     };
-    let drop_unrelated_overlay =
-        !is_batch && overlay_for_reconciliation.is_none() && trie.overlay().is_some();
+    let drop_unrelated_overlay = overlay_for_reconciliation.is_none() && trie.overlay().is_some();
     if drop_unrelated_overlay {
         let disk_root = disk_state_root(read_view.as_ref())?;
         if !trie.chain_passes_through(root, disk_root) {
@@ -16477,7 +19100,6 @@ fn commit_to_disk_with_fkv_trust(
                 disk_root = %format!("{disk_root:#x}"),
                 "Skipping trie commit for detached branch that reaches neither active overlay nor disk_root"
             );
-            let _ = fkv_ctl.send(FKVGeneratorControlMessage::Continue);
             return Ok(());
         }
     }
@@ -16498,7 +19120,6 @@ fn commit_to_disk_with_fkv_trust(
     // after this commit clears the overlay (see `trie_mut.clear_overlay` below).
     let root = if overlay_for_reconciliation.is_some() {
         trie.bottom_layer_root(root).ok_or_else(|| {
-            let _ = fkv_ctl.send(FKVGeneratorControlMessage::Continue);
             StoreError::Custom(format!(
                 "cannot reconcile deep-reorg overlay from {root:#x}: cyclic trie layer chain"
             ))
@@ -16529,12 +19150,23 @@ fn commit_to_disk_with_fkv_trust(
     // tip `T`; it must map to exactly one committed layer. A multi-layer commit with an
     // overlay installed would mean a backlog or cycle accumulated between overlay install and
     // flush, corrupting the [T, D] delete_range below.
-    if overlay_for_reconciliation.is_some() && committed_layers.len() != 1 {
-        let _ = fkv_ctl.send(FKVGeneratorControlMessage::Continue);
-        return Err(StoreError::Custom(format!(
-            "overlay-backed reconciliation must commit exactly one layer (T), got {}",
-            committed_layers.len()
-        )));
+    if let Some(overlay) = overlay_for_reconciliation.as_ref() {
+        if committed_layers.len() != 1 {
+            return Err(StoreError::Custom(format!(
+                "overlay-backed reconciliation must commit exactly one layer, got {}",
+                committed_layers.len()
+            )));
+        }
+        // Root-preserving blocks (e.g. empty L2 blocks) intentionally create no trie layer, so
+        // the first new-chain layer may sit at or above `overlay.to_block()` (`>= T`), never
+        // below `overlay.to_block()`.
+        if committed_layers[0].block_number < overlay.to_block() {
+            return Err(StoreError::Custom(format!(
+                "overlay-backed reconciliation layer height {} is below pivot height {}",
+                committed_layers[0].block_number,
+                overlay.to_block()
+            )));
+        }
     }
 
     // Precompute wiped account storage prefixes across the layers being committed so
@@ -16625,8 +19257,7 @@ fn commit_to_disk_with_fkv_trust(
     } else {
         false
     };
-    let may_delete_deep_reorg_marker =
-        (!is_batch && reorg_heights.is_some()) || drop_unrelated_overlay;
+    let may_delete_deep_reorg_marker = reorg_heights.is_some() || drop_unrelated_overlay;
     let _marker_lock = if may_delete_deep_reorg_marker {
         fkv_trust.map(|t| {
             t.deep_reorg_marker_lock
@@ -16655,13 +19286,293 @@ fn commit_to_disk_with_fkv_trust(
         journal_skip_ceiling(read_view.as_ref())
     };
     let journals_layer = |block_number: BlockNumber| {
-        !is_batch && skip_journal_upto.is_none_or(|upto| block_number > upto)
+        reorg_heights.is_some()
+            || (!is_batch && skip_journal_upto.is_none_or(|upto| block_number > upto))
     };
+
+    // Resolve each committed layer's TRUE canonical transition identity `(journal_block_number,
+    // journal_block_hash, journal_parent_state_root, intervening_root_preserving)` BEFORE
+    // checking `journals_layer` / `track_overlay` or staging writes:
+    // - Handles shared-root sibling deduplication (where an earlier sibling's metadata was
+    //   retained by `TrieLayerCache::put`) AND root-preserving blocks that created no trie layer.
+    // - When `STATE_HISTORY` is empty (e.g. after finality pruning), recovers the disk-height
+    //   baseline by locating the canonical block holding `committed_layers[0].parent_state_root`.
+    struct ResolvedJournalIdentity {
+        block_number: BlockNumber,
+        block_hash: BlockHash,
+        parent_state_root: H256,
+        intervening_root_preserving: Vec<(BlockNumber, BlockHash)>,
+    }
+    let latest_canon = read_view
+        .get(
+            CHAIN_DATA,
+            &chain_data_key(ChainDataIndex::LatestBlockNumber),
+        )?
+        .map(decode_block_number)
+        .transpose()?
+        .unwrap_or(0);
+    // In production (`cfg(not(test))`), a non-zero canonical head with active canonical
+    // journaling MUST always have both its canonical hash and header present; missing either is
+    // storage corruption and fails closed immediately. Under `cfg(test)`, unit-test fixtures that
+    // commit layers directly without running FCU or with `H256::zero()` placeholder headers opt
+    // out of canonical journal resolution. Also skip canonical journal resolution when
+    // `skip_journal_upto >= latest_canon` (every canonical block is finalized and skipped).
+    let canonical_journaling_active = reorg_heights.is_some()
+        || (!is_batch && skip_journal_upto.is_none_or(|upto| latest_canon > upto));
+    let has_real_canonical_chain = if canonical_journaling_active && latest_canon > 0 {
+        let head_hash = read_view
+            .get(
+                CANONICAL_BLOCK_HASHES,
+                latest_canon.to_le_bytes().as_slice(),
+            )?
+            .map(|bytes| H256::decode(bytes.as_slice()).map_err(StoreError::from))
+            .transpose()?;
+        match head_hash {
+            Some(hash) => {
+                let head_header = read_view
+                    .get(HEADERS, &encode_h256_rlp(&hash))?
+                    .map(|bytes| BlockHeader::decode(&bytes).map_err(StoreError::from))
+                    .transpose()?;
+                match head_header {
+                    Some(hdr) => {
+                        #[cfg(not(test))]
+                        {
+                            let _ = hdr;
+                            true
+                        }
+                        #[cfg(test)]
+                        {
+                            !hdr.state_root.is_zero()
+                        }
+                    }
+                    None => {
+                        #[cfg(not(test))]
+                        {
+                            return Err(StoreError::Custom(format!(
+                                "canonical head header missing at height {latest_canon} ({hash:#x}) during journal identity resolution"
+                            )));
+                        }
+                        #[cfg(test)]
+                        {
+                            false
+                        }
+                    }
+                }
+            }
+            None => {
+                #[cfg(not(test))]
+                {
+                    return Err(StoreError::Custom(format!(
+                        "canonical head hash missing at height {latest_canon} during journal identity resolution"
+                    )));
+                }
+                #[cfg(test)]
+                {
+                    false
+                }
+            }
+        }
+    } else {
+        false
+    };
+    let marker_present = if reorg_heights.is_some() {
+        DeepReorgMarker::read(read_view.as_ref())?.is_some()
+    } else {
+        false
+    };
+    let mut next_expected_journal_height: Option<BlockNumber> = if let Some((t, _)) = reorg_heights
+    {
+        Some(t)
+    } else if let Some(last_key) = read_view.last_key(STATE_HISTORY)? {
+        Some(state_history_key_number(&last_key)?.saturating_add(1))
+    } else if let Some(first_layer) = committed_layers.first()
+        && has_real_canonical_chain
+    {
+        // Empty `STATE_HISTORY` (fresh DB or post-finality-pruning) with a real canonical chain:
+        // locate the canonical block holding `first_layer.parent_state_root` backwards from
+        // `first_layer.block_number.min(latest_canon)`. Walk past any contiguous preceding
+        // root-preserving blocks down to `skip_journal_upto` so intervening root-preserving
+        // heights are preserved in `STATE_HISTORY`.
+        let search_top = first_layer.block_number.min(latest_canon);
+        let floor = skip_journal_upto.unwrap_or(0);
+        let mut found_match: Option<BlockNumber> = None;
+        for h in (0..=search_top).rev() {
+            let Some(h_hash) = read_view
+                .get(CANONICAL_BLOCK_HASHES, h.to_le_bytes().as_slice())?
+                .map(|bytes| H256::decode(bytes.as_slice()).map_err(StoreError::from))
+                .transpose()?
+            else {
+                return Err(StoreError::Custom(format!(
+                    "journal baseline search missing canonical hash at height {h} (latest={latest_canon})"
+                )));
+            };
+            let Some(hdr_sr) = read_view
+                .get(HEADERS, &encode_h256_rlp(&h_hash))?
+                .map(|bytes| {
+                    BlockHeader::decode(&bytes)
+                        .map(|hdr| hdr.state_root)
+                        .map_err(StoreError::from)
+                })
+                .transpose()?
+            else {
+                return Err(StoreError::Custom(format!(
+                    "journal baseline search missing header at height {h} ({h_hash:#x})"
+                )));
+            };
+            if hdr_sr == first_layer.parent_state_root {
+                found_match = Some(h);
+                // Keep stepping back while earlier unpruned blocks also hold `parent_state_root`
+                // so intervening root-preserving heights receive empty journal entries.
+                if h <= floor {
+                    break;
+                }
+            } else if found_match.is_some() {
+                break;
+            }
+        }
+        if let Some(base_h) = found_match {
+            Some(base_h.saturating_add(1))
+        } else if first_layer.block_number <= latest_canon {
+            return Err(StoreError::Custom(format!(
+                "journal baseline search found no canonical block in 0..={search_top} with parent state root {:#x}",
+                first_layer.parent_state_root
+            )));
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut resolved_identities: Vec<ResolvedJournalIdentity> =
+        Vec::with_capacity(committed_layers.len());
+    for layer in &committed_layers {
+        let mut journal_block_number = layer.block_number;
+        let mut journal_block_hash = layer.block_hash;
+        let mut journal_parent_state_root = layer.parent_state_root;
+        let mut intervening_root_preserving: Vec<(BlockNumber, BlockHash)> = Vec::new();
+
+        if let Some((t, _d)) = reorg_heights {
+            if layer.block_number < t {
+                return Err(StoreError::Custom(format!(
+                    "deep-reorg reconciliation layer height {} is below pivot height {t}",
+                    layer.block_number
+                )));
+            }
+            let pivot_root = overlay_for_reconciliation
+                .as_ref()
+                .map(|ov| ov.serves_root())
+                .unwrap_or_default();
+            if (marker_present && latest_canon >= t) || layer.block_number > t {
+                let mut resolved_transition: Option<(BlockNumber, BlockHash)> = None;
+                for h in t..=latest_canon {
+                    let Some(h_hash) = read_view
+                        .get(CANONICAL_BLOCK_HASHES, h.to_le_bytes().as_slice())?
+                        .map(|bytes| H256::decode(bytes.as_slice()).map_err(StoreError::from))
+                        .transpose()?
+                    else {
+                        return Err(StoreError::Custom(format!(
+                            "deep-reorg reconciliation missing canonical hash at height {h} (pivot={t})"
+                        )));
+                    };
+                    let Some(hdr_state_root) = read_view
+                        .get(HEADERS, &encode_h256_rlp(&h_hash))?
+                        .map(|bytes| {
+                            BlockHeader::decode(&bytes)
+                                .map(|hdr| hdr.state_root)
+                                .map_err(StoreError::from)
+                        })
+                        .transpose()?
+                    else {
+                        return Err(StoreError::Custom(format!(
+                            "deep-reorg reconciliation missing header at height {h} ({h_hash:#x})"
+                        )));
+                    };
+                    if hdr_state_root == pivot_root {
+                        intervening_root_preserving.push((h, h_hash));
+                        continue;
+                    }
+                    if hdr_state_root == root {
+                        resolved_transition = Some((h, h_hash));
+                        break;
+                    }
+                    return Err(StoreError::Custom(format!(
+                        "deep-reorg reconciliation canonical block {h} ({h_hash:#x}) state_root {hdr_state_root:#x} matches neither pivot {pivot_root:#x} nor committed layer {root:#x}"
+                    )));
+                }
+                let Some((canon_h, canon_hash)) = resolved_transition else {
+                    return Err(StoreError::Custom(format!(
+                        "deep-reorg reconciliation found no canonical block in {t}..={latest_canon} matching committed state root {root:#x}"
+                    )));
+                };
+                journal_block_number = canon_h;
+                journal_block_hash = canon_hash;
+                journal_parent_state_root = pivot_root;
+            }
+        } else if !is_batch && has_real_canonical_chain {
+            let start_h = next_expected_journal_height.unwrap_or(layer.block_number);
+            if latest_canon >= start_h {
+                let mut resolved: Option<(BlockNumber, BlockHash)> = None;
+                for h in start_h..=latest_canon {
+                    let Some(h_hash) = read_view
+                        .get(CANONICAL_BLOCK_HASHES, h.to_le_bytes().as_slice())?
+                        .map(|bytes| H256::decode(bytes.as_slice()).map_err(StoreError::from))
+                        .transpose()?
+                    else {
+                        return Err(StoreError::Custom(format!(
+                            "journal identity resolution missing canonical hash at height {h} (start={start_h}, latest={latest_canon})"
+                        )));
+                    };
+                    let Some(hdr_sr) = read_view
+                        .get(HEADERS, &encode_h256_rlp(&h_hash))?
+                        .map(|bytes| {
+                            BlockHeader::decode(&bytes)
+                                .map(|hdr| hdr.state_root)
+                                .map_err(StoreError::from)
+                        })
+                        .transpose()?
+                    else {
+                        return Err(StoreError::Custom(format!(
+                            "journal identity resolution missing header at height {h} ({h_hash:#x})"
+                        )));
+                    };
+                    if hdr_sr == layer.state_root {
+                        resolved = Some((h, h_hash));
+                        break;
+                    }
+                    if hdr_sr == layer.parent_state_root {
+                        intervening_root_preserving.push((h, h_hash));
+                        continue;
+                    }
+                    return Err(StoreError::Custom(format!(
+                        "journal identity resolution mismatch at canonical block {h} ({h_hash:#x}): header state_root {hdr_sr:#x} matches neither parent {:#x} nor layer {:#x}",
+                        layer.parent_state_root, layer.state_root
+                    )));
+                }
+                let Some((canon_h, canon_hash)) = resolved else {
+                    return Err(StoreError::Custom(format!(
+                        "journal identity resolution found no canonical block in {start_h}..={latest_canon} matching committed state root {:#x}",
+                        layer.state_root
+                    )));
+                };
+                journal_block_number = canon_h;
+                journal_block_hash = canon_hash;
+            }
+        }
+        next_expected_journal_height = Some(journal_block_number.saturating_add(1));
+        resolved_identities.push(ResolvedJournalIdentity {
+            block_number: journal_block_number,
+            block_hash: journal_block_hash,
+            parent_state_root: journal_parent_state_root,
+            intervening_root_preserving,
+        });
+    }
+
     // Skipped layers come first (layers are oldest-first), and a journaled layer after them
     // must see their staged writes as its pre-images, so they still feed the overlay below.
-    let track_overlay = committed_layers
+    let track_overlay = resolved_identities
         .iter()
-        .any(|layer| journals_layer(layer.block_number));
+        .any(|id| journals_layer(id.block_number));
 
     // Intra-batch overlay of values already staged in THIS write batch, so each block's
     // reverse diff records the value as of the *previous* committed block's write, not
@@ -16689,7 +19600,7 @@ fn commit_to_disk_with_fkv_trust(
     // can publish the verified post-commit `disk_state_root` atomically off the critical path.
     let mut last_account_root_row: Option<Option<&[u8]>> = None;
     let mut result = Ok(());
-    'layers: for layer in &committed_layers {
+    'layers: for (layer, resolved_id) in committed_layers.iter().zip(resolved_identities.iter()) {
         // Reverse-diff accumulators for this block's journal entry, one per CF. Each entry
         // stores the on-disk key as-is (storage CFs carry their nibble-encoded account-hash
         // prefix), so a future rollback applies diffs directly without interpretation. For
@@ -16698,7 +19609,7 @@ fn commit_to_disk_with_fkv_trust(
         // journals — including full sync through the unified pipeline, whose
         // interrupted-batch recovery at startup relies on the newest entry naming the
         // block whose state is on disk.
-        let journal_layer = journals_layer(layer.block_number);
+        let journal_layer = journals_layer(resolved_id.block_number);
         let mut journal_account_trie: FlatDiff = Vec::new();
         let mut journal_storage_trie: FlatDiff = Vec::new();
         let mut journal_account_flat: FlatDiff = Vec::new();
@@ -17071,54 +19982,65 @@ fn commit_to_disk_with_fkv_trust(
             }
         }
 
-        // Reconciliation: BEFORE writing this block's journal entry, wipe the
-        // obsolete OLD-chain entries in `[T, D]` so the new T entry (below) isn't clobbered
-        // by the range delete. Fires only for the single reconciliation layer at height T.
-        // T = `overlay.to_block()`, D = `overlay.from_block()`.
-        if !is_batch && let Some((t, d)) = reorg_heights {
-            debug_assert_eq!(
-                layer.block_number, t,
-                "first new-chain commit must be at the pivot's T height (overlay.to_block)"
-            );
-            // Only reconcile when this committed layer is exactly the pivot height `t`.
-            // The `delete_range` wipes the OLD-chain journal entries `[t, d]`; if the layer
-            // is not at `t` the range delete would drop new-chain entries that belong in
-            // `[t, d]` and leave gaps that break later reorg recovery. The debug_assert
-            // catches this loudly in tests; in release we skip (and log) rather than corrupt
-            // STATE_HISTORY.
-            if layer.block_number == t {
-                let start = t.to_be_bytes();
-                let end = d.saturating_add(1).to_be_bytes();
-                result = write_tx.delete_range(STATE_HISTORY, &start, &end);
+        // Reconciliation: BEFORE writing this block's journal entry, wipe the obsolete OLD-chain
+        // entries in `[T, D]` so new-chain entries aren't clobbered by the range delete, emit
+        // empty `JournalEntry` rows for any resolved intervening root-preserving blocks, and
+        // delete `DEEP_REORG_MARKER_KEY`.
+        if let Some((t, d)) = reorg_heights {
+            let start = t.to_be_bytes();
+            let end = d.saturating_add(1).to_be_bytes();
+            result = write_tx.delete_range(STATE_HISTORY, &start, &end);
+            if result.is_err() {
+                break 'layers;
+            }
+            for &(h, h_hash) in &resolved_id.intervening_root_preserving {
+                let empty_entry = JournalEntry {
+                    block_hash: h_hash,
+                    parent_state_root: resolved_id.parent_state_root,
+                    account_trie_diff: Vec::new(),
+                    storage_trie_diff: Vec::new(),
+                    account_flat_diff: Vec::new(),
+                    storage_flat_diff: Vec::new(),
+                };
+                result = write_tx.put(STATE_HISTORY, &h.to_be_bytes(), &empty_entry.encode());
                 if result.is_err() {
                     break 'layers;
                 }
-                // The disk state leaves the old chain in this write: a restart no longer
-                // needs to unwind it.
-                result = write_tx.delete(MISC_VALUES, DEEP_REORG_MARKER_KEY);
-                if result.is_err() {
-                    break 'layers;
+            }
+            // The disk state leaves the old chain in this write: a restart no longer
+            // needs to unwind it.
+            result = write_tx.delete(MISC_VALUES, DEEP_REORG_MARKER_KEY);
+            if result.is_err() {
+                break 'layers;
+            }
+            deleted_deep_reorg_marker = true;
+        } else if journal_layer {
+            for &(ih, ihash) in &resolved_id.intervening_root_preserving {
+                if journals_layer(ih) {
+                    let empty_entry = JournalEntry {
+                        block_hash: ihash,
+                        parent_state_root: resolved_id.parent_state_root,
+                        account_trie_diff: Vec::new(),
+                        storage_trie_diff: Vec::new(),
+                        account_flat_diff: Vec::new(),
+                        storage_flat_diff: Vec::new(),
+                    };
+                    result = write_tx.put(STATE_HISTORY, &ih.to_be_bytes(), &empty_entry.encode());
+                    if result.is_err() {
+                        break 'layers;
+                    }
                 }
-                deleted_deep_reorg_marker = true;
-            } else {
-                error!(
-                    block_number = layer.block_number,
-                    t,
-                    d,
-                    "deep-reorg reconciliation skipped: committed layer not at pivot height; skipping STATE_HISTORY delete_range to avoid history gaps"
-                );
             }
         }
 
         // Stage this block's journal entry into the same write batch as the trie/flat-KV
         // overwrites. `put` is buffered until `commit`, so all CFs and every block's entry
         // land atomically (or none do on commit failure). Each entry is keyed and identified
-        // by its own COMMITTED block, not the in-flight block whose insertion triggered this
-        // commit (that block commits later, one cadence behind).
+        // by its resolved canonical transition identity.
         if journal_layer {
             let entry = JournalEntry {
-                block_hash: layer.block_hash,
-                parent_state_root: layer.parent_state_root,
+                block_hash: resolved_id.block_hash,
+                parent_state_root: resolved_id.parent_state_root,
                 account_trie_diff: journal_account_trie,
                 storage_trie_diff: journal_storage_trie,
                 account_flat_diff: journal_account_flat,
@@ -17126,7 +20048,7 @@ fn commit_to_disk_with_fkv_trust(
             };
             result = write_tx.put(
                 STATE_HISTORY,
-                &layer.block_number.to_be_bytes(),
+                &resolved_id.block_number.to_be_bytes(),
                 &entry.encode(),
             );
             if result.is_err() {
@@ -17197,29 +20119,42 @@ fn commit_to_disk_with_fkv_trust(
             (top, detail)
         };
         crash_point!(TrieBeforeWrite, top, detail);
+        // Serialize `write_tx.commit()` + `mark_indeterminate()` against FCU commits' final
+        // trie-determinacy check so no concurrent FCU can commit/publish after an ambiguous
+        // trie commit fails.
+        let _outcome_guard = commits.lock_commit_outcome_write();
         result = write_tx.commit();
         if result.is_ok() {
+            drop(_outcome_guard);
             crash_point!(TrieAfterWrite, top, detail);
             if deleted_deep_reorg_marker && let Some(trust) = fkv_trust {
                 trust
                     .deep_reorg_marker_active
                     .store(false, Ordering::SeqCst);
             }
-        } else if deleted_deep_reorg_marker && let Some(trust) = fkv_trust {
-            let still_present = backend
-                .begin_read()
-                .ok()
-                .and_then(|r| r.get(MISC_VALUES, DEEP_REORG_MARKER_KEY).ok())
-                .is_none_or(|v| v.is_some());
-            trust
-                .deep_reorg_marker_active
-                .store(still_present, Ordering::SeqCst);
+        } else {
+            // An ambiguous commit error may have durably landed on disk; permanently fence
+            // subsequent trie commits until restart so a retry never overwrites reverse journals
+            // using post-state as pre-state.
+            commits.mark_indeterminate();
+            drop(_outcome_guard);
+            if deleted_deep_reorg_marker && let Some(trust) = fkv_trust {
+                let still_present = backend
+                    .begin_read()
+                    .ok()
+                    .and_then(|r| r.get(MISC_VALUES, DEEP_REORG_MARKER_KEY).ok())
+                    .is_none_or(|v| v.is_some());
+                trust
+                    .deep_reorg_marker_active
+                    .store(still_present, Ordering::SeqCst);
+            }
         }
     }
     drop(_marker_lock);
     drop(_invalidation_gen_guard);
-    // We want to send this message even if there was an error during the batch write
-    let _ = fkv_ctl.send(FKVGeneratorControlMessage::Continue);
+    // Resume flat-KV generation before returning (also guaranteed on every early error exit
+    // via `_fkv_resume_guard`).
+    drop(_fkv_resume_guard);
     result?;
 
     // Clear the overlay once either reconciliation succeeded OR a disk-rooted commit advanced disk
@@ -17342,14 +20277,14 @@ fn clear_flat_table_interruptible(
 fn fkv_wait_for_continue(
     control_rx: &std::sync::mpsc::Receiver<FKVGeneratorControlMessage>,
 ) -> Result<bool, StoreError> {
-    match control_rx.recv() {
-        Ok(FKVGeneratorControlMessage::Continue) => Ok(true),
-        Ok(FKVGeneratorControlMessage::Stop) => {
-            Err(StoreError::Custom("Unexpected Stop message".to_string()))
-        }
-        Err(std::sync::mpsc::RecvError) => {
-            info!("Store closed, stopping FlatKeyValue generation.");
-            Ok(false)
+    loop {
+        match control_rx.recv() {
+            Ok(FKVGeneratorControlMessage::Continue) => return Ok(true),
+            Ok(FKVGeneratorControlMessage::Stop) => {}
+            Err(std::sync::mpsc::RecvError) => {
+                info!("Store closed, stopping FlatKeyValue generation.");
+                return Ok(false);
+            }
         }
     }
 }
@@ -17364,6 +20299,7 @@ fn flatkeyvalue_generator(
     fkv_wipe_clean: &std::sync::atomic::AtomicBool,
     fkv_legacy_allowed: &std::sync::atomic::AtomicBool,
     fkv_table_gen: &AtomicU64,
+    fkv_generator_active: &std::sync::atomic::AtomicBool,
     fkv_rebuild_required: &std::sync::atomic::AtomicBool,
     control_rx: &std::sync::mpsc::Receiver<FKVGeneratorControlMessage>,
 ) -> Result<(), StoreError> {
@@ -17390,10 +20326,12 @@ fn flatkeyvalue_generator(
             // deep-reorg invalidation (`fkv_rebuild_required`) can wake a clean rebuild and
             // `commit_to_disk`'s Stop/Continue rendezvous never stalls.
             info!("FlatKeyValue already generated. Parked for rebuild signals.");
+            fkv_generator_active.store(false, Ordering::SeqCst);
             loop {
                 match control_rx.recv() {
                     Ok(FKVGeneratorControlMessage::Continue) => {
                         if fkv_rebuild_required.load(Ordering::SeqCst) {
+                            fkv_generator_active.store(true, Ordering::SeqCst);
                             continue 'rebuild;
                         }
                     }
@@ -17657,12 +20595,14 @@ fn flatkeyvalue_generator(
                     fkv_wipe_clean.store(true, Ordering::SeqCst);
                     fkv_complete.store(true, Ordering::SeqCst);
                     info!("FlatKeyValue generation finished.");
+                    fkv_generator_active.store(false, Ordering::SeqCst);
                     // Stay parked on `control_rx` so future deep-reorg invalidations trigger a
                     // clean rebuild and `commit_to_disk` Stop/Continue rendezvous never stalls.
                     loop {
                         match control_rx.recv() {
                             Ok(FKVGeneratorControlMessage::Continue) => {
                                 if fkv_rebuild_required.load(Ordering::SeqCst) {
+                                    fkv_generator_active.store(true, Ordering::SeqCst);
                                     continue 'rebuild;
                                 }
                             }
@@ -17682,26 +20622,15 @@ fn flatkeyvalue_generator(
 fn fkv_check_for_stop_msg(
     control_rx: &std::sync::mpsc::Receiver<FKVGeneratorControlMessage>,
 ) -> Result<(), StoreError> {
-    match control_rx.try_recv() {
-        Ok(FKVGeneratorControlMessage::Stop) | Err(TryRecvError::Disconnected) => {
-            return Err(StoreError::PivotChanged);
+    loop {
+        match control_rx.try_recv() {
+            Ok(FKVGeneratorControlMessage::Stop) | Err(TryRecvError::Disconnected) => {
+                return Err(StoreError::PivotChanged);
+            }
+            Ok(FKVGeneratorControlMessage::Continue) => {}
+            Err(TryRecvError::Empty) => return Ok(()),
         }
-        Ok(FKVGeneratorControlMessage::Continue) => {
-            return Err(StoreError::Custom(
-                "Unexpected Continue message".to_string(),
-            ));
-        }
-        Err(TryRecvError::Empty) => {}
     }
-    Ok(())
-}
-
-fn state_trie_locked_backend(
-    backend: &dyn StorageBackend,
-    last_written: Vec<u8>,
-) -> Result<BackendTrieDBLocked, StoreError> {
-    // No address prefix for state trie
-    BackendTrieDBLocked::new(backend, last_written)
 }
 
 pub struct AccountProof {
@@ -17828,6 +20757,10 @@ struct LatestBlockHeader {
     /// it never outlives the head it was checked for: a head's state is not pruned while
     /// it is the head.
     state_root_on_disk: ArcSwapOption<H256>,
+    /// Monotonic generation bumped under `head_state_lock` whenever `state_root_on_disk` is
+    /// cleared (head update, Snap invalidation, or aborted reorg), preventing a concurrent
+    /// `has_state_root_memoized()` miss from repopulating a stale positive hit.
+    state_root_gen: AtomicU64,
     /// Whether `eth_syncing` found the node synced with nothing it depends on changed
     /// since, read with one atomic load: bit 0 is set once a computed answer was synced,
     /// and the bits above it count the changes to what that answer depends on. A change
@@ -17896,10 +20829,10 @@ impl LatestBlockHeaderCache {
         let state_root = header.state_root;
         self.current.header.store(Arc::new(header));
         self.current.number.store(number, Ordering::Release);
-        self.current.state_root_on_disk.store(None);
-        // After the head and its state's check changed, so an answer that read them before
-        // cannot be remembered.
-        self.forget_synced();
+        // Clear `state_root_on_disk` and bump `state_root_gen` under `head_state_lock` so a
+        // concurrent `has_state_root_memoized` check started before the update cannot
+        // repopulate a stale entry; also forget any synced answer that depended on the old head.
+        self.forget_state_root_on_disk();
         self.head_state_changed(state_root);
     }
 
@@ -18119,10 +21052,36 @@ impl LatestBlockHeaderCache {
             .is_some_and(|known| *known == state_root)
     }
 
-    /// Remembers `state_root` only while it is still the head's: a root checked for a head
-    /// that has since been replaced may be pruned, so it must not be remembered as on disk.
-    fn remember_state_root_on_disk(&self, state_root: H256) {
-        if self.current.header.load().state_root != state_root {
+    fn state_root_generation(&self) -> u64 {
+        self.current.state_root_gen.load(Ordering::SeqCst)
+    }
+
+    /// Clears memoized head-state availability and synced status when the in-memory trie cache
+    /// is reset (e.g. Snap recovery invalidation or aborted reorg) so `has_state_root_memoized()`
+    /// never returns a stale positive hit for an unreachable head.
+    fn forget_state_root_on_disk(&self) {
+        let _guard = self
+            .current
+            .head_state_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.current.state_root_gen.fetch_add(1, Ordering::SeqCst);
+        self.current.state_root_on_disk.store(None);
+        drop(_guard);
+        self.forget_synced();
+    }
+
+    /// Remembers `state_root` only while it is still the head's AND no invalidation/head
+    /// update bumped `state_root_gen` since `expected_gen` was sampled before `has_state_root()`.
+    fn remember_state_root_on_disk(&self, state_root: H256, expected_gen: u64) {
+        let _guard = self
+            .current
+            .head_state_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.current.state_root_gen.load(Ordering::SeqCst) != expected_gen
+            || self.current.header.load().state_root != state_root
+        {
             return;
         }
         self.current
@@ -18478,17 +21437,13 @@ where
     Ok(())
 }
 
-/// The canonical hash of `block_number` read from the database, kept in `canonical` unless
-/// a write to the canonical table commits while it is read, or the height is older than the
-/// last [`CANONICAL_HASH_SLOTS`] below `latest_number`: kept, an old height requested by a
-/// client would take the slot of a recent one the forkchoice reads.
-fn read_canonical_block_hash(
+/// Reads the canonical hash of `block_number` directly from the database without mutating
+/// `CanonicalChainCache`. Callers reading under [`read_canonical_under_fcu_gen`] must use this
+/// helper and populate `CanonicalChainCache` only after the seqlock read validates.
+fn read_canonical_block_hash_raw(
     backend: &dyn StorageBackend,
-    canonical: &CanonicalChainCache,
     block_number: BlockNumber,
-    latest_number: BlockNumber,
 ) -> Result<Option<BlockHash>, StoreError> {
-    let epoch = canonical.epoch();
     let mut decoded: Option<Result<BlockHash, StoreError>> = None;
     let io_start =
         ethrex_common::utils::backend_read_metrics::is_active().then(std::time::Instant::now);
@@ -18509,7 +21464,21 @@ fn read_canonical_block_hash(
         );
     }
     lookup?;
-    let hash = decoded.transpose()?;
+    decoded.transpose()
+}
+
+/// The canonical hash of `block_number` read from the database, kept in `canonical` unless
+/// a write to the canonical table commits while it is read, or the height is older than the
+/// last [`CANONICAL_HASH_SLOTS`] below `latest_number`: kept, an old height requested by a
+/// client would take the slot of a recent one the forkchoice reads.
+fn read_canonical_block_hash(
+    backend: &dyn StorageBackend,
+    canonical: &CanonicalChainCache,
+    block_number: BlockNumber,
+    latest_number: BlockNumber,
+) -> Result<Option<BlockHash>, StoreError> {
+    let epoch = canonical.epoch();
+    let hash = read_canonical_block_hash_raw(backend, block_number)?;
     if let Some(hash) = hash
         && block_number.saturating_add(CANONICAL_HASH_SLOTS as u64) > latest_number
     {
@@ -18518,14 +21487,15 @@ fn read_canonical_block_hash(
     Ok(hash)
 }
 
-/// The first of `locations`, followed by the ones the transaction index holds for
+/// The first of `buffered_locations`, followed by the ones the transaction index holds for
 /// `transaction_hash`, whose block is the canonical one at its height.
 fn canonical_transaction_location(
     backend: &dyn StorageBackend,
     transaction_hash: H256,
-    mut locations: Vec<(BlockNumber, BlockHash, Index)>,
+    buffered_locations: &[(BlockNumber, BlockHash, Index)],
 ) -> Result<Option<(BlockNumber, BlockHash, Index)>, StoreError> {
     let tx = backend.begin_read()?;
+    let mut locations = buffered_locations.to_vec();
     if let Some(bytes) = tx.get(TRANSACTION_LOCATIONS, transaction_hash.as_bytes())? {
         locations.extend(<Vec<(BlockNumber, BlockHash, Index)>>::decode(&bytes)?);
     }
@@ -24924,16 +27894,24 @@ mod latest_block_header_cache_tests {
         let cache = LatestBlockHeaderCache::default();
         let (old_root, new_root) = (H256::from_low_u64_be(1), H256::from_low_u64_be(2));
         cache.update(header_with_state_root(1, old_root));
-        cache.remember_state_root_on_disk(old_root);
+        let gen1 = cache.state_root_generation();
+        cache.remember_state_root_on_disk(old_root, gen1);
         assert!(cache.state_root_known_on_disk(old_root));
+
+        // Resetting head-state availability without changing the header rejects stale misses.
+        cache.forget_state_root_on_disk();
+        assert!(!cache.state_root_known_on_disk(old_root));
+        cache.remember_state_root_on_disk(old_root, gen1);
+        assert!(!cache.state_root_known_on_disk(old_root));
 
         cache.update(header_with_state_root(2, new_root));
         assert!(!cache.state_root_known_on_disk(old_root));
         // A check that started at the old head and finished after the update.
-        cache.remember_state_root_on_disk(old_root);
+        cache.remember_state_root_on_disk(old_root, gen1);
         assert!(!cache.state_root_known_on_disk(old_root));
 
-        cache.remember_state_root_on_disk(new_root);
+        let gen2 = cache.state_root_generation();
+        cache.remember_state_root_on_disk(new_root, gen2);
         assert!(cache.state_root_known_on_disk(new_root));
     }
 }
@@ -32028,26 +35006,36 @@ mod cross_contract_storage_bfs_tests {
             "matching-hash contract in same batch must still resolve"
         );
 
-        // 3. `open_snap_range_read_context` on an unreachable historical state root sets
-        //    `state_root_pinned = false`, so EVEN `prefetch_pinned_storage_tries_batch` upgrades
-        //    to full verification (both root AND depth-1 child, including single-target batches!)
-        //    and fails loudly with `TrieError::Verify` on the poisoned child!
+        // 3. `open_snap_range_read_context` on an unreachable historical state root now rejects
+        //    with `StoreError::StateUnavailable` (never silently serving canonical disk state),
+        //    and an unpinned `TrieReadContext` (`state_root_pinned == false`) still upgrades
+        //    `prefetch_pinned_storage_tries_batch` to full verification (both root AND depth-1
+        //    child, including single-target batches!) and fails loudly with `TrieError::Verify`
+        //    on the poisoned child.
         let unreachable_hist_root = keccak(b"unreachable_historical_state_root");
-        let snap_ctx = store
+        let snap_err = store
             .open_snap_range_read_context(unreachable_hist_root)
-            .expect("open snap range ctx");
-        assert!(!snap_ctx.state_root_pinned);
-        let mut t_snap_child = snap_ctx
+            .err()
+            .expect("unreachable snap root must fail with StateUnavailable");
+        assert!(
+            matches!(snap_err, StoreError::StateUnavailable { .. }),
+            "expected StoreError::StateUnavailable for unreachable snap root, got {snap_err:?}"
+        );
+        let mut unpinned_ctx = store
+            .open_trie_read_context(child_state_root)
+            .expect("open trie_ctx for unpinned verification check");
+        unpinned_ctx.state_root_pinned = false;
+        let mut t_snap_child = unpinned_ctx
             .open_pinned_storage_trie(addr_bad_disk_child, root_bad_disk_child, None, false)
-            .expect("open snap child");
+            .expect("open unpinned child");
         let mut snap_targets: Vec<(&mut PinnedStorageTrie, &[Nibbles])> =
             vec![(&mut t_snap_child, &p2)];
-        let err = snap_ctx
+        let err = unpinned_ctx
             .prefetch_pinned_storage_tries_batch(None, &mut snap_targets, false, None)
-            .expect_err("unreachable snap context must fail loudly on poisoned child");
+            .expect_err("unpinned context must fail loudly on poisoned child");
         assert!(
             matches!(err, StoreError::Trie(ethrex_trie::TrieError::Verify(_))),
-            "expected TrieError::Verify on unreachable snap child mismatch, got {err:?}"
+            "expected TrieError::Verify on unpinned child mismatch, got {err:?}"
         );
     }
 
@@ -32411,6 +35399,40 @@ mod cross_contract_storage_bfs_tests {
             "empty-RLP tombstone must remain unresolved NodeRef::Hash"
         );
         assert!(matches!(t_good_child.trie().root, NodeRef::Node(_, _)));
+    }
+
+    #[tokio::test]
+    async fn delete_body_invalidates_recent_body_hashes_cache() {
+        let mut store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        store
+            .add_initial_state(Genesis::default())
+            .await
+            .expect("genesis");
+        let genesis = store.get_block_header(0).unwrap().unwrap();
+        let b1 = Block::new(
+            BlockHeader {
+                parent_hash: genesis.hash(),
+                number: 1,
+                state_root: genesis.state_root,
+                timestamp: genesis.timestamp + 12,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let b1_hash = b1.hash();
+        store.add_block(b1).await.expect("add b1");
+        store.wait_for_persistence_idle().await.expect("drain");
+
+        // Warm `recent_body_hashes` with a positive hit.
+        assert!(store.has_block_body_sync(b1_hash).unwrap());
+        // Deleting from `BODIES` through `Store::delete` MUST evict the positive cache entry.
+        store
+            .delete(BODIES, b1_hash.encode_to_vec())
+            .expect("delete body");
+        assert!(
+            !store.has_block_body_sync(b1_hash).unwrap(),
+            "Store::delete(BODIES, ..) must invalidate RecentBodyHashes"
+        );
     }
 }
 

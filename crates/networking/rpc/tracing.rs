@@ -1029,9 +1029,9 @@ impl RawRpcHandler for TraceCallRequest {
         let started = Instant::now();
         let storage = &context.storage;
         let not_found = || RpcErr::Internal("Block not Found".to_string());
-        let (block_number, block_hash, header) = if self.block == BlockTag::Latest {
+        let (_block_number, block_hash, header) = if self.block == BlockTag::Latest {
             // The head, whose header is in memory.
-            let latest = storage.get_latest_block_header();
+            let latest = storage.try_get_latest_block_header()?;
             (latest.number, latest.hash(), (*latest).clone())
         } else {
             let block_number = self
@@ -1081,12 +1081,17 @@ impl RawRpcHandler for TraceCallRequest {
             // The nonce, when missing, is read from this same state by the trace itself.
             None => (TraceCallState::Stored(header), 0),
             Some(block) => tokio::time::timeout(remaining(), async {
-                // A missing nonce comes from the block's committed state, read first, as
-                // `handle` reads it.
+                // A missing nonce comes from the resolved block's committed state when
+                // available (keyed by `block_hash`, never re-resolving `block_number` against
+                // a concurrent FCU); when the block's state is not stored (the replay case),
+                // leave nonce unset instead of failing before replay.
                 if transaction.nonce.is_none() {
-                    transaction.nonce = storage
-                        .get_nonce_by_account_address(block_number, transaction.from)
-                        .await?;
+                    transaction.nonce =
+                        match storage.get_account_info_by_hash(block_hash, transaction.from) {
+                            Ok(info) => info.map(|i| i.nonce),
+                            Err(StoreError::StateUnavailable(_)) => None,
+                            Err(err) => return Err(err.into()),
+                        };
                 }
                 let parents = blockchain
                     .trace_parents(block.header.parent_hash, reexec)
@@ -1277,10 +1282,14 @@ impl RpcHandler for TraceCallRequest {
         let mut transaction = match self.transaction.nonce {
             Some(_) => self.transaction.clone(),
             None => {
-                let nonce = context
+                let nonce = match context
                     .storage
-                    .get_nonce_by_account_address(block_number, self.transaction.from)
-                    .await?;
+                    .get_account_info_by_hash(block.hash(), self.transaction.from)
+                {
+                    Ok(info) => info.map(|i| i.nonce),
+                    Err(StoreError::StateUnavailable(_)) => None,
+                    Err(err) => return Err(err.into()),
+                };
                 let mut transaction = self.transaction.clone();
                 transaction.nonce = nonce;
                 transaction

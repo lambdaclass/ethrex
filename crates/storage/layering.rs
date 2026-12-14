@@ -1981,13 +1981,14 @@ impl TrieLayerCache {
         let mut layers_to_commit = vec![];
         let mut current_state_root = state_root;
         while let Some(entry) = self.layers.remove(&current_state_root) {
+            let layer_root = current_state_root;
             let layer = Arc::unwrap_or_clone(entry.layer);
             current_state_root = layer.parent;
-            layers_to_commit.push(layer);
+            layers_to_commit.push((layer_root, layer));
         }
         // `layers_to_commit` is built by walking parent links from `state_root`,
         // so `.first()` is the newest layer (the one at `state_root` itself).
-        let top_layer_id = layers_to_commit.first()?.id;
+        let top_layer_id = layers_to_commit.first()?.1.id;
         // older layers are useless
         let mut orphans = Vec::new();
         self.layers.retain(|_, entry| {
@@ -2012,6 +2013,7 @@ impl TrieLayerCache {
         self.index.retire(
             layers_to_commit
                 .iter()
+                .map(|(_, l)| l)
                 .chain(orphans.iter().map(Arc::as_ref)),
         );
         drop(orphans);
@@ -2020,9 +2022,10 @@ impl TrieLayerCache {
         let committed = layers_to_commit
             .into_iter()
             .rev()
-            .map(|layer| CommittedLayer {
+            .map(|(layer_root, layer)| CommittedLayer {
                 block_number: layer.block_number,
                 block_hash: layer.block_hash,
+                state_root: layer_root,
                 parent_state_root: layer.parent,
                 nodes: layer.nodes.into_vec(),
                 wiped_storages: layer.wiped_storages,
@@ -2043,6 +2046,8 @@ pub struct CommittedLayer {
     pub block_number: BlockNumber,
     /// Block hash of the committed block.
     pub block_hash: H256,
+    /// Post-state root produced by this layer.
+    pub state_root: H256,
     /// Pre-state root of the committed block (the state to return to on rollback).
     pub parent_state_root: H256,
     /// Merged trie node updates in oldest-first order, ready for a sequential disk write.

@@ -1662,10 +1662,13 @@ async fn validate_ancestors(
 
     // Check if the block has already been invalidated
     if let Some(latest_valid_hash) = child_invalid {
-        return Ok(Some(PayloadStatus::invalid_with(
-            latest_valid_hash,
-            "Header has been previously invalidated.".into(),
-        )));
+        return Ok(Some(
+            super::fork_choice::invalid_payload_status_with_normalized_ancestor(
+                &context.storage,
+                latest_valid_hash,
+                "Header has been previously invalidated.".into(),
+            )?,
+        ));
     }
 
     // Check if the parent block has already been invalidated
@@ -1681,10 +1684,13 @@ async fn validate_ancestors(
         })
         .await
         .map_err(|e| RpcErr::Internal(format!("invalid ancestor record task failed: {e}")))??;
-        return Ok(Some(PayloadStatus::invalid_with(
-            latest_valid_hash,
-            "Parent header has been previously invalidated.".into(),
-        )));
+        return Ok(Some(
+            super::fork_choice::invalid_payload_status_with_normalized_ancestor(
+                &context.storage,
+                latest_valid_hash,
+                "Parent header has been previously invalidated.".into(),
+            )?,
+        ));
     }
 
     Ok(None)
@@ -3108,10 +3114,9 @@ async fn try_execute_payload(
 ///   "doesn't extend the canonical chain".
 /// - ACCEPTED otherwise: its parent is a known block off the head.
 ///
-/// The head is the one the database holds ([`Store::durable_canonical_head_hash`]), not
-/// an in-memory copy: a forkchoice update moves the in-memory head before its write
-/// commits (and back if it fails), and publishes the committed snapshot only after the
-/// write returns to it, which an update whose caller was dropped mid-write never does.
+/// The head is read from the database ([`Store::durable_canonical_head_hash`]) under the
+/// FCU commit seqlock and determinacy guard so an in-flight or indeterminate commit is never
+/// observed prematurely.
 ///
 /// Only the stash paths call this, never a payload that executes, so the read is off the
 /// normal `newPayload` path.
@@ -3248,6 +3253,12 @@ async fn classify_execution(
             syncer.sync_to_head(block_hash);
             Ok(PayloadStatus::syncing())
         }
+        // Local VM database failures are infrastructure errors, never deterministic consensus
+        // invalidity: never persist an invalid-ancestor / bad-block record or answer INVALID.
+        Err(ChainError::EvmError(ethrex_vm::EvmError::DB(error))) => {
+            warn!(%block_hash, %block_number, "Database error executing block: {error}");
+            Err(RpcErr::Internal(error))
+        }
         // A block already on our canonical chain was validated when it joined it, so a
         // failed re-execution means the parent state we rebuilt for it is wrong, not that
         // the block is. Recording it as bad would make us reject our own canonical chain
@@ -3277,10 +3288,11 @@ async fn classify_execution(
                 ChainError::EvmError(error) => error.to_string(),
                 other => other.to_string(),
             };
-            Ok(PayloadStatus::invalid_with(
+            super::fork_choice::invalid_payload_status_with_normalized_ancestor(
+                &storage,
                 latest_valid_hash,
                 validation_error,
-            ))
+            )
         }
         // The execution-apis spec: "If any of the above fails due to errors unrelated to
         // the normal processing flow of the method, client software MUST respond with an
@@ -6811,10 +6823,10 @@ mod tests {
         entered_rx
             .await
             .expect("the forkchoice write reaches its commit");
-        assert_eq!(
+        assert_ne!(
             store.get_latest_block_header().hash(),
             parent_hash,
-            "the in-memory head moves before the commit"
+            "the in-memory head does not move before the commit succeeds"
         );
         (store, child, update, release_tx, landed_rx)
     }
@@ -6835,32 +6847,38 @@ mod tests {
     }
 
     /// A payload stashed because its parent's state is missing is answered against the
-    /// head the database holds. While a forkchoice update making the payload's parent the
-    /// head is held before its commit, the in-memory head already names the parent, but the
-    /// parent is not canonical yet: ACCEPTED. Once the update commits, the same payload
-    /// builds on our head: SYNCING.
+    /// durable head synchronized with the FCU commit seqlock. While a forkchoice update
+    /// making the payload's parent the head is held mid-commit, the in-memory head has not
+    /// moved yet, and a concurrent `newPayload` waits for the commit to settle rather than
+    /// observing an unconfirmed head; once the commit lands, it answers SYNCING.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stash_status_uses_the_durable_head_not_a_pending_forkchoice() {
         let (store, child, update, release, _landed) =
             stash_with_held_forkchoice_to_its_parent().await;
         let ctx = default_context_with_storage(store.clone()).await;
 
-        let pending = send_v4(&ctx, &child).await;
-        assert_eq!(pending["status"], "ACCEPTED", "{pending}");
+        assert_ne!(
+            store.canonical_head_snapshot().1.hash(),
+            child.parent_hash,
+            "the committed-head snapshot does not advance before commit"
+        );
+
+        let inflight_ctx = ctx.clone();
+        let inflight_child = child.clone();
+        let inflight = tokio::spawn(async move { send_v4(&inflight_ctx, &inflight_child).await });
 
         release.send(()).unwrap();
         update
             .await
             .unwrap()
             .expect("the forkchoice update commits");
-        let committed = send_v4(&ctx, &child).await;
+        let committed = inflight.await.unwrap();
         assert_eq!(committed["status"], "SYNCING", "{committed}");
     }
 
-    /// The same, for a forkchoice update whose caller is dropped while its write is held:
-    /// the write still commits, but the committed-head snapshot is never published, so it
-    /// keeps naming the old head. The payload builds on the head the database holds:
-    /// SYNCING.
+    /// For a forkchoice update whose caller is dropped while its write is held, the
+    /// commit-owned blocking task still commits AND publishes the committed-head snapshot
+    /// and in-memory head, and `newPayload` for a child of that head answers SYNCING.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stash_status_uses_the_durable_head_after_a_dropped_forkchoice() {
         let (store, child, update, release, landed) =
@@ -6873,14 +6891,19 @@ mod tests {
         landed
             .await
             .expect("the dropped update's write still lands");
-        assert_ne!(
-            store.canonical_head_snapshot().1.hash(),
-            child.parent_hash,
-            "the committed-head snapshot was never published"
-        );
 
         let response = send_v4(&ctx, &child).await;
         assert_eq!(response["status"], "SYNCING", "{response}");
+        assert_eq!(
+            store.canonical_head_snapshot().1.hash(),
+            child.parent_hash,
+            "commit-owned publication updates the committed-head snapshot even after caller drop"
+        );
+        assert_eq!(
+            store.get_latest_block_header().hash(),
+            child.parent_hash,
+            "commit-owned publication updates the in-memory head even after caller drop"
+        );
     }
 
     /// `payload` with `tx` appended to its transactions, encoded as the engine API sends it.

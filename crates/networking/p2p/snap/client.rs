@@ -314,7 +314,7 @@ pub async fn request_account_range(
                 diagnostics,
             )
             .await
-            .expect("Should be able to update pivot")
+            .map_err(|err| SnapError::PivotUpdate(Box::new(err)))?;
         }
 
         tokio::spawn(request_account_range_worker(

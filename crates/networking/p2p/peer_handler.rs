@@ -59,6 +59,9 @@ pub struct PeerHandler {
     /// guessing a block number that any peer — including one on a different chain with
     /// the same history (e.g. a shadowfork's parent network) — may answer.
     pub latest_fcu_head: Arc<tokio::sync::Mutex<H256>>,
+    /// Lock-free view of `SyncManager`'s authoritative `SyncTargetState` once initialized,
+    /// read directly by snap pivot selection so it never diverges from the manager's target.
+    pub(crate) shared_sync_target: Arc<std::sync::OnceLock<crate::sync_manager::SharedSyncTarget>>,
 }
 
 pub enum BlockRequestOrder {
@@ -163,6 +166,7 @@ impl PeerHandler {
             peer_table,
             initiator,
             latest_fcu_head: Arc::new(tokio::sync::Mutex::new(H256::zero())),
+            shared_sync_target: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -325,7 +329,11 @@ impl PeerHandler {
 
         *METRICS.headers_download_start_time.lock().await = Some(SystemTime::now());
 
+        const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 64;
+        const MAX_NO_FREE_PEERS_POLLS: usize = 3_000; // ~30s with 10ms sleep
         let mut logged_no_free_peers_count = 0;
+        let mut consecutive_empty_chunks = 0usize;
+        let mut no_free_peers_polls = 0usize;
 
         loop {
             if let Ok((headers, peer_id, _connection, startblock, previous_chunk_limit)) =
@@ -334,6 +342,16 @@ impl PeerHandler {
                 trace!("We received a download chunk from peer");
                 if headers.is_empty() {
                     self.peer_table.record_failure(peer_id)?;
+                    consecutive_empty_chunks += 1;
+                    if consecutive_empty_chunks >= MAX_CONSECUTIVE_EMPTY_CHUNKS {
+                        warn!(
+                            startblock,
+                            previous_chunk_limit,
+                            consecutive_empty_chunks,
+                            "Aborting block header download after repeated empty chunk responses"
+                        );
+                        return Ok(None);
+                    }
 
                     debug!("Failed to download chunk from peer. Downloader {peer_id} freed");
 
@@ -342,6 +360,8 @@ impl PeerHandler {
 
                     continue; // Retry with the next peer
                 }
+                consecutive_empty_chunks = 0;
+                no_free_peers_polls = 0;
 
                 downloaded_count += headers.len() as u64;
 
@@ -383,6 +403,11 @@ impl PeerHandler {
                 .get_best_peer(SUPPORTED_ETH_CAPABILITIES.to_vec())
                 .await?
             else {
+                no_free_peers_polls += 1;
+                if no_free_peers_polls >= MAX_NO_FREE_PEERS_POLLS {
+                    warn!("Aborting block header download after waiting without free peers");
+                    return Ok(None);
+                }
                 // Log ~ once every 10 seconds
                 if logged_no_free_peers_count == 0 {
                     trace!("We are missing peers in request_block_headers");
@@ -393,6 +418,7 @@ impl PeerHandler {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 continue;
             };
+            no_free_peers_polls = 0;
 
             let Some((startblock, chunk_limit)) = tasks_queue_not_started.pop_front() else {
                 if downloaded_count >= block_count {
