@@ -108,7 +108,9 @@ fn parse_duration_rejects_durations_that_do_not_fit() {
     assert_eq!(parse_duration(format!("{}s", "5".repeat(100))), None);
     assert_eq!(parse_duration(format!("{}h", u64::MAX)), None);
     assert_eq!(parse_duration(format!("{}m", f64::MAX)), None);
+    // Each component fits on its own; only their sum overflows.
     let near_max = format!("{}s", u64::MAX / 2 + 1);
+    assert!(parse_duration(near_max.clone()).is_some());
     assert_eq!(parse_duration(format!("{near_max}{near_max}")), None);
     // The subsecond units count whole micro- or nanoseconds in a `u64`; a magnitude past
     // that is rejected, not saturated to a wrong finite duration.
@@ -133,12 +135,24 @@ fn parse_duration_rejects_durations_that_do_not_fit() {
         Some(Duration::from_micros(u64::MAX / 1000 * 1000))
     );
     assert_eq!(parse_duration(format!("{}ms", u64::MAX / 1000 + 1)), None);
-    // A count with decimals goes through an `f64`: 2^64 itself is rejected, the largest
-    // `f64` below it still fits.
-    assert_eq!(parse_duration("18446744073709551616.0ns".to_string()), None);
+    // A count with decimals converts exactly too, at the same boundary.
     assert_eq!(
-        parse_duration("18446744073709549568.0ns".to_string()),
-        Some(Duration::from_nanos(18_446_744_073_709_549_568))
+        parse_duration(format!("{}.0ns", u64::MAX)),
+        Some(Duration::from_nanos(u64::MAX))
+    );
+    assert_eq!(
+        parse_duration("18446744073709551.615us".to_string()),
+        Some(Duration::from_nanos(u64::MAX))
+    );
+    assert_eq!(parse_duration("18446744073709551.616us".to_string()), None);
+    assert_eq!(parse_duration("0.0004ms".to_string()), Some(Duration::ZERO));
+    assert_eq!(
+        parse_duration("0.0005ms".to_string()),
+        Some(Duration::from_micros(1))
+    );
+    assert_eq!(
+        parse_duration(".5ns".to_string()),
+        Some(Duration::from_nanos(1))
     );
     assert_eq!(
         parse_duration("1.5ms".to_string()),
