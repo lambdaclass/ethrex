@@ -31,8 +31,9 @@
 //! waits for the worker's publish hook (`store::publish_hook`), which holds the worker's
 //! pre-swap result until it has seen the swap. Each round is classified by what the hooks
 //! saw: `Raced`, or one of the two serialized orderings a persist gate allows. Every round
-//! must keep the overlay, and a round the hooks cannot classify fails the test. On main
-//! every round races and loses the overlay.
+//! must keep the overlay, and a round the hooks cannot classify fails the test. On main,
+//! the hooks make the worker publish after the swap: in a run of 20 rounds each, all 20
+//! were `Raced` and lost the overlay.
 
 use super::*;
 use crate::api::tables::STATE_HISTORY;
