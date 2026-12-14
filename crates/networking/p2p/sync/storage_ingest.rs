@@ -50,14 +50,14 @@ use crate::sync::flat_staging::{SHARD_COUNT, SnapFlatStaging, shard_for_account}
 use crate::sync::{AccountStorageRoots, SyncError, block_is_stale, snap_cycle_barrier};
 use crate::utils::current_unix_time;
 
-/// Bounded per-shard channel depth (16 shards × 32 = 512 queued batches max).
-pub const WRITER_SHARD_QUEUE_DEPTH: usize = 32;
+/// Bounded per-shard channel depth (16 shards × 64 = 1,024 queued batches max).
+pub const WRITER_SHARD_QUEUE_DEPTH: usize = 64;
 
-/// Number of flat account entries buffered per shard before flushing a sorted segment.
-const ACCOUNT_SHARD_FLUSH_ENTRIES: usize = 16_384;
+/// Number of flat account entries buffered per shard before flushing a sorted segment (~18 MiB).
+const ACCOUNT_SHARD_FLUSH_ENTRIES: usize = 131_072;
 
-/// Number of flat storage slots buffered per shard before flushing a sorted segment.
-const STORAGE_SHARD_FLUSH_SLOTS: usize = 32_768;
+/// Number of flat storage slots buffered per shard before flushing a sorted segment (~20 MiB).
+const STORAGE_SHARD_FLUSH_SLOTS: usize = 262_144;
 
 /// Number of trie nodes buffered per shard before issuing a RocksDB/Store write batch.
 const TRIE_SHARD_FLUSH_NODES: usize = 20_000;
@@ -125,6 +125,7 @@ impl ParallelFlatAccountWriters {
                 let _cycle_guard = cycle_guard;
                 let mut buf: Vec<(H256, AccountState)> =
                     Vec::with_capacity(ACCOUNT_SHARD_FLUSH_ENTRIES);
+                let mut prev_flush: Option<JoinHandle<Result<(), SyncError>>> = None;
                 while let Some(batch) = rx.recv().await {
                     qdepth.fetch_sub(1, Ordering::Relaxed);
                     if cancelled.load(Ordering::Acquire) {
@@ -133,22 +134,29 @@ impl ParallelFlatAccountWriters {
                     }
                     buf.extend(batch);
                     if buf.len() >= ACCOUNT_SHARD_FLUSH_ENTRIES {
+                        if let Some(handle) = prev_flush.take() {
+                            handle.await??;
+                        }
                         let to_flush = std::mem::replace(
                             &mut buf,
                             Vec::with_capacity(ACCOUNT_SHARD_FLUSH_ENTRIES),
                         );
                         let st = staging.clone();
                         let dus = disk_us.clone();
-                        tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
-                            let t0 = Instant::now();
-                            st.write_account_batch(shard, to_flush)?;
-                            let elapsed = t0.elapsed();
-                            dus.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
-                            SNAP_TELEMETRY.record_disk_write(elapsed);
-                            Ok(())
-                        })
-                        .await??;
+                        prev_flush = Some(tokio::task::spawn_blocking(
+                            move || -> Result<(), SyncError> {
+                                let t0 = Instant::now();
+                                st.write_account_batch(shard, to_flush)?;
+                                let elapsed = t0.elapsed();
+                                dus.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+                                SNAP_TELEMETRY.record_disk_write(elapsed);
+                                Ok(())
+                            },
+                        ));
                     }
+                }
+                if let Some(handle) = prev_flush.take() {
+                    handle.await??;
                 }
                 if !buf.is_empty() && !cancelled.load(Ordering::Acquire) {
                     let st = staging.clone();
@@ -289,37 +297,33 @@ impl ParallelFlatStorageWriters {
                 let mut buf: Vec<(H256, H256, U256)> =
                     Vec::with_capacity(STORAGE_SHARD_FLUSH_SLOTS);
                 let mut buf_accounts: HashSet<H256> = HashSet::new();
+                let mut pending_replaces: HashSet<H256> = HashSet::new();
+                let mut prev_flush: Option<JoinHandle<Result<u64, SyncError>>> = None;
+                let mut marked_insert_start = false;
                 while let Some(msg) = rx.recv().await {
                     qdepth.fetch_sub(1, Ordering::Relaxed);
                     if cancelled.load(Ordering::Acquire) {
                         buf.clear();
                         buf_accounts.clear();
+                        pending_replaces.clear();
                         break;
                     }
-                    METRICS
-                        .storage_tries_insert_start_time
-                        .lock()
-                        .await
-                        .get_or_insert_with(SystemTime::now);
-                    let count = msg.slots.len() as u64;
+                    if !marked_insert_start {
+                        marked_insert_start = true;
+                        METRICS
+                            .storage_tries_insert_start_time
+                            .lock()
+                            .await
+                            .get_or_insert_with(SystemTime::now);
+                    }
                     if msg.replace_account {
                         // P2-2: Only scan `buf` when `msg.account` actually has buffered slots
-                        // in memory (O(1) skip for distinct single-slot replacements).
+                        // in memory (O(1) skip for distinct single-slot replacements), and batch
+                        // on-disk tombstone replacement once per 20 MiB shard flush.
                         if buf_accounts.remove(&msg.account) {
                             buf.retain(|(a, _, _)| *a != msg.account);
                         }
-                        let st = staging.clone();
-                        let acct = msg.account;
-                        let dus_inner = dus.clone();
-                        tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
-                            let t0 = Instant::now();
-                            st.clear_account_storage_for_replacement(acct)?;
-                            let elapsed = t0.elapsed();
-                            dus_inner.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
-                            SNAP_TELEMETRY.record_disk_write(elapsed);
-                            Ok(())
-                        })
-                        .await??;
+                        pending_replaces.insert(msg.account);
                     }
                     buf_accounts.insert(msg.account);
                     buf.reserve(msg.slots.len());
@@ -327,46 +331,72 @@ impl ParallelFlatStorageWriters {
                         buf.push((msg.account, slot_hash, val));
                     }
                     if buf.len() >= STORAGE_SHARD_FLUSH_SLOTS {
+                        // Pipeline: wait for at most 1 prior in-flight flush (preserving strict
+                        // per-shard FIFO ordering) while draining `rx` into `buf` concurrently.
+                        if let Some(handle) = prev_flush.take() {
+                            let flushed_count = handle.await??;
+                            sw.fetch_add(flushed_count, Ordering::Relaxed);
+                            SNAP_TELEMETRY.record_persisted_slots(flushed_count);
+                            METRICS.storage_leaves_inserted.inc_by(flushed_count);
+                        }
                         let to_flush = std::mem::replace(
                             &mut buf,
                             Vec::with_capacity(STORAGE_SHARD_FLUSH_SLOTS),
                         );
                         buf_accounts.clear();
+                        let replaces: Vec<H256> = pending_replaces.drain().collect();
                         let flushed_count = to_flush.len() as u64;
                         let st = staging.clone();
                         let dus_inner = dus.clone();
-                        tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
-                            let t0 = Instant::now();
-                            st.write_storage_batch(shard, to_flush)?;
-                            let elapsed = t0.elapsed();
-                            dus_inner.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
-                            SNAP_TELEMETRY.record_disk_write(elapsed);
-                            Ok(())
-                        })
-                        .await??;
-                        sw.fetch_add(flushed_count, Ordering::Relaxed);
-                        SNAP_TELEMETRY.record_persisted_slots(flushed_count);
-                        METRICS.storage_leaves_inserted.inc_by(flushed_count);
-                    } else {
-                        let _ = count;
+                        prev_flush = Some(tokio::task::spawn_blocking(
+                            move || -> Result<u64, SyncError> {
+                                let t0 = Instant::now();
+                                if !replaces.is_empty() {
+                                    st.clear_accounts_storage_for_replacement_batch(
+                                        shard, &replaces,
+                                    )?;
+                                }
+                                st.write_storage_batch(shard, to_flush)?;
+                                let elapsed = t0.elapsed();
+                                dus_inner.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+                                SNAP_TELEMETRY.record_disk_write(elapsed);
+                                Ok(flushed_count)
+                            },
+                        ));
                     }
                 }
-                if !buf.is_empty() && !cancelled.load(Ordering::Acquire) {
+                if let Some(handle) = prev_flush.take() {
+                    let flushed_count = handle.await??;
+                    sw.fetch_add(flushed_count, Ordering::Relaxed);
+                    SNAP_TELEMETRY.record_persisted_slots(flushed_count);
+                    METRICS.storage_leaves_inserted.inc_by(flushed_count);
+                }
+                if (!buf.is_empty() || !pending_replaces.is_empty())
+                    && !cancelled.load(Ordering::Acquire)
+                {
                     let flushed_count = buf.len() as u64;
+                    let replaces: Vec<H256> = pending_replaces.drain().collect();
                     let st = staging.clone();
                     let dus_inner = dus.clone();
                     tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
                         let t0 = Instant::now();
-                        st.write_storage_batch(shard, buf)?;
+                        if !replaces.is_empty() {
+                            st.clear_accounts_storage_for_replacement_batch(shard, &replaces)?;
+                        }
+                        if !buf.is_empty() {
+                            st.write_storage_batch(shard, buf)?;
+                        }
                         let elapsed = t0.elapsed();
                         dus_inner.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
                         SNAP_TELEMETRY.record_disk_write(elapsed);
                         Ok(())
                     })
                     .await??;
-                    sw.fetch_add(flushed_count, Ordering::Relaxed);
-                    SNAP_TELEMETRY.record_persisted_slots(flushed_count);
-                    METRICS.storage_leaves_inserted.inc_by(flushed_count);
+                    if flushed_count > 0 {
+                        sw.fetch_add(flushed_count, Ordering::Relaxed);
+                        SNAP_TELEMETRY.record_persisted_slots(flushed_count);
+                        METRICS.storage_leaves_inserted.inc_by(flushed_count);
+                    }
                 }
                 *METRICS.storage_tries_insert_end_time.lock().await = Some(SystemTime::now());
                 Ok(())
@@ -401,7 +431,7 @@ impl ParallelFlatStorageWriters {
         slots: Arc<[(H256, U256)]>,
         replace_account: bool,
     ) -> Result<(), SnapError> {
-        if slots.is_empty() {
+        if slots.is_empty() && !replace_account {
             return Ok(());
         }
         let Some((&last, others)) = accounts.split_last() else {

@@ -19,7 +19,7 @@ use ethrex_rlp::decode::RLPDecode;
 #[cfg(not(feature = "rocksdb"))]
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::{Store, error::StoreError};
-use rayon::iter::{ParallelBridge, ParallelIterator};
+use rayon::iter::{IntoParallelIterator, ParallelBridge, ParallelIterator};
 use tracing::{debug, error, info, warn};
 
 use crate::metrics::{CurrentStepValue, METRICS};
@@ -44,7 +44,8 @@ use crate::sync::bal_healing::advance_state_via_bals;
 use crate::sync::code_collector::{CodeHashCollector, download_required_codes};
 use crate::sync::flat_healing::{FlatHealingTimings, heal_flat_state_wrap, heal_flat_storage};
 use crate::sync::flat_staging::{
-    ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, SnapFlatStaging, log_staging_summary,
+    ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, SHARD_COUNT, SnapFlatStaging,
+    log_staging_summary,
 };
 use crate::sync::healing::{heal_state_trie_wrap_with_barrier, heal_storage_trie_with_barrier};
 use crate::sync::snap2::{
@@ -906,12 +907,17 @@ async fn snap1_ethrexdb_direct_sync(
     let staging_dir = datadir.join(FLAT_STAGING_DIR_NAME);
     let has_pending_history = pending.is_some();
 
-    let (staging, resumed_progress) = if has_pending_history {
-        (Arc::new(SnapFlatStaging::open_fresh(staging_dir)?), None)
-    } else {
-        let (st, prog) = SnapFlatStaging::open_or_resume(staging_dir, genesis_hash)?;
-        (Arc::new(st), prog)
-    };
+    let open_guard = snap_cycle_barrier(datadir).read_owned().await;
+    let (staging, resumed_progress) = tokio::task::spawn_blocking(move || {
+        let _guard = open_guard;
+        if has_pending_history {
+            Ok::<_, SyncError>((Arc::new(SnapFlatStaging::open_fresh(staging_dir)?), None))
+        } else {
+            let (st, prog) = SnapFlatStaging::open_or_resume(staging_dir, genesis_hash)?;
+            Ok((Arc::new(st), prog))
+        }
+    })
+    .await??;
 
     let mut storage_accounts = AccountStorageRoots::default();
     let mut history = pending.map(|h| h.hashes);
@@ -955,44 +961,64 @@ async fn snap1_ethrexdb_direct_sync(
             tokio::task::spawn_blocking(move || -> Result<ResumedLists, SyncError> {
                 let _guard = resume_guard;
                 const RESUME_CODE_CHUNK: usize = 4_096;
-                let mut reused = 0u64;
-                let mut code_chunk = Vec::with_capacity(RESUME_CODE_CHUNK);
-                let mut recent_codes = HashSet::with_capacity(RESUME_CODE_CHUNK * 2);
-                for (scanned, entry) in staging_scan.iter_all_accounts().enumerate() {
-                    if scanned.is_multiple_of(4_096) && cancel_resume_worker.load(Ordering::Acquire)
-                    {
-                        return Ok((verified_roots_map, pending_map, reused));
-                    }
-                    let (acct_hash, acct) = entry?;
-                    if acct.storage_root != *EMPTY_TRIE_HASH {
-                        if verified_roots_map.get(&acct_hash) == Some(&acct.storage_root) {
-                            reused += 1;
-                        } else {
-                            pending_map.insert(acct_hash, (Some(acct.storage_root), Vec::new()));
-                        }
-                    }
-                    if acct.code_hash != *EMPTY_KECCAK_HASH {
-                        if recent_codes.len() >= RESUME_CODE_CHUNK * 4 {
-                            recent_codes.clear();
-                        }
-                        if recent_codes.insert(acct.code_hash)
-                            && !store_scan.has_account_code(acct.code_hash)?
+                type ShardScanOut = Result<(Vec<(H256, H256)>, u64), SyncError>;
+                let shard_results: Vec<ShardScanOut> = (0..SHARD_COUNT)
+                    .into_par_iter()
+                    .map(|shard| {
+                        let mut shard_reused = 0u64;
+                        let mut shard_pending = Vec::new();
+                        let mut code_chunk = Vec::with_capacity(RESUME_CODE_CHUNK);
+                        let mut recent_codes = HashSet::with_capacity(RESUME_CODE_CHUNK * 2);
+                        for (scanned, entry) in
+                            staging_scan.iter_account_shard_all(shard)?.enumerate()
                         {
-                            code_chunk.push(acct.code_hash);
-                            if code_chunk.len() >= RESUME_CODE_CHUNK {
-                                let send_batch = std::mem::replace(
-                                    &mut code_chunk,
-                                    Vec::with_capacity(RESUME_CODE_CHUNK),
-                                );
-                                if code_tx.blocking_send(send_batch).is_err() {
-                                    return Ok((verified_roots_map, pending_map, reused));
+                            if scanned.is_multiple_of(4_096)
+                                && cancel_resume_worker.load(Ordering::Acquire)
+                            {
+                                return Ok((shard_pending, shard_reused));
+                            }
+                            let (acct_hash, acct) = entry?;
+                            if acct.storage_root != *EMPTY_TRIE_HASH {
+                                if verified_roots_map.get(&acct_hash) == Some(&acct.storage_root) {
+                                    shard_reused += 1;
+                                } else {
+                                    shard_pending.push((acct_hash, acct.storage_root));
+                                }
+                            }
+                            if acct.code_hash != *EMPTY_KECCAK_HASH {
+                                if recent_codes.len() >= RESUME_CODE_CHUNK * 4 {
+                                    recent_codes.clear();
+                                }
+                                if recent_codes.insert(acct.code_hash)
+                                    && !store_scan.has_account_code(acct.code_hash)?
+                                {
+                                    code_chunk.push(acct.code_hash);
+                                    if code_chunk.len() >= RESUME_CODE_CHUNK {
+                                        let send_batch = std::mem::replace(
+                                            &mut code_chunk,
+                                            Vec::with_capacity(RESUME_CODE_CHUNK),
+                                        );
+                                        if code_tx.blocking_send(send_batch).is_err() {
+                                            return Ok((shard_pending, shard_reused));
+                                        }
+                                    }
                                 }
                             }
                         }
+                        if !code_chunk.is_empty() && !cancel_resume_worker.load(Ordering::Acquire) {
+                            let _ = code_tx.blocking_send(code_chunk);
+                        }
+                        Ok((shard_pending, shard_reused))
+                    })
+                    .collect();
+
+                let mut reused = 0u64;
+                for res in shard_results {
+                    let (shard_pending, shard_reused) = res?;
+                    reused += shard_reused;
+                    for (acct_hash, storage_root) in shard_pending {
+                        pending_map.insert(acct_hash, (Some(storage_root), Vec::new()));
                     }
-                }
-                if !code_chunk.is_empty() && !cancel_resume_worker.load(Ordering::Acquire) {
-                    let _ = code_tx.blocking_send(code_chunk);
                 }
                 Ok((verified_roots_map, pending_map, reused))
             });
@@ -1098,11 +1124,13 @@ async fn snap1_ethrexdb_direct_sync(
         account_download_ms = acct_t0.elapsed().as_millis() as u64;
         save_flat_staging_progress(
             &staging,
+            datadir,
             genesis_hash,
             pivot_header,
-            &storage_accounts,
+            &mut storage_accounts,
             true,
-        )?;
+        )
+        .await?;
     }
 
     // Detached speculative background bytecode downloader: bounded, cancellable, and never
@@ -1190,11 +1218,14 @@ async fn snap1_ethrexdb_direct_sync(
                 downloaded_storage_slots += round_stats.slots_downloaded;
                 if let Err(err) = save_flat_staging_progress(
                     &staging,
+                    datadir,
                     genesis_hash,
                     pivot_header,
-                    &storage_accounts,
+                    &mut storage_accounts,
                     true,
-                ) {
+                )
+                .await
+                {
                     let _ = bg_codes.cancel_and_drain().await;
                     return Err(err);
                 }
@@ -1385,8 +1416,12 @@ async fn snap1_ethrexdb_direct_sync(
     }
 
     diagnostics.write().await.current_phase = "ethrexdb_ingestion".to_string();
-    log_staging_summary(&staging);
-    let staging_mib = staging.disk_usage_bytes() / (1024 * 1024);
+    let staging_mib = staging
+        .spawn_blocking_guarded(|st| {
+            log_staging_summary(st);
+            Ok(st.disk_usage_bytes() / (1024 * 1024))
+        })
+        .await?;
 
     let rebuild_t0 = Instant::now();
     let target_store = store.clone();
@@ -1475,21 +1510,35 @@ async fn snap1_ethrexdb_direct_sync(
     finalize_res
 }
 
-fn save_flat_staging_progress(
-    staging: &SnapFlatStaging,
+async fn save_flat_staging_progress(
+    staging: &Arc<SnapFlatStaging>,
+    datadir: &Path,
     genesis_hash: H256,
     pivot_header: &BlockHeader,
-    storage_accounts: &AccountStorageRoots,
+    storage_accounts: &mut AccountStorageRoots,
     accounts_complete: bool,
 ) -> Result<(), SyncError> {
-    staging.commit_manifest(
-        genesis_hash,
-        accounts_complete,
-        pivot_header.number,
-        pivot_header.hash(),
-        pivot_header.state_root,
-        &storage_accounts.verified_storage_roots,
-    )
+    let st = staging.clone();
+    let pivot_number = pivot_header.number;
+    let pivot_hash = pivot_header.hash();
+    let pivot_state_root = pivot_header.state_root;
+    let verified = std::mem::take(&mut storage_accounts.verified_storage_roots);
+    let guard = snap_cycle_barrier(datadir).read_owned().await;
+    let (verified, res) = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let res = st.commit_manifest(
+            genesis_hash,
+            accounts_complete,
+            pivot_number,
+            pivot_hash,
+            pivot_state_root,
+            &verified,
+        );
+        (verified, res)
+    })
+    .await?;
+    storage_accounts.verified_storage_roots = verified;
+    res
 }
 
 /// P0-3 + P1-7: Stream missing required bytecodes directly from final healed flat staging in

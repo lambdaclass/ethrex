@@ -45,8 +45,9 @@ use crate::snap::telemetry::SNAP_TELEMETRY;
 use crate::snap::{RequestStorageTrieNodesError, SnapError};
 use crate::sync::code_collector::CodeHashCollector;
 use crate::sync::flat_staging::{
-    FlatAccountHashIndex, FlatStorageHashIndex, STORAGE_HASH_CACHE_DEPTH, SnapFlatStaging,
-    StorageIndexBuildOutcome, nibble_prefix_range,
+    AccountShardReaderCache, BranchChildAction, FlatAccountHashIndex, FlatStorageHashIndex,
+    STORAGE_HASH_CACHE_DEPTH, SnapFlatStaging, StorageIndexBuildOutcome, StorageShardReaderCache,
+    nibble_prefix_range,
 };
 use crate::sync::{AccountStorageRoots, SyncError};
 use crate::utils::current_unix_time;
@@ -161,24 +162,67 @@ pub async fn heal_flat_state_wrap(
     let pass_start = Instant::now();
     METRICS.current_step.set(CurrentStepValue::HealingState);
 
-    // Fast path: empty target state root.
+    // Fast path: empty target state root (offloaded via guarded `spawn_blocking` so Tokio never
+    // stalls and external cancellation cannot race a subsequent sync cycle — P1-1 / P2-5).
     if state_root == *EMPTY_TRIE_HASH {
-        staging.delete_account_range(H256::zero(), H256::repeat_byte(0xff), None, |acct| {
-            hash_index.invalidate_key(acct);
-            storage_accounts.remove_deleted_account(acct);
-            staging.clear_account_storage(acct)
-        })?;
+        let mut idx = std::mem::take(hash_index);
+        let returned_idx = staging
+            .spawn_blocking_guarded(move |st| -> Result<FlatAccountHashIndex, SyncError> {
+                let mut acct_cache = AccountShardReaderCache::new();
+                let mut stor_cache = StorageShardReaderCache::new();
+                st.delete_account_range_cached(
+                    &mut acct_cache,
+                    H256::zero(),
+                    H256::repeat_byte(0xff),
+                    None,
+                    |acct| {
+                        idx.invalidate_key(acct);
+                        st.delete_slot_range_cached(
+                            &mut stor_cache,
+                            acct,
+                            H256::zero(),
+                            H256::repeat_byte(0xff),
+                            None,
+                        )
+                    },
+                )?;
+                Ok(idx)
+            })
+            .await?;
+        *hash_index = returned_idx;
+        storage_accounts.accounts_with_storage_root.clear();
+        storage_accounts.healed_accounts.clear();
+        storage_accounts.verified_storage_roots.clear();
         timings.healing_ms += pass_start.elapsed().as_millis() as u64;
         return Ok(true);
     }
 
-    // Fast path: already matches `state_root` with zero P2P requests.
-    let verify_t0 = Instant::now();
-    let already_matches = hash_index.matches_subtree(staging, &Nibbles::default(), state_root)?;
-    let verify_elapsed = verify_t0.elapsed();
-    timings.verify_cpu_ms += verify_elapsed.as_millis() as u64;
-    SNAP_TELEMETRY.record_verify_cpu(verify_elapsed);
-    if already_matches {
+    // Incrementally refresh ONLY dirty depth-N buckets inside guarded `spawn_blocking` (O(dirty)
+    // in parallel across shards, zero full-shard rescan, zero Tokio worker blocking!).
+    if hash_index.has_dirty() {
+        let refresh_t0 = Instant::now();
+        let mut idx = std::mem::take(hash_index);
+        let (returned_idx, refreshed) = staging
+            .spawn_blocking_guarded(
+                move |st| -> Result<(FlatAccountHashIndex, usize), SyncError> {
+                    let count = idx.refresh_dirty(st)?;
+                    Ok((idx, count))
+                },
+            )
+            .await?;
+        *hash_index = returned_idx;
+        let refresh_elapsed = refresh_t0.elapsed();
+        timings.verify_cpu_ms += refresh_elapsed.as_millis() as u64;
+        SNAP_TELEMETRY.record_verify_cpu(refresh_elapsed);
+        debug!(
+            refreshed_buckets = refreshed,
+            elapsed_ms = refresh_elapsed.as_millis() as u64,
+            "Incrementally refreshed dirty flat account hash index buckets"
+        );
+    }
+
+    // Fast path: O(1) root hash comparison (~5 ns, zero disk I/O).
+    if hash_index.root_hash() == Some(state_root) {
         debug!(%state_root, "Flat account state already matches pivot root; skipping state healing");
         timings.healing_ms += pass_start.elapsed().as_millis() as u64;
         return Ok(true);
@@ -206,6 +250,158 @@ pub async fn heal_flat_state_wrap(
 
     timings.healing_ms += pass_start.elapsed().as_millis() as u64;
     Ok(healing_done)
+}
+
+struct StateBatchApplyOutput {
+    child_reqs: Vec<RequestMetadata>,
+    upserted_accounts: Vec<(H256, AccountState)>,
+    deleted_accounts: Vec<H256>,
+    leafs_applied: u64,
+    verify_elapsed: Duration,
+    write_elapsed: Duration,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_state_response(
+    peer_id: H256,
+    response: Result<(Vec<Node>, u64), SnapError>,
+    batch: Vec<RequestMetadata>,
+    rtt: Duration,
+    staging: &Arc<SnapFlatStaging>,
+    hash_index: &mut FlatAccountHashIndex,
+    peers: &PeerHandler,
+    paths: &mut BinaryHeap<DepthOrderedStateReq>,
+    leafs_healed: &mut u64,
+    global_leafs_healed: &mut u64,
+    downloads_success: &mut u64,
+    downloads_fail: &mut u64,
+    storage_accounts: &mut AccountStorageRoots,
+    code_hash_collector: &mut CodeHashCollector,
+    timings: &mut FlatHealingTimings,
+) -> Result<(), SyncError> {
+    timings.wait_peer_ms += rtt.as_millis() as u64;
+    match response {
+        Ok((nodes, verified_bytes)) => {
+            peers
+                .snap_scheduler
+                .record_success(peer_id, verified_bytes, rtt, Instant::now());
+            SNAP_TELEMETRY.record_verified_network_bytes(verified_bytes);
+            peers.peer_table.record_success(peer_id)?;
+            *downloads_success += 1;
+            let received = nodes.len();
+            // Re-queue any trailing paths the peer truncated.
+            if received < batch.len() {
+                for missed in batch.iter().skip(received) {
+                    paths.push(DepthOrderedStateReq(missed.clone()));
+                }
+            }
+
+            // Offload all disk scans, subtrie hashing, and staging mutations to guarded
+            // `spawn_blocking` so Tokio worker threads (and `PeerTable` / RPC actors) are NEVER
+            // blocked and external cancellation cannot race a subsequent sync cycle (P1-1).
+            let mut idx = std::mem::take(hash_index);
+            let (returned_idx, out) = staging
+                .spawn_blocking_guarded(
+                    move |st| -> Result<(FlatAccountHashIndex, StateBatchApplyOutput), SyncError> {
+                        let mut pairs: Vec<(RequestMetadata, Node)> =
+                            batch.into_iter().zip(nodes).collect();
+                        // Sort by path so consecutive nodes stay within the same shard and advance
+                        // monotonically through `AccountShardReaderCache`.
+                        pairs.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+
+                        let mut acct_cache = AccountShardReaderCache::new();
+                        let mut stor_cache = StorageShardReaderCache::new();
+                        let mut child_reqs = Vec::new();
+                        let mut upserted_accounts = Vec::new();
+                        let mut deleted_accounts = Vec::new();
+                        let mut leafs_applied = 0u64;
+                        let mut verify_elapsed = Duration::ZERO;
+                        let mut write_elapsed = Duration::ZERO;
+
+                        for (meta, node) in pairs {
+                            leafs_applied += apply_healed_state_node_cached(
+                                &meta.path,
+                                &node,
+                                st,
+                                &mut idx,
+                                &mut acct_cache,
+                                &mut stor_cache,
+                                &mut upserted_accounts,
+                                &mut deleted_accounts,
+                                &mut child_reqs,
+                                &mut verify_elapsed,
+                                &mut write_elapsed,
+                            )?;
+                        }
+                        Ok((
+                            idx,
+                            StateBatchApplyOutput {
+                                child_reqs,
+                                upserted_accounts,
+                                deleted_accounts,
+                                leafs_applied,
+                                verify_elapsed,
+                                write_elapsed,
+                            },
+                        ))
+                    },
+                )
+                .await?;
+            *hash_index = returned_idx;
+
+            for del in out.deleted_accounts {
+                storage_accounts.remove_deleted_account(del);
+            }
+            for (account_hash, account) in out.upserted_accounts {
+                if account.code_hash != *EMPTY_KECCAK_HASH {
+                    code_hash_collector.add(account.code_hash);
+                }
+                if account.storage_root == *EMPTY_TRIE_HASH {
+                    storage_accounts.mark_empty_storage(account_hash);
+                } else if storage_accounts.is_verified_for_root(account_hash, account.storage_root)
+                {
+                    storage_accounts.record_reused_storage();
+                    timings.storage_accounts_reused += 1;
+                } else {
+                    storage_accounts
+                        .mark_account_storage_changed(account_hash, account.storage_root);
+                }
+            }
+            code_hash_collector.flush_if_needed().await?;
+
+            *leafs_healed += out.leafs_applied;
+            *global_leafs_healed += out.leafs_applied;
+            timings.state_leafs_healed += out.leafs_applied;
+            timings.verify_cpu_ms += out.verify_elapsed.as_millis() as u64;
+            timings.disk_write_ms += out.write_elapsed.as_millis() as u64;
+            SNAP_TELEMETRY.record_verify_cpu(out.verify_elapsed);
+            SNAP_TELEMETRY.record_disk_write(out.write_elapsed);
+
+            for req in out.child_reqs {
+                paths.push(DepthOrderedStateReq(req));
+            }
+        }
+        Err(err) => {
+            // Only `InvalidHash` proves cryptographic misbehavior; `InvalidData` includes
+            // legitimate empty `TrieNodes` responses around pivot rotation.
+            if matches!(err, SnapError::InvalidHash) {
+                peers
+                    .snap_scheduler
+                    .record_invalid_proof(peer_id, Instant::now());
+                peers.peer_table.record_critical_failure(peer_id)?;
+            } else {
+                peers
+                    .snap_scheduler
+                    .record_timeout_or_empty(peer_id, rtt, Instant::now());
+                peers.peer_table.record_failure(peer_id)?;
+            }
+            *downloads_fail += 1;
+            for req in batch {
+                paths.push(DepthOrderedStateReq(req));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -250,7 +446,7 @@ async fn heal_flat_state_round(
             METRICS
                 .global_state_trie_leafs_healed
                 .store(*global_leafs_healed, Ordering::Relaxed);
-            debug!(
+            info!(
                 status = if is_stale { "stopping" } else { "in progress" },
                 inflight_tasks,
                 leafs_healed,
@@ -258,7 +454,7 @@ async fn heal_flat_state_round(
                 paths_to_go = paths.len(),
                 downloads_success,
                 downloads_fail,
-                "Flat State Healing",
+                "Flat State Healing progress",
             );
             downloads_success = 0;
             downloads_fail = 0;
@@ -267,71 +463,24 @@ async fn heal_flat_state_round(
         // Drain any ready responses.
         while let Ok((peer_id, response, batch, rtt)) = task_receiver.try_recv() {
             inflight_tasks = inflight_tasks.saturating_sub(1);
-            timings.wait_peer_ms += rtt.as_millis() as u64;
-            match response {
-                Ok((nodes, verified_bytes)) => {
-                    peers.snap_scheduler.record_success(
-                        peer_id,
-                        verified_bytes,
-                        rtt,
-                        Instant::now(),
-                    );
-                    SNAP_TELEMETRY.record_verified_network_bytes(verified_bytes);
-                    peers.peer_table.record_success(peer_id)?;
-                    downloads_success += 1;
-                    let received = nodes.len();
-                    // Re-queue any trailing paths the peer truncated.
-                    if received < batch.len() {
-                        for missed in batch.iter().skip(received) {
-                            paths.push(DepthOrderedStateReq(missed.clone()));
-                        }
-                    }
-
-                    let apply_t0 = Instant::now();
-                    let mut child_reqs = Vec::new();
-                    for (node, meta) in nodes.into_iter().zip(batch) {
-                        let applied = apply_healed_state_node(
-                            &meta.path,
-                            &node,
-                            staging,
-                            hash_index,
-                            storage_accounts,
-                            code_hash_collector,
-                            &mut child_reqs,
-                            timings,
-                        )?;
-                        leafs_healed += applied;
-                        *global_leafs_healed += applied;
-                        timings.state_leafs_healed += applied;
-                    }
-                    code_hash_collector.flush_if_needed().await?;
-                    let apply_elapsed = apply_t0.elapsed();
-                    timings.disk_write_ms += apply_elapsed.as_millis() as u64;
-                    SNAP_TELEMETRY.record_disk_write(apply_elapsed);
-                    for req in child_reqs {
-                        paths.push(DepthOrderedStateReq(req));
-                    }
-                }
-                Err(err) => {
-                    // Only `InvalidHash` proves cryptographic misbehavior; `InvalidData` includes
-                    // legitimate empty `TrieNodes` responses around pivot rotation.
-                    if matches!(err, SnapError::InvalidHash) {
-                        peers
-                            .snap_scheduler
-                            .record_invalid_proof(peer_id, Instant::now());
-                        peers.peer_table.record_critical_failure(peer_id)?;
-                    } else {
-                        peers
-                            .snap_scheduler
-                            .record_timeout_or_empty(peer_id, rtt, Instant::now());
-                        peers.peer_table.record_failure(peer_id)?;
-                    }
-                    downloads_fail += 1;
-                    for req in batch {
-                        paths.push(DepthOrderedStateReq(req));
-                    }
-                }
-            }
+            handle_state_response(
+                peer_id,
+                response,
+                batch,
+                rtt,
+                staging,
+                hash_index,
+                &peers,
+                &mut paths,
+                &mut leafs_healed,
+                global_leafs_healed,
+                &mut downloads_success,
+                &mut downloads_fail,
+                storage_accounts,
+                code_hash_collector,
+                timings,
+            )
+            .await?;
         }
 
         if !is_stale && !paths.is_empty() && inflight_tasks < MAX_IN_FLIGHT_REQUESTS as u64 {
@@ -390,71 +539,24 @@ async fn heal_flat_state_round(
             SNAP_TELEMETRY.record_wait_peer(wait_t0.elapsed());
             if let Ok(Some((peer_id, response, batch, rtt))) = next {
                 inflight_tasks = inflight_tasks.saturating_sub(1);
-                timings.wait_peer_ms += rtt.as_millis() as u64;
-                match response {
-                    Ok((nodes, verified_bytes)) => {
-                        peers.snap_scheduler.record_success(
-                            peer_id,
-                            verified_bytes,
-                            rtt,
-                            Instant::now(),
-                        );
-                        SNAP_TELEMETRY.record_verified_network_bytes(verified_bytes);
-                        peers.peer_table.record_success(peer_id)?;
-                        downloads_success += 1;
-                        let received = nodes.len();
-                        if received < batch.len() {
-                            for missed in batch.iter().skip(received) {
-                                paths.push(DepthOrderedStateReq(missed.clone()));
-                            }
-                        }
-                        let apply_t0 = Instant::now();
-                        let mut child_reqs = Vec::new();
-                        for (node, meta) in nodes.into_iter().zip(batch) {
-                            let applied = apply_healed_state_node(
-                                &meta.path,
-                                &node,
-                                staging,
-                                hash_index,
-                                storage_accounts,
-                                code_hash_collector,
-                                &mut child_reqs,
-                                timings,
-                            )?;
-                            leafs_healed += applied;
-                            *global_leafs_healed += applied;
-                            timings.state_leafs_healed += applied;
-                        }
-                        code_hash_collector.flush_if_needed().await?;
-                        let apply_elapsed = apply_t0.elapsed();
-                        timings.disk_write_ms += apply_elapsed.as_millis() as u64;
-                        SNAP_TELEMETRY.record_disk_write(apply_elapsed);
-                        for req in child_reqs {
-                            paths.push(DepthOrderedStateReq(req));
-                        }
-                    }
-                    Err(err) => {
-                        // Only `InvalidHash` proves cryptographic misbehavior; `InvalidData` includes
-                        // legitimate empty `TrieNodes` responses around pivot rotation.
-                        if matches!(err, SnapError::InvalidHash) {
-                            peers
-                                .snap_scheduler
-                                .record_invalid_proof(peer_id, Instant::now());
-                            peers.peer_table.record_critical_failure(peer_id)?;
-                        } else {
-                            peers.snap_scheduler.record_timeout_or_empty(
-                                peer_id,
-                                rtt,
-                                Instant::now(),
-                            );
-                            peers.peer_table.record_failure(peer_id)?;
-                        }
-                        downloads_fail += 1;
-                        for req in batch {
-                            paths.push(DepthOrderedStateReq(req));
-                        }
-                    }
-                }
+                handle_state_response(
+                    peer_id,
+                    response,
+                    batch,
+                    rtt,
+                    staging,
+                    hash_index,
+                    &peers,
+                    &mut paths,
+                    &mut leafs_healed,
+                    global_leafs_healed,
+                    &mut downloads_success,
+                    &mut downloads_fail,
+                    storage_accounts,
+                    code_hash_collector,
+                    timings,
+                )
+                .await?;
             }
         }
 
@@ -471,19 +573,23 @@ async fn heal_flat_state_round(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_healed_state_node(
+fn apply_healed_state_node_cached(
     path: &Nibbles,
     node: &Node,
     staging: &SnapFlatStaging,
     hash_index: &mut FlatAccountHashIndex,
-    storage_accounts: &mut AccountStorageRoots,
-    code_hash_collector: &mut CodeHashCollector,
+    acct_cache: &mut AccountShardReaderCache,
+    stor_cache: &mut StorageShardReaderCache,
+    upserted_accounts: &mut Vec<(H256, AccountState)>,
+    deleted_accounts: &mut Vec<H256>,
     pending_paths: &mut Vec<RequestMetadata>,
-    timings: &mut FlatHealingTimings,
+    verify_elapsed: &mut Duration,
+    write_elapsed: &mut Duration,
 ) -> Result<u64, SyncError> {
     let mut leafs = 0u64;
     match node {
         Node::Leaf(leaf) => {
+            let w0 = Instant::now();
             let full_path = path.concat(&leaf.partial);
             let bytes = full_path.to_bytes();
             if bytes.len() != 32 {
@@ -493,91 +599,212 @@ fn apply_healed_state_node(
             let account = AccountState::decode(&leaf.value)?;
 
             // Remove any stale accounts under `path` other than `account_hash` in O(1) RAM (P1-8).
-            let (lo, hi) = nibble_prefix_range(path);
-            staging.delete_account_range(lo, hi, Some(account_hash), |del| {
-                hash_index.invalidate_key(del);
-                storage_accounts.remove_deleted_account(del);
-                staging.clear_account_storage(del)
-            })?;
+            if hash_index.is_empty_clean(path) != Some(true) {
+                let (lo, hi) = nibble_prefix_range(path);
+                staging.delete_account_range_cached(
+                    acct_cache,
+                    lo,
+                    hi,
+                    Some(account_hash),
+                    |del| {
+                        hash_index.invalidate_key(del);
+                        deleted_accounts.push(del);
+                        staging.delete_slot_range_cached(
+                            stor_cache,
+                            del,
+                            H256::zero(),
+                            H256::repeat_byte(0xff),
+                            None,
+                        )
+                    },
+                )?;
+            }
 
             staging.upsert_account(account_hash, account)?;
             hash_index.invalidate_key(account_hash);
-            leafs += 1;
-
-            if account.code_hash != *EMPTY_KECCAK_HASH {
-                code_hash_collector.add(account.code_hash);
-            }
-
             if account.storage_root == *EMPTY_TRIE_HASH {
-                staging.clear_account_storage(account_hash)?;
-                storage_accounts.mark_empty_storage(account_hash);
-            } else if storage_accounts.is_verified_for_root(account_hash, account.storage_root) {
-                storage_accounts.record_reused_storage();
-                timings.storage_accounts_reused += 1;
-            } else {
-                storage_accounts.mark_account_storage_changed(account_hash, account.storage_root);
+                staging.delete_slot_range_cached(
+                    stor_cache,
+                    account_hash,
+                    H256::zero(),
+                    H256::repeat_byte(0xff),
+                    None,
+                )?;
             }
+            upserted_accounts.push((account_hash, account));
+            *write_elapsed += w0.elapsed();
+            leafs += 1;
         }
         Node::Extension(ext) => {
             let child_path = path.concat(&ext.prefix);
             let (path_lo, path_hi) = nibble_prefix_range(path);
             let (child_lo, child_hi) = nibble_prefix_range(&child_path);
 
-            // Delete any stale accounts under `path` outside `child_path` in O(1) RAM (P1-8).
-            if child_lo > path_lo
-                && let Some(left_hi) = dec_h256(child_lo)
-            {
-                staging.delete_account_range(path_lo, left_hi, None, |del| {
-                    hash_index.invalidate_key(del);
-                    storage_accounts.remove_deleted_account(del);
-                    staging.clear_account_storage(del)
-                })?;
+            let w0 = Instant::now();
+            if hash_index.is_empty_clean(path) != Some(true) {
+                // Delete any stale accounts under `path` outside `child_path` in O(1) RAM (P1-8).
+                if child_lo > path_lo
+                    && let Some(left_hi) = dec_h256(child_lo)
+                {
+                    staging.delete_account_range_cached(
+                        acct_cache,
+                        path_lo,
+                        left_hi,
+                        None,
+                        |del| {
+                            hash_index.invalidate_key(del);
+                            deleted_accounts.push(del);
+                            staging.delete_slot_range_cached(
+                                stor_cache,
+                                del,
+                                H256::zero(),
+                                H256::repeat_byte(0xff),
+                                None,
+                            )
+                        },
+                    )?;
+                }
+                if child_hi < path_hi
+                    && let Some(right_lo) = inc_h256(child_hi)
+                {
+                    staging.delete_account_range_cached(
+                        acct_cache,
+                        right_lo,
+                        path_hi,
+                        None,
+                        |del| {
+                            hash_index.invalidate_key(del);
+                            deleted_accounts.push(del);
+                            staging.delete_slot_range_cached(
+                                stor_cache,
+                                del,
+                                H256::zero(),
+                                H256::repeat_byte(0xff),
+                                None,
+                            )
+                        },
+                    )?;
+                }
             }
-            if child_hi < path_hi
-                && let Some(right_lo) = inc_h256(child_hi)
-            {
-                staging.delete_account_range(right_lo, path_hi, None, |del| {
-                    hash_index.invalidate_key(del);
-                    storage_accounts.remove_deleted_account(del);
-                    staging.clear_account_storage(del)
-                })?;
-            }
+            *write_elapsed += w0.elapsed();
 
-            leafs += inspect_state_child(
+            leafs += inspect_state_child_cached(
                 path,
                 &child_path,
                 &ext.child,
                 staging,
                 hash_index,
-                storage_accounts,
-                code_hash_collector,
+                acct_cache,
+                stor_cache,
+                upserted_accounts,
+                deleted_accounts,
                 pending_paths,
-                timings,
+                verify_elapsed,
+                write_elapsed,
             )?;
         }
         Node::Branch(branch) => {
-            for (index, choice) in branch.choices.iter().enumerate() {
-                let child_path = path.append_new(index as u8);
-                if !choice.is_valid() {
-                    let (lo, hi) = nibble_prefix_range(&child_path);
-                    staging.delete_account_range(lo, hi, None, |del| {
-                        hash_index.invalidate_key(del);
-                        storage_accounts.remove_deleted_account(del);
-                        staging.clear_account_storage(del)
-                    })?;
-                    continue;
+            if path.len() >= hash_index.max_depth() && !path.is_empty() && path.len() < 64 {
+                // Single-scan branch inspection: scans `[lo(path), hi(path)]` ONCE across all
+                // 16 children instead of opening 32+ shard runs 16 separate times!
+                let mut actions = [BranchChildAction::SkipInline; 16];
+                for (index, choice) in branch.choices.iter().enumerate() {
+                    actions[index] = if !choice.is_valid() {
+                        BranchChildAction::DeleteEmpty
+                    } else if matches!(choice, NodeRef::Hash(NodeHash::Hashed(_))) {
+                        BranchChildAction::HashChild
+                    } else {
+                        BranchChildAction::SkipInline
+                    };
                 }
-                leafs += inspect_state_child(
-                    path,
-                    &child_path,
-                    choice,
-                    staging,
-                    hash_index,
-                    storage_accounts,
-                    code_hash_collector,
-                    pending_paths,
-                    timings,
-                )?;
+                let scan_t0 = Instant::now();
+                let child_hashes =
+                    staging.inspect_account_branch_cached(acct_cache, path, &actions, |del| {
+                        hash_index.invalidate_key(del);
+                        deleted_accounts.push(del);
+                        staging.delete_slot_range_cached(
+                            stor_cache,
+                            del,
+                            H256::zero(),
+                            H256::repeat_byte(0xff),
+                            None,
+                        )
+                    })?;
+                *verify_elapsed += scan_t0.elapsed();
+
+                for (index, choice) in branch.choices.iter().enumerate() {
+                    if !choice.is_valid() {
+                        continue;
+                    }
+                    let child_path = path.append_new(index as u8);
+                    match choice {
+                        NodeRef::Hash(NodeHash::Hashed(expected)) => {
+                            if child_hashes[index] != Some(*expected) {
+                                pending_paths.push(RequestMetadata {
+                                    hash: *expected,
+                                    path: child_path,
+                                    parent_path: path.clone(),
+                                });
+                            }
+                        }
+                        _ => {
+                            leafs += inspect_state_child_cached(
+                                path,
+                                &child_path,
+                                choice,
+                                staging,
+                                hash_index,
+                                acct_cache,
+                                stor_cache,
+                                upserted_accounts,
+                                deleted_accounts,
+                                pending_paths,
+                                verify_elapsed,
+                                write_elapsed,
+                            )?;
+                        }
+                    }
+                }
+            } else {
+                // Upper-depth branch (`child_path.len() <= max_depth`): O(1) array lookups in
+                // `FlatAccountHashIndex` with zero disk I/O for clean/empty children!
+                for (index, choice) in branch.choices.iter().enumerate() {
+                    let child_path = path.append_new(index as u8);
+                    if !choice.is_valid() {
+                        if hash_index.is_empty_clean(&child_path) == Some(true) {
+                            continue;
+                        }
+                        let w0 = Instant::now();
+                        let (lo, hi) = nibble_prefix_range(&child_path);
+                        staging.delete_account_range_cached(acct_cache, lo, hi, None, |del| {
+                            hash_index.invalidate_key(del);
+                            deleted_accounts.push(del);
+                            staging.delete_slot_range_cached(
+                                stor_cache,
+                                del,
+                                H256::zero(),
+                                H256::repeat_byte(0xff),
+                                None,
+                            )
+                        })?;
+                        *write_elapsed += w0.elapsed();
+                        continue;
+                    }
+                    leafs += inspect_state_child_cached(
+                        path,
+                        &child_path,
+                        choice,
+                        staging,
+                        hash_index,
+                        acct_cache,
+                        stor_cache,
+                        upserted_accounts,
+                        deleted_accounts,
+                        pending_paths,
+                        verify_elapsed,
+                        write_elapsed,
+                    )?;
+                }
             }
         }
     }
@@ -585,50 +812,58 @@ fn apply_healed_state_node(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn inspect_state_child(
+fn inspect_state_child_cached(
     parent_path: &Nibbles,
     child_path: &Nibbles,
     child_ref: &NodeRef,
     staging: &SnapFlatStaging,
     hash_index: &mut FlatAccountHashIndex,
-    storage_accounts: &mut AccountStorageRoots,
-    code_hash_collector: &mut CodeHashCollector,
+    acct_cache: &mut AccountShardReaderCache,
+    stor_cache: &mut StorageShardReaderCache,
+    upserted_accounts: &mut Vec<(H256, AccountState)>,
+    deleted_accounts: &mut Vec<H256>,
     pending_paths: &mut Vec<RequestMetadata>,
-    timings: &mut FlatHealingTimings,
+    verify_elapsed: &mut Duration,
+    write_elapsed: &mut Duration,
 ) -> Result<u64, SyncError> {
     match child_ref {
-        NodeRef::Node(inline_node, _) => apply_healed_state_node(
+        NodeRef::Node(inline_node, _) => apply_healed_state_node_cached(
             child_path,
             inline_node.as_ref(),
             staging,
             hash_index,
-            storage_accounts,
-            code_hash_collector,
+            acct_cache,
+            stor_cache,
+            upserted_accounts,
+            deleted_accounts,
             pending_paths,
-            timings,
+            verify_elapsed,
+            write_elapsed,
         ),
         NodeRef::Hash(child_hash @ NodeHash::Inline(_)) => {
             if !child_hash.is_valid() {
                 return Ok(0);
             }
             let inline_node = Node::decode(child_hash.as_ref())?;
-            apply_healed_state_node(
+            apply_healed_state_node_cached(
                 child_path,
                 &inline_node,
                 staging,
                 hash_index,
-                storage_accounts,
-                code_hash_collector,
+                acct_cache,
+                stor_cache,
+                upserted_accounts,
+                deleted_accounts,
                 pending_paths,
-                timings,
+                verify_elapsed,
+                write_elapsed,
             )
         }
         NodeRef::Hash(NodeHash::Hashed(expected)) => {
             let t0 = Instant::now();
-            let matched = hash_index.matches_subtree(staging, child_path, *expected)?;
-            let elapsed = t0.elapsed();
-            timings.verify_cpu_ms += elapsed.as_millis() as u64;
-            SNAP_TELEMETRY.record_verify_cpu(elapsed);
+            let matched =
+                hash_index.matches_subtree_cached(staging, acct_cache, child_path, *expected)?;
+            *verify_elapsed += t0.elapsed();
             if !matched {
                 pending_paths.push(RequestMetadata {
                     hash: *expected,
@@ -650,11 +885,29 @@ const STORAGE_HEAL_WAVE_SIZE: usize = 64;
 /// is ready to dispatch, ensuring network healing begins promptly even on huge contracts.
 const STORAGE_HEAL_PREP_BUDGET: Duration = Duration::from_secs(2);
 
+enum StoragePrepAction {
+    RemoveMissingOrEmpty(H256),
+    VerifiedMatch(H256, H256),
+    NeedsHeal {
+        account_hash: H256,
+        storage_root: H256,
+        hash_index: FlatStorageHashIndex,
+    },
+}
+
+struct StoragePrepBatchOutput {
+    actions: Vec<StoragePrepAction>,
+    unprocessed: Vec<H256>,
+    stale: bool,
+    prep_budget_hit: bool,
+}
+
 /// Heal flat storage tries for all contracts in `storage_accounts.healed_accounts`.
 ///
 /// Contracts whose staged flat slots already hash to their healed `storage_root`
 /// (or are already recorded in `verified_storage_roots` with the same root) are
-/// skipped with zero P2P requests.
+/// skipped with zero P2P requests. All disk reads and storage index builds run inside
+/// `tokio::task::spawn_blocking` so Tokio worker threads never stall.
 #[allow(clippy::too_many_arguments)]
 pub async fn heal_flat_storage(
     state_root: H256,
@@ -707,76 +960,190 @@ pub async fn heal_flat_storage(
                         .copied()
                         .filter(|acct| !target_roots.contains_key(acct)),
                 );
+                // Sort descending so popping from the back visits accounts in ascending
+                // shard/key order (maximizing `StorageShardReaderCache` hit rate!).
+                pending_worklist.sort_unstable_by(|a, b| b.cmp(a));
                 if pending_worklist.is_empty() {
                     break;
                 }
             }
-            let Some(account_hash) = pending_worklist.pop() else {
+
+            let remaining_slots = STORAGE_HEAL_WAVE_SIZE - target_roots.len();
+            let take_cap = (remaining_slots * 4).max(STORAGE_HEAL_WAVE_SIZE);
+            let mut candidates: Vec<(H256, Option<H256>)> = Vec::with_capacity(take_cap);
+            while candidates.len() < take_cap {
+                let Some(account_hash) = pending_worklist.pop() else {
+                    break;
+                };
+                if !storage_accounts.healed_accounts.contains(&account_hash)
+                    || target_roots.contains_key(&account_hash)
+                {
+                    continue;
+                }
+                let verified_root = storage_accounts
+                    .verified_storage_roots
+                    .get(&account_hash)
+                    .copied();
+                candidates.push((account_hash, verified_root));
+            }
+            if candidates.is_empty() {
                 break;
-            };
-            if !storage_accounts.healed_accounts.contains(&account_hash)
-                || target_roots.contains_key(&account_hash)
-            {
-                continue;
             }
 
-            let Some(account) = staging.get_account(account_hash)? else {
-                staging.clear_account_storage(account_hash)?;
-                storage_accounts.healed_accounts.remove(&account_hash);
-                continue;
-            };
-            if account.storage_root == *EMPTY_TRIE_HASH {
-                staging.clear_account_storage(account_hash)?;
-                storage_accounts.healed_accounts.remove(&account_hash);
-                continue;
-            }
-            if storage_accounts.is_verified_for_root(account_hash, account.storage_root) {
-                storage_accounts.record_reused_storage();
-                timings.storage_accounts_reused += 1;
-                storage_accounts.healed_accounts.remove(&account_hash);
-                continue;
-            }
+            let already_ready = !target_roots.is_empty();
+            let prep_deadline = verify_t0 + STORAGE_HEAL_PREP_BUDGET;
+            let prep_out = staging
+                .spawn_blocking_guarded(move |st| -> Result<StoragePrepBatchOutput, SyncError> {
+                    let mut stor_cache = StorageShardReaderCache::new();
+                    let mut actions = Vec::new();
+                    let mut unprocessed = Vec::new();
+                    let mut ready_in_batch = 0usize;
+                    let mut stale = false;
+                    let mut prep_budget_hit = false;
 
-            // P1-3 / P1-6: Enforce prep budget INSIDE `build_storage_hash_index_until` (including
-            // across tombstones & shadowed duplicates) once >= 1 contract is already ready so
-            // indexing a huge contract never delays or discards already-prepared wave work!
-            let prep_dl = if target_roots.is_empty() {
-                None
-            } else {
-                Some(verify_t0 + STORAGE_HEAL_PREP_BUDGET)
-            };
-            match staging.build_storage_hash_index_until(
-                account_hash,
-                STORAGE_HASH_CACHE_DEPTH,
-                staleness_timestamp,
-                prep_dl,
-            )? {
-                StorageIndexBuildOutcome::Stale => {
-                    pending_worklist.push(account_hash);
-                    stale_during_prep = true;
-                    break;
-                }
-                StorageIndexBuildOutcome::PrepBudgetExceeded => {
-                    pending_worklist.push(account_hash);
-                    break;
-                }
-                StorageIndexBuildOutcome::Ready(local_root, idx) => {
-                    if local_root == account.storage_root {
-                        storage_accounts.healed_accounts.remove(&account_hash);
-                        storage_accounts
-                            .record_verified_storage_root(account_hash, account.storage_root);
-                        continue;
+                    let mut iter = candidates.into_iter();
+                    while let Some((account_hash, verified_root)) = iter.next() {
+                        let has_any_ready = already_ready || ready_in_batch > 0;
+                        if ready_in_batch >= remaining_slots {
+                            unprocessed.push(account_hash);
+                            unprocessed.extend(iter.map(|(a, _)| a));
+                            break;
+                        }
+                        if has_any_ready && Instant::now() >= prep_deadline {
+                            unprocessed.push(account_hash);
+                            unprocessed.extend(iter.map(|(a, _)| a));
+                            prep_budget_hit = true;
+                            break;
+                        }
+                        if current_unix_time() > staleness_timestamp {
+                            unprocessed.push(account_hash);
+                            unprocessed.extend(iter.map(|(a, _)| a));
+                            stale = true;
+                            break;
+                        }
+
+                        let Some(account) = st.get_account(account_hash)? else {
+                            st.delete_slot_range_cached(
+                                &mut stor_cache,
+                                account_hash,
+                                H256::zero(),
+                                H256::repeat_byte(0xff),
+                                None,
+                            )?;
+                            actions.push(StoragePrepAction::RemoveMissingOrEmpty(account_hash));
+                            continue;
+                        };
+                        if account.storage_root == *EMPTY_TRIE_HASH {
+                            st.delete_slot_range_cached(
+                                &mut stor_cache,
+                                account_hash,
+                                H256::zero(),
+                                H256::repeat_byte(0xff),
+                                None,
+                            )?;
+                            actions.push(StoragePrepAction::RemoveMissingOrEmpty(account_hash));
+                            continue;
+                        }
+                        if verified_root == Some(account.storage_root) {
+                            actions.push(StoragePrepAction::VerifiedMatch(
+                                account_hash,
+                                account.storage_root,
+                            ));
+                            continue;
+                        }
+
+                        let prep_dl = if has_any_ready {
+                            Some(prep_deadline)
+                        } else {
+                            None
+                        };
+                        match st.build_storage_hash_index_until_cached(
+                            &mut stor_cache,
+                            account_hash,
+                            STORAGE_HASH_CACHE_DEPTH,
+                            staleness_timestamp,
+                            prep_dl,
+                        )? {
+                            StorageIndexBuildOutcome::Stale => {
+                                unprocessed.push(account_hash);
+                                unprocessed.extend(iter.map(|(a, _)| a));
+                                stale = true;
+                                break;
+                            }
+                            StorageIndexBuildOutcome::PrepBudgetExceeded => {
+                                unprocessed.push(account_hash);
+                                unprocessed.extend(iter.map(|(a, _)| a));
+                                prep_budget_hit = true;
+                                break;
+                            }
+                            StorageIndexBuildOutcome::Ready(local_root, idx) => {
+                                if local_root == account.storage_root {
+                                    actions.push(StoragePrepAction::VerifiedMatch(
+                                        account_hash,
+                                        account.storage_root,
+                                    ));
+                                    continue;
+                                }
+                                ready_in_batch += 1;
+                                actions.push(StoragePrepAction::NeedsHeal {
+                                    account_hash,
+                                    storage_root: account.storage_root,
+                                    hash_index: idx,
+                                });
+                            }
+                        }
                     }
-                    target_roots.insert(account_hash, account.storage_root);
-                    hash_indices.insert(account_hash, idx);
-                    pending_per_account.insert(account_hash, 1);
-                    download_queue.push(DepthOrderedStorageReq(StorageHealRequest {
+
+                    Ok(StoragePrepBatchOutput {
+                        actions,
+                        unprocessed,
+                        stale,
+                        prep_budget_hit,
+                    })
+                })
+                .await?;
+
+            for acct in prep_out.unprocessed.into_iter().rev() {
+                pending_worklist.push(acct);
+            }
+            for action in prep_out.actions {
+                match action {
+                    StoragePrepAction::RemoveMissingOrEmpty(account_hash) => {
+                        storage_accounts.healed_accounts.remove(&account_hash);
+                    }
+                    StoragePrepAction::VerifiedMatch(account_hash, storage_root) => {
+                        if storage_accounts.is_verified_for_root(account_hash, storage_root) {
+                            storage_accounts.record_reused_storage();
+                            timings.storage_accounts_reused += 1;
+                        } else {
+                            storage_accounts
+                                .record_verified_storage_root(account_hash, storage_root);
+                        }
+                        storage_accounts.healed_accounts.remove(&account_hash);
+                    }
+                    StoragePrepAction::NeedsHeal {
                         account_hash,
-                        acc_path: Nibbles::from_bytes(&account_hash.0),
-                        storage_path: Nibbles::default(),
-                        hash: account.storage_root,
-                    }));
+                        storage_root,
+                        hash_index,
+                    } => {
+                        target_roots.insert(account_hash, storage_root);
+                        hash_indices.insert(account_hash, hash_index);
+                        pending_per_account.insert(account_hash, 1);
+                        download_queue.push(DepthOrderedStorageReq(StorageHealRequest {
+                            account_hash,
+                            acc_path: Nibbles::from_bytes(&account_hash.0),
+                            storage_path: Nibbles::default(),
+                            hash: storage_root,
+                        }));
+                    }
                 }
+            }
+            if prep_out.stale {
+                stale_during_prep = true;
+                break;
+            }
+            if prep_out.prep_budget_hit {
+                break;
             }
         }
         let verify_elapsed = verify_t0.elapsed();
@@ -827,6 +1194,17 @@ pub async fn heal_flat_storage(
     Ok(true)
 }
 
+struct StorageBatchApplyOutput {
+    valid: bool,
+    touched_indices: HashMap<H256, FlatStorageHashIndex>,
+    /// Per processed request: `(account_hash, child_reqs_count)` for `pending_per_account`.
+    processed_deltas: Vec<(H256, usize)>,
+    child_reqs: Vec<StorageHealRequest>,
+    applied_total: u64,
+    verify_elapsed: Duration,
+    write_elapsed: Duration,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn heal_flat_storage_wave(
     state_root: H256,
@@ -861,13 +1239,13 @@ async fn heal_flat_storage_wave(
             METRICS
                 .global_storage_tries_leafs_healed
                 .store(*global_leafs_healed, Ordering::Relaxed);
-            debug!(
+            info!(
                 inflight_requests = inflight.len(),
                 download_queue_len = download_queue.len(),
                 leafs_healed,
                 global_leafs_healed = *global_leafs_healed,
                 roots_healed,
-                "Flat Storage Healing",
+                "Flat Storage Healing progress",
             );
         }
 
@@ -983,37 +1361,121 @@ async fn heal_flat_storage_wave(
                     continue;
                 }
 
-                let verify_t0 = Instant::now();
                 let verified_bytes = trie_nodes.nodes.length() as u64;
-                let mut decoded: Vec<(StorageHealRequest, Node)> = Vec::with_capacity(received);
-                let mut valid = true;
-                for (req, raw) in req_entry.requests.iter().zip(trie_nodes.nodes.iter()) {
-                    match Node::decode(raw) {
-                        Ok(node)
-                            if node.compute_hash(&NativeCrypto).finalize(&NativeCrypto)
-                                == req.hash =>
-                        {
-                            decoded.push((req.clone(), node));
-                        }
-                        _ => {
-                            valid = false;
-                            break;
-                        }
+                let reqs_all = req_entry.requests;
+                let mut touched_indices: HashMap<H256, FlatStorageHashIndex> = HashMap::new();
+                for req in reqs_all.iter().take(received) {
+                    if !touched_indices.contains_key(&req.account_hash)
+                        && let Some(idx) = hash_indices.remove(&req.account_hash)
+                    {
+                        touched_indices.insert(req.account_hash, idx);
                     }
                 }
-                let verify_elapsed = verify_t0.elapsed();
-                timings.verify_cpu_ms += verify_elapsed.as_millis() as u64;
-                SNAP_TELEMETRY.record_verify_cpu(verify_elapsed);
+                let raw_nodes = trie_nodes.nodes;
+                let reqs_for_worker: Vec<StorageHealRequest> =
+                    reqs_all.iter().take(received).cloned().collect();
 
-                if !valid {
+                // Offload RLP decode, Keccak hash verification, subtrie scans, and staging writes
+                // to guarded `spawn_blocking` so Tokio workers stay responsive and cancellation
+                // cannot race a subsequent sync cycle (P1-1).
+                let out = staging
+                    .spawn_blocking_guarded(
+                        move |st| -> Result<StorageBatchApplyOutput, SyncError> {
+                            let verify_t0 = Instant::now();
+                            let mut decoded: Vec<(StorageHealRequest, Node)> =
+                                Vec::with_capacity(received);
+                            let mut valid = true;
+                            for (req, raw) in reqs_for_worker.into_iter().zip(raw_nodes.iter()) {
+                                match Node::decode(raw) {
+                                    Ok(node)
+                                        if node
+                                            .compute_hash(&NativeCrypto)
+                                            .finalize(&NativeCrypto)
+                                            == req.hash =>
+                                    {
+                                        decoded.push((req, node));
+                                    }
+                                    _ => {
+                                        valid = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            let mut verify_elapsed = verify_t0.elapsed();
+                            if !valid {
+                                return Ok(StorageBatchApplyOutput {
+                                    valid: false,
+                                    touched_indices,
+                                    processed_deltas: Vec::new(),
+                                    child_reqs: Vec::new(),
+                                    applied_total: 0,
+                                    verify_elapsed,
+                                    write_elapsed: Duration::ZERO,
+                                });
+                            }
+
+                            // Sort by `(account_hash, storage_path)` for sequential `StorageShardReaderCache` reuse.
+                            decoded.sort_by(|a, b| {
+                                a.0.account_hash
+                                    .cmp(&b.0.account_hash)
+                                    .then_with(|| a.0.storage_path.cmp(&b.0.storage_path))
+                            });
+
+                            let mut stor_cache = StorageShardReaderCache::new();
+                            let mut processed_deltas = Vec::with_capacity(decoded.len());
+                            let mut all_child_reqs = Vec::new();
+                            let mut applied_total = 0u64;
+                            let mut write_elapsed = Duration::ZERO;
+
+                            for (req, node) in decoded {
+                                let acct = req.account_hash;
+                                let before_len = all_child_reqs.len();
+                                if let Some(idx) = touched_indices.get_mut(&acct) {
+                                    applied_total += apply_healed_storage_node_cached(
+                                        acct,
+                                        &req.acc_path,
+                                        &req.storage_path,
+                                        &node,
+                                        st,
+                                        idx,
+                                        &mut stor_cache,
+                                        &mut all_child_reqs,
+                                        &mut verify_elapsed,
+                                        &mut write_elapsed,
+                                    )?;
+                                }
+                                let added = all_child_reqs.len() - before_len;
+                                processed_deltas.push((acct, added));
+                            }
+
+                            Ok(StorageBatchApplyOutput {
+                                valid: true,
+                                touched_indices,
+                                processed_deltas,
+                                child_reqs: all_child_reqs,
+                                applied_total,
+                                verify_elapsed,
+                                write_elapsed,
+                            })
+                        },
+                    )
+                    .await?;
+
+                for (acct, idx) in out.touched_indices {
+                    hash_indices.insert(acct, idx);
+                }
+
+                timings.verify_cpu_ms += out.verify_elapsed.as_millis() as u64;
+                SNAP_TELEMETRY.record_verify_cpu(out.verify_elapsed);
+
+                if !out.valid {
                     peers
                         .snap_scheduler
                         .record_invalid_proof(req_entry.peer_id, Instant::now());
                     peers
                         .peer_table
                         .record_critical_failure(req_entry.peer_id)?;
-                    download_queue
-                        .extend(req_entry.requests.into_iter().map(DepthOrderedStorageReq));
+                    download_queue.extend(reqs_all.into_iter().map(DepthOrderedStorageReq));
                     continue;
                 }
 
@@ -1025,41 +1487,19 @@ async fn heal_flat_storage_wave(
                 );
                 SNAP_TELEMETRY.record_verified_network_bytes(verified_bytes);
                 peers.peer_table.record_success(req_entry.peer_id)?;
-                if req_entry.requests.len() > received {
+                if reqs_all.len() > received {
                     download_queue.extend(
-                        req_entry
-                            .requests
+                        reqs_all
                             .into_iter()
                             .skip(received)
                             .map(DepthOrderedStorageReq),
                     );
                 }
 
-                let apply_t0 = Instant::now();
-                let mut applied_total = 0u64;
-                for (req, node) in decoded {
-                    let acct = req.account_hash;
-                    let mut child_reqs = Vec::new();
-                    if let Some(idx) = hash_indices.get_mut(&acct) {
-                        let applied = apply_healed_storage_node(
-                            acct,
-                            &req.acc_path,
-                            &req.storage_path,
-                            &node,
-                            staging,
-                            idx,
-                            &mut child_reqs,
-                            timings,
-                        )?;
-                        leafs_healed += applied;
-                        applied_total += applied;
-                        *global_leafs_healed += applied;
-                        timings.storage_leafs_healed += applied;
-                    }
-                    let added = child_reqs.len();
-                    for child in child_reqs {
-                        download_queue.push(DepthOrderedStorageReq(child));
-                    }
+                for child in out.child_reqs {
+                    download_queue.push(DepthOrderedStorageReq(child));
+                }
+                for (acct, added) in out.processed_deltas {
                     if let Some(rem) = pending_per_account.get_mut(&acct) {
                         *rem = rem.saturating_sub(1) + added;
                         if *rem == 0 {
@@ -1073,10 +1513,13 @@ async fn heal_flat_storage_wave(
                         }
                     }
                 }
-                let apply_elapsed = apply_t0.elapsed();
-                timings.disk_write_ms += apply_elapsed.as_millis() as u64;
-                SNAP_TELEMETRY.record_disk_write(apply_elapsed);
-                SNAP_TELEMETRY.record_persisted_slots(applied_total);
+
+                leafs_healed += out.applied_total;
+                *global_leafs_healed += out.applied_total;
+                timings.storage_leafs_healed += out.applied_total;
+                timings.disk_write_ms += out.write_elapsed.as_millis() as u64;
+                SNAP_TELEMETRY.record_disk_write(out.write_elapsed);
+                SNAP_TELEMETRY.record_persisted_slots(out.applied_total);
             }
             Err(RequestStorageTrieNodesError {
                 request_id,
@@ -1118,6 +1561,7 @@ fn build_storage_get_trie_nodes(
     (paths, ordered)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn apply_healed_storage_node(
     account_hash: H256,
@@ -1129,9 +1573,43 @@ fn apply_healed_storage_node(
     pending_reqs: &mut Vec<StorageHealRequest>,
     timings: &mut FlatHealingTimings,
 ) -> Result<u64, SyncError> {
+    let mut stor_cache = StorageShardReaderCache::new();
+    let mut verify_elapsed = Duration::ZERO;
+    let mut write_elapsed = Duration::ZERO;
+    let leafs = apply_healed_storage_node_cached(
+        account_hash,
+        acc_path,
+        storage_path,
+        node,
+        staging,
+        hash_index,
+        &mut stor_cache,
+        pending_reqs,
+        &mut verify_elapsed,
+        &mut write_elapsed,
+    )?;
+    timings.verify_cpu_ms += verify_elapsed.as_millis() as u64;
+    timings.disk_write_ms += write_elapsed.as_millis() as u64;
+    Ok(leafs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_healed_storage_node_cached(
+    account_hash: H256,
+    acc_path: &Nibbles,
+    storage_path: &Nibbles,
+    node: &Node,
+    staging: &SnapFlatStaging,
+    hash_index: &mut FlatStorageHashIndex,
+    stor_cache: &mut StorageShardReaderCache,
+    pending_reqs: &mut Vec<StorageHealRequest>,
+    verify_elapsed: &mut Duration,
+    write_elapsed: &mut Duration,
+) -> Result<u64, SyncError> {
     let mut leafs = 0u64;
     match node {
         Node::Leaf(leaf) => {
+            let w0 = Instant::now();
             let full_path = storage_path.concat(&leaf.partial);
             let bytes = full_path.to_bytes();
             if bytes.len() != 32 {
@@ -1140,11 +1618,20 @@ fn apply_healed_storage_node(
             let slot_hash = H256::from_slice(&bytes);
             let value = U256::decode(&leaf.value)?;
 
-            let (lo, hi) = nibble_prefix_range(storage_path);
-            staging.delete_slot_range(account_hash, lo, hi, Some(slot_hash))?;
+            if hash_index.is_empty_clean(storage_path) != Some(true) {
+                let (lo, hi) = nibble_prefix_range(storage_path);
+                staging.delete_slot_range_cached(
+                    stor_cache,
+                    account_hash,
+                    lo,
+                    hi,
+                    Some(slot_hash),
+                )?;
+            }
             staging.upsert_slot(account_hash, slot_hash, value)?;
             hash_index.invalidate_prefix(storage_path);
             hash_index.invalidate_key(slot_hash);
+            *write_elapsed += w0.elapsed();
             leafs += 1;
         }
         Node::Extension(ext) => {
@@ -1152,49 +1639,129 @@ fn apply_healed_storage_node(
             let (path_lo, path_hi) = nibble_prefix_range(storage_path);
             let (child_lo, child_hi) = nibble_prefix_range(&child_path);
 
-            if child_lo > path_lo
-                && let Some(left_hi) = dec_h256(child_lo)
-            {
-                staging.delete_slot_range(account_hash, path_lo, left_hi, None)?;
-                hash_index.invalidate_prefix(storage_path);
+            let w0 = Instant::now();
+            if hash_index.is_empty_clean(storage_path) != Some(true) {
+                if child_lo > path_lo
+                    && let Some(left_hi) = dec_h256(child_lo)
+                {
+                    staging.delete_slot_range_cached(
+                        stor_cache,
+                        account_hash,
+                        path_lo,
+                        left_hi,
+                        None,
+                    )?;
+                    hash_index.invalidate_prefix(storage_path);
+                }
+                if child_hi < path_hi
+                    && let Some(right_lo) = inc_h256(child_hi)
+                {
+                    staging.delete_slot_range_cached(
+                        stor_cache,
+                        account_hash,
+                        right_lo,
+                        path_hi,
+                        None,
+                    )?;
+                    hash_index.invalidate_prefix(storage_path);
+                }
             }
-            if child_hi < path_hi
-                && let Some(right_lo) = inc_h256(child_hi)
-            {
-                staging.delete_slot_range(account_hash, right_lo, path_hi, None)?;
-                hash_index.invalidate_prefix(storage_path);
-            }
+            *write_elapsed += w0.elapsed();
 
-            leafs += inspect_storage_child(
+            leafs += inspect_storage_child_cached(
                 account_hash,
                 acc_path,
                 &child_path,
                 &ext.child,
                 staging,
                 hash_index,
+                stor_cache,
                 pending_reqs,
-                timings,
+                verify_elapsed,
+                write_elapsed,
             )?;
         }
         Node::Branch(branch) => {
-            for (index, choice) in branch.choices.iter().enumerate() {
-                let child_path = storage_path.append_new(index as u8);
-                if !choice.is_valid() {
-                    let (lo, hi) = nibble_prefix_range(&child_path);
-                    staging.delete_slot_range(account_hash, lo, hi, None)?;
-                    hash_index.invalidate_prefix(&child_path);
-                    continue;
+            if storage_path.len() >= hash_index.max_depth() && storage_path.len() < 64 {
+                let mut actions = [BranchChildAction::SkipInline; 16];
+                for (index, choice) in branch.choices.iter().enumerate() {
+                    actions[index] = if !choice.is_valid() {
+                        BranchChildAction::DeleteEmpty
+                    } else if matches!(choice, NodeRef::Hash(NodeHash::Hashed(_))) {
+                        BranchChildAction::HashChild
+                    } else {
+                        BranchChildAction::SkipInline
+                    };
                 }
-                leafs += inspect_storage_child(
+                let scan_t0 = Instant::now();
+                let child_hashes = staging.inspect_storage_branch_cached(
+                    stor_cache,
                     account_hash,
-                    acc_path,
-                    &child_path,
-                    choice,
-                    staging,
-                    hash_index,
-                    pending_reqs,
-                    timings,
+                    storage_path,
+                    &actions,
                 )?;
+                *verify_elapsed += scan_t0.elapsed();
+
+                for (index, choice) in branch.choices.iter().enumerate() {
+                    let child_path = storage_path.append_new(index as u8);
+                    if !choice.is_valid() {
+                        hash_index.invalidate_prefix(&child_path);
+                        continue;
+                    }
+                    match choice {
+                        NodeRef::Hash(NodeHash::Hashed(expected)) => {
+                            if child_hashes[index] != Some(*expected) {
+                                pending_reqs.push(StorageHealRequest {
+                                    account_hash,
+                                    acc_path: acc_path.clone(),
+                                    storage_path: child_path,
+                                    hash: *expected,
+                                });
+                            }
+                        }
+                        _ => {
+                            leafs += inspect_storage_child_cached(
+                                account_hash,
+                                acc_path,
+                                &child_path,
+                                choice,
+                                staging,
+                                hash_index,
+                                stor_cache,
+                                pending_reqs,
+                                verify_elapsed,
+                                write_elapsed,
+                            )?;
+                        }
+                    }
+                }
+            } else {
+                for (index, choice) in branch.choices.iter().enumerate() {
+                    let child_path = storage_path.append_new(index as u8);
+                    if !choice.is_valid() {
+                        if hash_index.is_empty_clean(&child_path) == Some(true) {
+                            continue;
+                        }
+                        let w0 = Instant::now();
+                        let (lo, hi) = nibble_prefix_range(&child_path);
+                        staging.delete_slot_range_cached(stor_cache, account_hash, lo, hi, None)?;
+                        hash_index.invalidate_prefix(&child_path);
+                        *write_elapsed += w0.elapsed();
+                        continue;
+                    }
+                    leafs += inspect_storage_child_cached(
+                        account_hash,
+                        acc_path,
+                        &child_path,
+                        choice,
+                        staging,
+                        hash_index,
+                        stor_cache,
+                        pending_reqs,
+                        verify_elapsed,
+                        write_elapsed,
+                    )?;
+                }
             }
         }
     }
@@ -1202,50 +1769,59 @@ fn apply_healed_storage_node(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn inspect_storage_child(
+fn inspect_storage_child_cached(
     account_hash: H256,
     acc_path: &Nibbles,
     child_path: &Nibbles,
     child_ref: &NodeRef,
     staging: &SnapFlatStaging,
     hash_index: &mut FlatStorageHashIndex,
+    stor_cache: &mut StorageShardReaderCache,
     pending_reqs: &mut Vec<StorageHealRequest>,
-    timings: &mut FlatHealingTimings,
+    verify_elapsed: &mut Duration,
+    write_elapsed: &mut Duration,
 ) -> Result<u64, SyncError> {
     match child_ref {
-        NodeRef::Node(inline_node, _) => apply_healed_storage_node(
+        NodeRef::Node(inline_node, _) => apply_healed_storage_node_cached(
             account_hash,
             acc_path,
             child_path,
             inline_node.as_ref(),
             staging,
             hash_index,
+            stor_cache,
             pending_reqs,
-            timings,
+            verify_elapsed,
+            write_elapsed,
         ),
         NodeRef::Hash(child_hash @ NodeHash::Inline(_)) => {
             if !child_hash.is_valid() {
                 return Ok(0);
             }
             let inline_node = Node::decode(child_hash.as_ref())?;
-            apply_healed_storage_node(
+            apply_healed_storage_node_cached(
                 account_hash,
                 acc_path,
                 child_path,
                 &inline_node,
                 staging,
                 hash_index,
+                stor_cache,
                 pending_reqs,
-                timings,
+                verify_elapsed,
+                write_elapsed,
             )
         }
         NodeRef::Hash(NodeHash::Hashed(expected)) => {
             let t0 = Instant::now();
-            let matched =
-                hash_index.matches_subtree(staging, account_hash, child_path, *expected)?;
-            let elapsed = t0.elapsed();
-            timings.verify_cpu_ms += elapsed.as_millis() as u64;
-            SNAP_TELEMETRY.record_verify_cpu(elapsed);
+            let matched = hash_index.matches_subtree_cached(
+                staging,
+                stor_cache,
+                account_hash,
+                child_path,
+                *expected,
+            )?;
+            *verify_elapsed += t0.elapsed();
             if !matched {
                 pending_reqs.push(StorageHealRequest {
                     account_hash,

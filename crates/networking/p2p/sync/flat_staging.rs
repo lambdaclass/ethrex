@@ -22,24 +22,24 @@
 //!   `FlatStorageHashIndex`) with streaming dirty-subtree hashing (zero full
 //!   state materialization) and streaming bounded-memory range deletions.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use ethrex_common::constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH};
 use ethrex_common::types::AccountState;
-use ethrex_common::{H256, U256};
+use ethrex_common::{BigEndianHash, H256, U256};
 use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::Store;
 use ethrex_storage::api::{BulkAccountIter, BulkSlotIter, FlatStateSlotOpener};
 use ethrex_storage::error::StoreError;
-use ethrex_trie::Nibbles;
 use ethrex_trie::node::{BranchNode, ExtensionNode, LeafNode, Node};
+use ethrex_trie::{Nibbles, NodeHash};
 use rayon::prelude::*;
 use tracing::{debug, info, warn};
 
@@ -51,15 +51,33 @@ pub const SHARD_COUNT: usize = 16;
 /// Subdirectory under `datadir` holding staged flat state for EthrexDB Snap/1.
 pub const FLAT_STAGING_DIR_NAME: &str = "snap1_flat_staging";
 
-/// Sparse index stride (one index entry every N records).
-const SPARSE_INDEX_STRIDE: usize = 1024;
+/// In-memory sparse index stride for account runs (smaller stride = faster range seeks).
+const ACCOUNT_SPARSE_INDEX_STRIDE: usize = 256;
 
-/// Maximum runs per shard before running size-tiered compaction so open file
-/// descriptors stay strictly bounded.
-const MAX_RUNS_PER_SHARD: usize = 32;
+/// In-memory sparse index stride for storage runs.
+const STORAGE_SPARSE_INDEX_STRIDE: usize = 1024;
+
+/// Maximum runs per shard during bulk download before running size-tiered compaction so open
+/// file descriptors stay strictly bounded.
+const MAX_RUNS_PER_SHARD: usize = 48;
+
+/// Hard FD safety ceiling for runs per shard during healing before forcing heavy compaction.
+const MAX_HEALING_RUNS_PER_SHARD: usize = 64;
+
+/// Maximum individual run size compacted inline during healing overlay flushes so tiny
+/// healing writes never stall behind multi-GiB shard rewrites.
+const HEALING_SMALL_RUN_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Minimum contiguous runs merged during a size-tiered compaction step.
 const TIER_COMPACT_MIN_RUNS: usize = 4;
+
+/// Maximum contiguous runs merged in a single compaction step (bounds compaction latency).
+const MAX_COMPACT_FAN_IN: usize = 8;
+
+/// Maximum open unsynced segment file descriptors retained per shard before flushing the
+/// oldest descriptor via `sync_data()` (preserves Linux VFS `errseq_t` writeback-error
+/// reporting on the original writing FD while strictly bounding open FDs <= 32 * 8 = 256).
+const MAX_UNSYNCED_FDS_PER_SHARD: usize = 8;
 
 /// Flush in-memory healing overlay to a disk segment once it grows past this many entries.
 const ACCOUNT_OVERLAY_FLUSH_LIMIT: usize = 200_000;
@@ -68,8 +86,8 @@ const STORAGE_OVERLAY_FLUSH_LIMIT: usize = 500_000;
 /// Bounded chunk size for streaming range deletions so tombstones never spike RAM.
 const DELETE_STREAM_BATCH_SIZE: usize = 4_096;
 
-/// Default depth for the in-memory account MPT hash cache (depth 4 = at most 65,536 nodes ≈ 2 MiB).
-pub const ACCOUNT_HASH_CACHE_DEPTH: usize = 4;
+/// Default depth for the in-memory account MPT hash cache (depth 5 = 1,048,576 buckets ≈ 37 MiB).
+pub const ACCOUNT_HASH_CACHE_DEPTH: usize = 5;
 
 /// Default depth for per-contract storage MPT hash cache during storage healing.
 pub const STORAGE_HASH_CACHE_DEPTH: usize = 4;
@@ -83,6 +101,8 @@ const SEG_HEADER_LEN: u64 = 12;
 const SEG_FOOTER_LEN: u64 = 16;
 
 const IO_BUF_CAPACITY: usize = 64 * 1024;
+const WRITE_IO_BUF_CAPACITY: usize = 256 * 1024;
+const RANGE_READ_BUF_CAPACITY: usize = 16 * 1024;
 
 /// Partition shard index (`0..16`) for an account hash, keyed by top nibble.
 #[inline]
@@ -154,6 +174,9 @@ struct AccountRunMeta {
     min_key: H256,
     max_key: H256,
     sparse_index: Vec<(H256, u64)>,
+    /// Original writing file descriptor held until `sync_data()` completes so Linux VFS
+    /// asynchronous writeback errors (`errseq_t`) can never be lost by closing & reopening.
+    pending_sync_file: Option<Arc<File>>,
 }
 
 #[derive(Debug, Clone)]
@@ -165,12 +188,15 @@ struct StorageRunMeta {
     min_account: H256,
     max_account: H256,
     sparse_index: Vec<(H256, H256, u64)>,
+    /// Original writing file descriptor held until `sync_data()` completes.
+    pending_sync_file: Option<Arc<File>>,
 }
 
 #[derive(Default)]
 struct AccountShard {
     next_file_id: u64,
     next_seq: u64,
+    runs_epoch: u64,
     runs: Vec<AccountRunMeta>,
     /// File IDs referenced by the last durably committed `manifest.bin` (P1-1).
     /// Compaction MUST NOT unlink any file in this set until a newer manifest is durable.
@@ -182,6 +208,7 @@ struct AccountShard {
 struct StorageShard {
     next_file_id: u64,
     next_seq: u64,
+    runs_epoch: u64,
     runs: Vec<StorageRunMeta>,
     /// File IDs referenced by the last durably committed `manifest.bin` (P1-1).
     /// Compaction MUST NOT unlink any file in this set until a newer manifest is durable.
@@ -196,6 +223,8 @@ pub struct SnapFlatStaging {
     storage_shards: [RwLock<StorageShard>; SHARD_COUNT],
     account_io_locks: [Mutex<()>; SHARD_COUNT],
     storage_io_locks: [Mutex<()>; SHARD_COUNT],
+    /// Serializes manifest publication and retired-file garbage collection.
+    manifest_lock: Mutex<()>,
     /// Paths of compacted segments that belonged to the previous committed manifest generation.
     /// Retained on disk until the replacement `manifest.bin` is durably fsynced & renamed (P1-1).
     retired_committed_files: Mutex<Vec<PathBuf>>,
@@ -333,67 +362,100 @@ impl SnapFlatStaging {
             storage_shards,
             account_io_locks: std::array::from_fn(|_| Mutex::new(())),
             storage_io_locks: std::array::from_fn(|_| Mutex::new(())),
+            manifest_lock: Mutex::new(()),
             retired_committed_files: Mutex::new(Vec::new()),
         })
     }
 
     /// Reload ONLY the exact committed segment set referenced by `manifest` (P1-1 + P1-3).
+    /// Indexes all 16 shards in parallel via Rayon for fast resume on multi-hundred-GiB staging.
     /// Returns `Ok(None)` if any committed segment is missing or structurally corrupt,
     /// and `Err(...)` on transient operational I/O errors (preserving staging on disk).
     fn open_from_manifest(
         root_dir: PathBuf,
         manifest: &LoadedManifest,
     ) -> Result<Option<Self>, SyncError> {
+        type LoadedShard = (
+            AccountShard,
+            StorageShard,
+            PathBuf,
+            HashSet<u64>,
+            PathBuf,
+            HashSet<u64>,
+        );
+
+        let shard_results: Vec<Result<Option<LoadedShard>, SyncError>> = (0..SHARD_COUNT)
+            .into_par_iter()
+            .map(|shard| {
+                let acct_dir = account_shard_dir(&root_dir, shard);
+                let stor_dir = storage_shard_dir(&root_dir, shard);
+                fs::create_dir_all(&acct_dir)
+                    .map_err(|e| io_err(format!("create account shard dir: {e}")))?;
+                fs::create_dir_all(&stor_dir)
+                    .map_err(|e| io_err(format!("create storage shard dir: {e}")))?;
+
+                let mut acct_shard = AccountShard::default();
+                let mut active_acct_files = HashSet::new();
+                for &(file_id, seq) in &manifest.account_runs[shard] {
+                    let path = seg_path(&acct_dir, file_id);
+                    match index_account_run_file(&path, file_id, seq)? {
+                        Some(meta) => {
+                            active_acct_files.insert(file_id);
+                            acct_shard.next_file_id = acct_shard.next_file_id.max(file_id + 1);
+                            acct_shard.next_seq = acct_shard.next_seq.max(seq + 1);
+                            acct_shard.runs.push(meta);
+                        }
+                        None => return Ok(None),
+                    }
+                }
+                acct_shard.runs.sort_by_key(|r| r.seq);
+                acct_shard.committed_file_ids = active_acct_files.clone();
+
+                let mut stor_shard = StorageShard::default();
+                let mut active_stor_files = HashSet::new();
+                for &(file_id, seq) in &manifest.storage_runs[shard] {
+                    let path = seg_path(&stor_dir, file_id);
+                    match index_storage_run_file(&path, file_id, seq)? {
+                        Some(meta) => {
+                            active_stor_files.insert(file_id);
+                            stor_shard.next_file_id = stor_shard.next_file_id.max(file_id + 1);
+                            stor_shard.next_seq = stor_shard.next_seq.max(seq + 1);
+                            stor_shard.runs.push(meta);
+                        }
+                        None => return Ok(None),
+                    }
+                }
+                stor_shard.runs.sort_by_key(|r| r.seq);
+                stor_shard.committed_file_ids = active_stor_files.clone();
+
+                Ok(Some((
+                    acct_shard,
+                    stor_shard,
+                    acct_dir,
+                    active_acct_files,
+                    stor_dir,
+                    active_stor_files,
+                )))
+            })
+            .collect();
+
+        let mut loaded_shards = Vec::with_capacity(SHARD_COUNT);
+        for res in shard_results {
+            match res? {
+                Some(shard_data) => loaded_shards.push(shard_data),
+                None => return Ok(None),
+            }
+        }
+
         let mut account_shards = Vec::with_capacity(SHARD_COUNT);
         let mut storage_shards = Vec::with_capacity(SHARD_COUNT);
-
-        for shard in 0..SHARD_COUNT {
-            let acct_dir = account_shard_dir(&root_dir, shard);
-            let stor_dir = storage_shard_dir(&root_dir, shard);
-            fs::create_dir_all(&acct_dir)
-                .map_err(|e| io_err(format!("create account shard dir: {e}")))?;
-            fs::create_dir_all(&stor_dir)
-                .map_err(|e| io_err(format!("create storage shard dir: {e}")))?;
-
-            let mut acct_shard = AccountShard::default();
-            let mut active_acct_files = HashSet::new();
-            for &(file_id, seq) in &manifest.account_runs[shard] {
-                let path = seg_path(&acct_dir, file_id);
-                match index_account_run_file(&path, file_id, seq)? {
-                    Some(meta) => {
-                        active_acct_files.insert(file_id);
-                        acct_shard.next_file_id = acct_shard.next_file_id.max(file_id + 1);
-                        acct_shard.next_seq = acct_shard.next_seq.max(seq + 1);
-                        acct_shard.runs.push(meta);
-                    }
-                    None => return Ok(None),
-                }
-            }
-            acct_shard.runs.sort_by_key(|r| r.seq);
-
-            let mut stor_shard = StorageShard::default();
-            let mut active_stor_files = HashSet::new();
-            for &(file_id, seq) in &manifest.storage_runs[shard] {
-                let path = seg_path(&stor_dir, file_id);
-                match index_storage_run_file(&path, file_id, seq)? {
-                    Some(meta) => {
-                        active_stor_files.insert(file_id);
-                        stor_shard.next_file_id = stor_shard.next_file_id.max(file_id + 1);
-                        stor_shard.next_seq = stor_shard.next_seq.max(seq + 1);
-                        stor_shard.runs.push(meta);
-                    }
-                    None => return Ok(None),
-                }
-            }
-            stor_shard.runs.sort_by_key(|r| r.seq);
-
+        for (acct_shard, stor_shard, acct_dir, active_acct_files, stor_dir, active_stor_files) in
+            loaded_shards
+        {
             // Garbage-collect any unreferenced `.seg` or `.tmp` files outside the committed manifest
             // (so failed unlinks from prior compactions or crashed writes can never resurrect keys).
             cleanup_unreferenced_files(&acct_dir, &active_acct_files)?;
             cleanup_unreferenced_files(&stor_dir, &active_stor_files)?;
-
-            acct_shard.committed_file_ids = active_acct_files;
-            stor_shard.committed_file_ids = active_stor_files;
 
             account_shards.push(RwLock::new(acct_shard));
             storage_shards.push(RwLock::new(stor_shard));
@@ -412,6 +474,7 @@ impl SnapFlatStaging {
             storage_shards,
             account_io_locks: std::array::from_fn(|_| Mutex::new(())),
             storage_io_locks: std::array::from_fn(|_| Mutex::new(())),
+            manifest_lock: Mutex::new(()),
             retired_committed_files: Mutex::new(Vec::new()),
         }))
     }
@@ -420,11 +483,31 @@ impl SnapFlatStaging {
         &self.root_dir
     }
 
+    /// Execute a blocking closure touching this staging directory while holding the persistent
+    /// snap-cycle barrier read guard, so external future cancellation can never overlap with a
+    /// subsequent sync cycle reopening or destroying the same staging directory (P1-1).
+    pub async fn spawn_blocking_guarded<F, T>(self: &Arc<Self>, f: F) -> Result<T, SyncError>
+    where
+        F: FnOnce(&SnapFlatStaging) -> Result<T, SyncError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let barrier =
+            crate::sync::snap_cycle_barrier(self.root_dir.parent().unwrap_or(&self.root_dir));
+        let cycle_guard = barrier.read_owned().await;
+        let staging = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = cycle_guard;
+            f(&staging)
+        })
+        .await?
+    }
+
     /// Commit a crash-consistent generation manifest (`manifest.bin`) referencing the exact
     /// current durable segment set and `verified_storage_roots` (P1-1 + P1-2 + P1-3 + P1-12).
     ///
-    /// Flushes storage overlays BEFORE account overlays and syncs directories before renaming
-    /// the manifest so a crash never observes verified roots pointing at unsynced segments.
+    /// Flushes storage overlays BEFORE account overlays, durably fsyncs every unsynced active
+    /// segment and shard directory in parallel, and only then atomically installs `manifest.bin`
+    /// so a crash never observes verified roots pointing at unsynced segments.
     pub fn commit_manifest(
         &self,
         genesis_hash: H256,
@@ -434,34 +517,113 @@ impl SnapFlatStaging {
         pivot_state_root: H256,
         verified_storage_roots: &HashMap<H256, H256>,
     ) -> Result<(), SyncError> {
+        let _manifest_guard = self
+            .manifest_lock
+            .lock()
+            .map_err(|_| SyncError::FlatStatePoisoned)?;
+
         // Flush storage overlays first, then account overlays (prevents P1-2 stale-slot skew).
         self.flush_all_overlays()?;
 
+        // Acquire all shard I/O locks in deterministic order so no concurrent write or compaction
+        // can mutate `runs` or retire files between snapshot, fsync, manifest rename, and GC (P2-1).
+        let mut acct_io_guards = Vec::with_capacity(SHARD_COUNT);
+        for lock in &self.account_io_locks {
+            acct_io_guards.push(lock.lock().map_err(|_| SyncError::FlatStatePoisoned)?);
+        }
+        let mut stor_io_guards = Vec::with_capacity(SHARD_COUNT);
+        for lock in &self.storage_io_locks {
+            stor_io_guards.push(lock.lock().map_err(|_| SyncError::FlatStatePoisoned)?);
+        }
+
         let mut acct_refs: [Vec<(u64, u64)>; SHARD_COUNT] = Default::default();
         let mut stor_refs: [Vec<(u64, u64)>; SHARD_COUNT] = Default::default();
+        let mut unsynced_acct: [Vec<(u64, Arc<File>)>; SHARD_COUNT] = Default::default();
+        let mut unsynced_stor: [Vec<(u64, Arc<File>)>; SHARD_COUNT] = Default::default();
+        let mut active_paths: HashSet<PathBuf> = HashSet::new();
         for shard in 0..SHARD_COUNT {
-            sync_dir(&account_shard_dir(&self.root_dir, shard))?;
-            sync_dir(&storage_shard_dir(&self.root_dir, shard))?;
             {
                 let guard = self.account_shards[shard]
                     .read()
                     .map_err(|_| SyncError::FlatStatePoisoned)?;
                 acct_refs[shard] = guard.runs.iter().map(|r| (r.file_id, r.seq)).collect();
+                for run in &guard.runs {
+                    active_paths.insert(run.path.clone());
+                    if let Some(ref f) = run.pending_sync_file {
+                        unsynced_acct[shard].push((run.file_id, Arc::clone(f)));
+                    }
+                }
             }
             {
                 let guard = self.storage_shards[shard]
                     .read()
                     .map_err(|_| SyncError::FlatStatePoisoned)?;
                 stor_refs[shard] = guard.runs.iter().map(|r| (r.file_id, r.seq)).collect();
+                for run in &guard.runs {
+                    active_paths.insert(run.path.clone());
+                    if let Some(ref f) = run.pending_sync_file {
+                        unsynced_stor[shard].push((run.file_id, Arc::clone(f)));
+                    }
+                }
             }
         }
+
+        // Fsync every unsynced active segment on its ORIGINAL writing FD (preserving Linux VFS
+        // `errseq_t` writeback error reporting) + shard directories in parallel across 16 shards!
+        let sync_results: Vec<Result<(), SyncError>> = (0..SHARD_COUNT)
+            .into_par_iter()
+            .map(|shard| {
+                for (fid, file) in &unsynced_acct[shard] {
+                    file.sync_data()
+                        .map_err(|e| io_err(format!("fsync account seg {fid}: {e}")))?;
+                }
+                for (fid, file) in &unsynced_stor[shard] {
+                    file.sync_data()
+                        .map_err(|e| io_err(format!("fsync storage seg {fid}: {e}")))?;
+                }
+                sync_dir(&account_shard_dir(&self.root_dir, shard))?;
+                sync_dir(&storage_shard_dir(&self.root_dir, shard))?;
+                Ok(())
+            })
+            .collect();
+        for res in sync_results {
+            res?;
+        }
+        for shard in 0..SHARD_COUNT {
+            if !unsynced_acct[shard].is_empty() {
+                let synced_ids: HashSet<u64> =
+                    unsynced_acct[shard].iter().map(|(id, _)| *id).collect();
+                let mut guard = self.account_shards[shard]
+                    .write()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                for run in &mut guard.runs {
+                    if synced_ids.contains(&run.file_id) {
+                        run.pending_sync_file = None;
+                    }
+                }
+            }
+            if !unsynced_stor[shard].is_empty() {
+                let synced_ids: HashSet<u64> =
+                    unsynced_stor[shard].iter().map(|(id, _)| *id).collect();
+                let mut guard = self.storage_shards[shard]
+                    .write()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                for run in &mut guard.runs {
+                    if synced_ids.contains(&run.file_id) {
+                        run.pending_sync_file = None;
+                    }
+                }
+            }
+        }
+        drop(unsynced_acct);
+        drop(unsynced_stor);
         sync_dir(&self.root_dir.join("accounts"))?;
         sync_dir(&self.root_dir.join("storage"))?;
 
         let tmp = self.root_dir.join("manifest.bin.tmp");
         let dst = self.root_dir.join("manifest.bin");
         let mut f = File::create(&tmp).map_err(|e| io_err(format!("create manifest tmp: {e}")))?;
-        let mut w = BufWriter::with_capacity(IO_BUF_CAPACITY, &mut f);
+        let mut w = BufWriter::with_capacity(WRITE_IO_BUF_CAPACITY, &mut f);
 
         w.write_all(MANIFEST_MAGIC)
             .map_err(|e| io_err(format!("write manifest magic: {e}")))?;
@@ -542,8 +704,84 @@ impl SnapFlatStaging {
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
             std::mem::take(&mut *guard)
         };
+        drop(stor_io_guards);
+        drop(acct_io_guards);
         for path in to_gc {
-            let _ = fs::remove_file(path);
+            if !active_paths.contains(&path) {
+                let _ = fs::remove_file(path);
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_excess_unsynced_account_fds_locked(&self, shard: usize) -> Result<(), SyncError> {
+        let to_sync: Vec<(u64, Arc<File>)> = {
+            let guard = self.account_shards[shard]
+                .read()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            let unsynced: Vec<(u64, Arc<File>)> = guard
+                .runs
+                .iter()
+                .filter_map(|r| {
+                    r.pending_sync_file
+                        .as_ref()
+                        .map(|f| (r.file_id, Arc::clone(f)))
+                })
+                .collect();
+            if unsynced.len() <= MAX_UNSYNCED_FDS_PER_SHARD {
+                return Ok(());
+            }
+            let excess = unsynced.len() - MAX_UNSYNCED_FDS_PER_SHARD;
+            unsynced.into_iter().take(excess).collect()
+        };
+        for (fid, file) in &to_sync {
+            file.sync_data()
+                .map_err(|e| io_err(format!("fsync account seg {fid}: {e}")))?;
+        }
+        let synced_ids: HashSet<u64> = to_sync.into_iter().map(|(id, _)| id).collect();
+        let mut guard = self.account_shards[shard]
+            .write()
+            .map_err(|_| SyncError::FlatStatePoisoned)?;
+        for run in &mut guard.runs {
+            if synced_ids.contains(&run.file_id) {
+                run.pending_sync_file = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_excess_unsynced_storage_fds_locked(&self, shard: usize) -> Result<(), SyncError> {
+        let to_sync: Vec<(u64, Arc<File>)> = {
+            let guard = self.storage_shards[shard]
+                .read()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            let unsynced: Vec<(u64, Arc<File>)> = guard
+                .runs
+                .iter()
+                .filter_map(|r| {
+                    r.pending_sync_file
+                        .as_ref()
+                        .map(|f| (r.file_id, Arc::clone(f)))
+                })
+                .collect();
+            if unsynced.len() <= MAX_UNSYNCED_FDS_PER_SHARD {
+                return Ok(());
+            }
+            let excess = unsynced.len() - MAX_UNSYNCED_FDS_PER_SHARD;
+            unsynced.into_iter().take(excess).collect()
+        };
+        for (fid, file) in &to_sync {
+            file.sync_data()
+                .map_err(|e| io_err(format!("fsync storage seg {fid}: {e}")))?;
+        }
+        let synced_ids: HashSet<u64> = to_sync.into_iter().map(|(id, _)| id).collect();
+        let mut guard = self.storage_shards[shard]
+            .write()
+            .map_err(|_| SyncError::FlatStatePoisoned)?;
+        for run in &mut guard.runs {
+            if synced_ids.contains(&run.file_id) {
+                run.pending_sync_file = None;
+            }
         }
         Ok(())
     }
@@ -588,11 +826,13 @@ impl SnapFlatStaging {
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
             guard.runs.push(meta);
             guard.runs.sort_by_key(|r| r.seq);
+            guard.runs_epoch = guard.runs_epoch.wrapping_add(1);
             guard.runs.len() > MAX_RUNS_PER_SHARD
         };
         if should_compact {
-            self.compact_account_shard_locked(shard)?;
+            self.compact_account_shard_locked(shard, false)?;
         }
+        self.flush_excess_unsynced_account_fds_locked(shard)?;
         Ok(())
     }
 
@@ -636,11 +876,13 @@ impl SnapFlatStaging {
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
             guard.runs.push(meta);
             guard.runs.sort_by_key(|r| r.seq);
+            guard.runs_epoch = guard.runs_epoch.wrapping_add(1);
             guard.runs.len() > MAX_RUNS_PER_SHARD
         };
         if should_compact {
-            self.compact_storage_shard_locked(shard)?;
+            self.compact_storage_shard_locked(shard, false)?;
         }
+        self.flush_excess_unsynced_storage_fds_locked(shard)?;
         Ok(())
     }
 
@@ -664,22 +906,6 @@ impl SnapFlatStaging {
         Ok(None)
     }
 
-    /// Returns `true` if `account_hash` currently has at least one staged storage slot.
-    pub fn has_any_staged_slots(&self, account_hash: H256) -> Result<bool, SyncError> {
-        let shard = shard_for_account(account_hash);
-        let mut iter = self.open_storage_account_range(
-            shard,
-            account_hash,
-            H256::zero(),
-            H256::repeat_byte(0xff),
-        )?;
-        match iter.next() {
-            Some(Ok(_)) => Ok(true),
-            Some(Err(e)) => Err(e),
-            None => Ok(false),
-        }
-    }
-
     /// Upsert a healed account into the shard overlay (flushing to disk if oversized).
     pub fn upsert_account(&self, account_hash: H256, state: AccountState) -> Result<(), SyncError> {
         let shard = shard_for_account(account_hash);
@@ -699,46 +925,16 @@ impl SnapFlatStaging {
     /// Stream-delete every live account in inclusive `[lo, hi]` except optional `keep`
     /// in bounded memory chunks (P1-8), invoking `on_deleted` per chunk so even a 100M-account
     /// deletion stays O(1) RAM.
+    #[cfg(test)]
     pub fn delete_account_range(
         &self,
         lo: H256,
         hi: H256,
         keep: Option<H256>,
-        mut on_deleted: impl FnMut(H256) -> Result<(), SyncError>,
+        on_deleted: impl FnMut(H256) -> Result<(), SyncError>,
     ) -> Result<u64, SyncError> {
-        if lo > hi {
-            return Ok(0);
-        }
-        let first_shard = shard_for_account(lo);
-        let last_shard = shard_for_account(hi);
-        let mut total_deleted = 0u64;
-        for shard in first_shard..=last_shard {
-            let iter = self.open_account_shard_range(shard, lo, hi)?;
-            let mut chunk = Vec::with_capacity(DELETE_STREAM_BATCH_SIZE);
-            for item in iter {
-                let (acct, _) = item?;
-                if keep == Some(acct) {
-                    continue;
-                }
-                chunk.push(acct);
-                if chunk.len() >= DELETE_STREAM_BATCH_SIZE {
-                    let batch = std::mem::take(&mut chunk);
-                    self.tombstone_account_chunk(shard, &batch)?;
-                    for del in batch {
-                        on_deleted(del)?;
-                        total_deleted += 1;
-                    }
-                }
-            }
-            if !chunk.is_empty() {
-                self.tombstone_account_chunk(shard, &chunk)?;
-                for del in chunk {
-                    on_deleted(del)?;
-                    total_deleted += 1;
-                }
-            }
-        }
-        Ok(total_deleted)
+        let mut cache = AccountShardReaderCache::new();
+        self.delete_account_range_cached(&mut cache, lo, hi, keep, on_deleted)
     }
 
     fn tombstone_account_chunk(&self, shard: usize, keys: &[H256]) -> Result<(), SyncError> {
@@ -779,37 +975,6 @@ impl SnapFlatStaging {
         Ok(())
     }
 
-    /// Stream-delete every live storage slot for `account_hash` in inclusive `[slot_lo, slot_hi]`
-    /// except optional `keep`, flushing in bounded chunks so large deletions stay O(1) RAM (P1-9).
-    pub fn delete_slot_range(
-        &self,
-        account_hash: H256,
-        slot_lo: H256,
-        slot_hi: H256,
-        keep: Option<H256>,
-    ) -> Result<(), SyncError> {
-        if slot_lo > slot_hi {
-            return Ok(());
-        }
-        let shard = shard_for_account(account_hash);
-        let iter = self.open_storage_account_range(shard, account_hash, slot_lo, slot_hi)?;
-        let mut chunk = Vec::with_capacity(DELETE_STREAM_BATCH_SIZE);
-        for item in iter {
-            let (slot, _) = item?;
-            if keep == Some(slot) {
-                continue;
-            }
-            chunk.push(slot);
-            if chunk.len() >= DELETE_STREAM_BATCH_SIZE {
-                self.tombstone_storage_chunk(shard, account_hash, std::mem::take(&mut chunk))?;
-            }
-        }
-        if !chunk.is_empty() {
-            self.tombstone_storage_chunk(shard, account_hash, chunk)?;
-        }
-        Ok(())
-    }
-
     fn tombstone_storage_chunk(
         &self,
         shard: usize,
@@ -831,25 +996,66 @@ impl SnapFlatStaging {
         Ok(())
     }
 
-    /// Delete all staged storage slots for `account_hash`.
-    pub fn clear_account_storage(&self, account_hash: H256) -> Result<(), SyncError> {
-        self.delete_slot_range(account_hash, H256::zero(), H256::repeat_byte(0xff), None)
-    }
-
-    /// Clear any previously staged storage slots for `account_hash` and flush the shard's
-    /// tombstone overlay so a subsequent complete storage-range write (`write_storage_batch`)
-    /// cleanly replaces the account without stale slots surviving or overlay tombstones
-    /// masking the newly written slots (P1-2).
-    pub fn clear_account_storage_for_replacement(
+    /// Batched storage tombstone replacement for a single shard:
+    /// opens the shard's run files AT MOST ONCE across all accounts in `accounts`, stream-tombstones
+    /// any previously staged slots in O(1) RAM chunks (P2-2), and flushes the shard overlay if any
+    /// live slots were tombstoned OR any replaced account had existing overlay tombstones (P2-3).
+    pub fn clear_accounts_storage_for_replacement_batch(
         &self,
-        account_hash: H256,
+        shard: usize,
+        accounts: &[H256],
     ) -> Result<(), SyncError> {
-        if !self.has_any_staged_slots(account_hash)? {
+        if accounts.is_empty() {
             return Ok(());
         }
-        let shard = shard_for_account(account_hash);
-        self.clear_account_storage(account_hash)?;
-        self.flush_storage_overlay(shard)?;
+        let mut sorted: Vec<H256> = accounts.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut cache = StorageShardReaderCache::new();
+        let mut needs_overlay_flush = false;
+
+        // P2-3: Check whether any replaced account already has overlay entries (including
+        // tombstones masking earlier runs) that must be flushed before the replacement run.
+        {
+            let guard = self.storage_shards[shard]
+                .read()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            if !guard.overlay.is_empty() {
+                for &acct in &sorted {
+                    let lo = (acct, H256::zero());
+                    let hi = (acct, H256::repeat_byte(0xff));
+                    if guard.overlay.range(lo..=hi).next().is_some() {
+                        needs_overlay_flush = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        for acct in sorted {
+            let mut chunk = Vec::with_capacity(DELETE_STREAM_BATCH_SIZE);
+            self.for_each_live_slot_in_range_cached(
+                &mut cache,
+                shard,
+                acct,
+                H256::zero(),
+                H256::repeat_byte(0xff),
+                |slot, _| {
+                    needs_overlay_flush = true;
+                    chunk.push(slot);
+                    if chunk.len() >= DELETE_STREAM_BATCH_SIZE {
+                        self.tombstone_storage_chunk(shard, acct, std::mem::take(&mut chunk))?;
+                    }
+                    Ok(())
+                },
+            )?;
+            if !chunk.is_empty() {
+                self.tombstone_storage_chunk(shard, acct, chunk)?;
+            }
+        }
+        if needs_overlay_flush {
+            self.flush_storage_overlay(shard)?;
+        }
         Ok(())
     }
 
@@ -866,11 +1072,19 @@ impl SnapFlatStaging {
             return Ok(Vec::new());
         }
         let shard = shard_for_account(account_hash);
-        let iter = self.open_storage_account_range(shard, account_hash, slot_lo, slot_hi)?;
+        let mut cache = StorageShardReaderCache::new();
         let mut out = Vec::new();
-        for item in iter {
-            out.push(item?);
-        }
+        self.for_each_live_slot_in_range_cached(
+            &mut cache,
+            shard,
+            account_hash,
+            slot_lo,
+            slot_hi,
+            |slot, val| {
+                out.push((slot, val));
+                Ok(())
+            },
+        )?;
         Ok(out)
     }
 
@@ -912,11 +1126,15 @@ impl SnapFlatStaging {
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
             guard.runs.push(meta);
             guard.runs.sort_by_key(|r| r.seq);
+            guard.runs_epoch = guard.runs_epoch.wrapping_add(1);
             guard.runs.len() > MAX_RUNS_PER_SHARD
         };
         if should_compact {
-            self.compact_account_shard_locked(shard)?;
+            // Defer heavy multi-GiB compaction during healing overlay flushes; only merge small
+            // delta runs unless the hard FD safety ceiling is exceeded.
+            self.compact_account_shard_locked(shard, true)?;
         }
+        self.flush_excess_unsynced_account_fds_locked(shard)?;
         Ok(())
     }
 
@@ -951,20 +1169,27 @@ impl SnapFlatStaging {
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
             guard.runs.push(meta);
             guard.runs.sort_by_key(|r| r.seq);
+            guard.runs_epoch = guard.runs_epoch.wrapping_add(1);
             guard.runs.len() > MAX_RUNS_PER_SHARD
         };
         if should_compact {
-            self.compact_storage_shard_locked(shard)?;
+            self.compact_storage_shard_locked(shard, true)?;
         }
+        self.flush_excess_unsynced_storage_fds_locked(shard)?;
         Ok(())
     }
 
     /// Size-tiered contiguous compaction for an account shard (P1-10 + P1-3).
     ///
-    /// Selects a contiguous window `[start..=end]` of same-tier (or smallest-bytes) runs
-    /// so accumulated multi-GB runs are NOT rewritten on every flush, assigns `logical_seq =
-    /// runs[end].seq`, and preserves tombstones whenever older runs (`start > 0`) remain.
-    fn compact_account_shard_locked(&self, shard: usize) -> Result<(), SyncError> {
+    /// Selects a bounded contiguous window `[start..=end]` (`<= MAX_COMPACT_FAN_IN`) of
+    /// same-tier (or smallest-bytes) runs so accumulated multi-GB runs are NOT rewritten on
+    /// every flush. When `healing_defer_heavy` is true, only merges small runs
+    /// (`<= HEALING_SMALL_RUN_MAX_BYTES`) unless total runs exceed `MAX_HEALING_RUNS_PER_SHARD`.
+    fn compact_account_shard_locked(
+        &self,
+        shard: usize,
+        healing_defer_heavy: bool,
+    ) -> Result<(), SyncError> {
         loop {
             let (window, start_idx, new_file_id) = {
                 let mut guard = self.account_shards[shard]
@@ -974,7 +1199,15 @@ impl SnapFlatStaging {
                     return Ok(());
                 }
                 let sizes: Vec<u64> = guard.runs.iter().map(|r| r.size_bytes).collect();
-                let (s, e) = pick_tiered_compaction_window(&sizes);
+                let (s, e) =
+                    if healing_defer_heavy && guard.runs.len() <= MAX_HEALING_RUNS_PER_SHARD {
+                        let Some(win) = pick_small_healing_compaction_window(&sizes) else {
+                            return Ok(());
+                        };
+                        win
+                    } else {
+                        pick_tiered_compaction_window(&sizes)
+                    };
                 let file_id = guard.next_file_id;
                 guard.next_file_id += 1;
                 (guard.runs[s..=e].to_vec(), s, file_id)
@@ -982,6 +1215,18 @@ impl SnapFlatStaging {
 
             let keep_tombstones = start_idx > 0;
             let logical_seq = window.last().map_or(0, |r| r.seq);
+            // Check original-FD writeback errors on any unsynced compaction inputs before
+            // merging and discarding their descriptors (P1-2).
+            for run in &window {
+                if let Some(ref file) = run.pending_sync_file {
+                    file.sync_data().map_err(|e| {
+                        io_err(format!(
+                            "fsync account compaction input seg {}: {e}",
+                            run.file_id
+                        ))
+                    })?;
+                }
+            }
             let mut merged = AccountMergeIter::from_runs(
                 &window,
                 None,
@@ -1008,6 +1253,7 @@ impl SnapFlatStaging {
                     guard.runs.push(meta);
                     guard.runs.sort_by_key(|r| r.seq);
                 }
+                guard.runs_epoch = guard.runs_epoch.wrapping_add(1);
                 for (fid, path) in old_entries {
                     if guard.committed_file_ids.contains(&fid) {
                         defer_unlink.push(path);
@@ -1029,7 +1275,11 @@ impl SnapFlatStaging {
     }
 
     /// Size-tiered contiguous compaction for a storage shard (P1-10 + P1-3).
-    fn compact_storage_shard_locked(&self, shard: usize) -> Result<(), SyncError> {
+    fn compact_storage_shard_locked(
+        &self,
+        shard: usize,
+        healing_defer_heavy: bool,
+    ) -> Result<(), SyncError> {
         loop {
             let (window, start_idx, new_file_id) = {
                 let mut guard = self.storage_shards[shard]
@@ -1039,7 +1289,15 @@ impl SnapFlatStaging {
                     return Ok(());
                 }
                 let sizes: Vec<u64> = guard.runs.iter().map(|r| r.size_bytes).collect();
-                let (s, e) = pick_tiered_compaction_window(&sizes);
+                let (s, e) =
+                    if healing_defer_heavy && guard.runs.len() <= MAX_HEALING_RUNS_PER_SHARD {
+                        let Some(win) = pick_small_healing_compaction_window(&sizes) else {
+                            return Ok(());
+                        };
+                        win
+                    } else {
+                        pick_tiered_compaction_window(&sizes)
+                    };
                 let file_id = guard.next_file_id;
                 guard.next_file_id += 1;
                 (guard.runs[s..=e].to_vec(), s, file_id)
@@ -1047,6 +1305,18 @@ impl SnapFlatStaging {
 
             let keep_tombstones = start_idx > 0;
             let logical_seq = window.last().map_or(0, |r| r.seq);
+            // Check original-FD writeback errors on any unsynced compaction inputs before
+            // merging and discarding their descriptors (P1-2).
+            for run in &window {
+                if let Some(ref file) = run.pending_sync_file {
+                    file.sync_data().map_err(|e| {
+                        io_err(format!(
+                            "fsync storage compaction input seg {}: {e}",
+                            run.file_id
+                        ))
+                    })?;
+                }
+            }
             let mut merged = StorageMergeIter::from_runs(
                 &window,
                 None,
@@ -1073,6 +1343,7 @@ impl SnapFlatStaging {
                     guard.runs.push(meta);
                     guard.runs.sort_by_key(|r| r.seq);
                 }
+                guard.runs_epoch = guard.runs_epoch.wrapping_add(1);
                 for (fid, path) in old_entries {
                     if guard.committed_file_ids.contains(&fid) {
                         defer_unlink.push(path);
@@ -1093,6 +1364,11 @@ impl SnapFlatStaging {
         }
     }
 
+    /// Iterate all live accounts in a single shard in ascending order (for parallel 16-shard scans).
+    pub fn iter_account_shard_all(&self, shard: usize) -> Result<LiveAccountIter, SyncError> {
+        self.open_account_shard_range(shard, H256::zero(), H256::repeat_byte(0xff))
+    }
+
     fn open_account_shard_range(
         &self,
         shard: usize,
@@ -1111,136 +1387,440 @@ impl SnapFlatStaging {
         Ok(LiveAccountIter { inner })
     }
 
-    fn open_storage_account_range(
+    /// Stream-delete every live account in inclusive `[lo, hi]` except optional `keep`,
+    /// reusing open shard readers from `cache` (zero per-call `File::open` storms!).
+    pub fn delete_account_range_cached(
         &self,
+        cache: &mut AccountShardReaderCache,
+        lo: H256,
+        hi: H256,
+        keep: Option<H256>,
+        mut on_deleted: impl FnMut(H256) -> Result<(), SyncError>,
+    ) -> Result<u64, SyncError> {
+        if lo > hi {
+            return Ok(0);
+        }
+        let first_shard = shard_for_account(lo);
+        let last_shard = shard_for_account(hi);
+        let mut total_deleted = 0u64;
+        for shard in first_shard..=last_shard {
+            let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+            let iter = CachedAccountMergeIter::new(runs, overlay_slice, lo, hi)?;
+            let mut chunk = Vec::with_capacity(DELETE_STREAM_BATCH_SIZE);
+            for item in iter {
+                let (acct, _) = item?;
+                if keep == Some(acct) {
+                    continue;
+                }
+                chunk.push(acct);
+                if chunk.len() >= DELETE_STREAM_BATCH_SIZE {
+                    let batch = std::mem::take(&mut chunk);
+                    self.tombstone_account_chunk(shard, &batch)?;
+                    for del in batch {
+                        on_deleted(del)?;
+                        total_deleted += 1;
+                    }
+                }
+            }
+            if !chunk.is_empty() {
+                self.tombstone_account_chunk(shard, &chunk)?;
+                for del in chunk {
+                    on_deleted(del)?;
+                    total_deleted += 1;
+                }
+            }
+        }
+        Ok(total_deleted)
+    }
+
+    /// Stream-delete every live storage slot for `account_hash` in `[slot_lo, slot_hi]`
+    /// except optional `keep`, reusing open shard readers from `cache`.
+    pub fn delete_slot_range_cached(
+        &self,
+        cache: &mut StorageShardReaderCache,
+        account_hash: H256,
+        slot_lo: H256,
+        slot_hi: H256,
+        keep: Option<H256>,
+    ) -> Result<(), SyncError> {
+        if slot_lo > slot_hi {
+            return Ok(());
+        }
+        let shard = shard_for_account(account_hash);
+        let lo = (account_hash, slot_lo);
+        let hi = (account_hash, slot_hi);
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let iter = CachedStorageMergeIter::new(runs, overlay_slice, lo, hi)?;
+        let mut chunk = Vec::with_capacity(DELETE_STREAM_BATCH_SIZE);
+        for item in iter {
+            let (_, slot, _) = item?;
+            if keep == Some(slot) {
+                continue;
+            }
+            chunk.push(slot);
+            if chunk.len() >= DELETE_STREAM_BATCH_SIZE {
+                self.tombstone_storage_chunk(shard, account_hash, std::mem::take(&mut chunk))?;
+            }
+        }
+        if !chunk.is_empty() {
+            self.tombstone_storage_chunk(shard, account_hash, chunk)?;
+        }
+        Ok(())
+    }
+
+    fn for_each_live_slot_in_range_cached(
+        &self,
+        cache: &mut StorageShardReaderCache,
         shard: usize,
         account_hash: H256,
         slot_lo: H256,
         slot_hi: H256,
-    ) -> Result<AccountSlotMergeIter, SyncError> {
-        let guard = self.storage_shards[shard]
-            .read()
-            .map_err(|_| SyncError::FlatStatePoisoned)?;
+        mut f: impl FnMut(H256, U256) -> Result<(), SyncError>,
+    ) -> Result<(), SyncError> {
         let lo = (account_hash, slot_lo);
         let hi = (account_hash, slot_hi);
-        let overlay_slice: Vec<(H256, H256, Option<U256>)> = guard
-            .overlay
-            .range(lo..=hi)
-            .map(|((a, s), v)| (*a, *s, *v))
-            .collect();
-        let inner = StorageMergeIter::from_runs(&guard.runs, Some(overlay_slice), lo, hi, false)?;
-        Ok(AccountSlotMergeIter { inner })
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let iter = CachedStorageMergeIter::new(runs, overlay_slice, lo, hi)?;
+        for item in iter {
+            let (_, slot, val) = item?;
+            f(slot, val)?;
+        }
+        Ok(())
+    }
+
+    /// Inspect all 16 children of an account `Node::Branch` at `path` (`1 <= path.len() < 64`)
+    /// in ONE SINGLE streaming pass over `[lo(path), hi(path)]` using `cache`, simultaneously:
+    /// - computing exact local MPT hashes for every `BranchChildAction::HashChild` nibble, and
+    /// - streaming tombstones for every `BranchChildAction::DeleteEmpty` nibble in O(1) RAM.
+    pub fn inspect_account_branch_cached(
+        &self,
+        cache: &mut AccountShardReaderCache,
+        path: &Nibbles,
+        actions: &[BranchChildAction; 16],
+        mut on_deleted: impl FnMut(H256) -> Result<(), SyncError>,
+    ) -> Result<[Option<H256>; 16], SyncError> {
+        let depth = path.len();
+        debug_assert!((1..64).contains(&depth));
+        let shard = path.as_ref()[0] as usize;
+        let (lo, hi) = nibble_prefix_range(path);
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let mut iter = CachedAccountMergeIter::new(runs, overlay_slice, lo, hi)?.peekable();
+        let mut child_hashes: [Option<H256>; 16] = [None; 16];
+        let mut buf = Vec::with_capacity(512);
+
+        while let Some(peek_res) = iter.peek() {
+            let nib = match peek_res {
+                Ok((k, _)) => nibble_at(*k, depth),
+                Err(_) => {
+                    if let Some(Err(e)) = iter.next() {
+                        return Err(e);
+                    }
+                    break;
+                }
+            };
+            match actions[nib as usize] {
+                BranchChildAction::SkipInline => {
+                    while let Some(peek_res) = iter.peek() {
+                        match peek_res {
+                            Ok((k, _)) if nibble_at(*k, depth) == nib => {
+                                let _ = iter.next();
+                            }
+                            Err(_) => {
+                                if let Some(Err(e)) = iter.next() {
+                                    return Err(e);
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                BranchChildAction::DeleteEmpty => {
+                    let mut chunk = Vec::with_capacity(DELETE_STREAM_BATCH_SIZE);
+                    while let Some(peek_res) = iter.peek() {
+                        match peek_res {
+                            Ok((k, _)) if nibble_at(*k, depth) == nib => {
+                                if let Some(Ok((del_key, _))) = iter.next() {
+                                    chunk.push(del_key);
+                                    if chunk.len() >= DELETE_STREAM_BATCH_SIZE {
+                                        let batch = std::mem::take(&mut chunk);
+                                        self.tombstone_account_chunk(shard, &batch)?;
+                                        for del in batch {
+                                            on_deleted(del)?;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                if let Some(Err(e)) = iter.next() {
+                                    return Err(e);
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    if !chunk.is_empty() {
+                        self.tombstone_account_chunk(shard, &chunk)?;
+                        for del in chunk {
+                            on_deleted(del)?;
+                        }
+                    }
+                }
+                BranchChildAction::HashChild => {
+                    let child_path = path.append_new(nib);
+                    let mut child_iter = std::iter::from_fn(|| match iter.peek() {
+                        Some(Ok((k, _))) if nibble_at(*k, depth) == nib => iter.next().map(|res| {
+                            res.map(|(k, acct)| {
+                                (
+                                    Nibbles::from_bytes(&k.0).slice(depth + 1, 65),
+                                    acct.encode_to_vec(),
+                                )
+                            })
+                        }),
+                        Some(Err(_)) => iter.next().map(|res| match res {
+                            Err(e) => Err(e),
+                            Ok(_) => unreachable!(),
+                        }),
+                        _ => None,
+                    });
+                    if let Some((node, _)) =
+                        hash_sorted_subtrie_stream(&mut child_iter, &child_path, 0)?
+                    {
+                        child_hashes[nib as usize] = Some(
+                            node.compute_hash_no_alloc(&mut buf, &NativeCrypto)
+                                .finalize(&NativeCrypto),
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok(child_hashes)
+    }
+
+    /// Inspect all 16 children of a storage `Node::Branch` at `storage_path` (`storage_path.len() < 64`)
+    /// in ONE SINGLE streaming pass over `[lo(storage_path), hi(storage_path)]` using `cache`.
+    pub fn inspect_storage_branch_cached(
+        &self,
+        cache: &mut StorageShardReaderCache,
+        account_hash: H256,
+        storage_path: &Nibbles,
+        actions: &[BranchChildAction; 16],
+    ) -> Result<[Option<H256>; 16], SyncError> {
+        let depth = storage_path.len();
+        debug_assert!(depth < 64);
+        let shard = shard_for_account(account_hash);
+        let (slot_lo, slot_hi) = nibble_prefix_range(storage_path);
+        let lo = (account_hash, slot_lo);
+        let hi = (account_hash, slot_hi);
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let mut iter = CachedStorageMergeIter::new(runs, overlay_slice, lo, hi)?.peekable();
+        let mut child_hashes: [Option<H256>; 16] = [None; 16];
+        let mut buf = Vec::with_capacity(512);
+
+        while let Some(peek_res) = iter.peek() {
+            let nib = match peek_res {
+                Ok((_, slot, _)) => nibble_at(*slot, depth),
+                Err(_) => {
+                    if let Some(Err(e)) = iter.next() {
+                        return Err(e);
+                    }
+                    break;
+                }
+            };
+            match actions[nib as usize] {
+                BranchChildAction::SkipInline => {
+                    while let Some(peek_res) = iter.peek() {
+                        match peek_res {
+                            Ok((_, slot, _)) if nibble_at(*slot, depth) == nib => {
+                                let _ = iter.next();
+                            }
+                            Err(_) => {
+                                if let Some(Err(e)) = iter.next() {
+                                    return Err(e);
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                BranchChildAction::DeleteEmpty => {
+                    let mut chunk = Vec::with_capacity(DELETE_STREAM_BATCH_SIZE);
+                    while let Some(peek_res) = iter.peek() {
+                        match peek_res {
+                            Ok((_, slot, _)) if nibble_at(*slot, depth) == nib => {
+                                if let Some(Ok((_, del_slot, _))) = iter.next() {
+                                    chunk.push(del_slot);
+                                    if chunk.len() >= DELETE_STREAM_BATCH_SIZE {
+                                        self.tombstone_storage_chunk(
+                                            shard,
+                                            account_hash,
+                                            std::mem::take(&mut chunk),
+                                        )?;
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                if let Some(Err(e)) = iter.next() {
+                                    return Err(e);
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    if !chunk.is_empty() {
+                        self.tombstone_storage_chunk(shard, account_hash, chunk)?;
+                    }
+                }
+                BranchChildAction::HashChild => {
+                    let child_path = storage_path.append_new(nib);
+                    let mut child_iter = std::iter::from_fn(|| match iter.peek() {
+                        Some(Ok((_, slot, _))) if nibble_at(*slot, depth) == nib => {
+                            iter.next().map(|res| {
+                                res.map(|(_, s, val)| {
+                                    (
+                                        Nibbles::from_bytes(&s.0).slice(depth + 1, 65),
+                                        val.encode_to_vec(),
+                                    )
+                                })
+                            })
+                        }
+                        Some(Err(_)) => iter.next().map(|res| match res {
+                            Err(e) => Err(e),
+                            Ok(_) => unreachable!(),
+                        }),
+                        _ => None,
+                    });
+                    if let Some((node, _)) =
+                        hash_sorted_subtrie_stream(&mut child_iter, &child_path, 0)?
+                    {
+                        child_hashes[nib as usize] = Some(
+                            node.compute_hash_no_alloc(&mut buf, &NativeCrypto)
+                                .finalize(&NativeCrypto),
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok(child_hashes)
     }
 
     /// Build a parallel 16-shard streaming MPT hash index over all staged accounts.
+    ///
+    /// Populates exact `SubtrieSummary` buckets at depth `max_cache_depth` (clamped to `<= 5`)
+    /// in a single O(1)-RAM pass per shard and propagates bottom-up `depth -> 0` so subsequent
+    /// healing waves update ONLY dirty leaf buckets in O(dirty) time without rescanning shards.
     pub fn build_account_hash_index(
         &self,
         max_cache_depth: usize,
     ) -> Result<(H256, FlatAccountHashIndex), SyncError> {
-        let shard_results: Vec<SubtrieHashResult> = (0..SHARD_COUNT)
+        let depth = max_cache_depth.min(MAX_FLAT_ACCOUNT_CACHE_DEPTH);
+        let mut index = FlatAccountHashIndex::empty(depth);
+
+        if depth == 0 {
+            let summary = self.compute_account_subtrie_summary_all()?;
+            let mut buf = Vec::with_capacity(512);
+            index.set_slot_summary(0, 0, summary, &mut buf);
+            let root = index.root_hash().unwrap_or(*EMPTY_TRIE_HASH);
+            return Ok((root, index));
+        }
+
+        let shard_buckets: Vec<Result<Vec<(usize, SubtrieSummary)>, SyncError>> = (0..SHARD_COUNT)
             .into_par_iter()
             .map(|shard| {
-                let base = Nibbles::from_hex(vec![shard as u8]);
-                let iter =
-                    self.open_account_shard_range(shard, H256::zero(), H256::repeat_byte(0xff))?;
-                let mut rlp_iter = iter.map(|res| {
-                    res.map(|(k, acct)| {
-                        let nib = Nibbles::from_bytes(&k.0).slice(1, 65);
-                        (nib, acct.encode_to_vec())
-                    })
-                });
-                hash_sorted_subtrie_stream(&mut rlp_iter, &base, max_cache_depth)
+                let mut iter = self
+                    .open_account_shard_range(shard, H256::zero(), H256::repeat_byte(0xff))?
+                    .peekable();
+                let mut out = Vec::new();
+                let mut buf = Vec::with_capacity(512);
+                while let Some(peek_res) = iter.peek() {
+                    let first_key = match peek_res {
+                        Ok((k, _)) => *k,
+                        Err(_) => {
+                            if let Some(Err(e)) = iter.next() {
+                                return Err(e);
+                            }
+                            break;
+                        }
+                    };
+                    let bucket_idx = key_prefix_index(first_key, depth);
+                    let bucket_path = leaf_idx_to_nibbles(bucket_idx, depth);
+                    let mut bucket_iter = std::iter::from_fn(|| match iter.peek() {
+                        Some(Ok((k, _))) if key_prefix_index(*k, depth) == bucket_idx => {
+                            iter.next().map(|res| {
+                                res.map(|(k, acct)| {
+                                    (
+                                        Nibbles::from_bytes(&k.0).slice(depth, 65),
+                                        acct.encode_to_vec(),
+                                    )
+                                })
+                            })
+                        }
+                        Some(Err(_)) => iter.next().map(|res| match res {
+                            Err(e) => Err(e),
+                            Ok(_) => unreachable!(),
+                        }),
+                        _ => None,
+                    });
+                    if let Some((node, _)) =
+                        hash_sorted_subtrie_stream(&mut bucket_iter, &bucket_path, 0)?
+                    {
+                        let summary = SubtrieSummary::from_node(node, &mut buf);
+                        out.push((bucket_idx, summary));
+                    }
+                }
+                Ok(out)
             })
             .collect();
 
-        let mut non_empty: Vec<(u8, Node)> = Vec::new();
-        let mut cached: HashMap<Nibbles, H256> = HashMap::new();
-        for (shard, res) in shard_results.into_iter().enumerate() {
-            if let Some((node, shard_map)) = res? {
-                cached.extend(shard_map);
-                non_empty.push((shard as u8, node));
+        let mut buf = Vec::with_capacity(512);
+        let mut active_parents: Vec<usize> = Vec::new();
+        for res in shard_buckets {
+            for (bucket_idx, summary) in res? {
+                index.set_slot_summary(depth, bucket_idx, summary, &mut buf);
+                active_parents.push(bucket_idx >> 4);
             }
         }
 
-        let root_hash = match non_empty.len() {
-            0 => *EMPTY_TRIE_HASH,
-            1 => {
-                let Some((shard_nib, mut node)) = non_empty.pop() else {
-                    return Ok((
-                        *EMPTY_TRIE_HASH,
-                        FlatAccountHashIndex::empty(max_cache_depth),
-                    ));
-                };
-                let shard_path = Nibbles::from_hex(vec![shard_nib]);
-                let mut buf = Vec::with_capacity(512);
-                match &mut node {
-                    Node::Branch(branch) => {
-                        let child_hash = branch.compute_hash_no_alloc(&mut buf, &NativeCrypto);
-                        if max_cache_depth >= 1 {
-                            cached.insert(shard_path, child_hash.finalize(&NativeCrypto));
-                        }
-                        let ext = ExtensionNode {
-                            prefix: Nibbles::from_hex(vec![shard_nib]),
-                            child: child_hash.into(),
-                        };
-                        let root = ext
-                            .compute_hash_no_alloc(&mut buf, &NativeCrypto)
-                            .finalize(&NativeCrypto);
-                        cached.insert(Nibbles::default(), root);
-                        root
-                    }
-                    Node::Extension(ext) => {
-                        cached.remove(&shard_path);
-                        ext.prefix.prepend(shard_nib);
-                        let root = ext
-                            .compute_hash_no_alloc(&mut buf, &NativeCrypto)
-                            .finalize(&NativeCrypto);
-                        cached.insert(Nibbles::default(), root);
-                        root
-                    }
-                    Node::Leaf(leaf) => {
-                        cached.remove(&shard_path);
-                        leaf.partial.prepend(shard_nib);
-                        let root = leaf
-                            .compute_hash_no_alloc(&mut buf, &NativeCrypto)
-                            .finalize(&NativeCrypto);
-                        cached.insert(Nibbles::default(), root);
-                        root
-                    }
-                }
-            }
-            _ => {
-                let mut root_branch = BranchNode {
-                    choices: BranchNode::EMPTY_CHOICES,
-                    value: vec![],
-                };
-                let mut buf = Vec::with_capacity(512);
-                for (shard_nib, node) in non_empty {
-                    let child_hash = node.compute_hash_no_alloc(&mut buf, &NativeCrypto);
-                    if max_cache_depth >= 1 {
-                        cached.insert(
-                            Nibbles::from_hex(vec![shard_nib]),
-                            child_hash.finalize(&NativeCrypto),
-                        );
-                    }
-                    root_branch.choices[shard_nib as usize] = child_hash.into();
-                }
-                let root = root_branch
-                    .compute_hash_no_alloc(&mut buf, &NativeCrypto)
-                    .finalize(&NativeCrypto);
-                cached.insert(Nibbles::default(), root);
-                root
-            }
-        };
+        index.propagate_up_from(depth, active_parents, &mut buf);
+        let root = index.root_hash().unwrap_or(*EMPTY_TRIE_HASH);
+        Ok((root, index))
+    }
 
-        Ok((
-            root_hash,
-            FlatAccountHashIndex {
-                max_depth: max_cache_depth,
-                cached,
-                dirty_prefixes: HashSet::new(),
-            },
-        ))
+    fn compute_account_subtrie_summary_all(&self) -> Result<SubtrieSummary, SyncError> {
+        let mut rlp_iter = self
+            .iter_all_accounts()
+            .map(|res| res.map(|(k, acct)| (Nibbles::from_bytes(&k.0), acct.encode_to_vec())));
+        let Some((node, _)) = hash_sorted_subtrie_stream(&mut rlp_iter, &Nibbles::default(), 0)?
+        else {
+            return Ok(SubtrieSummary::Empty);
+        };
+        let mut buf = Vec::with_capacity(512);
+        Ok(SubtrieSummary::from_node(node, &mut buf))
+    }
+
+    fn compute_account_bucket_summary_cached(
+        &self,
+        cache: &mut AccountShardReaderCache,
+        path: &Nibbles,
+    ) -> Result<SubtrieSummary, SyncError> {
+        let depth = path.len();
+        debug_assert!(depth >= 1);
+        let shard = path.as_ref()[0] as usize;
+        let (lo, hi) = nibble_prefix_range(path);
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let iter = CachedAccountMergeIter::new(runs, overlay_slice, lo, hi)?;
+        let mut rlp_iter = iter.map(|res| {
+            res.map(|(k, acct)| {
+                let suffix = Nibbles::from_bytes(&k.0).slice(depth, 65);
+                (suffix, acct.encode_to_vec())
+            })
+        });
+        let Some((node, _)) = hash_sorted_subtrie_stream(&mut rlp_iter, path, 0)? else {
+            return Ok(SubtrieSummary::Empty);
+        };
+        let mut buf = Vec::with_capacity(512);
+        Ok(SubtrieSummary::from_node(node, &mut buf))
     }
 
     /// Build a per-contract storage MPT hash index in one streaming sequential pass.
@@ -1250,7 +1830,14 @@ impl SnapFlatStaging {
         account_hash: H256,
         max_cache_depth: usize,
     ) -> Result<(H256, FlatStorageHashIndex), SyncError> {
-        match self.build_storage_hash_index_until(account_hash, max_cache_depth, u64::MAX, None)? {
+        let mut cache = StorageShardReaderCache::new();
+        match self.build_storage_hash_index_until_cached(
+            &mut cache,
+            account_hash,
+            max_cache_depth,
+            u64::MAX,
+            None,
+        )? {
             StorageIndexBuildOutcome::Ready(root, idx) => Ok((root, idx)),
             _ => Err(io_err("unbounded storage hash index build interrupted")),
         }
@@ -1258,80 +1845,145 @@ impl SnapFlatStaging {
 
     /// Build a per-contract storage MPT hash index, checking both `staleness_timestamp` and
     /// optional `prep_deadline` every 4,096 raw merge steps (including tombstones and shadowed
-    /// duplicates) so indexing a massive or heavily-deleted contract cannot overrun either the
-    /// pivot window or the wave preparation budget (P1-3 / P1-6 / P1-9).
-    pub fn build_storage_hash_index_until(
+    /// duplicates) while reusing open shard file handles from `cache` (P1-3 / P1-6 / P1-9).
+    pub fn build_storage_hash_index_until_cached(
         &self,
+        cache: &mut StorageShardReaderCache,
         account_hash: H256,
         max_cache_depth: usize,
         staleness_timestamp: u64,
         prep_deadline: Option<Instant>,
     ) -> Result<StorageIndexBuildOutcome, SyncError> {
+        let depth = max_cache_depth.min(STORAGE_HASH_CACHE_DEPTH);
         let shard = shard_for_account(account_hash);
-        let mut iter = self.open_storage_account_range(
-            shard,
-            account_hash,
-            H256::zero(),
-            H256::repeat_byte(0xff),
-        )?;
+        let lo = (account_hash, H256::zero());
+        let hi = (account_hash, H256::repeat_byte(0xff));
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let mut raw_iter = CachedStorageMergeIter::new(runs, overlay_slice, lo, hi)?;
         let mut ops = 0usize;
-        let mut hit_stale = false;
-        let mut hit_prep_budget = false;
-        let mut rlp_iter = std::iter::from_fn(|| {
-            match iter.next_until(staleness_timestamp, prep_deadline, &mut ops)? {
-                Ok(StorageStep::Item(slot_hash, val)) => {
-                    let nib = Nibbles::from_bytes(&slot_hash.0);
-                    Some(Ok((nib, val.encode_to_vec())))
-                }
+        let hit_stale = Cell::new(false);
+        let hit_prep_budget = Cell::new(false);
+
+        let mut step_iter = std::iter::from_fn(|| {
+            match raw_iter.next_until(staleness_timestamp, prep_deadline, &mut ops)? {
+                Ok(StorageStep::Item(slot_hash, val)) => Some(Ok((slot_hash, val))),
                 Ok(StorageStep::Stale) => {
-                    hit_stale = true;
+                    hit_stale.set(true);
                     None
                 }
                 Ok(StorageStep::PrepBudgetExceeded) => {
-                    hit_prep_budget = true;
+                    hit_prep_budget.set(true);
                     None
                 }
                 Err(e) => Some(Err(e)),
             }
-        });
-        let base = Nibbles::default();
-        let built = hash_sorted_subtrie_stream(&mut rlp_iter, &base, max_cache_depth)?;
-        if hit_stale {
+        })
+        .peekable();
+
+        let mut idx = FlatStorageHashIndex::empty(depth);
+        let mut buf = Vec::with_capacity(512);
+
+        if depth == 0 {
+            let mut rlp_iter = step_iter.map(|res| {
+                res.map(|(slot_hash, val)| (Nibbles::from_bytes(&slot_hash.0), val.encode_to_vec()))
+            });
+            let built = hash_sorted_subtrie_stream(&mut rlp_iter, &Nibbles::default(), 0)?;
+            if hit_stale.get() {
+                return Ok(StorageIndexBuildOutcome::Stale);
+            }
+            if hit_prep_budget.get() {
+                return Ok(StorageIndexBuildOutcome::PrepBudgetExceeded);
+            }
+            if let Some((node, _)) = built {
+                let summary = SubtrieSummary::from_node(node, &mut buf);
+                idx.set_node(Nibbles::default(), summary, &mut buf);
+            }
+            let root = idx.root_hash().unwrap_or(*EMPTY_TRIE_HASH);
+            return Ok(StorageIndexBuildOutcome::Ready(root, idx));
+        }
+
+        let mut active_parents: HashSet<Nibbles> = HashSet::new();
+        while let Some(peek_res) = step_iter.peek() {
+            let first_slot = match peek_res {
+                Ok((slot, _)) => *slot,
+                Err(_) => {
+                    if let Some(Err(e)) = step_iter.next() {
+                        return Err(e);
+                    }
+                    break;
+                }
+            };
+            let bucket_idx = key_prefix_index(first_slot, depth);
+            let bucket_path = leaf_idx_to_nibbles(bucket_idx, depth);
+            let mut bucket_iter = std::iter::from_fn(|| match step_iter.peek() {
+                Some(Ok((s, _))) if key_prefix_index(*s, depth) == bucket_idx => {
+                    step_iter.next().map(|res| {
+                        res.map(|(s, val)| {
+                            (
+                                Nibbles::from_bytes(&s.0).slice(depth, 65),
+                                val.encode_to_vec(),
+                            )
+                        })
+                    })
+                }
+                Some(Err(_)) => step_iter.next().map(|res| match res {
+                    Err(e) => Err(e),
+                    Ok(_) => unreachable!(),
+                }),
+                _ => None,
+            });
+            let built = hash_sorted_subtrie_stream(&mut bucket_iter, &bucket_path, 0)?;
+            if hit_stale.get() {
+                return Ok(StorageIndexBuildOutcome::Stale);
+            }
+            if hit_prep_budget.get() {
+                return Ok(StorageIndexBuildOutcome::PrepBudgetExceeded);
+            }
+            if let Some((node, _)) = built {
+                let summary = SubtrieSummary::from_node(node, &mut buf);
+                let parent_path = bucket_path.slice(0, depth - 1);
+                idx.set_node(bucket_path, summary, &mut buf);
+                active_parents.insert(parent_path);
+            }
+        }
+        if hit_stale.get() {
             return Ok(StorageIndexBuildOutcome::Stale);
         }
-        if hit_prep_budget {
+        if hit_prep_budget.get() {
             return Ok(StorageIndexBuildOutcome::PrepBudgetExceeded);
         }
-        let Some((node, mut cached)) = built else {
-            return Ok(StorageIndexBuildOutcome::Ready(
-                *EMPTY_TRIE_HASH,
-                FlatStorageHashIndex {
-                    max_depth: max_cache_depth,
-                    cached: HashMap::new(),
-                    dirty_prefixes: HashSet::new(),
-                },
-            ));
-        };
-        let mut buf = Vec::with_capacity(512);
-        let root = node
-            .compute_hash_no_alloc(&mut buf, &NativeCrypto)
-            .finalize(&NativeCrypto);
-        cached.insert(Nibbles::default(), root);
-        Ok(StorageIndexBuildOutcome::Ready(
-            root,
-            FlatStorageHashIndex {
-                max_depth: max_cache_depth,
-                cached,
-                dirty_prefixes: HashSet::new(),
-            },
-        ))
+
+        idx.propagate_up(active_parents, &mut buf);
+        let root = idx.root_hash().unwrap_or(*EMPTY_TRIE_HASH);
+        Ok(StorageIndexBuildOutcome::Ready(root, idx))
     }
 
-    /// Stream-compute the exact MPT hash of the account subtrie rooted at `path` in O(1) RAM (P1-8).
-    pub fn compute_account_subtrie_hash(&self, path: &Nibbles) -> Result<Option<H256>, SyncError> {
+    /// Stream-compute the exact MPT hash of the account subtrie rooted at `path` in O(1) RAM
+    /// using cached shard readers (P1-8).
+    pub fn compute_account_subtrie_hash_cached(
+        &self,
+        cache: &mut AccountShardReaderCache,
+        path: &Nibbles,
+    ) -> Result<Option<H256>, SyncError> {
+        if path.is_empty() {
+            let mut rlp_iter = self
+                .iter_all_accounts()
+                .map(|res| res.map(|(k, acct)| (Nibbles::from_bytes(&k.0), acct.encode_to_vec())));
+            let Some((node, _)) = hash_sorted_subtrie_stream(&mut rlp_iter, path, 0)? else {
+                return Ok(None);
+            };
+            let mut buf = Vec::with_capacity(512);
+            return Ok(Some(
+                node.compute_hash_no_alloc(&mut buf, &NativeCrypto)
+                    .finalize(&NativeCrypto),
+            ));
+        }
+        let shard = path.as_ref()[0] as usize;
         let (lo, hi) = nibble_prefix_range(path);
         let prefix_len = path.len();
-        let mut rlp_iter = self.iter_accounts_range(lo, hi).map(move |res| {
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let iter = CachedAccountMergeIter::new(runs, overlay_slice, lo, hi)?;
+        let mut rlp_iter = iter.map(move |res| {
             res.map(|(k, acct)| {
                 let suffix = Nibbles::from_bytes(&k.0).slice(prefix_len, 65);
                 (suffix, acct.encode_to_vec())
@@ -1348,18 +2000,22 @@ impl SnapFlatStaging {
     }
 
     /// Stream-compute the exact MPT hash of `account_hash`'s storage subtrie rooted at
-    /// `storage_path` in O(1) RAM (P1-8).
-    pub fn compute_storage_subtrie_hash(
+    /// `storage_path` in O(1) RAM using cached shard readers (P1-8).
+    pub fn compute_storage_subtrie_hash_cached(
         &self,
+        cache: &mut StorageShardReaderCache,
         account_hash: H256,
         storage_path: &Nibbles,
     ) -> Result<Option<H256>, SyncError> {
-        let (lo, hi) = nibble_prefix_range(storage_path);
+        let (slot_lo, slot_hi) = nibble_prefix_range(storage_path);
         let shard = shard_for_account(account_hash);
         let prefix_len = storage_path.len();
-        let iter = self.open_storage_account_range(shard, account_hash, lo, hi)?;
+        let lo = (account_hash, slot_lo);
+        let hi = (account_hash, slot_hi);
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let iter = CachedStorageMergeIter::new(runs, overlay_slice, lo, hi)?;
         let mut rlp_iter = iter.map(move |res| {
-            res.map(|(s, val)| {
+            res.map(|(_, s, val)| {
                 let suffix = Nibbles::from_bytes(&s.0).slice(prefix_len, 65);
                 (suffix, val.encode_to_vec())
             })
@@ -1372,6 +2028,33 @@ impl SnapFlatStaging {
             node.compute_hash_no_alloc(&mut buf, &NativeCrypto)
                 .finalize(&NativeCrypto),
         ))
+    }
+
+    #[cfg(test)]
+    fn compute_storage_bucket_summary_cached(
+        &self,
+        cache: &mut StorageShardReaderCache,
+        account_hash: H256,
+        storage_path: &Nibbles,
+    ) -> Result<SubtrieSummary, SyncError> {
+        let (slot_lo, slot_hi) = nibble_prefix_range(storage_path);
+        let shard = shard_for_account(account_hash);
+        let prefix_len = storage_path.len();
+        let lo = (account_hash, slot_lo);
+        let hi = (account_hash, slot_hi);
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let iter = CachedStorageMergeIter::new(runs, overlay_slice, lo, hi)?;
+        let mut rlp_iter = iter.map(move |res| {
+            res.map(|(_, s, val)| {
+                let suffix = Nibbles::from_bytes(&s.0).slice(prefix_len, 65);
+                (suffix, val.encode_to_vec())
+            })
+        });
+        let Some((node, _)) = hash_sorted_subtrie_stream(&mut rlp_iter, storage_path, 0)? else {
+            return Ok(SubtrieSummary::Empty);
+        };
+        let mut buf = Vec::with_capacity(512);
+        Ok(SubtrieSummary::from_node(node, &mut buf))
     }
 
     /// Iterate all staged live accounts in strictly ascending `H256` order across all 16 shards,
@@ -1419,13 +2102,15 @@ impl SnapFlatStaging {
                 let _io = self.account_io_locks[shard]
                     .lock()
                     .map_err(|_| SyncError::FlatStatePoisoned)?;
-                self.compact_account_shard_locked(shard)?;
+                self.compact_account_shard_locked(shard, false)?;
+                self.flush_excess_unsynced_account_fds_locked(shard)?;
             }
             {
                 let _io = self.storage_io_locks[shard]
                     .lock()
                     .map_err(|_| SyncError::FlatStatePoisoned)?;
-                self.compact_storage_shard_locked(shard)?;
+                self.compact_storage_shard_locked(shard, false)?;
+                self.flush_excess_unsynced_storage_fds_locked(shard)?;
             }
         }
 
@@ -1488,77 +2173,588 @@ impl SnapFlatStaging {
     }
 }
 
-/// Cached upper-depth MPT hashes for flat account healing.
-#[derive(Debug, Default)]
+/// Per-nibble action for single-scan branch inspection during flat healing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchChildAction {
+    /// Target branch slot is empty: delete any local keys under this nibble.
+    DeleteEmpty,
+    /// Target branch slot is a 32-byte hash: compute exact local subtrie hash.
+    HashChild,
+    /// Target branch slot is an inline node (applied recursively): skip scanning.
+    SkipInline,
+}
+
+#[inline]
+fn nibble_at(key: H256, pos: usize) -> u8 {
+    let byte = key.0[pos / 2];
+    if pos.is_multiple_of(2) {
+        byte >> 4
+    } else {
+        byte & 0x0f
+    }
+}
+
+#[inline]
+fn key_prefix_index(key: H256, depth: usize) -> usize {
+    let mut idx = 0usize;
+    for pos in 0..depth {
+        idx = (idx << 4) | (nibble_at(key, pos) as usize);
+    }
+    idx
+}
+
+#[inline]
+fn nibbles_prefix_index(path: &Nibbles) -> usize {
+    let mut idx = 0usize;
+    for &n in path.as_ref() {
+        idx = (idx << 4) | ((n & 0x0f) as usize);
+    }
+    idx
+}
+
+fn leaf_idx_to_nibbles(leaf_idx: usize, depth: usize) -> Nibbles {
+    let mut nibs = Vec::with_capacity(depth);
+    for shift in (0..depth).rev() {
+        nibs.push(((leaf_idx >> (shift * 4)) & 0x0f) as u8);
+    }
+    Nibbles::from_hex(nibs)
+}
+
+#[inline]
+fn inc_h256_opt(h: H256) -> Option<H256> {
+    let v = U256::from_big_endian(&h.0);
+    if v == U256::MAX {
+        None
+    } else {
+        Some(H256::from_uint(&(v + U256::one())))
+    }
+}
+
+#[inline]
+fn inc_storage_key_opt(a: H256, s: H256) -> Option<(H256, H256)> {
+    if let Some(next_s) = inc_h256_opt(s) {
+        Some((a, next_s))
+    } else {
+        inc_h256_opt(a).map(|next_a| (next_a, H256::zero()))
+    }
+}
+
+/// Exact MPT subtrie homomorphism used by both [`FlatAccountHashIndex`] and
+/// [`FlatStorageHashIndex`] for exact bottom-up O(dirty) incremental recomputation.
+#[derive(Debug, Clone, Default)]
+enum SubtrieSummary {
+    #[default]
+    Empty,
+    Single {
+        rel_path: Nibbles,
+        value: Vec<u8>,
+    },
+    Branch {
+        ext_prefix: Nibbles,
+        child_hash: NodeHash,
+    },
+}
+
+impl SubtrieSummary {
+    fn from_node(node: Node, buf: &mut Vec<u8>) -> Self {
+        match node {
+            Node::Leaf(leaf) => Self::Single {
+                rel_path: leaf.partial,
+                value: leaf.value,
+            },
+            Node::Extension(ext) => Self::Branch {
+                ext_prefix: ext.prefix,
+                child_hash: *ext.child.compute_hash_no_alloc(buf, &NativeCrypto),
+            },
+            Node::Branch(branch) => Self::Branch {
+                ext_prefix: Nibbles::default(),
+                child_hash: branch.compute_hash_no_alloc(buf, &NativeCrypto),
+            },
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn to_node_hash(&self, buf: &mut Vec<u8>) -> Option<NodeHash> {
+        match self {
+            Self::Empty => None,
+            Self::Single { rel_path, value } => Some(
+                LeafNode {
+                    partial: rel_path.clone(),
+                    value: value.clone(),
+                }
+                .compute_hash_no_alloc(buf, &NativeCrypto),
+            ),
+            Self::Branch {
+                ext_prefix,
+                child_hash,
+            } => {
+                if ext_prefix.is_empty() {
+                    Some(*child_hash)
+                } else {
+                    Some(
+                        ExtensionNode {
+                            prefix: ext_prefix.clone(),
+                            child: (*child_hash).into(),
+                        }
+                        .compute_hash_no_alloc(buf, &NativeCrypto),
+                    )
+                }
+            }
+        }
+    }
+}
+
+fn combine_children(children: &[SubtrieSummary; 16], buf: &mut Vec<u8>) -> SubtrieSummary {
+    let mut non_empty_count = 0usize;
+    let mut single_idx = 0usize;
+    for (i, c) in children.iter().enumerate() {
+        if !c.is_empty() {
+            non_empty_count += 1;
+            single_idx = i;
+        }
+    }
+    match non_empty_count {
+        0 => SubtrieSummary::Empty,
+        1 => match &children[single_idx] {
+            SubtrieSummary::Empty => SubtrieSummary::Empty,
+            SubtrieSummary::Single { rel_path, value } => {
+                let mut p = rel_path.clone();
+                p.prepend(single_idx as u8);
+                SubtrieSummary::Single {
+                    rel_path: p,
+                    value: value.clone(),
+                }
+            }
+            SubtrieSummary::Branch {
+                ext_prefix,
+                child_hash,
+            } => {
+                let mut p = ext_prefix.clone();
+                p.prepend(single_idx as u8);
+                SubtrieSummary::Branch {
+                    ext_prefix: p,
+                    child_hash: *child_hash,
+                }
+            }
+        },
+        _ => {
+            let mut branch = BranchNode {
+                choices: BranchNode::EMPTY_CHOICES,
+                value: vec![],
+            };
+            for (i, child) in children.iter().enumerate() {
+                if let Some(nh) = child.to_node_hash(buf) {
+                    branch.choices[i] = nh.into();
+                }
+            }
+            let h = branch.compute_hash_no_alloc(buf, &NativeCrypto);
+            SubtrieSummary::Branch {
+                ext_prefix: Nibbles::default(),
+                child_hash: h,
+            }
+        }
+    }
+}
+
+const MAX_FLAT_ACCOUNT_CACHE_DEPTH: usize = 5;
+
+#[inline]
+const fn flat_level_offset(depth: usize) -> usize {
+    match depth {
+        0 => 0,
+        1 => 1,
+        2 => 17,
+        3 => 273,
+        4 => 4_369,
+        5 => 69_905,
+        _ => 1_118_481,
+    }
+}
+
+const KIND_EMPTY: u8 = 0;
+const KIND_DIRECT_HASHED_BRANCH: u8 = 1;
+const KIND_SPECIAL: u8 = 2;
+
+/// Compact flat-array MPT hash index for account healing (`max_depth <= 5`, ~37 MiB total)
+/// supporting O(1) zero-allocation lookups and exact O(dirty) incremental bottom-up refreshes.
+#[derive(Debug)]
 pub struct FlatAccountHashIndex {
     max_depth: usize,
-    cached: HashMap<Nibbles, H256>,
-    dirty_prefixes: HashSet<Nibbles>,
+    hashes: Vec<H256>,
+    kinds: Vec<u8>,
+    specials: HashMap<usize, SubtrieSummary>,
+    dirty_bits: Vec<u64>,
+    dirty_leaves: HashSet<usize>,
+}
+
+impl Default for FlatAccountHashIndex {
+    fn default() -> Self {
+        Self::empty(0)
+    }
 }
 
 impl FlatAccountHashIndex {
     pub fn empty(max_depth: usize) -> Self {
+        let depth = max_depth.min(MAX_FLAT_ACCOUNT_CACHE_DEPTH);
+        let total = flat_level_offset(depth + 1);
         Self {
-            max_depth,
-            cached: HashMap::new(),
-            dirty_prefixes: HashSet::new(),
+            max_depth: depth,
+            hashes: vec![H256::zero(); total],
+            kinds: vec![KIND_EMPTY; total],
+            specials: HashMap::new(),
+            dirty_bits: vec![0u64; total.div_ceil(64)],
+            dirty_leaves: HashSet::new(),
         }
     }
 
-    pub fn invalidate_prefix(&mut self, path: &Nibbles) {
-        let cap = path.len().min(self.max_depth);
-        for d in 0..=cap {
-            self.dirty_prefixes.insert(path.slice(0, d));
+    #[inline]
+    pub fn max_depth(&self) -> usize {
+        self.max_depth
+    }
+
+    #[inline]
+    pub fn has_dirty(&self) -> bool {
+        !self.dirty_leaves.is_empty()
+    }
+
+    #[inline]
+    fn slot_at(&self, depth: usize, idx_in_level: usize) -> usize {
+        flat_level_offset(depth) + idx_in_level
+    }
+
+    #[inline]
+    fn slot_for_path(&self, path: &Nibbles) -> usize {
+        self.slot_at(path.len(), nibbles_prefix_index(path))
+    }
+
+    #[inline]
+    fn is_dirty_slot(&self, slot: usize) -> bool {
+        (self.dirty_bits[slot >> 6] & (1u64 << (slot & 63))) != 0
+    }
+
+    #[inline]
+    fn set_dirty_slot(&mut self, slot: usize) {
+        self.dirty_bits[slot >> 6] |= 1u64 << (slot & 63);
+    }
+
+    #[inline]
+    fn clear_dirty_slot(&mut self, slot: usize) {
+        self.dirty_bits[slot >> 6] &= !(1u64 << (slot & 63));
+    }
+
+    fn set_slot_summary(
+        &mut self,
+        depth: usize,
+        idx_in_level: usize,
+        summary: SubtrieSummary,
+        buf: &mut Vec<u8>,
+    ) {
+        let slot = self.slot_at(depth, idx_in_level);
+        match summary {
+            SubtrieSummary::Empty => {
+                self.kinds[slot] = KIND_EMPTY;
+                self.hashes[slot] = H256::zero();
+                self.specials.remove(&slot);
+            }
+            SubtrieSummary::Branch {
+                ref ext_prefix,
+                child_hash: NodeHash::Hashed(h),
+            } if ext_prefix.is_empty() => {
+                self.kinds[slot] = KIND_DIRECT_HASHED_BRANCH;
+                self.hashes[slot] = h;
+                self.specials.remove(&slot);
+            }
+            other => {
+                let finalized = other
+                    .to_node_hash(buf)
+                    .map_or(H256::zero(), |nh| nh.finalize(&NativeCrypto));
+                self.kinds[slot] = KIND_SPECIAL;
+                self.hashes[slot] = finalized;
+                self.specials.insert(slot, other);
+            }
         }
+    }
+
+    fn get_slot_summary(&self, depth: usize, idx_in_level: usize) -> SubtrieSummary {
+        let slot = self.slot_at(depth, idx_in_level);
+        match self.kinds[slot] {
+            KIND_EMPTY => SubtrieSummary::Empty,
+            KIND_DIRECT_HASHED_BRANCH => SubtrieSummary::Branch {
+                ext_prefix: Nibbles::default(),
+                child_hash: NodeHash::Hashed(self.hashes[slot]),
+            },
+            _ => self.specials.get(&slot).cloned().unwrap_or_default(),
+        }
+    }
+
+    fn propagate_up_from(
+        &mut self,
+        start_depth: usize,
+        mut parent_indices: Vec<usize>,
+        buf: &mut Vec<u8>,
+    ) {
+        for d in (0..start_depth).rev() {
+            parent_indices.sort_unstable();
+            parent_indices.dedup();
+            let mut next_parents = Vec::with_capacity(parent_indices.len());
+            for p in parent_indices {
+                let children: [SubtrieSummary; 16] =
+                    std::array::from_fn(|i| self.get_slot_summary(d + 1, (p << 4) | i));
+                let combined = combine_children(&children, buf);
+                self.set_slot_summary(d, p, combined, buf);
+                self.clear_dirty_slot(self.slot_at(d, p));
+                if d > 0 {
+                    next_parents.push(p >> 4);
+                }
+            }
+            parent_indices = next_parents;
+        }
+    }
+
+    /// Return the exact cached root hash if the root is clean (`None` if dirty).
+    pub fn root_hash(&self) -> Option<H256> {
+        if self.is_dirty_slot(0) {
+            return None;
+        }
+        if self.kinds[0] == KIND_EMPTY {
+            Some(*EMPTY_TRIE_HASH)
+        } else {
+            Some(self.hashes[0])
+        }
+    }
+
+    /// If `path` is within cache depth and clean, returns `Some(is_empty)` in O(1) without disk I/O.
+    pub fn is_empty_clean(&self, path: &Nibbles) -> Option<bool> {
+        if path.len() <= self.max_depth {
+            let slot = self.slot_for_path(path);
+            if !self.is_dirty_slot(slot) {
+                return Some(self.kinds[slot] == KIND_EMPTY);
+            }
+        }
+        None
     }
 
     pub fn invalidate_key(&mut self, key: H256) {
-        let nib = Nibbles::from_bytes(&key.0);
-        self.invalidate_prefix(&nib);
+        let leaf_idx = key_prefix_index(key, self.max_depth);
+        self.mark_leaf_dirty(leaf_idx);
+    }
+
+    fn mark_leaf_dirty(&mut self, leaf_idx: usize) {
+        if !self.dirty_leaves.insert(leaf_idx) {
+            return;
+        }
+        let mut idx = leaf_idx;
+        for d in (0..=self.max_depth).rev() {
+            let slot = self.slot_at(d, idx);
+            if self.is_dirty_slot(slot) {
+                break;
+            }
+            self.set_dirty_slot(slot);
+            idx >>= 4;
+        }
+    }
+
+    /// Incrementally recompute ONLY dirty leaf buckets in parallel across shards (opening each
+    /// touched shard's runs ONCE) and propagate exact MPT hashes bottom-up to the root in RAM.
+    /// Returns the number of leaf buckets recomputed.
+    pub fn refresh_dirty(&mut self, staging: &SnapFlatStaging) -> Result<usize, SyncError> {
+        if self.dirty_leaves.is_empty() {
+            return Ok(0);
+        }
+        let depth = self.max_depth;
+        if depth == 0 {
+            let summary = staging.compute_account_subtrie_summary_all()?;
+            let mut buf = Vec::with_capacity(512);
+            self.set_slot_summary(0, 0, summary, &mut buf);
+            self.clear_dirty_slot(0);
+            self.dirty_leaves.clear();
+            return Ok(1);
+        }
+
+        let mut per_shard: [Vec<usize>; SHARD_COUNT] = Default::default();
+        let shard_shift = 4 * (depth - 1);
+        let mut total_dirty = 0usize;
+        for &leaf_idx in &self.dirty_leaves {
+            let shard = leaf_idx >> shard_shift;
+            per_shard[shard].push(leaf_idx);
+            total_dirty += 1;
+        }
+
+        let shard_updates: Vec<Result<Vec<(usize, SubtrieSummary)>, SyncError>> = per_shard
+            .into_par_iter()
+            .filter(|buckets| !buckets.is_empty())
+            .map(|mut buckets| {
+                buckets.sort_unstable();
+                let mut cache = AccountShardReaderCache::new();
+                let mut out = Vec::with_capacity(buckets.len());
+                for leaf_idx in buckets {
+                    let path = leaf_idx_to_nibbles(leaf_idx, depth);
+                    let summary =
+                        staging.compute_account_bucket_summary_cached(&mut cache, &path)?;
+                    out.push((leaf_idx, summary));
+                }
+                Ok(out)
+            })
+            .collect();
+
+        let mut computed: Vec<(usize, SubtrieSummary)> = Vec::with_capacity(total_dirty);
+        for res in shard_updates {
+            computed.extend(res?);
+        }
+        let mut buf = Vec::with_capacity(512);
+        let mut parent_indices = Vec::with_capacity(computed.len());
+        for (leaf_idx, summary) in computed {
+            self.set_slot_summary(depth, leaf_idx, summary, &mut buf);
+            self.clear_dirty_slot(self.slot_at(depth, leaf_idx));
+            parent_indices.push(leaf_idx >> 4);
+        }
+        self.propagate_up_from(depth, parent_indices, &mut buf);
+        self.dirty_leaves.clear();
+        self.dirty_bits.fill(0);
+        Ok(total_dirty)
     }
 
     /// Returns `true` iff the local flat account subtrie at `path` hashes to `expected_hash`.
-    ///
-    /// For dirty shallow prefixes (`len < 3`), returns `Ok(false)` immediately so healing
-    /// fetches the single authenticated node and descends rather than rescanning millions of
-    /// accounts (P1-8). Deeper dirty prefixes stream directly in O(1) RAM.
+    #[cfg(test)]
     pub fn matches_subtree(
         &self,
         staging: &SnapFlatStaging,
         path: &Nibbles,
         expected_hash: H256,
     ) -> Result<bool, SyncError> {
+        let mut cache = AccountShardReaderCache::new();
+        self.matches_subtree_cached(staging, &mut cache, path, expected_hash)
+    }
+
+    /// Cached-reader variant of [`Self::matches_subtree`].
+    ///
+    /// Clean paths at depth `<= max_depth` answer in O(1) (~5 ns, zero disk I/O).
+    /// Dirty shallow paths (`len < max_depth`) return `Ok(false)` immediately so healing
+    /// fetches the single authenticated node and descends instead of rescanning huge subtrees.
+    pub fn matches_subtree_cached(
+        &self,
+        staging: &SnapFlatStaging,
+        cache: &mut AccountShardReaderCache,
+        path: &Nibbles,
+        expected_hash: H256,
+    ) -> Result<bool, SyncError> {
         if path.len() <= self.max_depth {
-            if self.dirty_prefixes.contains(path) {
-                if path.len() < 3 {
+            let slot = self.slot_for_path(path);
+            if self.is_dirty_slot(slot) {
+                if path.len() < self.max_depth {
                     return Ok(false);
                 }
             } else {
-                if let Some(&h) = self.cached.get(path) {
-                    return Ok(h == expected_hash);
+                if self.kinds[slot] == KIND_EMPTY {
+                    return Ok(path.is_empty() && expected_hash == *EMPTY_TRIE_HASH);
                 }
-                if path.len() < 3 {
-                    return Ok(false);
-                }
+                return Ok(self.hashes[slot] == expected_hash);
             }
         }
-        Ok(staging.compute_account_subtrie_hash(path)? == Some(expected_hash))
+        Ok(staging.compute_account_subtrie_hash_cached(cache, path)? == Some(expected_hash))
     }
 }
 
-/// Cached upper-depth MPT hashes for a single contract's flat storage healing.
+/// Sparse cached upper-depth MPT hash index for a single contract's flat storage healing,
+/// supporting O(1) clean lookups and exact O(dirty) incremental bottom-up refreshes.
 #[derive(Debug, Default)]
 pub struct FlatStorageHashIndex {
     max_depth: usize,
-    cached: HashMap<Nibbles, H256>,
+    nodes: HashMap<Nibbles, (H256, SubtrieSummary)>,
+    dirty_leaves: HashSet<Nibbles>,
     dirty_prefixes: HashSet<Nibbles>,
 }
 
 impl FlatStorageHashIndex {
+    pub fn empty(max_depth: usize) -> Self {
+        Self {
+            max_depth,
+            nodes: HashMap::new(),
+            dirty_leaves: HashSet::new(),
+            dirty_prefixes: HashSet::new(),
+        }
+    }
+
+    #[inline]
+    pub fn max_depth(&self) -> usize {
+        self.max_depth
+    }
+
+    fn set_node(&mut self, path: Nibbles, summary: SubtrieSummary, buf: &mut Vec<u8>) {
+        if summary.is_empty() {
+            self.nodes.remove(&path);
+        } else {
+            let h = summary
+                .to_node_hash(buf)
+                .map_or(H256::zero(), |nh| nh.finalize(&NativeCrypto));
+            self.nodes.insert(path, (h, summary));
+        }
+    }
+
+    fn propagate_up(&mut self, mut active_parents: HashSet<Nibbles>, buf: &mut Vec<u8>) {
+        for d in (0..self.max_depth).rev() {
+            let mut next_parents = HashSet::new();
+            for p in active_parents {
+                if p.len() != d {
+                    continue;
+                }
+                let children: [SubtrieSummary; 16] = std::array::from_fn(|i| {
+                    let child_path = p.append_new(i as u8);
+                    self.nodes
+                        .get(&child_path)
+                        .map_or_else(SubtrieSummary::default, |(_, s)| s.clone())
+                });
+                let combined = combine_children(&children, buf);
+                if d > 0 {
+                    next_parents.insert(p.slice(0, d - 1));
+                }
+                self.dirty_prefixes.remove(&p);
+                self.set_node(p, combined, buf);
+            }
+            active_parents = next_parents;
+        }
+    }
+
+    pub fn root_hash(&self) -> Option<H256> {
+        let root = Nibbles::default();
+        if self.dirty_prefixes.contains(&root) {
+            return None;
+        }
+        Some(self.nodes.get(&root).map_or(*EMPTY_TRIE_HASH, |(h, _)| *h))
+    }
+
+    pub fn is_empty_clean(&self, path: &Nibbles) -> Option<bool> {
+        if path.len() <= self.max_depth && !self.dirty_prefixes.contains(path) {
+            return Some(!self.nodes.contains_key(path));
+        }
+        None
+    }
+
     pub fn invalidate_prefix(&mut self, path: &Nibbles) {
         let cap = path.len().min(self.max_depth);
         for d in 0..=cap {
             self.dirty_prefixes.insert(path.slice(0, d));
+        }
+        if path.len() >= self.max_depth {
+            self.dirty_leaves.insert(path.slice(0, self.max_depth));
+        } else {
+            // Mark any existing cached leaf buckets under `path` as dirty.
+            let prefix_len = path.len();
+            let matching_leaves: Vec<Nibbles> = self
+                .nodes
+                .keys()
+                .filter(|k| k.len() == self.max_depth && k.count_prefix(path) == prefix_len)
+                .cloned()
+                .collect();
+            for leaf in matching_leaves {
+                for d in prefix_len..=self.max_depth {
+                    self.dirty_prefixes.insert(leaf.slice(0, d));
+                }
+                self.dirty_leaves.insert(leaf);
+            }
         }
     }
 
@@ -1567,6 +2763,54 @@ impl FlatStorageHashIndex {
         self.invalidate_prefix(&nib);
     }
 
+    /// Incrementally recompute ONLY dirty leaf buckets for `account_hash` and propagate
+    /// bottom-up in RAM. Returns the number of leaf buckets recomputed.
+    #[cfg(test)]
+    pub fn refresh_dirty(
+        &mut self,
+        staging: &SnapFlatStaging,
+        cache: &mut StorageShardReaderCache,
+        account_hash: H256,
+    ) -> Result<usize, SyncError> {
+        if self.dirty_leaves.is_empty() && self.dirty_prefixes.is_empty() {
+            return Ok(0);
+        }
+        let depth = self.max_depth;
+        let mut buf = Vec::with_capacity(512);
+        if depth == 0 {
+            let summary = staging.compute_storage_bucket_summary_cached(
+                cache,
+                account_hash,
+                &Nibbles::default(),
+            )?;
+            self.set_node(Nibbles::default(), summary, &mut buf);
+            self.dirty_leaves.clear();
+            self.dirty_prefixes.clear();
+            return Ok(1);
+        }
+
+        let mut leaves: Vec<Nibbles> = self.dirty_leaves.iter().cloned().collect();
+        leaves.sort();
+        let recomputed = leaves.len();
+        let mut computed = Vec::with_capacity(recomputed);
+        for leaf in leaves {
+            let summary =
+                staging.compute_storage_bucket_summary_cached(cache, account_hash, &leaf)?;
+            computed.push((leaf, summary));
+        }
+        let mut active_parents = HashSet::with_capacity(recomputed);
+        for (leaf, summary) in computed {
+            self.dirty_prefixes.remove(&leaf);
+            active_parents.insert(leaf.slice(0, depth - 1));
+            self.set_node(leaf, summary, &mut buf);
+        }
+        self.propagate_up(active_parents, &mut buf);
+        self.dirty_leaves.clear();
+        self.dirty_prefixes.clear();
+        Ok(recomputed)
+    }
+
+    #[allow(dead_code)]
     pub fn matches_subtree(
         &self,
         staging: &SnapFlatStaging,
@@ -1574,24 +2818,622 @@ impl FlatStorageHashIndex {
         storage_path: &Nibbles,
         expected_hash: H256,
     ) -> Result<bool, SyncError> {
+        let mut cache = StorageShardReaderCache::new();
+        self.matches_subtree_cached(
+            staging,
+            &mut cache,
+            account_hash,
+            storage_path,
+            expected_hash,
+        )
+    }
+
+    pub fn matches_subtree_cached(
+        &self,
+        staging: &SnapFlatStaging,
+        cache: &mut StorageShardReaderCache,
+        account_hash: H256,
+        storage_path: &Nibbles,
+        expected_hash: H256,
+    ) -> Result<bool, SyncError> {
         if storage_path.len() <= self.max_depth {
             if self.dirty_prefixes.contains(storage_path) {
-                if storage_path.len() < 2 {
+                if storage_path.len() < self.max_depth {
                     return Ok(false);
                 }
             } else {
-                if let Some(&h) = self.cached.get(storage_path) {
-                    return Ok(h == expected_hash);
+                if let Some((h, _)) = self.nodes.get(storage_path) {
+                    return Ok(*h == expected_hash);
                 }
-                if storage_path.len() < 2 {
-                    return Ok(false);
-                }
+                return Ok(storage_path.is_empty() && expected_hash == *EMPTY_TRIE_HASH);
             }
         }
         Ok(
-            staging.compute_storage_subtrie_hash(account_hash, storage_path)?
+            staging.compute_storage_subtrie_hash_cached(cache, account_hash, storage_path)?
                 == Some(expected_hash),
         )
+    }
+}
+
+// =============================================================================
+// PER-BATCH REUSABLE SHARD READER CACHES (ZERO PER-CALL File::open STORMS)
+// =============================================================================
+
+struct CachedAccountRun {
+    seq: u64,
+    min_key: H256,
+    max_key: H256,
+    sparse_index: Vec<(H256, u64)>,
+    reader: BufReader<File>,
+    pos: u64,
+    data_end: u64,
+    peeked: Option<(H256, Option<AccountState>)>,
+    /// Invariant: `self.peeked` is the exact first record in this run with `key >= valid_from_key`.
+    valid_from_key: Option<H256>,
+}
+
+impl CachedAccountRun {
+    fn open(meta: &AccountRunMeta) -> Result<Self, SyncError> {
+        let file =
+            File::open(&meta.path).map_err(|e| io_err(format!("open cached account run: {e}")))?;
+        let data_end = file
+            .metadata()
+            .map_err(|e| io_err(format!("stat cached account run: {e}")))?
+            .len()
+            .saturating_sub(SEG_FOOTER_LEN);
+        Ok(Self {
+            seq: meta.seq,
+            min_key: meta.min_key,
+            max_key: meta.max_key,
+            sparse_index: meta.sparse_index.clone(),
+            reader: BufReader::with_capacity(RANGE_READ_BUF_CAPACITY, file),
+            pos: 0,
+            data_end,
+            peeked: None,
+            valid_from_key: None,
+        })
+    }
+
+    fn seek_to_offset(&mut self, offset: u64) -> Result<(), SyncError> {
+        self.valid_from_key = None;
+        self.peeked = None;
+        self.reader
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| io_err(format!("seek cached account run: {e}")))?;
+        self.pos = offset;
+        self.peeked = read_account_record(&mut self.reader, &mut self.pos, self.data_end)?;
+        Ok(())
+    }
+
+    fn position_for_range(&mut self, lo: H256, hi: H256) -> Result<bool, SyncError> {
+        if lo > self.max_key || hi < self.min_key {
+            return Ok(false);
+        }
+        let can_reuse = self.valid_from_key.is_some_and(|v| lo >= v);
+        if can_reuse {
+            match self.peeked {
+                None => return Ok(false),
+                Some((k, _)) if k > hi => return Ok(false),
+                Some((k, _)) if k >= lo => return Ok(true),
+                Some(_) => {
+                    self.valid_from_key = None;
+                    let sparse_off = seek_offset_for_account(&self.sparse_index, lo);
+                    if sparse_off > self.pos {
+                        self.seek_to_offset(sparse_off)?;
+                    }
+                    while let Some((k, _)) = self.peeked {
+                        if k < lo {
+                            self.peeked = read_account_record(
+                                &mut self.reader,
+                                &mut self.pos,
+                                self.data_end,
+                            )?;
+                        } else {
+                            break;
+                        }
+                    }
+                    self.valid_from_key = Some(lo);
+                    return Ok(self.peeked.is_some_and(|(k, _)| k <= hi));
+                }
+            }
+        }
+        let sparse_off = seek_offset_for_account(&self.sparse_index, lo);
+        self.seek_to_offset(sparse_off)?;
+        while let Some((k, _)) = self.peeked {
+            if k < lo {
+                self.peeked = read_account_record(&mut self.reader, &mut self.pos, self.data_end)?;
+            } else {
+                break;
+            }
+        }
+        self.valid_from_key = Some(lo);
+        Ok(self.peeked.is_some_and(|(k, _)| k <= hi))
+    }
+
+    fn advance(&mut self) -> Result<Option<(H256, Option<AccountState>)>, SyncError> {
+        self.valid_from_key = None;
+        let out = self.peeked.take();
+        if let Some((k, _)) = out {
+            self.peeked = read_account_record(&mut self.reader, &mut self.pos, self.data_end)?;
+            self.valid_from_key = inc_h256_opt(k);
+        }
+        Ok(out)
+    }
+}
+
+/// Reusable single-shard open file cache for account healing and incremental index refreshes.
+/// Holds at most one shard's run files open at a time (strictly bounded FDs).
+#[derive(Default)]
+pub struct AccountShardReaderCache {
+    active: Option<(usize, u64, Vec<CachedAccountRun>)>,
+}
+
+type PreparedAccountShard<'a> = (
+    &'a mut [CachedAccountRun],
+    Vec<(H256, Option<AccountState>)>,
+);
+
+impl AccountShardReaderCache {
+    pub fn new() -> Self {
+        Self { active: None }
+    }
+
+    fn prepare_shard(
+        &mut self,
+        staging: &SnapFlatStaging,
+        shard: usize,
+        lo: H256,
+        hi: H256,
+    ) -> Result<PreparedAccountShard<'_>, SyncError> {
+        let (runs_epoch, overlay_slice, metas_opt) = {
+            let guard = staging.account_shards[shard]
+                .read()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            let overlay_slice: Vec<(H256, Option<AccountState>)> = guard
+                .overlay
+                .range(lo..=hi)
+                .map(|(k, v)| (*k, *v))
+                .collect();
+            let cache_hit = self
+                .active
+                .as_ref()
+                .is_some_and(|(s, ep, _)| *s == shard && *ep == guard.runs_epoch);
+            let metas = if cache_hit {
+                None
+            } else {
+                Some(guard.runs.clone())
+            };
+            (guard.runs_epoch, overlay_slice, metas)
+        };
+        if let Some(metas) = metas_opt {
+            self.active = None;
+            let mut opened = Vec::with_capacity(metas.len());
+            for meta in &metas {
+                opened.push(CachedAccountRun::open(meta)?);
+            }
+            self.active = Some((shard, runs_epoch, opened));
+        }
+        let (_, _, runs) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
+        Ok((runs.as_mut_slice(), overlay_slice))
+    }
+}
+
+struct CachedAccountMergeIter<'a> {
+    runs: &'a mut [CachedAccountRun],
+    overlay: std::vec::IntoIter<(H256, Option<AccountState>)>,
+    heap: BinaryHeap<AccountHeapItem>,
+    hi: H256,
+    failed: bool,
+}
+
+impl<'a> CachedAccountMergeIter<'a> {
+    fn new(
+        runs: &'a mut [CachedAccountRun],
+        overlay_vec: Vec<(H256, Option<AccountState>)>,
+        lo: H256,
+        hi: H256,
+    ) -> Result<Self, SyncError> {
+        let mut heap = BinaryHeap::new();
+        for (idx, run) in runs.iter_mut().enumerate() {
+            if run.position_for_range(lo, hi)?
+                && let Some((k, v)) = run.advance()?
+            {
+                heap.push(AccountHeapItem {
+                    key: k,
+                    seq: run.seq,
+                    source_idx: idx,
+                    value: v,
+                });
+            }
+        }
+        let mut overlay = overlay_vec.into_iter();
+        if let Some((k, v)) = overlay.next()
+            && k <= hi
+        {
+            heap.push(AccountHeapItem {
+                key: k,
+                seq: u64::MAX,
+                source_idx: usize::MAX,
+                value: v,
+            });
+        }
+        Ok(Self {
+            runs,
+            overlay,
+            heap,
+            hi,
+            failed: false,
+        })
+    }
+
+    fn refill(&mut self, source_idx: usize) -> Result<(), SyncError> {
+        if source_idx == usize::MAX {
+            if let Some((k, v)) = self.overlay.next()
+                && k <= self.hi
+            {
+                self.heap.push(AccountHeapItem {
+                    key: k,
+                    seq: u64::MAX,
+                    source_idx: usize::MAX,
+                    value: v,
+                });
+            }
+            return Ok(());
+        }
+        let run = &mut self.runs[source_idx];
+        if run.peeked.is_some_and(|(k, _)| k <= self.hi)
+            && let Some((k, v)) = run.advance()?
+        {
+            self.heap.push(AccountHeapItem {
+                key: k,
+                seq: run.seq,
+                source_idx,
+                value: v,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Iterator for CachedAccountMergeIter<'_> {
+    type Item = Result<(H256, AccountState), SyncError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        loop {
+            let winner = self.heap.pop()?;
+            if let Err(e) = self.refill(winner.source_idx) {
+                self.failed = true;
+                return Some(Err(e));
+            }
+            while self.heap.peek().is_some_and(|top| top.key == winner.key) {
+                if let Some(dup) = self.heap.pop()
+                    && let Err(e) = self.refill(dup.source_idx)
+                {
+                    self.failed = true;
+                    return Some(Err(e));
+                }
+            }
+            if let Some(val) = winner.value {
+                return Some(Ok((winner.key, val)));
+            }
+        }
+    }
+}
+
+struct CachedStorageRun {
+    seq: u64,
+    min_account: H256,
+    max_account: H256,
+    sparse_index: Vec<(H256, H256, u64)>,
+    reader: BufReader<File>,
+    pos: u64,
+    data_end: u64,
+    peeked: Option<(H256, H256, Option<U256>)>,
+    valid_from_key: Option<(H256, H256)>,
+}
+
+impl CachedStorageRun {
+    fn open(meta: &StorageRunMeta) -> Result<Self, SyncError> {
+        let file =
+            File::open(&meta.path).map_err(|e| io_err(format!("open cached storage run: {e}")))?;
+        let data_end = file
+            .metadata()
+            .map_err(|e| io_err(format!("stat cached storage run: {e}")))?
+            .len()
+            .saturating_sub(SEG_FOOTER_LEN);
+        Ok(Self {
+            seq: meta.seq,
+            min_account: meta.min_account,
+            max_account: meta.max_account,
+            sparse_index: meta.sparse_index.clone(),
+            reader: BufReader::with_capacity(RANGE_READ_BUF_CAPACITY, file),
+            pos: 0,
+            data_end,
+            peeked: None,
+            valid_from_key: None,
+        })
+    }
+
+    fn seek_to_offset(&mut self, offset: u64) -> Result<(), SyncError> {
+        self.valid_from_key = None;
+        self.peeked = None;
+        self.reader
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| io_err(format!("seek cached storage run: {e}")))?;
+        self.pos = offset;
+        self.peeked = read_storage_record(&mut self.reader, &mut self.pos, self.data_end)?;
+        Ok(())
+    }
+
+    fn position_for_range(
+        &mut self,
+        lo: (H256, H256),
+        hi: (H256, H256),
+    ) -> Result<bool, SyncError> {
+        if lo.0 > self.max_account || hi.0 < self.min_account {
+            return Ok(false);
+        }
+        let can_reuse = self.valid_from_key.is_some_and(|v| lo >= v);
+        if can_reuse {
+            match self.peeked {
+                None => return Ok(false),
+                Some((a, s, _)) if (a, s) > hi => return Ok(false),
+                Some((a, s, _)) if (a, s) >= lo => return Ok(true),
+                Some(_) => {
+                    self.valid_from_key = None;
+                    let sparse_off = seek_offset_for_storage(&self.sparse_index, lo);
+                    if sparse_off > self.pos {
+                        self.seek_to_offset(sparse_off)?;
+                    }
+                    while let Some((a, s, _)) = self.peeked {
+                        if (a, s) < lo {
+                            self.peeked = read_storage_record(
+                                &mut self.reader,
+                                &mut self.pos,
+                                self.data_end,
+                            )?;
+                        } else {
+                            break;
+                        }
+                    }
+                    self.valid_from_key = Some(lo);
+                    return Ok(self.peeked.is_some_and(|(a, s, _)| (a, s) <= hi));
+                }
+            }
+        }
+        let sparse_off = seek_offset_for_storage(&self.sparse_index, lo);
+        self.seek_to_offset(sparse_off)?;
+        while let Some((a, s, _)) = self.peeked {
+            if (a, s) < lo {
+                self.peeked = read_storage_record(&mut self.reader, &mut self.pos, self.data_end)?;
+            } else {
+                break;
+            }
+        }
+        self.valid_from_key = Some(lo);
+        Ok(self.peeked.is_some_and(|(a, s, _)| (a, s) <= hi))
+    }
+
+    fn advance(&mut self) -> Result<Option<(H256, H256, Option<U256>)>, SyncError> {
+        self.valid_from_key = None;
+        let out = self.peeked.take();
+        if let Some((a, s, _)) = out {
+            self.peeked = read_storage_record(&mut self.reader, &mut self.pos, self.data_end)?;
+            self.valid_from_key = inc_storage_key_opt(a, s);
+        }
+        Ok(out)
+    }
+}
+
+/// Reusable single-shard open file cache for storage healing and replacement batches.
+#[derive(Default)]
+pub struct StorageShardReaderCache {
+    active: Option<(usize, u64, Vec<CachedStorageRun>)>,
+}
+
+type PreparedStorageShard<'a> = (&'a mut [CachedStorageRun], Vec<(H256, H256, Option<U256>)>);
+
+impl StorageShardReaderCache {
+    pub fn new() -> Self {
+        Self { active: None }
+    }
+
+    fn prepare_shard(
+        &mut self,
+        staging: &SnapFlatStaging,
+        shard: usize,
+        lo: (H256, H256),
+        hi: (H256, H256),
+    ) -> Result<PreparedStorageShard<'_>, SyncError> {
+        let (runs_epoch, overlay_slice, metas_opt) = {
+            let guard = staging.storage_shards[shard]
+                .read()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            let overlay_slice: Vec<(H256, H256, Option<U256>)> = guard
+                .overlay
+                .range(lo..=hi)
+                .map(|((a, s), v)| (*a, *s, *v))
+                .collect();
+            let cache_hit = self
+                .active
+                .as_ref()
+                .is_some_and(|(s, ep, _)| *s == shard && *ep == guard.runs_epoch);
+            let metas = if cache_hit {
+                None
+            } else {
+                Some(guard.runs.clone())
+            };
+            (guard.runs_epoch, overlay_slice, metas)
+        };
+        if let Some(metas) = metas_opt {
+            self.active = None;
+            let mut opened = Vec::with_capacity(metas.len());
+            for meta in &metas {
+                opened.push(CachedStorageRun::open(meta)?);
+            }
+            self.active = Some((shard, runs_epoch, opened));
+        }
+        let (_, _, runs) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
+        Ok((runs.as_mut_slice(), overlay_slice))
+    }
+}
+
+struct CachedStorageMergeIter<'a> {
+    runs: &'a mut [CachedStorageRun],
+    overlay: std::vec::IntoIter<(H256, H256, Option<U256>)>,
+    heap: BinaryHeap<StorageHeapItem>,
+    hi: (H256, H256),
+    failed: bool,
+}
+
+impl<'a> CachedStorageMergeIter<'a> {
+    fn new(
+        runs: &'a mut [CachedStorageRun],
+        overlay_vec: Vec<(H256, H256, Option<U256>)>,
+        lo: (H256, H256),
+        hi: (H256, H256),
+    ) -> Result<Self, SyncError> {
+        let mut heap = BinaryHeap::new();
+        for (idx, run) in runs.iter_mut().enumerate() {
+            if run.position_for_range(lo, hi)?
+                && let Some((a, s, v)) = run.advance()?
+            {
+                heap.push(StorageHeapItem {
+                    key: (a, s),
+                    seq: run.seq,
+                    source_idx: idx,
+                    value: v,
+                });
+            }
+        }
+        let mut overlay = overlay_vec.into_iter();
+        if let Some((a, s, v)) = overlay.next()
+            && (a, s) <= hi
+        {
+            heap.push(StorageHeapItem {
+                key: (a, s),
+                seq: u64::MAX,
+                source_idx: usize::MAX,
+                value: v,
+            });
+        }
+        Ok(Self {
+            runs,
+            overlay,
+            heap,
+            hi,
+            failed: false,
+        })
+    }
+
+    fn refill(&mut self, source_idx: usize) -> Result<(), SyncError> {
+        if source_idx == usize::MAX {
+            if let Some((a, s, v)) = self.overlay.next()
+                && (a, s) <= self.hi
+            {
+                self.heap.push(StorageHeapItem {
+                    key: (a, s),
+                    seq: u64::MAX,
+                    source_idx: usize::MAX,
+                    value: v,
+                });
+            }
+            return Ok(());
+        }
+        let run = &mut self.runs[source_idx];
+        if run.peeked.is_some_and(|(a, s, _)| (a, s) <= self.hi)
+            && let Some((a, s, v)) = run.advance()?
+        {
+            self.heap.push(StorageHeapItem {
+                key: (a, s),
+                seq: run.seq,
+                source_idx,
+                value: v,
+            });
+        }
+        Ok(())
+    }
+
+    fn next_until(
+        &mut self,
+        staleness_timestamp: u64,
+        prep_deadline: Option<Instant>,
+        ops: &mut usize,
+    ) -> Option<Result<StorageStep, SyncError>> {
+        if self.failed {
+            return None;
+        }
+        loop {
+            if (*ops).is_multiple_of(4096) {
+                if staleness_timestamp != u64::MAX
+                    && crate::utils::current_unix_time() > staleness_timestamp
+                {
+                    return Some(Ok(StorageStep::Stale));
+                }
+                if prep_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Some(Ok(StorageStep::PrepBudgetExceeded));
+                }
+            }
+            *ops = ops.wrapping_add(1);
+            let winner = self.heap.pop()?;
+            if let Err(e) = self.refill(winner.source_idx) {
+                self.failed = true;
+                return Some(Err(e));
+            }
+            while self.heap.peek().is_some_and(|top| top.key == winner.key) {
+                if (*ops).is_multiple_of(4096) {
+                    if staleness_timestamp != u64::MAX
+                        && crate::utils::current_unix_time() > staleness_timestamp
+                    {
+                        return Some(Ok(StorageStep::Stale));
+                    }
+                    if prep_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        return Some(Ok(StorageStep::PrepBudgetExceeded));
+                    }
+                }
+                *ops = ops.wrapping_add(1);
+                if let Some(dup) = self.heap.pop()
+                    && let Err(e) = self.refill(dup.source_idx)
+                {
+                    self.failed = true;
+                    return Some(Err(e));
+                }
+            }
+            if let Some(val) = winner.value {
+                return Some(Ok(StorageStep::Item(winner.key.1, val)));
+            }
+        }
+    }
+}
+
+impl Iterator for CachedStorageMergeIter<'_> {
+    type Item = Result<(H256, H256, U256), SyncError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        loop {
+            let winner = self.heap.pop()?;
+            if let Err(e) = self.refill(winner.source_idx) {
+                self.failed = true;
+                return Some(Err(e));
+            }
+            while self.heap.peek().is_some_and(|top| top.key == winner.key) {
+                if let Some(dup) = self.heap.pop()
+                    && let Err(e) = self.refill(dup.source_idx)
+                {
+                    self.failed = true;
+                    return Some(Err(e));
+                }
+            }
+            if let Some(val) = winner.value {
+                return Some(Ok((winner.key.0, winner.key.1, val)));
+            }
+        }
     }
 }
 
@@ -1952,15 +3794,17 @@ fn size_tier(size_bytes: u64) -> u8 {
     }
 }
 
-/// Pick a contiguous window `(start, end)` (inclusive) of at least `TIER_COMPACT_MIN_RUNS`
-/// runs to merge without rewriting large already-compacted lower-index runs.
+/// Pick a contiguous window `(start, end)` (inclusive) of `TIER_COMPACT_MIN_RUNS..=MAX_COMPACT_FAN_IN`
+/// runs to merge without rewriting large already-compacted runs or stalling on giant merges.
 fn pick_tiered_compaction_window(sizes: &[u64]) -> (usize, usize) {
     let n = sizes.len();
     if n <= TIER_COMPACT_MIN_RUNS {
         return (0, n.saturating_sub(1));
     }
-    // Prefer the lowest size tier that has a contiguous run of >= TIER_COMPACT_MIN_RUNS segments.
+    // Prefer the lowest size tier that has a contiguous run of >= TIER_COMPACT_MIN_RUNS segments,
+    // capping the merge fan-in to MAX_COMPACT_FAN_IN and choosing the minimum-byte window.
     for target_tier in 0..=5u8 {
+        let mut best_win: Option<(usize, usize, u64)> = None;
         let mut i = 0;
         while i < n {
             if size_tier(sizes[i]) <= target_tier {
@@ -1968,12 +3812,26 @@ fn pick_tiered_compaction_window(sizes: &[u64]) -> (usize, usize) {
                 while i < n && size_tier(sizes[i]) <= target_tier {
                     i += 1;
                 }
-                if i - start >= TIER_COMPACT_MIN_RUNS {
-                    return (start, i - 1);
+                let span_len = i - start;
+                if span_len >= TIER_COMPACT_MIN_RUNS {
+                    let win_len = span_len.min(MAX_COMPACT_FAN_IN);
+                    let mut sum: u64 = sizes[start..start + win_len].iter().sum();
+                    if best_win.is_none_or(|(_, _, bsum)| sum < bsum) {
+                        best_win = Some((start, start + win_len - 1, sum));
+                    }
+                    for s in (start + 1)..=(i - win_len) {
+                        sum = sum - sizes[s - 1] + sizes[s + win_len - 1];
+                        if best_win.is_none_or(|(_, _, bsum)| sum < bsum) {
+                            best_win = Some((s, s + win_len - 1, sum));
+                        }
+                    }
                 }
             } else {
                 i += 1;
             }
+        }
+        if let Some((s, e, _)) = best_win {
+            return (s, e);
         }
     }
     // Fallback: pick the minimum-byte contiguous window of size TIER_COMPACT_MIN_RUNS.
@@ -1988,6 +3846,39 @@ fn pick_tiered_compaction_window(sizes: &[u64]) -> (usize, usize) {
         }
     }
     best
+}
+
+/// During healing overlay flushes, only compact contiguous small delta runs (`<= HEALING_SMALL_RUN_MAX_BYTES`)
+/// so tiny healing appends never trigger multi-GiB shard rewrites.
+fn pick_small_healing_compaction_window(sizes: &[u64]) -> Option<(usize, usize)> {
+    let n = sizes.len();
+    let mut best_win: Option<(usize, usize, u64)> = None;
+    let mut i = 0;
+    while i < n {
+        if sizes[i] <= HEALING_SMALL_RUN_MAX_BYTES {
+            let start = i;
+            while i < n && sizes[i] <= HEALING_SMALL_RUN_MAX_BYTES {
+                i += 1;
+            }
+            let span_len = i - start;
+            if span_len >= TIER_COMPACT_MIN_RUNS {
+                let win_len = span_len.min(MAX_COMPACT_FAN_IN);
+                let mut sum: u64 = sizes[start..start + win_len].iter().sum();
+                if best_win.is_none_or(|(_, _, bsum)| sum < bsum) {
+                    best_win = Some((start, start + win_len - 1, sum));
+                }
+                for s in (start + 1)..=(i - win_len) {
+                    sum = sum - sizes[s - 1] + sizes[s + win_len - 1];
+                    if best_win.is_none_or(|(_, _, bsum)| sum < bsum) {
+                        best_win = Some((s, s + win_len - 1, sum));
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    best_win.map(|(s, e, _)| (s, e))
 }
 
 // =============================================================================
@@ -2512,7 +4403,7 @@ fn write_account_run_file_fallible_opt(
     let tmp_path = dir.join(format!("run_{file_id:06}.seg.tmp"));
     let final_path = seg_path(dir, file_id);
     let file = File::create(&tmp_path).map_err(|e| io_err(format!("create account seg: {e}")))?;
-    let mut w = BufWriter::with_capacity(IO_BUF_CAPACITY, file);
+    let mut w = BufWriter::with_capacity(WRITE_IO_BUF_CAPACITY, file);
     write_seg_header(&mut w, ACCOUNT_SEG_MAGIC)?;
 
     let mut offset: u64 = SEG_HEADER_LEN;
@@ -2528,7 +4419,7 @@ fn write_account_run_file_fallible_opt(
             min_key = key;
         }
         max_key = key;
-        if (count as usize).is_multiple_of(SPARSE_INDEX_STRIDE) {
+        if (count as usize).is_multiple_of(ACCOUNT_SPARSE_INDEX_STRIDE) {
             sparse_index.push((key, offset));
         }
         match state_opt {
@@ -2564,11 +4455,7 @@ fn write_account_run_file_fallible_opt(
     let file = w
         .into_inner()
         .map_err(|e| io_err(format!("flush account seg: {}", e.error())))?;
-    file.sync_data()
-        .map_err(|e| io_err(format!("fsync account seg: {e}")))?;
-    drop(file);
     fs::rename(&tmp_path, &final_path).map_err(|e| io_err(format!("rename account seg: {e}")))?;
-    sync_dir(dir)?;
     let size_bytes = offset + SEG_FOOTER_LEN;
 
     Ok(Some(AccountRunMeta {
@@ -2579,6 +4466,7 @@ fn write_account_run_file_fallible_opt(
         min_key,
         max_key,
         sparse_index,
+        pending_sync_file: Some(Arc::new(file)),
     }))
 }
 
@@ -2717,7 +4605,7 @@ fn index_account_run_file(
             min_key = key;
         }
         max_key = key;
-        if (count as usize).is_multiple_of(SPARSE_INDEX_STRIDE) {
+        if (count as usize).is_multiple_of(ACCOUNT_SPARSE_INDEX_STRIDE) {
             sparse_index.push((key, rec_offset));
         }
         count += 1;
@@ -2733,6 +4621,7 @@ fn index_account_run_file(
         min_key,
         max_key,
         sparse_index,
+        pending_sync_file: None,
     }))
 }
 
@@ -2806,7 +4695,7 @@ fn write_storage_run_file_fallible_opt(
     let tmp_path = dir.join(format!("run_{file_id:06}.seg.tmp"));
     let final_path = seg_path(dir, file_id);
     let file = File::create(&tmp_path).map_err(|e| io_err(format!("create storage seg: {e}")))?;
-    let mut w = BufWriter::with_capacity(IO_BUF_CAPACITY, file);
+    let mut w = BufWriter::with_capacity(WRITE_IO_BUF_CAPACITY, file);
     write_seg_header(&mut w, STORAGE_SEG_MAGIC)?;
 
     let mut offset: u64 = SEG_HEADER_LEN;
@@ -2823,7 +4712,7 @@ fn write_storage_run_file_fallible_opt(
             min_account = acct;
         }
         max_account = acct;
-        if (count as usize).is_multiple_of(SPARSE_INDEX_STRIDE) {
+        if (count as usize).is_multiple_of(STORAGE_SPARSE_INDEX_STRIDE) {
             sparse_index.push((acct, slot, offset));
         }
         rec_head[..32].copy_from_slice(&acct.0);
@@ -2853,11 +4742,7 @@ fn write_storage_run_file_fallible_opt(
     let file = w
         .into_inner()
         .map_err(|e| io_err(format!("flush storage seg: {}", e.error())))?;
-    file.sync_data()
-        .map_err(|e| io_err(format!("fsync storage seg: {e}")))?;
-    drop(file);
     fs::rename(&tmp_path, &final_path).map_err(|e| io_err(format!("rename storage seg: {e}")))?;
-    sync_dir(dir)?;
     let size_bytes = offset + SEG_FOOTER_LEN;
 
     Ok(Some(StorageRunMeta {
@@ -2868,6 +4753,7 @@ fn write_storage_run_file_fallible_opt(
         min_account,
         max_account,
         sparse_index,
+        pending_sync_file: Some(Arc::new(file)),
     }))
 }
 
@@ -2984,7 +4870,7 @@ fn index_storage_run_file(
             min_account = acct;
         }
         max_account = acct;
-        if (count as usize).is_multiple_of(SPARSE_INDEX_STRIDE) {
+        if (count as usize).is_multiple_of(STORAGE_SPARSE_INDEX_STRIDE) {
             sparse_index.push((acct, slot, rec_offset));
         }
         count += 1;
@@ -3000,6 +4886,7 @@ fn index_storage_run_file(
         min_account,
         max_account,
         sparse_index,
+        pending_sync_file: None,
     }))
 }
 
@@ -3202,7 +5089,7 @@ impl Iterator for AccountMergeIter {
     }
 }
 
-struct LiveAccountIter {
+pub struct LiveAccountIter {
     inner: AccountMergeIter,
 }
 
@@ -3411,89 +5298,6 @@ enum StorageStep {
     Item(H256, U256),
     Stale,
     PrepBudgetExceeded,
-}
-
-impl StorageMergeIter {
-    fn next_until(
-        &mut self,
-        staleness_timestamp: u64,
-        prep_deadline: Option<Instant>,
-        ops: &mut usize,
-    ) -> Option<Result<StorageStep, SyncError>> {
-        if self.failed {
-            return None;
-        }
-        loop {
-            if (*ops).is_multiple_of(4096) {
-                if staleness_timestamp != u64::MAX
-                    && crate::utils::current_unix_time() > staleness_timestamp
-                {
-                    return Some(Ok(StorageStep::Stale));
-                }
-                if prep_deadline.is_some_and(|dl| Instant::now() >= dl) {
-                    return Some(Ok(StorageStep::PrepBudgetExceeded));
-                }
-            }
-            *ops = ops.wrapping_add(1);
-            let winner = self.heap.pop()?;
-            if let Err(e) = self.refill(winner.source_idx) {
-                self.failed = true;
-                return Some(Err(e));
-            }
-            while self.heap.peek().is_some_and(|top| top.key == winner.key) {
-                if (*ops).is_multiple_of(4096) {
-                    if staleness_timestamp != u64::MAX
-                        && crate::utils::current_unix_time() > staleness_timestamp
-                    {
-                        return Some(Ok(StorageStep::Stale));
-                    }
-                    if prep_deadline.is_some_and(|dl| Instant::now() >= dl) {
-                        return Some(Ok(StorageStep::PrepBudgetExceeded));
-                    }
-                }
-                *ops = ops.wrapping_add(1);
-                if let Some(dup) = self.heap.pop()
-                    && let Err(e) = self.refill(dup.source_idx)
-                {
-                    self.failed = true;
-                    return Some(Err(e));
-                }
-            }
-            if let Some(val) = winner.value {
-                return Some(Ok(StorageStep::Item(winner.key.1, val)));
-            }
-        }
-    }
-}
-
-struct AccountSlotMergeIter {
-    inner: StorageMergeIter,
-}
-
-impl AccountSlotMergeIter {
-    fn next_until(
-        &mut self,
-        staleness_timestamp: u64,
-        prep_deadline: Option<Instant>,
-        ops: &mut usize,
-    ) -> Option<Result<StorageStep, SyncError>> {
-        self.inner
-            .next_until(staleness_timestamp, prep_deadline, ops)
-    }
-}
-
-impl Iterator for AccountSlotMergeIter {
-    type Item = Result<(H256, U256), SyncError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            match self.inner.next()? {
-                Ok((_, s, Some(v))) => return Some(Ok((s, v))),
-                Ok((_, _, None)) => continue,
-                Err(e) => return Some(Err(e)),
-            }
-        }
-    }
 }
 
 fn dir_size_bytes(path: &Path) -> u64 {
@@ -3850,9 +5654,9 @@ mod tests {
                 )
                 .expect("commit M0");
 
-            // 2. Write 35 more runs (total 39 > MAX_RUNS_PER_SHARD = 32) so compaction ACTUALLY
+            // 2. Write enough additional runs past MAX_RUNS_PER_SHARD so compaction ACTUALLY
             //    compacts M0's committed segments WITHOUT committing M1 (P2-1).
-            for i in 4u64..39 {
+            for i in 4u64..(MAX_RUNS_PER_SHARD as u64 + 7) {
                 staging
                     .write_storage_batch(
                         shard,
@@ -3897,5 +5701,289 @@ mod tests {
             after_corrupt.is_none(),
             "structurally corrupt internal record must invalidate checkpoint cleanly instead of fatal startup error (P1-3)"
         );
+    }
+
+    /// Regression test: incremental `FlatAccountHashIndex::refresh_dirty` and
+    /// `FlatStorageHashIndex::refresh_dirty` recompute ONLY dirty leaf buckets (zero full-shard
+    /// rescan) and match full `build_*_hash_index` + reference `Trie` bit-for-bit across
+    /// upserts, deletions, single-key collapses, and shared-prefix extensions.
+    #[test]
+    fn incremental_hash_index_refresh_matches_full_recompute_bit_for_bit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staging = SnapFlatStaging::open_fresh(dir.path().join("inc_stage")).expect("open");
+
+        // Populate 2,000 accounts across all 16 shards (plus a deliberate shared-prefix pair).
+        let mut ref_accounts: BTreeMap<H256, AccountState> = BTreeMap::new();
+        let mut batch = Vec::new();
+        for i in 0u64..2_000 {
+            let k = keccak(i.to_be_bytes());
+            let a = make_account(i, i * 13 + 7);
+            ref_accounts.insert(k, a);
+            batch.push((k, a));
+        }
+        let mut ext_a = H256::zero();
+        ext_a.0[0] = 0xf0;
+        ext_a.0[1] = 0x12;
+        ext_a.0[2] = 0x34;
+        ext_a.0[3] = 0x51;
+        let mut ext_b = ext_a;
+        ext_b.0[3] = 0x52;
+        ref_accounts.insert(ext_a, make_account(10, 1000));
+        ref_accounts.insert(ext_b, make_account(20, 2000));
+        batch.push((ext_a, make_account(10, 1000)));
+        batch.push((ext_b, make_account(20, 2000)));
+
+        for (shard, entries) in partition_accounts_by_shard(batch).into_iter().enumerate() {
+            staging.write_account_batch(shard, entries).expect("write");
+        }
+
+        let (initial_root, mut acct_idx) = staging
+            .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+            .expect("build initial");
+        assert_eq!(acct_idx.root_hash(), Some(initial_root));
+
+        // Mutate just 3 accounts and delete 1 (collapsing ext_a/ext_b to a single leaf!).
+        let mut touched_keys = Vec::new();
+        for i in 0u64..3 {
+            let k = keccak(i.to_be_bytes());
+            let upd = make_account(i + 500, i * 999 + 1);
+            staging.upsert_account(k, upd).expect("upsert");
+            acct_idx.invalidate_key(k);
+            ref_accounts.insert(k, upd);
+            touched_keys.push(k);
+        }
+        let (del_lo, del_hi) = (ext_b, ext_b);
+        staging
+            .delete_account_range(del_lo, del_hi, None, |del| {
+                acct_idx.invalidate_key(del);
+                ref_accounts.remove(&del);
+                Ok(())
+            })
+            .expect("delete ext_b");
+        touched_keys.push(ext_b);
+
+        let expected_dirty_buckets: HashSet<usize> = touched_keys
+            .iter()
+            .map(|k| key_prefix_index(*k, acct_idx.max_depth()))
+            .collect();
+        let refreshed = acct_idx.refresh_dirty(&staging).expect("refresh dirty");
+        assert_eq!(
+            refreshed,
+            expected_dirty_buckets.len(),
+            "must recompute ONLY dirty depth-N buckets, never rescan all shards"
+        );
+        assert!(!acct_idx.has_dirty());
+
+        let (full_root, full_idx) = staging
+            .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+            .expect("full rebuild");
+        let mut ref_trie = Trie::empty_in_memory();
+        for (k, a) in &ref_accounts {
+            ref_trie
+                .insert(k.0.to_vec(), a.encode_to_vec())
+                .expect("insert");
+        }
+        let expected_root = ref_trie.hash_no_commit(&NativeCrypto);
+        assert_eq!(acct_idx.root_hash(), Some(expected_root));
+        assert_eq!(full_root, expected_root);
+        // Verify bit-for-bit equality at every cached depth (0..=max_depth)!
+        assert_eq!(acct_idx.hashes, full_idx.hashes);
+        assert_eq!(acct_idx.kinds, full_idx.kinds);
+
+        // Now verify `FlatStorageHashIndex::refresh_dirty` bit-for-bit as well!
+        let contract = keccak(b"incremental-storage-contract");
+        let shard = shard_for_account(contract);
+        let mut ref_slots: BTreeMap<H256, U256> = BTreeMap::new();
+        let mut slot_batch = Vec::new();
+        for i in 0u64..400 {
+            let s = keccak(i.to_be_bytes());
+            let v = U256::from(i + 1);
+            ref_slots.insert(s, v);
+            slot_batch.push((contract, s, v));
+        }
+        staging
+            .write_storage_batch(shard, slot_batch)
+            .expect("write slots");
+
+        let (s_init_root, mut stor_idx) = staging
+            .build_storage_hash_index(contract, STORAGE_HASH_CACHE_DEPTH)
+            .expect("build storage idx");
+        assert_eq!(stor_idx.root_hash(), Some(s_init_root));
+
+        let s_upd = keccak(7u64.to_be_bytes());
+        let s_del = keccak(8u64.to_be_bytes());
+        staging
+            .upsert_slot(contract, s_upd, U256::from(424242))
+            .expect("upd slot");
+        staging
+            .upsert_slot(contract, s_del, U256::zero())
+            .expect("del slot");
+        ref_slots.insert(s_upd, U256::from(424242));
+        ref_slots.remove(&s_del);
+        stor_idx.invalidate_key(s_upd);
+        stor_idx.invalidate_key(s_del);
+
+        let mut stor_cache = StorageShardReaderCache::new();
+        let stor_refreshed = stor_idx
+            .refresh_dirty(&staging, &mut stor_cache, contract)
+            .expect("refresh storage dirty");
+        assert!(stor_refreshed <= 2);
+
+        let (s_full_root, _) = staging
+            .build_storage_hash_index(contract, STORAGE_HASH_CACHE_DEPTH)
+            .expect("full storage rebuild");
+        let mut ref_strie = Trie::empty_in_memory();
+        for (s, v) in &ref_slots {
+            ref_strie
+                .insert(s.0.to_vec(), v.encode_to_vec())
+                .expect("insert slot");
+        }
+        let expected_sroot = ref_strie.hash_no_commit(&NativeCrypto);
+        assert_eq!(stor_idx.root_hash(), Some(expected_sroot));
+        assert_eq!(s_full_root, expected_sroot);
+    }
+
+    /// Regression test: tiny healing overlay flushes must NOT trigger multi-GiB compaction stalls
+    /// when a shard already holds large runs, and `pick_tiered_compaction_window` caps fan-in.
+    #[test]
+    fn healing_overlay_flushes_defer_heavy_compaction_of_large_runs() {
+        // 48 large runs (512 MiB each) + 2 tiny healing runs (64 KiB each):
+        // small-healing window must return None (deferring heavy rewrite!).
+        let mut sizes = vec![512 * 1024 * 1024u64; MAX_RUNS_PER_SHARD];
+        sizes.push(64 * 1024);
+        sizes.push(64 * 1024);
+        assert!(
+            pick_small_healing_compaction_window(&sizes).is_none(),
+            "tiny healing runs (< TIER_COMPACT_MIN_RUNS) must NOT force compaction of 512 MiB runs"
+        );
+
+        // Once 4 tiny healing runs accumulate, ONLY those tiny runs are selected!
+        sizes.push(64 * 1024);
+        sizes.push(64 * 1024);
+        assert_eq!(
+            pick_small_healing_compaction_window(&sizes),
+            Some((MAX_RUNS_PER_SHARD, MAX_RUNS_PER_SHARD + 3))
+        );
+
+        // Tiered compaction fan-in is strictly capped at MAX_COMPACT_FAN_IN even with 20 small runs.
+        let many_small = vec![4 * 1024 * 1024u64; 20];
+        let (s, e) = pick_tiered_compaction_window(&many_small);
+        assert_eq!(e - s + 1, MAX_COMPACT_FAN_IN);
+
+        // End-to-end check on SnapFlatStaging: synthetic large-size_bytes runs in shard 0 are
+        // untouched when flushing tiny healing overlays up to MAX_HEALING_RUNS_PER_SHARD.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staging = SnapFlatStaging::open_fresh(dir.path().join("defer_heal")).expect("open");
+        let shard = 0usize;
+        for i in 0..MAX_RUNS_PER_SHARD {
+            let mut k = H256::zero();
+            k.0[31] = i as u8;
+            staging
+                .write_account_batch(shard, vec![(k, make_account(i as u64, 1))])
+                .expect("seed run");
+        }
+        // Mark seeded runs as large (512 MiB) so healing flush treats them as multi-hundred-MiB runs.
+        let seeded_ids: HashSet<u64> = {
+            let mut guard = staging.account_shards[shard].write().expect("w");
+            for r in &mut guard.runs {
+                r.size_bytes = 512 * 1024 * 1024;
+            }
+            guard.runs.iter().map(|r| r.file_id).collect()
+        };
+
+        // Flush 3 tiny healing overlays (runs = MAX_RUNS_PER_SHARD + 3 <= MAX_HEALING_RUNS_PER_SHARD):
+        // NONE of the 48 large runs may be rewritten!
+        for j in 0..3u8 {
+            let mut k = H256::zero();
+            k.0[30] = 1;
+            k.0[31] = j;
+            staging
+                .upsert_account(k, make_account(100 + j as u64, 2))
+                .expect("upsert");
+            staging.flush_account_overlay(shard).expect("flush heal");
+        }
+        let current_ids: HashSet<u64> = staging.account_shards[shard]
+            .read()
+            .expect("r")
+            .runs
+            .iter()
+            .map(|r| r.file_id)
+            .collect();
+        assert!(
+            seeded_ids.is_subset(&current_ids),
+            "healing overlay flush must NEVER compact large base runs"
+        );
+    }
+
+    /// Regression test: offloading flat hash index build & incremental refresh to `spawn_blocking`
+    /// keeps async Tokio tasks responsive (`< 50 ms` scheduling latency) even on a 2-worker runtime.
+    #[test]
+    fn tokio_async_tasks_stay_responsive_during_flat_index_rebuild() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build 2-worker runtime");
+
+        rt.block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let staging = std::sync::Arc::new(
+                SnapFlatStaging::open_fresh(dir.path().join("rt_stage")).expect("open"),
+            );
+            let mut batch = Vec::with_capacity(8_000);
+            for i in 0u64..8_000 {
+                batch.push((keccak(i.to_be_bytes()), make_account(i, i * 3 + 1)));
+            }
+            for (shard, entries) in partition_accounts_by_shard(batch).into_iter().enumerate() {
+                staging.write_account_batch(shard, entries).expect("write");
+            }
+
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let done_hb = done.clone();
+            let heartbeat = tokio::spawn(async move {
+                let mut max_jitter = std::time::Duration::ZERO;
+                let mut ticks = 0u32;
+                while !done_hb.load(std::sync::atomic::Ordering::Acquire) {
+                    let t0 = Instant::now();
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    let elapsed = t0.elapsed();
+                    let jitter = elapsed.saturating_sub(std::time::Duration::from_millis(5));
+                    if jitter > max_jitter {
+                        max_jitter = jitter;
+                    }
+                    ticks += 1;
+                }
+                (ticks, max_jitter)
+            });
+
+            let st = staging.clone();
+            let (_, mut idx) = tokio::task::spawn_blocking(move || {
+                st.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+            })
+            .await
+            .expect("join")
+            .expect("build");
+
+            for i in 0u64..32 {
+                let k = keccak(i.to_be_bytes());
+                staging
+                    .upsert_account(k, make_account(i + 999, i * 5))
+                    .expect("upsert");
+                idx.invalidate_key(k);
+            }
+            let st2 = staging.clone();
+            let _refreshed = tokio::task::spawn_blocking(move || idx.refresh_dirty(&st2))
+                .await
+                .expect("join refresh")
+                .expect("refresh");
+
+            done.store(true, std::sync::atomic::Ordering::Release);
+            let (ticks, max_jitter) = heartbeat.await.expect("heartbeat join");
+            assert!(ticks > 0, "heartbeat task must have run during rebuild");
+            assert!(
+                max_jitter < std::time::Duration::from_millis(50),
+                "Tokio worker scheduling jitter ({max_jitter:?}) exceeded 50 ms during flat index rebuild"
+            );
+        });
     }
 }
