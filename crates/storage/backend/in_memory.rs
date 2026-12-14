@@ -168,7 +168,7 @@ pub struct InMemoryWriteTx {
 }
 
 enum WriteOp {
-    Put(&'static str, Vec<u8>, Vec<u8>),
+    Put(&'static str, Vec<(Vec<u8>, Vec<u8>)>),
     Delete(String, Vec<u8>),
     DeleteRange(&'static str, Vec<u8>, Vec<u8>),
     Merge(Vec<u8>, Vec<u8>),
@@ -180,10 +180,7 @@ impl StorageWriteBatch for InMemoryWriteTx {
         table: &'static str,
         batch: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<(), StoreError> {
-        self.ops.reserve(batch.len());
-        for (key, value) in batch {
-            self.ops.push(WriteOp::Put(table, key, value));
-        }
+        self.ops.push(WriteOp::Put(table, batch));
         Ok(())
     }
 
@@ -235,8 +232,8 @@ impl StorageWriteBatch for InMemoryWriteTx {
         let mut resolved = resolved.into_iter();
         for op in ops {
             match op {
-                WriteOp::Put(table, key, value) => {
-                    db_mut.entry(table).or_default().insert(key, value);
+                WriteOp::Put(table, batch) => {
+                    db_mut.entry(table).or_default().extend(batch);
                 }
                 WriteOp::Delete(table, key) => {
                     if let Some(table_ref) = db_mut.get_mut(table.as_str()) {
@@ -271,31 +268,48 @@ fn in_range(key: &[u8], start: &[u8], end: &[u8]) -> bool {
 /// value its key holds at that point of the batch.
 fn resolve_merges(db: &Database, ops: &[WriteOp]) -> Result<Vec<Vec<u8>>, StoreError> {
     use crate::api::tables::TRANSACTION_LOCATIONS;
-    let mut merged = Vec::new();
-    if !ops.iter().any(|op| matches!(op, WriteOp::Merge(..))) {
+
+    /// A TRANSACTION_LOCATIONS key's value as the batch has left it so far.
+    #[derive(Clone, Copy)]
+    enum Slot<'a> {
+        Put(&'a [u8]),
+        Merged(usize),
+        Deleted,
+    }
+
+    let merge_count = ops
+        .iter()
+        .filter(|op| matches!(op, WriteOp::Merge(..)))
+        .count();
+    let mut merged: Vec<Vec<u8>> = Vec::with_capacity(merge_count);
+    if merge_count == 0 {
         return Ok(merged);
     }
-    // TRANSACTION_LOCATIONS as the batch has left it so far: keys written or deleted
-    // (`None`) by the batch, and the ranges it deleted since. A key the batch wrote
-    // after a range deletion is in `written`, which a lookup checks first.
-    let mut written: FxHashMap<Vec<u8>, Option<Vec<u8>>> = FxHashMap::default();
+    // Keys the batch wrote, merged into or deleted, and the ranges it deleted since. A
+    // key written after a range deletion is in `written`, which a lookup checks first.
+    let mut written: FxHashMap<&[u8], Slot> =
+        FxHashMap::with_capacity_and_hasher(merge_count, Default::default());
     let mut deleted_ranges: Vec<(&[u8], &[u8])> = Vec::new();
     let table = db.get(TRANSACTION_LOCATIONS);
     for op in ops {
         match op {
-            WriteOp::Put(t, key, value) if *t == TRANSACTION_LOCATIONS => {
-                written.insert(key.clone(), Some(value.clone()));
+            WriteOp::Put(t, batch) if *t == TRANSACTION_LOCATIONS => {
+                for (key, value) in batch {
+                    written.insert(key, Slot::Put(value));
+                }
             }
             WriteOp::Delete(t, key) if t == TRANSACTION_LOCATIONS => {
-                written.insert(key.clone(), None);
+                written.insert(key, Slot::Deleted);
             }
             WriteOp::DeleteRange(t, start, end) if *t == TRANSACTION_LOCATIONS => {
                 written.retain(|k, _| !in_range(k, start, end));
                 deleted_ranges.push((start, end));
             }
             WriteOp::Merge(key, operand) => {
-                let existing = match written.get(key) {
-                    Some(value) => value.as_deref(),
+                let existing = match written.get(key.as_slice()) {
+                    Some(Slot::Put(value)) => Some(*value),
+                    Some(Slot::Merged(index)) => Some(merged[*index].as_slice()),
+                    Some(Slot::Deleted) => None,
                     None if deleted_ranges
                         .iter()
                         .any(|(start, end)| in_range(key, start, end)) =>
@@ -309,7 +323,7 @@ fn resolve_merges(db: &Database, ops: &[WriteOp]) -> Result<Vec<Vec<u8>>, StoreE
                         .ok_or_else(|| {
                             StoreError::Custom("tx_locations_merge returned None".to_string())
                         })?;
-                written.insert(key.clone(), Some(value.clone()));
+                written.insert(key, Slot::Merged(merged.len()));
                 merged.push(value);
             }
             _ => {}

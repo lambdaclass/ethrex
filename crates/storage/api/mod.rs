@@ -457,7 +457,7 @@ pub trait StorageWriteBatch: Send {
     ///
     /// The actual combine step is deferred — backends with a registered merge
     /// operator (RocksDB) apply it at read or compaction time; backends without
-    /// (InMemory) dispatch by table and apply inline.
+    /// (InMemory) dispatch by table and resolve the operand when the batch commits.
     ///
     /// Currently used for `TRANSACTION_LOCATIONS`. Calling on a table without
     /// a registered merge function is an error.
