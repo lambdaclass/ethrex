@@ -828,6 +828,15 @@ pub async fn call_http(context: &RpcApiContext, body: String) -> Value {
     serde_json::from_slice(&response).expect("the public HTTP handler answers with JSON")
 }
 
+/// `context` with fresh, empty RPC result and gas-tip caches (the rest shared), for a
+/// harness whose requests must not see the results earlier ones cached.
+pub fn with_fresh_caches(context: &RpcApiContext) -> RpcApiContext {
+    let mut context = context.clone();
+    context.result_cache = Default::default();
+    context.gas_tip_estimator = Arc::new(TokioMutex::new(GasTipEstimator::new()));
+    context
+}
+
 /// Drive the Auth-RPC handler on a body that already passed the JWT and body-budget layers,
 /// as [`authrpc_router`] hands it over, and return the response body and whether the
 /// request took its body-budget permit. With `with_permit` the request holds a permit, as

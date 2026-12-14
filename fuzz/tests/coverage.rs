@@ -194,7 +194,19 @@ mod discovery {
         let mut who_are_you = false;
         for seed in seeds("discv5_packet") {
             match discv5_packet(&harness, &seed) {
-                Some((mode, Ok(Discv5Received::Ordinary(m) | Discv5Received::Handshake(m)))) => {
+                // A sealed seed must be received as the packet kind it was sealed as: an
+                // ordinary packet as one, and a handshake as one. A raw datagram may be
+                // either.
+                Some((
+                    mode @ (Discv5Mode::Ordinary | Discv5Mode::Raw),
+                    Ok(Discv5Received::Ordinary(m)),
+                ))
+                | Some((
+                    mode @ (Discv5Mode::HandshakeKnown
+                    | Discv5Mode::HandshakeWithRecord
+                    | Discv5Mode::Raw),
+                    Ok(Discv5Received::Handshake(m)),
+                )) => {
                     reached.insert((mode, discv5_message_variant(&m)));
                 }
                 Some((_, Ok(Discv5Received::WhoAreYou(_)))) => who_are_you = true,
@@ -251,8 +263,13 @@ mod discovery {
         for (i, url) in bootnodes.iter().enumerate() {
             let text = check(&format!("url-mainnet-{i}"), 2, EnrOutcome::Url);
             assert_eq!(&text[1..], url.as_bytes(), "url-mainnet-{i} is stale");
-            if url.starts_with("enr:") {
-                check(&format!("mainnet-{i}"), 0, EnrOutcome::Verified);
+            if let Some(encoded) = url.strip_prefix("enr:") {
+                let record = check(&format!("mainnet-{i}"), 0, EnrOutcome::Verified);
+                assert_eq!(
+                    record[1..],
+                    ethrex_common::base64::decode(encoded.as_bytes()),
+                    "mainnet-{i} is not bootnode {i}'s record"
+                );
             }
         }
     }
@@ -383,6 +400,15 @@ mod rpc {
                 "no rpc_request seed reaches {method} through the raw-JSON Auth-RPC path"
             );
         }
+        // And the raw path gets as far as executing the block: the harness chain is
+        // Osaka, so its `next_block` is a valid V4 payload. (V3 and V5 payloads stop at
+        // the fork check on this chain.)
+        assert!(
+            outcomes.iter().any(|outcome| outcome.raw_json
+                && outcome.method == "engine_newPayloadV4"
+                && outcome.response["result"]["status"] == "VALID"),
+            "no rpc_request seed gets a VALID engine_newPayloadV4 through the raw-JSON path"
+        );
         assert!(
             !outcomes
                 .iter()

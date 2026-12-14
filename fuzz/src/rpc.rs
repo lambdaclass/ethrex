@@ -17,7 +17,9 @@ use ethrex_crypto::keccak::keccak_hash;
 use ethrex_rlp::encode::RLPEncode as _;
 use ethrex_rpc::{
     RpcApiContext, RpcRequestWrapper,
-    test_utils::{call_authrpc_body, call_http, default_context_with_storage, setup_store},
+    test_utils::{
+        call_authrpc_body, call_http, default_context_with_storage, setup_store, with_fresh_caches,
+    },
     types::transaction::SendRawTransactionRequest,
 };
 use secp256k1::SecretKey;
@@ -377,13 +379,14 @@ impl RpcHarness {
     }
 
     /// The state the next input runs on: rebuilt from the harness chain if an earlier
-    /// input may have changed it.
+    /// input may have changed it, and in any case with empty RPC result and gas-tip
+    /// caches, so a read-only method cannot answer from what an earlier input cached.
     pub fn context(&self) -> RpcApiContext {
         if self.dirty.swap(false, Ordering::SeqCst) {
             let fresh = self.runtime.block_on(Self::context_over(&self.chain));
             *self.lock() = fresh;
         }
-        self.lock().clone()
+        with_fresh_caches(&self.lock())
     }
 
     /// Makes the next input start from a fresh state.
@@ -495,6 +498,8 @@ pub struct RpcOutcome {
     pub method: String,
     /// The request took the Auth-RPC raw-JSON `newPayload` path.
     pub raw_json: bool,
+    /// The response.
+    pub response: Value,
 }
 
 /// The `rpc_request` target: `flags || body`, the body a client POSTs, sent to the port
@@ -551,6 +556,7 @@ pub fn rpc_request(harness: &RpcHarness, data: &[u8]) -> Option<RpcOutcome> {
         port,
         method,
         raw_json,
+        response,
     })
 }
 

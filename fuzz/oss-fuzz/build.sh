@@ -29,5 +29,8 @@ for target in $(cargo fuzz list); do
 
   # Out-of-memory at 2 GiB and 10 s hangs count as crashes, as in
   # .github/workflows/pr-daily_fuzz.yaml.
-  printf '[libfuzzer]\nrss_limit_mb = 2048\ntimeout = 10\n' > "$OUT/$target.options"
+  # raw_transaction gets room for a two-blob transaction in its network form.
+  max_len=""
+  [ "$target" = raw_transaction ] && max_len='max_len = 300000\n'
+  printf "[libfuzzer]\nrss_limit_mb = 2048\ntimeout = 10\n${max_len}" > "$OUT/$target.options"
 done
