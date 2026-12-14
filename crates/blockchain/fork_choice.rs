@@ -295,7 +295,15 @@ async fn apply_fork_choice_with_hook(
         || new_canonical_blocks
             .iter()
             .any(|&(_, h)| store.is_block_stashed_accepted(h));
-    let state_and_blocks_ready = if any_stashed {
+    // On the Engine API path a head that is not yet canonical must also have been executed
+    // here: a stored block that was never executed (a header synced from peers, a body
+    // stored without execution) can claim a state root that is reachable because some
+    // other block produced it. Executing the head proves the head; it ran on its parent's
+    // state, which is how the parent's own execution is established.
+    let head_unexecuted = require_extendable_link
+        && !head_is_canonical
+        && !store.is_block_validated(head.number, head_hash, head.state_root)?;
+    let state_and_blocks_ready = if any_stashed || head_unexecuted {
         false
     } else if require_extendable_link {
         store.can_extend_state_root(link_header.state_root)?

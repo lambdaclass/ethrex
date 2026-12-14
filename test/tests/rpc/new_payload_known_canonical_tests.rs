@@ -769,3 +769,47 @@ async fn execution_witness_by_hash_executes_unrecorded_ancestors_first() {
         );
     }
 }
+
+/// A forkchoice update to a stored block this node never executed, a header-only child of
+/// our head claiming our head's state root (reachable, but not this block's), must not make
+/// it canonical: it is answered SYNCING and our head stays. Here the block is genesis's
+/// child, stored as a header only, as header sync from peers would leave it.
+#[tokio::test]
+async fn forkchoice_to_a_header_only_head_claiming_a_reachable_root_is_syncing() {
+    let (built_1, _, _) = blocks_1_and_2().await;
+    let store = setup_store().await;
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    let claimant = with_state_root(built_1.payload.clone(), genesis.state_root);
+    store
+        .add_block_header(claimant.hash(), claimant.header.clone())
+        .await
+        .expect("store the header only");
+    assert!(store.has_state_root(claimant.header.state_root).unwrap());
+
+    let ctx = default_context_with_storage(store.clone()).await;
+    let status = forkchoice_updated(&ctx, claimant.hash()).await;
+    assert_eq!(status["status"], "SYNCING", "{status}");
+    assert!(!is_canonical(&store, &claimant));
+    assert_eq!(
+        store.get_latest_canonical_block_hash().await.unwrap(),
+        Some(genesis.hash())
+    );
+}
+
+/// The same for a block whose body is stored too, but which was never executed.
+#[tokio::test]
+async fn forkchoice_to_a_stored_unexecuted_head_claiming_a_reachable_root_is_syncing() {
+    let (built_1, _, _) = blocks_1_and_2().await;
+    let store = setup_store().await;
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    let claimant = with_state_root(built_1.payload.clone(), genesis.state_root);
+    store
+        .add_block(claimant.clone())
+        .await
+        .expect("store the block");
+
+    let ctx = default_context_with_storage(store.clone()).await;
+    let status = forkchoice_updated(&ctx, claimant.hash()).await;
+    assert_eq!(status["status"], "SYNCING", "{status}");
+    assert!(!is_canonical(&store, &claimant));
+}

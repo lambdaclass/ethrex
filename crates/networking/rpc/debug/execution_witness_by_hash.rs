@@ -56,15 +56,30 @@ impl RpcHandler for ExecutionWitnessByBlockHashRequest {
         // first executed with full validation, as `newPayload` would, together with any
         // unrecorded ancestors back to one that is canonical or executed here. An invalid
         // block is refused, and nothing of it is persisted.
-        if !is_validated(&context, &block.header).await? {
-            execute_from_a_validated_ancestor(&context, &block).await?;
-        }
-
-        let execution_witness = context
-            .blockchain
-            .generate_witness_for_blocks(&[block])
-            .await
-            .map_err(|e| RpcErr::Internal(format!("Failed to build execution witness {e}")))?;
+        //
+        // Both store the block's state, which must not race a deep-reorg apply pass: it
+        // swaps the layer cache, and a write landing across the swap would clobber the
+        // overlay. So the work claims the reorg slot (a pass in flight makes this request
+        // fail, to be retried), and runs on a task of its own that keeps the slot until
+        // the writes are done, even if this request is dropped.
+        let task_context = context.clone();
+        let execution_witness = tokio::spawn(async move {
+            let blockchain = task_context.blockchain.clone();
+            let Some(_reorg_slot) = blockchain.enter_reorg() else {
+                return Err(RpcErr::Internal(
+                    "A reorg is being applied; retry the request".to_string(),
+                ));
+            };
+            if !is_validated(&task_context, &block.header).await? {
+                execute_from_a_validated_ancestor(&task_context, &block).await?;
+            }
+            blockchain
+                .generate_witness_for_blocks(&[block])
+                .await
+                .map_err(|e| RpcErr::Internal(format!("Failed to build execution witness {e}")))
+        })
+        .await
+        .map_err(|e| RpcErr::Internal(format!("Witness task failed: {e}")))??;
 
         let rpc_execution_witness = RpcExecutionWitness::try_from(execution_witness)
             .map_err(|e| RpcErr::Internal(format!("Failed to create rpc execution witness {e}")))?;

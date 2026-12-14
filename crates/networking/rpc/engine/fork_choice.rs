@@ -2049,6 +2049,13 @@ mod tests {
         );
         let head = block.hash();
         store.add_block(block).await.unwrap();
+        // The block is made up and never executed, so a forkchoice update would not make
+        // it canonical: make it the canonical head directly, as an executed block would be,
+        // and let the update under test confirm it.
+        store
+            .forkchoice_update(vec![(1, head)], 1, head, None, None)
+            .await
+            .unwrap();
         let context = default_context_with_storage(store).await;
         let sender = Address::repeat_byte(0x5e);
         context
