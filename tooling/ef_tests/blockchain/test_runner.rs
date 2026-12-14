@@ -26,7 +26,7 @@ use ethrex_common::{
 use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_rlp::structs::Encoder;
-use ethrex_storage::{EngineType, FlatStateCacheBudget, Store};
+use ethrex_storage::{EngineType, FlatStateCacheBudget, Store, integrity::IntegrityOptions};
 use ethrex_vm::{EvmError, VmDatabase};
 use regex::Regex;
 
@@ -435,9 +435,13 @@ pub async fn run_ef_test(
             });
             if has_fixture_witness {
                 run_stateless_from_fixture(test, test_key).await?;
-                if witnesses_regenerable(test, &store, options.store_mode) {
-                    check_witness_generation_against_fixture(&blockchain, test, test_key).await?;
-                }
+                check_witness_generation_against_fixture(
+                    &blockchain,
+                    test,
+                    test_key,
+                    options.store_mode,
+                )
+                .await?;
                 recheck_with_head_committed(test_key, test, &store, options.store_mode).await;
                 return Ok(());
             }
@@ -744,18 +748,32 @@ fn witnesses_regenerable(test: &TestUnit, store: &Store, mode: StoreMode) -> boo
         .filter(|block_fixture| block_fixture.expect_exception.is_none())
         .filter_map(|block_fixture| block_fixture.block())
         .all(|block| {
-            store
-                .get_block_header_by_hash(block.block_header.parent_hash)
-                .ok()
-                .flatten()
-                .is_some_and(|parent| store.has_state_root(parent.state_root).unwrap_or(false))
+            parent_state_available(store, block.block_header.parent_hash)
+                .expect("Failed to read a parent state")
         })
+}
+
+/// Whether the store still holds the state of the block `parent_hash`.
+fn parent_state_available(store: &Store, parent_hash: H256) -> Result<bool, String> {
+    let Some(parent) = store
+        .get_block_header_by_hash(parent_hash)
+        .map_err(|e| format!("reading parent header {parent_hash:#x}: {e}"))?
+    else {
+        return Ok(false);
+    };
+    store
+        .has_state_root(parent.state_root)
+        .map_err(|e| format!("reading parent state {:#x}: {e}", parent.state_root))
 }
 
 /// In [`StoreMode::FlatCommit`], commits the head's layer too and checks the post-state
 /// again, now read from disk alone. The check above reads through the head's layer,
 /// which answers for whatever the head changed (a storage wipe in the last block
 /// included), so only this one sees the flat rows the head's commit leaves.
+///
+/// The post-state check reads only the slots the fixture names, so it also runs the
+/// store's integrity check over the committed state: every flat row must match a trie
+/// leaf, which catches a row a wipe left behind for a slot written during the fixture.
 async fn recheck_with_head_committed(
     test_key: &str,
     test: &TestUnit,
@@ -776,17 +794,30 @@ async fn recheck_with_head_committed(
     let on_disk = store
         .disk_state_root_for_test()
         .expect("Failed to read the state root on disk");
-    if on_disk == head_root {
+    if on_disk != head_root {
+        store
+            .commit_state_root_to_disk(head_root)
+            .await
+            .unwrap_or_else(|e| panic!("{test_key}: committing the head's layer failed: {e:?}"));
+    }
+    if head_root == *EMPTY_TRIE_HASH {
         return;
     }
-    store
-        .commit_state_root_to_disk(head_root)
-        .await
-        .unwrap_or_else(|e| panic!("{test_key}: committing the head's layer failed: {e:?}"));
-    // On an empty genesis this is the first commit, which wakes the generator.
-    if head_root != *EMPTY_TRIE_HASH {
-        wait_for_flat_tables(store).await;
-    }
+    // On an empty genesis the head's commit may be the first, which wakes the generator.
+    wait_for_flat_tables(store).await;
+    let report = store
+        .check_integrity(&IntegrityOptions {
+            chain: false,
+            workers: 1,
+            progress_interval: None,
+            ..Default::default()
+        })
+        .unwrap_or_else(|e| panic!("{test_key}: the integrity check failed to run: {e:?}"));
+    assert!(
+        report.is_consistent(),
+        "{test_key}: the committed state is inconsistent: {:?}",
+        report.problems
+    );
     check_poststate_against_db(test_key, test, store).await;
 }
 
@@ -1655,6 +1686,7 @@ async fn check_witness_generation_against_fixture(
     blockchain: &Blockchain,
     test: &TestUnit,
     test_key: &str,
+    mode: StoreMode,
 ) -> Result<(), String> {
     use std::collections::BTreeSet;
 
@@ -1687,6 +1719,14 @@ async fn check_witness_generation_against_fixture(
 
         let block: CoreBlock = block_data.clone().into();
         let block_number = block.header.number;
+        // flat-commit may have committed past this block's parent (see
+        // `witnesses_regenerable`); the other blocks are still checked.
+        if mode == StoreMode::FlatCommit
+            && !parent_state_available(blockchain.store(), block.header.parent_hash)
+                .map_err(|e| format!("{test_key} block {block_number}: {e}"))?
+        {
+            continue;
+        }
         let generated_witness = blockchain
             .generate_witness_for_blocks(std::slice::from_ref(&block))
             .await
