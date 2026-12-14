@@ -230,3 +230,65 @@ async fn canonical_head_with_evicted_state_becomes_readable() {
          not its parent's"
     );
 }
+
+/// A deep reorg onto a branch whose blocks this node holds only in part, a body missing
+/// on the way to the head, is missing data: the forkchoice update must come back as
+/// `StateNotReachable` (answered SYNCING, starting a sync), not `UnlinkedHead` (answered
+/// INVALID, which tells the consensus client to drop a branch that may be valid). The
+/// aborted replay must also leave the store as it was: chain A is still canonical and its
+/// head's state still readable.
+#[tokio::test]
+async fn deep_reorg_onto_a_branch_with_a_missing_body_is_syncing() {
+    use ethrex_blockchain::error::InvalidForkChoice;
+
+    // Chain B, built on a store of its own from the same genesis and block 1.
+    let (builder, _builder_dir) = setup_store().await;
+    let builder_chain = Blockchain::default_with_store(builder.clone());
+    let genesis_header = builder.get_block_header(0).unwrap().unwrap();
+    let block1 = extend_fork(&builder, &builder_chain, &genesis_header, PIVOT, 12).await;
+    let chain_b = extend_fork(&builder, &builder_chain, &block1[0], PIVOT + 4, 13).await;
+
+    let (store, _dir) = setup_store().await;
+    let blockchain = Blockchain::default_with_store(store.clone());
+    let (chain_a, head_a) = chain_a_with_evicted_pivot(&store, &blockchain).await;
+    assert_eq!(
+        chain_a[(PIVOT - 1) as usize].hash(),
+        block1[0].hash(),
+        "both stores must share block 1"
+    );
+
+    // Every chain-B block is known, but the second one's body is not.
+    for (index, header) in chain_b.iter().enumerate() {
+        if index == 1 {
+            store
+                .add_block_header(header.hash(), header.clone())
+                .await
+                .expect("store the header only");
+        } else {
+            let block = builder
+                .get_block_by_hash(header.hash())
+                .await
+                .unwrap()
+                .expect("builder holds the block");
+            store.add_block(block).await.expect("store the block");
+        }
+    }
+    let head_b = chain_b.last().unwrap();
+
+    let result =
+        apply_fork_choice_with_deep_reorg(&blockchain, head_b.hash(), H256::zero(), H256::zero())
+            .await;
+    assert!(
+        matches!(result, Err(InvalidForkChoice::StateNotReachable)),
+        "a missing body must be answered as missing data, got {result:?}"
+    );
+    assert_eq!(
+        store.get_canonical_block_hash(head_a.number).await.unwrap(),
+        Some(head_a.hash()),
+        "chain A stays canonical"
+    );
+    assert!(
+        store.has_state_root(head_a.state_root).unwrap(),
+        "the aborted replay leaves chain A's head state readable"
+    );
+}

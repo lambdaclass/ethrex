@@ -809,6 +809,19 @@ async fn reorg_apply_deep(
         return Err(InvalidForkChoice::Syncing);
     }
 
+    // Every side-chain body must be held before the overlay goes in. Once it is, a
+    // failure aborts the reorg by resetting the layer cache, dropping the current
+    // chain's in-memory state with it. A body this node lacks is missing data, not
+    // a reason to tear that state down: answer SYNCING and keep the cache. Bodies
+    // are checked one at a time and not kept, so a long branch is never held in
+    // memory at once.
+    for &(number, block_hash) in &replay_iter {
+        if store.get_block_body_by_hash(block_hash).await?.is_none() {
+            warn!(%number, %block_hash, "deep-reorg: side-chain block body missing");
+            return Err(InvalidForkChoice::StateNotReachable);
+        }
+    }
+
     // Pre-build the OLD canonical chain's hash lookup for journal verification.
     // This must reflect the chain BEFORE we update CANONICAL_BLOCK_HASHES below.
     let mut canonical_hashes: HashMap<BlockNumber, H256> = HashMap::new();
@@ -980,9 +993,14 @@ fn run_reorg_replay(
     for (number, block_hash) in replay_iter {
         let block = match handle.block_on(store.get_block_by_hash(block_hash))? {
             Some(b) => b,
+            // A body this node does not hold is missing data, not proof that the branch
+            // is invalid or unlinked: the engine API answers `UnlinkedHead` INVALID, which
+            // would make the consensus client drop a branch that may well be valid. Like
+            // a missing state, it is SYNCING (paris.md, `engine_forkchoiceUpdatedV1`:
+            // SYNCING "if the payload ... or any of its ancestors is missing").
             None => {
                 warn!(%number, %block_hash, "deep-reorg: side-chain block body missing");
-                return Err(InvalidForkChoice::UnlinkedHead);
+                return Err(InvalidForkChoice::StateNotReachable);
             }
         };
         let parent_hash = block.header.parent_hash;

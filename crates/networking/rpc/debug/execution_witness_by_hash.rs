@@ -48,6 +48,22 @@ impl RpcHandler for ExecutionWitnessByBlockHashRequest {
                 .map_err(|e| RpcErr::Internal(format!("Failed to parse cached witness: {e}")));
         }
 
+        // Witness generation re-executes the block on its parent's state and stores the
+        // result without checking it against the header (it cannot assume the state is
+        // held). For a block this node has not executed, a stored-but-unexecuted
+        // `ACCEPTED` stash or a header claiming a state it never produced, that would
+        // build a witness over unproven state and install the block's state as if it had
+        // been validated. Only a block that is canonical or was executed here qualifies.
+        if !context
+            .storage
+            .is_block_validated_async(block.header.number, block.hash(), block.header.state_root)
+            .await?
+        {
+            return Err(RpcErr::Internal(
+                "Block was not executed by this node".to_string(),
+            ));
+        }
+
         let execution_witness = context
             .blockchain
             .generate_witness_for_blocks(&[block])
