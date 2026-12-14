@@ -517,15 +517,16 @@ mod tests {
             vec![String::from_utf8(single).unwrap(); count].join(",")
         );
         let (client, server) = UnixStream::pair().unwrap();
-        tokio::spawn(serve_ipc_connection(server, context));
+        spawned_rt::tasks::spawn(serve_ipc_connection(server, context));
         let (reader, mut writer) = client.into_split();
         writer.write_all(batch.as_bytes()).await.unwrap();
         let mut lines = BufReader::new(reader).lines();
-        let line = tokio::time::timeout(std::time::Duration::from_secs(30), lines.next_line())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let line =
+            spawned_rt::tasks::timeout(std::time::Duration::from_secs(30), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
         assert_eq!(line.len(), expected.len());
         assert!(line == expected);
     }

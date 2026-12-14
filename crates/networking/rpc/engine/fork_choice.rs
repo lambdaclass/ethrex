@@ -1,3 +1,4 @@
+use ethrex_blockchain::{RtInstant as Instant, timeout_at};
 use ethrex_blockchain::{
     error::{ChainError, InvalidForkChoice},
     fork_choice::apply_fork_choice_with_deep_reorg_given_head,
@@ -11,10 +12,7 @@ use ethrex_p2p::sync::SyncMode;
 use ethrex_storage::Store;
 use serde_json::{Value, value::RawValue};
 use std::{sync::Arc, time::Duration};
-use tokio::{
-    sync::OwnedMutexGuard,
-    time::{Instant, timeout_at},
-};
+use tokio::sync::OwnedMutexGuard;
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -569,7 +567,7 @@ async fn wait_for_in_flight_payload(
 async fn is_head_settled(storage: &Store, head_hash: H256) -> bool {
     let header = {
         let storage = storage.clone();
-        tokio::task::spawn_blocking(move || storage.get_block_header_by_hash(head_hash)).await
+        spawned_rt::tasks::spawn_blocking(move || storage.get_block_header_by_hash(head_hash)).await
     };
     let header = match header {
         Ok(Ok(Some(header))) => header,
@@ -592,7 +590,7 @@ async fn is_head_settled(storage: &Store, head_hash: H256) -> bool {
     let state_root = header.state_root;
     let has_state = {
         let storage = storage.clone();
-        tokio::task::spawn_blocking(move || storage.has_state_root(state_root)).await
+        spawned_rt::tasks::spawn_blocking(move || storage.has_state_root(state_root)).await
     };
     match has_state {
         Ok(Ok(true)) => storage
@@ -1216,9 +1214,11 @@ mod tests {
         types::payload::PayloadStatus,
         utils::RpcErr,
     };
+    use ethrex_blockchain::RtInstant as Instant;
     use ethrex_common::H256;
     use ethrex_storage::{EngineType, Store};
     use futures::FutureExt;
+    use spawned_rt::tasks::timeout;
     use std::{
         pin::{Pin, pin},
         sync::{
@@ -1228,10 +1228,7 @@ mod tests {
         task::{Context, Poll, Wake, Waker},
         time::Duration,
     };
-    use tokio::{
-        task::unconstrained,
-        time::{Instant, advance, timeout},
-    };
+    use tokio::{task::unconstrained, time::advance};
 
     /// Far longer than any test here runs, so a wait that ends within [`PROMPTLY`] ended
     /// for a reason other than its own timeout.
@@ -1831,7 +1828,7 @@ mod tests {
             );
         }
 
-        let other_task = tokio::spawn(async { "ran" });
+        let other_task = spawned_rt::tasks::spawn(async { "ran" });
         assert_eq!(
             other_task.await.expect("the other task finishes"),
             "ran",
@@ -2108,7 +2105,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         while context.blockchain.mempool.contains_tx(tx_hash).unwrap() && Instant::now() < deadline
         {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            spawned_rt::tasks::sleep(Duration::from_millis(5)).await;
         }
         assert!(!context.blockchain.mempool.contains_tx(tx_hash).unwrap());
     }

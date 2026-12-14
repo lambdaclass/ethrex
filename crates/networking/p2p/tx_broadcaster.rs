@@ -944,7 +944,7 @@ mod tests {
             {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            spawned_rt::tasks::sleep(Duration::from_millis(5)).await;
         }
         let regular = Transaction::EIP1559Transaction(EIP1559Transaction {
             nonce: 10,

@@ -687,9 +687,9 @@ async fn get_or_build_by_deadline<K: Hash + Eq + Clone>(
         Ok(result)
     });
     tokio::pin!(shared);
-    // A duration from now rather than `timeout_at`, so the wait runs on spawned_rt's timer.
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    match spawned_rt::tasks::timeout(remaining, &mut shared).await {
+    // `timeout_at` on spawned_rt's timer, which keeps the absolute deadline.
+    let deadline = ethrex_blockchain::rt_instant(deadline);
+    match ethrex_blockchain::timeout_at(deadline, &mut shared).await {
         Ok(result) => result,
         Err(_) if building.load(Ordering::Relaxed) => shared.await,
         Err(_) => Err(timed_out()),

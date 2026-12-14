@@ -374,7 +374,7 @@ fn refresh_journal_length_metric(store: &Store) {
         return;
     }
     let refreshing = Refreshing;
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+    let Ok(runtime) = spawned_rt::tasks::Handle::try_current() else {
         return;
     };
     let store = store.clone();
@@ -727,7 +727,7 @@ async fn reorg_apply_deep(
                 side_chain_len = replay_iter.len(),
                 "replaying stashed ACCEPTED branch directly from extendable pivot"
             );
-            let handle = tokio::runtime::Handle::current();
+            let handle = spawned_rt::tasks::Handle::current();
             std::thread::scope(|scope| {
                 std::thread::Builder::new()
                     .name("stashed-branch-replay".to_string())

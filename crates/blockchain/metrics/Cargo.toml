@@ -12,6 +12,7 @@ repository.workspace = true
 
 [dependencies]
 tokio = { workspace = true, optional = true }
+spawned-rt = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 thiserror.workspace = true
 serde_json.workspace = true
@@ -31,8 +32,8 @@ path = "./mod.rs"
 [features]
 default = ["api"]
 transactions = []
-api = ["dep:axum", "dep:prometheus", "dep:tokio", "dep:tracing"]
-metrics = ["dep:prometheus", "dep:tracing"]
+api = ["dep:axum", "dep:prometheus", "dep:tokio", "dep:spawned-rt", "dep:tracing"]
+metrics = ["dep:prometheus", "dep:spawned-rt", "dep:tracing"]
 
 [lints]
 workspace = true

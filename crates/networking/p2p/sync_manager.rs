@@ -62,7 +62,7 @@ pub struct SyncManager {
     diagnostics: Arc<tokio::sync::RwLock<SyncDiagnostics>>,
     /// The runtime the manager was created on. Sync cycles are spawned there whatever
     /// runtime the forkchoice update that starts them is served on.
-    runtime: tokio::runtime::Handle,
+    runtime: spawned_rt::tasks::Handle,
 }
 
 impl SyncManager {
@@ -168,8 +168,7 @@ impl SyncManager {
         }
         let fcu_head = Arc::new(ArcSwap::from_pointee(*last_fcu_head.lock().await));
         // See `self.runtime.spawn` below: sync cycles run on this runtime.
-        #[allow(clippy::disallowed_methods)]
-        let runtime = tokio::runtime::Handle::current();
+        let runtime = spawned_rt::tasks::Handle::current();
         let sync_manager = Self {
             snap_enabled,
             blockchain: blockchain_for_manager,
@@ -292,9 +291,9 @@ impl SyncManager {
         let diagnostics = self.diagnostics.clone();
 
         // The sync runs on the runtime the manager was created on, not on whichever
-        // runtime serves the forkchoice update (Engine API traffic has its own), so
-        // this keeps a Tokio handle; the simulator does not drive the sync manager.
-        #[allow(clippy::disallowed_methods)]
+        // runtime serves the forkchoice update (Engine API traffic has its own). It is a
+        // `spawned_rt` handle, a Tokio one in release builds, so under the simulator the
+        // sync is scheduled by it too instead of escaping it.
         self.runtime.spawn(async move {
             // If we can't get hold of the syncer, then it means that there is an active sync in process
             let Ok(mut syncer) = syncer.try_lock() else {

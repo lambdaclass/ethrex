@@ -110,7 +110,7 @@ pub async fn run_datadir_size_sampler<S, Fut>(
         let scan_cancelled = std::sync::Arc::new(AtomicBool::new(false));
         let scan_cancelled_blocking = std::sync::Arc::clone(&scan_cancelled);
         let mut scan_handle =
-            tokio::task::spawn_blocking(move || scan(&path, &scan_cancelled_blocking));
+            spawned_rt::tasks::spawn_blocking(move || scan(&path, &scan_cancelled_blocking));
 
         let result = tokio::select! {
             biased;
@@ -151,7 +151,7 @@ pub async fn run_datadir_size_sampler<S, Fut>(
         tokio::select! {
             biased;
             _ = &mut shutdown => return,
-            _ = tokio::time::sleep(interval) => {}
+            _ = spawned_rt::tasks::sleep(interval) => {}
         }
     }
 }
@@ -299,7 +299,7 @@ mod tests {
         let scan_calls_clone = Arc::clone(&scan_calls);
         let shutdown_clone = Arc::clone(&shutdown);
 
-        let handle = tokio::spawn(async move {
+        let handle = spawned_rt::tasks::spawn(async move {
             run_datadir_size_sampler(
                 &metrics_task,
                 PathBuf::from("/fake/datadir"),
@@ -330,9 +330,9 @@ mod tests {
 
         // Unblock the first scan and wait for publication.
         release_scan.wait();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        spawned_rt::tasks::timeout(Duration::from_secs(2), async {
             while metrics.datadir_size_bytes().is_none() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                spawned_rt::tasks::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -346,7 +346,7 @@ mod tests {
         assert_eq!(scan_calls.load(Ordering::SeqCst), 1);
 
         shutdown.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), handle)
+        spawned_rt::tasks::timeout(Duration::from_secs(2), handle)
             .await
             .expect("sampler should shut down promptly")
             .expect("sampler task should not panic");
@@ -364,7 +364,7 @@ mod tests {
         let scan_exited_clone = Arc::clone(&scan_exited);
         let shutdown_clone = Arc::clone(&shutdown);
 
-        let handle = tokio::spawn(async move {
+        let handle = spawned_rt::tasks::spawn(async move {
             run_datadir_size_sampler(
                 &metrics_task,
                 PathBuf::from("/fake/datadir"),
@@ -385,7 +385,7 @@ mod tests {
         scan_started.notified().await;
         shutdown.notify_one();
 
-        tokio::time::timeout(Duration::from_secs(2), handle)
+        spawned_rt::tasks::timeout(Duration::from_secs(2), handle)
             .await
             .expect("sampler should drain cancelled scan promptly")
             .expect("sampler task should not panic");
@@ -409,7 +409,7 @@ mod tests {
         let calls_clone = Arc::clone(&calls);
         let done_four_clone = Arc::clone(&done_four);
 
-        let handle = tokio::spawn(async move {
+        let handle = spawned_rt::tasks::spawn(async move {
             run_datadir_size_sampler(
                 &metrics_task,
                 PathBuf::from("/fake/datadir"),
@@ -436,13 +436,13 @@ mod tests {
             .await;
         });
 
-        tokio::time::timeout(Duration::from_secs(2), done_four.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(2), done_four.notified())
             .await
             .expect("should reach 4th scan");
 
-        tokio::time::timeout(Duration::from_secs(2), async {
+        spawned_rt::tasks::timeout(Duration::from_secs(2), async {
             while metrics.datadir_size_bytes() != Some(250) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                spawned_rt::tasks::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -452,7 +452,7 @@ mod tests {
         assert!(output.contains("datadir_size_bytes 250"));
 
         shutdown.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), handle)
+        spawned_rt::tasks::timeout(Duration::from_secs(2), handle)
             .await
             .expect("sampler should exit cleanly")
             .expect("sampler task should not panic");
@@ -470,7 +470,7 @@ mod tests {
         let calls_clone = Arc::clone(&calls);
         let after_second_clone = Arc::clone(&after_second);
 
-        let handle = tokio::spawn(async move {
+        let handle = spawned_rt::tasks::spawn(async move {
             run_datadir_size_sampler(
                 &metrics_task,
                 PathBuf::from("/fake/datadir"),
@@ -491,17 +491,17 @@ mod tests {
             .await;
         });
 
-        tokio::time::timeout(Duration::from_secs(2), after_second.notified())
+        spawned_rt::tasks::timeout(Duration::from_secs(2), after_second.notified())
             .await
             .expect("second scan should run");
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        spawned_rt::tasks::sleep(Duration::from_millis(30)).await;
 
         assert_eq!(metrics.datadir_size_bytes(), Some(777));
         let output = metrics.gather_metrics().expect("gather_metrics");
         assert!(output.contains("datadir_size_bytes 777"));
 
         shutdown.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), handle)
+        spawned_rt::tasks::timeout(Duration::from_secs(2), handle)
             .await
             .expect("sampler should exit cleanly")
             .expect("sampler task should not panic");
@@ -657,7 +657,7 @@ mod tests {
         let cancel_for_task = Arc::clone(&cancel);
         let metrics_for_task = Arc::clone(&metrics);
 
-        let handle = tokio::spawn(async move {
+        let handle = spawned_rt::tasks::spawn(async move {
             run_datadir_size_sampler(
                 &metrics_for_task,
                 PathBuf::from("/unused/transient-eintr"),
@@ -678,18 +678,18 @@ mod tests {
             .await;
         });
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline = spawned_rt::time::Instant::now() + Duration::from_secs(2);
         while calls.load(Ordering::SeqCst) < 3 {
             assert!(
-                tokio::time::Instant::now() < deadline,
+                spawned_rt::time::Instant::now() < deadline,
                 "sampler must continue retrying after a transient Interrupted error"
             );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            spawned_rt::tasks::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(metrics.datadir_size_bytes(), Some(8192));
 
         cancel.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), handle)
+        spawned_rt::tasks::timeout(Duration::from_secs(2), handle)
             .await
             .expect("sampler exits on shutdown")
             .expect("sampler task must not panic");

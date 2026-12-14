@@ -443,7 +443,7 @@ impl ExecutorGate {
     /// Wait up to `timeout` until `block_executor` is paused before `blocking_recv()`
     /// without blocking the current Tokio runtime worker.
     pub async fn wait_entered(&self, timeout: Duration) {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = ethrex_blockchain::RtInstant::now() + timeout;
         loop {
             let notified = self.state.entered_notify.notified();
             tokio::pin!(notified);
@@ -457,7 +457,7 @@ impl ExecutorGate {
             {
                 return;
             }
-            tokio::time::timeout_at(deadline, notified)
+            ethrex_blockchain::timeout_at(deadline, notified)
                 .await
                 .unwrap_or_else(|_| {
                     panic!("block_executor did not reach pre-recv gate within {timeout:?}")
@@ -684,7 +684,7 @@ pub async fn spawn_authrpc_server_with_ingress_notify(
     let addr = listener.local_addr().unwrap();
     let stop = CancellationToken::new();
     let stopped = stop.clone();
-    let task = tokio::spawn(async move {
+    let task = spawned_rt::tasks::spawn(async move {
         crate::server::serve(
             listener,
             router,

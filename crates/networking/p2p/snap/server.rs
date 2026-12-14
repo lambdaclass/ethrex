@@ -450,7 +450,7 @@ mod tests {
             .await
         });
 
-        tokio::task::yield_now().await;
+        spawned_rt::tasks::yield_now().await;
         cancel.cancel();
 
         let res = spawned_rt::tasks::timeout(Duration::from_secs(2), waiter)
@@ -568,7 +568,7 @@ mod tests {
             }));
         }
 
-        tokio::task::yield_now().await;
+        spawned_rt::tasks::yield_now().await;
         // Simulate node shutdown: cancel token, close limiter, and drain admitted blocking work.
         cancel.cancel();
         limiter.close();

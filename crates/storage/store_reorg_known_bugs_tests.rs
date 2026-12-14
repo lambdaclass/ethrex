@@ -127,7 +127,7 @@ async fn reorg_known_bugs_u1_side_fork_below_disk_layer_does_not_read_canonical_
     store.generate_flatkeyvalue().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !store.flat_key_values_complete() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        spawned_rt::tasks::sleep(Duration::from_millis(5)).await;
     }
     assert!(store.flat_key_values_complete());
 

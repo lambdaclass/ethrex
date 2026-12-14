@@ -4584,7 +4584,7 @@ impl Store {
             //
             // Only when a Tokio runtime is reachable: this read is on the execution
             // path (`EXTCODESIZE`), which runs on rayon workers, and
-            // `tokio::task::spawn` panics outside a runtime. Skipping the backfill
+            // `spawned_rt::tasks::spawn` panics outside a runtime. Skipping the backfill
             // costs one code read the next time that hash is asked for; panicking
             // would take the node down.
             if let Ok(handle) = spawned_rt::tasks::Handle::try_current() {
@@ -17676,7 +17676,7 @@ impl LatestBlockHeaderCache {
 
     /// Keeps `pinned` for the views that follow while it reads a recent head's state, and
     /// lets it go after [`HEAD_STATE_MAX_AGE`] at the latest.
-    fn install_pinned_state(&self, pinned: &Arc<PinnedState>, runtime: &tokio::runtime::Handle) {
+    fn install_pinned_state(&self, pinned: &Arc<PinnedState>, runtime: &spawned_rt::tasks::Handle) {
         self.install_pinned_state_for(pinned, runtime, HEAD_STATE_MAX_AGE);
     }
 
@@ -17686,7 +17686,7 @@ impl LatestBlockHeaderCache {
     fn install_pinned_state_for(
         &self,
         pinned: &Arc<PinnedState>,
-        runtime: &tokio::runtime::Handle,
+        runtime: &spawned_rt::tasks::Handle,
         max_age: std::time::Duration,
     ) {
         let replaced = {
@@ -24776,7 +24776,7 @@ mod head_state_tests {
         let expiring = Arc::downgrade(&pin);
         store.latest_block_header.install_pinned_state_for(
             &pin,
-            &tokio::runtime::Handle::current(),
+            &spawned_rt::tasks::Handle::current(),
             std::time::Duration::from_millis(20),
         );
         assert!(Arc::ptr_eq(&pinned(&store).unwrap(), &pin));
@@ -24870,7 +24870,7 @@ mod head_state_tests {
         let late = Arc::new(store.pin_state(root).unwrap().unwrap());
         let late_id = late.id;
         push_out_recent_heads(&store, 2);
-        let runtime = tokio::runtime::Handle::current();
+        let runtime = spawned_rt::tasks::Handle::current();
         store
             .latest_block_header
             .install_pinned_state(&late, &runtime);

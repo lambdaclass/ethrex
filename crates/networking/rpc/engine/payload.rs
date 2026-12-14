@@ -908,7 +908,9 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
         let lookup =
             (parts.payload.transactions.len() >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL).then(|| {
                 let storage = context.storage.clone();
-                spawned_rt::tasks::spawn_blocking(move || storage.get_block_header_by_hash(claimed_hash))
+                spawned_rt::tasks::spawn_blocking(move || {
+                    storage.get_block_header_by_hash(claimed_hash)
+                })
             });
         let Ok((transactions, transactions_root, withdrawals_root)) =
             decode_hex_transactions_and_withdrawals_root(
@@ -2637,7 +2639,7 @@ struct LeaderClassifierState {
 /// `completion`, and `execution` on the captured owning `runtime` handle so followers,
 /// bad-block/sync side effects, and Auth-RPC shutdown drain complete identically.
 struct LeaderClassifierGuard {
-    runtime: tokio::runtime::Handle,
+    runtime: spawned_rt::tasks::Handle,
     state: Option<LeaderClassifierState>,
 }
 
@@ -2985,7 +2987,7 @@ async fn try_execute_payload(
             // `!make_witness && Ok(None)` fast path, this publishes `VALID` directly without an
             // extra `tokio::spawn` scheduler hop.
             let mut guard = LeaderClassifierGuard {
-                runtime: tokio::runtime::Handle::current(),
+                runtime: spawned_rt::tasks::Handle::current(),
                 state: Some(LeaderClassifierState {
                     classifier_token,
                     force_cancel,
@@ -4689,6 +4691,7 @@ mod tests {
 
     /// The version a forkchoice update waiting on the requests receiving `hash` saw last.
     /// It changes whenever those updates are woken.
+    #[cfg(not(spawned_sim))]
     fn receiving_version(context: &RpcApiContext, hash: H256) -> u64 {
         match context.block_worker_channel.in_flight().observe(hash) {
             crate::engine::in_flight::InFlightState::Receiving { seen_version, .. } => seen_version,
@@ -4696,6 +4699,10 @@ mod tests {
         }
     }
 
+    // Counts the runtime's live tasks through Tokio's runtime metrics, which the simulator's
+    // runtime does not have, on Tokio's paused clock.
+    #[cfg(not(spawned_sim))]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     #[tokio::test(start_paused = true)]
     async fn a_cancelled_new_payload_counts_as_receiving_its_block_until_it_is_recorded_invalid() {
         use crate::types::fork_choice::ForkChoiceState;
@@ -5893,7 +5900,7 @@ mod tests {
         };
 
         let guard = LeaderClassifierGuard {
-            runtime: tokio::runtime::Handle::current(),
+            runtime: spawned_rt::tasks::Handle::current(),
             state: Some(LeaderClassifierState {
                 classifier_token,
                 force_cancel,

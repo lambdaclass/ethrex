@@ -6209,7 +6209,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = CancellationToken::new();
-        let server = tokio::spawn(server::serve(
+        let server = spawned_rt::tasks::spawn(server::serve(
             listener,
             router,
             HttpServerConfig::default(),
