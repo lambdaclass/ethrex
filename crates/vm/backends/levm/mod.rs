@@ -3155,7 +3155,7 @@ impl WarmedTx {
                 .get(write.read_idx as usize)
                 .filter(|r| r.address == address)
                 .ok_or_else(|| {
-                    EvmError::Custom("warmed account write missing read snapshot".to_string())
+                    EvmError::Internal("warmed account write missing read snapshot".to_string())
                 })?
                 .before;
             let post = db.apply_warmed_account_write(address, before, &write.after, skip_store)?;
@@ -22436,6 +22436,22 @@ mod reuse_tests {
             },
             test_drop_hook: None,
         }
+    }
+
+    /// A warmed write whose read snapshot is missing is a fault of this node's own
+    /// speculative executor, not of the block: the error must be a local failure, so the
+    /// engine API answers it with an error object and does not record the block as bad.
+    #[test]
+    fn a_warmed_write_without_its_read_snapshot_is_a_local_failure() {
+        let mut warmed = warmed();
+        let mut accounts = warmed.accounts.to_vec();
+        accounts[0].read_idx = u32::MAX;
+        warmed.accounts = accounts.into();
+        let mut db = db();
+        let error = warmed
+            .apply(&mut db, coinbase(), false, None)
+            .expect_err("a write with no read snapshot cannot be applied");
+        assert!(error.is_local_failure(), "{error:?}");
     }
 
     fn base_reads() -> TxReads {

@@ -2641,9 +2641,9 @@ pub use crate::layering::OverlayError;
 /// Why [`Store::install_overlay_for_reorg`] could not install a deep-reorg overlay.
 #[derive(Debug, thiserror::Error)]
 pub enum InstallOverlayError {
-    /// The state journal does not lead back to the pivot (an entry is missing, belongs
-    /// to another chain or does not decode): the pivot's state is not reachable from
-    /// what this node holds.
+    /// The state journal does not lead back to the pivot (an entry is missing or belongs
+    /// to another chain): the pivot's state is not reachable from what this node holds.
+    /// An entry that does not decode is a [`InstallOverlayError::Store`] error.
     #[error("overlay construction failed: {0}")]
     Unreachable(OverlayError),
     /// A read or a lock failed. It says nothing about whether the pivot's state is
@@ -11772,6 +11772,11 @@ impl Store {
             Overlay::from_journal(self.backend.as_ref(), from_block, to_block, expected_hash)
                 .map_err(|e| match e {
                     OverlayError::Store(e) => InstallOverlayError::Store(e),
+                    // An entry this node wrote that no longer decodes is local corruption,
+                    // not missing data: a storage error, not an unreachable state.
+                    OverlayError::Decode(e) => InstallOverlayError::Store(StoreError::Custom(
+                        format!("state journal entry does not decode: {e}"),
+                    )),
                     unreachable => InstallOverlayError::Unreachable(unreachable),
                 })?;
 
@@ -19858,6 +19863,32 @@ mod state_history_tests {
             4,
             "fresh cache must inherit threshold"
         );
+    }
+
+    /// A journal entry this node wrote that no longer decodes is local corruption, not
+    /// missing data: the install SHALL fail as a storage error (answered with an error
+    /// object), not as an unreachable state (answered SYNCING, starting a sync).
+    #[tokio::test]
+    async fn install_overlay_with_a_corrupt_entry_is_a_storage_error() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend.clone(),
+            dir.path().to_path_buf(),
+            4,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        seed_journal_entries(&backend, &[4]);
+        let mut tx = backend.begin_write().unwrap();
+        tx.put(STATE_HISTORY, &3u64.to_be_bytes(), &[0xff, 0x00, 0x01])
+            .unwrap();
+        tx.commit().unwrap();
+
+        let err = store
+            .install_overlay_for_reorg(4, 3, |_| None)
+            .expect_err("an entry that does not decode must abort");
+        assert!(matches!(err, InstallOverlayError::Store(_)), "{err:?}");
     }
 
     /// `install_overlay_for_reorg` SHALL leave the existing cache intact when

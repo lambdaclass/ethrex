@@ -740,7 +740,9 @@ async fn reorg_apply_deep(
                     })
                     .map_err(|e| {
                         error!(error = %e, "stashed-branch: failed to spawn replay thread");
-                        InvalidForkChoice::Syncing
+                        InvalidForkChoice::StoreError(StoreError::Custom(format!(
+                            "stashed-branch: failed to spawn replay thread: {e}"
+                        )))
                     })?
                     .join()
                     .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
@@ -857,7 +859,9 @@ async fn reorg_apply_deep(
             })
             .map_err(|e| {
                 error!(error = %e, "deep-reorg: failed to spawn replay thread");
-                InvalidForkChoice::Syncing
+                InvalidForkChoice::StoreError(StoreError::Custom(format!(
+                    "deep-reorg: failed to spawn replay thread: {e}"
+                )))
             })?
             .join()
             .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
@@ -1115,6 +1119,12 @@ fn map_chain_error_for_fcu(err: ChainError, last_valid_hash: H256) -> InvalidFor
         ChainError::EvmError(error) if !error.is_local_failure() => {
             InvalidForkChoice::InvalidAncestor(last_valid_hash)
         }
+        // A fault of this node's own machinery (a poisoned lock, a dead worker, a
+        // misconfigured EVM) says nothing about the block and is not missing data: an
+        // error object (paris.md, `engine_forkchoiceUpdatedV1`), not SYNCING.
+        ChainError::EvmError(error @ (EvmError::Internal(_) | EvmError::InvalidEVM(_))) => {
+            InvalidForkChoice::StoreError(StoreError::Custom(error.to_string()))
+        }
         ChainError::ParentNotFound
         | ChainError::ParentStateNotFound
         | ChainError::TrieError(_)
@@ -1190,14 +1200,15 @@ mod tests {
                 "{mapped:?}"
             );
         }
-        // A failure of this node's own machinery says nothing about the block.
+        // A failure of this node's own machinery says nothing about the block, and is
+        // no missing data either: an internal error, not SYNCING.
         for error in [
             EvmError::Internal("merkleizer send failed".to_string()),
             EvmError::InvalidEVM("evm misconfigured".to_string()),
         ] {
             let mapped = map_chain_error_for_fcu(ChainError::EvmError(error), parent);
             assert!(
-                matches!(mapped, InvalidForkChoice::StateNotReachable),
+                matches!(mapped, InvalidForkChoice::StoreError(_)),
                 "{mapped:?}"
             );
         }

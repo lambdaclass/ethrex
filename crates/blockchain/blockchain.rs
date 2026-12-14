@@ -15459,7 +15459,7 @@ fn new_evm_pooled<D: VmDatabase + 'static>(
             let fee_config = *l2_config
                 .fee_config
                 .read()
-                .map_err(|_| EvmError::Custom("Fee config lock was poisoned".to_string()))?;
+                .map_err(|_| EvmError::Internal("Fee config lock was poisoned".to_string()))?;
 
             Evm::new_for_l2(vm_db, fee_config, ethrex_crypto::native_crypto_arc())?
         }
