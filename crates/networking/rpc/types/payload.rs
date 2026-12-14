@@ -1,9 +1,12 @@
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use ethrex_rlp::error::RLPDecodeError;
 use ethrex_trie::{NodeHash, OrderedTrie};
-use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
+use rayon::iter::{
+    IndexedParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator, ParallelIterator,
+};
 use serde::{Deserialize, Serialize};
 
 use ethrex_common::{
@@ -289,43 +292,56 @@ fn decode_transactions_and_withdrawals_root(
         }
     };
     let trie = OrderedTrie::new(encoded_transactions.len());
-    let decode_par = || -> Vec<Result<(DecodedTransactionRlp, NodeHash), RLPDecodeError>> {
-        encoded_transactions
+    let has_err = AtomicBool::new(false);
+    let decode_par = || -> (Vec<Result<DecodedTransactionRlp, RLPDecodeError>>, Option<H256>) {
+        let mut leaf_hashes = vec![NodeHash::default(); encoded_transactions.len()];
+        let decoded: Vec<Result<DecodedTransactionRlp, RLPDecodeError>> = encoded_transactions
             .par_iter()
+            .zip(leaf_hashes.par_iter_mut())
             .enumerate()
-            .map_init(TxDecodeScratch::take, |scratch, (index, encoded_tx)| {
-                let raw = encoded_tx.0.as_ref();
-                let decoded_tx = DecodedTransactionRlp::decode_canonical_seeded(raw, crypto)?;
-                let leaf_hash = hash_decoded_transaction_leaf(
-                    index,
-                    raw,
-                    decoded_tx.tx(),
-                    &trie,
-                    &mut scratch.leaf_buf,
-                    crypto,
-                );
-                Ok((decoded_tx, leaf_hash))
-            })
-            .collect()
+            .map_init(
+                TxDecodeScratch::take,
+                |scratch, (index, (encoded_tx, leaf_slot))| {
+                    let raw = encoded_tx.0.as_ref();
+                    let decoded_tx =
+                        match DecodedTransactionRlp::decode_canonical_seeded(raw, crypto) {
+                            Ok(tx) => tx,
+                            Err(err) => {
+                                has_err.store(true, Ordering::Relaxed);
+                                return Err(err);
+                            }
+                        };
+                    *leaf_slot = hash_decoded_transaction_leaf(
+                        index,
+                        raw,
+                        decoded_tx.tx(),
+                        &trie,
+                        &mut scratch.leaf_buf,
+                        crypto,
+                    );
+                    Ok(decoded_tx)
+                },
+            )
+            .collect();
+        let tx_root = (!has_err.load(Ordering::Relaxed)).then(|| trie.root(&leaf_hashes, crypto));
+        (decoded, tx_root)
     };
-    let (decoded, withdrawals_root) = if let Some(w) = withdrawals.filter(|w| !w.is_empty()) {
-        let (decoded, root) = pool.join(decode_par, || compute_withdrawals_root(w, crypto));
-        (decoded, Some(root))
-    } else {
-        let decoded = pool.install(decode_par);
-        let root = withdrawals.map(|w| compute_withdrawals_root(w, crypto));
-        (decoded, root)
-    };
+    let ((decoded, transactions_root), withdrawals_root) =
+        if let Some(w) = withdrawals.filter(|w| !w.is_empty()) {
+            let (decoded_res, root) = pool.join(decode_par, || compute_withdrawals_root(w, crypto));
+            (decoded_res, Some(root))
+        } else {
+            let decoded_res = pool.install(decode_par);
+            let root = withdrawals.map(|w| compute_withdrawals_root(w, crypto));
+            (decoded_res, root)
+        };
     let mut transactions = VerifiedTxRlpVec::with_capacity(decoded.len());
-    let mut leaf_hashes = Vec::with_capacity(decoded.len());
     for decoded_tx in decoded {
-        let (decoded_tx, leaf_hash) = decoded_tx?;
-        transactions.push(decoded_tx);
-        leaf_hashes.push(leaf_hash);
+        transactions.push(decoded_tx?);
     }
     Ok((
         transactions,
-        trie.root(&leaf_hashes, crypto),
+        transactions_root.unwrap_or_else(|| trie.root(&[], crypto)),
         withdrawals_root,
     ))
 }
@@ -614,59 +630,72 @@ pub(crate) fn decode_hex_transactions_and_withdrawals_root(
     };
 
     let trie = OrderedTrie::new(hex_transactions.len());
-    let decode_par = || -> Vec<Result<(DecodedTransactionRlp, NodeHash), TxDecodeError>> {
-        hex_transactions
+    let has_bad_hex = AtomicBool::new(false);
+    let has_err = AtomicBool::new(false);
+    let decode_par = || -> (Vec<Result<DecodedTransactionRlp, TxDecodeError>>, Option<H256>) {
+        let mut leaf_hashes = vec![NodeHash::default(); hex_transactions.len()];
+        let decoded: Vec<Result<DecodedTransactionRlp, TxDecodeError>> = hex_transactions
             .par_iter()
+            .zip(leaf_hashes.par_iter_mut())
             .enumerate()
-            .map_init(TxDecodeScratch::take, |scratch, (index, tx_hex)| {
-                serde_utils::decode_hex_into(tx_hex.as_ref(), &mut scratch.hex_buf)
-                    .map_err(|_| TxDecodeError::BadHex)?;
-                let decoded_tx = DecodedTransactionRlp::decode_canonical_seeded(
-                    scratch.hex_buf.as_slice(),
-                    crypto,
-                )
-                .map_err(TxDecodeError::BadRlp)?;
-                let leaf_hash = hash_decoded_transaction_leaf(
-                    index,
-                    scratch.hex_buf.as_slice(),
-                    decoded_tx.tx(),
-                    &trie,
-                    &mut scratch.leaf_buf,
-                    crypto,
-                );
-                Ok((decoded_tx, leaf_hash))
-            })
-            .collect()
+            .map_init(
+                TxDecodeScratch::take,
+                |scratch, (index, (tx_hex, leaf_slot))| {
+                    if serde_utils::decode_hex_into(tx_hex.as_ref(), &mut scratch.hex_buf).is_err()
+                    {
+                        has_bad_hex.store(true, Ordering::Relaxed);
+                        has_err.store(true, Ordering::Relaxed);
+                        return Err(TxDecodeError::BadHex);
+                    }
+                    let decoded_tx = match DecodedTransactionRlp::decode_canonical_seeded(
+                        scratch.hex_buf.as_slice(),
+                        crypto,
+                    ) {
+                        Ok(tx) => tx,
+                        Err(err) => {
+                            has_err.store(true, Ordering::Relaxed);
+                            return Err(TxDecodeError::BadRlp(err));
+                        }
+                    };
+                    *leaf_slot = hash_decoded_transaction_leaf(
+                        index,
+                        scratch.hex_buf.as_slice(),
+                        decoded_tx.tx(),
+                        &trie,
+                        &mut scratch.leaf_buf,
+                        crypto,
+                    );
+                    Ok(decoded_tx)
+                },
+            )
+            .collect();
+        let tx_root = (!has_err.load(Ordering::Relaxed)).then(|| trie.root(&leaf_hashes, crypto));
+        (decoded, tx_root)
     };
 
-    let (decoded, withdrawals_root) = if let Some(w) = withdrawals.filter(|w| !w.is_empty()) {
-        let (decoded, root) = pool.join(decode_par, || compute_withdrawals_root(w, crypto));
-        (decoded, Some(root))
-    } else {
-        let decoded = pool.install(decode_par);
-        let root = withdrawals.map(|w| compute_withdrawals_root(w, crypto));
-        (decoded, root)
-    };
+    let ((decoded, transactions_root), withdrawals_root) =
+        if let Some(w) = withdrawals.filter(|w| !w.is_empty()) {
+            let (decoded_res, root) = pool.join(decode_par, || compute_withdrawals_root(w, crypto));
+            (decoded_res, Some(root))
+        } else {
+            let decoded_res = pool.install(decode_par);
+            let root = withdrawals.map(|w| compute_withdrawals_root(w, crypto));
+            (decoded_res, root)
+        };
 
     // Preserve exact error precedence: any BadHex across the entire payload fails with
     // -32602 (WrongParam("payload")) before any BadRlp reports PayloadStatus::INVALID.
-    if decoded
-        .iter()
-        .any(|res| matches!(res, Err(TxDecodeError::BadHex)))
-    {
+    if has_bad_hex.load(Ordering::Relaxed) {
         return Err(TxDecodeError::BadHex);
     }
 
     let mut transactions = VerifiedTxRlpVec::with_capacity(decoded.len());
-    let mut leaf_hashes = Vec::with_capacity(decoded.len());
     for decoded_tx in decoded {
-        let (decoded_tx, leaf_hash) = decoded_tx?;
-        transactions.push(decoded_tx);
-        leaf_hashes.push(leaf_hash);
+        transactions.push(decoded_tx?);
     }
     Ok((
         transactions,
-        trie.root(&leaf_hashes, crypto),
+        transactions_root.unwrap_or_else(|| trie.root(&[], crypto)),
         withdrawals_root,
     ))
 }

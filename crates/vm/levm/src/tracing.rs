@@ -237,10 +237,17 @@ impl LevmCallTracer {
 
     /// Registers log when opcode log is executed.
     /// Note: Logs of callframes that reverted will be removed at end of execution.
+    #[inline(always)]
     pub fn log(&mut self, log: &Log) -> Result<(), InternalError> {
         if !self.active || !self.with_log {
             return Ok(());
         }
+        self.log_slow(log)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn log_slow(&mut self, log: &Log) -> Result<(), InternalError> {
         let callframe = self.current_callframe_mut()?;
 
         let log = CallLog {
