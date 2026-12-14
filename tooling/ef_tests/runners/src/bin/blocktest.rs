@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use clap::Parser;
 use ef_tests_blockchain::test_runner::{
-    RunOptions, SKIPPED_TESTS, flat_state_cache_from_env, run_ef_test, skip_reason,
+    RunOptions, SKIPPED_TESTS, StoreMode, flat_state_cache_from_env, run_ef_test, skip_reason,
 };
 use ef_tests_blockchain::types::TestUnit;
 use ef_tests_runners::{
@@ -30,6 +30,13 @@ struct Cli {
     /// ethrex checks the list it builds against the header.
     #[arg(long)]
     bal_withhold: bool,
+
+    /// Which state read paths the store exercises: `flat` (flat tables complete, as
+    /// on a synced node), `flat-partial` (generator stopped part-way), `flat-commit`
+    /// (complete, and every layer committed to disk a block below the head) or
+    /// `trie` (no flat tables).
+    #[arg(long, default_value_t = StoreMode::default())]
+    store_mode: StoreMode,
 }
 
 fn main() -> ExitCode {
@@ -52,6 +59,7 @@ fn main() -> ExitCode {
         precompile_cache: !cli.runner.no_precompile_cache,
         check_exception_names: false,
         flat_state_cache: flat_state_cache_from_env(),
+        store_mode: cli.store_mode,
     };
     let outcome = run_files(&files, cli.runner.workers, |file| {
         run_file(file, &cli.runner, &options, &rt)

@@ -1,4 +1,4 @@
-.PHONY: download-test-vectors clean-vectors test test-levm test-flat-state-cache test-stateless zkevm-vectors zkevm-benchmark-vectors
+.PHONY: download-test-vectors clean-vectors test test-levm test-flat-state-cache test-store-modes test-stateless zkevm-vectors zkevm-benchmark-vectors
 
 VECTORS_ROOT := vectors
 FIXTURES_FILE := ../.fixtures_url
@@ -156,6 +156,16 @@ test-levm: $(VECTORS_TARGETS) ## 🧪 Run blockchain tests with LEVM
 # them without one. See "Flat state cache" in docs/developers/l1/testing/ef-tests.md.
 test-flat-state-cache: $(VECTORS_TARGETS) ## 🧪 Run blockchain tests with LEVM and a tiny flat state cache
 	EF_TESTS_FLAT_STATE_CACHE=tiny cargo test --profile release-fast --test all
+# test-levm runs on complete flat key-value tables (the `flat` store mode, the
+# default). These are the other modes; see "Store modes" in
+# docs/developers/l1/testing/ef-tests.md.
+STORE_MODES := flat-partial flat-commit trie
+
+test-store-modes: $(VECTORS_TARGETS) ## 🧪 Run blockchain tests with LEVM in the other store modes
+	@for mode in $(STORE_MODES); do \
+		echo "== EF_TESTS_STORE_MODE=$$mode"; \
+		EF_TESTS_STORE_MODE=$$mode cargo test --profile release-fast --test all || exit 1; \
+	done
 
 test-stateless: zkevm-vectors
 	cargo test --profile release-fast --features stateless
