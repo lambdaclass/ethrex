@@ -163,7 +163,8 @@ impl Ord for DepthOrderedRequest {
 /// - When a node is downloaded:
 ///    - if it has no missing children, we store it in the db
 ///    - if the node has missing children, we store it in our healing_queue, which is preserved between calls
-pub async fn heal_storage_trie(
+#[allow(clippy::too_many_arguments)]
+pub async fn heal_storage_trie_with_barrier(
     state_root: H256,
     storage_accounts: &AccountStorageRoots,
     peers: &mut PeerHandler,
@@ -171,6 +172,7 @@ pub async fn heal_storage_trie(
     healing_queue: StorageHealingQueue,
     staleness_timestamp: u64,
     global_leafs_healed: &mut u64,
+    cycle_barrier: Option<std::sync::Arc<tokio::sync::RwLock<()>>>,
 ) -> Result<bool, SyncError> {
     METRICS.current_step.set(CurrentStepValue::HealingStorage);
     let download_queue = get_initial_downloads(&store, state_root, storage_accounts);
@@ -263,7 +265,12 @@ pub async fn heal_storage_trie(
             if !db_joinset.is_empty() {
                 db_joinset.join_next().await;
             }
+            let write_guard = match &cycle_barrier {
+                Some(b) => Some(b.clone().read_owned().await),
+                None => None,
+            };
             db_joinset.spawn_blocking(move || {
+                let _guard = write_guard;
                 let mut encoded_to_write = vec![];
                 let mut persisted_leaves: u64 = 0;
                 for (hashed_account, nodes) in to_write {

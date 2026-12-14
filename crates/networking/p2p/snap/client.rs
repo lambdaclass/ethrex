@@ -25,7 +25,11 @@ use crate::{
         telemetry::SNAP_TELEMETRY,
     },
     sync::{
-        AccountStorageRoots, SnapBlockSyncState, block_is_stale, code_collector::CodeHashCollector,
+        AccountStorageRoots, SnapBlockSyncState, block_is_stale,
+        code_collector::CodeHashCollector,
+        storage_ingest::{
+            EarlyFlatStoragePipeline, ParallelFlatAccountWriters, ParallelTrieStorageWriters,
+        },
         update_pivot,
     },
     utils::{dump_accounts_to_file, get_account_state_snapshot_file},
@@ -45,9 +49,10 @@ use indexmap::IndexMap;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::Path,
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime},
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, trace, warn};
 
 // Re-export DumpError from error module
@@ -55,24 +60,40 @@ pub use super::error::DumpError;
 
 /// Verification failure classification for hedged snap responses.
 #[derive(Debug, Clone, Copy)]
-enum VerifyFailure {
+pub(crate) enum VerifyFailure {
     TimeoutOrEmpty,
+    /// Valid wire response with empty payload and no proof on a fresh pivot (penalizes peer).
+    EmptyResponse,
+    /// Valid wire response with empty payload and no proof when `defer_mismatched_roots` is
+    /// active (contract may have disappeared/emptied on the new pivot; do not cool down honest peers).
+    StaleEmptyResponse,
+    /// Proof mismatch against a cached pre-refresh storage root when `defer_mismatched_roots`
+    /// is active (client-side stale root; do not cool down or ban honest peers).
+    StaleRootMismatch,
     InvalidProof,
 }
 
 /// Verified outcome of a snap wire request after optional straggler hedging.
-struct VerifiedHedgeOutcome<T> {
-    peer_id: H256,
-    result: Result<T, VerifyFailure>,
-    verified_bytes: u64,
-    rtt: Duration,
+pub(crate) struct VerifiedHedgeOutcome<T> {
+    pub peer_id: H256,
+    pub result: Result<T, VerifyFailure>,
+    pub verified_bytes: u64,
+    pub rtt: Duration,
 }
 
 /// Classification of a verified/unverified snap worker response for scheduler feedback.
 #[derive(Debug, Clone, Copy)]
-enum WorkerOutcome {
-    Verified { verified_bytes: u64, rtt: Duration },
-    TimeoutOrEmpty { rtt: Duration },
+pub(crate) enum WorkerOutcome {
+    Verified {
+        verified_bytes: u64,
+        rtt: Duration,
+    },
+    TimeoutOrEmpty {
+        rtt: Duration,
+    },
+    /// Client-side stale cached storage root on a refreshed pivot; peer responded cleanly and
+    /// must not be cooled down or banned.
+    StaleRootMismatch,
     InvalidProof,
 }
 
@@ -84,12 +105,13 @@ fn record_immediate_failure(
 ) {
     let now = Instant::now();
     match failure {
-        VerifyFailure::TimeoutOrEmpty => {
+        VerifyFailure::TimeoutOrEmpty | VerifyFailure::EmptyResponse => {
             peers
                 .snap_scheduler
                 .record_timeout_or_empty(peer_id, rtt, now);
             let _ = peers.peer_table.record_failure(peer_id);
         }
+        VerifyFailure::StaleRootMismatch | VerifyFailure::StaleEmptyResponse => {}
         VerifyFailure::InvalidProof => {
             peers.snap_scheduler.record_invalid_proof(peer_id, now);
             let _ = peers.peer_table.record_critical_failure(peer_id);
@@ -103,7 +125,7 @@ fn record_immediate_failure(
 /// `SnapPeerScheduler`). The losing future is only cancelled AFTER the winning response
 /// cryptographically verifies, so a fast malformed response can never sabotage an honest peer.
 #[allow(clippy::too_many_arguments)]
-async fn send_hedged_snap_request<T, F, V>(
+pub(crate) async fn send_hedged_snap_request<T, F, V>(
     peers: &PeerHandler,
     capabilities: &[Capability],
     primary_peer_id: H256,
@@ -332,7 +354,7 @@ where
     }
 }
 
-fn record_worker_feedback(
+pub(crate) fn record_worker_feedback(
     peers: &PeerHandler,
     peer_id: H256,
     outcome: WorkerOutcome,
@@ -355,6 +377,7 @@ fn record_worker_feedback(
                 .record_timeout_or_empty(peer_id, rtt, now);
             peers.peer_table.record_failure(peer_id)?;
         }
+        WorkerOutcome::StaleRootMismatch => {}
         WorkerOutcome::InvalidProof => {
             peers.snap_scheduler.record_invalid_proof(peer_id, now);
             peers.peer_table.record_critical_failure(peer_id)?;
@@ -441,13 +464,13 @@ impl RangeBoundaries {
         end: H256,
         done: bool,
         mut nodes: Vec<TrieNode>,
-    ) -> Vec<TrieNode> {
+    ) -> (Vec<TrieNode>, bool) {
         // Bound the aggregate number of retained edge nodes across contracts.
         // An RLP branch with 16 hash references is about 530 bytes.
         const MAX_EDGES: usize = 128 * 1024;
         if nodes.is_empty() {
-            self.take(index);
-            return nodes;
+            let had_pending = self.take(index).is_some();
+            return (nodes, had_pending);
         }
         if start.is_zero() {
             self.pending.entry(index).or_default();
@@ -455,6 +478,8 @@ impl RangeBoundaries {
         let left = Nibbles::from_bytes(&start.0);
         let right = Nibbles::from_bytes(&end.0);
         let mut pending = self.pending.get_mut(&index);
+        let pending_was_none = pending.is_none();
+        let mut had_edge = false;
         nodes.retain_mut(|(path, bytes)| {
             let lo = path.compare_prefix(&left);
             let hi = path.compare_prefix(&right);
@@ -464,6 +489,7 @@ impl RangeBoundaries {
                 return false;
             }
             if lo.is_eq() || hi.is_eq() {
+                had_edge = true;
                 if let Some(edges) = &mut pending
                     && edges.insert(path.clone(), std::mem::take(bytes)).is_none()
                 {
@@ -474,15 +500,32 @@ impl RangeBoundaries {
             }
             true
         });
-        if self.count > MAX_EDGES {
-            self.take(index);
-        } else if done && let Some(edges) = self.take(index) {
-            nodes.extend(edges);
+        // P0-4 / P2-2: Always publish completed boundaries BEFORE checking eviction so a complete
+        // group never has its root invalidated and discarded! If an incomplete group's edges
+        // are evicted (or were never retained due to earlier eviction / resumed fragment with no
+        // pending edge map), signal `evicted = true` so the caller forces healing and never
+        // certifies `verified_storage_roots`.
+        let mut evicted = false;
+        if done {
+            if let Some(edges) = self.take(index) {
+                nodes.extend(edges);
+            } else if had_edge {
+                evicted = true;
+            }
+        } else {
+            if had_edge && pending_was_none {
+                evicted = true;
+            }
+            if self.count > MAX_EDGES {
+                self.take(index);
+                evicted = true;
+            }
         }
-        nodes
+        (nodes, evicted)
     }
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct StorageBatch {
     updates: ethrex_storage::store::StorageUpdates,
@@ -490,6 +533,7 @@ struct StorageBatch {
     slots: usize,
 }
 
+#[cfg(test)]
 impl StorageBatch {
     async fn push(
         &mut self,
@@ -536,6 +580,7 @@ impl StorageBatch {
     }
 }
 
+#[cfg(test)]
 async fn write_verified_storage(
     store: &Store,
     mut batches: tokio::sync::mpsc::Receiver<StorageBatch>,
@@ -571,6 +616,19 @@ struct StorageTaskResult {
     // which is the worker's advancing pointer (zero on full completion). Needed
     // by the response handler to match the completed interval unambiguously.
     task_start_hash: H256,
+    rep_gen: usize,
+    proof_mismatch: bool,
+    empty_response: bool,
+    empty_interval_verified: bool,
+}
+
+/// Summary metrics returned by one trie-backed storage download round so callers can
+/// enforce bounded no-progress fallback independent of pending account count (P0-2).
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct TrieStorageRoundStats {
+    pub slots_downloaded: u64,
+    pub accounts_completed: u64,
+    pub accounts_deferred: u64,
 }
 
 #[derive(Debug)]
@@ -609,25 +667,56 @@ struct StorageGroup {
     owners: StorageOwners,
 }
 
+struct GroupedStorageAccounts {
+    groups: Vec<StorageGroup>,
+    has_intervals: bool,
+    stale_empty_or_deleted: Vec<H256>,
+    reused_accounts: Vec<H256>,
+}
+
 /// Collect in address order. Only shared roots need sorting. Preserve the
 /// original descending fanout and ascending first-address tie break.
-/// Accounts whose resolved storage root is `EMPTY_TRIE_HASH` (e.g. cleared after
-/// state healing) are returned separately so they are dropped before dispatch —
-/// snap/1 servers omit empty-root accounts, which would shift bulk responses.
+/// Skips accounts that were deleted (`Ok(None)`) or became empty (`EMPTY_TRIE_HASH`),
+/// returning them in `stale_empty_or_deleted` so callers remove them from pending ranges (P1-4),
+/// and already-verified unchanged accounts in `reused_accounts` (P1).
+/// When `revalidate_roots` is `true`, always queries `lookup` so deleted/mutated cached roots
+/// from earlier pivots are pruned/updated immediately post-healing (P1-1).
 fn group_storage_accounts(
     roots: &AccountStorageRoots,
-    mut lookup: impl FnMut(H256) -> Result<H256, SnapError>,
-) -> Result<(Vec<StorageGroup>, bool, Vec<H256>), SnapError> {
+    revalidate_roots: bool,
+    mut lookup: impl FnMut(H256) -> Result<Option<H256>, SnapError>,
+) -> Result<GroupedStorageAccounts, SnapError> {
     let mut has_intervals = false;
-    let mut empty_accounts = Vec::new();
+    let mut stale_empty_or_deleted = Vec::new();
+    let mut reused_accounts = Vec::new();
     let mut groups = IndexMap::<H256, StorageOwners>::new();
     for (&account, (known_root, intervals)) in &roots.accounts_with_storage_root {
-        let root = match known_root {
-            Some(root) => *root,
-            None => lookup(account)?,
+        let root = if revalidate_roots {
+            match lookup(account)? {
+                Some(root) => root,
+                None => {
+                    stale_empty_or_deleted.push(account);
+                    continue;
+                }
+            }
+        } else {
+            match known_root {
+                Some(root) => *root,
+                None => match lookup(account)? {
+                    Some(root) => root,
+                    None => {
+                        stale_empty_or_deleted.push(account);
+                        continue;
+                    }
+                },
+            }
         };
         if root == *EMPTY_TRIE_HASH {
-            empty_accounts.push(account);
+            stale_empty_or_deleted.push(account);
+            continue;
+        }
+        if intervals.is_empty() && roots.is_verified_for_root(account, root) {
+            reused_accounts.push(account);
             continue;
         }
         has_intervals |= !intervals.is_empty();
@@ -649,7 +738,12 @@ fn group_storage_accounts(
     let shared_count = shared.len();
     ordered.extend(shared);
     ordered.rotate_right(shared_count);
-    Ok((ordered, has_intervals, empty_accounts))
+    Ok(GroupedStorageAccounts {
+        groups: ordered,
+        has_intervals,
+        stale_empty_or_deleted,
+        reused_accounts,
+    })
 }
 
 // A pivot change can make another account the first owner of a shared
@@ -734,6 +828,64 @@ pub(crate) async fn download_account_ranges(
     pivot_header: &mut BlockHeader,
     block_sync_state: &mut SnapBlockSyncState,
     diagnostics: &std::sync::Arc<tokio::sync::RwLock<crate::sync::SyncDiagnostics>>,
+    metadata: Option<(&mut AccountStorageRoots, &mut CodeHashCollector)>,
+    history: &mut Option<tokio::sync::oneshot::Receiver<Vec<H256>>>,
+) -> Result<bool, SnapError> {
+    download_account_ranges_inner(
+        peers,
+        range,
+        Some(account_state_snapshots_dir),
+        None,
+        pivot_header,
+        block_sync_state,
+        diagnostics,
+        metadata,
+        history,
+    )
+    .await
+}
+
+/// Download verified account ranges directly into 16-shard [`ParallelFlatAccountWriters`]
+/// (zero RocksDB SST files) while optionally feeding verified storage accounts immediately
+/// into an [`EarlyFlatStoragePipeline`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn download_account_ranges_to_flat_staging(
+    peers: &mut PeerHandler,
+    range: std::ops::RangeInclusive<H256>,
+    flat_writers: &ParallelFlatAccountWriters,
+    early_storage: Option<&EarlyFlatStoragePipeline>,
+    pivot_header: &mut BlockHeader,
+    block_sync_state: &mut SnapBlockSyncState,
+    diagnostics: &std::sync::Arc<tokio::sync::RwLock<crate::sync::SyncDiagnostics>>,
+    metadata: Option<(&mut AccountStorageRoots, &mut CodeHashCollector)>,
+    history: &mut Option<tokio::sync::oneshot::Receiver<Vec<H256>>>,
+) -> Result<bool, SnapError> {
+    download_account_ranges_inner(
+        peers,
+        range,
+        None,
+        Some((flat_writers, early_storage)),
+        pivot_header,
+        block_sync_state,
+        diagnostics,
+        metadata,
+        history,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_account_ranges_inner(
+    peers: &mut PeerHandler,
+    range: std::ops::RangeInclusive<H256>,
+    account_state_snapshots_dir: Option<&Path>,
+    flat_sink: Option<(
+        &ParallelFlatAccountWriters,
+        Option<&EarlyFlatStoragePipeline>,
+    )>,
+    pivot_header: &mut BlockHeader,
+    block_sync_state: &mut SnapBlockSyncState,
+    diagnostics: &std::sync::Arc<tokio::sync::RwLock<crate::sync::SyncDiagnostics>>,
     mut metadata: Option<(&mut AccountStorageRoots, &mut CodeHashCollector)>,
     history: &mut Option<tokio::sync::oneshot::Receiver<Vec<H256>>>,
 ) -> Result<bool, SnapError> {
@@ -773,7 +925,9 @@ pub(crate) async fn download_account_ranges(
 
     let mut downloaded_count = 0_u64;
     let mut chunk = Vec::new();
-    async_fs::ensure_dir_exists(account_state_snapshots_dir).await?;
+    if let Some(dir) = account_state_snapshots_dir {
+        async_fs::ensure_dir_exists(dir).await?;
+    }
 
     // channel to send the tasks to the peers
     struct AccountTaskResult {
@@ -819,7 +973,8 @@ pub(crate) async fn download_account_ranges(
             }
         }
         let done = completed_tasks >= chunk_count;
-        if !chunk.is_empty()
+        if let Some(dir) = account_state_snapshots_dir
+            && !chunk.is_empty()
             && (done || chunk.len() * size_of::<(H256, AccountState)>() >= RANGE_FILE_CHUNK_SIZE)
         {
             // Bound memory when sorting and writing snapshots lags behind the peers.
@@ -828,9 +983,13 @@ pub(crate) async fn download_account_ranges(
             {
                 result??;
             }
-            let path = get_account_state_snapshot_file(account_state_snapshots_dir, chunk_file);
+            let path = get_account_state_snapshot_file(dir, chunk_file);
             let batch = std::mem::take(&mut chunk);
+            let write_guard = crate::sync::snap_cycle_barrier(dir.parent().unwrap_or(dir))
+                .read_owned()
+                .await;
             write_set.spawn_blocking(move || {
+                let _guard = write_guard;
                 let write_start = Instant::now();
                 let res = dump_accounts_to_file(&path, batch);
                 SNAP_TELEMETRY.record_disk_write(write_start.elapsed());
@@ -943,6 +1102,7 @@ pub(crate) async fn download_account_ranges(
                 peer_id
             );
             if let Some((storage, codes)) = &mut metadata {
+                let mut early_batch = Vec::new();
                 for unit in &accounts {
                     if unit.account.code_hash != *EMPTY_KECCAK_HASH {
                         codes.add(unit.account.code_hash);
@@ -951,14 +1111,29 @@ pub(crate) async fn download_account_ranges(
                         storage
                             .accounts_with_storage_root
                             .insert(unit.hash, (Some(unit.account.storage_root), Vec::new()));
+                        if single_pivot && flat_sink.is_some_and(|(_, early)| early.is_some()) {
+                            early_batch.push((unit.hash, unit.account.storage_root));
+                        }
                     }
+                }
+                if !early_batch.is_empty()
+                    && let Some((_, Some(early_pipe))) = flat_sink
+                {
+                    early_pipe.try_enqueue(early_batch);
                 }
                 codes
                     .flush_if_needed()
                     .await
                     .map_err(|err| SnapError::InternalError(err.to_string()))?;
             }
-            chunk.extend(accounts.into_iter().map(|unit| (unit.hash, unit.account)));
+            if let Some((flat_writers, _)) = flat_sink {
+                flat_writers
+                    .push_accounts(accounts.into_iter().map(|unit| (unit.hash, unit.account)))
+                    .await
+                    .map_err(|err| SnapError::InternalError(err.to_string()))?;
+            } else {
+                chunk.extend(accounts.into_iter().map(|unit| (unit.hash, unit.account)));
+            }
         }
 
         if tasks_queue_not_started.is_empty() {
@@ -1241,7 +1416,12 @@ pub async fn request_bytecodes(
                 Err(VerifyFailure::InvalidProof) => {
                     (Vec::new(), indices_to_request, WorkerOutcome::InvalidProof)
                 }
-                Err(VerifyFailure::TimeoutOrEmpty) => (
+                Err(
+                    VerifyFailure::TimeoutOrEmpty
+                    | VerifyFailure::EmptyResponse
+                    | VerifyFailure::StaleEmptyResponse
+                    | VerifyFailure::StaleRootMismatch,
+                ) => (
                     Vec::new(),
                     indices_to_request,
                     WorkerOutcome::TimeoutOrEmpty { rtt: verified.rtt },
@@ -1269,6 +1449,208 @@ pub async fn request_bytecodes(
     Ok(Some(all_bytecodes))
 }
 
+/// Best-effort, cancellable bytecode fetcher for speculative background downloads.
+///
+/// Unlike `request_bytecodes`, this bounds empty/failed retries per chunk (`max_failures_per_chunk`)
+/// and exits immediately on `cancel`, so obsolete or abandoned-fork contract hashes can NEVER
+/// stall final pivot activation. Returns all cryptographically verified `(code_hash, bytecode)`
+/// pairs downloaded before completion or cancellation.
+pub(crate) async fn request_bytecodes_speculative(
+    peers: &mut PeerHandler,
+    all_bytecode_hashes: &[H256],
+    max_failures_per_chunk: u8,
+    cancel: &CancellationToken,
+) -> Result<Vec<(H256, Bytes)>, SnapError> {
+    if all_bytecode_hashes.is_empty() || cancel.is_cancelled() {
+        return Ok(Vec::new());
+    }
+
+    struct SpecTaskResult {
+        start_index: usize,
+        bytecodes: Vec<Bytes>,
+        peer_id: H256,
+        outcome: WorkerOutcome,
+        remaining_start: usize,
+        remaining_end: usize,
+        failures: u8,
+    }
+
+    // P1-10: Partition wire requests to 100 hashes (matching `request_bytecodes`), NOT the
+    // 50,000-hash disk batch size, with bounded concurrency and tracked worker JoinSet so
+    // cancellation immediately drops in-flight peer permits (P2-4).
+    const SPECULATIVE_WIRE_BATCH_SIZE: usize = 100;
+    const MAX_SPEC_INFLIGHT: usize = 32;
+
+    let mut tasks_queue_not_started: VecDeque<(usize, usize, u8)> = VecDeque::new();
+    let mut start = 0;
+    while start < all_bytecode_hashes.len() {
+        let end = (start + SPECULATIVE_WIRE_BATCH_SIZE).min(all_bytecode_hashes.len());
+        tasks_queue_not_started.push_back((start, end, 0));
+        start = end;
+    }
+
+    let mut verified: Vec<(H256, Bytes)> = Vec::with_capacity(all_bytecode_hashes.len());
+    let (task_sender, mut task_receiver) = tokio::sync::mpsc::channel::<SpecTaskResult>(64);
+    let mut workers: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    let mut inflight = 0usize;
+    let mut peers_busy = false;
+    let mut downloaded_count = 0u64;
+
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        if tasks_queue_not_started.is_empty() && inflight == 0 {
+            break;
+        }
+
+        let wait_resp = tasks_queue_not_started.is_empty() || inflight >= MAX_SPEC_INFLIGHT;
+        let maybe_res = if wait_resp {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                res = task_receiver.recv() => res,
+            }
+        } else if peers_busy {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                res = tokio::time::timeout(Duration::from_millis(10), task_receiver.recv()) => {
+                    res.ok().flatten()
+                }
+            }
+        } else {
+            task_receiver.try_recv().ok()
+        };
+
+        let _ = workers.try_join_next();
+
+        if let Some(SpecTaskResult {
+            start_index,
+            bytecodes,
+            peer_id,
+            outcome,
+            remaining_start,
+            remaining_end,
+            failures,
+        }) = maybe_res
+        {
+            inflight = inflight.saturating_sub(1);
+            record_worker_feedback(peers, peer_id, outcome)?;
+            if bytecodes.is_empty() {
+                let next_failures = failures.saturating_add(1);
+                if remaining_start < remaining_end && next_failures < max_failures_per_chunk {
+                    tasks_queue_not_started.push_back((
+                        remaining_start,
+                        remaining_end,
+                        next_failures,
+                    ));
+                } else if remaining_start < remaining_end {
+                    debug!(
+                        remaining = remaining_end - remaining_start,
+                        failures = next_failures,
+                        "Dropping speculative bytecode chunk after bounded retries"
+                    );
+                }
+            } else {
+                downloaded_count += bytecodes.len() as u64;
+                for (i, bytecode) in bytecodes.into_iter().enumerate() {
+                    verified.push((all_bytecode_hashes[start_index + i], bytecode));
+                }
+                if remaining_start < remaining_end {
+                    tasks_queue_not_started.push_back((remaining_start, remaining_end, 0));
+                }
+            }
+        }
+
+        if cancel.is_cancelled()
+            || tasks_queue_not_started.is_empty()
+            || inflight >= MAX_SPEC_INFLIGHT
+        {
+            continue;
+        }
+
+        let Some((peer_id, mut connection, permit, tuning, sched_guard)) = peers
+            .select_snap_peer(&SUPPORTED_SNAP_CAPABILITIES)
+            .await
+            .inspect_err(|err| warn!(%err, "Error requesting a peer for speculative bytecodes"))
+            .unwrap_or(None)
+        else {
+            peers_busy = true;
+            continue;
+        };
+        peers_busy = false;
+
+        let Some((chunk_start, chunk_end, failures)) = tasks_queue_not_started.pop_front() else {
+            continue;
+        };
+
+        let tx = task_sender.clone();
+        let hashes_to_request = all_bytecode_hashes[chunk_start..chunk_end].to_vec();
+        inflight += 1;
+        workers.spawn(async move {
+            let req_start = Instant::now();
+            let request = RLPxMessage::GetByteCodes(GetByteCodes {
+                id: rand::random(),
+                hashes: hashes_to_request.clone(),
+                bytes: tuning.response_bytes,
+            });
+            let response = connection.outgoing_request(request, tuning.timeout).await;
+            drop(permit);
+            drop(sched_guard);
+            let rtt = req_start.elapsed();
+
+            let (bytecodes, remaining_start, outcome) = match response {
+                Ok(RLPxMessage::ByteCodes(ByteCodes { id: _, codes })) if !codes.is_empty() => {
+                    let verify_start = Instant::now();
+                    let wire_bytes = codes.length() as u64;
+                    let validated_codes: Vec<Bytes> = codes
+                        .into_iter()
+                        .zip(hashes_to_request)
+                        .take_while(|(b, hash)| ethrex_common::utils::keccak(b) == *hash)
+                        .map(|(b, _hash)| b)
+                        .collect();
+                    SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
+                    let new_remaining_start = chunk_start + validated_codes.len();
+                    let outcome = if validated_codes.is_empty() {
+                        WorkerOutcome::TimeoutOrEmpty { rtt }
+                    } else {
+                        WorkerOutcome::Verified {
+                            verified_bytes: wire_bytes,
+                            rtt,
+                        }
+                    };
+                    (validated_codes, new_remaining_start, outcome)
+                }
+                _ => (
+                    Vec::new(),
+                    chunk_start,
+                    WorkerOutcome::TimeoutOrEmpty { rtt },
+                ),
+            };
+
+            let _ = tx
+                .send(SpecTaskResult {
+                    start_index: chunk_start,
+                    bytecodes,
+                    peer_id,
+                    outcome,
+                    remaining_start,
+                    remaining_end: chunk_end,
+                    failures,
+                })
+                .await;
+        });
+    }
+
+    // P2-4: Abort any remaining in-flight workers on cancellation so peer permits release immediately.
+    workers.abort_all();
+    while workers.join_next().await.is_some() {}
+
+    METRICS
+        .downloaded_bytecodes
+        .fetch_add(downloaded_count, Ordering::Relaxed);
+    Ok(verified)
+}
+
 /// Download one pivot's storage ranges. This entry point preserves the
 /// snapshot index for callers using the file-based API.
 pub async fn request_storage_ranges(
@@ -1288,44 +1670,100 @@ pub(crate) async fn stream_storage_ranges(
     account_storage_roots: &mut AccountStorageRoots,
     pivot_header: &BlockHeader,
     store: &Store,
-) -> Result<(), SnapError> {
-    // Drain the bounded writer before changing pivot or starting healing.
-    let (writer, batches) = tokio::sync::mpsc::channel(1);
-    let (download, written) = tokio::join!(
-        download_storage_ranges(peers, account_storage_roots, pivot_header, store, writer),
-        write_verified_storage(store, batches),
-    );
-    written?;
-    download
+) -> Result<TrieStorageRoundStats, SnapError> {
+    stream_storage_ranges_with_options(
+        peers,
+        account_storage_roots,
+        pivot_header,
+        store,
+        false,
+        true,
+        None,
+        None,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stream_storage_ranges_with_options(
+    peers: &mut PeerHandler,
+    account_storage_roots: &mut AccountStorageRoots,
+    pivot_header: &BlockHeader,
+    store: &Store,
+    defer_mismatched_roots: bool,
+    revalidate_roots: bool,
+    stop_when: Option<&AtomicBool>,
+    cycle_barrier: Option<std::sync::Arc<tokio::sync::RwLock<()>>>,
+) -> Result<TrieStorageRoundStats, SnapError> {
+    // P0 #3: 16 account-hash-partitioned parallel storage writers (bounded queue depth 32/shard),
+    // strictly preserving per-account FIFO write ordering so deferred boundary parents always
+    // follow invalidations for that account.
+    let mut writers =
+        ParallelTrieStorageWriters::spawn_with_barrier(store.clone(), cycle_barrier).await;
+    let download_res = download_storage_ranges(
+        peers,
+        account_storage_roots,
+        pivot_header,
+        store,
+        &mut writers,
+        defer_mismatched_roots,
+        revalidate_roots,
+        stop_when,
+    )
+    .await;
+    let finish_res = writers.finish().await;
+    let stats = download_res?;
+    let _disk_write_ms = finish_res?;
+    Ok(stats)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn download_storage_ranges(
     peers: &mut PeerHandler,
     account_storage_roots: &mut AccountStorageRoots,
     pivot_header: &BlockHeader,
     store: &Store,
-    writer: tokio::sync::mpsc::Sender<StorageBatch>,
-) -> Result<(), SnapError> {
+    writers: &mut ParallelTrieStorageWriters,
+    defer_mismatched_roots: bool,
+    revalidate_roots: bool,
+    stop_when: Option<&AtomicBool>,
+) -> Result<TrieStorageRoundStats, SnapError> {
     METRICS
         .current_step
         .set(CurrentStepValue::RequestingStorageRanges);
     debug!("Starting request_storage_ranges function");
-    let (groups, has_intervals, empty_accounts) =
-        group_storage_accounts(account_storage_roots, |account| {
-            store
-                .get_account_state_by_root_and_acc_hash(pivot_header.state_root, account)?
-                .map(|state| state.storage_root)
-                .ok_or_else(|| {
-                    SnapError::InternalError(
-                        "Could not find account that should have been downloaded or healed"
-                            .to_string(),
-                    )
-                })
-        })?;
-    for account in empty_accounts {
+    // P1-1 / P1-4: Missing (deleted) or empty-storage accounts in the healed trie are removed
+    // cleanly from pending ranges instead of lingering with obsolete cached roots or failing;
+    // already-verified accounts whose authoritative root is unchanged are reused directly.
+    let GroupedStorageAccounts {
+        groups,
+        has_intervals,
+        stale_empty_or_deleted,
+        reused_accounts,
+    } = group_storage_accounts(account_storage_roots, revalidate_roots, |account| {
+        Ok(store
+            .get_account_state_by_root_and_acc_hash(pivot_header.state_root, account)?
+            .map(|state| state.storage_root))
+    })?;
+    for account in &reused_accounts {
         account_storage_roots
             .accounts_with_storage_root
-            .remove(&account);
+            .remove(account);
+        account_storage_roots.record_reused_storage();
+    }
+    for acct in stale_empty_or_deleted {
+        account_storage_roots
+            .accounts_with_storage_root
+            .remove(&acct);
+        account_storage_roots.verified_storage_roots.remove(&acct);
+        // P0-1: Keep `acct` tracked in `healed_accounts` instead of dropping it: if a later pivot
+        // restores the identical account leaf from disk, state healing skips re-visiting existing
+        // leaves, so keeping `acct` here guarantees storage healing still verifies it if
+        // resurrected (and safely skips it in O(1) when still absent or empty).
+        account_storage_roots.healed_accounts.insert(acct);
+    }
+    if groups.is_empty() {
+        return Ok(TrieStorageRoundStats::default());
     }
     // Group contiguous bulk runs up to MAX_ADAPTIVE_STORAGE_BATCH; at dispatch time each
     // bulk task is sliced to the selected peer's adaptive `storage_batch_size` so fast
@@ -1396,13 +1834,22 @@ async fn download_storage_ranges(
     let mut task_count = tasks_queue_not_started.len();
     let mut completed_tasks = 0;
     let mut completed = vec![false; groups.len()];
+    let mut deferred_stale = vec![false; groups.len()];
+    let mut rep_offsets = vec![0usize; groups.len()];
+    let mut mismatch_counts: HashMap<usize, u8> = HashMap::new();
+    let mut bulk_empty_failures: HashMap<(usize, usize), u8> = HashMap::new();
+    let mut single_empty_failures: HashMap<usize, u8> = HashMap::new();
+    let mut consecutive_stale_responses: u32 = 0;
+    const MAX_CONSECUTIVE_STALE_RESPONSES: u32 = 64;
+    let mut round_stats = TrieStorageRoundStats::default();
     let mut boundaries = RangeBoundaries::default();
     let mut peers_busy = false;
-    let mut verified = StorageBatch::default();
     let mut window = tokio::time::Instant::now();
     let mut telemetry_window_start = SNAP_TELEMETRY.snapshot();
     let mut serving_peers = std::collections::HashSet::new();
     let mut failed_batches = 0u64;
+    let mut last_slot_progress = tokio::time::Instant::now();
+    let mut last_stall_warn = tokio::time::Instant::now();
     debug!("Starting request_storage_ranges loop");
     loop {
         if completed_tasks >= task_count {
@@ -1419,6 +1866,7 @@ async fn download_storage_ranges(
             let report = telemetry_now.report_since(&telemetry_window_start, elapsed);
             let sched = peers.snap_scheduler.summary(Instant::now());
             tracing::info!(
+                pivot = pivot_header.number,
                 ?snap_peers,
                 serving_peers = serving_peers.len(),
                 proven_peers = sched.proven_peers,
@@ -1440,27 +1888,44 @@ async fn download_storage_ranges(
                 hedges_won = report.hedges_won,
                 outstanding,
                 waiting_tasks = tasks_queue_not_started.len(),
+                writer_queue_depth = writers.queue_depth(),
+                reused_accounts = reused_accounts.len(),
                 "Snap storage download over the last interval"
             );
             serving_peers.clear();
             telemetry_window_start = telemetry_now;
             window = tokio::time::Instant::now();
             failed_batches = 0;
+            if last_slot_progress.elapsed() >= Duration::from_secs(10)
+                && last_stall_warn.elapsed() >= Duration::from_secs(10)
+            {
+                warn!(
+                    stall_secs = last_slot_progress.elapsed().as_secs(),
+                    pivot = pivot_header.number,
+                    active_workers = outstanding,
+                    queued_tasks = tasks_queue_not_started.len(),
+                    writer_queue_depth = writers.queue_depth(),
+                    "Snap trie storage download stall detected (>10s without new slots)"
+                );
+                last_stall_warn = tokio::time::Instant::now();
+            }
         }
-        let waiting_on_peers = tasks_queue_not_started.is_empty()
-            || outstanding >= MAX_STORAGE_RESPONSES
-            || peers_busy;
+        // Cap wait at 1s so `block_is_stale(pivot_header)` triggers promptly even if peers stall.
+        let wait_resp = tasks_queue_not_started.is_empty() || outstanding >= MAX_STORAGE_RESPONSES;
+        let waiting_on_peers = wait_resp || peers_busy;
         let wait_start = waiting_on_peers.then(Instant::now);
-        let next = next_response(
-            &mut task_receiver,
-            tasks_queue_not_started.is_empty() || outstanding >= MAX_STORAGE_RESPONSES,
-            peers_busy,
-        )
-        .await;
+        let maybe_result = if wait_resp {
+            tokio::time::timeout(Duration::from_secs(1), task_receiver.recv())
+                .await
+                .ok()
+                .flatten()
+        } else {
+            next_response(&mut task_receiver, false, peers_busy).await
+        };
         if let Some(started) = wait_start {
             SNAP_TELEMETRY.record_wait_peer(started.elapsed());
         }
-        if let Some(result) = next {
+        if let Some(result) = maybe_result {
             let StorageTaskResult {
                 start_index,
                 account_storages,
@@ -1470,9 +1935,209 @@ async fn download_storage_ranges(
                 remaining_end,
                 remaining_hash_range: (hash_start, hash_end),
                 task_start_hash,
+                rep_gen,
+                proof_mismatch,
+                empty_response,
+                empty_interval_verified,
             } = result;
             outstanding -= 1;
             completed_tasks += 1;
+
+            if (hash_end.is_some() && deferred_stale[start_index])
+                || (remaining_start + 1 == remaining_end && deferred_stale[remaining_start])
+            {
+                // Late reply for a group (or completed/failed sibling interval) already deferred to healing.
+                continue;
+            }
+
+            if empty_interval_verified {
+                consecutive_stale_responses = 0;
+                record_worker_feedback(peers, peer_id, outcome)?;
+                serving_peers.insert(peer_id);
+                if let Some(hash_end) = hash_end {
+                    clear_completed_interval(
+                        account_storage_roots,
+                        groups[start_index].owners.accounts(),
+                        &mut completed[start_index],
+                        (task_start_hash, hash_end),
+                    )?;
+                }
+                continue;
+            }
+
+            if proof_mismatch && defer_mismatched_roots && remaining_start < remaining_end {
+                record_worker_feedback(peers, peer_id, outcome)?;
+                failed_batches += 1;
+                if remaining_start + 1 < remaining_end || rep_gen == rep_offsets[remaining_start] {
+                    consecutive_stale_responses = consecutive_stale_responses.saturating_add(1);
+                }
+                if consecutive_stale_responses >= MAX_CONSECUTIVE_STALE_RESPONSES {
+                    for (idx, group) in groups.iter().enumerate() {
+                        if !completed[idx] && !deferred_stale[idx] {
+                            deferred_stale[idx] = true;
+                            for &acct in group.owners.accounts() {
+                                account_storage_roots.healed_accounts.insert(acct);
+                                account_storage_roots
+                                    .accounts_with_storage_root
+                                    .remove(&acct);
+                            }
+                            round_stats.accounts_deferred += group.owners.accounts().len() as u64;
+                        }
+                    }
+                    break;
+                }
+                if remaining_start + 1 < remaining_end && hash_end.is_none() {
+                    // P1-7: Bisect failed bulk task so one changed contract cannot block 299 unchanged ones.
+                    let mid = remaining_start + (remaining_end - remaining_start) / 2;
+                    tasks_queue_not_started.push_back(StorageTask {
+                        start_index: remaining_start,
+                        end_index: mid,
+                        start_hash: H256::zero(),
+                        end_hash: None,
+                    });
+                    tasks_queue_not_started.push_back(StorageTask {
+                        start_index: mid,
+                        end_index: remaining_end,
+                        start_hash: H256::zero(),
+                        end_hash: None,
+                    });
+                    task_count += 2;
+                    continue;
+                }
+                if remaining_start + 1 == remaining_end && rep_gen == rep_offsets[remaining_start] {
+                    let owners = groups[remaining_start].owners.accounts();
+                    let max_reps = owners.len().min(3);
+                    if rep_offsets[remaining_start] + 1 < max_reps {
+                        // Rotate to another shared-root representative before deferring (P2-5).
+                        rep_offsets[remaining_start] += 1;
+                        mismatch_counts.remove(&remaining_start);
+                        tasks_queue_not_started.push_back(StorageTask {
+                            start_index: remaining_start,
+                            end_index: remaining_end,
+                            start_hash: hash_start,
+                            end_hash: hash_end,
+                        });
+                        task_count += 1;
+                        continue;
+                    }
+                    let count = mismatch_counts
+                        .entry(remaining_start)
+                        .and_modify(|c| *c = c.saturating_add(1))
+                        .or_insert(1);
+                    if *count >= 2 {
+                        deferred_stale[remaining_start] = true;
+                        // Atomically transfer ownership from range-download to healing (P2-6 lazy skip).
+                        for &acct in owners {
+                            account_storage_roots.healed_accounts.insert(acct);
+                            account_storage_roots
+                                .accounts_with_storage_root
+                                .remove(&acct);
+                        }
+                        round_stats.accounts_deferred += owners.len() as u64;
+                        continue;
+                    }
+                }
+                tasks_queue_not_started.push_back(StorageTask {
+                    start_index: remaining_start,
+                    end_index: remaining_end,
+                    start_hash: hash_start,
+                    end_hash: hash_end,
+                });
+                task_count += 1;
+                continue;
+            }
+
+            // P0-2: Handle empty/failed responses cleanly (bisect bulk failures; bound single-group
+            // empty failures and mass-stale cohorts when deferring mismatched roots).
+            if account_storages.is_empty() && remaining_start < remaining_end {
+                record_worker_feedback(peers, peer_id, outcome)?;
+                failed_batches += 1;
+                if empty_response && defer_mismatched_roots {
+                    if remaining_start + 1 < remaining_end
+                        || rep_gen == rep_offsets[remaining_start]
+                    {
+                        consecutive_stale_responses = consecutive_stale_responses.saturating_add(1);
+                    }
+                    if consecutive_stale_responses >= MAX_CONSECUTIVE_STALE_RESPONSES {
+                        for (idx, group) in groups.iter().enumerate() {
+                            if !completed[idx] && !deferred_stale[idx] {
+                                deferred_stale[idx] = true;
+                                for &acct in group.owners.accounts() {
+                                    account_storage_roots.healed_accounts.insert(acct);
+                                    account_storage_roots
+                                        .accounts_with_storage_root
+                                        .remove(&acct);
+                                }
+                                round_stats.accounts_deferred +=
+                                    group.owners.accounts().len() as u64;
+                            }
+                        }
+                        break;
+                    }
+                }
+                if remaining_start + 1 < remaining_end && hash_end.is_none() {
+                    let threshold = if empty_response && defer_mismatched_roots {
+                        1
+                    } else {
+                        2
+                    };
+                    let count = bulk_empty_failures
+                        .entry((remaining_start, remaining_end))
+                        .and_modify(|c| *c = c.saturating_add(1))
+                        .or_insert(1);
+                    if *count >= threshold {
+                        let mid = remaining_start + (remaining_end - remaining_start) / 2;
+                        tasks_queue_not_started.push_back(StorageTask {
+                            start_index: remaining_start,
+                            end_index: mid,
+                            start_hash: H256::zero(),
+                            end_hash: None,
+                        });
+                        tasks_queue_not_started.push_back(StorageTask {
+                            start_index: mid,
+                            end_index: remaining_end,
+                            start_hash: H256::zero(),
+                            end_hash: None,
+                        });
+                        task_count += 2;
+                        continue;
+                    }
+                } else if defer_mismatched_roots
+                    && remaining_start + 1 == remaining_end
+                    && rep_gen == rep_offsets[remaining_start]
+                {
+                    let owners = groups[remaining_start].owners.accounts();
+                    let max_reps = owners.len().min(3);
+                    if rep_offsets[remaining_start] + 1 < max_reps {
+                        rep_offsets[remaining_start] += 1;
+                        single_empty_failures.remove(&remaining_start);
+                    } else {
+                        let count = single_empty_failures
+                            .entry(remaining_start)
+                            .and_modify(|c| *c = c.saturating_add(1))
+                            .or_insert(1);
+                        if *count >= 2 {
+                            deferred_stale[remaining_start] = true;
+                            for &acct in owners {
+                                account_storage_roots.healed_accounts.insert(acct);
+                                account_storage_roots
+                                    .accounts_with_storage_root
+                                    .remove(&acct);
+                            }
+                            round_stats.accounts_deferred += owners.len() as u64;
+                            continue;
+                        }
+                    }
+                }
+                tasks_queue_not_started.push_back(StorageTask {
+                    start_index: remaining_start,
+                    end_index: remaining_end,
+                    start_hash: hash_start,
+                    end_hash: hash_end,
+                });
+                task_count += 1;
+                continue;
+            }
 
             // A bulk response covers whole groups up to its first partial
             // result. Interval responses complete only after the last sibling.
@@ -1591,7 +2256,10 @@ async fn download_storage_ranges(
                         .entry(first_acc_hash)
                         .or_default();
                     if intervals.is_empty() {
-                        *served_root = None;
+                        // P1-6: Keep the authenticated root associated with these split
+                        // intervals so a decoupled round on a refreshed pivot never queries
+                        // an unbuilt account trie in `store`.
+                        *served_root = Some(groups[remaining_start].root);
                         // Bounds are inclusive. Adjacent workers must never
                         // own the same slot, even across a pivot rotation.
                         for i in 0..chunk_count {
@@ -1656,6 +2324,11 @@ async fn download_storage_ranges(
                 let owners = groups[start_index + i].owners.accounts().len();
                 SNAP_TELEMETRY.record_storage_batch_verified(storage.len(), owners, 0);
             }
+            if n_slots > 0 {
+                consecutive_stale_responses = 0;
+                round_stats.slots_downloaded += n_slots as u64;
+                last_slot_progress = tokio::time::Instant::now();
+            }
 
             METRICS.storage_leaves_downloaded.inc_by(n_slots as u64);
 
@@ -1679,21 +2352,34 @@ async fn download_storage_ranges(
                             .extend(accounts.iter().copied());
                     }
                     let done = completed[index];
-                    boundaries.stage(
+                    let (staged_nodes, evicted) = boundaries.stage(
                         index,
                         task_start_hash,
                         last.min(hash_end.unwrap_or(HASH_MAX)),
                         done,
                         storage.nodes,
-                    )
+                    );
+                    if evicted {
+                        // P0-4: Evicted boundary nodes mean this contract's storage trie
+                        // is incomplete; force storage healing and prevent root certification!
+                        account_storage_roots
+                            .healed_accounts
+                            .extend(accounts.iter().copied());
+                    }
+                    staged_nodes
                 } else {
                     storage.nodes
                 };
                 let persisted_slots = if nodes.is_empty() { 0 } else { storage.slots };
-                verified
-                    .push(&writer, accounts, nodes, persisted_slots)
-                    .await?;
+                writers.push(accounts, nodes, persisted_slots).await?;
             }
+        }
+
+        if stop_when.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            debug!(
+                "Account trie build completed during decoupled storage round; handing off to state healing"
+            );
+            break;
         }
 
         if block_is_stale(pivot_header) {
@@ -1701,7 +2387,7 @@ async fn download_storage_ranges(
             break;
         }
 
-        if tasks_queue_not_started.is_empty() {
+        if tasks_queue_not_started.is_empty() || outstanding >= MAX_STORAGE_RESPONSES {
             continue;
         }
         let Some((peer_id, connection, permit, tuning, sched_guard)) = peers
@@ -1721,6 +2407,11 @@ async fn download_storage_ranges(
         let Some(mut task) = tasks_queue_not_started.pop_front() else {
             continue;
         };
+        // P2-6: Lazy O(1) skip of queued tasks for already-deferred groups.
+        if task.start_index + 1 == task.end_index && deferred_stale[task.start_index] {
+            completed_tasks += 1;
+            continue;
+        }
 
         // Slice bulk storage tasks to this peer's adaptive batch size so fast peers
         // pull larger batches while slow peers stay compact.
@@ -1741,11 +2432,21 @@ async fn download_storage_ranges(
 
         let tx = task_sender.clone();
         let worker_peers = peers.clone();
+        let rep_gen = if task.start_index + 1 == task.end_index {
+            rep_offsets[task.start_index]
+        } else {
+            0
+        };
 
         let (chunk_account_hashes, chunk_storage_roots): (Vec<_>, Vec<_>) = groups
             [task.start_index..task.end_index]
             .iter()
-            .map(|group| (group.owners.accounts()[0], group.root))
+            .enumerate()
+            .map(|(offset, group)| {
+                let owners = group.owners.accounts();
+                let rep = rep_offsets[task.start_index + offset] % owners.len();
+                (owners[rep], group.root)
+            })
             .unzip();
 
         if task_count - completed_tasks < 30 {
@@ -1759,6 +2460,8 @@ async fn download_storage_ranges(
         tokio::spawn(request_storage_ranges_worker(
             worker_peers,
             task,
+            rep_gen,
+            defer_mismatched_roots,
             peer_id,
             connection,
             permit,
@@ -1771,21 +2474,23 @@ async fn download_storage_ranges(
         ));
     }
 
-    verified.flush(&writer).await?;
-    let pending = &mut account_storage_roots.accounts_with_storage_root;
-    if completed.iter().all(|done| *done) {
-        pending.clear();
-    } else {
-        for (group, done) in groups.iter().zip(completed) {
-            if done {
-                for account in group.owners.accounts() {
-                    pending.remove(account);
+    for (idx, (group, &done)) in groups.iter().zip(completed.iter()).enumerate() {
+        if done && !deferred_stale[idx] {
+            for &account in group.owners.accounts() {
+                account_storage_roots
+                    .accounts_with_storage_root
+                    .remove(&account);
+                if !account_storage_roots.healed_accounts.contains(&account) {
+                    account_storage_roots
+                        .verified_storage_roots
+                        .insert(account, group.root);
                 }
+                round_stats.accounts_completed += 1;
             }
         }
     }
 
-    Ok(())
+    Ok(round_stats)
 }
 
 /// Requests state trie nodes at the given paths from an already-selected peer.
@@ -2055,7 +2760,12 @@ async fn request_account_range_worker(
                 Some((chunk_start, chunk_end)),
             )
         }
-        Err(VerifyFailure::TimeoutOrEmpty) => {
+        Err(
+            VerifyFailure::TimeoutOrEmpty
+            | VerifyFailure::EmptyResponse
+            | VerifyFailure::StaleEmptyResponse
+            | VerifyFailure::StaleRootMismatch,
+        ) => {
             tracing::debug!("Failed to get account range from peer {}", verified.peer_id);
             (
                 Vec::new(),
@@ -2072,6 +2782,8 @@ async fn request_account_range_worker(
 async fn request_storage_ranges_worker(
     peers: PeerHandler,
     task: StorageTask,
+    rep_gen: usize,
+    defer_mismatched_roots: bool,
     peer_id: H256,
     connection: PeerConnection,
     permit: RequestPermit,
@@ -2086,6 +2798,13 @@ async fn request_storage_ranges_worker(
     let end = task.end_index;
     let start_hash = task.start_hash;
     let limit_hash = task.end_hash.unwrap_or(HASH_MAX);
+    let proof_err = || {
+        if defer_mismatched_roots {
+            VerifyFailure::StaleRootMismatch
+        } else {
+            VerifyFailure::InvalidProof
+        }
+    };
 
     tracing::trace!(peer_id = %peer_id, msg_type = "GetStorageRanges", "Sending storage range request");
 
@@ -2116,14 +2835,43 @@ async fn request_storage_ranges_worker(
             else {
                 return Err(VerifyFailure::TimeoutOrEmpty);
             };
-            if slots.is_empty() && proof.is_empty() {
-                return Err(VerifyFailure::TimeoutOrEmpty);
+            // P1-5 parity: verify proof-backed empty storage suffix intervals on the trie path too.
+            let is_empty_resp = slots.is_empty() || (slots.len() == 1 && slots[0].is_empty());
+            if is_empty_resp
+                && task.end_hash.is_some()
+                && chunk_storage_roots.len() == 1
+                && !proof.is_empty()
+            {
+                let verify_start = Instant::now();
+                let wire_bytes = (slots.length() + proof.length()) as u64;
+                let proof_vecs = encodable_to_proof(&proof);
+                let ok = matches!(
+                    verify_range(chunk_storage_roots[0], &start_hash, &[], &[], &proof_vecs),
+                    Ok(false)
+                );
+                SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
+                return if ok {
+                    Ok(((Vec::new(), end, end, H256::zero(), true), wire_bytes))
+                } else {
+                    Err(proof_err())
+                };
+            }
+            if is_empty_resp && proof.is_empty() {
+                return Err(if defer_mismatched_roots {
+                    VerifyFailure::StaleEmptyResponse
+                } else {
+                    VerifyFailure::EmptyResponse
+                });
             }
             if slots.len() > chunk_storage_roots.len() {
                 return Err(VerifyFailure::InvalidProof);
             }
             if slots.is_empty() {
-                return Err(VerifyFailure::TimeoutOrEmpty);
+                return Err(if defer_mismatched_roots {
+                    VerifyFailure::StaleEmptyResponse
+                } else {
+                    VerifyFailure::EmptyResponse
+                });
             }
 
             let verify_start = Instant::now();
@@ -2164,7 +2912,7 @@ async fn request_storage_ranges_worker(
                     edge,
                 ) else {
                     SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
-                    return Err(VerifyFailure::InvalidProof);
+                    return Err(proof_err());
                 };
                 should_continue = more;
                 let range_end = if edge.is_empty() && task.end_hash.is_none() {
@@ -2202,6 +2950,7 @@ async fn request_storage_ranges_worker(
                     remaining_start,
                     remaining_end,
                     remaining_start_hash,
+                    false,
                 ),
                 wire_bytes,
             ))
@@ -2210,48 +2959,115 @@ async fn request_storage_ranges_worker(
     .await;
 
     let final_peer_id = verified.peer_id;
-    let (account_storages, outcome, remaining_start, remaining_end, remaining_hash_range) =
-        match verified.result {
-            Ok((account_storages, remaining_start, remaining_end, remaining_start_hash)) => {
-                let slot_count: usize = account_storages.iter().map(|s| s.len()).sum();
-                #[cfg(feature = "metrics")]
-                ethrex_metrics::sync::METRICS_SYNC.inc_storage_request("success");
-                tracing::trace!(peer_id = %final_peer_id, msg_type = "StorageRanges", outcome = "success", slots = slot_count, "Storage range response received");
-                (
-                    account_storages,
-                    WorkerOutcome::Verified {
-                        verified_bytes: verified.verified_bytes,
-                        rtt: verified.rtt,
-                    },
-                    remaining_start,
-                    remaining_end,
-                    (remaining_start_hash, task.end_hash),
-                )
-            }
-            Err(VerifyFailure::InvalidProof) => {
-                #[cfg(feature = "metrics")]
-                ethrex_metrics::sync::METRICS_SYNC.inc_storage_request("invalid");
-                (
-                    Vec::new(),
-                    WorkerOutcome::InvalidProof,
-                    task.start_index,
-                    task.end_index,
-                    (start_hash, task.end_hash),
-                )
-            }
-            Err(VerifyFailure::TimeoutOrEmpty) => {
-                #[cfg(feature = "metrics")]
-                ethrex_metrics::sync::METRICS_SYNC.inc_storage_request("timeout");
-                tracing::trace!(peer_id = %final_peer_id, msg_type = "GetStorageRanges", outcome = "timeout", "Storage range request failed");
-                (
-                    Vec::new(),
-                    WorkerOutcome::TimeoutOrEmpty { rtt: verified.rtt },
-                    task.start_index,
-                    task.end_index,
-                    (start_hash, task.end_hash),
-                )
-            }
-        };
+    let (
+        account_storages,
+        outcome,
+        remaining_start,
+        remaining_end,
+        remaining_hash_range,
+        proof_mismatch,
+        empty_response,
+        empty_interval_verified,
+    ) = match verified.result {
+        Ok((
+            account_storages,
+            remaining_start,
+            remaining_end,
+            remaining_start_hash,
+            empty_interval_verified,
+        )) => {
+            let slot_count: usize = account_storages.iter().map(|s| s.len()).sum();
+            #[cfg(feature = "metrics")]
+            ethrex_metrics::sync::METRICS_SYNC.inc_storage_request("success");
+            tracing::trace!(peer_id = %final_peer_id, msg_type = "StorageRanges", outcome = "success", slots = slot_count, "Storage range response received");
+            (
+                account_storages,
+                WorkerOutcome::Verified {
+                    verified_bytes: verified.verified_bytes,
+                    rtt: verified.rtt,
+                },
+                remaining_start,
+                remaining_end,
+                (remaining_start_hash, task.end_hash),
+                false,
+                false,
+                empty_interval_verified,
+            )
+        }
+        Err(VerifyFailure::StaleRootMismatch) => {
+            #[cfg(feature = "metrics")]
+            ethrex_metrics::sync::METRICS_SYNC.inc_storage_request("invalid");
+            (
+                Vec::new(),
+                WorkerOutcome::StaleRootMismatch,
+                task.start_index,
+                task.end_index,
+                (start_hash, task.end_hash),
+                true,
+                false,
+                false,
+            )
+        }
+        Err(VerifyFailure::InvalidProof) => {
+            #[cfg(feature = "metrics")]
+            ethrex_metrics::sync::METRICS_SYNC.inc_storage_request("invalid");
+            (
+                Vec::new(),
+                WorkerOutcome::InvalidProof,
+                task.start_index,
+                task.end_index,
+                (start_hash, task.end_hash),
+                true,
+                false,
+                false,
+            )
+        }
+        Err(VerifyFailure::StaleEmptyResponse) => {
+            #[cfg(feature = "metrics")]
+            ethrex_metrics::sync::METRICS_SYNC.inc_storage_request("empty");
+            tracing::trace!(peer_id = %final_peer_id, msg_type = "StorageRanges", outcome = "empty", "Storage range response empty");
+            (
+                Vec::new(),
+                WorkerOutcome::StaleRootMismatch,
+                task.start_index,
+                task.end_index,
+                (start_hash, task.end_hash),
+                false,
+                true,
+                false,
+            )
+        }
+        Err(VerifyFailure::EmptyResponse) => {
+            #[cfg(feature = "metrics")]
+            ethrex_metrics::sync::METRICS_SYNC.inc_storage_request("empty");
+            tracing::trace!(peer_id = %final_peer_id, msg_type = "StorageRanges", outcome = "empty", "Storage range response empty");
+            (
+                Vec::new(),
+                WorkerOutcome::TimeoutOrEmpty { rtt: verified.rtt },
+                task.start_index,
+                task.end_index,
+                (start_hash, task.end_hash),
+                false,
+                true,
+                false,
+            )
+        }
+        Err(VerifyFailure::TimeoutOrEmpty) => {
+            #[cfg(feature = "metrics")]
+            ethrex_metrics::sync::METRICS_SYNC.inc_storage_request("timeout");
+            tracing::trace!(peer_id = %final_peer_id, msg_type = "GetStorageRanges", outcome = "timeout", "Storage range request failed");
+            (
+                Vec::new(),
+                WorkerOutcome::TimeoutOrEmpty { rtt: verified.rtt },
+                task.start_index,
+                task.end_index,
+                (start_hash, task.end_hash),
+                false,
+                false,
+                false,
+            )
+        }
+    };
 
     let task_result = StorageTaskResult {
         start_index: start,
@@ -2262,6 +3078,10 @@ async fn request_storage_ranges_worker(
         remaining_end,
         remaining_hash_range,
         task_start_hash: start_hash,
+        rep_gen,
+        proof_mismatch,
+        empty_response,
+        empty_interval_verified,
     };
     tx.send(task_result).await.ok();
     Ok::<(), SnapError>(())
@@ -2307,10 +3127,16 @@ mod tests {
                 .accounts_with_storage_root
                 .insert(hash(i as u64), (Some(hash(root)), vec![]));
         }
-        let (groups, resumed, empty_accounts) =
-            group_storage_accounts(&roots, |_| panic!("all roots are known")).expect("group");
+        let GroupedStorageAccounts {
+            groups,
+            has_intervals: resumed,
+            stale_empty_or_deleted: skipped,
+            reused_accounts: reused,
+        } = group_storage_accounts(&roots, false, |_| panic!("all roots are known"))
+            .expect("group");
+        assert!(skipped.is_empty());
+        assert!(reused.is_empty());
         assert!(!resumed);
-        assert!(empty_accounts.is_empty());
         assert_eq!(
             groups.iter().map(|g| g.root).collect::<Vec<_>>(),
             [1, 7, 5, 8, 3].map(hash)
@@ -2334,13 +3160,19 @@ mod tests {
         roots
             .accounts_with_storage_root
             .insert(owner, (None, vec![left, right]));
-        let (groups, resumed, empty_accounts) = group_storage_accounts(&roots, |account| {
+        let GroupedStorageAccounts {
+            groups,
+            has_intervals: resumed,
+            stale_empty_or_deleted: skipped,
+            reused_accounts: reused,
+        } = group_storage_accounts(&roots, false, |account| {
             assert_eq!(account, owner);
-            Ok(root)
+            Ok(Some(root))
         })
         .expect("group");
+        assert!(skipped.is_empty());
+        assert!(reused.is_empty());
         assert!(resumed);
-        assert!(empty_accounts.is_empty());
         assert_eq!(groups.len(), 1);
         let accounts = groups[0].owners.accounts();
         assert_eq!(interval_owner(&roots, accounts), Some(owner));
@@ -2365,11 +3197,17 @@ mod tests {
         roots
             .accounts_with_storage_root
             .insert(empty_acc, (None, vec![]));
-        let (groups, resumed, empty_accounts) = group_storage_accounts(&roots, |account| {
+        let GroupedStorageAccounts {
+            groups,
+            has_intervals: resumed,
+            stale_empty_or_deleted: empty_accounts,
+            reused_accounts,
+        } = group_storage_accounts(&roots, false, |account| {
             assert_eq!(account, empty_acc);
-            Ok(*EMPTY_TRIE_HASH)
+            Ok(Some(*EMPTY_TRIE_HASH))
         })
         .expect("group");
+        assert!(reused_accounts.is_empty());
         assert!(!resumed);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].owners.accounts(), &[non_empty_acc]);
@@ -2421,7 +3259,9 @@ mod tests {
             let start = H256::from_low_u64_be(start);
             let nodes =
                 verified_fragment(&trie, root, start, &keys[first..stop], &values[first..stop]);
-            let nodes = boundaries.stage(0, start, H256::from_low_u64_be(end), done, nodes);
+            let (nodes, evicted) =
+                boundaries.stage(0, start, H256::from_low_u64_be(end), done, nodes);
+            assert!(!evicted);
             assert_eq!(
                 nodes
                     .iter()
@@ -2466,12 +3306,16 @@ mod tests {
         // Each pivot creates its own boundary set. The second one starts
         // mid-contract and may only persist fully covered subtrees.
         let mut next = RangeBoundaries::default();
-        let updates = next.stage(
+        let (updates, evicted) = next.stage(
             0,
             H256::repeat_byte(0x71),
             HASH_MAX,
             true,
             vec![root_node, interior.clone()],
+        );
+        assert!(
+            evicted,
+            "root boundary invalidated without prior edges must signal healing"
         );
         assert!(updates.contains(&interior));
         assert!(

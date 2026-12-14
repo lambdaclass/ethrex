@@ -69,6 +69,8 @@ impl Ord for DepthOrderedMetadata {
     }
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub async fn heal_state_trie_wrap(
     state_root: H256,
     store: Store,
@@ -77,6 +79,30 @@ pub async fn heal_state_trie_wrap(
     global_leafs_healed: &mut u64,
     storage_accounts: &mut AccountStorageRoots,
     code_hash_collector: &mut CodeHashCollector,
+) -> Result<bool, SyncError> {
+    heal_state_trie_wrap_with_barrier(
+        state_root,
+        store,
+        peers,
+        staleness_timestamp,
+        global_leafs_healed,
+        storage_accounts,
+        code_hash_collector,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn heal_state_trie_wrap_with_barrier(
+    state_root: H256,
+    store: Store,
+    peers: &PeerHandler,
+    staleness_timestamp: u64,
+    global_leafs_healed: &mut u64,
+    storage_accounts: &mut AccountStorageRoots,
+    code_hash_collector: &mut CodeHashCollector,
+    cycle_barrier: Option<std::sync::Arc<tokio::sync::RwLock<()>>>,
 ) -> Result<bool, SyncError> {
     let mut healing_done = false;
     METRICS.current_step.set(CurrentStepValue::HealingState);
@@ -91,6 +117,7 @@ pub async fn heal_state_trie_wrap(
             HashMap::new(),
             storage_accounts,
             code_hash_collector,
+            cycle_barrier.clone(),
         )
         .await?;
         if current_unix_time() > staleness_timestamp {
@@ -116,6 +143,7 @@ async fn heal_state_trie(
     mut healing_queue: StateHealingQueue,
     storage_accounts: &mut AccountStorageRoots,
     code_hash_collector: &mut CodeHashCollector,
+    cycle_barrier: Option<std::sync::Arc<tokio::sync::RwLock<()>>>,
 ) -> Result<bool, SyncError> {
     // Add the current state trie root to the pending paths. `paths` is a
     // max-heap by depth so the dispatcher always pops the deepest pending
@@ -219,12 +247,25 @@ async fn heal_state_trie(
                                 code_hash_collector.flush_if_needed().await?;
                             }
 
-                            storage_accounts.healed_accounts.insert(account_hash);
-                            let old_value = storage_accounts
-                                .accounts_with_storage_root
-                                .get_mut(&account_hash);
-                            if let Some((old_root, _)) = old_value {
-                                *old_root = None;
+                            if account.storage_root == EMPTY_TRIE_HASH {
+                                // P0-2 / P1-4: Emptied contract must be removed from pending
+                                // storage ranges so range download never loops on EMPTY_TRIE_HASH.
+                                storage_accounts.mark_empty_storage(account_hash);
+                            } else if storage_accounts
+                                .is_verified_for_root(account_hash, account.storage_root)
+                            {
+                                storage_accounts.record_reused_storage();
+                            } else {
+                                storage_accounts
+                                    .verified_storage_roots
+                                    .remove(&account_hash);
+                                storage_accounts.healed_accounts.insert(account_hash);
+                                let old_value = storage_accounts
+                                    .accounts_with_storage_root
+                                    .get_mut(&account_hash);
+                                if let Some((old_root, _)) = old_value {
+                                    *old_root = None;
+                                }
                             }
                         }
                     }
@@ -384,7 +425,12 @@ async fn heal_state_trie(
             {
                 result??;
             }
+            let write_guard = match &cycle_barrier {
+                Some(b) => Some(b.clone().read_owned().await),
+                None => None,
+            };
             db_joinset.spawn_blocking(move || -> Result<(), SyncError> {
+                let _guard = write_guard;
                 let mut encoded_to_write = BTreeMap::new();
                 for (path, node) in to_write {
                     for i in 0..path.len() {

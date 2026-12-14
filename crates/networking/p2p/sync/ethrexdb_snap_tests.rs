@@ -1685,3 +1685,994 @@ async fn pivot_manifest_retry_checkpoint_guard_and_corrupt_prev_safety() {
         "manifest must be cleaned up"
     );
 }
+
+/// P1 + P0 #2 regression test:
+/// - Unchanged `storage_root` contracts are preserved across a pivot change with ZERO redundant
+///   storage fetches or healing.
+/// - Changed contracts (modified slots, deleted slots, added slots), deleted accounts, and newly
+///   created contracts DO heal cleanly in flat staging and ingest directly into `EthrexDbHybrid`
+///   matching the exact Pivot 2 Yellow Paper `state_root`!
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unchanged_storage_root_preserved_across_pivot_and_changed_contract_heals_exact_root() {
+    use super::AccountStorageRoots;
+    use super::code_collector::CodeHashCollector;
+    use super::flat_healing::{FlatHealingTimings, heal_flat_state_wrap, heal_flat_storage};
+    use super::flat_staging::{
+        ACCOUNT_HASH_CACHE_DEPTH, SnapFlatStaging, partition_accounts_by_shard, shard_for_account,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let genesis = load_l1_genesis_clean();
+
+    let unchanged_addr = Address::from_low_u64_be(0x1001);
+    let changed_addr = Address::from_low_u64_be(0x1002);
+    let deleted_addr = Address::from_low_u64_be(0x1003);
+    let added_addr = Address::from_low_u64_be(0x1004);
+    let balance_only_addr = Address::from_low_u64_be(0x1005);
+
+    let unchanged_code: Bytes = vec![0x60, 0x01, 0x60, 0x00, 0xf3].into();
+    let changed_code: Bytes = vec![0x60, 0x02, 0x60, 0x00, 0xf3].into();
+    let added_code: Bytes = vec![0x60, 0x04, 0x60, 0x00, 0xf3].into();
+
+    let unchanged_storage: BTreeMap<U256, U256> = (1u64..=50)
+        .map(|j| (U256::from(j), U256::from(10_000 + j)))
+        .collect();
+    let changed_storage_p1: BTreeMap<U256, U256> = (1u64..=50)
+        .map(|j| (U256::from(j), U256::from(20_000 + j)))
+        .collect();
+    // On Pivot 2: modify slots 1..=10, delete slots 46..=50, add slots 51..=55!
+    let mut changed_storage_p2: BTreeMap<U256, U256> = (1u64..=45)
+        .map(|j| {
+            let val = if j <= 10 {
+                U256::from(99_000 + j)
+            } else {
+                U256::from(20_000 + j)
+            };
+            (U256::from(j), val)
+        })
+        .collect();
+    for j in 51u64..=55 {
+        changed_storage_p2.insert(U256::from(j), U256::from(55_000 + j));
+    }
+    let added_storage_p2: BTreeMap<U256, U256> = (1u64..=20)
+        .map(|j| (U256::from(j), U256::from(77_000 + j)))
+        .collect();
+
+    // Seed Pivot 1 state (to compute exact Pivot 1 storage roots and stage them locally).
+    let mut p1_alloc: BTreeMap<Address, GenesisAccount> = BTreeMap::new();
+    p1_alloc.insert(
+        unchanged_addr,
+        GenesisAccount {
+            balance: U256::from(100),
+            nonce: 1,
+            code: unchanged_code.clone(),
+            storage: unchanged_storage.clone(),
+        },
+    );
+    p1_alloc.insert(
+        changed_addr,
+        GenesisAccount {
+            balance: U256::from(200),
+            nonce: 1,
+            code: changed_code.clone(),
+            storage: changed_storage_p1.clone(),
+        },
+    );
+    p1_alloc.insert(
+        deleted_addr,
+        GenesisAccount {
+            balance: U256::from(300),
+            nonce: 2,
+            code: Bytes::new(),
+            storage: BTreeMap::new(),
+        },
+    );
+    // `balance_only_addr` has storage unchanged across P1 -> P2, ONLY balance changes!
+    p1_alloc.insert(
+        balance_only_addr,
+        GenesisAccount {
+            balance: U256::from(500),
+            nonce: 1,
+            code: unchanged_code.clone(),
+            storage: unchanged_storage.clone(),
+        },
+    );
+
+    let ref_p1 = Store::new("", EngineType::InMemory).expect("ref p1");
+    let p1_root = ref_p1
+        .setup_genesis_state_trie(p1_alloc.clone())
+        .await
+        .expect("p1 trie");
+
+    // Seed Pivot 2 state on provider (served over live loopback RLPx).
+    let mut p2_alloc: BTreeMap<Address, GenesisAccount> = BTreeMap::new();
+    p2_alloc.insert(
+        unchanged_addr,
+        GenesisAccount {
+            balance: U256::from(100),
+            nonce: 1,
+            code: unchanged_code.clone(),
+            storage: unchanged_storage.clone(),
+        },
+    );
+    p2_alloc.insert(
+        changed_addr,
+        GenesisAccount {
+            balance: U256::from(250),
+            nonce: 2,
+            code: changed_code.clone(),
+            storage: changed_storage_p2.clone(),
+        },
+    );
+    p2_alloc.insert(
+        added_addr,
+        GenesisAccount {
+            balance: U256::from(400),
+            nonce: 1,
+            code: added_code.clone(),
+            storage: added_storage_p2.clone(),
+        },
+    );
+    // Same storage_root as P1, only balance changed -> state healing visits this leaf,
+    // sees matching `verified_storage_roots`, and MUST REUSE its storage!
+    p2_alloc.insert(
+        balance_only_addr,
+        GenesisAccount {
+            balance: U256::from(999),
+            nonce: 2,
+            code: unchanged_code.clone(),
+            storage: unchanged_storage.clone(),
+        },
+    );
+
+    let mut provider = Store::new("", EngineType::InMemory).expect("provider");
+    provider
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("provider genesis");
+    let mut p2_block = genesis.get_block();
+    p2_block.header.parent_hash = p2_block.hash();
+    p2_block.header.number = 2;
+    p2_block.header.timestamp = current_unix_time();
+    p2_block.header.state_root = provider
+        .setup_genesis_state_trie(p2_alloc)
+        .await
+        .expect("p2 trie");
+    p2_block.header.hash = Default::default();
+    let p2_hash = p2_block.hash();
+    provider.add_block(p2_block.clone()).await.expect("add p2");
+    provider
+        .forkchoice_update(vec![(2, p2_hash)], 2, p2_hash, None, None)
+        .await
+        .expect("fcu p2");
+
+    // Populate `SnapFlatStaging` with Pivot 1's complete flat state and mark verified storage roots.
+    let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("stage")).expect("stage"));
+    let mut storage_accounts = AccountStorageRoots::default();
+    let mut p1_accts = Vec::new();
+    for (addr, gen_acct) in &p1_alloc {
+        let acct_hash = keccak(addr.as_bytes());
+        let st = ref_p1
+            .get_account_state_by_root_and_acc_hash(p1_root, acct_hash)
+            .expect("get p1 acct")
+            .expect("p1 acct present");
+        p1_accts.push((acct_hash, st));
+        if !gen_acct.storage.is_empty() {
+            let slots: Vec<(H256, H256, U256)> = gen_acct
+                .storage
+                .iter()
+                .map(|(k, v)| (acct_hash, keccak(k.to_big_endian()), *v))
+                .collect();
+            staging
+                .write_storage_batch(shard_for_account(acct_hash), slots)
+                .expect("write p1 slots");
+            storage_accounts.record_verified_storage_root(acct_hash, st.storage_root);
+        }
+    }
+    for (shard, entries) in partition_accounts_by_shard(p1_accts)
+        .into_iter()
+        .enumerate()
+    {
+        staging
+            .write_account_batch(shard, entries)
+            .expect("write p1 accts");
+    }
+
+    // Launch loopback RLPx server serving Pivot 2.
+    let server = p2p_context(31, provider.clone());
+    server.blockchain.set_synced();
+    let server_node = server.local_node.clone();
+    let server_handle = tokio::spawn(serve_p2p_requests(server));
+
+    let client_dir = dir.path().join("ethrexdb_client");
+    let mut client_store = open_hybrid_store(&client_dir);
+    client_store
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("client genesis");
+    let client_ctx = p2p_context(32, client_store.clone());
+    client_ctx.blockchain.set_state_sync_needs_trie_nodes(true);
+    let initiator = RLPxInitiator::spawn(client_ctx.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    initiator.initiate(server_node).expect("dial");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while client_ctx.table.peer_count().await.expect("count") < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("peer connect");
+
+    let mut peers = PeerHandler::new(client_ctx.table.clone(), initiator);
+    let mut code_collector = CodeHashCollector::new(dir.path().join("codes"));
+    std::fs::create_dir_all(dir.path().join("codes")).expect("codes dir");
+    // Pre-register Pivot 1 codes so Pivot 2 ingestion has all required bytecodes.
+    code_collector.add(keccak(&unchanged_code));
+    code_collector.add(keccak(&changed_code));
+
+    let (_p1_computed, mut account_hash_index) = staging
+        .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+        .expect("hash index");
+    let mut timings = FlatHealingTimings::default();
+    let mut state_leafs = 0u64;
+    let mut storage_leafs = 0u64;
+    let deadline = current_unix_time() + 60;
+
+    let state_done = heal_flat_state_wrap(
+        p2_block.header.state_root,
+        &staging,
+        &mut account_hash_index,
+        &peers,
+        deadline,
+        &mut state_leafs,
+        &mut storage_accounts,
+        &mut code_collector,
+        &mut timings,
+    )
+    .await
+    .expect("flat state heal");
+    assert!(state_done);
+
+    // CRITICAL P1 ASSERTIONS:
+    // 1. `balance_only_addr` had its account leaf healed (balance changed 500 -> 999),
+    //    but its `storage_root` was UNCHANGED -> MUST NOT be queued in `healed_accounts`,
+    //    and `reused_storage_accounts` MUST have incremented!
+    let balance_only_hash = keccak(balance_only_addr.as_bytes());
+    let unchanged_hash = keccak(unchanged_addr.as_bytes());
+    let changed_hash = keccak(changed_addr.as_bytes());
+    let added_hash = keccak(added_addr.as_bytes());
+    let deleted_hash = keccak(deleted_addr.as_bytes());
+
+    assert!(
+        !storage_accounts
+            .healed_accounts
+            .contains(&balance_only_hash),
+        "contract with unchanged storage_root must NOT be queued for storage healing"
+    );
+    assert!(
+        !storage_accounts.healed_accounts.contains(&unchanged_hash),
+        "unchanged contract must NOT be queued for storage healing"
+    );
+    assert!(
+        storage_accounts.reused_storage_accounts >= 1,
+        "expected >= 1 reused storage_root across pivot update"
+    );
+    assert!(
+        storage_accounts.healed_accounts.contains(&changed_hash),
+        "contract with changed storage_root MUST be queued for storage healing"
+    );
+    assert!(
+        storage_accounts.healed_accounts.contains(&added_hash),
+        "newly created contract MUST be queued for storage healing"
+    );
+    assert!(
+        staging
+            .get_account(deleted_hash)
+            .expect("get deleted")
+            .is_none(),
+        "deleted account must be removed from flat staging"
+    );
+
+    let storage_done = heal_flat_storage(
+        p2_block.header.state_root,
+        &staging,
+        &mut storage_accounts,
+        &mut peers,
+        deadline,
+        &mut storage_leafs,
+        &mut timings,
+    )
+    .await
+    .expect("flat storage heal");
+    assert!(storage_done);
+    assert!(storage_accounts.healed_accounts.is_empty());
+
+    // Download bytecodes (including newly added contract's code discovered during state healing).
+    code_collector
+        .download_pending(&mut peers, &client_store)
+        .await
+        .expect("download codes");
+    server_handle.abort();
+
+    // Direct single-pass ingestion into EthrexDB v6 MUST reproduce EXACT Pivot 2 state_root!
+    let computed = staging
+        .ingest_into_ethrexdb_v6(&client_store, 2, p2_hash, p2_block.header.state_root)
+        .expect("ingest healed flat staging into ethrexdb v6");
+    assert_eq!(computed, p2_block.header.state_root);
+    assert_eq!(
+        client_store.verify_inline_merkle_v2().expect("verify v2"),
+        Some(p2_block.header.state_root)
+    );
+
+    // Spot-check modified, deleted, added, and reused slots in live EthrexDB!
+    let view = client_store
+        .state_view(p2_block.header.state_root)
+        .expect("view")
+        .expect("root present");
+    assert_eq!(
+        view.storage_at(changed_addr, H256::from(U256::from(1).to_big_endian()))
+            .expect("slot 1"),
+        Some(U256::from(99_001))
+    );
+    assert_eq!(
+        view.storage_at(changed_addr, H256::from(U256::from(48).to_big_endian()))
+            .expect("deleted slot 48"),
+        None
+    );
+    assert_eq!(
+        view.storage_at(changed_addr, H256::from(U256::from(53).to_big_endian()))
+            .expect("added slot 53"),
+        Some(U256::from(55_053))
+    );
+    assert_eq!(
+        view.storage_at(
+            balance_only_addr,
+            H256::from(U256::from(25).to_big_endian())
+        )
+        .expect("reused slot 25"),
+        Some(U256::from(10_025))
+    );
+    assert_eq!(
+        view.account_state(deleted_addr).expect("deleted acct"),
+        None
+    );
+}
+
+/// P0 #2 + P0-2 + P1-2 + P1 restart test: proves EthrexDB Snap/1 sync:
+/// - Creates ZERO `snap1_trie_scratch` RocksDB directory.
+/// - Cleanly resumes from a crash-consistent `snap1_flat_staging/manifest.bin` checkpoint.
+/// - Reuses already-verified storage accounts (zero redundant fetches for pre-verified contracts, P2-1).
+/// - Clears stale slots from an earlier crash via complete-range replacement (P1-2).
+/// - Cancels and drops an abandoned-fork obsolete bytecode hash unavailable from peers (P0-2).
+/// - Activates the exact verified `state_root` in EthrexDB Format v6 and cleans up staging.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ethrexdb_snap1_zero_rocksdb_trie_and_resumes_flat_staging_checkpoint() {
+    use super::AccountStorageRoots;
+    use super::flat_staging::{
+        FLAT_STAGING_DIR_NAME, SnapFlatStaging, partition_accounts_by_shard, shard_for_account,
+    };
+    use super::storage_ingest::stream_storage_ranges_flat;
+    use std::collections::HashMap;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let genesis = load_l1_genesis_clean();
+
+    let mut alloc: BTreeMap<Address, GenesisAccount> = BTreeMap::new();
+    for i in 1u64..=20 {
+        let storage: BTreeMap<U256, U256> = (1u64..=15)
+            .map(|j| (U256::from(j), U256::from(i * 1000 + j)))
+            .collect();
+        let code: Bytes = vec![0x60, (i & 0xff) as u8, 0x60, 0x00, 0xf3].into();
+        alloc.insert(
+            Address::from_low_u64_be(0x5000 + i),
+            GenesisAccount {
+                balance: U256::from(i * 100),
+                nonce: 1,
+                code,
+                storage,
+            },
+        );
+    }
+
+    let mut provider = Store::new("", EngineType::InMemory).expect("provider");
+    provider
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("provider genesis");
+    let mut pivot = genesis.get_block();
+    pivot.header.parent_hash = pivot.hash();
+    pivot.header.number = 1;
+    pivot.header.timestamp = current_unix_time();
+    pivot.header.state_root = provider
+        .setup_genesis_state_trie(alloc.clone())
+        .await
+        .expect("seed state");
+    pivot.header.hash = Default::default();
+    let pivot_hash = pivot.hash();
+    provider.add_block(pivot.clone()).await.expect("add pivot");
+    provider
+        .forkchoice_update(vec![(1, pivot_hash)], 1, pivot_hash, None, None)
+        .await
+        .expect("fcu");
+
+    let client_dir = dir.path().join("client");
+    let mut store = open_hybrid_store(&client_dir);
+    store
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("client genesis");
+    let genesis_hash = store
+        .get_canonical_block_hash(0)
+        .await
+        .expect("genesis hash")
+        .expect("present");
+
+    // Pre-populate `snap1_flat_staging` with:
+    // 1. All 20 canonical accounts + verified storage for the first 10 contracts.
+    // 2. A stale zombie slot `0xdead` on contract #11 (unverified) to prove P1-2 complete-range replacement.
+    // 3. An obsolete abandoned-fork contract whose bytecode DOES NOT EXIST on any peer (P0-2).
+    let staging_dir = client_dir.join(FLAT_STAGING_DIR_NAME);
+    let mut verified_roots_map: HashMap<H256, H256> = HashMap::new();
+    let mut unverified_roots: Vec<(H256, H256)> = Vec::new();
+    {
+        let staging = SnapFlatStaging::open_fresh(staging_dir.clone()).expect("open stage");
+        let mut accts = Vec::new();
+        for (idx, (addr, gen_acct)) in alloc.iter().enumerate() {
+            let acct_hash = keccak(addr.as_bytes());
+            let st = provider
+                .get_account_state_by_root_and_acc_hash(pivot.header.state_root, acct_hash)
+                .expect("read acct")
+                .expect("present");
+            accts.push((acct_hash, st));
+            if idx < 10 {
+                let slots: Vec<(H256, H256, U256)> = gen_acct
+                    .storage
+                    .iter()
+                    .map(|(k, v)| (acct_hash, keccak(k.to_big_endian()), *v))
+                    .collect();
+                staging
+                    .write_storage_batch(shard_for_account(acct_hash), slots)
+                    .expect("write slots");
+                verified_roots_map.insert(acct_hash, st.storage_root);
+            } else {
+                unverified_roots.push((acct_hash, st.storage_root));
+                if idx == 10 {
+                    // P1-2: Seed a stale deleted slot from an earlier crashed pivot!
+                    staging
+                        .write_storage_batch(
+                            shard_for_account(acct_hash),
+                            vec![(acct_hash, H256::repeat_byte(0xde), U256::from(0xdead))],
+                        )
+                        .expect("seed stale slot");
+                }
+            }
+        }
+        // P0-2: Seed an abandoned-fork contract with unavailable bytecode (peers cannot serve it!).
+        let obsolete_addr = Address::from_low_u64_be(0x9999);
+        let obsolete_hash = keccak(obsolete_addr.as_bytes());
+        let obsolete_code_hash = keccak(b"abandoned-fork-obsolete-bytecode-never-served");
+        accts.push((
+            obsolete_hash,
+            AccountState {
+                nonce: 1,
+                balance: U256::from(1),
+                storage_root: *EMPTY_TRIE_HASH,
+                code_hash: obsolete_code_hash,
+            },
+        ));
+
+        for (shard, entries) in partition_accounts_by_shard(accts).into_iter().enumerate() {
+            staging
+                .write_account_batch(shard, entries)
+                .expect("write accts");
+        }
+        staging
+            .commit_manifest(
+                genesis_hash,
+                true,
+                1,
+                pivot_hash,
+                pivot.header.state_root,
+                &verified_roots_map,
+            )
+            .expect("commit manifest");
+    }
+
+    let mut server_handles = Vec::new();
+    let mut targets = Vec::new();
+    for key in 41u8..=44 {
+        let server = p2p_context(key, provider.clone());
+        server.blockchain.set_synced();
+        targets.push(server.local_node.clone());
+        server_handles.push(tokio::spawn(serve_p2p_requests(server)));
+    }
+    let client_ctx = p2p_context(49, store.clone());
+    client_ctx.blockchain.set_state_sync_needs_trie_nodes(true);
+    let initiator = RLPxInitiator::spawn(client_ctx.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for t in targets {
+        initiator.initiate(t).expect("dial");
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while client_ctx.table.peer_count().await.expect("count") < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("connect");
+
+    let mut peers = PeerHandler::new(client_ctx.table.clone(), initiator);
+
+    // P2-1 explicit reuse proof: verify `stream_storage_ranges_flat` skips all 10 pre-verified
+    // contracts (0 slots fetched for them) and downloads ONLY the 10 unverified contracts (150 slots)!
+    {
+        let probe_dir = dir.path().join("reuse_probe");
+        let probe_staging = Arc::new(SnapFlatStaging::open_fresh(probe_dir).expect("probe stage"));
+        let mut probe_roots = AccountStorageRoots::default();
+        for (&acct, &root) in &verified_roots_map {
+            probe_roots.record_verified_storage_root(acct, root);
+            probe_roots
+                .accounts_with_storage_root
+                .insert(acct, (Some(root), Vec::new()));
+        }
+        for &(acct, root) in &unverified_roots {
+            probe_roots
+                .accounts_with_storage_root
+                .insert(acct, (Some(root), Vec::new()));
+        }
+        let stats = stream_storage_ranges_flat(
+            &mut peers,
+            &mut probe_roots,
+            &pivot.header,
+            &probe_staging,
+            false,
+            true,
+        )
+        .await
+        .expect("probe storage");
+        assert_eq!(
+            stats.accounts_reused, 10,
+            "must reuse all 10 verified contracts"
+        );
+        assert_eq!(
+            stats.accounts_completed, 10,
+            "must fetch ONLY the 10 unverified contracts"
+        );
+        assert_eq!(
+            stats.slots_downloaded, 150,
+            "must download exact 10 * 15 = 150 slots (zero redundant fetches for verified contracts)"
+        );
+    }
+
+    let mut sync_state = SnapBlockSyncState::new(store.clone());
+    sync_state
+        .process_incoming_headers(std::iter::once(pivot.header.clone()))
+        .await
+        .expect("seed header");
+
+    let diagnostics = Arc::new(RwLock::new(SyncDiagnostics::default()));
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        snap_sync::snap_sync(
+            &mut peers,
+            &store,
+            &mut sync_state,
+            client_ctx.blockchain.clone(),
+            &client_dir,
+            &diagnostics,
+        ),
+    )
+    .await
+    .expect("resumed snap_sync timeout (P0-2 obsolete bytecode must NOT hang!)")
+    .expect("resumed snap_sync succeeded (P1-2 stale slot replaced!)");
+
+    for h in server_handles {
+        h.abort();
+    }
+
+    assert!(
+        !client_dir.join("snap1_trie_scratch").exists(),
+        "EthrexDB Snap/1 must NEVER create snap1_trie_scratch RocksDB directory"
+    );
+    assert!(
+        !staging_dir.exists(),
+        "snap1_flat_staging must be cleaned up after atomic activation"
+    );
+    // P2-2: Verify end-to-end resumed `snap_sync` actually reused all 10 pre-verified contracts
+    // (plus any verified siblings touched during state healing of the obsolete contract) and
+    // downloaded ONLY the 10 unverified contracts (150 slots total).
+    {
+        let diag = diagnostics.read().await;
+        assert!(
+            diag.phase_progress
+                .get("reused_storage_accounts")
+                .copied()
+                .unwrap_or(0)
+                >= 10,
+            "resumed snap_sync must reuse at least the 10 pre-verified contracts (got {:?})",
+            diag.phase_progress.get("reused_storage_accounts")
+        );
+        assert_eq!(
+            diag.phase_progress
+                .get("downloaded_storage_accounts")
+                .copied(),
+            Some(10),
+            "resumed snap_sync must download ONLY the 10 unverified contracts"
+        );
+        assert_eq!(
+            diag.phase_progress.get("downloaded_storage_slots").copied(),
+            Some(150),
+            "resumed snap_sync must download exact 150 slots for the 10 unverified contracts"
+        );
+    }
+    assert_eq!(
+        store.verify_inline_merkle_v2().expect("verify"),
+        Some(pivot.header.state_root)
+    );
+}
+
+/// P0-1 regression test: 1,001 contracts sharing one storage root `R1` across a pivot rotation:
+/// - Case A: owner #0 mutated to `R2`, while owners 1..=1000 still have `R1`. Representative
+///   rotation authenticates the group using owner #1 and completes cleanly without livelock!
+/// - Case B: ALL 1,001 contracts mutated to `R2`. Proof-mismatch deferral atomically removes
+///   all 1,001 from `accounts_with_storage_root` into `healed_accounts` in ONE bounded round!
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p0_1_shared_root_1001_owners_completes_bounded_without_livelock() {
+    use super::AccountStorageRoots;
+    use super::flat_staging::SnapFlatStaging;
+    use super::storage_ingest::stream_storage_ranges_flat;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let genesis = load_l1_genesis_clean();
+
+    let shared_storage: BTreeMap<U256, U256> =
+        [(U256::from(1), U256::from(42))].into_iter().collect();
+    let mutated_storage: BTreeMap<U256, U256> =
+        [(U256::from(1), U256::from(9999))].into_iter().collect();
+
+    // Compute `R1` (shared_storage root).
+    let mut ref_store = Store::new("", EngineType::InMemory).expect("ref");
+    ref_store
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("ref genesis");
+    let mut ref_alloc = BTreeMap::new();
+    let sample_addr = Address::from_low_u64_be(0x7000);
+    ref_alloc.insert(
+        sample_addr,
+        GenesisAccount {
+            balance: U256::from(1),
+            nonce: 1,
+            code: Bytes::new(),
+            storage: shared_storage.clone(),
+        },
+    );
+    let ref_root = ref_store
+        .setup_genesis_state_trie(ref_alloc)
+        .await
+        .expect("ref trie");
+    let r1 = ref_store
+        .get_account_state_by_root_and_acc_hash(ref_root, keccak(sample_addr.as_bytes()))
+        .expect("get sample")
+        .expect("present")
+        .storage_root;
+
+    // Build Pivot 2 provider state:
+    // - Cohort A (1,001 accounts): mutate the EXACT minimum-keccak account (1st scheduled
+    //   representative in `BTreeMap` order, P2-3!) so representative rotation 0 -> 1 genuinely fires!
+    // - Cohort B (1,001 accounts): ALL 1,001 have `mutated_storage` while client expects `R1`.
+    // - Cohort C (1,001 accounts): 1,001 DISTINCT unavailable roots absent from Pivot 2 (P0-1).
+    let mut p2_alloc: BTreeMap<Address, GenesisAccount> = BTreeMap::new();
+    let cohort_a_pairs: Vec<(Address, H256)> = (0u64..1001)
+        .map(|i| {
+            let addr = Address::from_low_u64_be(0x10_0000 + i);
+            (addr, keccak(addr.as_bytes()))
+        })
+        .collect();
+    let min_cohort_a_hash = cohort_a_pairs
+        .iter()
+        .map(|(_, h)| *h)
+        .min()
+        .expect("non-empty cohort A");
+    let cohort_a: Vec<H256> = cohort_a_pairs.iter().map(|(_, h)| *h).collect();
+    let mut cohort_b = Vec::with_capacity(1001);
+
+    for &(addr_a, hash_a) in &cohort_a_pairs {
+        p2_alloc.insert(
+            addr_a,
+            GenesisAccount {
+                balance: U256::from(1),
+                nonce: 1,
+                code: Bytes::new(),
+                storage: if hash_a == min_cohort_a_hash {
+                    mutated_storage.clone()
+                } else {
+                    shared_storage.clone()
+                },
+            },
+        );
+    }
+    for i in 0u64..1001 {
+        let addr_b = Address::from_low_u64_be(0x20_0000 + i);
+        cohort_b.push(keccak(addr_b.as_bytes()));
+        p2_alloc.insert(
+            addr_b,
+            GenesisAccount {
+                balance: U256::from(1),
+                nonce: 1,
+                code: Bytes::new(),
+                storage: mutated_storage.clone(),
+            },
+        );
+    }
+
+    let mut provider = Store::new("", EngineType::InMemory).expect("provider");
+    provider
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("provider genesis");
+    let mut p2 = genesis.get_block();
+    p2.header.parent_hash = p2.hash();
+    p2.header.number = 2;
+    p2.header.timestamp = current_unix_time();
+    p2.header.state_root = provider
+        .setup_genesis_state_trie(p2_alloc)
+        .await
+        .expect("p2 trie");
+    p2.header.hash = Default::default();
+    let p2_hash = p2.hash();
+    provider.add_block(p2.clone()).await.expect("add p2");
+    provider
+        .forkchoice_update(vec![(2, p2_hash)], 2, p2_hash, None, None)
+        .await
+        .expect("fcu");
+
+    let server = p2p_context(61, provider.clone());
+    server.blockchain.set_synced();
+    let server_node = server.local_node.clone();
+    let server_handle = tokio::spawn(serve_p2p_requests(server));
+
+    let mut client_store = Store::new("", EngineType::InMemory).expect("client");
+    client_store
+        .add_initial_state(genesis)
+        .await
+        .expect("client genesis");
+    let client_ctx = p2p_context(62, client_store);
+    let initiator = RLPxInitiator::spawn(client_ctx.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    initiator.initiate(server_node).expect("dial");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while client_ctx.table.peer_count().await.expect("count") < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("connect");
+
+    let mut peers = PeerHandler::new(client_ctx.table.clone(), initiator);
+
+    // Case A: 1,001 shared-root owners where owner #0 mutated on Pivot 2.
+    {
+        let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("case_a")).expect("s"));
+        let mut roots = AccountStorageRoots::default();
+        for &acct in &cohort_a {
+            roots
+                .accounts_with_storage_root
+                .insert(acct, (Some(r1), Vec::new()));
+        }
+        let stats = tokio::time::timeout(
+            Duration::from_secs(15),
+            stream_storage_ranges_flat(&mut peers, &mut roots, &p2.header, &staging, true, true),
+        )
+        .await
+        .expect("Case A must finish promptly without livelock")
+        .expect("Case A ok");
+        assert!(
+            roots.accounts_with_storage_root.is_empty(),
+            "all 1,001 Cohort A accounts must drain in 1 round"
+        );
+        assert_eq!(stats.accounts_completed, 1001);
+    }
+
+    // Case B: ALL 1,001 owners mutated on Pivot 2 (client still expects R1).
+    {
+        let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("case_b")).expect("s"));
+        let mut roots = AccountStorageRoots::default();
+        for &acct in &cohort_b {
+            roots
+                .accounts_with_storage_root
+                .insert(acct, (Some(r1), Vec::new()));
+        }
+        let stats = tokio::time::timeout(
+            Duration::from_secs(15),
+            stream_storage_ranges_flat(&mut peers, &mut roots, &p2.header, &staging, true, true),
+        )
+        .await
+        .expect("Case B must defer all 1,001 owners cleanly without livelock")
+        .expect("Case B ok");
+        assert!(
+            roots.accounts_with_storage_root.is_empty(),
+            "deferred group MUST be atomically removed from accounts_with_storage_root"
+        );
+        assert_eq!(
+            roots.healed_accounts.len(),
+            1001,
+            "all 1,001 mutated owners must transfer to healed_accounts"
+        );
+        assert_eq!(stats.accounts_deferred_stale_root, 1001);
+    }
+
+    // Case C (P0-1): 1,001 DISTINCT unavailable/disappeared storage roots (absent on Pivot 2 ->
+    // provider legitimately returns empty responses). Bulk PeerFailure bisection + single-group
+    // deferral MUST drain all 1,001 into `healed_accounts` cleanly without livelock!
+    {
+        let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("case_c")).expect("s"));
+        let mut roots = AccountStorageRoots::default();
+        for i in 0u64..1001 {
+            let gone_addr = Address::from_low_u64_be(0x30_0000 + i);
+            let distinct_root = keccak((0x9000_0000u64 + i).to_be_bytes());
+            roots.accounts_with_storage_root.insert(
+                keccak(gone_addr.as_bytes()),
+                (Some(distinct_root), Vec::new()),
+            );
+        }
+        let stats = tokio::time::timeout(
+            Duration::from_secs(30),
+            stream_storage_ranges_flat(&mut peers, &mut roots, &p2.header, &staging, true, true),
+        )
+        .await
+        .expect("Case C (1,001 distinct disappeared roots) must complete bounded without livelock")
+        .expect("Case C ok");
+        assert!(
+            roots.accounts_with_storage_root.is_empty(),
+            "all 1,001 distinct unavailable accounts must be removed from pending ranges"
+        );
+        assert_eq!(
+            roots.healed_accounts.len(),
+            1001,
+            "all 1,001 distinct unavailable accounts must transfer to healed_accounts"
+        );
+        assert_eq!(stats.accounts_deferred_stale_root, 1001);
+    }
+
+    server_handle.abort();
+}
+
+/// P1-5 regression test: a split storage account interval starting strictly past the contract's
+/// last existing slot hash returns an empty slot list with a Merkle absence proof. Verify that
+/// `stream_storage_ranges_flat` validates the proof and completes the interval on the first try!
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p1_5_proof_backed_empty_storage_interval_verifies_and_completes() {
+    use super::AccountStorageRoots;
+    use super::flat_staging::SnapFlatStaging;
+    use super::storage_ingest::stream_storage_ranges_flat;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let genesis = load_l1_genesis_clean();
+
+    // Find 4 slot keys whose keccak hashes are all strictly below `0x80..00`.
+    let mut storage = BTreeMap::new();
+    let mut max_slot_hash = H256::zero();
+    for k in 1u64..100 {
+        let h = keccak(U256::from(k).to_big_endian());
+        if h.0[0] < 0x40 {
+            storage.insert(U256::from(k), U256::from(k * 10));
+            if h > max_slot_hash {
+                max_slot_hash = h;
+            }
+            if storage.len() == 4 {
+                break;
+            }
+        }
+    }
+    assert_eq!(storage.len(), 4);
+    assert!(max_slot_hash.0[0] < 0x40);
+
+    let contract_addr = Address::from_low_u64_be(0x8888);
+    let contract_hash = keccak(contract_addr.as_bytes());
+    let mut alloc = BTreeMap::new();
+    alloc.insert(
+        contract_addr,
+        GenesisAccount {
+            balance: U256::from(1),
+            nonce: 1,
+            code: Bytes::new(),
+            storage,
+        },
+    );
+
+    let mut provider = Store::new("", EngineType::InMemory).expect("provider");
+    provider
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("provider genesis");
+    let mut pivot = genesis.get_block();
+    pivot.header.parent_hash = pivot.hash();
+    pivot.header.number = 1;
+    pivot.header.timestamp = current_unix_time();
+    pivot.header.state_root = provider
+        .setup_genesis_state_trie(alloc)
+        .await
+        .expect("seed trie");
+    pivot.header.hash = Default::default();
+    let pivot_hash = pivot.hash();
+    provider.add_block(pivot.clone()).await.expect("add pivot");
+    provider
+        .forkchoice_update(vec![(1, pivot_hash)], 1, pivot_hash, None, None)
+        .await
+        .expect("fcu");
+
+    let storage_root = provider
+        .get_account_state_by_root_and_acc_hash(pivot.header.state_root, contract_hash)
+        .expect("get acct")
+        .expect("present")
+        .storage_root;
+
+    let server = p2p_context(71, provider.clone());
+    server.blockchain.set_synced();
+    let server_node = server.local_node.clone();
+    let server_handle = tokio::spawn(serve_p2p_requests(server));
+
+    let mut client_store = Store::new("", EngineType::InMemory).expect("client");
+    client_store
+        .add_initial_state(genesis)
+        .await
+        .expect("client genesis");
+    let client_ctx = p2p_context(72, client_store);
+    let initiator = RLPxInitiator::spawn(client_ctx.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    initiator.initiate(server_node).expect("dial");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while client_ctx.table.peer_count().await.expect("count") < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("connect");
+
+    let mut peers = PeerHandler::new(client_ctx.table.clone(), initiator);
+    let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("stage")).expect("stage"));
+
+    // Split into 2 intervals:
+    // - [0x00..00, 0x7f..ff] (contains all 4 slots)
+    // - [0x80..00, 0xff..ff] (EMPTY suffix -> server returns `slots=[]` + absence proof!)
+    let mut split_start = H256::zero();
+    split_start.0[0] = 0x80;
+    let mut lower_end = H256::repeat_byte(0xff);
+    lower_end.0[0] = 0x7f;
+
+    let mut roots = AccountStorageRoots::default();
+    roots.accounts_with_storage_root.insert(
+        contract_hash,
+        (
+            Some(storage_root),
+            vec![
+                (H256::zero(), lower_end),
+                (split_start, H256::repeat_byte(0xff)),
+            ],
+        ),
+    );
+
+    let stats = tokio::time::timeout(
+        Duration::from_secs(10),
+        stream_storage_ranges_flat(
+            &mut peers,
+            &mut roots,
+            &pivot.header,
+            &staging,
+            false,
+            false,
+        ),
+    )
+    .await
+    .expect("proof-backed empty storage suffix must NOT spin or retry forever (P1-5)")
+    .expect("storage round succeeded");
+
+    server_handle.abort();
+    assert!(
+        roots.accounts_with_storage_root.is_empty(),
+        "both lower and empty-suffix intervals must complete cleanly"
+    );
+    assert_eq!(stats.slots_downloaded, 4);
+    assert_eq!(stats.accounts_completed, 1);
+}
