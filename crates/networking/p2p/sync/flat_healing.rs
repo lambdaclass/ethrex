@@ -1234,9 +1234,17 @@ enum StoragePrepAction {
 
 struct StoragePrepBatchOutput {
     actions: Vec<StoragePrepAction>,
-    unprocessed: Vec<(usize, Vec<H256>)>,
+    unprocessed: Vec<(usize, Vec<(H256, H256)>)>,
+    stor_caches: [StorageShardReaderCache; PARTITION_SHARD_CONCURRENCY],
     stale: bool,
     prep_budget_hit: bool,
+}
+
+struct GroupAccountResolveOutput {
+    actions: Vec<StoragePrepAction>,
+    resolved: [Vec<(H256, H256)>; PARTITION_SHARD_CONCURRENCY],
+    stor_caches: [StorageShardReaderCache; PARTITION_SHARD_CONCURRENCY],
+    stale: bool,
 }
 
 /// Heal flat storage tries for all contracts in `storage_accounts.healed_accounts`.
@@ -1254,6 +1262,7 @@ pub async fn heal_flat_storage(
     staging: &Arc<SnapFlatStaging>,
     storage_accounts: &mut AccountStorageRoots,
     no_escalate: &HashSet<H256>,
+    start_group: &mut usize,
     peers: &mut PeerHandler,
     staleness_timestamp: u64,
     global_leafs_healed: &mut u64,
@@ -1271,9 +1280,14 @@ pub async fn heal_flat_storage(
     let mut escalated_this_pass: Vec<H256> = Vec::new();
     let mut escalated_set: HashSet<H256> = HashSet::new();
     // Partition candidate worklist by shard (each sorted descending so popping visits ascending
-    // keys within each shard) so parallel multi-shard prep fills full 64-contract waves cleanly.
+    // keys within each shard). Process 4-shard groups at a time so each group resolves accounts
+    // ONCE (dropping `AccountShardReaderCache` before opening storage readers) and reuses 4 warm
+    // persistent `StorageShardReaderCache`s across all waves of that group (zero per-wave file
+    // reopen storms while strictly capping concurrent cached readers at <= 4 * 64 = 256).
     let mut pending_by_shard: [Vec<H256>; SHARD_COUNT] = Default::default();
-    let mut prep_start_shard: usize = 0;
+    let mut resolved_group: [Vec<(H256, H256)>; PARTITION_SHARD_CONCURRENCY] = Default::default();
+    let mut group_stor_caches: [StorageShardReaderCache; PARTITION_SHARD_CONCURRENCY] =
+        Default::default();
 
     while storage_accounts.healed_accounts.len() > escalated_set.len() {
         if current_unix_time() > staleness_timestamp {
@@ -1298,39 +1312,244 @@ pub async fn heal_flat_storage(
                 stale_during_prep = true;
                 break;
             }
-            if pending_by_shard.iter().all(Vec::is_empty) {
-                for (idx, &acct) in storage_accounts.healed_accounts.iter().enumerate() {
-                    if idx > 0 && idx.is_multiple_of(ASYNC_YIELD_CADENCE) {
-                        tokio::task::yield_now().await;
-                    }
-                    if !target_roots.contains_key(&acct) && !escalated_set.contains(&acct) {
-                        pending_by_shard[shard_for_account(acct)].push(acct);
-                    }
-                }
-                for shard_vec in &mut pending_by_shard {
-                    shard_vec.sort_unstable_by(|a, b| b.cmp(a));
-                }
+
+            // If the active 4-shard group is drained, drop its storage caches, pick the next
+            // non-empty 4-shard group, and resolve all its accounts ONCE in parallel.
+            if resolved_group.iter().all(Vec::is_empty) {
+                group_stor_caches = Default::default();
                 if pending_by_shard.iter().all(Vec::is_empty) {
+                    for (idx, &acct) in storage_accounts.healed_accounts.iter().enumerate() {
+                        if idx > 0 && idx.is_multiple_of(ASYNC_YIELD_CADENCE) {
+                            tokio::task::yield_now().await;
+                        }
+                        if !target_roots.contains_key(&acct) && !escalated_set.contains(&acct) {
+                            pending_by_shard[shard_for_account(acct)].push(acct);
+                        }
+                    }
+                    for shard_vec in &mut pending_by_shard {
+                        shard_vec.sort_unstable_by(|a, b| b.cmp(a));
+                    }
+                    if pending_by_shard.iter().all(Vec::is_empty) {
+                        break;
+                    }
+                }
+
+                const GROUP_COUNT: usize = SHARD_COUNT / PARTITION_SHARD_CONCURRENCY;
+                // Bound account resolution per shard so a huge shard group resolves in ~50ms
+                // and immediately dispatches healing waves instead of starving across pivots.
+                const RESOLVE_BATCH_PER_SHARD: usize = 2_048;
+                let mut picked_group = None;
+                for offset in 0..GROUP_COUNT {
+                    let g = (*start_group + offset) % GROUP_COUNT;
+                    let base = g * PARTITION_SHARD_CONCURRENCY;
+                    if (base..base + PARTITION_SHARD_CONCURRENCY)
+                        .any(|s| !pending_by_shard[s].is_empty())
+                    {
+                        picked_group = Some(g);
+                        *start_group = (g + 1) % GROUP_COUNT;
+                        break;
+                    }
+                }
+                let Some(g) = picked_group else {
                     break;
+                };
+                let base = g * PARTITION_SHARD_CONCURRENCY;
+                type RawSlotBatch = Vec<(H256, Option<H256>)>;
+                let mut raw_group: [RawSlotBatch; PARTITION_SHARD_CONCURRENCY] = Default::default();
+                for (slot, raw_slot) in raw_group.iter_mut().enumerate() {
+                    let shard = base + slot;
+                    // Drain up to `RESOLVE_BATCH_PER_SHARD` in ascending order (pop from descending vec).
+                    let cap = pending_by_shard[shard].len().min(RESOLVE_BATCH_PER_SHARD);
+                    let mut cands = Vec::with_capacity(cap);
+                    while cands.len() < RESOLVE_BATCH_PER_SHARD {
+                        let Some(account_hash) = pending_by_shard[shard].pop() else {
+                            break;
+                        };
+                        if !storage_accounts.healed_accounts.contains(&account_hash)
+                            || target_roots.contains_key(&account_hash)
+                            || escalated_set.contains(&account_hash)
+                        {
+                            continue;
+                        }
+                        let verified_root = storage_accounts
+                            .verified_storage_roots
+                            .get(&account_hash)
+                            .copied();
+                        cands.push((account_hash, verified_root));
+                    }
+                    *raw_slot = cands;
+                }
+
+                if raw_group.iter().all(Vec::is_empty) {
+                    continue;
+                }
+
+                let resolve_out = staging
+                    .spawn_blocking_guarded(
+                        move |st| -> Result<GroupAccountResolveOutput, SyncError> {
+                            let stale_flag = AtomicBool::new(false);
+                            type SlotResolveRes = (
+                                Vec<StoragePrepAction>,
+                                Vec<(H256, H256)>,
+                                StorageShardReaderCache,
+                            );
+                            let slot_results: Vec<Result<SlotResolveRes, SyncError>> = raw_group
+                                .into_par_iter()
+                                .map(|cands| -> Result<SlotResolveRes, SyncError> {
+                                    if cands.is_empty() {
+                                        return Ok((
+                                            Vec::new(),
+                                            Vec::new(),
+                                            StorageShardReaderCache::new(),
+                                        ));
+                                    }
+                                    let mut actions = Vec::new();
+                                    let mut empty_or_missing_check = Vec::new();
+                                    let mut to_index = Vec::new();
+
+                                    // Phase A: Account lookups only (`AccountShardReaderCache` dropped before Phase B).
+                                    {
+                                        let mut acct_cache = AccountShardReaderCache::new();
+                                        for (i, (account_hash, verified_root)) in
+                                            cands.into_iter().enumerate()
+                                        {
+                                            if i > 0
+                                                && i.is_multiple_of(256)
+                                                && (stale_flag.load(Ordering::Acquire)
+                                                    || current_unix_time() > staleness_timestamp)
+                                            {
+                                                stale_flag.store(true, Ordering::Release);
+                                                break;
+                                            }
+                                            let Some(account) = st.get_account_cached(
+                                                &mut acct_cache,
+                                                account_hash,
+                                            )?
+                                            else {
+                                                empty_or_missing_check.push(account_hash);
+                                                continue;
+                                            };
+                                            if account.storage_root == *EMPTY_TRIE_HASH {
+                                                empty_or_missing_check.push(account_hash);
+                                                continue;
+                                            }
+                                            if verified_root == Some(account.storage_root) {
+                                                actions.push(StoragePrepAction::VerifiedMatch(
+                                                    account_hash,
+                                                    account.storage_root,
+                                                ));
+                                                continue;
+                                            }
+                                            to_index.push((account_hash, account.storage_root));
+                                        }
+                                    }
+
+                                    // Open this shard's persistent `StorageShardReaderCache` and
+                                    // clean any stale slots on missing/EOA accounts.
+                                    let mut stor_cache = StorageShardReaderCache::new();
+                                    if !stale_flag.load(Ordering::Acquire) {
+                                        for (i, account_hash) in
+                                            empty_or_missing_check.into_iter().enumerate()
+                                        {
+                                            if i > 0
+                                                && i.is_multiple_of(256)
+                                                && (stale_flag.load(Ordering::Acquire)
+                                                    || current_unix_time() > staleness_timestamp)
+                                            {
+                                                stale_flag.store(true, Ordering::Release);
+                                                break;
+                                            }
+                                            if st.account_has_any_storage_cached(
+                                                &mut stor_cache,
+                                                account_hash,
+                                            )? {
+                                                st.delete_slot_range_cached(
+                                                    &mut stor_cache,
+                                                    account_hash,
+                                                    H256::zero(),
+                                                    H256::repeat_byte(0xff),
+                                                    None,
+                                                )?;
+                                            }
+                                            actions.push(StoragePrepAction::RemoveMissingOrEmpty(
+                                                account_hash,
+                                            ));
+                                        }
+                                    }
+                                    // Reverse so `.pop()` visits in strictly ascending key order!
+                                    to_index.reverse();
+                                    Ok((actions, to_index, stor_cache))
+                                })
+                                .collect();
+
+                            let mut all_actions = Vec::new();
+                            let mut resolved: [Vec<(H256, H256)>; PARTITION_SHARD_CONCURRENCY] =
+                                Default::default();
+                            let mut stor_caches: [StorageShardReaderCache;
+                                PARTITION_SHARD_CONCURRENCY] = Default::default();
+                            for (slot, res) in slot_results.into_iter().enumerate() {
+                                let (actions, to_index, cache) = res?;
+                                all_actions.extend(actions);
+                                resolved[slot] = to_index;
+                                stor_caches[slot] = cache;
+                            }
+                            Ok(GroupAccountResolveOutput {
+                                actions: all_actions,
+                                resolved,
+                                stor_caches,
+                                stale: stale_flag.load(Ordering::Acquire),
+                            })
+                        },
+                    )
+                    .await?;
+
+                for action in resolve_out.actions {
+                    match action {
+                        StoragePrepAction::RemoveMissingOrEmpty(account_hash) => {
+                            storage_accounts.healed_accounts.remove(&account_hash);
+                            storage_accounts
+                                .incomplete_bulk_accounts
+                                .remove(&account_hash);
+                            storage_accounts
+                                .verified_storage_roots
+                                .remove(&account_hash);
+                        }
+                        StoragePrepAction::VerifiedMatch(account_hash, storage_root) => {
+                            if storage_accounts.is_verified_for_root(account_hash, storage_root) {
+                                storage_accounts.record_reused_storage();
+                                timings.storage_accounts_reused += 1;
+                            } else {
+                                storage_accounts
+                                    .record_verified_storage_root(account_hash, storage_root);
+                            }
+                            storage_accounts.healed_accounts.remove(&account_hash);
+                        }
+                        StoragePrepAction::NeedsHeal { .. } => {}
+                    }
+                }
+                if resolve_out.stale {
+                    stale_during_prep = true;
+                    break;
+                }
+                resolved_group = resolve_out.resolved;
+                group_stor_caches = resolve_out.stor_caches;
+                if resolved_group.iter().all(Vec::is_empty) {
+                    continue;
                 }
             }
 
-            let active_shards = pending_by_shard.iter().filter(|v| !v.is_empty()).count();
-            if active_shards == 0 {
-                break;
+            let active_slots = resolved_group.iter().filter(|v| !v.is_empty()).count();
+            if active_slots == 0 {
+                continue;
             }
             let remaining_slots = STORAGE_HEAL_WAVE_SIZE - target_roots.len();
-            let per_shard_cap = ((remaining_slots * 4) / active_shards).clamp(4, 64);
-            type ShardPrepBatch = (usize, Vec<(H256, Option<H256>)>);
-            let mut shard_batches: Vec<ShardPrepBatch> = Vec::with_capacity(active_shards);
-            for offset in 0..SHARD_COUNT {
-                let shard = (prep_start_shard + offset) % SHARD_COUNT;
-                if pending_by_shard[shard].is_empty() {
-                    continue;
-                }
-                let mut batch = Vec::with_capacity(per_shard_cap);
-                while batch.len() < per_shard_cap {
-                    let Some(account_hash) = pending_by_shard[shard].pop() else {
+            let per_slot_cap = ((remaining_slots * 4) / active_slots).clamp(8, 64);
+            let mut slot_batches: [Vec<(H256, H256)>; PARTITION_SHARD_CONCURRENCY] =
+                Default::default();
+            for slot in 0..PARTITION_SHARD_CONCURRENCY {
+                let mut batch = Vec::with_capacity(per_slot_cap);
+                while batch.len() < per_slot_cap {
+                    let Some((account_hash, storage_root)) = resolved_group[slot].pop() else {
                         break;
                     };
                     if !storage_accounts.healed_accounts.contains(&account_hash)
@@ -1339,217 +1558,149 @@ pub async fn heal_flat_storage(
                     {
                         continue;
                     }
-                    let verified_root = storage_accounts
-                        .verified_storage_roots
-                        .get(&account_hash)
-                        .copied();
-                    batch.push((account_hash, verified_root));
+                    batch.push((account_hash, storage_root));
                 }
-                if !batch.is_empty() {
-                    shard_batches.push((shard, batch));
-                }
+                slot_batches[slot] = batch;
             }
-            prep_start_shard = (prep_start_shard + PARTITION_SHARD_CONCURRENCY) % SHARD_COUNT;
-            if shard_batches.is_empty() {
-                break;
+            if slot_batches.iter().all(Vec::is_empty) {
+                continue;
             }
 
             let already_ready = !target_roots.is_empty();
             let prep_deadline = verify_t0 + STORAGE_HEAL_PREP_BUDGET;
-            let prep_out = staging
-                .spawn_blocking_guarded(move |st| -> Result<StoragePrepBatchOutput, SyncError> {
-                    let ready_total = AtomicUsize::new(0);
-                    let has_ready = AtomicBool::new(already_ready);
-                    let stale_flag = AtomicBool::new(false);
-                    let budget_flag = AtomicBool::new(false);
-                    let mut all_actions = Vec::new();
-                    let mut all_unprocessed: Vec<(usize, Vec<H256>)> = Vec::new();
+            let caches_in = std::mem::take(&mut group_stor_caches);
+            let prep_out =
+                staging
+                    .spawn_blocking_guarded(
+                        move |st| -> Result<StoragePrepBatchOutput, SyncError> {
+                            let ready_total = AtomicUsize::new(0);
+                            let has_ready = AtomicBool::new(already_ready);
+                            let stale_flag = AtomicBool::new(false);
+                            let budget_flag = AtomicBool::new(false);
 
-                    // Scan at most `PARTITION_SHARD_CONCURRENCY` (4) shards in parallel, dropping
-                    // `AccountShardReaderCache` before opening `StorageShardReaderCache` so peak
-                    // concurrent cached readers stay <= 4 * 64 = 256 while preparing waves 4x faster.
-                    for chunk in shard_batches.chunks_mut(PARTITION_SHARD_CONCURRENCY) {
-                        let stop_before_chunk = stale_flag.load(Ordering::Acquire)
-                            || budget_flag.load(Ordering::Acquire)
-                            || ready_total.load(Ordering::Acquire) >= remaining_slots;
-                        if stop_before_chunk {
-                            for (shard, cands) in chunk.iter_mut() {
-                                if !cands.is_empty() {
-                                    all_unprocessed
-                                        .push((*shard, cands.drain(..).map(|(a, _)| a).collect()));
-                                }
+                            // Reuse the 4 persistent warm `StorageShardReaderCache`s in parallel across
+                            // waves (zero per-wave `File::open` or `AccountShardReaderCache` overhead!).
+                            type SlotPrepRes = (
+                                usize,
+                                Vec<StoragePrepAction>,
+                                Vec<(H256, H256)>,
+                                StorageShardReaderCache,
+                            );
+                            let slot_res: Vec<Result<SlotPrepRes, SyncError>> = slot_batches
+                        .into_par_iter()
+                        .zip(caches_in.into_par_iter())
+                        .enumerate()
+                        .map(|(slot, (cands, mut stor_cache))| -> Result<SlotPrepRes, SyncError> {
+                            if cands.is_empty() {
+                                return Ok((slot, Vec::new(), Vec::new(), stor_cache));
                             }
-                            continue;
-                        }
-
-                        type ShardPrepRes = (usize, Vec<StoragePrepAction>, Vec<H256>);
-                        let chunk_res: Vec<Result<ShardPrepRes, SyncError>> = chunk
-                            .par_iter_mut()
-                            .map(|(shard, cands)| -> Result<ShardPrepRes, SyncError> {
-                                let shard_id = *shard;
-                                let mut actions = Vec::new();
-                                let mut unprocessed = Vec::new();
-                                let mut empty_or_missing_check: Vec<H256> = Vec::new();
-                                let mut to_index: Vec<(H256, H256)> = Vec::new();
-
-                                // Phase A: Account lookups only (`AccountShardReaderCache` dropped before Phase B).
+                            let mut actions = Vec::new();
+                            let mut unprocessed = Vec::new();
+                            let mut idx_iter = cands.into_iter();
+                            while let Some((account_hash, storage_root)) = idx_iter.next() {
+                                let ready_now = ready_total.load(Ordering::Acquire);
+                                if ready_now >= remaining_slots {
+                                    unprocessed.push((account_hash, storage_root));
+                                    unprocessed.extend(idx_iter);
+                                    break;
+                                }
+                                if has_ready.load(Ordering::Acquire)
+                                    && Instant::now() >= prep_deadline
                                 {
-                                    let mut acct_cache = AccountShardReaderCache::new();
-                                    let mut iter = std::mem::take(cands).into_iter();
-                                    while let Some((account_hash, verified_root)) = iter.next() {
-                                        if stale_flag.load(Ordering::Acquire)
-                                            || current_unix_time() > staleness_timestamp
-                                        {
-                                            stale_flag.store(true, Ordering::Release);
-                                            unprocessed.push(account_hash);
-                                            unprocessed.extend(iter.map(|(a, _)| a));
-                                            break;
-                                        }
-                                        let Some(account) =
-                                            st.get_account_cached(&mut acct_cache, account_hash)?
-                                        else {
-                                            empty_or_missing_check.push(account_hash);
-                                            continue;
-                                        };
-                                        if account.storage_root == *EMPTY_TRIE_HASH {
-                                            empty_or_missing_check.push(account_hash);
-                                            continue;
-                                        }
-                                        if verified_root == Some(account.storage_root) {
+                                    budget_flag.store(true, Ordering::Release);
+                                    unprocessed.push((account_hash, storage_root));
+                                    unprocessed.extend(idx_iter);
+                                    break;
+                                }
+                                if stale_flag.load(Ordering::Acquire)
+                                    || current_unix_time() > staleness_timestamp
+                                {
+                                    stale_flag.store(true, Ordering::Release);
+                                    unprocessed.push((account_hash, storage_root));
+                                    unprocessed.extend(idx_iter);
+                                    break;
+                                }
+
+                                match st.build_storage_hash_index_until_cached(
+                                    &mut stor_cache,
+                                    account_hash,
+                                    STORAGE_HASH_CACHE_DEPTH,
+                                    staleness_timestamp,
+                                    Some((prep_deadline, &has_ready)),
+                                )? {
+                                    StorageIndexBuildOutcome::Stale => {
+                                        stale_flag.store(true, Ordering::Release);
+                                        unprocessed.push((account_hash, storage_root));
+                                        unprocessed.extend(idx_iter);
+                                        break;
+                                    }
+                                    StorageIndexBuildOutcome::PrepBudgetExceeded => {
+                                        budget_flag.store(true, Ordering::Release);
+                                        unprocessed.push((account_hash, storage_root));
+                                        unprocessed.extend(idx_iter);
+                                        break;
+                                    }
+                                    StorageIndexBuildOutcome::Ready(local_root, idx) => {
+                                        if local_root == storage_root {
                                             actions.push(StoragePrepAction::VerifiedMatch(
                                                 account_hash,
-                                                account.storage_root,
+                                                storage_root,
                                             ));
                                             continue;
                                         }
-                                        to_index.push((account_hash, account.storage_root));
+                                        let reserved = ready_total
+                                            .try_update(
+                                                Ordering::AcqRel,
+                                                Ordering::Acquire,
+                                                |cur| (cur < remaining_slots).then_some(cur + 1),
+                                            )
+                                            .is_ok();
+                                        if !reserved {
+                                            unprocessed.push((account_hash, storage_root));
+                                            unprocessed.extend(idx_iter);
+                                            break;
+                                        }
+                                        has_ready.store(true, Ordering::Release);
+                                        actions.push(StoragePrepAction::NeedsHeal {
+                                            account_hash,
+                                            storage_root,
+                                            hash_index: idx,
+                                        });
                                     }
                                 }
-
-                                // Phase B: Stale storage cleanup & `build_storage_hash_index_until_cached`.
-                                if !empty_or_missing_check.is_empty() || !to_index.is_empty() {
-                                    let mut stor_cache = StorageShardReaderCache::new();
-                                    for account_hash in empty_or_missing_check {
-                                        if st.account_has_any_storage_cached(
-                                            &mut stor_cache,
-                                            account_hash,
-                                        )? {
-                                            st.delete_slot_range_cached(
-                                                &mut stor_cache,
-                                                account_hash,
-                                                H256::zero(),
-                                                H256::repeat_byte(0xff),
-                                                None,
-                                            )?;
-                                        }
-                                        actions.push(StoragePrepAction::RemoveMissingOrEmpty(
-                                            account_hash,
-                                        ));
-                                    }
-
-                                    let mut idx_iter = to_index.into_iter();
-                                    while let Some((account_hash, storage_root)) = idx_iter.next() {
-                                        let ready_now = ready_total.load(Ordering::Acquire);
-                                        if ready_now >= remaining_slots {
-                                            unprocessed.push(account_hash);
-                                            unprocessed.extend(idx_iter.map(|(a, _)| a));
-                                            break;
-                                        }
-                                        if has_ready.load(Ordering::Acquire)
-                                            && Instant::now() >= prep_deadline
-                                        {
-                                            budget_flag.store(true, Ordering::Release);
-                                            unprocessed.push(account_hash);
-                                            unprocessed.extend(idx_iter.map(|(a, _)| a));
-                                            break;
-                                        }
-                                        if stale_flag.load(Ordering::Acquire)
-                                            || current_unix_time() > staleness_timestamp
-                                        {
-                                            stale_flag.store(true, Ordering::Release);
-                                            unprocessed.push(account_hash);
-                                            unprocessed.extend(idx_iter.map(|(a, _)| a));
-                                            break;
-                                        }
-
-                                        match st.build_storage_hash_index_until_cached(
-                                            &mut stor_cache,
-                                            account_hash,
-                                            STORAGE_HASH_CACHE_DEPTH,
-                                            staleness_timestamp,
-                                            Some((prep_deadline, &has_ready)),
-                                        )? {
-                                            StorageIndexBuildOutcome::Stale => {
-                                                stale_flag.store(true, Ordering::Release);
-                                                unprocessed.push(account_hash);
-                                                unprocessed.extend(idx_iter.map(|(a, _)| a));
-                                                break;
-                                            }
-                                            StorageIndexBuildOutcome::PrepBudgetExceeded => {
-                                                budget_flag.store(true, Ordering::Release);
-                                                unprocessed.push(account_hash);
-                                                unprocessed.extend(idx_iter.map(|(a, _)| a));
-                                                break;
-                                            }
-                                            StorageIndexBuildOutcome::Ready(local_root, idx) => {
-                                                if local_root == storage_root {
-                                                    actions.push(StoragePrepAction::VerifiedMatch(
-                                                        account_hash,
-                                                        storage_root,
-                                                    ));
-                                                    continue;
-                                                }
-                                                let reserved = ready_total
-                                                    .try_update(
-                                                        Ordering::AcqRel,
-                                                        Ordering::Acquire,
-                                                        |cur| {
-                                                            (cur < remaining_slots)
-                                                                .then_some(cur + 1)
-                                                        },
-                                                    )
-                                                    .is_ok();
-                                                if !reserved {
-                                                    unprocessed.push(account_hash);
-                                                    unprocessed.extend(idx_iter.map(|(a, _)| a));
-                                                    break;
-                                                }
-                                                has_ready.store(true, Ordering::Release);
-                                                actions.push(StoragePrepAction::NeedsHeal {
-                                                    account_hash,
-                                                    storage_root,
-                                                    hash_index: idx,
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
-
-                                Ok((shard_id, actions, unprocessed))
-                            })
-                            .collect();
-
-                        for res in chunk_res {
-                            let (shard_id, actions, unprocessed) = res?;
-                            all_actions.extend(actions);
-                            if !unprocessed.is_empty() {
-                                all_unprocessed.push((shard_id, unprocessed));
                             }
-                        }
-                    }
+                            Ok((slot, actions, unprocessed, stor_cache))
+                        })
+                        .collect();
 
-                    Ok(StoragePrepBatchOutput {
-                        actions: all_actions,
-                        unprocessed: all_unprocessed,
-                        stale: stale_flag.load(Ordering::Acquire),
-                        prep_budget_hit: budget_flag.load(Ordering::Acquire),
-                    })
-                })
-                .await?;
+                            let mut all_actions = Vec::new();
+                            let mut all_unprocessed: Vec<(usize, Vec<(H256, H256)>)> = Vec::new();
+                            let mut stor_caches: [StorageShardReaderCache;
+                                PARTITION_SHARD_CONCURRENCY] = Default::default();
+                            for res in slot_res {
+                                let (slot, actions, unprocessed, cache) = res?;
+                                all_actions.extend(actions);
+                                if !unprocessed.is_empty() {
+                                    all_unprocessed.push((slot, unprocessed));
+                                }
+                                stor_caches[slot] = cache;
+                            }
 
-            for (shard_id, unprocessed) in prep_out.unprocessed {
-                for acct in unprocessed.into_iter().rev() {
-                    pending_by_shard[shard_id].push(acct);
+                            Ok(StoragePrepBatchOutput {
+                                actions: all_actions,
+                                unprocessed: all_unprocessed,
+                                stor_caches,
+                                stale: stale_flag.load(Ordering::Acquire),
+                                prep_budget_hit: budget_flag.load(Ordering::Acquire),
+                            })
+                        },
+                    )
+                    .await?;
+
+            group_stor_caches = prep_out.stor_caches;
+            for (slot, unprocessed) in prep_out.unprocessed {
+                for pair in unprocessed.into_iter().rev() {
+                    resolved_group[slot].push(pair);
                 }
             }
             for action in prep_out.actions {

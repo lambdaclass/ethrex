@@ -1313,6 +1313,7 @@ async fn snap1_ethrexdb_direct_sync(
         let mut heavy_escalation_count: HashMap<H256, u8> = HashMap::new();
         let mut escalated_on_current_pivot: HashSet<H256> = HashSet::new();
         let mut partition_start_shard: usize = 0;
+        let mut heal_group_cursor: usize = 0;
         while !healing_done {
             if block_is_stale(pivot_header) {
                 let old_pivot = pivot_header.number;
@@ -1469,7 +1470,7 @@ async fn snap1_ethrexdb_direct_sync(
                     storage_accounts.accounts_with_storage_root.remove(&acct);
                     storage_accounts.healed_accounts.insert(acct);
                     storage_accounts.incomplete_bulk_accounts.insert(acct);
-                    if was_in_progress {
+                    if was_in_progress || round_stats.progressed_accounts.contains(&acct) {
                         interrupted_in_progress.insert(acct);
                     }
                 }
@@ -1495,7 +1496,8 @@ async fn snap1_ethrexdb_direct_sync(
                         let (fresh_tries, total_tries) =
                             bulk_redownload_attempts.entry(acct).or_insert((0, 0));
                         *total_tries = total_tries.saturating_add(1);
-                        if pivot_fresh {
+                        let made_progress = round_stats.progressed_accounts.contains(&acct);
+                        if pivot_fresh && !made_progress {
                             *fresh_tries = fresh_tries.saturating_add(1);
                         }
                         if *fresh_tries >= 2 || *total_tries >= 4 {
@@ -1574,6 +1576,7 @@ async fn snap1_ethrexdb_direct_sync(
                     &staging,
                     &mut storage_accounts,
                     &no_escalate,
+                    &mut heal_group_cursor,
                     peers,
                     calculate_staleness_timestamp(pivot_header.timestamp),
                     &mut global_storage_leafs_healed,
@@ -1596,7 +1599,11 @@ async fn snap1_ethrexdb_direct_sync(
                 FlatStorageHealOutcome::Stale { escalated }
                 | FlatStorageHealOutcome::EscalatedHeavy(escalated) => {
                     if !escalated.is_empty() {
-                        for &acct in &escalated {
+                        let escalated_to_clear: Vec<H256> = escalated
+                            .into_iter()
+                            .filter(|a| !bulk_exhausted.contains(a))
+                            .collect();
+                        for &acct in &escalated_to_clear {
                             escalated_on_current_pivot.insert(acct);
                             heavy_escalation_count
                                 .entry(acct)
@@ -1606,9 +1613,12 @@ async fn snap1_ethrexdb_direct_sync(
                         // Clear stale partial staged slots so the upcoming bulk `GetStorageRanges`
                         // pass produces an exact local storage root (even for multi-interval
                         // mega-contracts) and crash-recovers cleanly if interrupted.
-                        if let Err(err) =
-                            clear_escalated_storage_accounts(&staging, escalated, &mut heal_timings)
-                                .await
+                        if let Err(err) = clear_escalated_storage_accounts(
+                            &staging,
+                            escalated_to_clear,
+                            &mut heal_timings,
+                        )
+                        .await
                         {
                             let _ = bg_codes.cancel_and_drain().await;
                             return Err(err);

@@ -1976,11 +1976,13 @@ async fn unchanged_storage_root_preserved_across_pivot_and_changed_contract_heal
     );
 
     let no_escalate = std::collections::HashSet::new();
+    let mut heal_group = 0usize;
     let storage_outcome = heal_flat_storage(
         p2_block.header.state_root,
         &staging,
         &mut storage_accounts,
         &no_escalate,
+        &mut heal_group,
         &mut peers,
         deadline,
         &mut storage_leafs,
@@ -3043,11 +3045,13 @@ async fn healed_empty_and_incomplete_storage_routes_to_bulk_ranges_while_delta_u
     // 4. Incremental `GetTrieNodes` delta healing touches ONLY `delta_addr`'s 1 modified slot!
     let mut storage_leafs = 0u64;
     let deadline = current_unix_time() + 15;
+    let mut heal_group = 0usize;
     let storage_outcome = heal_flat_storage(
         pivot.header.state_root,
         &staging,
         &mut storage_accounts,
         &bulk_exhausted,
+        &mut heal_group,
         &mut peers,
         deadline,
         &mut storage_leafs,
@@ -3290,11 +3294,13 @@ async fn partially_downloaded_heavy_contract_escalates_to_bulk_ranges_and_conver
 
     // 1. First `heal_flat_storage` pass MUST finish `delta_addr` AND evict/escalate `heavy_addr`
     //    well before downloading all 1,600 leaves via slow `GetTrieNodes`!
+    let mut heal_group = 0usize;
     let outcome = heal_flat_storage(
         pivot.header.state_root,
         &staging,
         &mut storage_accounts,
         &no_escalate,
+        &mut heal_group,
         &mut peers,
         deadline,
         &mut storage_leafs,
@@ -3375,6 +3381,7 @@ async fn partially_downloaded_heavy_contract_escalates_to_bulk_ranges_and_conver
         &staging,
         &mut storage_accounts,
         &no_escalate,
+        &mut heal_group,
         &mut peers,
         deadline,
         &mut storage_leafs,
@@ -3429,4 +3436,187 @@ async fn partially_downloaded_heavy_contract_escalates_to_bulk_ranges_and_conver
             .expect("healed delta slot 7"),
         Some(U256::from(888_888))
     );
+}
+
+/// Regression test proving that under `FreshRootsBoundedDeferral`, a multi-interval contract
+/// encountering >= 2 transient `EmptyResponse` failures from pruned/flaky peers interleaved
+/// with valid range responses resets its consecutive failure counters and completes 100% via
+/// bulk `GetStorageRanges` without being falsely deferred to `dispatched_failed_accounts` or
+/// forced into `bulk_exhausted`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_interval_bulk_storage_resets_failure_counters_on_verified_progress() {
+    use super::AccountStorageRoots;
+    use super::flat_staging::SnapFlatStaging;
+    use super::storage_ingest::{StorageRangeDeferralMode, stream_storage_ranges_flat};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let genesis = load_l1_genesis_clean();
+
+    let contract_addr = Address::from_low_u64_be(0xaa01);
+    let contract_hash = keccak(contract_addr.as_bytes());
+    const TOTAL_SLOTS: u64 = 120;
+    let storage: BTreeMap<U256, U256> = (1u64..=TOTAL_SLOTS)
+        .map(|i| (U256::from(i), U256::from(500_000 + i)))
+        .collect();
+
+    let mut alloc = BTreeMap::new();
+    alloc.insert(
+        contract_addr,
+        GenesisAccount {
+            balance: U256::from(100),
+            nonce: 1,
+            code: vec![0x60, 0x01, 0x60, 0x00, 0xf3].into(),
+            storage,
+        },
+    );
+
+    let mut good_provider = Store::new("", EngineType::InMemory).expect("good provider");
+    good_provider
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("good genesis");
+    let mut pivot = genesis.get_block();
+    pivot.header.parent_hash = pivot.hash();
+    pivot.header.number = 1;
+    pivot.header.timestamp = current_unix_time();
+    pivot.header.state_root = good_provider
+        .setup_genesis_state_trie(alloc)
+        .await
+        .expect("seed good trie");
+    pivot.header.hash = Default::default();
+    let pivot_hash = pivot.hash();
+    good_provider
+        .add_block(pivot.clone())
+        .await
+        .expect("add pivot");
+    good_provider
+        .forkchoice_update(vec![(1, pivot_hash)], 1, pivot_hash, None, None)
+        .await
+        .expect("fcu");
+
+    let storage_root = good_provider
+        .get_account_state_by_root_and_acc_hash(pivot.header.state_root, contract_hash)
+        .expect("get acct")
+        .expect("present")
+        .storage_root;
+
+    // Two pruned/empty peers that lack pivot 1's state and therefore return `EmptyResponse`
+    // for every `GetStorageRanges` request (reproducing >= 2 transient empty replies across
+    // parallel sub-intervals alongside a healthy peer).
+    let mut empty_provider_1 = Store::new("", EngineType::InMemory).expect("empty 1");
+    empty_provider_1
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("empty 1 genesis");
+    let mut empty_provider_2 = Store::new("", EngineType::InMemory).expect("empty 2");
+    empty_provider_2
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("empty 2 genesis");
+
+    let flaky_1 = p2p_context(77, empty_provider_1);
+    flaky_1.blockchain.set_synced();
+    let flaky_1_node = flaky_1.local_node.clone();
+    let flaky_1_handle = tokio::spawn(serve_p2p_requests(flaky_1));
+
+    let flaky_2 = p2p_context(78, empty_provider_2);
+    flaky_2.blockchain.set_synced();
+    let flaky_2_node = flaky_2.local_node.clone();
+    let flaky_2_handle = tokio::spawn(serve_p2p_requests(flaky_2));
+
+    let good_server = p2p_context(79, good_provider);
+    good_server.blockchain.set_synced();
+    let good_node = good_server.local_node.clone();
+    let good_handle = tokio::spawn(serve_p2p_requests(good_server));
+
+    let mut client_store = Store::new("", EngineType::InMemory).expect("client");
+    client_store
+        .add_initial_state(genesis)
+        .await
+        .expect("client genesis");
+    let client_ctx = p2p_context(80, client_store);
+    let initiator = RLPxInitiator::spawn(client_ctx.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    initiator.initiate(flaky_1_node).expect("dial flaky 1");
+    initiator.initiate(flaky_2_node).expect("dial flaky 2");
+    initiator.initiate(good_node).expect("dial good");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while client_ctx.table.peer_count().await.expect("count") < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("connect all 3 peers");
+
+    let mut peers = PeerHandler::new(client_ctx.table.clone(), initiator);
+    let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("stage")).expect("stage"));
+
+    // Split into 4 parallel sub-intervals (starting at `0x00..01`, mirroring real
+    // `stream_storage_ranges_flat` post-split chunks where `start_hash > 0`) so multiple
+    // sub-ranges dispatch concurrently across both flaky peers (emitting >= 2 EmptyResponses)
+    // and the healthy peer!
+    let i1_start = H256::from_low_u64_be(1);
+    let mut i1_end = H256::repeat_byte(0xff);
+    i1_end.0[0] = 0x3f;
+    let mut i2_start = H256::zero();
+    i2_start.0[0] = 0x40;
+    let mut i2_end = H256::repeat_byte(0xff);
+    i2_end.0[0] = 0x7f;
+    let mut i3_start = H256::zero();
+    i3_start.0[0] = 0x80;
+    let mut i3_end = H256::repeat_byte(0xff);
+    i3_end.0[0] = 0xbf;
+    let mut i4_start = H256::zero();
+    i4_start.0[0] = 0xc0;
+
+    let mut roots = AccountStorageRoots::default();
+    roots.accounts_with_storage_root.insert(
+        contract_hash,
+        (
+            Some(storage_root),
+            vec![
+                (i1_start, i1_end),
+                (i2_start, i2_end),
+                (i3_start, i3_end),
+                (i4_start, H256::repeat_byte(0xff)),
+            ],
+        ),
+    );
+
+    let stats = tokio::time::timeout(
+        Duration::from_secs(20),
+        stream_storage_ranges_flat(
+            &mut peers,
+            &mut roots,
+            &pivot.header,
+            &staging,
+            StorageRangeDeferralMode::FreshRootsBoundedDeferral,
+            true,
+        ),
+    )
+    .await
+    .expect("multi-interval bulk download must complete without premature deferral")
+    .expect("storage round ok");
+
+    flaky_1_handle.abort();
+    flaky_2_handle.abort();
+    good_handle.abort();
+
+    assert_eq!(stats.accounts_completed, 1);
+    assert_eq!(stats.slots_downloaded, TOTAL_SLOTS);
+    assert!(
+        stats.dispatched_failed_accounts.is_empty(),
+        "transient EmptyResponses interleaved with verified progress must NOT defer the contract"
+    );
+    assert!(
+        stats.progressed_accounts.contains(&contract_hash),
+        "verified interval responses must mark contract in progressed_accounts"
+    );
+    assert!(roots.accounts_with_storage_root.is_empty());
+    assert!(roots.incomplete_bulk_accounts.is_empty());
+
+    let (local_root, _) = staging
+        .build_storage_hash_index(contract_hash, 3)
+        .expect("hash index");
+    assert_eq!(local_root, storage_root);
 }

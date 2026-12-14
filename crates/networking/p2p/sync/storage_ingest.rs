@@ -103,9 +103,12 @@ pub struct StorageIngestStats {
     pub accounts_reused: u64,
     pub accounts_deferred_stale_root: u64,
     /// Accounts that were individually dispatched and explicitly deferred after repeated
-    /// empty/proof-mismatch failures (excludes untouched accounts swept by mass-stale or
-    /// left behind when the pivot went stale).
+    /// consecutive empty/timeout/proof-mismatch failures with zero verified progress (excludes
+    /// untouched accounts swept by mass-stale or left behind when the pivot went stale).
     pub dispatched_failed_accounts: HashSet<H256>,
+    /// Accounts that received at least one verified storage range or verified empty interval
+    /// during this round (used to distinguish genuine progress from unservable roots).
+    pub progressed_accounts: HashSet<H256>,
     pub wait_peer_ms: u64,
     pub verify_cpu_ms: u64,
     pub disk_write_ms: u64,
@@ -941,6 +944,20 @@ pub async fn stream_storage_ranges_flat(
 ) -> Result<StorageIngestStats, SyncError> {
     let allow_bounded_deferral = deferral_mode.allow_bounded_deferral();
     let roots_may_be_stale = deferral_mode.roots_may_be_stale();
+    // Only record `progressed_accounts` in `FreshRootsBoundedDeferral` (the post-healing bulk
+    // retry path, typically hundreds/thousands of accounts) so initial 29M-account downloads
+    // never allocate a ~1 GiB tracking HashSet.
+    let track_progressed = matches!(
+        deferral_mode,
+        StorageRangeDeferralMode::FreshRootsBoundedDeferral
+    );
+    // Under `FreshRootsBoundedDeferral`, storage roots were freshly verified by State Healing and
+    // multi-interval mega-contracts issue 2,000+ parallel requests across 50+ peers. Require a
+    // streak of consecutive failures with ZERO verified progress before deferring so transient
+    // P2P noise never aborts a 50M-slot bulk download into slow `GetTrieNodes` healing.
+    let empty_defer_threshold: u8 = if roots_may_be_stale { 2 } else { 16 };
+    let peer_fail_defer_threshold: u8 = if roots_may_be_stale { 4 } else { 16 };
+    let proof_mismatch_defer_threshold: u8 = if roots_may_be_stale { 2 } else { 6 };
     let round_start = Instant::now();
     METRICS
         .current_step
@@ -1191,7 +1208,7 @@ pub async fn stream_storage_ranges_flat(
                             .entry(remaining_start)
                             .and_modify(|c| *c = c.saturating_add(1))
                             .or_insert(1);
-                        if *count >= 4 {
+                        if *count >= peer_fail_defer_threshold {
                             deferred_stale[remaining_start] = true;
                             for &acct in owners {
                                 account_storage_roots.healed_accounts.insert(acct);
@@ -1278,7 +1295,7 @@ pub async fn stream_storage_ranges_flat(
                                     .entry(remaining_start)
                                     .and_modify(|c| *c = c.saturating_add(1))
                                     .or_insert(1);
-                                if *count >= 2 {
+                                if *count >= empty_defer_threshold {
                                     deferred_stale[remaining_start] = true;
                                     for &acct in owners {
                                         account_storage_roots.healed_accounts.insert(acct);
@@ -1304,6 +1321,13 @@ pub async fn stream_storage_ranges_flat(
                 }
                 FlatStorageOutcome::EmptyIntervalVerified => {
                     consecutive_stale_responses = 0;
+                    peer_failure_counts.remove(&start_index);
+                    proof_mismatch_counts.remove(&start_index);
+                    if track_progressed {
+                        for &acct in groups[start_index].owners.accounts() {
+                            stats.progressed_accounts.insert(acct);
+                        }
+                    }
                     record_worker_feedback(peers, peer_id, worker_outcome)?;
                     serving_peers.insert(peer_id);
                     if let Some(hash_end) = hash_end {
@@ -1376,7 +1400,7 @@ pub async fn stream_storage_ranges_flat(
                                 .entry(remaining_start)
                                 .and_modify(|c| *c = c.saturating_add(1))
                                 .or_insert(1);
-                            if *count >= 2 {
+                            if *count >= proof_mismatch_defer_threshold {
                                 deferred_stale[remaining_start] = true;
                                 for &acct in owners {
                                     account_storage_roots.healed_accounts.insert(acct);
@@ -1419,6 +1443,24 @@ pub async fn stream_storage_ranges_flat(
                     task_count += 1;
                 }
                 FlatStorageOutcome::Verified(account_storages) => {
+                    // Reset consecutive per-group failure counters whenever verified storage
+                    // arrives for those groups so transient P2P noise on a 16-interval
+                    // mega-contract never accumulates across 2,000+ successful requests.
+                    let verified_end = (start_index + account_storages.len()).min(groups.len());
+                    for (idx, group) in groups
+                        .iter()
+                        .enumerate()
+                        .take(verified_end)
+                        .skip(start_index)
+                    {
+                        peer_failure_counts.remove(&idx);
+                        proof_mismatch_counts.remove(&idx);
+                        if track_progressed {
+                            for &acct in group.owners.accounts() {
+                                stats.progressed_accounts.insert(acct);
+                            }
+                        }
+                    }
                     if hash_end.is_none() {
                         completed[start_index..remaining_start].fill(true);
                     }
