@@ -189,7 +189,7 @@ runs_in = ".github/workflows/pr-main_l1.yaml"
 name = "every table is checked or excluded"
 run = "cargo test -p ethrex-storage --features rocksdb --lib integrity"
 runs_in = ".github/workflows/pr-main_l1.yaml"
-requires = ["every_table_is_checked_or_excluded_with_a_reason"]
+requires = ["every_table_is_checked_or_excluded_with_a_reason"]  # checked there too
 
 [harness.cargo-deny]
 # Advisories and sources of every shipped lockfile (#7726, #7736).

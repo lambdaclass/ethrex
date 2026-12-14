@@ -137,9 +137,15 @@ jobs:
         with:
           cache-pool: l1
 
+      # The table-coverage test is the storage-integrity harness's exhaustiveness test
+      # (.github/soundness-map.toml `requires`): it must be reported as passed, not
+      # filtered out or ignored.
       - name: Run integrity checker tests
+        shell: bash
         run: |
-          cargo test -p ethrex-storage --features rocksdb --lib integrity
+          cargo test -p ethrex-storage --features rocksdb --lib integrity 2>&1 | tee "$RUNNER_TEMP/integrity.log"
+          grep -qE '^test (.*::)?every_table_is_checked_or_excluded_with_a_reason \.\.\. ok$' "$RUNNER_TEMP/integrity.log" || {
+            echo "::error::every_table_is_checked_or_excluded_with_a_reason did not pass"; exit 1; }
           cargo test -p ethrex-storage --features rocksdb --test integrity
 
       # Crash-point matrix: each row aborts a child process at one storage write,
