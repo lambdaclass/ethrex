@@ -227,15 +227,29 @@ const FLAT_KEYS_PER_SHARD: usize = 16;
 /// (foreground lane) and trie-node warming (speculative lane).
 const SHARD_READ_THREADS_MAX: usize = 32;
 
-/// Sizes the persistent shard-read threads from available fast CPUs: keeps a floor of
-/// `SHARDS_IN_FLIGHT_PER_BATCH` (16) so an otherwise idle pool can serve a full foreground batch
-/// concurrently (with active speculative trie warming capped to `<= 25%` on pools of `>= 4`
-/// started workers, or at most `1` under partial startup of `1..=3` workers), while capping at 32
-/// to avoid 64-thread oversubscription on 4-16 thread hosts.
+/// Fast-CPU threshold at or below which hosts (e.g. 6-core SIGMA nodes) use tighter I/O thread
+/// caps to avoid scheduler/futex oversubscription against execution and merkle workers.
+const CONSTRAINED_CPU_THRESHOLD: usize = 6;
+
+/// Upper bound on persistent shard-read threads on `<= CONSTRAINED_CPU_THRESHOLD`-CPU hosts.
+const CONSTRAINED_SHARD_READ_THREADS_MAX: usize = 10;
+
+/// Sizes the persistent shard-read threads from available fast CPUs:
+/// - On `<= 6`-CPU hosts, caps at `10` (`(fast_cpus + 4).clamp(6, 10)`, e.g. `10` on 6 CPUs instead
+///   of `18`) to curb 6-core context-switch and futex contention while keeping 8 foreground
+///   workers alongside `speculative_worker_limit(10) = 2` so cold NVMe batches stay saturated.
+/// - On `> 6`-CPU hosts, keeps the `SHARDS_IN_FLIGHT_PER_BATCH` (16)..`32` range so 8–16+ CPU
+///   hosts (e.g. UTILITY) are unchanged.
 fn shard_read_threads(fast_cpus: usize) -> usize {
-    fast_cpus
-        .saturating_mul(3)
-        .clamp(SHARDS_IN_FLIGHT_PER_BATCH, SHARD_READ_THREADS_MAX)
+    if fast_cpus <= CONSTRAINED_CPU_THRESHOLD {
+        fast_cpus
+            .saturating_add(4)
+            .clamp(6, CONSTRAINED_SHARD_READ_THREADS_MAX)
+    } else {
+        fast_cpus
+            .saturating_mul(3)
+            .clamp(SHARDS_IN_FLIGHT_PER_BATCH, SHARD_READ_THREADS_MAX)
+    }
 }
 
 /// Shards waiting for a shard-read thread in the foreground lane.
@@ -296,8 +310,8 @@ fn drop_shard_contained(read: ShardRead) {
 
 /// Shards of one batch waiting or being read at a time. The batch hands over its next shard
 /// each time one of its shards comes back, keeping a single batch's fan-out bounded to 16 shards
-/// so concurrent batches share larger pools (`> 16` workers) while a single foreground batch can
-/// still saturate all workers at the 16-worker floor.
+/// so concurrent batches share larger pools (`> 16` workers) while `<= 6`-CPU hosts (`6..=10`
+/// workers) drain shards smoothly through the bounded queue without oversubscribing CPUs.
 const SHARDS_IN_FLIGHT_PER_BATCH: usize = 16;
 
 /// A shard of a batched read, run on a shard-read thread.
@@ -1606,24 +1620,26 @@ const GIB: usize = 1024 * 1024 * 1024;
 /// Smallest memory limit for which the flat state cache is enabled by default.
 pub const FLAT_STATE_CACHE_MIN_MEMORY_BYTES: usize = 8 * GIB;
 
-/// Smallest memory limit for which the flat state cache receives the full 4 GiB budget
-/// (3 GiB of storage slots and 1 GiB of accounts). Hosts in
-/// [`FLAT_STATE_CACHE_MIN_MEMORY_BYTES`]..[`FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES`]
-/// (8–24 GiB class) keep the 2 GiB budget so co-located 24 GiB nodes retain comfortable
-/// headroom, while 28–32 GiB constrained hosts (physical 32 GiB hosts typically report
-/// `MemTotal` around 30–32 GiB, keeping the 10 GiB block cache ceiling and 1.25 GiB
-/// bytecode cache) and larger hosts receive the 4 GiB budget.
+/// Smallest memory limit for which the flat state cache steps up above the 2 GiB tier.
+/// Hosts in [`FLAT_STATE_CACHE_MIN_MEMORY_BYTES`]..[`FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES`]
+/// (8–24 GiB class) keep the 2 GiB budget, 28–32 GiB constrained hosts (physical 32 GiB hosts
+/// typically report `MemTotal` around 30–32 GiB) receive a 3 GiB budget (2.25 GiB slots +
+/// 0.75 GiB accounts) alongside the 8.5 GiB block cache ceiling and 1.25 GiB bytecode cache
+/// to leave generous Linux OS page-cache headroom alongside the consensus client, and
+/// unconstrained hosts (`> 32 GiB`) receive the full 4 GiB budget (3 GiB slots + 1 GiB accounts).
 pub const FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES: usize = 28 * GIB;
 
 /// Largest memory limit sized as a constrained host. Up to it the block cache keeps a
-/// lower ceiling ([`CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES`]) and a smaller default
-/// bytecode cache ([`CONSTRAINED_CODE_CACHE_SIZE`]) to leave headroom alongside the flat
-/// state cache (2 GiB under [`FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES`], 4 GiB from there up).
+/// lower ceiling ([`CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES`]), a smaller default
+/// bytecode cache ([`CONSTRAINED_CODE_CACHE_SIZE`]), and a 512 MiB RocksDB DB write-buffer
+/// budget to leave OS page-cache headroom alongside the flat state cache (2 GiB under
+/// [`FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES`], 3 GiB in `28..=32 GiB`).
 pub const CONSTRAINED_MEMORY_MAX_BYTES: usize = 32 * GIB;
 
-/// Block cache ceiling on a constrained host, still above the ~8 GiB floor where the
-/// filter set starts to thrash (see [`MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES`]).
-pub const CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES: usize = 10 * GIB;
+/// Block cache ceiling on a constrained host (`8.5 GiB`), sized after `#7917`
+/// (`optimize_filters_for_hits` + hybrid Ribbon) freed ~1–2 GiB of filter RAM inside the
+/// block cache while staying above the ~8 GiB floor where filters begin to thrash.
+pub const CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES: usize = 8 * GIB + GIB / 2;
 
 /// Default bytecode cache budget on a constrained host: 1.25 GiB.
 pub const CONSTRAINED_CODE_CACHE_SIZE: u64 = 1280 * 1024 * 1024;
@@ -1665,14 +1681,20 @@ pub fn detected_memory_limit_bytes() -> Option<usize> {
 /// - [`FLAT_STATE_CACHE_MIN_MEMORY_BYTES`]..[`FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES`]
 ///   (8–28 GiB, covering 8, 16, and 24 GiB hosts): 1.5 GiB of slots and 0.5 GiB of
 ///   accounts (2 GiB total).
-/// - At or above [`FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES`] (28 GiB+, covering both
-///   32 GiB constrained hosts and larger hosts): 3 GiB of slots and 1 GiB of accounts
-///   (4 GiB total).
+/// - [`FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES`]..=[`CONSTRAINED_MEMORY_MAX_BYTES`]
+///   (28–32 GiB constrained hosts, e.g. 32 GiB SIGMA): 2.25 GiB of slots and 0.75 GiB of
+///   accounts (3 GiB total), reclaiming 1 GiB for the Linux OS page cache.
+/// - Strictly above [`CONSTRAINED_MEMORY_MAX_BYTES`] (> 32 GiB unconstrained hosts, e.g.
+///   64+ GiB UTILITY): 3 GiB of slots and 1 GiB of accounts (4 GiB total).
 pub fn flat_state_cache_budget_for(memory_limit: Option<usize>) -> FlatStateCacheBudget {
     match memory_limit {
-        Some(limit) if limit >= FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES => FlatStateCacheBudget {
+        Some(limit) if limit > CONSTRAINED_MEMORY_MAX_BYTES => FlatStateCacheBudget {
             slot_bytes: 3 * GIB,
             account_bytes: GIB,
+        },
+        Some(limit) if limit >= FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES => FlatStateCacheBudget {
+            slot_bytes: 9 * GIB / 4,
+            account_bytes: 3 * GIB / 4,
         },
         Some(limit) if limit >= FLAT_STATE_CACHE_MIN_MEMORY_BYTES => FlatStateCacheBudget {
             slot_bytes: 3 * GIB / 2,
@@ -18997,6 +19019,10 @@ mod account_code_tests {
             slot_bytes: 3 * GIB / 2,
             account_bytes: GIB / 2,
         };
+        let mid = FlatStateCacheBudget {
+            slot_bytes: 9 * GIB / 4,
+            account_bytes: 3 * GIB / 4,
+        };
         let full = FlatStateCacheBudget {
             slot_bytes: 3 * GIB,
             account_bytes: GIB,
@@ -19028,20 +19054,41 @@ mod account_code_tests {
                 CONSTRAINED_CODE_CACHE_SIZE,
             ),
             (
+                Some(21 * GIB + GIB / 4),
+                small,
+                CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES,
+                CONSTRAINED_CODE_CACHE_SIZE,
+            ),
+            (
                 Some(24 * GIB),
                 small,
-                24 * GIB * 40 / 100,
+                CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES,
                 CONSTRAINED_CODE_CACHE_SIZE,
             ),
             (
                 Some(28 * GIB - 1),
                 small,
-                10 * GIB,
+                CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES,
                 CONSTRAINED_CODE_CACHE_SIZE,
             ),
-            (Some(28 * GIB), full, 10 * GIB, CONSTRAINED_CODE_CACHE_SIZE),
-            (Some(31 * GIB), full, 10 * GIB, CONSTRAINED_CODE_CACHE_SIZE),
-            (Some(32 * GIB), full, 10 * GIB, CONSTRAINED_CODE_CACHE_SIZE),
+            (
+                Some(28 * GIB),
+                mid,
+                CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES,
+                CONSTRAINED_CODE_CACHE_SIZE,
+            ),
+            (
+                Some(31 * GIB),
+                mid,
+                CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES,
+                CONSTRAINED_CODE_CACHE_SIZE,
+            ),
+            (
+                Some(32 * GIB),
+                mid,
+                CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES,
+                CONSTRAINED_CODE_CACHE_SIZE,
+            ),
             (Some(32 * GIB + 1), full, 12 * GIB, CODE_CACHE_MAX_SIZE),
             (Some(33 * GIB), full, 12 * GIB, CODE_CACHE_MAX_SIZE),
             (Some(64 * GIB), full, 12 * GIB, CODE_CACHE_MAX_SIZE),
@@ -19055,20 +19102,23 @@ mod account_code_tests {
             );
             assert_eq!(code_cache_size_for(limit), code, "{limit:?}");
         }
-        // The small 8..24 GiB flat state cache costs less than what the constrained block
-        // and bytecode ceilings give up relative to the unconstrained ceilings.
-        let given_up =
-            (12 * GIB - 10 * GIB) as u64 + (CODE_CACHE_MAX_SIZE - CONSTRAINED_CODE_CACHE_SIZE);
+        // The small 8..24 GiB and mid 28..32 GiB flat state caches each cost less than what the
+        // constrained block and bytecode ceilings give up relative to the unconstrained ceilings.
+        let given_up = (12 * GIB - CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES) as u64
+            + (CODE_CACHE_MAX_SIZE - CONSTRAINED_CODE_CACHE_SIZE);
         let taken_small = (small.slot_bytes + small.account_bytes) as u64;
+        let taken_mid = (mid.slot_bytes + mid.account_bytes) as u64;
         assert!(taken_small <= given_up);
+        assert!(taken_mid <= given_up);
 
-        // On a 32 GiB constrained host, the full 4 GiB flat state cache plus the constrained
-        // 10 GiB block cache and 1.25 GiB bytecode cache stay under half of host RAM
-        // (15.25 GiB < 16 GiB), leaving headroom for OS page cache, execution, and CL.
+        // On a 32 GiB constrained host, the 3 GiB flat state cache plus the constrained
+        // 8.5 GiB block cache and 1.25 GiB bytecode cache total 12.75 GiB (leaving >= 19 GiB
+        // for Prysm, execution/memtables, and Linux OS page cache).
         let sigma_total_caches = rocksdb_block_cache_size_beside_flat_state_for(Some(32 * GIB))
             as u64
             + code_cache_size_for(Some(32 * GIB))
-            + (full.slot_bytes + full.account_bytes) as u64;
+            + (mid.slot_bytes + mid.account_bytes) as u64;
+        assert_eq!(sigma_total_caches, (12 * GIB + 3 * GIB / 4) as u64);
         assert!(sigma_total_caches < (32 * GIB / 2) as u64);
     }
 
@@ -22608,19 +22658,27 @@ mod shard_read_tests {
 
     #[test]
     fn shard_read_threads_scales_within_bounds() {
-        assert_eq!(shard_read_threads(1), 16);
-        assert_eq!(shard_read_threads(4), 16);
-        assert_eq!(shard_read_threads(6), 18);
+        assert_eq!(shard_read_threads(0), 6);
+        assert_eq!(shard_read_threads(1), 6);
+        assert_eq!(shard_read_threads(2), 6);
+        assert_eq!(shard_read_threads(3), 7);
+        assert_eq!(shard_read_threads(4), 8);
+        assert_eq!(shard_read_threads(5), 9);
+        assert_eq!(shard_read_threads(6), 10);
+        assert_eq!(shard_read_threads(7), 21);
         assert_eq!(shard_read_threads(8), 24);
         assert_eq!(shard_read_threads(10), 30);
         assert_eq!(shard_read_threads(12), 32);
         assert_eq!(shard_read_threads(16), 32);
         assert_eq!(shard_read_threads(32), 32);
+        assert_eq!(shard_read_threads(usize::MAX), 32);
 
         assert_eq!(speculative_worker_limit(0), 0);
         assert_eq!(speculative_worker_limit(1), 1);
         assert_eq!(speculative_worker_limit(2), 1);
+        assert_eq!(speculative_worker_limit(6), 1);
         assert_eq!(speculative_worker_limit(8), 2);
+        assert_eq!(speculative_worker_limit(10), 2);
         assert_eq!(speculative_worker_limit(16), 4);
         assert_eq!(speculative_worker_limit(18), 4);
         assert_eq!(speculative_worker_limit(24), 6);
