@@ -339,11 +339,10 @@ fn decode_transactions_and_withdrawals_root(
     for decoded_tx in decoded {
         transactions.push(decoded_tx?);
     }
-    Ok((
-        transactions,
-        transactions_root.unwrap_or_else(|| trie.root(&[], crypto)),
-        withdrawals_root,
-    ))
+    let Some(transactions_root) = transactions_root else {
+        unreachable!("decode_par only skips trie root when a transaction decode error occurred");
+    };
+    Ok((transactions, transactions_root, withdrawals_root))
 }
 
 /// Error produced when hex-decoding and RLP-decoding borrowed transaction strings in a
@@ -693,11 +692,10 @@ pub(crate) fn decode_hex_transactions_and_withdrawals_root(
     for decoded_tx in decoded {
         transactions.push(decoded_tx?);
     }
-    Ok((
-        transactions,
-        transactions_root.unwrap_or_else(|| trie.root(&[], crypto)),
-        withdrawals_root,
-    ))
+    let Some(transactions_root) = transactions_root else {
+        unreachable!("decode_par only skips trie root when a transaction decode error occurred");
+    };
+    Ok((transactions, transactions_root, withdrawals_root))
 }
 
 impl BorrowedExecutionPayload<'_> {

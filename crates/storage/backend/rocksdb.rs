@@ -9680,7 +9680,7 @@ pub(crate) mod tests {
         // directly against RocksDB's C++ allocator across all production cache tiers:
         // - 512 MiB floor
         // - 16 GiB host (~6.4 GiB)
-        // - SIGMA 32 GiB constrained host (10 GiB: 10,176 MiB hot + 64 MiB cold)
+        // - SIGMA 32 GiB constrained host (8.5 GiB: 8,640 MiB hot + 64 MiB cold)
         // - UTILITY 64 GiB unconstrained host (12 GiB: 12,160 MiB hot + 128 MiB cold)
         let tiers: [(&str, usize, usize, u32, usize, u32, usize); 4] = [
             (

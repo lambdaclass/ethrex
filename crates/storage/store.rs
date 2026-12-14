@@ -19005,9 +19005,9 @@ mod account_code_tests {
     /// follow the detected memory limit:
     /// - Without a limit or under 8 GiB: flat state cache off, usual 12 GiB block ceiling and
     ///   2 GiB bytecode cache.
-    /// - 8 GiB .. 24 GiB: 2 GiB flat state cache, constrained 10 GiB block ceiling and
+    /// - 8 GiB .. 28 GiB: 2 GiB flat state cache, constrained 8.5 GiB block ceiling and
     ///   1.25 GiB bytecode cache.
-    /// - 24 GiB ..= 32 GiB: 4 GiB flat state cache, constrained 10 GiB block ceiling and
+    /// - 28 GiB ..= 32 GiB: 3 GiB flat state cache, constrained 8.5 GiB block ceiling and
     ///   1.25 GiB bytecode cache.
     /// - Above 32 GiB: 4 GiB flat state cache, usual 12 GiB block ceiling and 2 GiB bytecode
     ///   cache.
