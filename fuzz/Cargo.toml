@@ -4,7 +4,7 @@ version = "0.0.0"
 edition = "2024"
 authors = ["LambdaClass"]
 license = "MIT OR Apache-2.0"
-description = "cargo-fuzz (libFuzzer) targets for ethrex's RLP and RLPx decoders"
+description = "cargo-fuzz (libFuzzer) targets for the ethrex decoders peers and API clients can feed"
 publish = false
 
 [package.metadata]
@@ -23,12 +23,17 @@ ethereum-types = { version = "0.15.1", default-features = false, features = ["et
 ethrex-rlp = { path = "../crates/common/rlp" }
 ethrex-common = { path = "../crates/common" }
 ethrex-trie = { path = "../crates/common/trie" }
+ethrex-crypto = { path = "../crates/common/crypto" }
 ethrex-p2p = { path = "../crates/networking/p2p", features = ["fuzzing"] }
-
-[dev-dependencies]
-# Only for examples/gen_seeds.rs, which reads the repository's fixtures.
+# `test-utils` builds an RPC context over an in-memory store, so the RPC targets drive the
+# node's own request handling without a listening server.
+ethrex-rpc = { path = "../crates/networking/rpc", features = ["test-utils"] }
+ethrex-blockchain = { path = "../crates/blockchain" }
+ethrex-storage = { path = "../crates/storage" }
+secp256k1 = { version = "0.30.0", default-features = false, features = ["global-context", "recovery"] }
+serde_json = { version = "1.0.117", features = ["raw_value"] }
+tokio = { version = "1.41.1", features = ["rt", "rt-multi-thread", "macros"] }
 hex = "0.4.3"
-serde_json = "1.0.117"
 
 [lints.clippy]
 unwrap_used = "deny"
@@ -74,6 +79,41 @@ bench = false
 [[bin]]
 name = "block_headers"
 path = "fuzz_targets/block_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "discv4_packet"
+path = "fuzz_targets/discv4_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "discv5_packet"
+path = "fuzz_targets/discv5_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "enr"
+path = "fuzz_targets/enr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rpc_request"
+path = "fuzz_targets/rpc_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raw_transaction"
+path = "fuzz_targets/raw_transaction.rs"
 test = false
 doc = false
 bench = false

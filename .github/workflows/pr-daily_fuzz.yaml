@@ -1,8 +1,9 @@
 name: Fuzz
 
-# cargo-fuzz (libFuzzer + ASan) targets for the decoders that parse peer bytes:
-# RLP, RLPx frames, the RLPx handshake, the eth/snap/p2p message dispatch and the
-# GetBlockHeaders handler.
+# cargo-fuzz (libFuzzer + ASan) targets for the decoders that parse what peers and
+# API clients send: RLP, RLPx frames, the RLPx handshake, the eth/snap/p2p message
+# dispatch and the GetBlockHeaders handler; discv4 and discv5 packets and node records;
+# JSON-RPC and Engine API requests; raw transactions and mempool admission.
 # See docs/developers/l1/testing/rust.md (Fuzzing).
 #
 # - Pull requests that touch those decoders: build every target, check the planted
@@ -21,14 +22,22 @@ on:
   pull_request:
     branches: ["**"]
     paths:
+      - "crates/blockchain/**"
       - "crates/common/rlp/**"
       - "crates/common/trie/rlp.rs"
       - "crates/common/trie/node.rs"
       - "crates/common/trie/node/**"
       - "crates/common/trie/nibbles.rs"
       - "crates/common/trie/node_hash.rs"
+      - "crates/common/serde_utils.rs"
       - "crates/common/types/**"
+      - "crates/networking/p2p/discovery/**"
+      - "crates/networking/p2p/discv4/**"
+      - "crates/networking/p2p/discv5/**"
+      - "crates/networking/p2p/peer_filter.rs"
       - "crates/networking/p2p/rlpx/**"
+      - "crates/networking/p2p/types.rs"
+      - "crates/networking/rpc/**"
       - "fuzz/**"
       - ".github/workflows/pr-daily_fuzz.yaml"
   schedule:
@@ -50,15 +59,21 @@ env:
   CARGO_TERM_COLOR: always
   # Must match the version the docs tell contributors to install.
   CARGO_FUZZ_VERSION: "0.13.2"
-  # Count out-of-memory and hangs as crashes, not as slow runs.
-  LIBFUZZER_FLAGS: "-rss_limit_mb=2048 -timeout=10 -dict=rlp.dict -print_final_stats=1"
+  # Count out-of-memory and hangs as crashes, not as slow runs. Each target also takes
+  # its dictionary: rpc.dict for rpc_request, rlp.dict for the others.
+  LIBFUZZER_FLAGS: "-rss_limit_mb=2048 -timeout=10 -print_final_stats=1"
+  # LEVM's default tail-call interpreter (`extern "rust-preserve-none"`, #7774) does not
+  # compile under AddressSanitizer's use-after-return instrumentation: its dynamic allocas
+  # need a stack realignment that calling convention does not support. Turning that one
+  # check off keeps ASan's other checks; cargo-fuzz appends its own flags to these.
+  RUSTFLAGS: "-Cllvm-args=-asan-use-after-return=never"
 
 jobs:
   pr:
     name: Build and smoke-fuzz
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: fuzz
@@ -99,8 +114,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
-      # Fails when a message type, eth/snap version or RLP type is not reached by the
-      # checked-in seeds; see fuzz/tests/coverage.rs.
+      # Fails when a message type, eth/snap version, RLP type, discv4/discv5 message,
+      # JSON-RPC method (read from the router by fuzz/build.rs) or transaction type is
+      # not reached by the checked-in seeds; see fuzz/tests/coverage.rs.
       - name: Coverage tests
         run: cargo test
 
@@ -112,10 +128,16 @@ jobs:
           for target in $(cargo fuzz list); do
             seeds="seeds/$target"
             [ "$target" = rlp_roundtrip ] && seeds=seeds/rlp_decode
+            dict=rlp.dict
+            [ "$target" = rpc_request ] && dict=rpc.dict
+            # Room for a two-blob transaction in its network form (2 x 128 KiB blobs);
+            # libFuzzer would otherwise cap inputs near the largest seed.
+            max_len=""
+            [ "$target" = raw_transaction ] && max_len=-max_len=300000
             mkdir -p "corpus/$target"
             echo "::group::$target"
             cargo fuzz run "$target" "corpus/$target" "$seeds" -- \
-              -max_total_time=60 $LIBFUZZER_FLAGS
+              -max_total_time=60 -dict="$dict" $max_len $LIBFUZZER_FLAGS
             echo "::endgroup::"
           done
 
@@ -135,7 +157,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [rlp_decode, rlp_roundtrip, rlpx_frame, rlpx_handshake, p2p_message, block_headers]
+        target:
+          - rlp_decode
+          - rlp_roundtrip
+          - rlpx_frame
+          - rlpx_handshake
+          - p2p_message
+          - block_headers
+          - discv4_packet
+          - discv5_packet
+          - enr
+          - rpc_request
+          - raw_transaction
     defaults:
       run:
         working-directory: fuzz
@@ -175,9 +208,13 @@ jobs:
         run: |
           seeds="seeds/$TARGET"
           [ "$TARGET" = rlp_roundtrip ] && seeds=seeds/rlp_decode
+          dict=rlp.dict
+          [ "$TARGET" = rpc_request ] && dict=rpc.dict
+          max_len=""
+          [ "$TARGET" = raw_transaction ] && max_len=-max_len=300000
           mkdir -p "corpus/$TARGET"
           cargo fuzz run "$TARGET" "corpus/$TARGET" "$seeds" -- \
-            -max_total_time="$SECONDS_PER_TARGET" $LIBFUZZER_FLAGS
+            -max_total_time="$SECONDS_PER_TARGET" -dict="$dict" $max_len $LIBFUZZER_FLAGS
 
       - name: Upload crashes
         if: failure()
@@ -199,6 +236,10 @@ jobs:
           - rlp_decode--short-string-bound
           - p2p_message--storage-range-bound
           - block_headers--skip-overflow
+          - discv4_packet--digest-without-type
+          - discv5_packet--whoareyou-authdata-bound
+          - rpc_request--get-balance-params
+          - raw_transaction--eip7702-trailing-fields
     defaults:
       run:
         working-directory: fuzz
@@ -242,9 +283,13 @@ jobs:
         run: |
           target="${PATCH%%--*}"
           seeds="seeds/$target"
+          dict=rlp.dict
+          [ "$target" = rpc_request ] && dict=rpc.dict
+          max_len=""
+          [ "$target" = raw_transaction ] && max_len=-max_len=300000
           mkdir -p "corpus/$target"
           if cargo fuzz run "$target" "corpus/$target" "$seeds" -- \
-              -max_total_time=300 $LIBFUZZER_FLAGS 2>&1 | tee fuzz.log; then
+              -max_total_time=300 -dict="$dict" $max_len $LIBFUZZER_FLAGS 2>&1 | tee fuzz.log; then
             echo "::error::$target did not find the planted bug $PATCH in 300 s"
             exit 1
           fi

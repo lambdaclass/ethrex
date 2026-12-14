@@ -13,6 +13,8 @@
 pub mod codec;
 mod discv4_handlers;
 mod discv5_handlers;
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing;
 pub mod ip_predictor;
 pub mod lookup;
 pub mod server;

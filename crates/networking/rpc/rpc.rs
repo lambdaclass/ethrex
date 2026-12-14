@@ -1825,6 +1825,20 @@ impl BodyBudgetPermit {
     pub(crate) fn holding(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
         Self(Arc::new(Mutex::new(Some(permit))))
     }
+
+    /// Two handles to one slot holding `permit`: one to hand to the request, and one to
+    /// see afterwards, with [`Self::is_taken`], whether the request took the permit.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn holding_shared(permit: tokio::sync::OwnedSemaphorePermit) -> (Self, Self) {
+        let slot = Arc::new(Mutex::new(Some(permit)));
+        (Self(slot.clone()), Self(slot))
+    }
+
+    /// Whether the permit was taken out of the slot.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn is_taken(&self) -> bool {
+        self.0.lock().is_ok_and(|slot| slot.is_none())
+    }
 }
 
 /// Request body bytes the Auth-RPC listener may hold at once, across all connections.

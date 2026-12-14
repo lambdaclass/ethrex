@@ -1,10 +1,12 @@
-use ethrex_common::H256;
+use ethrex_common::{H256, H512};
 use hkdf::Hkdf;
 use secp256k1::{
     Message as SecpMessage, PublicKey, SECP256K1, SecretKey, ecdh::shared_secret_point,
     ecdsa::Signature,
 };
 use sha2::{Digest, Sha256};
+
+use crate::{discv5::messages::HandshakeAuthdata, types::NodeRecord, utils::node_id};
 
 /// A discv5 session
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,4 +124,48 @@ fn compressed_shared_secret(dest_pubkey: &PublicKey, ephemeral_key: &SecretKey) 
     compressed[0] = if y[31] & 1 == 0 { 0x02 } else { 0x03 };
     compressed[1..].copy_from_slice(&xy_point[..32]);
     compressed
+}
+
+/// The sender's public key as the record in its handshake states it, for a sender the node
+/// has no contact for. `None` unless the record is validly signed and its `secp256k1` key
+/// hashes to `src_id`: a record naming another node, or one without a usable key, cannot
+/// vouch for the handshake.
+pub fn handshake_record_pubkey(record: &NodeRecord, src_id: &H256) -> Option<PublicKey> {
+    if !record.verify_signature() {
+        return None;
+    }
+    let pubkey = PublicKey::from_slice(record.pairs().secp256k1?.as_bytes()).ok()?;
+    let uncompressed = pubkey.serialize_uncompressed();
+    (node_id(&H512::from_slice(&uncompressed[1..])) == *src_id).then_some(pubkey)
+}
+
+/// The recipient's side of a handshake once the sender's static key is known: checks the
+/// id-signature over the challenge the node sent, then derives the session keys.
+/// `Ok(None)` when the signature does not verify, `Err` when it is not a signature at all.
+pub fn accept_handshake(
+    authdata: &HandshakeAuthdata,
+    eph_pubkey: &PublicKey,
+    src_pubkey: &PublicKey,
+    challenge_data: &[u8],
+    local_key: &SecretKey,
+    local_node_id: &H256,
+) -> Result<Option<Session>, secp256k1::Error> {
+    let signature = Signature::from_compact(&authdata.id_signature)?;
+    if !verify_id_signature(
+        src_pubkey,
+        challenge_data,
+        &authdata.eph_pubkey,
+        local_node_id,
+        &signature,
+    ) {
+        return Ok(None);
+    }
+    Ok(Some(derive_session_keys(
+        local_key,
+        eph_pubkey,
+        &authdata.src_id,
+        local_node_id,
+        challenge_data,
+        false,
+    )))
 }
