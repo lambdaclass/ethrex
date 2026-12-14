@@ -438,8 +438,10 @@ fn check_order(
 //
 // Return values:
 // - Err(StoreError): a db-related error happened.
-// - Err(InvalidHead): the stored ancestry cannot link: a parent stored at a height other
-//   than one below its child. That is not missing data, so not a reason to sync.
+// - Err(InvalidAncestor(parent)) / Err(InvalidHead): the stored ancestry cannot link: a
+//   parent stored at a height other than one below its child. That is not missing data, so
+//   not a reason to sync. The parent's hash is carried when this node validated it (it is
+//   the latest valid ancestor); otherwise none is known.
 // - Ok(None): an ancestor of the block is not stored, or the walk reached the earliest
 //   block with a body without meeting the canonical chain (on a snap-synced node the
 //   shared ancestor can sit below that frontier): missing data, not proof of anything.
@@ -471,6 +473,18 @@ async fn find_link_with_canonical_chain(
             None => return Ok(None),
         };
         if parent_header.number != block_number {
+            // The child is invalid. Its parent is the latest valid ancestor if this node
+            // validated it; otherwise none is known.
+            if store
+                .is_block_validated_async(
+                    parent_header.number,
+                    parent_hash,
+                    parent_header.state_root,
+                )
+                .await?
+            {
+                return Err(InvalidForkChoice::InvalidAncestor(parent_hash));
+            }
             return Err(InvalidForkChoice::InvalidHead);
         }
 

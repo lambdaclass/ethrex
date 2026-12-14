@@ -924,9 +924,9 @@ async fn execution_witness_by_hash_waits_out_a_deep_reorg() {
 }
 
 /// A stored, unexecuted block whose header leaves out the withdrawals root on a fork that
-/// requires it (EIP-4895), which forkchoice would otherwise execute directly: invalid,
-/// not canonical. Block validation checks later forks' header fields, not this one, and
-/// such a block need not have come through `engine_newPayload`.
+/// requires it (EIP-4895), which forkchoice would otherwise execute directly: block
+/// validation rejects it, so it is invalid and not canonical. Such a block need not have
+/// come through `engine_newPayload`, whose payload versions also enforce the field.
 #[tokio::test]
 async fn forkchoice_rejects_a_stored_head_without_the_withdrawals_root_its_fork_requires() {
     let (built_1, _, _) = blocks_1_and_2().await;
@@ -1035,24 +1035,56 @@ async fn a_safe_block_the_new_branch_replaces_is_an_invalid_forkchoice_state() {
 
 /// A stored head whose stored parent sits at a height other than one below it: its
 /// ancestry is known and cannot link to the canonical chain, which proves it invalid. It
-/// is INVALID, not SYNCING (nothing is missing, so there is nothing to sync).
+/// is INVALID, not SYNCING (nothing is missing, so there is nothing to sync), and the
+/// latest valid ancestor is that parent when this node validated it, not this node's tip.
 #[tokio::test]
 async fn a_head_whose_stored_parent_is_at_the_wrong_height_is_invalid() {
-    let (built_1, _, _) = blocks_1_and_2().await;
+    let (built_1, block_2, _) = blocks_1_and_2().await;
     let block_1 = built_1.payload.clone();
     let store = setup_store().await;
     let blockchain = Blockchain::new(store.clone(), BlockchainOptions::default());
     blockchain
         .add_block(block_1.clone())
         .expect("execute block 1");
+    blockchain
+        .add_block(block_2.clone())
+        .expect("execute block 2");
     store
-        .forkchoice_update(vec![(1, block_1.hash())], 1, block_1.hash(), None, None)
+        .forkchoice_update(
+            vec![(1, block_1.hash()), (2, block_2.hash())],
+            2,
+            block_2.hash(),
+            None,
+            None,
+        )
         .await
-        .expect("block 1 becomes the head");
-    // Parent genesis, number 5: genesis is validated but no ancestor of a block that
-    // cannot link, and the tip (block 1) is not an ancestor of it either.
-    let mut block = block_1.clone();
-    block.header.number = 5;
+        .expect("block 2 becomes the head");
+    // Parent block 1 (validated), number 7.
+    let mut block = block_2.clone();
+    block.header.number = 7;
+    block.header.hash = Default::default();
+    store
+        .add_block(block.clone())
+        .await
+        .expect("store the block");
+
+    let ctx = default_context_with_storage(store.clone()).await;
+    let status = forkchoice_updated(&ctx, block.hash()).await;
+    assert_eq!(status["status"], "INVALID", "{status}");
+    assert_eq!(status["latestValidHash"], json!(block_1.hash()), "{status}");
+    assert!(!is_canonical(&store, &block));
+    assert!(is_canonical(&store, &block_2));
+}
+
+/// The same with a parent this node stored but never validated: no valid ancestor is
+/// known, so latestValidHash is null.
+#[tokio::test]
+async fn a_head_whose_unvalidated_parent_is_at_the_wrong_height_has_no_latest_valid_hash() {
+    let (built_1, block_2, _) = blocks_1_and_2().await;
+    let block_1 = built_1.payload.clone();
+    let store = store_with_unexecuted_block_1(&block_1, false).await;
+    let mut block = block_2.clone();
+    block.header.number = 7;
     block.header.hash = Default::default();
     store
         .add_block(block.clone())
@@ -1064,5 +1096,4 @@ async fn a_head_whose_stored_parent_is_at_the_wrong_height_is_invalid() {
     assert_eq!(status["status"], "INVALID", "{status}");
     assert_eq!(status["latestValidHash"], Value::Null, "{status}");
     assert!(!is_canonical(&store, &block));
-    assert!(is_canonical(&store, &block_1));
 }

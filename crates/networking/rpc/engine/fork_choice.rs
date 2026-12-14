@@ -932,9 +932,10 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
                     warn!("Rejecting fork choice update. Reason: {forkchoice_error}");
                     return Err(RpcErr::TooDeepReorg(forkchoice_error.to_string()));
                 }
-                // The head's stored ancestry cannot link (a parent at the wrong height):
-                // invalid, and no validated ancestor of it is known, so latestValidHash is
-                // null (paris.md, payload validation) rather than this node's own tip.
+                // The head's stored ancestry cannot link (a parent at the wrong height) and
+                // the parent was not validated here: invalid, with no known valid ancestor,
+                // so latestValidHash is null (paris.md, payload validation) rather than this
+                // node's own tip. A validated parent comes as `InvalidAncestor(parent)`.
                 InvalidForkChoice::InvalidHead => ForkChoiceResponse::from(
                     PayloadStatus::invalid_with_err(&forkchoice_error.to_string()),
                 ),
