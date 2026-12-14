@@ -259,20 +259,21 @@ pub async fn heal_storage_trie(
             if !db_joinset.is_empty() {
                 db_joinset.join_next().await;
             }
+            #[cfg(not(spawned_sim))]
             db_joinset.spawn_blocking(move || {
-                let mut encoded_to_write = vec![];
-                for (hashed_account, nodes) in to_write {
-                    let mut account_nodes = vec![];
-                    for (path, node) in nodes {
-                        for i in 0..path.len() {
-                            account_nodes.push((path.slice(0, i), vec![]));
-                        }
-                        account_nodes.push((path, node.encode_to_vec()));
-                    }
-                    encoded_to_write.push((hashed_account, account_nodes));
-                }
+                let encoded_to_write = encode_storage_nodes(to_write);
                 // PERF: use put_batch_no_alloc? (it needs to remove parent nodes too)
                 spawned_rt::tasks::block_on(store.write_storage_trie_nodes_batch(encoded_to_write))
+                    .expect("db write failed");
+            });
+            // The simulator runs blocking jobs on its own thread, where `block_on` would
+            // nest: write from a task instead, still one at a time.
+            #[cfg(spawned_sim)]
+            db_joinset.spawn(async move {
+                let encoded_to_write = encode_storage_nodes(to_write);
+                store
+                    .write_storage_trie_nodes_batch(encoded_to_write)
+                    .await
                     .expect("db write failed");
             });
         }
@@ -376,6 +377,26 @@ pub async fn heal_storage_trie(
             }
         }
     }
+}
+
+/// Encodes healed storage nodes for `write_storage_trie_nodes_batch`, with an empty entry
+/// for every prefix of each path so the write also deletes the nodes they replace.
+#[allow(clippy::type_complexity)]
+fn encode_storage_nodes(
+    to_write: Vec<(H256, Vec<(Nibbles, Node)>)>,
+) -> Vec<(H256, Vec<(Nibbles, Vec<u8>)>)> {
+    let mut encoded_to_write = vec![];
+    for (hashed_account, nodes) in to_write {
+        let mut account_nodes = vec![];
+        for (path, node) in nodes {
+            for i in 0..path.len() {
+                account_nodes.push((path.slice(0, i), vec![]));
+            }
+            account_nodes.push((path, node.encode_to_vec()));
+        }
+        encoded_to_write.push((hashed_account, account_nodes));
+    }
+    encoded_to_write
 }
 
 /// it grabs N peers to ask for data
