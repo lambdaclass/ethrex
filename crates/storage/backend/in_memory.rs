@@ -416,4 +416,97 @@ mod tests {
         assert_eq!(read.get("table", b"number").unwrap(), None);
         assert_eq!(read.get(TRANSACTION_LOCATIONS, b"tx").unwrap(), None);
     }
+
+    /// Merges see the batch's earlier writes in order: the last value a bulk put gives a
+    /// key, a point delete, a range delete (whose end is exclusive), and the result of an
+    /// earlier merge of the same key.
+    #[test]
+    fn merges_resolve_against_the_batch_in_order() {
+        use crate::api::tables::TRANSACTION_LOCATIONS;
+        use ethrex_common::H256;
+        use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
+
+        let location = |n: u64| (n, H256::repeat_byte(n as u8), 0u64);
+        let encoded = |ns: &[u64]| {
+            ns.iter()
+                .map(|n| location(*n))
+                .collect::<Vec<_>>()
+                .encode_to_vec()
+        };
+        let backend = InMemoryBackend::open().unwrap();
+        let mut write = backend.begin_write().unwrap();
+        write
+            .put_batch(
+                TRANSACTION_LOCATIONS,
+                ["k2", "k3", "k4", "k5"]
+                    .iter()
+                    .map(|key| (key.as_bytes().to_vec(), encoded(&[9])))
+                    .collect(),
+            )
+            .unwrap();
+        write.commit().unwrap();
+
+        let mut write = backend.begin_write().unwrap();
+        write
+            .put_batch(
+                TRANSACTION_LOCATIONS,
+                vec![
+                    (b"k1".to_vec(), encoded(&[1])),
+                    (b"k1".to_vec(), encoded(&[2])),
+                ],
+            )
+            .unwrap();
+        write
+            .merge(TRANSACTION_LOCATIONS, b"k1", &encoded(&[3]))
+            .unwrap();
+        write.delete(TRANSACTION_LOCATIONS, b"k2").unwrap();
+        write
+            .merge(TRANSACTION_LOCATIONS, b"k2", &encoded(&[4]))
+            .unwrap();
+        write
+            .delete_range(TRANSACTION_LOCATIONS, b"k3", b"k5")
+            .unwrap();
+        write
+            .merge(TRANSACTION_LOCATIONS, b"k4", &encoded(&[5]))
+            .unwrap();
+        write
+            .merge(TRANSACTION_LOCATIONS, b"k5", &encoded(&[6]))
+            .unwrap();
+        write
+            .merge(TRANSACTION_LOCATIONS, b"k6", &encoded(&[7]))
+            .unwrap();
+        write
+            .merge(TRANSACTION_LOCATIONS, b"k6", &encoded(&[8]))
+            .unwrap();
+        write.commit().unwrap();
+
+        let read = backend.begin_read().unwrap();
+        let numbers = |key: &[u8]| {
+            read.get(TRANSACTION_LOCATIONS, key).unwrap().map(|bytes| {
+                <Vec<(u64, H256, u64)>>::decode(&bytes)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(n, _, _)| n)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            numbers(b"k1"),
+            Some(vec![2, 3]),
+            "the bulk put's last value, then the merge"
+        );
+        assert_eq!(numbers(b"k2"), Some(vec![4]), "merged after a point delete");
+        assert_eq!(numbers(b"k3"), None, "range-deleted");
+        assert_eq!(numbers(b"k4"), Some(vec![5]), "merged after a range delete");
+        assert_eq!(
+            numbers(b"k5"),
+            Some(vec![9, 6]),
+            "the range's end is exclusive"
+        );
+        assert_eq!(
+            numbers(b"k6"),
+            Some(vec![7, 8]),
+            "a merge sees the batch's earlier merge"
+        );
+    }
 }
