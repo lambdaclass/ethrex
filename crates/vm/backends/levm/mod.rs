@@ -33930,16 +33930,16 @@ mod cross_sender_speculative_forwarding_tests {
 
             let (gate_w, ent_w, act_w, rel_w, exit_w) = (
                 straggler_gate.clone(),
-                w0_entered.clone(),
+                w0_entered,
                 w0_active.clone(),
                 w0_released_ok.clone(),
                 w0_exited.clone(),
             );
             let (gate_w2, act_w2, ov_w2, exit_w2, w1_w2, bd_w2, d_seen, b_seen) = (
-                straggler_gate.clone(),
-                w0_active.clone(),
+                straggler_gate,
+                w0_active,
                 overlap_observed.clone(),
-                w0_exited.clone(),
+                w0_exited,
                 wave1_done.clone(),
                 boundary_done.clone(),
                 done_seen_during_wave2.clone(),
