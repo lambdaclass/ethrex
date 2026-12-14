@@ -385,12 +385,21 @@ pub struct Info {
     pub reference_spec_version: Option<String>,
 }
 
+fn default_current_base_fee() -> Option<U256> {
+    Some(U256::from(0x0a))
+}
+
 /// Block enviroment previous to the execution of the transaction. Matches the `env` field in the
 /// `.json` file.
 #[derive(Debug, Deserialize, Clone, Copy)]
 #[serde(rename_all = "camelCase")]
 pub struct Env {
-    #[serde(default, deserialize_with = "u256::deser_hex_str_opt")]
+    /// geth's state-test runner uses 0x0a when a London-or-later fixture omits it, and every
+    /// fork ethrex executes is past London; so does this runner.
+    #[serde(
+        default = "default_current_base_fee",
+        deserialize_with = "u256::deser_hex_str_opt"
+    )]
     pub current_base_fee: Option<U256>,
     pub current_coinbase: Address,
     #[serde(deserialize_with = "u256::deser_hex_str")]

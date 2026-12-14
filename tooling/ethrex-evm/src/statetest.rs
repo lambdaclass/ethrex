@@ -70,7 +70,10 @@ pub struct StatetestArgs {
     /// Only run the cases for this fork (as the fixture names it, e.g. `Prague`).
     #[arg(long = "statetest.fork")]
     pub fork: Option<String>,
-    /// Only run the cases with this index in each fork's post list.
+    /// Only run the case at this position in the test's whole post list, counted across forks
+    /// as geth's `Subtests()` flattens it. Both tools walk the forks in hash-map order (and
+    /// ethrex drops pre-Merge ones), so the index names the same case only in a fixture with
+    /// one fork, which is how goevmlab-check splits them.
     #[arg(long = "statetest.index")]
     pub index: Option<usize>,
 }
@@ -158,8 +161,16 @@ fn collect_files(path: &Path) -> Result<Vec<PathBuf>, String> {
             let entry_path = entry
                 .map_err(|e| format!("failed to read {}: {e}", dir.display()))?
                 .path();
+            // Like geth's `filepath.Walk`, do not descend into symlinked directories: a
+            // link to an ancestor would run its fixtures again, or forever.
+            let is_link = std::fs::symlink_metadata(&entry_path)
+                .map_err(|e| format!("failed to read {}: {e}", entry_path.display()))?
+                .file_type()
+                .is_symlink();
             if entry_path.is_dir() {
-                dirs.push(entry_path);
+                if !is_link {
+                    dirs.push(entry_path);
+                }
             } else if entry_path.extension().is_some_and(|ext| ext == "json") {
                 files.push(entry_path);
             }
@@ -191,14 +202,10 @@ async fn run_file(
     let mut results = Vec::new();
     let mut stderr = BufWriter::new(std::io::stderr().lock());
     for test in &tests {
-        let mut indexes = HashMap::<_, usize>::new();
         let test_keys = keys.get(&test.name).map(Vec::as_slice).unwrap_or_default();
-        for test_case in &test.test_cases {
+        // Position of the case in the test's flattened post list, as geth counts it.
+        for (index, test_case) in test.test_cases.iter().enumerate() {
             let fork = fork_label(test_case.fork, test_keys);
-            // Position of this case in its fork's post list, as geth counts it.
-            let slot = indexes.entry(test_case.fork).or_default();
-            let index = *slot;
-            *slot += 1;
             if args.index.is_some_and(|want| want != index)
                 || args
                     .fork
@@ -371,6 +378,24 @@ mod tests {
         assert!(!fork_selected("Shanghai", Fork::Paris, "Paris"));
         assert!(fork_selected("Osaka", Fork::Osaka, "Osaka"));
         assert!(!fork_selected("Merge", Fork::Osaka, "Osaka"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_scan_skips_symlinked_directories() {
+        let root = std::env::temp_dir().join(format!("ethrex-evm-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.json"), "{}").unwrap();
+        std::fs::write(root.join("sub/b.json"), "{}").unwrap();
+        // A link back to the root: following it would list every file again, forever.
+        std::os::unix::fs::symlink(&root, root.join("sub/loop")).unwrap();
+        let files = collect_files(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            files.unwrap(),
+            vec![root.join("a.json"), root.join("sub/b.json")]
+        );
     }
 
     #[test]

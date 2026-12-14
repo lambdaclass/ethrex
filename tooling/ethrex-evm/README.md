@@ -32,9 +32,14 @@ ethrex's state-test suite, and its transaction runs through LEVM's transaction e
 schedule comes from the fork's chain config, as in block execution (Amsterdam inherits BPO2's).
 It is a state test, not a block, as in geth: BLOCKHASH follows the state-test convention, and
 there are no system calls, withdrawals or block-level gas accounting. A transaction that fails
-validation is not executed and leaves the pre-state, as in geth. A transaction given by its
-`sender` alone, with neither `secretKey` nor `txbytes`, runs unsigned from that sender, as in
-geth. Only forks from the Merge on run; a fixture with no case for such a fork is an error.
+validation is not executed and leaves the pre-state, as in geth. Without a `secretKey`, the
+transaction runs unsigned from `sender`, built from the `transaction` fields as geth builds its
+message; `txbytes`, when present, are only decoded to recover and check the sender. A missing
+`currentBaseFee` is 0x0a, geth's default. Only forks from the Merge on run; a fixture with no
+case for such a fork is an error, and so is one that lists a fork under two names (`Paris` and
+`Merge`). `--statetest.index` counts across the test's whole post list, as geth's does, so it
+names the same case in both only in single-fork fixtures (goevmlab-check splits them so).
+Symlinked directories are not descended into, as with geth's `filepath.Walk`.
 
 Output, as geth prints it:
 

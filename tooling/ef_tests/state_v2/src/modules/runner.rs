@@ -251,6 +251,24 @@ pub async fn get_tx_from_test_case(test_case: &TestCase) -> Result<Transaction, 
             .map_err(|e| RunnerError::Custom(format!("failed to decode txbytes: {e:?}")));
     }
 
+    let mut tx = tx_from_fields(test_case)?;
+    // Sign transaction using sender's private key; signature-validation tests are handled
+    // by `check_signature_only`.
+    let Some(secret_key) = test_case.secret_key else {
+        return Ok(tx);
+    };
+    let sk = SecretKey::from_slice(secret_key.as_bytes()).unwrap();
+    let signer = Signer::Local(LocalSigner::new(sk));
+    tx.sign_inplace(&signer)
+        .await
+        .expect("Signing shouldn't fail");
+    Ok(tx)
+}
+
+/// The unsigned transaction the fixture's `transaction` fields describe, as geth's state-test
+/// runner builds its message from them (it uses `txbytes` only to recover and check the sender).
+/// The VM takes the sender from the environment, so the signature does not affect execution.
+pub fn tx_from_fields(test_case: &TestCase) -> Result<Transaction, RunnerError> {
     let value = test_case.value;
     let data = test_case.data.clone();
     let nonce = test_case.nonce;
@@ -262,7 +280,7 @@ pub async fn get_tx_from_test_case(test_case: &TestCase) -> Result<Transaction, 
         .map(|list_item| (list_item.address, list_item.storage_keys.clone()))
         .collect();
 
-    let mut tx = if let Some(list) = &test_case.authorization_list {
+    let tx = if let Some(list) = &test_case.authorization_list {
         Transaction::EIP7702Transaction(EIP7702Transaction {
             to: match to {
                 TxKind::Call(to) => to,
@@ -348,16 +366,5 @@ pub async fn get_tx_from_test_case(test_case: &TestCase) -> Result<Transaction, 
             ..Default::default()
         })
     };
-
-    // Sign transaction using sender's private key; signature-validation tests are handled
-    // by `check_signature_only`.
-    let Some(secret_key) = test_case.secret_key else {
-        return Ok(tx);
-    };
-    let sk = SecretKey::from_slice(secret_key.as_bytes()).unwrap();
-    let signer = Signer::Local(LocalSigner::new(sk));
-    tx.sign_inplace(&signer)
-        .await
-        .expect("Signing shouldn't fail");
     Ok(tx)
 }

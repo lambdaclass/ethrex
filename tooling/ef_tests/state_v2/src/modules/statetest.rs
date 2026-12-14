@@ -43,7 +43,7 @@ use crate::modules::{
     error::RunnerError,
     parser::parse_file,
     result_check::post_state_root,
-    runner::{get_tx_from_test_case, get_vm_env_for_test},
+    runner::{get_tx_from_test_case, get_vm_env_for_test, tx_from_fields},
     types::{Test, TestCase},
     utils::load_initial_state,
 };
@@ -65,8 +65,9 @@ pub struct CaseExecution {
 /// Runs one state-test case through LEVM, optionally recording an opcode trace
 /// with `tracer`.
 ///
-/// The transaction is built from the fixture (signed with `secretKey`) or, for
-/// fixtures that only carry the signed `txbytes`, decoded from them. Like geth's
+/// The transaction is built from the fixture's `transaction` fields (signed with
+/// `secretKey` when there is one); `txbytes`, when present, only supply the
+/// sender check, as in geth. Like geth's
 /// state-test runner, a transaction that fails validation (a bad signature, a
 /// wrong chain id, too little balance, an intrinsic gas above the limit, ...)
 /// is not an error: it is reported in [`CaseExecution::outcome`] and the state
@@ -91,7 +92,15 @@ pub async fn execute_case(
     if let Err(reason) = check_tx_bytes(test_case) {
         return Ok(rejected(reason, storage));
     }
-    let tx = match get_tx_from_test_case(test_case).await {
+    // geth builds the message from the `transaction` fields even when `txbytes` are
+    // present (they only supply the sender check above), so without a `secretKey` the
+    // fields, not the decoded bytes, give the value, data, gas and recipient.
+    let tx = if test_case.secret_key.is_some() {
+        get_tx_from_test_case(test_case).await
+    } else {
+        tx_from_fields(test_case)
+    };
+    let tx = match tx {
         Ok(tx) => tx,
         Err(err) => return Ok(rejected(format!("{err:?}"), storage)),
     };
