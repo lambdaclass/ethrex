@@ -56,7 +56,8 @@
 //!
 //! ```text
 //! DIFFFUZZ_SECS=3600 DIFFFUZZ_THREADS=16 \
-//!     cargo test --release -p ethrex-test --test ethrex_tests difffuzz_ -- --ignored
+//!     cargo test --release -p ethrex-test --test ethrex_tests difffuzz_ -- --ignored \
+//!         --skip modexp_eip198_byzantium_model
 //! ```
 
 use bitcoin_hashes::{Hash, ripemd160, sha256};
@@ -65,8 +66,8 @@ use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_levm::{
     errors::{TxResult, VMError},
     precompiles::{
-        BLAKE2F, ECRECOVER, IDENTITY, MODEXP, P256VERIFY, PrecompileCache, RIPEMD_160, SHA2_256,
-        execute_precompile,
+        BLAKE2F, ECRECOVER, IDENTITY, MODEXP, P256VERIFY, PRECOMPILE_CACHE_MAX_INPUT_BYTES,
+        PrecompileCache, RIPEMD_160, SHA2_256, execute_precompile,
     },
     vm::VM,
 };
@@ -252,10 +253,27 @@ pub(crate) fn report_limit() -> usize {
     })
 }
 
+/// Whether LEVM's dispatch caches a successful call to `address` with an `len`-byte input: the
+/// rule of `precompile_cache_eligible_input` in `crates/vm/levm/src/precompiles.rs`, for a
+/// native provider (the dispatch never caches for any other).
+fn cache_eligible(address: Address, len: usize, crypto: &dyn Crypto) -> bool {
+    crypto.is_native_crypto()
+        && address != IDENTITY.address
+        && !((address == SHA2_256.address || address == RIPEMD_160.address) && len < 512)
+        && len <= PRECOMPILE_CACHE_MAX_INPUT_BYTES
+}
+
 /// Compares one case at `fork` through every provider, without a cache and through a fresh cache
-/// twice (a miss, then a hit for a cacheable success), counting mismatches in `bad`. When the
-/// miss cached a success, the same input is replayed through the cache with one gas less than
-/// its cost, which must halt consuming the whole limit: a cache hit has to charge, and refuse,
+/// twice (a miss, then a hit for a cacheable success), counting mismatches in `bad`.
+///
+/// The cache paths are checked to have run, not only to agree: after a miss that computed the
+/// right outcome, the cache must hold the call exactly when it is a cacheable success
+/// ([`cache_eligible`]), so a dispatch that
+/// stops inserting, or caches a failure, is reported. For a cacheable success, a second cache is
+/// seeded with the same call and a marker output that no precompile computes; the dispatch must
+/// return the marker, so a dispatch that stops reading the cache (and recomputes the right
+/// result) is reported too. The marker cache is then replayed with one gas less than the call's
+/// cost, which must halt consuming the whole limit: a cache hit has to charge, and refuse,
 /// exactly like a computed call. Each mismatch prints a line
 /// `NAME (provider, path) MISMATCH ... levm=... expected=...` (see [`report_limit`]); the
 /// planted-bug runner matches these lines.
@@ -270,26 +288,57 @@ pub(crate) fn check_case_at(
     providers: &[(&str, &dyn Crypto)],
     bad: &mut usize,
 ) {
+    /// Not the output of any precompile on any input this harness generates.
+    const MARKER: &[u8] = b"difffuzz: served from the precompile cache";
     for (provider, crypto) in providers {
         let cache = PrecompileCache::new();
         let run = |cache| guarded(|| levm_at(fork, address, input, gas_limit, *crypto, cache));
         let mut runs = vec![
             ("uncached", gas_limit, run(None), expected.clone()),
             ("cache miss", gas_limit, run(Some(&cache)), expected.clone()),
-            ("cache hit", gas_limit, run(Some(&cache)), expected.clone()),
         ];
-        if let Outcome::Success { gas_used, .. } = expected
-            && *gas_used > 0
-            && cache.get(&address, input).is_some()
-        {
-            let short = gas_used - 1;
-            let got = guarded(|| levm_at(fork, address, input, short, *crypto, Some(&cache)));
-            runs.push((
-                "underfunded cache hit",
-                short,
-                got,
-                Outcome::Halt { gas_used: short },
-            ));
+        let cacheable = match expected {
+            Outcome::Success { gas_used, .. } if cache_eligible(address, input.len(), *crypto) => {
+                Some(*gas_used)
+            }
+            _ => None,
+        };
+        // Judged only when the miss computed the right outcome: a wrong one is reported below,
+        // and a planted bug's report must not gain a line its `Expect:` does not name.
+        let miss_ok = runs[1].2.as_ref() == Ok(expected);
+        let stored = cache.get(&address, fork, input);
+        if miss_ok && stored.is_some() != cacheable.is_some() {
+            *bad += 1;
+            if *bad <= report_limit() {
+                eprintln!(
+                    "{name} ({provider}, cache miss) MISMATCH fork={fork:?} input={} \
+                     gas_limit={gas_limit} cached={} expected cached={}",
+                    hex(input),
+                    stored.is_some(),
+                    cacheable.is_some()
+                );
+            }
+        }
+        runs.push(("cache hit", gas_limit, run(Some(&cache)), expected.clone()));
+        if let Some(gas_used) = cacheable {
+            let seeded = PrecompileCache::new();
+            seeded.insert(address, fork, input, MARKER, gas_used);
+            let got = guarded(|| levm_at(fork, address, input, gas_limit, *crypto, Some(&seeded)));
+            let marker = Outcome::Success {
+                output: MARKER.to_vec(),
+                gas_used,
+            };
+            runs.push(("seeded cache hit", gas_limit, got, marker));
+            if gas_used > 0 {
+                let short = gas_used - 1;
+                let got = guarded(|| levm_at(fork, address, input, short, *crypto, Some(&seeded)));
+                runs.push((
+                    "underfunded cache hit",
+                    short,
+                    got,
+                    Outcome::Halt { gas_used: short },
+                ));
+            }
         }
         for (path, limit, got, want) in runs {
             if got.as_ref() != Ok(&want) {
@@ -877,8 +926,8 @@ fn modexp_empty_modulus_check(r: &mut Rng, forks: &[Fork]) -> usize {
 /// EIP-198 pricing, from Byzantium to Berlin. ethrex is a post-merge client (see the LEVM crate
 /// docs, "Supported Forks"), and LEVM prices MODEXP by EIP-2565 at every fork before Osaka, so
 /// this fails by design; it documents the gap and checks the EIP-198 model for whoever adds
-/// pre-merge execution. Named outside the `difffuzz_` prefix so the documented
-/// `difffuzz_ -- --ignored` long runs do not select a test that fails on purpose.
+/// pre-merge execution. Its path still matches the `difffuzz_` filter, so the documented long
+/// runs skip it by name (`--skip modexp_eip198_byzantium_model`).
 #[test]
 #[ignore = "pre-merge forks are unsupported: LEVM applies EIP-2565 pricing before Berlin too"]
 fn modexp_eip198_byzantium_model() {

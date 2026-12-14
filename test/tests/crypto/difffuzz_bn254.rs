@@ -25,7 +25,8 @@
 //!
 //! ```text
 //! DIFFFUZZ_SECS=3600 DIFFFUZZ_THREADS=16 \
-//!     cargo test --release -p ethrex-test --test ethrex_tests difffuzz_ -- --ignored
+//!     cargo test --release -p ethrex-test --test ethrex_tests difffuzz_ -- --ignored \
+//!         --skip modexp_eip198_byzantium_model
 //! ```
 
 use std::fmt;
