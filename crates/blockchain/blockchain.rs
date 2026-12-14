@@ -5567,10 +5567,12 @@ impl Blockchain {
                     .flatten()
                     .flatten();
                 #[cfg(not(feature = "rayon"))]
-                let (warmer_timing, warm_handle): (
-                    Option<(Duration, Instant)>,
-                    Option<CoordinatorJobHandle<Option<(Duration, Instant)>>>,
-                ) = (None, None);
+                let (warmer_timing, warm_handle) = {
+                    type WarmerTiming = Option<(Duration, Instant)>;
+                    let timing: WarmerTiming = None;
+                    let handle: Option<CoordinatorJobHandle<WarmerTiming>> = None;
+                    (timing, handle)
+                };
                 Ok((
                     execution_result,
                     merkleization_result,
@@ -8212,7 +8214,7 @@ impl Blockchain {
         {
             let generated_witness = self.generate_witness_from_account_updates_inner(
                 account_updates,
-                &block,
+                block,
                 parent_header,
                 &logger,
                 witness_trie_ctx.as_ref(),
