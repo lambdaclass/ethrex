@@ -1071,24 +1071,16 @@ impl RawRpcHandler for TraceCallRequest {
         let started = Instant::now();
         let storage = &context.storage;
         let not_found = || RpcErr::Internal("Block not Found".to_string());
-        let (_block_number, block_hash, header) = if self.block == BlockTag::Latest {
+        let header = if self.block == BlockTag::Latest {
             // The head, whose header is in memory.
-            let latest = storage.try_get_latest_block_header()?;
-            (latest.number, latest.hash(), (*latest).clone())
+            (*storage.try_get_latest_block_header()?).clone()
         } else {
-            let block_number = self
-                .block
-                .resolve_block_number(storage)
+            self.block
+                .resolve_block_header(storage)
                 .await?
-                .ok_or_else(not_found)?;
-            let block_hash = storage
-                .get_canonical_block_hash_sync(block_number)?
-                .ok_or_else(not_found)?;
-            let header = storage
-                .get_block_header_by_hash(block_hash)?
-                .ok_or_else(not_found)?;
-            (block_number, block_hash, header)
+                .ok_or_else(not_found)?
         };
+        let block_hash = header.hash();
         let tx_index = self.trace_config.tx_index.map(|i| i as usize);
         let on_stored_state = tx_index.is_none()
             && storage
@@ -2139,6 +2131,43 @@ mod tests {
         // On top of the head, which re-executes both blocks.
         let req = request("debug_traceCall", json!([read, "latest"]));
         assert!(assert_matches_tree(&req, &context).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn call_traces_use_the_state_named_by_a_block_hash() {
+        let (store, first) = store().await;
+        let genesis = store.get_block_header(0).unwrap().unwrap();
+        // Block 1 wrote 9 to slot 1. Its empty sibling still holds the genesis value of 5.
+        let sibling = Block::new(
+            BlockHeader {
+                hash: Default::default(),
+                state_root: genesis.state_root,
+                ..first.clone()
+            },
+            BlockBody::default(),
+        );
+        let sibling_hash = sibling.hash();
+        store.add_block(sibling).await.unwrap();
+        let context = context_without_p2p(store);
+        let read = json!({
+            "from": sender(), "to": SLOTS, "data": format!("0x{}", hex::encode(word(1))),
+        });
+        for (block, expected) in [
+            (json!({"blockHash": sibling_hash}), 5),
+            (json!({"blockHash": first.hash()}), 9),
+            (json!("0x1"), 9),
+        ] {
+            let req = request(
+                "debug_traceCall",
+                json!([read, block, {"tracer": "callTracer"}]),
+            );
+            let raw = assert_matches_tree(&req, &context).await.unwrap();
+            let trace: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(
+                trace["output"],
+                format!("0x{}", hex::encode(word(expected)))
+            );
+        }
     }
 
     /// Transaction and call traces SHALL answer the timeout error once their deadline,
