@@ -340,17 +340,20 @@ impl SnapBlockSyncState {
             .await
     }
 
-    async fn process_incoming_headers_for_rev(
-        &mut self,
-        block_headers: impl Iterator<Item = BlockHeader>,
-        expected_rev: Option<u64>,
-    ) -> Result<(), SyncError> {
-        let mut block_headers_vec = Vec::with_capacity(block_headers.size_hint().1.unwrap_or(0));
-        let mut block_hashes = Vec::with_capacity(block_headers.size_hint().1.unwrap_or(0));
+    /// Precomputes hashes and incremental contiguity state for a batch of headers about to be
+    /// appended to `self.block_hashes`. Preserves `verified_contiguous = true` iff `self` is
+    /// already verified contiguous and every header in `headers` strictly extends `verified_tip`
+    /// (or anchors at `first_base_parent` when `self.block_hashes` is empty).
+    #[allow(clippy::type_complexity)]
+    fn plan_header_contiguity(
+        &self,
+        headers: &[BlockHeader],
+    ) -> (Vec<H256>, Option<(u64, H256)>, Option<(u64, H256)>, bool) {
+        let mut block_hashes = Vec::with_capacity(headers.len());
         let mut batch_contiguous = self.verified_contiguous;
         let mut prev_tip = self.verified_tip;
         let mut first_base_parent = self.verified_base_parent;
-        for header in block_headers {
+        for header in headers {
             let hash = header.hash();
             if let Some((prev_num, prev_hash)) = prev_tip {
                 if header.number != prev_num.saturating_add(1) || header.parent_hash != prev_hash {
@@ -366,8 +369,31 @@ impl SnapBlockSyncState {
             }
             prev_tip = Some((header.number, hash));
             block_hashes.push(hash);
-            block_headers_vec.push(header);
         }
+        (block_hashes, first_base_parent, prev_tip, batch_contiguous)
+    }
+
+    fn apply_header_contiguity(
+        &mut self,
+        block_hashes: &[H256],
+        first_base_parent: Option<(u64, H256)>,
+        prev_tip: Option<(u64, H256)>,
+        batch_contiguous: bool,
+    ) {
+        self.block_hashes.extend_from_slice(block_hashes);
+        self.verified_base_parent = first_base_parent;
+        self.verified_tip = prev_tip;
+        self.verified_contiguous = batch_contiguous;
+    }
+
+    async fn process_incoming_headers_for_rev(
+        &mut self,
+        block_headers: impl Iterator<Item = BlockHeader>,
+        expected_rev: Option<u64>,
+    ) -> Result<(), SyncError> {
+        let block_headers_vec: Vec<BlockHeader> = block_headers.collect();
+        let (block_hashes, first_base_parent, prev_tip, batch_contiguous) =
+            self.plan_header_contiguity(&block_headers_vec);
         let checkpoint = *block_hashes.last().ok_or(SyncError::InvalidRangeReceived)?;
         if self.persist_checkpoint {
             // Store the headers before the checkpoint that references them: a
@@ -1176,7 +1202,6 @@ pub(crate) async fn sync_cycle_snap_with_target(
         && !uncommitted_escalation
         && !snap_recovery_in_progress.load(Ordering::Acquire)
         && !store.is_snap_recovery_in_progress()?
-        && let Some(head) = probe.filter(|h| eligible_probe(h, sync_head))
         && store.get_latest_block_number()? == 0
         && store.get_header_download_checkpoint().await?.is_none()
         && !std::env::var("SKIP_START_SNAP_SYNC").is_ok_and(|v| !v.is_empty())
@@ -1187,30 +1212,71 @@ pub(crate) async fn sync_cycle_snap_with_target(
             .try_exists()
             .map_err(|e| SyncError::FileSystem(format!("check flat staging manifest: {e}")))?;
         if !manifest_exists {
-            let published = run_overlapped_snap_cycle_with_target(
-                peers,
-                blockchain.clone(),
-                Some((snap_enabled.clone(), snap_recovery_in_progress.clone())),
-                head,
-                &store,
-                datadir,
-                diagnostics,
-                &target,
-            )
-            .await?;
-            if published {
-                if let Err(err) = store.clear_snap_state().await {
-                    warn!(
-                        "Post-snap clear_snap_state maintenance failed (pivot already published): {err}"
-                    );
+            if probe.as_ref().is_none_or(|h| h.hash() != sync_head) {
+                // Re-probe when `probe` was cleared by an advancing FCU revision at startup or
+                // missed while cold peers were still connecting, so cold EthrexDB snap sync
+                // reliably enters overlapped Header + Account download instead of falling back
+                // to sequential headers.
+                if let Some(hdr) = store.get_block_header_by_hash(sync_head)?
+                    && hdr.hash() == sync_head
+                {
+                    probe = Some(hdr);
+                } else if let Ok(Some(pending)) = store.get_pending_block(sync_head).await
+                    && pending.header.hash() == sync_head
+                {
+                    probe = Some(pending.header);
+                } else {
+                    const OVERLAP_REPROBE_ATTEMPTS: usize = 6;
+                    for attempt in 0..OVERLAP_REPROBE_ATTEMPTS {
+                        if cancel_token.is_cancelled()
+                            || store.fcu_epoch() != target.target_fcu_epoch
+                            || !store.is_snap_sync_active()
+                        {
+                            break;
+                        }
+                        if let Ok(HeaderFetchOutcome::Headers(headers)) = peers
+                            .request_block_headers_from_hash(sync_head, BlockRequestOrder::NewToOld)
+                            .await
+                            && let Some(hdr) = headers.into_iter().find(|h| h.hash() == sync_head)
+                        {
+                            probe = Some(hdr);
+                            break;
+                        }
+                        if attempt.saturating_add(1) < OVERLAP_REPROBE_ATTEMPTS {
+                            tokio::select! {
+                                _ = cancel_token.cancelled() => break,
+                                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                            }
+                        }
+                    }
                 }
-                snap_recovery_in_progress.store(false, Ordering::Release);
-                snap_enabled.store(false, Ordering::Release);
-                store.set_snap_sync_active(false);
-                blockchain.set_state_sync_active(false);
-                blockchain.set_state_sync_needs_trie_nodes(false);
             }
-            return Ok(());
+            if let Some(head) = probe.filter(|h| eligible_probe(h, sync_head)) {
+                let published = run_overlapped_snap_cycle_with_target(
+                    peers,
+                    blockchain.clone(),
+                    Some((snap_enabled.clone(), snap_recovery_in_progress.clone())),
+                    head,
+                    &store,
+                    datadir,
+                    diagnostics,
+                    &target,
+                )
+                .await?;
+                if published {
+                    if let Err(err) = store.clear_snap_state().await {
+                        warn!(
+                            "Post-snap clear_snap_state maintenance failed (pivot already published): {err}"
+                        );
+                    }
+                    snap_recovery_in_progress.store(false, Ordering::Release);
+                    snap_enabled.store(false, Ordering::Release);
+                    store.set_snap_sync_active(false);
+                    blockchain.set_state_sync_active(false);
+                    blockchain.set_state_sync_needs_trie_nodes(false);
+                }
+                return Ok(());
+            }
         }
     }
 
@@ -1983,18 +2049,22 @@ async fn sequential_snap(
         if block_headers.len() > 1 {
             let headers_vec: Vec<BlockHeader> = block_headers.into_iter().skip(1).collect();
             let prev_persist_checkpoint = block_sync_state.persist_checkpoint;
+            let (batch_hashes, next_base_parent, next_tip, next_contiguous) =
+                block_sync_state.plan_header_contiguity(&headers_vec);
             if rev_changed && prev_persist_checkpoint {
                 // Target revision moved mid-fetch: keep downloaded headers in `HEADERS` and
                 // memory without advancing `HeaderDownloadCheckpoint` until the new revision is
-                // stable or preflight-verified.
-                let batch_hashes: Vec<H256> = headers_vec.iter().map(BlockHeader::hash).collect();
+                // stable or preflight-verified, while preserving incrementally verified
+                // contiguity so `ensure_contiguous_pivot_chain` stays O(1) instead of rescanning
+                // 26M+ headers one-by-one from RocksDB.
                 store.add_block_headers(headers_vec).await?;
-                block_sync_state
-                    .block_hashes
-                    .extend_from_slice(&batch_hashes);
-                block_sync_state.verified_contiguous = false;
+                block_sync_state.apply_header_contiguity(
+                    &batch_hashes,
+                    next_base_parent,
+                    next_tip,
+                    next_contiguous,
+                );
             } else {
-                let batch_hashes: Vec<H256> = headers_vec.iter().map(BlockHeader::hash).collect();
                 match block_sync_state
                     .process_incoming_headers_for_rev(headers_vec.into_iter(), Some(active_rev))
                     .await
@@ -2018,13 +2088,15 @@ async fn sequential_snap(
                         }
                         // Target rev advanced right at checkpoint write at the same epoch:
                         // `add_block_headers` already persisted the headers; retain their hashes
-                        // in memory without advancing `HeaderDownloadCheckpoint`, and if
-                        // `sync_head_found` is already true, exit into preflight instead of
-                        // chasing advancing FCUs forever.
-                        block_sync_state
-                            .block_hashes
-                            .extend_from_slice(&batch_hashes);
-                        block_sync_state.verified_contiguous = false;
+                        // and verified contiguity in memory without advancing
+                        // `HeaderDownloadCheckpoint`, and if `sync_head_found` is already true,
+                        // exit into preflight instead of chasing advancing FCUs forever.
+                        block_sync_state.apply_header_contiguity(
+                            &batch_hashes,
+                            next_base_parent,
+                            next_tip,
+                            next_contiguous,
+                        );
                         active_rev = next_rev;
                         if !uncommitted_escalation
                             && !sync_head_found
@@ -7974,6 +8046,60 @@ mod block_sync_state_tests {
         .expect("proactive refresh timeout on a fresh pivot must fall back cleanly");
         assert!(!refreshed);
         assert_eq!(pivot_header.number, 100);
+    }
+
+    #[test]
+    fn plan_and_apply_header_contiguity_preserves_verified_flag_across_rev_changes() {
+        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        let mut sync_state = SnapBlockSyncState::new(store);
+        assert!(sync_state.verified_contiguous);
+
+        let genesis_hash = H256::from_low_u64_be(0x99);
+        let h1 = BlockHeader {
+            number: 1,
+            parent_hash: genesis_hash,
+            ..Default::default()
+        };
+        let h2 = BlockHeader {
+            number: 2,
+            parent_hash: h1.hash(),
+            ..Default::default()
+        };
+        let h3 = BlockHeader {
+            number: 3,
+            parent_hash: h2.hash(),
+            ..Default::default()
+        };
+
+        let h2_hash = h2.hash();
+        let h3_hash = h3.hash();
+        let (hashes_1, base_1, tip_1, ok_1) = sync_state.plan_header_contiguity(&[h1, h2]);
+        assert!(ok_1);
+        assert_eq!(base_1, Some((0, genesis_hash)));
+        assert_eq!(tip_1, Some((2, h2_hash)));
+        sync_state.apply_header_contiguity(&hashes_1, base_1, tip_1, ok_1);
+        assert!(sync_state.verified_contiguous);
+
+        // Next contiguous batch (e.g. persisted after rev_changed without checkpoint advance)
+        // must keep `verified_contiguous == true` so `ensure_contiguous_pivot_chain` stays O(1).
+        let (hashes_2, base_2, tip_2, ok_2) = sync_state.plan_header_contiguity(&[h3]);
+        assert!(ok_2);
+        assert_eq!(base_2, Some((0, genesis_hash)));
+        assert_eq!(tip_2, Some((3, h3_hash)));
+        sync_state.apply_header_contiguity(&hashes_2, base_2, tip_2, ok_2);
+        assert!(sync_state.verified_contiguous);
+        assert_eq!(sync_state.block_hashes.len(), 3);
+
+        // A broken parent link must immediately flip `verified_contiguous` to `false`.
+        let bad_h4 = BlockHeader {
+            number: 4,
+            parent_hash: H256::from_low_u64_be(0xdead),
+            ..Default::default()
+        };
+        let (hashes_3, base_3, tip_3, ok_3) = sync_state.plan_header_contiguity(&[bad_h4]);
+        assert!(!ok_3);
+        sync_state.apply_header_contiguity(&hashes_3, base_3, tip_3, ok_3);
+        assert!(!sync_state.verified_contiguous);
     }
 }
 
