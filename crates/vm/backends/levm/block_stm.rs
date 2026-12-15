@@ -92,13 +92,15 @@ impl ConflictCircuitBreaker {
         self.wave2_throttled.load(Ordering::Acquire) || self.is_reexec_tripped()
     }
 
-    #[cfg(test)]
     #[inline]
     pub(crate) fn is_spec_fwd_throttled(&self) -> bool {
         self.spec_fwd_throttled.load(Ordering::Acquire) || self.is_reexec_tripped()
     }
 
     /// Records the canonical `holds()` validation outcome of one captured transaction on Core 0.
+    ///
+    /// Updates counters first, then evaluates rate-based thresholds on both hits and misses so
+    /// crossing a minimum sample boundary on a hit never misses or permanently bypasses a trip.
     pub(crate) fn record_outcome(
         &self,
         passed: bool,
@@ -107,58 +109,71 @@ impl ConflictCircuitBreaker {
     ) -> CircuitBreakerTransition {
         let mut transition = CircuitBreakerTransition::default();
 
-        if passed {
-            self.holds_passed.fetch_add(1, Ordering::Relaxed);
+        let (hits, failed, streak) = if passed {
+            let h = self.holds_passed.fetch_add(1, Ordering::Relaxed) + 1;
             self.consecutive_conflicts.store(0, Ordering::Relaxed);
+            (h, self.holds_failed.load(Ordering::Relaxed), 0)
         } else {
-            let failed = self.holds_failed.fetch_add(1, Ordering::Relaxed) + 1;
-            let streak = self.consecutive_conflicts.fetch_add(1, Ordering::Relaxed) + 1;
-            let hits = self.holds_passed.load(Ordering::Relaxed);
-            let total = hits + failed;
-            // Level 1: halt re-speculation (Wave 2 + SpeculativeSlotIndex + overlay publish) on
-            // heavy conflict storms (>= 90% conflict over >= 48 samples or >= 48 straight misses).
-            let reexec_exceeded = streak >= REEXEC_BREAKER_MIN_SAMPLES
-                || (total >= REEXEC_BREAKER_MIN_SAMPLES && failed.saturating_mul(10) >= total * 9);
-            if reexec_exceeded && !self.reexec_tripped.swap(true, Ordering::AcqRel) {
-                transition.newly_reexec_tripped = true;
-            }
-            // Level 2: halt Wave 1 as well on genuinely hostile ~100%-conflict DoS blocks
-            // (>= 64 samples with <= 2 total reuse hits, i.e. >= 96.9% conflict rate).
-            if total >= CIRCUIT_BREAKER_MIN_SAMPLES
-                && hits <= CIRCUIT_BREAKER_MAX_HITS
-                && !self.circuit_tripped.swap(true, Ordering::AcqRel)
-            {
-                transition.newly_tripped = true;
-            }
+            let f = self.holds_failed.fetch_add(1, Ordering::Relaxed) + 1;
+            let s = self.consecutive_conflicts.fetch_add(1, Ordering::Relaxed) + 1;
+            (self.holds_passed.load(Ordering::Relaxed), f, s)
+        };
+        let total = hits + failed;
+        // Level 1: halt re-speculation (Wave 2 + SpeculativeSlotIndex + overlay publish) on
+        // heavy conflict storms (>= 90% conflict over >= 48 samples or >= 48 straight misses).
+        let reexec_exceeded = streak >= REEXEC_BREAKER_MIN_SAMPLES
+            || (total >= REEXEC_BREAKER_MIN_SAMPLES && failed.saturating_mul(10) >= total * 9);
+        if reexec_exceeded && !self.reexec_tripped.swap(true, Ordering::AcqRel) {
+            transition.newly_reexec_tripped = true;
+        }
+        // Level 2: halt Wave 1 as well on genuinely hostile ~100%-conflict DoS blocks
+        // (>= 64 samples with <= 2 total reuse hits, i.e. >= 96.9% conflict rate).
+        if total >= CIRCUIT_BREAKER_MIN_SAMPLES
+            && hits <= CIRCUIT_BREAKER_MAX_HITS
+            && !self.circuit_tripped.swap(true, Ordering::AcqRel)
+        {
+            transition.newly_tripped = true;
         }
 
         if was_rewarmed {
-            if passed {
-                self.rewarm_passed.fetch_add(1, Ordering::Relaxed);
+            let (rw_hits, rw_failed) = if passed {
+                (
+                    self.rewarm_passed.fetch_add(1, Ordering::Relaxed) + 1,
+                    self.rewarm_failed.load(Ordering::Relaxed),
+                )
             } else {
-                let failed = self.rewarm_failed.fetch_add(1, Ordering::Relaxed) + 1;
-                let total = self.rewarm_passed.load(Ordering::Relaxed) + failed;
-                if total >= WAVE2_THROTTLE_MIN_SAMPLES
-                    && failed.saturating_mul(20) >= total * 17
-                    && !self.wave2_throttled.swap(true, Ordering::AcqRel)
-                {
-                    transition.newly_throttled_wave2 = true;
-                }
+                (
+                    self.rewarm_passed.load(Ordering::Relaxed),
+                    self.rewarm_failed.fetch_add(1, Ordering::Relaxed) + 1,
+                )
+            };
+            let rw_total = rw_hits + rw_failed;
+            if rw_total >= WAVE2_THROTTLE_MIN_SAMPLES
+                && rw_failed.saturating_mul(20) >= rw_total * 17
+                && !self.wave2_throttled.swap(true, Ordering::AcqRel)
+            {
+                transition.newly_throttled_wave2 = true;
             }
         }
 
         if used_spec_forward {
-            if passed {
-                self.spec_fwd_passed.fetch_add(1, Ordering::Relaxed);
+            let (sf_hits, sf_failed) = if passed {
+                (
+                    self.spec_fwd_passed.fetch_add(1, Ordering::Relaxed) + 1,
+                    self.spec_fwd_failed.load(Ordering::Relaxed),
+                )
             } else {
-                let failed = self.spec_fwd_failed.fetch_add(1, Ordering::Relaxed) + 1;
-                let total = self.spec_fwd_passed.load(Ordering::Relaxed) + failed;
-                if total >= SPEC_FWD_THROTTLE_MIN_SAMPLES
-                    && failed.saturating_mul(5) >= total * 4
-                    && !self.spec_fwd_throttled.swap(true, Ordering::AcqRel)
-                {
-                    transition.newly_throttled_spec_fwd = true;
-                }
+                (
+                    self.spec_fwd_passed.load(Ordering::Relaxed),
+                    self.spec_fwd_failed.fetch_add(1, Ordering::Relaxed) + 1,
+                )
+            };
+            let sf_total = sf_hits + sf_failed;
+            if sf_total >= SPEC_FWD_THROTTLE_MIN_SAMPLES
+                && sf_failed.saturating_mul(5) >= sf_total * 4
+                && !self.spec_fwd_throttled.swap(true, Ordering::AcqRel)
+            {
+                transition.newly_throttled_spec_fwd = true;
             }
         }
 
@@ -270,14 +285,15 @@ impl BlockExecutionPlan {
     /// - When `use_bal_prestate_seeding == false` (write-conflict wave scheduling for
     ///   state-forwarding / speculative lane planning alongside commit-time read validation),
     ///   builds the exact DAG of write dependencies across `storage_changes`, `nonce_changes`,
-    ///   `code_changes`, and `balance_changes` (skipping `coinbase` balance-only fee credits when
-    ///   `coinbase` has no storage or code mutations), computes exact topological longest-path
+    ///   `code_changes`, and `balance_changes` (conservatively retaining all `balance_changes`,
+    ///   including `coinbase`, since a BAL alone does not distinguish fee credits from direct
+    ///   ETH transfers or coinbase-originated spends), computes exact topological longest-path
     ///   wave levels independent of account ordering, and sorts each wave LPT-first.
     #[cfg(feature = "rayon")]
     pub fn plan_from_bal(
         bal: &BlockAccessList,
         tx_gas_limits: &[u64],
-        coinbase: Address,
+        _coinbase: Address,
         use_bal_prestate_seeding: bool,
     ) -> Self {
         let n_txs = tx_gas_limits.len();
@@ -329,8 +345,9 @@ impl BlockExecutionPlan {
                 }
             }
 
-            // Account-level metadata mutations (nonce, code, and balance). Skip coinbase
-            // balance-only fee credits when coinbase has no storage or code mutations.
+            // Account-level metadata mutations (nonce, code, and balance). Conservatively retain
+            // coinbase balance edges as well because a BAL alone cannot distinguish fee credits
+            // from direct ETH transfers, SELFDESTRUCT sweeps, or coinbase-originated spends.
             writers.clear();
             for ch in &acct.nonce_changes {
                 let idx = ch.block_access_index as usize;
@@ -344,15 +361,10 @@ impl BlockExecutionPlan {
                     writers.push(idx - 1);
                 }
             }
-            let coinbase_fee_only = acct.address == coinbase
-                && acct.storage_changes.is_empty()
-                && acct.code_changes.is_empty();
-            if !coinbase_fee_only {
-                for ch in &acct.balance_changes {
-                    let idx = ch.block_access_index as usize;
-                    if idx >= 1 && idx <= n_txs {
-                        writers.push(idx - 1);
-                    }
+            for ch in &acct.balance_changes {
+                let idx = ch.block_access_index as usize;
+                if idx >= 1 && idx <= n_txs {
+                    writers.push(idx - 1);
                 }
             }
             if writers.len() > 1 {
@@ -540,6 +552,39 @@ mod tests {
         assert_eq!(plan.waves[2][0].tx_indices, vec![2]);
     }
 
+    #[test]
+    fn circuit_breaker_trips_when_threshold_sample_is_a_hit() {
+        // 63 failures followed by 1 hit still reaches 64 samples with <= 2 hits -> MUST trip Level 2.
+        let cb = ConflictCircuitBreaker::default();
+        for _ in 0..(CIRCUIT_BREAKER_MIN_SAMPLES - 1) {
+            cb.record_outcome(false, false, false);
+        }
+        assert!(!cb.is_tripped());
+        let tr = cb.record_outcome(true, false, false);
+        assert!(tr.newly_tripped);
+        assert!(cb.is_tripped());
+
+        // 15 spec_fwd failures + 1 spec_fwd hit reaches 16 samples at 93.75% miss -> MUST throttle.
+        let cb2 = ConflictCircuitBreaker::default();
+        for _ in 0..(SPEC_FWD_THROTTLE_MIN_SAMPLES - 1) {
+            cb2.record_outcome(false, false, true);
+        }
+        assert!(!cb2.is_spec_fwd_throttled());
+        let tr2 = cb2.record_outcome(true, false, true);
+        assert!(tr2.newly_throttled_spec_fwd);
+        assert!(cb2.is_spec_fwd_throttled());
+
+        // 31 Wave-2 failures + 1 Wave-2 hit reaches 32 samples at 96.9% miss -> MUST throttle.
+        let cb3 = ConflictCircuitBreaker::default();
+        for _ in 0..(WAVE2_THROTTLE_MIN_SAMPLES - 1) {
+            cb3.record_outcome(false, true, false);
+        }
+        assert!(!cb3.is_wave2_throttled());
+        let tr3 = cb3.record_outcome(true, true, false);
+        assert!(tr3.newly_throttled_wave2);
+        assert!(cb3.is_wave2_throttled());
+    }
+
     #[cfg(feature = "rayon")]
     #[test]
     fn bal_planner_builds_exact_lpt_and_dependency_waves() {
@@ -550,7 +595,6 @@ mod tests {
         // tx 0 and tx 2 write the same storage slot -> tx 2 must be in wave >= 1.
         // tx 1 is independent -> wave 0 alongside tx 0.
         // tx 3 shares sender_a nonce chain with tx 0 -> wave >= 1.
-        // coinbase balance increments across all 4 txs do NOT serialize independent tx 1!
         bal.add_account_changes(AccountChanges {
             address: contract,
             storage_changes: vec![SlotChange {
@@ -582,28 +626,6 @@ mod tests {
             ],
             ..Default::default()
         });
-        bal.add_account_changes(AccountChanges {
-            address: coinbase,
-            balance_changes: vec![
-                BalanceChange {
-                    block_access_index: 1,
-                    post_balance: U256::from(100u64),
-                },
-                BalanceChange {
-                    block_access_index: 2,
-                    post_balance: U256::from(200u64),
-                },
-                BalanceChange {
-                    block_access_index: 3,
-                    post_balance: U256::from(300u64),
-                },
-                BalanceChange {
-                    block_access_index: 4,
-                    post_balance: U256::from(400u64),
-                },
-            ],
-            ..Default::default()
-        });
 
         let gas = [100_000, 500_000, 300_000, 200_000];
         let seeded_plan = BlockExecutionPlan::plan_from_bal(&bal, &gas, coinbase, true);
@@ -627,5 +649,28 @@ mod tests {
         // Wave 0 has tx 1 (500k) and tx 0 (100k), LPT-ordered; Wave 1 has tx 2 (300k) and tx 3 (200k).
         assert_eq!(wave0, vec![1, 0]);
         assert_eq!(wave1, vec![2, 3]);
+
+        // Coinbase balance changes (e.g., direct ETH transfer followed by coinbase spend) MUST be
+        // conservatively preserved in the unseeded write-dependency DAG.
+        bal.add_account_changes(AccountChanges {
+            address: coinbase,
+            balance_changes: vec![
+                BalanceChange {
+                    block_access_index: 2,
+                    post_balance: U256::from(200u64),
+                },
+                BalanceChange {
+                    block_access_index: 4,
+                    post_balance: U256::from(100u64),
+                },
+            ],
+            ..Default::default()
+        });
+        let cb_dep_plan = BlockExecutionPlan::plan_from_bal(&bal, &gas, coinbase, false);
+        // tx 1 -> tx 3 edge still fits in 2 waves (tx 1 in wave 0, tx 3 in wave 1), while seeded
+        // BAL execution stays 1 wave.
+        assert_eq!(cb_dep_plan.waves.len(), 2);
+        let seeded_with_cb = BlockExecutionPlan::plan_from_bal(&bal, &gas, coinbase, true);
+        assert_eq!(seeded_with_cb.waves.len(), 1);
     }
 }

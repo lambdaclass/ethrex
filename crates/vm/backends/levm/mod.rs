@@ -2073,6 +2073,10 @@ pub struct WarmedTx {
     /// or clobbering writes across generations.
     #[cfg(feature = "rayon")]
     spec_pub_gen: u32,
+    /// True iff this capture was produced by a Wave-2 conflict re-warm rather than Wave 1 /
+    /// prelaunch / mempool prewarming (used for exact Wave-2 throttle accounting).
+    #[cfg(feature = "rayon")]
+    is_rewarm: bool,
     /// Precomputed receipt `logs_bloom` calculated in parallel on warmer threads.
     logs_bloom: Option<Bloom>,
     report: ExecutionReport,
@@ -2419,6 +2423,7 @@ impl WarmedTx {
             used_spec_forward: false,
             spec_forwarded_slots: Vec::new(),
             spec_pub_gen: 0,
+            is_rewarm: false,
             logs_bloom,
             report,
             #[cfg(test)]
@@ -7146,6 +7151,11 @@ struct WarmedSlotEntry {
     /// immediately via [`AtomicCancel`].
     #[cfg(feature = "rayon")]
     published: AtomicBool,
+    /// Lock-free mirror of `WarmedSlot::claimed_by_core0` set by Core 0 on any consume, reject, or
+    /// `WouldBlock` miss so racing installers never install an orphaned capture or mark Wave 2
+    /// ready even when Core 0 skipped acquiring `slot`.
+    #[cfg(feature = "rayon")]
+    claimed_by_core0: AtomicBool,
     /// Set once a read-ahead claims this transaction to discover it after an earlier cold one of
     /// its sender (see [`WarmedTxs::read_ahead_chain`]), so no other read-ahead does so again.
     #[cfg(feature = "rayon")]
@@ -7202,8 +7212,14 @@ impl<'a> InFlightGuard<'a> {
             slot.in_flight_snap_cid = 0;
             entry.in_flight.store(false, Ordering::Release);
             let aborted = abort.is_some_and(|flag| flag.load(Ordering::Acquire));
+            let core0_claimed =
+                slot.claimed_by_core0 || entry.claimed_by_core0.load(Ordering::Acquire);
+            if core0_claimed {
+                slot.claimed_by_core0 = true;
+            }
             if !aborted
-                && !slot.claimed_by_core0
+                && !core0_claimed
+                && !self.results.spec_index.is_producer_closed(self.position)
                 && let Some(mut warmed) = warmed
             {
                 let pub_gen = self.results.spec_index.advance_producer_gen(self.position);
@@ -7216,7 +7232,7 @@ impl<'a> InFlightGuard<'a> {
                 slot.spec_masked_commit = false;
                 slot.needs_overlay_warm = false;
             }
-            let ready = !slot.claimed_by_core0
+            let ready = !core0_claimed
                 && (slot.tx.is_some() || slot.needs_overlay_warm)
                 && slot.rewarm_count < MAX_CONFLICT_REWARMS;
             entry.ready_for_wave2.store(ready, Ordering::Release);
@@ -8770,7 +8786,8 @@ impl WarmedTxs {
         max_rewarms: u8,
     ) -> Option<InFlightGuard<'_>> {
         let entry = self.slots.get(position)?;
-        if !entry.ready_for_wave2.load(Ordering::Acquire)
+        if entry.claimed_by_core0.load(Ordering::Acquire)
+            || !entry.ready_for_wave2.load(Ordering::Acquire)
             || (entry.checked_commit_snap.load(Ordering::Acquire) >= commit_snap
                 && entry.checked_spec_ver.load(Ordering::Acquire) >= spec_ver)
         {
@@ -8799,6 +8816,7 @@ impl WarmedTxs {
         let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.in_flight
             || slot.claimed_by_core0
+            || entry.claimed_by_core0.load(Ordering::Acquire)
             || slot.rewarm_count >= max_rewarms
             || (slot.checked_commit_snap >= commit_snap && slot.checked_spec_ver >= spec_ver)
         {
@@ -8923,10 +8941,20 @@ impl WarmedTxs {
     fn put(&self, position: usize, mut warmed: WarmedTx) {
         let mut publish_spec: Option<(u32, Address, Arc<[SlotWrite]>)> = None;
         if let Some(entry) = self.slots.get(position) {
+            if entry.claimed_by_core0.load(Ordering::Acquire)
+                || self.spec_index.is_producer_closed(position)
+            {
+                return;
+            }
             let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
             // Never overwrite a slot that Wave-2 has already claimed (`in_flight`), already
-            // populated, or already re-warmed against a newer committed overlay.
-            if slot.in_flight || slot.tx.is_some() || slot.rewarm_count > 0 || slot.claimed_by_core0
+            // populated, already re-warmed against a newer committed overlay, or claimed by Core 0.
+            if slot.in_flight
+                || slot.tx.is_some()
+                || slot.rewarm_count > 0
+                || slot.claimed_by_core0
+                || entry.claimed_by_core0.load(Ordering::Acquire)
+                || self.spec_index.is_producer_closed(position)
             {
                 return;
             }
@@ -8982,6 +9010,7 @@ impl WarmedTxs {
         {
             if taken.is_some() {
                 slot.claimed_by_core0 = true;
+                entry.claimed_by_core0.store(true, Ordering::Release);
             }
             entry.ready_for_wave2.store(false, Ordering::Release);
         }
@@ -9003,66 +9032,92 @@ impl WarmedTxs {
         taken
     }
 
-    /// Block-STM Core-0 consume entry point (strictly non-blocking on in-flight warmers).
+    /// Non-blocking bounded `try_lock` helper for Core 0 so canonical execution never stalls
+    /// behind an unbounded Wave-2 `is_stale_unified()` scan while still absorbing tiny ~20 ns
+    /// `put()`/`finish()` handoffs.
+    #[cfg(feature = "rayon")]
+    #[inline]
+    fn try_lock_slot_bounded(
+        entry: &WarmedSlotEntry,
+    ) -> Option<std::sync::MutexGuard<'_, WarmedSlot>> {
+        const MAX_TRY_SPINS: usize = 4;
+        for attempt in 0..MAX_TRY_SPINS {
+            match entry.slot.try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if attempt + 1 < MAX_TRY_SPINS {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Block-STM Core-0 consume entry point (strictly non-blocking on both in-flight warmers and
+    /// contended Wave-2 read-set scans).
     ///
-    /// Returns `(warmed_tx, rewarm_count, has_in_flight_wave2)`:
-    /// - Acquires `entry.slot` directly when a capture is published (eliminating `WouldBlock`
-    ///   misses during ~200 ns Wave-2 staleness checks) without ever sleeping on an in-flight
-    ///   warmer (keeping isolated Core 0 executing at full speed).
+    /// Returns `(warmed_tx, has_in_flight_wave2)`:
+    /// - Uses a bounded non-blocking `try_lock` (never blocking Core 0 behind a long Wave-2
+    ///   `is_stale_unified()` scan and never sleeping on an in-flight warmer).
     /// - When a completed `WarmedTx` is present alongside an active Wave-2 refresh (`slot.in_flight`),
     ///   returns the existing capture with `has_in_flight_wave2 = true` without closing the slot so
     ///   Core 0 can opportunistically pick up the Wave-2 replacement if it lands during `holds()`.
-    /// - On any miss, marks `claimed_by_core0 = true` and closes `position` in
-    ///   `SpeculativeSlotIndex` before returning `None`.
+    /// - On any miss (including `WouldBlock`), atomically sets `entry.claimed_by_core0`, clears
+    ///   `ready_for_wave2`, and permanently closes `position` in `SpeculativeSlotIndex`.
     #[cfg(feature = "rayon")]
-    fn take_canonical_or_wait(
-        &self,
-        position: usize,
-        _tx_gas_limit: u64,
-    ) -> (Option<WarmedTx>, u8, bool) {
+    fn take_canonical_or_wait(&self, position: usize) -> (Option<WarmedTx>, bool) {
         let Some(entry) = self.slots.get(position) else {
             self.spec_index.close_producer(position);
-            return (None, 0, false);
+            return (None, false);
         };
-        let mut slot = if entry.published.load(Ordering::Acquire) {
-            entry.slot.lock().unwrap_or_else(PoisonError::into_inner)
-        } else {
-            match entry.slot.try_lock() {
-                Ok(guard) => guard,
-                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    self.spec_index.close_producer(position);
-                    return (None, 0, false);
-                }
-            }
+        let Some(mut slot) = Self::try_lock_slot_bounded(entry) else {
+            entry.claimed_by_core0.store(true, Ordering::Release);
+            entry.ready_for_wave2.store(false, Ordering::Release);
+            self.spec_index.close_producer(position);
+            return (None, false);
         };
         if let Some(tx) = slot.tx.take() {
-            let rewarm_count = slot.rewarm_count;
             entry.ready_for_wave2.store(false, Ordering::Release);
             if slot.in_flight {
-                return (Some(tx), rewarm_count, true);
+                return (Some(tx), true);
             }
             slot.claimed_by_core0 = true;
-            return (Some(tx), rewarm_count, false);
+            entry.claimed_by_core0.store(true, Ordering::Release);
+            return (Some(tx), false);
         }
         slot.claimed_by_core0 = true;
+        entry.claimed_by_core0.store(true, Ordering::Release);
         entry.ready_for_wave2.store(false, Ordering::Release);
         drop(slot);
         self.spec_index.close_producer(position);
-        (None, 0, false)
+        (None, false)
     }
 
     /// Finalizes Core-0 ownership after an earlier capture passed `holds()` while a spec-only
-    /// Wave-2 refresh was still in flight, dropping and retracting any replacement that landed
-    /// during `holds()`.
+    /// Wave-2 refresh was still in flight, closing the producer generation before retracting any
+    /// replacement that landed during `holds()` so a delayed `publish_speculative_slots(G2)` can
+    /// never resurrect discarded speculative writes.
     #[cfg(feature = "rayon")]
     fn confirm_claimed_after_holds(&self, position: usize) {
         let mut stale_replacement: Option<WarmedTx> = None;
+        let mut must_close_producer = false;
         if let Some(entry) = self.slots.get(position) {
-            let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
-            slot.claimed_by_core0 = true;
+            entry.claimed_by_core0.store(true, Ordering::Release);
             entry.ready_for_wave2.store(false, Ordering::Release);
-            stale_replacement = slot.tx.take();
+            if let Some(mut slot) = Self::try_lock_slot_bounded(entry) {
+                slot.claimed_by_core0 = true;
+                stale_replacement = slot.tx.take();
+                if stale_replacement.is_some() {
+                    must_close_producer = true;
+                }
+            } else {
+                must_close_producer = true;
+            }
+        }
+        if must_close_producer {
+            self.spec_index.close_producer(position);
         }
         if let Some(old) = stale_replacement {
             if old.spec_pub_gen != 0 && !old.slots.is_empty() {
@@ -9077,20 +9132,39 @@ impl WarmedTxs {
     /// opportunistically takes any replacement capture that arrived during `holds()` without
     /// blocking Core 0, then closes the slot.
     #[cfg(feature = "rayon")]
-    fn wait_in_flight_after_reject(
-        &self,
-        position: usize,
-        _tx_gas_limit: u64,
-    ) -> (Option<WarmedTx>, u8) {
-        let Some(entry) = self.slots.get(position) else {
-            return (None, 0);
-        };
-        let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        let taken = slot.tx.take();
-        let rewarm_count = slot.rewarm_count;
-        slot.claimed_by_core0 = true;
+    fn wait_in_flight_after_reject(&self, position: usize) -> Option<WarmedTx> {
+        let entry = self.slots.get(position)?;
+        entry.claimed_by_core0.store(true, Ordering::Release);
         entry.ready_for_wave2.store(false, Ordering::Release);
-        (taken, rewarm_count)
+        let Some(mut slot) = Self::try_lock_slot_bounded(entry) else {
+            self.spec_index.close_producer(position);
+            return None;
+        };
+        let taken = slot.tx.take();
+        slot.claimed_by_core0 = true;
+        drop(slot);
+        if taken.is_none() {
+            self.spec_index.close_producer(position);
+        }
+        taken
+    }
+
+    /// Disables cross-sender speculative forwarding monotonically for the lifetime of this block
+    /// (used by deterministic soundness harnesses testing circuit-breaker behavior independently
+    /// of speculative forwarding).
+    #[cfg(feature = "rayon")]
+    #[inline]
+    pub fn disable_speculative_forwarding(&self) {
+        self.spec_index.set_enabled(false);
+    }
+
+    /// Returns the number of transaction slots that have published at least one capture.
+    #[cfg(feature = "rayon")]
+    pub fn warmed_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|e| e.published.load(Ordering::Acquire))
+            .count()
     }
 
     /// Records a canonical `holds()` outcome into the per-block [`ConflictCircuitBreaker`] and
@@ -13447,8 +13521,7 @@ impl LEVM {
             });
             #[cfg(feature = "rayon")]
             let accepted_warmed: Option<WarmedTx> = if let Some(warmed_ref) = reusable {
-                let (first_tx, first_rewarm_cnt, has_in_flight_wave2) =
-                    warmed_ref.take_canonical_or_wait(tx_idx, tx.gas_limit());
+                let (first_tx, has_in_flight_wave2) = warmed_ref.take_canonical_or_wait(tx_idx);
                 if let Some(w) = first_tx {
                     let ok = w.prewarm_env.is_none_or(|env| env.fork == evm_config.fork)
                         && w.holds_inner(
@@ -13463,22 +13536,12 @@ impl LEVM {
                         if has_in_flight_wave2 {
                             warmed_ref.confirm_claimed_after_holds(tx_idx);
                         }
-                        warmed_ref.record_holds_outcome(
-                            true,
-                            first_rewarm_cnt > 0,
-                            w.used_spec_forward,
-                        );
+                        warmed_ref.record_holds_outcome(true, w.is_rewarm, w.used_spec_forward);
                         Some(w)
                     } else {
-                        warmed_ref.record_holds_outcome(
-                            false,
-                            first_rewarm_cnt > 0,
-                            w.used_spec_forward,
-                        );
+                        warmed_ref.record_holds_outcome(false, w.is_rewarm, w.used_spec_forward);
                         if has_in_flight_wave2 {
-                            let (retry_tx, retry_rewarm_cnt) =
-                                warmed_ref.wait_in_flight_after_reject(tx_idx, tx.gas_limit());
-                            if let Some(w2) = retry_tx {
+                            if let Some(w2) = warmed_ref.wait_in_flight_after_reject(tx_idx) {
                                 let ok2 =
                                     w2.prewarm_env.is_none_or(|env| env.fork == evm_config.fork)
                                         && w2.holds_inner(
@@ -13491,10 +13554,15 @@ impl LEVM {
                                         )?;
                                 warmed_ref.record_holds_outcome(
                                     ok2,
-                                    retry_rewarm_cnt > 0,
+                                    w2.is_rewarm,
                                     w2.used_spec_forward,
                                 );
-                                if ok2 { Some(w2) } else { None }
+                                if ok2 {
+                                    Some(w2)
+                                } else {
+                                    warmed_ref.reject_canonical(tx_idx);
+                                    None
+                                }
                             } else {
                                 None
                             }
@@ -13723,7 +13791,8 @@ impl LEVM {
             if let Some(warmed) = warmed {
                 let next_executed = tx_idx + 1;
                 #[cfg(feature = "rayon")]
-                if overlay_accts_buf.is_empty()
+                if !warmed.circuit_breaker.is_reexec_tripped()
+                    && overlay_accts_buf.is_empty()
                     && overlay_slots_buf.is_empty()
                     && overlay_codes_buf.is_empty()
                 {
@@ -16143,8 +16212,12 @@ impl LEVM {
         let spec_forwarding_eligible = block_fork < Fork::Amsterdam
             && matches!(vm_type, VMType::L1)
             && crypto.is_native_crypto();
-        if let Some(results) = results {
-            results.spec_index.set_enabled(spec_forwarding_eligible);
+        if let Some(results) = results
+            && (!spec_forwarding_eligible
+                || results.circuit_breaker.is_reexec_tripped()
+                || results.circuit_breaker.is_spec_fwd_throttled())
+        {
+            results.spec_index.set_enabled(false);
         }
         let auth_budget = AtomicUsize::new(MAX_EIP7702_PREWARM_AUTHS);
         let owned_sampler = external_sampler
@@ -16415,23 +16488,36 @@ impl LEVM {
                                                     return Ok(Ok(summary));
                                                 }
                                                 db.tx_reads = None;
-                                                return res;
+                                                if !matches!(
+                                                    res,
+                                                    Ok(Err(VMError::TxValidation(ref err)))
+                                                        if matches!(
+                                                            err.as_ref(),
+                                                            TxValidationError::InsufficientAccountFunds
+                                                                | TxValidationError::NonceMismatch { .. }
+                                                        )
+                                                ) {
+                                                    return res;
+                                                }
+                                            } else {
+                                                db.tx_reads = None;
+                                                if !matches!(
+                                                    res,
+                                                    Ok(Err(VMError::TxValidation(ref err)))
+                                                        if matches!(
+                                                            err.as_ref(),
+                                                            TxValidationError::InsufficientAccountFunds
+                                                                | TxValidationError::NonceMismatch { .. }
+                                                        )
+                                                ) {
+                                                    return res;
+                                                }
                                             }
-                                            db.tx_reads = None;
-                                            if !matches!(
-                                                res,
-                                                Ok(Err(VMError::TxValidation(ref err)))
-                                                    if matches!(
-                                                        err.as_ref(),
-                                                        TxValidationError::InsufficientAccountFunds
-                                                            | TxValidationError::NonceMismatch { .. }
-                                                    )
-                                            ) {
-                                                return res;
-                                            }
-                                            // Cold sender failed checked validation under synthetic
-                                            // absent-account answers: rerun unchecked on a fresh DB
-                                            // over the same `view` to discover downstream keys.
+                                            // Sender failed checked validation (under either
+                                            // synthetic absent-account answers or a parent-state
+                                            // balance/nonce later funded/bumped earlier in the
+                                            // block): rerun unchecked on a fresh DB over `view` to
+                                            // discover downstream keys (never captured).
                                             db = GeneralizedDatabase::new(WarmingStore::wrap(
                                                 view,
                                                 Some(results),
@@ -16480,6 +16566,16 @@ impl LEVM {
                                             .1
                                     });
                                 if !stale {
+                                    if let Some(writes) = writes
+                                        && !aborted()
+                                    {
+                                        let mut visited = 0usize;
+                                        captured.stream_dirty_trie_keys_to_sink(
+                                            writes,
+                                            &mut visited,
+                                            &aborted,
+                                        );
+                                    }
                                     results.put(unit.first_position(), captured);
                                     return;
                                 }
@@ -18031,7 +18127,7 @@ impl LEVM {
                 || cancelled.load(Ordering::Relaxed)
                 || results.is_some_and(|results| {
                     results.overlay.done.load(Ordering::Acquire)
-                        || (!cold && results.circuit_breaker.is_tripped())
+                        || results.circuit_breaker.is_tripped()
                 })
         };
         let chain_config = store.get_chain_config()?;
@@ -18255,7 +18351,7 @@ impl LEVM {
                 || cancelled.load(Ordering::Relaxed)
                 || results.is_some_and(|results| {
                     results.overlay.done.load(Ordering::Acquire)
-                        || (!cold && results.circuit_breaker.is_tripped())
+                        || results.circuit_breaker.is_tripped()
                 })
         };
         let fast_cpus = ethrex_common::utils::effective_fast_cpus();
@@ -18679,19 +18775,30 @@ impl LEVM {
                                         return Ok(Ok(summary));
                                     }
                                     db.tx_reads = None;
-                                    return res;
-                                }
-                                db.tx_reads = None;
-                                if !matches!(
-                                    res,
-                                    Ok(Err(VMError::TxValidation(ref err)))
-                                        if matches!(
-                                            err.as_ref(),
-                                            TxValidationError::InsufficientAccountFunds
-                                                | TxValidationError::NonceMismatch { .. }
-                                        )
-                                ) {
-                                    return res;
+                                    if !matches!(
+                                        res,
+                                        Ok(Err(VMError::TxValidation(ref err)))
+                                            if matches!(
+                                                err.as_ref(),
+                                                TxValidationError::InsufficientAccountFunds
+                                                    | TxValidationError::NonceMismatch { .. }
+                                            )
+                                    ) {
+                                        return res;
+                                    }
+                                } else {
+                                    db.tx_reads = None;
+                                    if !matches!(
+                                        res,
+                                        Ok(Err(VMError::TxValidation(ref err)))
+                                            if matches!(
+                                                err.as_ref(),
+                                                TxValidationError::InsufficientAccountFunds
+                                                    | TxValidationError::NonceMismatch { .. }
+                                            )
+                                    ) {
+                                        return res;
+                                    }
                                 }
                                 db = GeneralizedDatabase::new(WarmingStore::wrap(
                                     view,
@@ -18747,6 +18854,12 @@ impl LEVM {
                                 .1
                         });
                     if !stale {
+                        if let Some(writes) = writes
+                            && !stopped()
+                        {
+                            let mut visited = 0usize;
+                            captured.stream_dirty_trie_keys_to_sink(writes, &mut visited, &stopped);
+                        }
                         r.put(unit.first_position(), captured);
                         return;
                     }
@@ -19329,12 +19442,13 @@ impl LEVM {
                                 }),
                                 _ => None,
                             };
-                            if let Some(ref mut w) = captured
-                                && forwarded
-                            {
-                                w.used_spec_forward = true;
-                                if let Some(ref sdb) = spec_db {
-                                    w.spec_forwarded_slots = sdb.snapshot_forwarded_slots();
+                            if let Some(ref mut w) = captured {
+                                w.is_rewarm = true;
+                                if forwarded {
+                                    w.used_spec_forward = true;
+                                    if let Some(ref sdb) = spec_db {
+                                        w.spec_forwarded_slots = sdb.snapshot_forwarded_slots();
+                                    }
                                 }
                             }
                             let captured_ok = captured.is_some();
@@ -23100,6 +23214,8 @@ mod reuse_tests {
             spec_forwarded_slots: Vec::new(),
             #[cfg(feature = "rayon")]
             spec_pub_gen: 0,
+            #[cfg(feature = "rayon")]
+            is_rewarm: false,
             logs_bloom: None,
             report: ExecutionReport {
                 result: TxResult::Success,
@@ -24503,6 +24619,76 @@ mod reuse_tests {
         assert!(
             !slots4.has_warmed(2),
             "claimed_by_core0 must discard Wave-2 replacement capture"
+        );
+
+        // Delayed replacement publication race after `take_canonical_or_wait` +
+        // `confirm_claimed_after_holds`:
+        // 1. Original capture G1 is installed at pos 2 while a spec-only Wave-2 refresh is in flight.
+        // 2. Core 0 calls `take_canonical_or_wait(2)` -> receives `(Some(G1), true)` without closing.
+        // 3. Wave-2 allocates G2 (`advance_producer_gen`), installs replacement in `slot.tx`, and
+        //    releases `entry.slot` BEFORE publishing `G2` into `spec_index`.
+        // 4. Core 0 accepts G1 and calls `confirm_claimed_after_holds(2)` (closes producer + retracts).
+        // 5. Wave-2's delayed `publish_speculative_slots(2, G2, ...)` runs AFTER confirmation:
+        //    MUST be rejected so discarded `0x9999` writes can NEVER resurrect!
+        let slots5 = WarmedTxs::new(6);
+        let mut orig_g1 = warmed();
+        orig_g1.sender = Address::from_low_u64_be(0xCAFE);
+        orig_g1.slots = Arc::from([SlotWrite {
+            address: contract,
+            key: slot_key,
+            before: U256::zero(),
+            after: written_val,
+        }]);
+        slots5.put(2, orig_g1);
+        let orig_gen = slots5.spec_index.live_gens[2].load(Ordering::Acquire);
+        assert_ne!(orig_gen, 0);
+        // Simulate spec-only Wave-2 refresh in flight while preserving original capture in `slot.tx`.
+        {
+            let mut s = slots5.slots[2].slot.lock().unwrap();
+            s.in_flight = true;
+            s.in_flight_is_wave2 = true;
+        }
+        let (taken_g1, has_in_flight) = slots5.take_canonical_or_wait(2);
+        assert!(has_in_flight);
+        assert_eq!(taken_g1.unwrap().slots[0].after, written_val);
+
+        // Wave-2 allocates G2 and installs replacement into `slot.tx`, deferring `publish_speculative_slots`.
+        let g2_val = U256::from(0x9999u64);
+        let g2_slots: Arc<[SlotWrite]> = Arc::from([SlotWrite {
+            address: contract,
+            key: slot_key,
+            before: U256::zero(),
+            after: g2_val,
+        }]);
+        let g2_gen = slots5.spec_index.advance_producer_gen(2);
+        assert_ne!(g2_gen, 0);
+        {
+            let mut s = slots5.slots[2].slot.lock().unwrap();
+            let mut repl = warmed();
+            repl.sender = Address::from_low_u64_be(0xCAFE);
+            repl.slots = Arc::clone(&g2_slots);
+            repl.spec_pub_gen = g2_gen;
+            repl.is_rewarm = true;
+            s.in_flight = false;
+            s.tx = Some(repl);
+        }
+
+        // Core 0 accepts G1 and calls `confirm_claimed_after_holds(2)` BEFORE Wave-2 publishes G2.
+        slots5.confirm_claimed_after_holds(2);
+        assert!(slots5.spec_index.is_producer_closed(2));
+
+        // Delayed Wave-2 publication of discarded G2 MUST NOT resurrect `0x9999`.
+        slots5.publish_speculative_slots(2, g2_gen, Address::from_low_u64_be(0xCAFE), &g2_slots);
+        assert_eq!(
+            slots5.spec_index.latest_before(
+                contract,
+                slot_key,
+                2,
+                3,
+                Address::from_low_u64_be(0xDEAD),
+            ),
+            None,
+            "delayed publish_speculative_slots(G2) after confirm_claimed_after_holds must never resurrect discarded writes"
         );
     }
 
@@ -31600,6 +31786,8 @@ mod read_ahead_retry_tests {
             spec_forwarded_slots: Vec::new(),
             #[cfg(feature = "rayon")]
             spec_pub_gen: 0,
+            #[cfg(feature = "rayon")]
+            is_rewarm: false,
             logs_bloom: None,
             report: ExecutionReport {
                 result: TxResult::Success,
