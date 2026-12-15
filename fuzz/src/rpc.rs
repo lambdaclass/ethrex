@@ -14,6 +14,7 @@ use ethrex_common::{
     },
 };
 use ethrex_crypto::keccak::keccak_hash;
+use ethrex_p2p::sync_manager::SyncManager;
 use ethrex_rlp::encode::RLPEncode as _;
 use ethrex_rpc::{
     RpcApiContext, RpcRequestWrapper,
@@ -117,6 +118,10 @@ pub struct RpcHarness {
     /// `context`'s sync manager's: what stops its tasks, and what keeps it from starting
     /// sync cycles.
     sync: Mutex<SyncHold>,
+    /// Holds of earlier contexts' sync managers that a clone of such a context (returned
+    /// by [`RpcHarness::context`]) may still use: each is released, and its manager's
+    /// tasks cancelled, only once the harness has the last reference to the manager.
+    retired: Mutex<Vec<SyncHold>>,
     /// Whether an earlier input may have changed `context`.
     dirty: AtomicBool,
     /// The funded account that sent the chain's transactions; also the sender the mempool
@@ -138,6 +143,7 @@ impl Default for RpcHarness {
 /// What a harness context's sync manager is held by: its tasks' cancellation token, and the
 /// guard that keeps it from starting sync cycles.
 struct SyncHold {
+    syncer: Arc<SyncManager>,
     cancel: CancellationToken,
     _no_cycles: Box<dyn std::any::Any + Send + Sync>,
 }
@@ -256,6 +262,7 @@ impl RpcHarness {
             chain,
             context: Mutex::new(context),
             sync: Mutex::new(sync),
+            retired: Mutex::new(Vec::new()),
             dirty: AtomicBool::new(false),
             funded,
             funded_key,
@@ -401,12 +408,14 @@ impl RpcHarness {
         let no_cycles = syncer
             .hold_sync_cycles()
             .expect("a new sync manager runs no sync cycle");
-        context.syncer = Some(Arc::new(syncer));
+        let syncer = Arc::new(syncer);
+        context.syncer = Some(syncer.clone());
         context.peer_handler = Some(peer_handler);
         context.rpc_gas_cap = FUZZ_RPC_GAS_CAP;
         (
             context,
             SyncHold {
+                syncer,
                 cancel,
                 _no_cycles: no_cycles,
             },
@@ -440,10 +449,20 @@ impl RpcHarness {
                 .runtime
                 .block_on(Self::context_over(&self.chain, Some(&previous)));
             *self.lock() = fresh;
-            // The old sync manager's tasks.
-            std::mem::replace(&mut *self.lock_sync(), sync)
-                .cancel
-                .cancel();
+            drop(previous);
+            let old = std::mem::replace(&mut *self.lock_sync(), sync);
+            let mut retired = self
+                .retired
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            retired.push(old);
+            retired.retain(|hold| {
+                let in_use = Arc::strong_count(&hold.syncer) > 1;
+                if !in_use {
+                    hold.cancel.cancel();
+                }
+                in_use
+            });
         }
         with_fresh_caches(&self.lock())
     }

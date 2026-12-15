@@ -103,13 +103,12 @@ requires = ["inputs_reach_success_and_failure_of_every_precompile"]
 # fuzz/: cargo-fuzz targets for RLP, RLPx frames and handshake, eth/snap/p2p message
 # dispatch, trie node decoding, GetBlockHeaders (#7740), discv4/discv5 packets, node
 # records, JSON-RPC requests and raw transactions. `covers` is the decoding code they
-# check, the part of pr-daily_fuzz.yaml's path filter a change to which should come with
-# a harness change (the RPC router, whose methods the seeds must reach, the request envelope and
-# transaction, Engine payload and forkchoice decoders, the discovery packet check, and the handler
-# the RPC planted patch mutates). The filter also
-# runs the fuzz CI, coverage tests included, on the rest of what the targets execute and
-# what the harnesses are built from (the RPC handlers, blockchain, sync and peer code,
-# fixtures, bootnodes), which needs no harness change of its own.
+# check, as planned when the discovery and JSON-RPC targets were split out (#7779): the
+# discovery packets, the node records, the RPC router whose methods the seeds must reach,
+# and the handler the RPC planted patch mutates. pr-daily_fuzz.yaml's path filter also
+# runs the fuzz CI, coverage tests included, on the rest of what the targets execute
+# (RPC handlers and decoders, blockchain, sync and peer code, fixtures, bootnodes),
+# which needs no harness change of its own.
 covers = [
     "crates/common/rlp/**",
     "crates/common/trie/rlp.rs",
@@ -117,24 +116,14 @@ covers = [
     "crates/common/trie/node/**",
     "crates/common/trie/nibbles.rs",
     "crates/common/trie/node_hash.rs",
-    "crates/common/serde_utils.rs",
     "crates/common/types/**",
-    "crates/networking/p2p/discovery/codec.rs",
-    "crates/networking/p2p/discovery/server.rs",
+    "crates/networking/p2p/discovery/**",
     "crates/networking/p2p/discv4/**",
     "crates/networking/p2p/discv5/**",
-    "crates/networking/p2p/peer_filter.rs",
     "crates/networking/p2p/rlpx/**",
     "crates/networking/p2p/types.rs",
     "crates/networking/rpc/rpc.rs",
-    "crates/networking/rpc/engine/fork_choice.rs",
-    "crates/networking/rpc/engine/payload.rs",
     "crates/networking/rpc/eth/account.rs",
-    "crates/networking/rpc/eth/transaction.rs",
-    "crates/networking/rpc/types/fork_choice.rs",
-    "crates/networking/rpc/types/payload.rs",
-    "crates/networking/rpc/types/transaction.rs",
-    "crates/networking/rpc/utils.rs",
 ]
 harness = [
     "fuzz/**",
