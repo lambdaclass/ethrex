@@ -941,7 +941,12 @@ async fn anchored_history(
         next = new_next;
         // Revalidate same-epoch target replacement before committing each durable checkpoint so a
         // competing explicit FCU replacing `sync_target` cannot have stale anchored checkpoints
-        // written over it (P1-2).
+        // written over it (P1-2). If a normal 12s Mainnet slot tick races with resolution or the
+        // RocksDB header write at the SAME `fcu_epoch`, retain the persisted headers in memory
+        // without advancing `HeaderDownloadCheckpoint` instead of tearing down overlapped sync.
+        let (batch_hashes, next_base_parent, next_tip, next_contiguous) =
+            state.plan_header_contiguity(&retained);
+        let mut checkpoint_authorized = true;
         if sync_target.current_rev() != approved_rev {
             match sync_target
                 .resolve_eligibility_outside_lock_detailed(
@@ -959,13 +964,58 @@ async fn anchored_history(
                 {
                     approved_rev = rev;
                 }
-                _ => return Err(SyncError::TargetSuperseded),
+                super::full::TargetAncestryOutcome::CompetingBranch(_) => {
+                    return Err(SyncError::TargetSuperseded);
+                }
+                super::full::TargetAncestryOutcome::Approved(_)
+                | super::full::TargetAncestryOutcome::Inconclusive => {
+                    if sync_target.is_cancelled()
+                        || store.fcu_epoch() != sync_target.target_fcu_epoch
+                        || !store.is_snap_sync_active()
+                        || sync_target.current_rev_and_head().1.is_zero()
+                    {
+                        return Err(SyncError::TargetSuperseded);
+                    }
+                    checkpoint_authorized = false;
+                }
             }
         }
-        // Save the same durable checkpoints as a sequential sync, bound to `approved_rev`.
-        state
-            .process_incoming_headers_for_rev(retained.into_iter(), Some(approved_rev))
-            .await?;
+        if checkpoint_authorized {
+            // Save the same durable checkpoints as a sequential sync, bound to `approved_rev`.
+            match state
+                .process_incoming_headers_for_rev(retained.into_iter(), Some(approved_rev))
+                .await
+            {
+                Ok(()) => {}
+                Err(SyncError::TargetSuperseded) => {
+                    if sync_target.is_cancelled()
+                        || store.fcu_epoch() != sync_target.target_fcu_epoch
+                        || !store.is_snap_sync_active()
+                        || sync_target.current_rev_and_head().1.is_zero()
+                    {
+                        return Err(SyncError::TargetSuperseded);
+                    }
+                    // Target rev ticked during `add_block_headers` at the same `fcu_epoch`:
+                    // headers are already persisted in `HEADERS`; retain hashes & contiguity
+                    // in memory without advancing `HeaderDownloadCheckpoint`.
+                    state.apply_header_contiguity(
+                        &batch_hashes,
+                        next_base_parent,
+                        next_tip,
+                        next_contiguous,
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            store.add_block_headers(retained).await?;
+            state.apply_header_contiguity(
+                &batch_hashes,
+                next_base_parent,
+                next_tip,
+                next_contiguous,
+            );
+        }
         diagnostics
             .write()
             .await

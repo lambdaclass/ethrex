@@ -33,9 +33,9 @@ use ethrex_common::{
 use ethrex_crypto::NativeCrypto;
 use spawned_concurrency::{error::ActorError, tasks::ActorRef};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, atomic::Ordering},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use tracing::{debug, error, trace, warn};
 
@@ -349,28 +349,31 @@ impl PeerHandler {
             );
             return Ok(None);
         };
-        let chunk_count = if block_count < 800_u64 { 1 } else { 800_u64 };
-
-        // 2) partition the amount of headers in `K` tasks
-        let chunk_limit = block_count.checked_div(chunk_count).unwrap_or(0);
+        // 2) Partition into standard 192-header chunks (matching Geth/Reth/Nethermind/Besu
+        //    `GetBlockHeaders` soft limits so post-Pectra/Fusaka headers never trigger peer
+        //    response truncation or timeouts) instead of oversized 625-header requests.
+        const MAX_HEADERS_PER_REQUEST: u64 = 192;
+        let chunk_limit = block_count.min(MAX_HEADERS_PER_REQUEST);
+        let full_chunks = block_count.checked_div(chunk_limit).unwrap_or(0);
 
         // list of tasks to be executed
         let mut tasks_queue_not_started = VecDeque::<(u64, u64)>::new();
 
-        for i in 0..chunk_count {
+        for i in 0..full_chunks {
             tasks_queue_not_started.push_back((
                 i.saturating_mul(chunk_limit).saturating_add(start),
                 chunk_limit,
             ));
         }
 
-        // Push the reminder
-        if !block_count.is_multiple_of(chunk_count) {
+        // Push the remainder
+        let remainder = block_count.checked_rem(chunk_limit).unwrap_or(0);
+        if remainder > 0 {
             tasks_queue_not_started.push_back((
-                chunk_count
+                full_chunks
                     .saturating_mul(chunk_limit)
                     .saturating_add(start),
-                block_count.checked_rem(chunk_count).unwrap_or(0),
+                remainder,
             ));
         }
 
@@ -388,11 +391,16 @@ impl PeerHandler {
 
         *METRICS.headers_download_start_time.lock().await = Some(SystemTime::now());
 
-        const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 64;
+        const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 256;
         const MAX_NO_FREE_PEERS_POLLS: usize = 3_000; // ~30s with 10ms sleep
         let mut consecutive_empty_chunks = 0usize;
         let mut no_free_peers_polls = 0usize;
         let mut peers_busy = false;
+        let mut inflight_tasks = 0usize;
+        // Per-batch exponential cooldown for peers returning empty/failed header chunks so
+        // fast-failing pruned or rate-limiting peers cannot spin out `MAX_CONSECUTIVE_EMPTY_CHUNKS`
+        // and discard hundreds of thousands of already-downloaded headers.
+        let mut peer_cooldowns: HashMap<H256, (u32, Instant)> = HashMap::new();
         while downloaded_count < block_count || !tasks_queue_not_started.is_empty() {
             // Once all ranges are in flight, there is no work for another
             // peer. A partial reply will put its suffix back on the queue.
@@ -403,9 +411,22 @@ impl PeerHandler {
             )
             .await
             {
+                inflight_tasks = inflight_tasks.saturating_sub(1);
                 trace!("We received a download chunk from peer");
                 if headers.is_empty() {
                     self.peer_table.record_failure(peer_id)?;
+                    let now = Instant::now();
+                    let entry = peer_cooldowns.entry(peer_id).or_insert((0, now));
+                    entry.0 = entry.0.saturating_add(1);
+                    let backoff_secs = match entry.0 {
+                        1 => 2,
+                        2 => 5,
+                        3 => 15,
+                        _ => 30,
+                    };
+                    if let Some(until) = now.checked_add(Duration::from_secs(backoff_secs)) {
+                        entry.1 = until;
+                    }
                     consecutive_empty_chunks = consecutive_empty_chunks.saturating_add(1);
                     if consecutive_empty_chunks >= MAX_CONSECUTIVE_EMPTY_CHUNKS {
                         warn!(
@@ -424,6 +445,7 @@ impl PeerHandler {
 
                     continue; // Retry with the next peer
                 }
+                peer_cooldowns.remove(&peer_id);
                 consecutive_empty_chunks = 0;
                 no_free_peers_polls = 0;
 
@@ -463,15 +485,20 @@ impl PeerHandler {
             let Some(&(startblock, chunk_limit)) = tasks_queue_not_started.front() else {
                 continue;
             };
+            let now = Instant::now();
+            peer_cooldowns.retain(|_, (_, until)| *until > now);
+            let excluded: Vec<H256> = peer_cooldowns.keys().copied().collect();
             let Some((peer_id, mut connection, permit)) = self
                 .peer_table
-                .get_best_peer(SUPPORTED_ETH_CAPABILITIES.to_vec())
+                .get_best_peer_excluding(SUPPORTED_ETH_CAPABILITIES.to_vec(), excluded)
                 .await?
             else {
-                no_free_peers_polls = no_free_peers_polls.saturating_add(1);
-                if no_free_peers_polls >= MAX_NO_FREE_PEERS_POLLS {
-                    warn!("Aborting block header download after waiting without free peers");
-                    return Ok(None);
+                if inflight_tasks == 0 {
+                    no_free_peers_polls = no_free_peers_polls.saturating_add(1);
+                    if no_free_peers_polls >= MAX_NO_FREE_PEERS_POLLS {
+                        warn!("Aborting block header download after waiting without free peers");
+                        return Ok(None);
+                    }
                 }
                 if !peers_busy {
                     trace!("We are missing peers in request_block_headers");
@@ -481,6 +508,7 @@ impl PeerHandler {
             };
             no_free_peers_polls = 0;
             peers_busy = false;
+            inflight_tasks = inflight_tasks.saturating_add(1);
             tasks_queue_not_started.pop_front();
             let tx = task_sender.clone();
             debug!("Downloader {peer_id} is now busy");
