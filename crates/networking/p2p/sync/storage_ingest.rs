@@ -458,12 +458,15 @@ impl ParallelFlatStorageWriters {
                                 buf.reserve_exact(STORAGE_SHARD_FLUSH_SLOTS);
                             }
                             let space = STORAGE_SHARD_FLUSH_SLOTS.saturating_sub(buf.len());
-                            let take = (msg.slots.len() - offset).min(space);
+                            let take = msg.slots.len().saturating_sub(offset).min(space);
                             buf_accounts.insert(msg.account);
-                            for &(slot_hash, val) in &msg.slots[offset..offset + take] {
-                                buf.push((msg.account, slot_hash, val));
+                            let end = offset.saturating_add(take);
+                            if let Some(slice) = msg.slots.get(offset..end) {
+                                for &(slot_hash, val) in slice {
+                                    buf.push((msg.account, slot_hash, val));
+                                }
                             }
-                            offset += take;
+                            offset = end;
                         }
                         if buf.len() >= STORAGE_SHARD_FLUSH_SLOTS || force_replace_flush {
                             force_replace_flush = false;
@@ -478,10 +481,11 @@ impl ParallelFlatStorageWriters {
                             let to_flush = std::mem::take(&mut buf);
                             // Free HashSet backing tables on flush so idle/post-burst shards do
                             // not retain peak allocation across all 16 shards.
-                            buf_accounts = HashSet::new();
+                            buf_accounts.clear();
+                            buf_accounts.shrink_to_fit();
                             let replaces: Vec<H256> =
                                 std::mem::take(&mut pending_replaces).into_iter().collect();
-                            let flushed_count = to_flush.len() as u64;
+                            let flushed_count = u64::try_from(to_flush.len()).unwrap_or(u64::MAX);
                             // Charge 2x slot vec capacity (vec + `sort_by` stable-sort scratch) +
                             // 256 KiB BufWriter + replacement scratch.
                             let flush_kib = u32::try_from(
@@ -647,11 +651,14 @@ impl ParallelFlatStorageWriters {
         };
         // Charge the shared `Arc<[(H256, U256)]>` allocation ONCE across all shared owners,
         // bounding aggregate queued payload RAM across all 16 channels to `<= 64 MiB`.
-        let payload_kib = slots
-            .len()
-            .saturating_mul(std::mem::size_of::<(H256, U256)>())
-            .div_ceil(1024)
-            .clamp(1, MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB) as u32;
+        let payload_kib = u32::try_from(
+            slots
+                .len()
+                .saturating_mul(std::mem::size_of::<(H256, U256)>())
+                .div_ceil(1024)
+                .clamp(1, MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB),
+        )
+        .unwrap_or(u32::MAX);
         let payload_permit = Arc::new(
             self.queue_mem_sem
                 .clone()
@@ -2325,7 +2332,7 @@ pub(crate) fn early_storage_inflight_cap(snap_peers: usize) -> usize {
     } else if snap_peers < 16 {
         snap_peers / 2
     } else {
-        (snap_peers * 2).min(MAX_EARLY_INFLIGHT)
+        snap_peers.saturating_mul(2).min(MAX_EARLY_INFLIGHT)
     }
 }
 
@@ -2465,7 +2472,7 @@ impl EarlyFlatStoragePipeline {
                         if queued_accounts.insert(acct) {
                             latest_desired.insert(acct, (batch_epoch, root));
                             pending.push_back((acct, root));
-                            avail -= 1;
+                            avail = avail.saturating_sub(1);
                         }
                     }
                 };
@@ -2478,7 +2485,7 @@ impl EarlyFlatStoragePipeline {
                     for acct in dispatched_accts {
                         let remove_acct = match inflight_account_counts.get_mut(&acct) {
                             Some(cnt) if *cnt > 1 => {
-                                *cnt -= 1;
+                                *cnt = cnt.saturating_sub(1);
                                 false
                             }
                             Some(_) => true,
@@ -2836,7 +2843,10 @@ impl EarlyFlatStoragePipeline {
     /// Advance the active pivot header mid-account-download so early storage seamlessly drops
     /// stale-pivot queued work and continues streaming contracts verified under the new pivot.
     pub fn update_pivot(&self, new_pivot: BlockHeader) {
-        let next_epoch = self.pivot_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let next_epoch = self
+            .pivot_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
         let _ = self.pivot_tx.send((next_epoch, new_pivot));
     }
 
@@ -2884,7 +2894,7 @@ fn take_deduped_early_batch(
         pending.pop_front();
         queued_accounts.remove(&acct);
         grouped.entry(root).or_default().push(acct);
-        scanned += 1;
+        scanned = scanned.saturating_add(1);
     }
     grouped.into_iter().collect()
 }
@@ -2913,8 +2923,8 @@ async fn apply_early_worker_result(
     wms: u64,
     vms: u64,
 ) -> Result<(), SyncError> {
-    result.stats.wait_peer_ms += wms;
-    result.stats.verify_cpu_ms += vms;
+    result.stats.wait_peer_ms = result.stats.wait_peer_ms.saturating_add(wms);
+    result.stats.verify_cpu_ms = result.stats.verify_cpu_ms.saturating_add(vms);
     let _ = record_worker_feedback(peers, peer_id, worker_outcome);
     if let Ok(completed_list) = outcome {
         for (owners, root, slots) in completed_list {
@@ -2937,7 +2947,7 @@ async fn apply_early_worker_result(
                     fresh_owners.push(acct);
                 }
             }
-            let total_owners = fresh_owners.len() + replace_owners.len();
+            let total_owners = fresh_owners.len().saturating_add(replace_owners.len());
             if total_owners == 0 {
                 continue;
             }
@@ -2965,9 +2975,12 @@ async fn apply_early_worker_result(
                     result.verified_roots.insert(acct, root);
                 }
             }
-            result.stats.slots_downloaded += n as u64;
-            result.stats.accounts_completed += total_owners as u64;
-            METRICS.storage_leaves_downloaded.inc_by(n as u64);
+            let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
+            let owners_u64 = u64::try_from(total_owners).unwrap_or(u64::MAX);
+            result.stats.slots_downloaded = result.stats.slots_downloaded.saturating_add(n_u64);
+            result.stats.accounts_completed =
+                result.stats.accounts_completed.saturating_add(owners_u64);
+            METRICS.storage_leaves_downloaded.inc_by(n_u64);
         }
     }
     Ok(())

@@ -171,17 +171,18 @@ impl VerifiedCodeSet {
 
     #[inline]
     pub fn contains(&self, code_hash: &H256) -> bool {
-        let idx = (code_hash.0[0] >> 4) as usize;
-        self.buckets[idx]
-            .read()
-            .map(|g| g.contains(code_hash))
+        let idx = usize::from(code_hash.0[0] >> 4);
+        self.buckets
+            .get(idx)
+            .and_then(|bucket| bucket.read().ok().map(|g| g.contains(code_hash)))
             .unwrap_or(false)
     }
 
     #[inline]
     pub fn insert(&self, code_hash: H256) {
-        let idx = (code_hash.0[0] >> 4) as usize;
-        if let Ok(mut g) = self.buckets[idx].write()
+        let idx = usize::from(code_hash.0[0] >> 4);
+        if let Some(bucket) = self.buckets.get(idx)
+            && let Ok(mut g) = bucket.write()
             && g.len() < self.per_bucket_cap
         {
             g.insert(code_hash);
@@ -2206,7 +2207,9 @@ impl SnapFlatStaging {
         let mut shard_buckets: Vec<Result<Vec<(usize, SubtrieSummary)>, SyncError>> =
             Vec::with_capacity(SHARD_COUNT);
         for wave_start in (0..SHARD_COUNT).step_by(MAX_PARALLEL_ACCOUNT_SCAN_SHARDS) {
-            let wave_end = (wave_start + MAX_PARALLEL_ACCOUNT_SCAN_SHARDS).min(SHARD_COUNT);
+            let wave_end = wave_start
+                .saturating_add(MAX_PARALLEL_ACCOUNT_SCAN_SHARDS)
+                .min(SHARD_COUNT);
             let wave_res: Vec<Result<Vec<(usize, SubtrieSummary)>, SyncError>> = (wave_start
                 ..wave_end)
                 .into_par_iter()
@@ -4219,7 +4222,7 @@ impl Iterator for AllAccountsIter<'_> {
 
 #[inline]
 fn d3_bucket_key(account_hash: H256) -> u16 {
-    ((account_hash.0[0] as u16) << 4) | ((account_hash.0[1] as u16) >> 4)
+    (u16::from(account_hash.0[0]) << 4) | (u16::from(account_hash.0[1]) >> 4)
 }
 
 struct OpenStorageRun {
@@ -4473,8 +4476,8 @@ impl<'a> StagingSlotOpener<'a> {
                 .last_rewind_cache
                 .as_ref()
                 .is_some_and(|(acct, _)| *acct == account_hash)
+            && let Some((_, cached_slots)) = cursor.last_rewind_cache.take()
         {
-            let (_, cached_slots) = cursor.last_rewind_cache.take().expect("checked above");
             *self.active_shard.borrow_mut() = Some(cursor);
             return Ok(Box::new(cached_slots.into_iter().map(Ok)));
         }
@@ -4573,12 +4576,13 @@ impl<'a> StagingSlotOpener<'a> {
         let record_rewind_cache = !is_fresh_monotonic && cursor.overlay_known_empty;
 
         // Zero-heap fast path when exactly 1 run contains `account_hash` and overlay is empty.
-        if matching_runs.len() == 1 && overlay_vec.is_empty() {
-            let run_idx = matching_runs[0].0;
+        if overlay_vec.is_empty()
+            && let [(run_idx, _)] = matching_runs.as_slice()
+        {
             return Ok(Box::new(SingleRunAccountSlotIter {
                 active_shard: Rc::clone(&self.active_shard),
                 cursor: Some(cursor),
-                run_idx,
+                run_idx: *run_idx,
                 account_hash,
                 is_fresh_monotonic,
                 rewind_cache: record_rewind_cache.then(Vec::new),
@@ -4587,9 +4591,11 @@ impl<'a> StagingSlotOpener<'a> {
             }));
         }
 
-        let mut heap = BinaryHeap::with_capacity(matching_runs.len() + 1);
+        let mut heap = BinaryHeap::with_capacity(matching_runs.len().saturating_add(1));
         for (idx, _) in matching_runs {
-            let run = &mut cursor.runs[idx];
+            let Some(run) = cursor.runs.get_mut(idx) else {
+                continue;
+            };
             if let Some((_, slot, val)) = run.advance()? {
                 heap.push(SlotMergeEntry {
                     slot,
@@ -4668,7 +4674,7 @@ impl Iterator for SingleRunAccountSlotIter {
             return None;
         }
         let cursor = self.cursor.as_mut()?;
-        let run = &mut cursor.runs[self.run_idx];
+        let run = cursor.runs.get_mut(self.run_idx)?;
         loop {
             match run.peeked {
                 Some((acct, _, _)) if acct == self.account_hash => match run.advance() {
@@ -5811,14 +5817,16 @@ fn decode_u256_minimal_be_checked(bytes: &[u8]) -> Result<U256, SegReadError> {
     // P2-8: Reject non-canonical minimal big-endian encodings (empty slice or leading zero byte,
     // which includes `vlen=1, [0x00]` masquerading as live `Some(U256::zero())` instead of a
     // `vlen=0` tombstone).
-    if bytes.is_empty() || bytes[0] == 0 {
+    if bytes.first().is_none_or(|&b| b == 0) {
         return Err(SegReadError::Corrupt(
             "non-canonical leading zero in storage value".into(),
         ));
     }
     if bytes.len() <= 8 {
         let mut buf = [0u8; 8];
-        buf[8 - bytes.len()..].copy_from_slice(bytes);
+        if let Some(dst) = buf.get_mut(8usize.saturating_sub(bytes.len())..) {
+            dst.copy_from_slice(bytes);
+        }
         return Ok(U256::from(u64::from_be_bytes(buf)));
     }
     Ok(U256::from_big_endian(bytes))
@@ -6233,7 +6241,8 @@ fn index_storage_run_file(
 
     while pos < data_end {
         let rec_offset = pos;
-        let is_sparse_boundary = (count as usize).is_multiple_of(STORAGE_SPARSE_INDEX_STRIDE);
+        let is_sparse_boundary =
+            count.is_multiple_of(u64::try_from(STORAGE_SPARSE_INDEX_STRIDE).unwrap_or(1));
         if is_sparse_boundary {
             // Enforce that every sparse-index boundary in v3 is a self-contained full-account record.
             prev_account = None;

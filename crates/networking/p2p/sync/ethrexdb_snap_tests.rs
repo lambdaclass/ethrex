@@ -5576,12 +5576,6 @@ async fn early_flat_storage_pipeline_streams_and_handles_mid_overlap_pivot_refre
     for i in 1u64..=10 {
         changing_p1.insert(U256::from(i), U256::from(500 + i));
     }
-    // Pivot 2 modifies slot 1 and deletes slots 6..=10!
-    let mut changing_p2 = BTreeMap::new();
-    changing_p2.insert(U256::from(1), U256::from(99_999));
-    for i in 2u64..=5 {
-        changing_p2.insert(U256::from(i), U256::from(500 + i));
-    }
 
     let proxy1 = Address::from_low_u64_be(0x1101);
     let proxy2 = Address::from_low_u64_be(0x1102);
@@ -5609,9 +5603,6 @@ async fn early_flat_storage_pipeline_streams_and_handles_mid_overlap_pivot_refre
         },
     );
 
-    let mut p2_alloc = p1_alloc.clone();
-    p2_alloc.get_mut(&changing).unwrap().storage = changing_p2.clone();
-
     let mut provider = Store::new("", EngineType::InMemory).expect("provider");
     provider
         .add_initial_state(genesis.clone())
@@ -5629,22 +5620,53 @@ async fn early_flat_storage_pipeline_streams_and_handles_mid_overlap_pivot_refre
     p1_block.header.hash = Default::default();
     let p1_hash = p1_block.hash();
     provider.add_block(p1_block.clone()).await.expect("add p1");
+    provider
+        .forkchoice_update(vec![(1, p1_hash)], 1, p1_hash, None, None)
+        .await
+        .expect("fcu p1");
 
+    // Apply Pivot 2 as a trie layer on top of Pivot 1 so BOTH Pivot 1 and Pivot 2 state roots
+    // remain simultaneously queryable on the loopback snap/1 server.
+    let mut p2_storage_diff: std::collections::HashMap<_, _, _> = Default::default();
+    p2_storage_diff.insert(H256::from_low_u64_be(1), U256::from(99_999));
+    for i in 6u64..=10 {
+        p2_storage_diff.insert(H256::from_low_u64_be(i), U256::zero());
+    }
+    let p2_update = ethrex_common::types::AccountUpdate {
+        address: changing,
+        removed: false,
+        info: None,
+        code: None,
+        added_storage: p2_storage_diff,
+        removed_storage: false,
+    };
+    let applied_p2 = provider
+        .apply_account_updates_batch(p1_hash, &[p2_update])
+        .expect("apply p2")
+        .expect("p2 updates");
     let mut p2_block = genesis.get_block();
     p2_block.header.parent_hash = p1_hash;
     p2_block.header.number = 2;
     p2_block.header.timestamp = current_unix_time();
-    p2_block.header.state_root = provider
-        .setup_genesis_state_trie(p2_alloc)
-        .await
-        .expect("p2 trie");
+    p2_block.header.state_root = applied_p2.state_trie_hash;
     p2_block.header.hash = Default::default();
     let p2_hash = p2_block.hash();
-    provider.add_block(p2_block.clone()).await.expect("add p2");
     provider
-        .forkchoice_update(vec![(1, p1_hash), (2, p2_hash)], 2, p2_hash, None, None)
+        .store_block_updates(ethrex_storage::UpdateBatch {
+            account_updates: applied_p2.state_updates,
+            storage_updates: applied_p2.storage_updates,
+            wiped_storages: applied_p2.wiped_storages,
+            receipts: vec![(p2_hash, vec![])],
+            blocks: vec![p2_block.clone()],
+            code_updates: applied_p2.code_updates,
+            commit_depth: None,
+            wait_for_flush: false,
+        })
+        .expect("store p2 updates");
+    provider
+        .forkchoice_update(vec![(2, p2_hash)], 2, p2_hash, None, None)
         .await
-        .expect("fcu");
+        .expect("fcu p2");
 
     let server = p2p_context(41, provider.clone());
     server.blockchain.set_synced();

@@ -2714,7 +2714,9 @@ async fn snap1_ethrexdb_direct_sync(
                 type ShardScanOut = Result<(Vec<(H256, H256)>, u64), SyncError>;
                 let mut shard_results: Vec<ShardScanOut> = Vec::with_capacity(SHARD_COUNT);
                 for wave_start in (0..SHARD_COUNT).step_by(MAX_PARALLEL_ACCOUNT_SCAN_SHARDS) {
-                    let wave_end = (wave_start + MAX_PARALLEL_ACCOUNT_SCAN_SHARDS).min(SHARD_COUNT);
+                    let wave_end = wave_start
+                        .saturating_add(MAX_PARALLEL_ACCOUNT_SCAN_SHARDS)
+                        .min(SHARD_COUNT);
                     let wave_res: Vec<ShardScanOut> = (wave_start..wave_end)
                         .into_par_iter()
                         .map(|shard| {
