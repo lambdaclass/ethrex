@@ -48,8 +48,8 @@ use crate::sync::flat_healing::{
     partition_healed_storage_for_bulk_redownload,
 };
 use crate::sync::flat_staging::{
-    ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, SHARD_COUNT, SnapFlatStaging, VerifiedCodeSet,
-    log_staging_summary,
+    ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, MAX_PARALLEL_ACCOUNT_SCAN_SHARDS, SHARD_COUNT,
+    SnapFlatStaging, VerifiedCodeSet, log_staging_summary,
 };
 use crate::sync::healing::{heal_state_trie_wrap_with_barrier, heal_storage_trie_with_barrier};
 use crate::sync::snap2::{
@@ -2712,55 +2712,67 @@ async fn snap1_ethrexdb_direct_sync(
                 let _guard = resume_guard;
                 const RESUME_CODE_CHUNK: usize = 4_096;
                 type ShardScanOut = Result<(Vec<(H256, H256)>, u64), SyncError>;
-                let shard_results: Vec<ShardScanOut> = (0..SHARD_COUNT)
-                    .into_par_iter()
-                    .map(|shard| {
-                        let mut shard_reused = 0u64;
-                        let mut shard_pending = Vec::new();
-                        let mut code_chunk = Vec::with_capacity(RESUME_CODE_CHUNK);
-                        let mut recent_codes = HashSet::with_capacity(RESUME_CODE_CHUNK * 2);
-                        for (scanned, entry) in
-                            staging_scan.iter_account_shard_all(shard)?.enumerate()
-                        {
-                            if scanned.is_multiple_of(4_096)
-                                && cancel_resume_worker.load(Ordering::Acquire)
+                let mut shard_results: Vec<ShardScanOut> = Vec::with_capacity(SHARD_COUNT);
+                for wave_start in (0..SHARD_COUNT).step_by(MAX_PARALLEL_ACCOUNT_SCAN_SHARDS) {
+                    let wave_end = (wave_start + MAX_PARALLEL_ACCOUNT_SCAN_SHARDS).min(SHARD_COUNT);
+                    let wave_res: Vec<ShardScanOut> = (wave_start..wave_end)
+                        .into_par_iter()
+                        .map(|shard| {
+                            let mut shard_reused = 0u64;
+                            let mut shard_pending = Vec::new();
+                            let mut code_chunk = Vec::with_capacity(RESUME_CODE_CHUNK);
+                            let mut recent_codes = HashSet::with_capacity(RESUME_CODE_CHUNK * 2);
+                            for (scanned, entry) in
+                                staging_scan.iter_account_shard_all(shard)?.enumerate()
                             {
-                                return Ok((shard_pending, shard_reused));
-                            }
-                            let (acct_hash, acct) = entry?;
-                            if acct.storage_root != *EMPTY_TRIE_HASH {
-                                if verified_roots_map.get(&acct_hash) == Some(&acct.storage_root) {
-                                    shard_reused = shard_reused.saturating_add(1);
-                                } else {
-                                    shard_pending.push((acct_hash, acct.storage_root));
-                                }
-                            }
-                            if acct.code_hash != *EMPTY_KECCAK_HASH {
-                                if recent_codes.len() >= RESUME_CODE_CHUNK * 4 {
-                                    recent_codes.clear();
-                                }
-                                if recent_codes.insert(acct.code_hash)
-                                    && !store_scan.has_account_code(acct.code_hash)?
+                                if scanned.is_multiple_of(4_096)
+                                    && cancel_resume_worker.load(Ordering::Acquire)
                                 {
-                                    code_chunk.push(acct.code_hash);
-                                    if code_chunk.len() >= RESUME_CODE_CHUNK {
-                                        let send_batch = std::mem::replace(
-                                            &mut code_chunk,
-                                            Vec::with_capacity(RESUME_CODE_CHUNK),
-                                        );
-                                        if code_tx.blocking_send(send_batch).is_err() {
-                                            return Ok((shard_pending, shard_reused));
+                                    return Ok((shard_pending, shard_reused));
+                                }
+                                let (acct_hash, acct) = entry?;
+                                if acct.storage_root != *EMPTY_TRIE_HASH {
+                                    if verified_roots_map.get(&acct_hash)
+                                        == Some(&acct.storage_root)
+                                    {
+                                        shard_reused = shard_reused.saturating_add(1);
+                                    } else {
+                                        shard_pending.push((acct_hash, acct.storage_root));
+                                    }
+                                }
+                                if acct.code_hash != *EMPTY_KECCAK_HASH {
+                                    if recent_codes.len() >= RESUME_CODE_CHUNK * 4 {
+                                        recent_codes.clear();
+                                    }
+                                    if recent_codes.insert(acct.code_hash)
+                                        && !store_scan.has_account_code(acct.code_hash)?
+                                    {
+                                        code_chunk.push(acct.code_hash);
+                                        if code_chunk.len() >= RESUME_CODE_CHUNK {
+                                            let send_batch = std::mem::replace(
+                                                &mut code_chunk,
+                                                Vec::with_capacity(RESUME_CODE_CHUNK),
+                                            );
+                                            if code_tx.blocking_send(send_batch).is_err() {
+                                                return Ok((shard_pending, shard_reused));
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        if !code_chunk.is_empty() && !cancel_resume_worker.load(Ordering::Acquire) {
-                            let _ = code_tx.blocking_send(code_chunk);
-                        }
-                        Ok((shard_pending, shard_reused))
-                    })
-                    .collect();
+                            if !code_chunk.is_empty()
+                                && !cancel_resume_worker.load(Ordering::Acquire)
+                            {
+                                let _ = code_tx.blocking_send(code_chunk);
+                            }
+                            Ok((shard_pending, shard_reused))
+                        })
+                        .collect();
+                    shard_results.extend(wave_res);
+                    if cancel_resume_worker.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
 
                 let mut reused = 0u64;
                 for res in shard_results {

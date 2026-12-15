@@ -64,12 +64,22 @@ const ACCOUNT_SPARSE_INDEX_STRIDE: usize = 256;
 /// In-memory sparse index stride for storage runs.
 const STORAGE_SPARSE_INDEX_STRIDE: usize = 1024;
 
-/// Maximum runs per shard during bulk download before running size-tiered compaction so open
-/// file descriptors stay strictly bounded and v6 bulk-build fan-in stays low.
-const MAX_RUNS_PER_SHARD: usize = 24;
+/// Maximum uncompacted sorted runs allowed per shard during download before triggering
+/// size-tiered compaction (`48` gives plenty of headroom across logarithmic power-of-8 tiers so
+/// heavy mega-contract shards never fall into quadratic tail-merging).
+const MAX_RUNS_PER_SHARD: usize = 48;
+
+/// Maximum runs per shard retained right before 16-shard parallel EthrexDB v6 bulk ingestion
+/// (`16 shards × (16 account + 16 storage) = 512` max reader FDs, safely under `ulimit -n 1024`
+/// while keeping `StagingSlotOpener` heap fan-in shallow).
+const MAX_INGEST_RUNS_PER_SHARD: usize = 16;
 
 /// Hard FD safety ceiling for runs per shard during healing before forcing heavy compaction.
-pub(crate) const MAX_HEALING_RUNS_PER_SHARD: usize = 40;
+pub(crate) const MAX_HEALING_RUNS_PER_SHARD: usize = 64;
+
+/// Maximum account shards scanned concurrently during parallel account hash-index build/refresh
+/// and resume scans (`8 shards × 64 max healing runs = 512` peak reader FDs, strictly under `ulimit -n 1024`).
+pub(crate) const MAX_PARALLEL_ACCOUNT_SCAN_SHARDS: usize = 8;
 
 /// Maximum individual run size compacted inline during healing overlay flushes so tiny
 /// healing writes never stall behind multi-GiB shard rewrites.
@@ -1570,13 +1580,22 @@ impl SnapFlatStaging {
         shard: usize,
         healing_defer_heavy: bool,
     ) -> Result<(), SyncError> {
+        self.compact_account_shard_to_limit_locked(shard, healing_defer_heavy, MAX_RUNS_PER_SHARD)
+    }
+
+    fn compact_account_shard_to_limit_locked(
+        &self,
+        shard: usize,
+        healing_defer_heavy: bool,
+        max_runs: usize,
+    ) -> Result<(), SyncError> {
         loop {
             let (window, start_idx, new_file_id) = {
                 let mut guard = self
                     .account_shard(shard)?
                     .write()
                     .map_err(|_| SyncError::FlatStatePoisoned)?;
-                if guard.runs.len() <= MAX_RUNS_PER_SHARD {
+                if guard.runs.len() <= max_runs {
                     return Ok(());
                 }
                 let sizes: Vec<u64> = guard.runs.iter().map(|r| r.size_bytes).collect();
@@ -1667,13 +1686,22 @@ impl SnapFlatStaging {
         shard: usize,
         healing_defer_heavy: bool,
     ) -> Result<(), SyncError> {
+        self.compact_storage_shard_to_limit_locked(shard, healing_defer_heavy, MAX_RUNS_PER_SHARD)
+    }
+
+    fn compact_storage_shard_to_limit_locked(
+        &self,
+        shard: usize,
+        healing_defer_heavy: bool,
+        max_runs: usize,
+    ) -> Result<(), SyncError> {
         loop {
             let (window, start_idx, new_file_id) = {
                 let mut guard = self
                     .storage_shard(shard)?
                     .write()
                     .map_err(|_| SyncError::FlatStatePoisoned)?;
-                if guard.runs.len() <= MAX_RUNS_PER_SHARD {
+                if guard.runs.len() <= max_runs {
                     return Ok(());
                 }
                 let sizes: Vec<u64> = guard.runs.iter().map(|r| r.size_bytes).collect();
@@ -2175,53 +2203,60 @@ impl SnapFlatStaging {
             return Ok((root, index));
         }
 
-        let shard_buckets: Vec<Result<Vec<(usize, SubtrieSummary)>, SyncError>> = (0..SHARD_COUNT)
-            .into_par_iter()
-            .map(|shard| {
-                let mut iter = self
-                    .open_account_shard_range(shard, H256::zero(), H256::repeat_byte(0xff))?
-                    .peekable();
-                let mut out = Vec::new();
-                let mut buf = Vec::with_capacity(512);
-                while let Some(peek_res) = iter.peek() {
-                    let first_key = match peek_res {
-                        Ok((k, _)) => *k,
-                        Err(_) => {
-                            if let Some(Err(e)) = iter.next() {
-                                return Err(e);
+        let mut shard_buckets: Vec<Result<Vec<(usize, SubtrieSummary)>, SyncError>> =
+            Vec::with_capacity(SHARD_COUNT);
+        for wave_start in (0..SHARD_COUNT).step_by(MAX_PARALLEL_ACCOUNT_SCAN_SHARDS) {
+            let wave_end = (wave_start + MAX_PARALLEL_ACCOUNT_SCAN_SHARDS).min(SHARD_COUNT);
+            let wave_res: Vec<Result<Vec<(usize, SubtrieSummary)>, SyncError>> = (wave_start
+                ..wave_end)
+                .into_par_iter()
+                .map(|shard| {
+                    let mut iter = self
+                        .open_account_shard_range(shard, H256::zero(), H256::repeat_byte(0xff))?
+                        .peekable();
+                    let mut out = Vec::new();
+                    let mut buf = Vec::with_capacity(512);
+                    while let Some(peek_res) = iter.peek() {
+                        let first_key = match peek_res {
+                            Ok((k, _)) => *k,
+                            Err(_) => {
+                                if let Some(Err(e)) = iter.next() {
+                                    return Err(e);
+                                }
+                                break;
                             }
-                            break;
-                        }
-                    };
-                    let bucket_idx = key_prefix_index(first_key, depth);
-                    let bucket_path = leaf_idx_to_nibbles(bucket_idx, depth);
-                    let mut bucket_iter = std::iter::from_fn(|| match iter.peek() {
-                        Some(Ok((k, _))) if key_prefix_index(*k, depth) == bucket_idx => {
-                            iter.next().map(|res| {
-                                res.map(|(k, acct)| {
-                                    (
-                                        Nibbles::from_bytes(&k.0).slice(depth, 65),
-                                        acct.encode_to_vec(),
-                                    )
+                        };
+                        let bucket_idx = key_prefix_index(first_key, depth);
+                        let bucket_path = leaf_idx_to_nibbles(bucket_idx, depth);
+                        let mut bucket_iter = std::iter::from_fn(|| match iter.peek() {
+                            Some(Ok((k, _))) if key_prefix_index(*k, depth) == bucket_idx => {
+                                iter.next().map(|res| {
+                                    res.map(|(k, acct)| {
+                                        (
+                                            Nibbles::from_bytes(&k.0).slice(depth, 65),
+                                            acct.encode_to_vec(),
+                                        )
+                                    })
                                 })
-                            })
+                            }
+                            Some(Err(_)) => iter.next().map(|res| match res {
+                                Err(e) => Err(e),
+                                Ok(_) => unreachable!(),
+                            }),
+                            _ => None,
+                        });
+                        if let Some((node, _)) =
+                            hash_sorted_subtrie_stream(&mut bucket_iter, &bucket_path, 0)?
+                        {
+                            let summary = SubtrieSummary::from_node(node, &mut buf);
+                            out.push((bucket_idx, summary));
                         }
-                        Some(Err(_)) => iter.next().map(|res| match res {
-                            Err(e) => Err(e),
-                            Ok(_) => unreachable!(),
-                        }),
-                        _ => None,
-                    });
-                    if let Some((node, _)) =
-                        hash_sorted_subtrie_stream(&mut bucket_iter, &bucket_path, 0)?
-                    {
-                        let summary = SubtrieSummary::from_node(node, &mut buf);
-                        out.push((bucket_idx, summary));
                     }
-                }
-                Ok(out)
-            })
-            .collect();
+                    Ok(out)
+                })
+                .collect();
+            shard_buckets.extend(wave_res);
+        }
 
         let mut buf = Vec::with_capacity(512);
         let mut active_parents: Vec<usize> = Vec::new();
@@ -2595,7 +2630,11 @@ impl SnapFlatStaging {
                     .account_io_lock(shard)?
                     .lock()
                     .map_err(|_| SyncError::FlatStatePoisoned)?;
-                self.compact_account_shard_locked(shard, false)?;
+                self.compact_account_shard_to_limit_locked(
+                    shard,
+                    false,
+                    MAX_INGEST_RUNS_PER_SHARD,
+                )?;
                 self.flush_excess_unsynced_account_fds_locked(shard)?;
             }
             {
@@ -2603,7 +2642,11 @@ impl SnapFlatStaging {
                     .storage_io_lock(shard)?
                     .lock()
                     .map_err(|_| SyncError::FlatStatePoisoned)?;
-                self.compact_storage_shard_locked(shard, false)?;
+                self.compact_storage_shard_to_limit_locked(
+                    shard,
+                    false,
+                    MAX_INGEST_RUNS_PER_SHARD,
+                )?;
                 self.flush_excess_unsynced_storage_fds_locked(shard)?;
             }
             Ok::<(), SyncError>(())
@@ -3204,22 +3247,32 @@ impl FlatAccountHashIndex {
             }
         }
 
-        let shard_updates: Vec<Result<Vec<(usize, SubtrieSummary)>, SyncError>> = per_shard
-            .into_par_iter()
+        let mut active_shards: Vec<Vec<usize>> = per_shard
+            .into_iter()
             .filter(|buckets| !buckets.is_empty())
-            .map(|mut buckets| {
-                buckets.sort_unstable();
-                let mut cache = AccountShardReaderCache::new();
-                let mut out = Vec::with_capacity(buckets.len());
-                for leaf_idx in buckets {
-                    let path = leaf_idx_to_nibbles(leaf_idx, depth);
-                    let summary =
-                        staging.compute_account_bucket_summary_cached(&mut cache, &path)?;
-                    out.push((leaf_idx, summary));
-                }
-                Ok(out)
-            })
             .collect();
+        let mut shard_updates: Vec<Result<Vec<(usize, SubtrieSummary)>, SyncError>> =
+            Vec::with_capacity(active_shards.len());
+        while !active_shards.is_empty() {
+            let split_at = active_shards.len().min(MAX_PARALLEL_ACCOUNT_SCAN_SHARDS);
+            let wave: Vec<Vec<usize>> = active_shards.drain(..split_at).collect();
+            let wave_res: Vec<Result<Vec<(usize, SubtrieSummary)>, SyncError>> = wave
+                .into_par_iter()
+                .map(|mut buckets| {
+                    buckets.sort_unstable();
+                    let mut cache = AccountShardReaderCache::new();
+                    let mut out = Vec::with_capacity(buckets.len());
+                    for leaf_idx in buckets {
+                        let path = leaf_idx_to_nibbles(leaf_idx, depth);
+                        let summary =
+                            staging.compute_account_bucket_summary_cached(&mut cache, &path)?;
+                        out.push((leaf_idx, summary));
+                    }
+                    Ok(out)
+                })
+                .collect();
+            shard_updates.extend(wave_res);
+        }
 
         let mut computed: Vec<(usize, SubtrieSummary)> = Vec::with_capacity(total_dirty);
         for res in shard_updates {
@@ -4798,75 +4851,115 @@ impl<'a> ShardedFlatStateSlotOpener<'a> for StagingSlotOpener<'a> {
 // SIZE-TIERED COMPACTION WINDOW SELECTION (P1-10)
 // =============================================================================
 
+/// Unbounded logarithmic power-of-8 size tiers starting at 16 MiB (matching `MAX_COMPACT_FAN_IN = 8`):
+/// `0: <16 MiB`, `1: 16..128 MiB`, `2: 128 MiB..1 GiB`, `3: 1..8 GiB`,
+/// `4: 8..64 GiB`, `5: 64..512 GiB`, ... up to `u64::MAX`.
 fn size_tier(size_bytes: u64) -> u8 {
-    if size_bytes < 16 * 1024 * 1024 {
+    let shifted = size_bytes >> 24;
+    if shifted == 0 {
         0
-    } else if size_bytes < 64 * 1024 * 1024 {
-        1
-    } else if size_bytes < 256 * 1024 * 1024 {
-        2
-    } else if size_bytes < 1024 * 1024 * 1024 {
-        3
-    } else if size_bytes < 4 * 1024 * 1024 * 1024 {
-        4
     } else {
-        5
+        u8::try_from(64u32.saturating_sub(shifted.leading_zeros()))
+            .unwrap_or(64)
+            .div_ceil(3)
     }
 }
 
-/// Pick a contiguous window `(start, end)` (inclusive) of `TIER_COMPACT_MIN_RUNS..=MAX_COMPACT_FAN_IN`
-/// runs to merge without rewriting large already-compacted runs or stalling on giant merges.
+/// Pick a contiguous window `(start, end)` (inclusive) of `2..=MAX_COMPACT_FAN_IN` runs to merge
+/// with strictly `O(log N)` write amplification across arbitrary scale:
+/// - Pass 1 (strict same-tier collapse, `==`): collapses contiguous spans of `>= 4` runs in the
+///   same power-of-8 tier (preferring largest fan-in up to 8, then lowest tier, then min bytes).
+/// - Pass 2 (Universal Compaction minimum amplification ratio): when no same-tier span of `>= 4`
+///   exists, picks the contiguous window of `2..=8` runs that maximizes `other_bytes / total_bytes`
+///   where `other_bytes = total_bytes - max_run_bytes` (so `[8G, 8G]` at ratio `0.50` is always
+///   chosen over `[16G, 2M, 2M, 2M]` at ratio `0.00037`, eliminating quadratic tail rewrites!).
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // sliding-window compaction math bounded by sizes.len()
 fn pick_tiered_compaction_window(sizes: &[u64]) -> (usize, usize) {
     let n = sizes.len();
-    if n <= TIER_COMPACT_MIN_RUNS {
+    if n <= 2 {
         return (0, n.saturating_sub(1));
     }
-    // Prefer the lowest size tier that has a contiguous run of >= TIER_COMPACT_MIN_RUNS segments,
-    // capping the merge fan-in to MAX_COMPACT_FAN_IN and choosing the minimum-byte window.
-    for target_tier in 0..=5u8 {
-        let mut best_win: Option<(usize, usize, u64)> = None;
+    let max_tier = sizes.iter().map(|&s| size_tier(s)).max().unwrap_or(0);
+    // Pass 1 (strict same-tier collapse, `==`).
+    let mut best_same_tier: Option<(usize, u8, u128, usize, usize)> = None;
+    for target_tier in 0..=max_tier {
         let mut i = 0;
         while i < n {
-            if size_tier(sizes[i]) <= target_tier {
+            if size_tier(sizes[i]) == target_tier {
                 let start = i;
-                while i < n && size_tier(sizes[i]) <= target_tier {
+                while i < n && size_tier(sizes[i]) == target_tier {
                     i += 1;
                 }
                 let span_len = i - start;
                 if span_len >= TIER_COMPACT_MIN_RUNS {
                     let win_len = span_len.min(MAX_COMPACT_FAN_IN);
-                    let mut sum: u64 = sizes[start..start + win_len].iter().sum();
-                    if best_win.is_none_or(|(_, _, bsum)| sum < bsum) {
-                        best_win = Some((start, start + win_len - 1, sum));
-                    }
-                    for s in (start + 1)..=(i - win_len) {
-                        sum = sum - sizes[s - 1] + sizes[s + win_len - 1];
-                        if best_win.is_none_or(|(_, _, bsum)| sum < bsum) {
-                            best_win = Some((s, s + win_len - 1, sum));
+                    let mut sum: u128 = sizes[start..start + win_len]
+                        .iter()
+                        .map(|&v| u128::from(v))
+                        .sum();
+                    let consider = |best: &mut Option<(usize, u8, u128, usize, usize)>,
+                                    s: usize,
+                                    e: usize,
+                                    wsum: u128| {
+                        let better = match *best {
+                            None => true,
+                            Some((b_len, b_tier, b_sum, _, _)) => {
+                                win_len > b_len
+                                    || (win_len == b_len
+                                        && (target_tier < b_tier
+                                            || (target_tier == b_tier && wsum < b_sum)))
+                            }
+                        };
+                        if better {
+                            *best = Some((win_len, target_tier, wsum, s, e));
                         }
+                    };
+                    consider(&mut best_same_tier, start, start + win_len - 1, sum);
+                    for s in (start + 1)..=(i - win_len) {
+                        sum = sum - u128::from(sizes[s - 1]) + u128::from(sizes[s + win_len - 1]);
+                        consider(&mut best_same_tier, s, s + win_len - 1, sum);
                     }
                 }
             } else {
                 i += 1;
             }
         }
-        if let Some((s, e, _)) = best_win {
-            return (s, e);
+    }
+    if let Some((_, _, _, s, e)) = best_same_tier {
+        return (s, e);
+    }
+
+    // Pass 2 (Universal Compaction minimum amplification ratio over contiguous windows of len 2..=8):
+    // Maximize `other / wsum` (where `other = wsum - wmax`), tie-breaking by smaller `wsum`.
+    // Scale down by `>> 3` only if `wsum >= 2^63` so cross-multiplication in `u128` never overflows.
+    let mut best: Option<(u128, u128, usize, usize)> = None;
+    for s in 0..n {
+        let mut wsum = u128::from(sizes[s]);
+        let mut wmax = u128::from(sizes[s]);
+        let max_e = (s + MAX_COMPACT_FAN_IN).min(n);
+        for (e, &sz_u64) in sizes.iter().enumerate().take(max_e).skip(s + 1) {
+            let sz = u128::from(sz_u64);
+            wsum += sz;
+            if sz > wmax {
+                wmax = sz;
+            }
+            let other = wsum - wmax;
+            let better = match best {
+                None => true,
+                Some((bo, bt, _, _)) => {
+                    let shift_a = if wsum >= (1u128 << 63) { 3 } else { 0 };
+                    let shift_b = if bt >= (1u128 << 63) { 3 } else { 0 };
+                    let lhs = (other >> shift_a) * (bt >> shift_b);
+                    let rhs = (bo >> shift_b) * (wsum >> shift_a);
+                    lhs > rhs || (lhs == rhs && wsum < bt)
+                }
+            };
+            if better {
+                best = Some((other, wsum, s, e));
+            }
         }
     }
-    // Fallback: pick the minimum-byte contiguous window of size TIER_COMPACT_MIN_RUNS.
-    let mut best = (0usize, TIER_COMPACT_MIN_RUNS - 1);
-    let mut cur_sum: u64 = sizes[..TIER_COMPACT_MIN_RUNS].iter().sum();
-    let mut best_sum = cur_sum;
-    for start in 1..=(n - TIER_COMPACT_MIN_RUNS) {
-        cur_sum = cur_sum - sizes[start - 1] + sizes[start + TIER_COMPACT_MIN_RUNS - 1];
-        if cur_sum < best_sum {
-            best_sum = cur_sum;
-            best = (start, start + TIER_COMPACT_MIN_RUNS - 1);
-        }
-    }
-    best
+    best.map_or((0, n.saturating_sub(1)), |(_, _, s, e)| (s, e))
 }
 
 /// During healing overlay flushes, only compact contiguous small delta runs (`<= HEALING_SMALL_RUN_MAX_BYTES`)
@@ -7575,5 +7668,60 @@ mod tests {
                 "non-canonical storage value {payload:?} must be rejected as corrupt"
             );
         }
+    }
+
+    #[test]
+    fn tiered_compaction_avoids_quadratic_write_amp_on_skewed_mega_shard() {
+        // Verify unbounded power-of-8 logarithmic tier boundaries starting at 16 MiB.
+        assert_eq!(size_tier(0), 0);
+        assert_eq!(size_tier(16 * 1024 * 1024 - 1), 0);
+        assert_eq!(size_tier(16 * 1024 * 1024), 1);
+        assert_eq!(size_tier(128 * 1024 * 1024 - 1), 1);
+        assert_eq!(size_tier(128 * 1024 * 1024), 2);
+        assert_eq!(size_tier(1024 * 1024 * 1024), 3);
+        assert_eq!(size_tier(8 * 1024 * 1024 * 1024), 4);
+        assert_eq!(size_tier(64 * 1024 * 1024 * 1024), 5);
+
+        // Simulates a heavily skewed mega-contract shard absorbing 1,000,000 flushes (~2.08 TiB!)
+        // of ~2 MiB each plus intermittent 15 MiB bursts. Same-tier Pass 1 + Universal Compaction
+        // minimum-amplification Pass 2 MUST keep run count <= MAX_RUNS_PER_SHARD AND write
+        // amplification strictly O(log N) (< 8.0x at 200k flushes / 416 GiB and < 9.5x at 1M / 2 TiB!).
+        let mut runs: Vec<u64> = Vec::new();
+        let mut raw_bytes: u128 = 0;
+        let mut compacted_bytes: u128 = 0;
+        for step in 0..1_000_000u64 {
+            let flush_sz = if step % 97 == 0 {
+                15 * 1024 * 1024
+            } else {
+                2 * 1024 * 1024
+            };
+            runs.push(flush_sz);
+            raw_bytes += u128::from(flush_sz);
+            while runs.len() > MAX_RUNS_PER_SHARD {
+                let (s, e) = pick_tiered_compaction_window(&runs);
+                assert!(s < e && e < runs.len());
+                let merged: u64 = runs[s..=e].iter().sum();
+                compacted_bytes += u128::from(merged);
+                runs.splice(s..=e, std::iter::once(merged));
+            }
+            if step + 1 == 200_000 {
+                let wa_200k = compacted_bytes as f64 / raw_bytes as f64;
+                assert!(
+                    wa_200k < 8.0,
+                    "expected < 8.0x write amp at 200k flushes (416 GiB), got {wa_200k:.2}x"
+                );
+            }
+        }
+        let write_amp = compacted_bytes as f64 / raw_bytes as f64;
+        assert!(
+            runs.len() <= MAX_RUNS_PER_SHARD,
+            "run count exceeded MAX_RUNS_PER_SHARD: {}",
+            runs.len()
+        );
+        assert!(
+            write_amp < 9.5,
+            "expected O(log N) write amplification (< 9.5x at 1M flushes / 2.08 TiB), got {write_amp:.2}x (final runs={})",
+            runs.len()
+        );
     }
 }
