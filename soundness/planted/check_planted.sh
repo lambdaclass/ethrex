@@ -375,13 +375,13 @@ python3 - "$M1A/crates/networking/rpc/engine/payload.rs" <<'PY'
 import sys
 p = sys.argv[1]
 src = open(p).read()
-old = """        Err(ChainError::InvalidBlock(error)) => {
+old = """        Err(error) if error.is_invalid_block() => {
             warn!(%block_hash, %block_number, "Error executing block: {error}");
             storage
                 .set_latest_valid_ancestor(block_hash, latest_valid_hash)
                 .await?;
             storage.add_bad_block(rebuild_bad_block()?).await?;"""
-new = """        Err(ChainError::InvalidBlock(error)) => {
+new = """        Err(error) if error.is_invalid_block() => {
             warn!(%block_hash, %block_number, "Error executing block: {error}");
             storage.add_bad_block(rebuild_bad_block()?).await?;
             storage
@@ -477,7 +477,7 @@ python3 - "$M1D/crates/networking/rpc/engine/payload.rs" <<'PY'
 import sys
 p = sys.argv[1]
 src = open(p).read()
-old = """        Err(ChainError::ParentStateNotFound) => {
+old = """        Err(ChainError::ParentStateNotFound | ChainError::EvmError(EvmError::MissingState(_))) => {
             if reexecuting_canonical_block {
                 // Return VALID without touching witness storage inside the shared classifier so
                 // neither a witness cache miss nor a witness read/decode failure can fail plain
@@ -496,9 +496,9 @@ old = """        Err(ChainError::ParentStateNotFound) => {
                     "Parent state unavailable at execution pin; stashing payload as ACCEPTED"
                 );
                 storage.stash_accepted_block(rebuild_bad_block()?).await?;
-                return Ok(PayloadStatus::accepted());
+                return not_executed_payload_status(&storage, latest_valid_hash).await;
             }"""
-new = """        Err(ChainError::ParentStateNotFound) => {
+new = """        Err(ChainError::ParentStateNotFound | ChainError::EvmError(EvmError::MissingState(_))) => {
             if storage
                 .get_block_header_by_hash(latest_valid_hash)?
                 .is_some()
@@ -510,7 +510,7 @@ new = """        Err(ChainError::ParentStateNotFound) => {
                     "Parent state unavailable at execution pin; stashing payload as ACCEPTED"
                 );
                 storage.stash_accepted_block(rebuild_bad_block()?).await?;
-                return Ok(PayloadStatus::accepted());
+                return not_executed_payload_status(&storage, latest_valid_hash).await;
             }
             if reexecuting_canonical_block {
                 return Ok(PayloadStatus::valid_with_hash(block_hash));
