@@ -361,14 +361,14 @@ async fn handle_state_response(
             *hash_index = returned_idx;
 
             for del in out.deleted_accounts {
-                storage_accounts.remove_deleted_account(del);
+                storage_accounts.remove_deleted_account_with_cleared(del, true);
             }
             for (account_hash, account) in out.upserted_accounts {
                 if account.code_hash != *EMPTY_KECCAK_HASH {
                     code_hash_collector.add(account.code_hash);
                 }
                 if account.storage_root == *EMPTY_TRIE_HASH {
-                    storage_accounts.mark_empty_storage(account_hash);
+                    storage_accounts.mark_empty_storage_with_cleared(account_hash, true);
                 } else if storage_accounts.is_verified_for_root(account_hash, account.storage_root)
                 {
                     storage_accounts.record_reused_storage();

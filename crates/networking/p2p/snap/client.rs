@@ -120,19 +120,93 @@ fn record_immediate_failure(
 }
 
 /// Process-wide verification concurrency cap across all snap range workers (accounts, bulk
-/// storage, and early storage). Bounding simultaneous `verify_range` stateless trie
-/// reconstructions to `16` caps transient trie-verification memory to `<= ~72 MiB` even under
-/// 8,191-slot responses while delivering >50M slots/s CPU verification capacity (P1-5).
+/// storage, and early storage). Combined with `SNAP_VERIFY_MEM_BUDGET` below, this bounds
+/// simultaneous `verify_range` stateless trie reconstructions to `<= 16` tasks AND `<= 128 MiB`
+/// of decoded verification scratch regardless of peer response size (P1-1 + P1-2).
 static SNAP_VERIFY_CONCURRENCY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
 
-async fn run_bounded_verify<T, V>(
+/// 64 KiB accounting quantum for `SNAP_VERIFY_MEM_BUDGET`.
+const SNAP_VERIFY_MEM_UNIT_BYTES: usize = 64 * 1024;
+/// 128 MiB total process-wide verification scratch budget (`2,048 × 64 KiB`).
+const SNAP_VERIFY_MEM_TOTAL_UNITS: usize = 2_048;
+/// Max permits any single verification call can request (`512 × 64 KiB = 32 MiB`), strictly
+/// `< SNAP_VERIFY_MEM_TOTAL_UNITS` so `acquire_many` can never deadlock.
+const SNAP_VERIFY_MEM_MAX_PER_CALL_UNITS: usize = 512;
+
+static SNAP_VERIFY_MEM_BUDGET: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(SNAP_VERIFY_MEM_TOTAL_UNITS);
+
+/// Hard acceptance bounds on decoded `StorageRanges` / `AccountRange` responses enforced BEFORE
+/// allocating `verify_range` key/value/trie scratch so an oversized peer response cannot spike
+/// RSS past the process-wide verification memory budget (P1-2).
+pub(crate) const MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP: usize = 65_536;
+pub(crate) const MAX_ACCEPTED_STORAGE_PROOF_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_ACCEPTED_ACCOUNTS_PER_RESP: usize = 65_536;
+pub(crate) const MAX_ACCEPTED_ACCOUNT_PROOF_BYTES: usize = 4 * 1024 * 1024;
+
+/// Validate decoded response size bounds and compute weighted `SNAP_VERIFY_MEM_BUDGET` permits
+/// (in 64 KiB units) from the ACTUAL received decoded payload size rather than requested
+/// `response_bytes`.
+pub(crate) fn estimate_snap_verify_permits(msg: &RLPxMessage) -> Result<u32, VerifyFailure> {
+    let est_bytes = match msg {
+        RLPxMessage::StorageRanges(r) => {
+            let total_slots = r
+                .slots
+                .iter()
+                .map(Vec::len)
+                .fold(0usize, usize::saturating_add);
+            let proof_bytes = r
+                .proof
+                .iter()
+                .map(bytes::Bytes::len)
+                .fold(0usize, usize::saturating_add);
+            if total_slots > MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP
+                || proof_bytes > MAX_ACCEPTED_STORAGE_PROOF_BYTES
+            {
+                return Err(VerifyFailure::InvalidProof);
+            }
+            // Conservative per-slot scratch estimate (~512 B covers `hashed_keys`, RLP
+            // `encoded_values`, stateless trie nodes, and output `Arc<[(H256, U256)]>`).
+            total_slots
+                .saturating_mul(512)
+                .saturating_add(proof_bytes.saturating_mul(2))
+        }
+        RLPxMessage::AccountRange(r) => {
+            let total_accounts = r.accounts.len();
+            let proof_bytes = r
+                .proof
+                .iter()
+                .map(bytes::Bytes::len)
+                .fold(0usize, usize::saturating_add);
+            if total_accounts > MAX_ACCEPTED_ACCOUNTS_PER_RESP
+                || proof_bytes > MAX_ACCEPTED_ACCOUNT_PROOF_BYTES
+            {
+                return Err(VerifyFailure::InvalidProof);
+            }
+            total_accounts
+                .saturating_mul(512)
+                .saturating_add(proof_bytes.saturating_mul(2))
+        }
+        _ => SNAP_VERIFY_MEM_UNIT_BYTES,
+    };
+    let units = est_bytes
+        .div_ceil(SNAP_VERIFY_MEM_UNIT_BYTES)
+        .clamp(1, SNAP_VERIFY_MEM_MAX_PER_CALL_UNITS);
+    Ok(u32::try_from(units).unwrap_or(1))
+}
+
+pub(crate) async fn run_bounded_verify<T, V>(
     msg: RLPxMessage,
     verify_response: &V,
 ) -> Result<(T, u64), VerifyFailure>
 where
     V: Fn(RLPxMessage) -> Result<(T, u64), VerifyFailure>,
 {
-    let _permit = SNAP_VERIFY_CONCURRENCY.acquire().await;
+    let mem_permits = estimate_snap_verify_permits(&msg)?;
+    // Acquire weighted memory permits before concurrency permits so a task waiting on memory
+    // never holds a concurrency slot idle; fixed global order makes deadlock impossible.
+    let _mem_permit = SNAP_VERIFY_MEM_BUDGET.acquire_many(mem_permits).await;
+    let _concurrency_permit = SNAP_VERIFY_CONCURRENCY.acquire().await;
     verify_response(msg)
 }
 

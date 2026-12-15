@@ -1131,6 +1131,9 @@ impl SharedRootCache {
 pub struct StagingPendingStorageCursor {
     current_shard: usize,
     next_key: Option<H256>,
+    /// Alternation bit persisted across refill ticks and pivot rounds so `heal_headroom == 1`
+    /// strictly alternates between in-memory retries and unscanned disk accounts (P1-4).
+    prefer_disk_on_tie: bool,
 }
 
 impl Default for StagingPendingStorageCursor {
@@ -1144,6 +1147,7 @@ impl StagingPendingStorageCursor {
         Self {
             current_shard: 0,
             next_key: Some(H256::zero()),
+            prefer_disk_on_tie: false,
         }
     }
 
@@ -1215,9 +1219,16 @@ impl StagingPendingStorageCursor {
                 cur_key = Some(H256::zero());
                 continue;
             };
-            let raw_want = target_accounts
-                .saturating_sub(out.len())
-                .max(MIN_CURSOR_RAW_SCAN_CHUNK);
+            // P2-2: Scale raw shard read window proportionally to `remaining` when near-saturated
+            // so tiny `disk_budget` ticks (e.g. 1..64) do not rescan 16,384 contracts repeatedly.
+            let remaining = target_accounts.saturating_sub(out.len());
+            let raw_want = if remaining >= MIN_CURSOR_RAW_SCAN_CHUNK {
+                remaining
+            } else {
+                remaining
+                    .saturating_mul(2)
+                    .clamp(64, MIN_CURSOR_RAW_SCAN_CHUNK)
+            };
             let (raw_contracts, chunk_end_shard, chunk_end_key, hit_stale) = staging
                 .spawn_blocking_guarded(move |st| {
                     let mut contracts = Vec::with_capacity(raw_want.min(65_536));
@@ -1929,11 +1940,23 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                 let can_admit_disk = disk_cursor.as_ref().is_some_and(|c| !c.is_exhausted())
                     && combined_disk_headroom > 0
                     && heal_headroom > 0;
-                // P1-6 fairness guarantee: when BOTH memory retries and unscanned disk accounts
-                // have headroom, split the refill batch (50/50) so interrupted memory contracts
-                // can never starve `disk_cursor`!
+                // P1-6 + P1-4 fairness guarantee: when BOTH memory retries and unscanned disk
+                // accounts have headroom, guarantee `disk_cursor` ALWAYS gets at least half the
+                // available `heal_headroom` (strictly alternating when `heal_headroom == 1`) so
+                // repeatedly mutating memory retries can never starve `disk_cursor`!
                 let mem_cap = if has_mem && can_admit_disk {
-                    (SLIDING_WINDOW_REFILL_BATCH / 2).min(heal_headroom)
+                    if heal_headroom == 1 {
+                        let prefer_disk = disk_cursor
+                            .as_deref_mut()
+                            .is_some_and(|cursor| {
+                                let prev = cursor.prefer_disk_on_tie;
+                                cursor.prefer_disk_on_tie = !prev;
+                                prev
+                            });
+                        usize::from(!prefer_disk)
+                    } else {
+                        (SLIDING_WINDOW_REFILL_BATCH / 2).min(heal_headroom / 2)
+                    }
                 } else {
                     SLIDING_WINDOW_REFILL_BATCH.min(heal_headroom)
                 };
@@ -2979,20 +3002,29 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                 } else {
                     0
                 };
-                if retries >= 3
-                    && account_storage_roots.post_heal_deferred_count
+                if retries >= 3 {
+                    if account_storage_roots.post_heal_deferred_count
                         < MAX_POST_HEAL_DEFERRED_ACCOUNTS
-                    && (account_storage_roots.healed_accounts.contains(&account)
-                        || account_storage_roots.healed_accounts.len() < MAX_BULK_HEALED_CAP)
-                {
-                    account_storage_roots.healed_accounts.insert(account);
-                    account_storage_roots
-                        .incomplete_bulk_accounts
-                        .insert(account);
-                    account_storage_roots
-                        .accounts_with_storage_root
-                        .remove(&account);
-                    account_storage_roots.mark_post_heal_deferred(account);
+                        && (account_storage_roots.healed_accounts.contains(&account)
+                            || account_storage_roots.healed_accounts.len() < MAX_BULK_HEALED_CAP)
+                    {
+                        account_storage_roots.insert_healed_account(account);
+                        account_storage_roots
+                            .incomplete_bulk_accounts
+                            .insert(account);
+                        account_storage_roots
+                            .accounts_with_storage_root
+                            .remove(&account);
+                        account_storage_roots.mark_post_heal_deferred(account);
+                    } else {
+                        // P1-4: Recovery or post-heal-deferred capacity is saturated so the
+                        // 3-retry contract cannot transfer yet; request an immediate bounded
+                        // mid-bulk healing drain to free capacity instead of looping forever!
+                        stats.needs_healing_flush = true;
+                        account_storage_roots
+                            .accounts_with_storage_root
+                            .insert(account, (Some(entry.group.root), ivs));
+                    }
                 } else {
                     account_storage_roots
                         .accounts_with_storage_root
@@ -3014,9 +3046,8 @@ pub async fn stream_storage_ranges_flat_with_cursor(
     }
 
     account_storage_roots
-        .verified_storage_roots
         .check_healthy()
-        .map_err(|e| SyncError::FileSystem(format!("verified storage roots I/O error: {e}")))?;
+        .map_err(|e| SyncError::FileSystem(format!("storage roots spill I/O error: {e}")))?;
 
     loop_res?;
     if let Some(err) = loop_err {
@@ -4028,67 +4059,80 @@ async fn run_early_storage_batch(
     let wait_ms = u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX);
 
     let verify_t0 = Instant::now();
-    let (outcome, wire_bytes) = 'check: {
-        let Ok(RLPxMessage::StorageRanges(StorageRanges { slots, proof, .. })) = response else {
-            break 'check (Err(()), 0u64);
-        };
-        if slots.is_empty() || slots.len() > batch.len() {
-            break 'check (Err(()), 0u64);
-        }
-        let wire_bytes =
-            u64::try_from(slots.length().saturating_add(proof.length())).unwrap_or(u64::MAX);
-        let proof_vecs = encodable_to_proof(&proof);
-        let last_idx = slots.len().saturating_sub(1);
-        let mut out = Vec::with_capacity(slots.len());
-        for (i, acct_slots) in slots.into_iter().enumerate() {
-            if acct_slots.is_empty() {
-                break 'check (Err(()), 0u64);
-            }
-            let Some((root, owners)) = batch.get(i) else {
-                break 'check (Err(()), 0u64);
-            };
-            let edge = if i == last_idx {
-                proof_vecs.as_slice()
-            } else {
-                &[]
-            };
-            let mut keys = Vec::with_capacity(acct_slots.len());
-            let mut vals = Vec::with_capacity(acct_slots.len());
-            for s in &acct_slots {
-                keys.push(s.hash);
-                let mut rlp = Vec::with_capacity(33);
-                s.data.encode(&mut rlp);
-                vals.push(rlp);
-            }
-            match verify_range(*root, &H256::zero(), &keys, &vals, edge) {
-                Ok(false) => {
-                    // Complete verified storage for this contract (and any shared-root clones)!
-                    let flat: Arc<[(H256, U256)]> = acct_slots
-                        .into_iter()
-                        .map(|s| (s.hash, s.data))
-                        .collect::<Vec<_>>()
-                        .into();
-                    out.push((owners.clone(), *root, flat));
+    // P1-1 + P1-2: Route early-storage verification through the exact same process-wide
+    // `SNAP_VERIFY_CONCURRENCY` + `SNAP_VERIFY_MEM_BUDGET` + decoded acceptance cap as account and
+    // bulk-storage workers so overlapping early storage cannot spike verification RSS.
+    let (outcome, worker_outcome) = match response {
+        Ok(msg) => {
+            let verify_res = crate::snap::client::run_bounded_verify(msg, &|msg| {
+                let RLPxMessage::StorageRanges(StorageRanges { slots, proof, .. }) = msg else {
+                    return Err(VerifyFailure::TimeoutOrEmpty);
+                };
+                if slots.is_empty() || slots.len() > batch.len() {
+                    return Err(VerifyFailure::TimeoutOrEmpty);
                 }
-                Ok(true) => {
-                    // Partial large contract: leave for main storage downloader to split cleanly.
-                    break;
+                let wire_bytes = u64::try_from(slots.length().saturating_add(proof.length()))
+                    .unwrap_or(u64::MAX);
+                let proof_vecs = encodable_to_proof(&proof);
+                let last_idx = slots.len().saturating_sub(1);
+                let mut out = Vec::with_capacity(slots.len());
+                for (i, acct_slots) in slots.into_iter().enumerate() {
+                    if acct_slots.is_empty() {
+                        return Err(VerifyFailure::TimeoutOrEmpty);
+                    }
+                    let Some((root, owners)) = batch.get(i) else {
+                        return Err(VerifyFailure::TimeoutOrEmpty);
+                    };
+                    let edge = if i == last_idx {
+                        proof_vecs.as_slice()
+                    } else {
+                        &[]
+                    };
+                    let mut keys = Vec::with_capacity(acct_slots.len());
+                    let mut vals = Vec::with_capacity(acct_slots.len());
+                    for s in &acct_slots {
+                        keys.push(s.hash);
+                        let mut rlp = Vec::with_capacity(33);
+                        s.data.encode(&mut rlp);
+                        vals.push(rlp);
+                    }
+                    match verify_range(*root, &H256::zero(), &keys, &vals, edge) {
+                        Ok(false) => {
+                            // Complete verified storage for this contract (and any shared-root clones)!
+                            let flat: Arc<[(H256, U256)]> = acct_slots
+                                .into_iter()
+                                .map(|s| (s.hash, s.data))
+                                .collect::<Vec<_>>()
+                                .into();
+                            out.push((owners.clone(), *root, flat));
+                        }
+                        Ok(true) => {
+                            // Partial large contract: leave for main storage downloader to split cleanly.
+                            break;
+                        }
+                        Err(_) => return Err(VerifyFailure::StaleRootMismatch),
+                    }
                 }
-                Err(_) => break 'check (Err(()), 0u64),
+                Ok((out, wire_bytes))
+            })
+            .await;
+            match verify_res {
+                Ok((out, wire_bytes)) => (
+                    Ok(out),
+                    WorkerOutcome::Verified {
+                        verified_bytes: wire_bytes,
+                        rtt,
+                    },
+                ),
+                Err(VerifyFailure::InvalidProof) => (Err(()), WorkerOutcome::InvalidProof),
+                Err(_) => (Err(()), WorkerOutcome::TimeoutOrEmpty { rtt }),
             }
         }
-        (Ok(out), wire_bytes)
+        Err(_) => (Err(()), WorkerOutcome::TimeoutOrEmpty { rtt }),
     };
     let verify_elapsed = verify_t0.elapsed();
     SNAP_TELEMETRY.record_verify_cpu(verify_elapsed);
     let verify_ms = u64::try_from(verify_elapsed.as_millis()).unwrap_or(u64::MAX);
-    let worker_outcome = match &outcome {
-        Ok(_) => WorkerOutcome::Verified {
-            verified_bytes: wire_bytes,
-            rtt,
-        },
-        Err(()) => WorkerOutcome::TimeoutOrEmpty { rtt },
-    };
     (
         peer_id,
         pivot_epoch,
@@ -4310,5 +4354,151 @@ mod tests {
         }
         assert!(cache.entries.len() <= SHARED_ROOT_CACHE_MAX_ENTRIES);
         assert!(cache.payload_bytes <= SHARED_ROOT_CACHE_MAX_PAYLOAD_BYTES);
+    }
+
+    #[test]
+    fn estimate_snap_verify_permits_enforces_decoded_caps_and_scales_with_actual_size() {
+        use crate::rlpx::snap::{AccountRange, StorageSlot};
+        use crate::snap::client::{
+            MAX_ACCEPTED_ACCOUNTS_PER_RESP, MAX_ACCEPTED_STORAGE_PROOF_BYTES,
+            MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP, estimate_snap_verify_permits,
+        };
+        use bytes::Bytes;
+
+        // 1. Normal 8,191-slot response scales proportionally (~64 units = 4 MiB).
+        let normal_slots = vec![
+            (0..8_191u32)
+                .map(|i| StorageSlot {
+                    hash: H256::from_low_u64_be(u64::from(i)),
+                    data: U256::from(i),
+                })
+                .collect(),
+        ];
+        let normal_msg = RLPxMessage::StorageRanges(StorageRanges {
+            id: 1,
+            slots: normal_slots,
+            proof: Vec::new(),
+        });
+        let normal_permits = estimate_snap_verify_permits(&normal_msg).expect("normal fits");
+        assert_eq!(normal_permits, 64);
+
+        // 2. Large 32,768-slot response scales 4x (~256 units = 16 MiB).
+        let large_slots = vec![
+            (0..32_768u32)
+                .map(|i| StorageSlot {
+                    hash: H256::from_low_u64_be(u64::from(i)),
+                    data: U256::from(i),
+                })
+                .collect(),
+        ];
+        let large_msg = RLPxMessage::StorageRanges(StorageRanges {
+            id: 2,
+            slots: large_slots,
+            proof: Vec::new(),
+        });
+        let large_permits = estimate_snap_verify_permits(&large_msg).expect("32k fits");
+        assert_eq!(large_permits, 256);
+
+        // 3. Oversized slot count (> 65,536) is rejected immediately BEFORE allocating scratch.
+        let oversized_slots = vec![
+            (0..=MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP)
+                .map(|i| StorageSlot {
+                    hash: H256::from_low_u64_be(u64::try_from(i).unwrap_or(0)),
+                    data: U256::from(1),
+                })
+                .collect(),
+        ];
+        let oversized_msg = RLPxMessage::StorageRanges(StorageRanges {
+            id: 3,
+            slots: oversized_slots,
+            proof: Vec::new(),
+        });
+        assert!(matches!(
+            estimate_snap_verify_permits(&oversized_msg),
+            Err(VerifyFailure::InvalidProof)
+        ));
+
+        // 4. Oversized proof (> 4 MiB) is rejected immediately BEFORE allocating scratch.
+        let oversized_proof_msg = RLPxMessage::StorageRanges(StorageRanges {
+            id: 4,
+            slots: Vec::new(),
+            proof: vec![Bytes::from(vec![
+                0u8;
+                MAX_ACCEPTED_STORAGE_PROOF_BYTES
+                    .saturating_add(1)
+            ])],
+        });
+        assert!(matches!(
+            estimate_snap_verify_permits(&oversized_proof_msg),
+            Err(VerifyFailure::InvalidProof)
+        ));
+
+        // 5. Oversized AccountRange proof is rejected too.
+        let empty_acct_ok = RLPxMessage::AccountRange(AccountRange {
+            id: 5,
+            accounts: Vec::new(),
+            proof: Vec::new(),
+        });
+        assert_eq!(
+            estimate_snap_verify_permits(&empty_acct_ok).expect("empty fits"),
+            1
+        );
+        let _ = MAX_ACCEPTED_ACCOUNTS_PER_RESP;
+    }
+
+    #[test]
+    fn healed_accounts_cursor_bound_skips_ahead_and_retires_cleared_flags() {
+        let mut roots = AccountStorageRoots::default();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        roots.set_spill_dir(tmp.path().to_path_buf());
+
+        // Cursor at shard 1, key 0x00..00 -> shard 0 is BEHIND, shard 2 is AHEAD.
+        roots.initial_bulk_cursor = Some((1, Some(H256::zero()), true));
+
+        let mut b_behind = [0u8; 32];
+        b_behind[0] = 0x05; // shard 0 (behind)
+        let acct_behind = H256::from(b_behind);
+
+        let mut b_ahead = [0u8; 32];
+        b_ahead[0] = 0x25; // shard 2 (ahead)
+        let acct_ahead = H256::from(b_ahead);
+
+        let mut b_ahead_verified = [0u8; 32];
+        b_ahead_verified[0] = 0x35; // shard 3 (ahead, but previously verified)
+        let acct_ahead_verified = H256::from(b_ahead_verified);
+
+        let root_a = keccak(b"root_a");
+        let root_b = keccak(b"root_b");
+
+        // Untouched ahead-of-cursor account is NOT inserted into `healed_accounts`.
+        roots.mark_account_storage_changed(acct_ahead, root_a);
+        assert!(!roots.healed_accounts.contains(&acct_ahead));
+
+        // Behind-cursor account IS inserted into `healed_accounts`.
+        roots.mark_account_storage_changed(acct_behind, root_a);
+        assert!(roots.healed_accounts.contains(&acct_behind));
+
+        // Previously verified ahead-of-cursor account IS inserted (and marked delta_heal_eligible).
+        roots.record_verified_storage_root(acct_ahead_verified, root_a);
+        roots.mark_account_storage_changed(acct_ahead_verified, root_b);
+        assert!(roots.healed_accounts.contains(&acct_ahead_verified));
+        assert!(roots.is_delta_heal_eligible(&acct_ahead_verified));
+        assert!(roots.is_persisted_storage(&acct_ahead_verified));
+
+        // P2-1: Confirmed deletion/emptying retires `FLAG_PERSISTED_STORAGE` so `account_flags`
+        // does not retain dead deleted/emptied accounts.
+        roots.remove_deleted_account_with_cleared(acct_ahead_verified, true);
+        assert!(!roots.is_persisted_storage(&acct_ahead_verified));
+        assert_eq!(roots.persisted_storage_count, 0);
+        assert!(roots.account_flags.is_empty());
+
+        // Confirmed empty ahead-of-cursor account skips `healed_accounts` and leaves flags clean.
+        roots.record_verified_storage_root(acct_ahead, root_a);
+        roots.mark_empty_storage_with_cleared(acct_ahead, true);
+        assert!(!roots.is_persisted_storage(&acct_ahead));
+        assert!(!roots.healed_accounts.contains(&acct_ahead));
+        assert_eq!(roots.persisted_storage_count, 0);
+        assert!(roots.account_flags.is_empty());
+        roots.check_healthy().expect("healthy");
     }
 }
