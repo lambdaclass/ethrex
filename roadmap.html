@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-35f55c02.js";
+            window.path_to_searchindex_js = "searchindex-3bc7d2ac.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-a6a3d26a.js"></script>
@@ -177,14 +177,114 @@
                 <div id="mdbook-content" class="content">
                     <main>
                         <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
-<h1 id="short-to-mid-term-roadmap"><a class="header" href="#short-to-mid-term-roadmap">Short– to Mid-Term Roadmap</a></h1>
-<p>This document represents the <strong>short- to mid-term roadmap</strong>.
-Items listed here are actionable, concrete, and intended to be worked on in the coming weeks.
-Long-term research directions and second-order ideas are intentionally out of scope.</p>
-<p><strong>Priority reflects relative urgency, not effort.</strong></p>
-<p>This is a WIP document and it requires better descriptions; it’s supposed to be used internally.</p>
+<h1 id="ethrex-roadmap"><a class="header" href="#ethrex-roadmap">Ethrex Roadmap</a></h1>
+<h2 id="current-active-roadmap--architecture"><a class="header" href="#current-active-roadmap--architecture">Current Active Roadmap &amp; Architecture</a></h2>
+<p>This top section is the <strong>source of truth</strong> for active <code>ethrex</code> execution, storage, block-production/stateless-proving, sync, and soundness priorities. Historical issue-tracking tables are preserved cleanly below under <a href="#historical-backlog--tracking-archive">Historical Backlog &amp; Tracking Archive</a>.</p>
+<p><strong>Companion trackers:</strong></p>
+<ul>
+<li>Soundness Roadmap &amp; Invariant Registry: <a href="https://github.com/lambdaclass/ethrex/blob/main/soundness/ROADMAP.md"><code>soundness/ROADMAP.md</code></a></li>
+<li>Soundness Changelog: <a href="https://github.com/lambdaclass/ethrex/blob/main/soundness/CHANGELOG.md"><code>soundness/CHANGELOG.md</code></a></li>
+<li>Research Papers &amp; Technical Foundations: <a href="https://github.com/lambdaclass/ethrex/blob/main/soundness/PAPERS.md"><code>soundness/PAPERS.md</code></a></li>
+<li>Storage Engine Roadmap: <code>lambdaclass/ethrexdb</code> <code>ROADMAP.md</code></li>
+</ul>
+<h3 id="5-active-strategic-tracks"><a class="header" href="#5-active-strategic-tracks">5 Active Strategic Tracks</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Track</th><th style="text-align: left">Current Focus &amp; Target</th><th style="text-align: left">Primary Tracker</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>1. Storage &amp; EthrexDB Rollout</strong></td><td style="text-align: left">Roll out <code>--storage-backend ethrexdb</code> on Eth PandaOps Labs (fresh Snap Sync, no migrator blocker); live Mainnet <code>ethrex + ethrexdb v6</code> cold sync already achieved <strong><code>2h 35m</code></strong> &amp; <strong><code>170 GiB</code></strong> disk (<code>2.93×</code> smaller than <code>498 GiB</code> RocksDB). Advance to Milestone 60 (sub-1 ms Merkle drain) and Stage 2 complete RocksDB removal (<code>~130 GiB</code>, single-DB atomic <code>RootPage</code>).</td><td style="text-align: left"><code>lambdaclass/ethrexdb</code> <code>ROADMAP.md</code></td></tr>
+<tr><td style="text-align: left"><strong>2. Speculative Parallel Execution &amp; Pure-Rust LEVM</strong></td><td style="text-align: left">Ship <strong>Block-STM Commit-Verified Speculative Parallel EVM</strong> for current pre-BAL Mainnet (<code>UTILITY ~6–8 ms</code> / <code>SIGMA ~10–12 ms</code>), Ira Block-Local Arena &amp; Forerunner mempool pre-execution, and Pure-Rust LEVM Fused Bytecode IR (zero JIT); transition to <strong>EIP-7928 BAL Whole-Block Planner</strong> (<code>~3–5 ms</code> blocks / <code>5–10+ Gigagas/s</code>) once BAL activates.</td><td style="text-align: left"><a href="#5-phase-execution-plan">5-Phase Execution Plan</a></td></tr>
+<tr><td style="text-align: left"><strong>3. Block Production &amp; Stateless Proving Parity (P0 Pillar)</strong></td><td style="text-align: left">Live Mainnet stateless proving workload (~20% Mainnet block-proving share reported operationally; auditable public telemetry tracked in <code>P4.4</code>). Maintain bit-identical <strong>P0 parity</strong> across <code>build_payload ≡ sequential import ≡ parallel BAL/Block-STM ≡ witness generation &amp; guest-program stateless validation</code>, including competing-payload isolation, invalid-tx mempool eviction, EIP-4844/EIP-7702/system calls/withdrawals, and reorgs.</td><td style="text-align: left"><a href="https://github.com/lambdaclass/ethrex/blob/main/soundness/ROADMAP.md"><code>soundness/ROADMAP.md</code></a> (<code>P0.A5</code>, <code>P0.A8</code>, <code>P3.2-vopr</code>)</td></tr>
+<tr><td style="text-align: left"><strong>4. Soundness, Formal Verification &amp; VOPR</strong></td><td style="text-align: left">Land P0 Consensus/Reorg (<code>PR #7933</code>, open; <code>#7934</code> &amp; <code>#7940</code> merged); wire <code>soundness/</code> gates into required PR CI; expand <code>soundness/vopr/</code> (<code>ethrex-vopr</code> + <code>spawned 0.9.2</code> <code>--cfg spawned_sim</code> PCT/Bounded-DFS/Watchdog/<code>sometimes!()</code>), multi-tx/invalid-block <code>fuzz-diff</code>, bounded pure-Rust Kani/SMT proofs, and Phase 4 hardware power-loss chaos.</td><td style="text-align: left"><a href="https://github.com/lambdaclass/ethrex/blob/main/soundness/ROADMAP.md"><code>soundness/ROADMAP.md</code></a>, <a href="https://github.com/lambdaclass/ethrex/blob/main/soundness/CHANGELOG.md"><code>soundness/CHANGELOG.md</code></a></td></tr>
+<tr><td style="text-align: left"><strong>5. Snap Sync &amp; EIP-7928 BAL</strong></td><td style="text-align: left">Snap Sync Fast Sprint (<code>2h 35m → ~60–75 min</code>) → Sub-40-Min Snap Sync (<code>#1c</code> Account→Storage pipelining + <code>#3</code> kill <code>231 GiB</code> RocksDB staging &amp; scale parallel v6 bulk build <code>26m → ~6–8m</code>) → EIP-7928 BAL Whole-Block Planner on Mainnet.</td><td style="text-align: left"><a href="#5-phase-execution-plan">5-Phase Execution Plan</a></td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="recently-shipped-milestones--in-flight-verification-work"><a class="header" href="#recently-shipped-milestones--in-flight-verification-work">Recently Shipped Milestones &amp; In-Flight Verification Work</a></h3>
+<ul>
+<li><input disabled="" type="checkbox" checked=""> <strong>Wave 1 root <code>soundness/</code> workspace (<code>#7930</code>):</strong> Standalone <code>soundness/</code> Cargo workspace (zero production binary/feature leakage) with Model–Code Drift Guard, exhaustive TLC + Rust BFS <code>EngineApiAndReorgCoherence.tla</code> (<code>52,214,775</code> distinct states), <code>parallel_equiv</code> (<code>Optimized ≡ Naive Serial</code> + live/RocksDB reorgs), and 21-mutant planted-bug gate.</li>
+<li><input disabled="" type="checkbox" checked=""> <strong>Wave 1.5 Miri torture suite &amp; P1 <code>RETURNDATACOPY</code> fix (<code>#7931</code>):</strong> Fixed <code>RETURNDATACOPY</code> <code>src_offset + len</code> overflow in LEVM and added Miri torture coverage for <code>#7919</code>–<code>#7926</code>.</li>
+<li><input disabled="" type="checkbox" checked=""> <strong>Mega-Batch #3 (<code>#7932</code>):</strong> SIGMA 32 GiB RAM/thread rebalance, deeper cold <code>ReadAhead</code> and warm-chain shadow prewarm, <code>2×</code> BN254 <code>MULMOD</code> + ADX <code>g1</code>, and <code>O(N)</code> <code>OrderedTrie</code> / <code>CALL</code>-<code>LOG</code> trim.</li>
+<li><input disabled="" type="checkbox" checked=""> <strong>External <code>ethrex + ethrexdb v6</code> Live Mainnet Sync &amp; Replay Milestones (external storage repo/branch; Phase 1 rollout target):</strong> Full cold Snap Sync to verified Mainnet tip completed in <strong><code>2h 35m</code></strong> using <strong><code>170 GiB</code></strong> total disk (<strong><code>2.93×</code> smaller</strong> than <code>498 GiB</code> RocksDB), with <code>16</code>-shard parallel v6 bulk build (<code>117m → 26m 24s</code>), automatic <code>.lidx</code> build (<code>1.63s</code>), and parallel <code>MultiGetCF</code> canonicalization (<code>32m 29s → 3m 36s</code>). In external real-Mainnet <code>AB/BA</code> replay runs, <strong><code>EthrexDB v0.5.0</code> (<code>5df2a4aa</code>)</strong> delivered <strong><code>-4.82%</code> Merkle drain</strong> and <strong><code>-4.71%</code> p99</strong> on 6-core SIGMA across <strong><code>4,096/4,096</code> bit-identical blocks</strong>; external <strong><code>v0.4.0</code> <code>prepare_reads</code> direct-<code>StateView</code></strong> cold-NVMe measurements reached <strong><code>10.25×</code> at 1 pass</strong>, guiding our <strong>Phase 5 EIP-7928 BAL Whole-Block Planner</strong> I/O architecture. <em>(Current <code>main</code> exposes <code>InMemory</code> and <code>RocksDB</code> <code>EngineType</code>s; <code>--storage-backend ethrexdb</code> lands in Phase 1.)</em></li>
+<li><input disabled="" type="checkbox"> <strong>P0 Consensus &amp; Reorg Soundness (<code>PR #7933</code>, open — ready for merge):</strong> RocksDB/FCU/reorg/sync consensus soundness and indeterminate-commit fencing (reorg recovery/overlay/marker fixes <code>P0.C6</code>–<code>P0.C10</code>, wrong-branch storage regressions <code>U1</code>/<code>U2</code>/<code>U4</code>). <em>(Note: <code>InvalidForkChoice::StoreError</code> is already mapped to internal RPC error at <code>crates/networking/rpc/engine/fork_choice.rs:964-966</code>, and <code>#7761</code> landed <code>EvmError::is_local_failure()</code> on <code>main</code>.)</em></li>
+<li><input disabled="" type="checkbox" checked=""> <strong>P0 Witness RPC Correctness (<code>#7934</code>, merged on <code>main</code>):</strong> Requires validated blocks in <code>debug_executionWitnessByBlockHash</code> and hardens witness generation/binding correctness.</li>
+<li><input disabled="" type="checkbox" checked=""> <strong>Mega-Batch #4 (<code>#7940</code>, merged on <code>main</code>):</strong> LEVM Compiled BB-IR + 7 zero-compile TCO fusions + Block-STM speculative reuse + Two-Tier <code>ConflictCircuitBreaker</code> + <code>environment.rs</code> portable address fix + <code>-41</code> net <code>unsafe</code> reduction (<code>1,281 → 1,240</code>) + Miri Tree+Stacked Borrows + 5-way dispatcher parity + 8 Block-STM adversarial tests wired in <code>soundness/Makefile</code>.</li>
+<li><input disabled="" type="checkbox" checked=""> <strong>Deterministic Multi-Node VOPR Foundation (<code>#7939</code>, <code>soundness/vopr/</code>):</strong> Seeded TigerBeetle-style deterministic simulator (<code>ethrex-vopr</code> + <code>make -C soundness vopr-sim</code> under <code>--cfg spawned_sim --cfg tokio_unstable</code> with <code>spawned 0.9.2</code> PCT/Bounded-DFS/Watchdog D1–D4/<code>sometimes!()</code>) exercising multi-node L1 consensus &amp; real production deep reorgs (<code>set_commit_threshold_for_test(4)</code>), competing <code>build_payload</code> + <code>ExecutionWitness</code> stateless proving parity (<code>ethrex_guest_program::l1::validate_blocks_statelessly</code>), volatile page-cache power-cut reboots (<code>check_view</code> + exact partial-WAL/durable checkpoint + bit-flip probes), Byzantine P2P sync (incl. real <code>ethrex_trie::verify_range</code> proofs), L2 sequencer↔L1 actor chaos, named 4-stage <code>sometimes!()</code> coverage registry, fixed-point failure shrinking, and a 5/5 planted-bug mutation gate.</li>
+</ul>
+<h3 id="next-5-highest-roi-soundness-test-milestones--perf-paper-decisions"><a class="header" href="#next-5-highest-roi-soundness-test-milestones--perf-paper-decisions">Next 5 Highest-ROI Soundness Test Milestones &amp; Perf-Paper Decisions</a></h3>
+<p>See <a href="https://github.com/lambdaclass/ethrex/blob/main/soundness/ROADMAP.md"><code>soundness/ROADMAP.md</code></a> for the full TigerBeetle / Jepsen / CockroachDB parity scorecard and invariant registry, and <a href="https://github.com/lambdaclass/ethrex/blob/main/soundness/PAPERS.md"><code>soundness/PAPERS.md</code></a> for the unified bibliography:</p>
+<ol>
+<li><strong>Multi-Tx &amp; Invalid-Block Differential Fuzzer (P0):</strong> Upgrade <code>fuzz-diff</code> from 1-tx to multi-tx + mutated invalid full blocks comparing <code>serial LEVM == Block-STM == build_payload == guest-program-v2 stateless == revm / geth / execution-specs</code> on full MPT <code>state_root</code>, <code>receipts_root</code>, <code>logs_bloom</code>, <code>requests_hash</code>, BAL, and exact <code>VALID</code> / <code>INVALID</code> verdicts.</li>
+<li><strong>Unified Metamorphic Equivalence + Real Process-Crash Hybrid Matrix (P0):</strong> <code>Full Sync == Snap Sync</code> (incl. full contract bytecode completeness), <code>clean canonical == reorged to same chain</code>, <code>cold == prewarmed == prepared_reads</code>, <code>build_payload == subsequent newPayload</code>, and <code>continuous execution == OS SIGKILL/restart + Two-DB reconciliation</code>.</li>
+<li><strong>Required PR GitHub Actions CI for <code>soundness/check-all</code> (P0):</strong> Wire <code>drift-guard</code>, <code>parallel-equiv</code> (incl. Block-STM), <code>vopr</code>, and <code>vopr-sim</code> directly into required PR CI checks.</li>
+<li><strong>Alive2-Style Bounded SMT Translation Validation (P1):</strong> Z3/Kani proofs for LEVM Compiled Basic-Block IR peepholes (<code>basic_block.rs</code>: ordered stack semantics, exact gas, peak stack, bailout parity) + custom arithmetic (<code>u256_div.rs</code>, <code>bn254</code> Barrett).</li>
+<li><strong>24/7 Nightly VOPR Seed Sweeps + Live Mainnet Shadow-Diff Canary (P1):</strong> 10,000+ seeds/night auto-saving shrunk failing seeds as regression tests + live Mainnet Shadow-Diff Canary (<code>serial == Block-STM == guest-program-v2 stateless == geth/reth</code>).</li>
+</ol>
+<ul>
+<li><strong>Codex Perf-Papers Soundness &amp; Mainnet-ROI Decision (external audit):</strong>
+<ul>
+<li><strong>BUILD NOW (#1):</strong> <strong>Ira Shared Physical Read Arena</strong> (inspired by <em>Ira</em>, USENIX Security ’26) on <code>EthrexDB v0.5.0</code> (<code>prepare_reads</code> deduplicating physical 4 KiB page fetches &amp; decoding across EVM execution, validation, and Merkle workers — zero interpreter rewrite, zero disk-format change, expands natively under EIP-7928 BAL) + lightweight execution/duplicate-page attribution telemetry.</li>
+<li><strong>SKIP / REJECT for L1:</strong> Coroutine-interleaved EVM (CoroBase VLDB ’21 — keep LEVM synchronous; only borrow AMAC PVLDB ’15 lookup interleaving inside <code>ethrexdb</code>), Whole-contract Register-IR LEVM (VEE ’05 — unsafe/DoS-prone on untrusted bytecode &amp; hurts L1i/ITTAGE), General Forerunner trace specialization (SOSP ’21 — defer, telemetry only), and QMDB live-state redesign (<code>arXiv:2501.05262</code> — incompatible with Hexary MPT &amp; <code>.lidx</code> is already <code>~400 MiB</code> vs QMDB’s <code>4.6 GiB</code>; revisit sequential append-only only for Stage 2 cold archive history).</li>
+</ul>
+</li>
+</ul>
+<h3 id="5-phase-execution-plan"><a class="header" href="#5-phase-execution-plan">5-Phase Execution Plan</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Phase</th><th style="text-align: left">Track</th><th style="text-align: left">Milestones &amp; Targets</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Phase 1</strong></td><td style="text-align: left">Storage Rollout, P0 Soundness &amp; Snap Fast Sprint</td><td style="text-align: left">Eth PandaOps Labs <code>--storage-backend ethrexdb</code> rollout (fresh Snap Sync, no migrator blocker) + remaining P0 Soundness (<code>PR #7933</code> open; <code>#7934</code> &amp; <code>#7940</code> merged; Block Production &amp; Stateless Proving Parity P0 pillar; Wave 1/VOPR CI wiring) + Snap Sync Fast Sprint (<code>→ ~60–75 min</code>).</td></tr>
+<tr><td style="text-align: left"><strong>Phase 2</strong></td><td style="text-align: left">Speculative Parallel EVM &amp; Sub-1ms Merkle Drain</td><td style="text-align: left"><strong>BUILD NOW (#1): Ira Shared Physical Read Arena</strong> (USENIX Security ’26) on <code>EthrexDB v0.5.0</code> (<code>prepare_reads</code> deduplicating physical 4 KiB page fetches &amp; decoding across EVM execution, validation, and Merkle workers — zero interpreter rewrite, zero disk-format change, expands natively under EIP-7928 BAL) + lightweight execution/duplicate-page attribution telemetry + <strong>Block-STM Commit-Verified Speculative Parallel EVM</strong> (<code>UTILITY ~6–8 ms</code> / <code>SIGMA ~10–12 ms</code>) + <code>ethrexdb</code> Milestone 60 (sub-1 ms Merkle drain).</td></tr>
+<tr><td style="text-align: left"><strong>Phase 3</strong></td><td style="text-align: left">Sub-40-Min Snap Sync, Fused LEVM IR &amp; Soundness Wave 2</td><td style="text-align: left">Sub-40-Min Snap Sync (<code>#1c</code> Account→Storage pipelining + <code>#3</code> eliminate <code>231 GiB</code> RocksDB staging &amp; scale parallel v6 bulk build <code>26m → ~6–8m</code>) + Pure-Rust LEVM Fused Bytecode IR (zero JIT) + Soundness Wave 2 (multi-tx/invalid-block <code>fuzz-diff</code>, bounded pure-Rust Kani/SMT proofs, <code>spawned 0.9.2</code> production stall watchdog).</td></tr>
+<tr><td style="text-align: left"><strong>Phase 4</strong></td><td style="text-align: left">Pure-Rust Storage Engine &amp; Hardware Power-Loss Chaos</td><td style="text-align: left">Complete RocksDB removal (<code>ethrexdb</code> Stage 2 pure-Rust static files + EIP-4444 + compressed <code>CodeSlab</code> → <code>~130 GiB</code> disk + single-DB atomic <code>RootPage</code>) + S2–S5 <code>1,000</code>-cycle real power-loss chaos rig (<code>SIGKILL</code> / <code>dm-flakey</code>) + <strong>Wave A Deletions &amp; Cleanup</strong>.</td></tr>
+<tr><td style="text-align: left"><strong>Phase 5</strong></td><td style="text-align: left">EIP-7928 Whole-Block Planner &amp; 24/7 VOPR</td><td style="text-align: left"><strong>EIP-7928 BAL Whole-Block Planner</strong> (<code>~3–5 ms</code> blocks / <code>5–10+ Gigagas/s</code>, backed by <code>v0.4.0</code> <code>prepare_reads</code> direct-<code>StateView</code> <code>10.25×</code> 1-pass cold NVMe finding) + <strong>Full <code>ethrex</code> TigerBeetle-Style VOPR (<code>--cfg spawned_sim</code> 24/7)</strong>.</td></tr>
+<tr><td style="text-align: left"><strong>Phase 5b</strong></td><td style="text-align: left">Post-BAL Mainnet Cleanup</td><td style="text-align: left"><strong>Wave B Deletions &amp; Cleanup</strong> (only <em>after</em> EIP-7928 BAL is live and finalized on Mainnet with production evidence): collapse live-head execution onto ONE deterministic BAL Whole-Block Physical Planner + Ira Block-Local Memory Arena.</td></tr>
+</tbody>
+</table>
+</div>
 <hr>
-<h2 id="priority-legend"><a class="header" href="#priority-legend">Priority Legend</a></h2>
+<h2 id="deletions--cleanup-roadmap"><a class="header" href="#deletions--cleanup-roadmap">Deletions &amp; Cleanup Roadmap</a></h2>
+<p>Complexity compounds into both latency and soundness risk. Every temporary migration safeguard, pre-BAL heuristic, and A/B experiment has an explicit sunset gate:</p>
+<h3 id="wave-a--post-ethrexdb-rollout-cleanup-24-weeks-after-live-ethrexdb-stability"><a class="header" href="#wave-a--post-ethrexdb-rollout-cleanup-24-weeks-after-live-ethrexdb-stability">Wave A — Post-EthrexDB-Rollout Cleanup <em>(2–4 weeks after live EthrexDB stability)</em></a></h3>
+<ul>
+<li><strong>Delete:</strong>
+<ul>
+<li><code>rocksdb</code> backend &amp; Cargo dependency, <code>ETHREX_ROCKSDB_*</code> env flags, dual-DB build paths, and the <code>231 GiB</code> RocksDB Snap Sync staging once direct-to-EthrexDB staging lands.</li>
+<li>Temporary Zero-SSH migration safeguards <strong>(1) Two-DB Startup Head Reconciler</strong> and <strong>(2) RocksDB↔EthrexDB Backend-Switch Auto-Reset</strong> once single-DB atomic <code>RootPage</code> lands and <code>rocksdb</code> is removed.</li>
+</ul>
+</li>
+<li><strong>Keep permanently:</strong>
+<ul>
+<li><strong>(3) Graceful <code>SIGTERM</code> checkpoint flush</strong>, <strong>(4) Cgroup-aware RAM budgeting</strong>, and <strong>(5) strictly opt-in <code>ETHREX_AUTO_RESET_*</code> / <code>ETHREX_DATA_EPOCH</code></strong> escape hatch (default <code>OFF</code> for normal operators).</li>
+</ul>
+</li>
+</ul>
+<h3 id="wave-b--post-bal-eip-7928-mainnet-cleanup-only-after-bal-is-live-on-mainnet-with-production-evidence"><a class="header" href="#wave-b--post-bal-eip-7928-mainnet-cleanup-only-after-bal-is-live-on-mainnet-with-production-evidence">Wave B — Post-BAL (EIP-7928) Mainnet Cleanup <em>(only after BAL is live on Mainnet with production evidence)</em></a></h3>
+<ul>
+<li><strong>Delete on the live-head hot path:</strong>
+<ul>
+<li>Pre-BAL read-ahead &amp; speculative discovery heuristics (<code>ReadAhead</code> Tier-1/2/3 loops, <code>shadow_prewarm</code>, heavy/monster-sender chain lookahead, previous-block prediction heuristics).</li>
+<li>Pre-BAL optimistic conflict-retry scaffolding on post-BAL forks.</li>
+</ul>
+</li>
+<li><strong>Replace with:</strong>
+<ul>
+<li>ONE clean deterministic <strong>EIP-7928 BAL Whole-Block Physical Planner + Ira Block-Local Memory Arena</strong> (retaining inter-slot Forerunner mempool pre-execution where it still helps, plus minimal sequential fallback strictly for historical pre-BAL replay).</li>
+</ul>
+</li>
+</ul>
+<h3 id="wave-c--post-graduation-experimental-flag-hygiene"><a class="header" href="#wave-c--post-graduation-experimental-flag-hygiene">Wave C — Post-Graduation Experimental Flag Hygiene</a></h3>
+<ul>
+<li>Remove temporary A/B environment toggles (<code>ETHREX_BLOCK_STM_*</code>, <code>ETHREX_PREPARED_READS_*</code>, <code>ETHREX_BB_IR_*</code>, etc.) promptly once each feature either graduates to default-on or is retired if discarded.</li>
+</ul>
+<hr>
+<h2 id="historical-backlog--tracking-archive"><a class="header" href="#historical-backlog--tracking-archive">Historical Backlog &amp; Tracking Archive</a></h2>
+<p>The tables below preserve historical short- to mid-term work items and prior measurement notes (<code>Priority</code> reflects relative urgency, not effort).</p>
+<h3 id="priority-legend"><a class="header" href="#priority-legend">Priority Legend</a></h3>
 <div class="table-wrapper">
 <table>
 <thead>
