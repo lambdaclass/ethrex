@@ -1946,6 +1946,16 @@ impl SnapFlatStaging {
         self.open_account_shard_range(shard, H256::zero(), H256::repeat_byte(0xff))
     }
 
+    /// Iterate live accounts in a single shard starting from inclusive `lo` in ascending order
+    /// (O(log N) sparse-index seek for streaming disk-backed storage feeders).
+    pub fn iter_account_shard_from(
+        &self,
+        shard: usize,
+        lo: H256,
+    ) -> Result<LiveAccountIter, SyncError> {
+        self.open_account_shard_range(shard, lo, H256::repeat_byte(0xff))
+    }
+
     fn open_account_shard_range(
         &self,
         shard: usize,

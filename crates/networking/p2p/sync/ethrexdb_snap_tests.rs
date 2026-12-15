@@ -6414,3 +6414,225 @@ async fn bench_v6_direct_flat_16shard_realistic_mainnet_mix() {
         db_mib / ingest_secs.max(1e-6),
     );
 }
+
+/// Phase 2.5 regression test: `StagingPendingStorageCursor` streams contracts directly from
+/// 16-shard on-disk `SnapFlatStaging` with `accounts_with_storage_root` 100% EMPTY (0 bytes!),
+/// reuses pre-verified `#1c` contracts without re-fetching, preserves `healed_accounts` for delta
+/// healing, deduplicates shared proxy roots across the sliding window, and converges bit-identical
+/// storage roots across all downloaded contracts.
+#[tokio::test]
+async fn disk_backed_cursor_sliding_window_with_empty_pending_map_converges_exact_roots() {
+    use super::flat_staging::{SnapFlatStaging, partition_accounts_by_shard};
+    use super::storage_ingest::{
+        CleanEmptyScope, StagingPendingStorageCursor, StorageRangeDeferralMode,
+        stream_storage_ranges_flat_with_cursor,
+    };
+    use crate::sync::AccountStorageRoots;
+    use std::collections::HashMap;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let genesis = load_l1_genesis_clean();
+    let mut alloc: BTreeMap<Address, GenesisAccount> = BTreeMap::new();
+
+    // 1) 6 normal contracts (10 slots each)
+    let mut normal_addrs = Vec::new();
+    for i in 0u64..6 {
+        let addr = Address::from_low_u64_be(0x7100 + i);
+        normal_addrs.push(addr);
+        let storage: BTreeMap<U256, U256> = (1u64..=10)
+            .map(|s| (U256::from(s), U256::from(i * 100 + s)))
+            .collect();
+        alloc.insert(
+            addr,
+            GenesisAccount {
+                balance: U256::from(1000),
+                nonce: 1,
+                code: vec![0x60, 0x00].into(),
+                storage,
+            },
+        );
+    }
+
+    // 2) 4 shared-root proxy contracts (identical 5 slots -> single wire fetch!)
+    let mut proxy_addrs = Vec::new();
+    let shared_slots: BTreeMap<U256, U256> = (1u64..=5)
+        .map(|s| (U256::from(s), U256::from(777 + s)))
+        .collect();
+    for i in 0u64..4 {
+        let addr = Address::from_low_u64_be(0x7200 + i);
+        proxy_addrs.push(addr);
+        alloc.insert(
+            addr,
+            GenesisAccount {
+                balance: U256::from(500),
+                nonce: 1,
+                code: vec![0x60, 0x01].into(),
+                storage: shared_slots.clone(),
+            },
+        );
+    }
+
+    // 3) 2 pre-verified `#1c` contracts (8 slots each) + 1 delta-heal contract + 3 EOAs.
+    let early_a = Address::from_low_u64_be(0x7301);
+    let early_b = Address::from_low_u64_be(0x7302);
+    let delta_addr = Address::from_low_u64_be(0x7303);
+    for (idx, addr) in [early_a, early_b, delta_addr].into_iter().enumerate() {
+        let storage: BTreeMap<U256, U256> = (1u64..=8)
+            .map(|s| (U256::from(s), U256::from(9000 + idx as u64 * 50 + s)))
+            .collect();
+        alloc.insert(
+            addr,
+            GenesisAccount {
+                balance: U256::from(2000),
+                nonce: 2,
+                code: vec![0x60, 0x02].into(),
+                storage,
+            },
+        );
+    }
+    for i in 0u64..3 {
+        let addr = Address::from_low_u64_be(0x7400 + i);
+        alloc.insert(
+            addr,
+            GenesisAccount {
+                balance: U256::from(100),
+                nonce: 1,
+                code: Bytes::new(),
+                storage: BTreeMap::new(),
+            },
+        );
+    }
+
+    let mut provider = Store::new("", EngineType::InMemory).expect("provider");
+    provider
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("provider genesis");
+    let mut pivot = genesis.get_block();
+    pivot.header.parent_hash = pivot.hash();
+    pivot.header.number = 1;
+    pivot.header.timestamp = current_unix_time();
+    pivot.header.state_root = provider
+        .setup_genesis_state_trie(alloc.clone())
+        .await
+        .expect("seed state");
+    pivot.header.hash = Default::default();
+    let pivot_hash = pivot.hash();
+    provider.add_block(pivot.clone()).await.expect("add pivot");
+    provider
+        .forkchoice_update(vec![(1, pivot_hash)], 1, pivot_hash, None, None)
+        .await
+        .expect("fcu");
+
+    let staging = Arc::new(
+        SnapFlatStaging::open_fresh(dir.path().join("cursor_staging")).expect("open staging"),
+    );
+    let mut all_accts = Vec::new();
+    let mut roots = AccountStorageRoots::default();
+    let mut expected_bulk_roots = HashMap::new();
+
+    for addr in alloc.keys() {
+        let acct_hash = keccak(addr.as_bytes());
+        let state = provider
+            .get_account_state_by_root_and_acc_hash(pivot.header.state_root, acct_hash)
+            .expect("get state")
+            .expect("present");
+        all_accts.push((acct_hash, state));
+        if *addr == early_a || *addr == early_b {
+            roots.record_verified_storage_root(acct_hash, state.storage_root);
+        } else if *addr == delta_addr {
+            roots.healed_accounts.insert(acct_hash);
+        } else if state.storage_root != *EMPTY_TRIE_HASH {
+            expected_bulk_roots.insert(acct_hash, state.storage_root);
+        }
+    }
+    for (shard, entries) in partition_accounts_by_shard(all_accts)
+        .into_iter()
+        .enumerate()
+    {
+        staging
+            .write_account_batch(shard, entries)
+            .expect("write staged accounts");
+    }
+
+    // `accounts_with_storage_root` is strictly EMPTY (0 bytes in-memory pending map!).
+    assert!(roots.accounts_with_storage_root.is_empty());
+
+    let mut client_store = open_hybrid_store(&dir.path().join("cursor_client"));
+    client_store
+        .add_initial_state(genesis)
+        .await
+        .expect("client genesis");
+    let server = p2p_context(71, provider.clone());
+    server.blockchain.set_synced();
+    let server_node = server.local_node.clone();
+    let server_handle = tokio::spawn(serve_p2p_requests(server));
+
+    let client_ctx = p2p_context(72, client_store);
+    client_ctx.blockchain.set_state_sync_needs_trie_nodes(true);
+    let initiator = RLPxInitiator::spawn(client_ctx.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    initiator.initiate(server_node).expect("dial");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while client_ctx.table.peer_count().await.expect("count") < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("connect");
+
+    let mut peers = PeerHandler::new(client_ctx.table.clone(), initiator);
+    let mut disk_cursor = StagingPendingStorageCursor::new();
+
+    let stats = stream_storage_ranges_flat_with_cursor(
+        &mut peers,
+        &mut roots,
+        Some(&mut disk_cursor),
+        &pivot.header,
+        &staging,
+        StorageRangeDeferralMode::StrictFreshRoots,
+        false,
+        CleanEmptyScope::All,
+    )
+    .await
+    .expect("sliding window cursor storage download");
+
+    assert!(
+        disk_cursor.is_exhausted(),
+        "cursor must finish all 16 shards"
+    );
+    assert!(roots.accounts_with_storage_root.is_empty());
+    assert_eq!(
+        stats.accounts_reused, 2,
+        "must reuse both pre-verified #1c contracts"
+    );
+    assert_eq!(
+        stats.accounts_completed, 10,
+        "must complete 6 normal + 4 shared-root proxy contracts"
+    );
+    assert_eq!(
+        stats.slots_downloaded,
+        6 * 10 + 5,
+        "must download 60 normal slots + only 5 unique slots for all 4 shared-root proxies"
+    );
+    assert!(
+        roots
+            .healed_accounts
+            .contains(&keccak(delta_addr.as_bytes())),
+        "delta-heal candidate must remain untouched in healed_accounts"
+    );
+
+    // Every downloaded contract must be recorded verified AND hash on disk to its exact root!
+    for (acct_hash, expected_root) in expected_bulk_roots {
+        assert_eq!(
+            roots.verified_storage_roots.get(&acct_hash),
+            Some(&expected_root)
+        );
+        let (computed_root, _) = staging
+            .build_storage_hash_index(acct_hash, 2)
+            .expect("storage hash index");
+        assert_eq!(computed_root, expected_root);
+    }
+
+    server_handle.abort();
+}

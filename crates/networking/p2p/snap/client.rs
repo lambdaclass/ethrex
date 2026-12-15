@@ -873,7 +873,7 @@ pub(crate) async fn download_account_ranges(
         pivot_header,
         block_sync_state,
         diagnostics,
-        metadata,
+        metadata.map(|(storage, codes)| (Some(storage), codes)),
         history,
     )
     .await
@@ -882,6 +882,10 @@ pub(crate) async fn download_account_ranges(
 /// Download verified account ranges directly into 16-shard [`ParallelFlatAccountWriters`]
 /// (zero RocksDB SST files) while optionally feeding verified storage accounts immediately
 /// into an [`EarlyFlatStoragePipeline`].
+///
+/// Passing `None` for the `AccountStorageRoots` slot skips populating the 29M-entry in-memory
+/// `accounts_with_storage_root` `BTreeMap` (~3.1 GiB RSS), letting the downstream sliding-window
+/// bulk storage feeder stream contract accounts directly from on-disk flat staging shards.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn download_account_ranges_to_flat_staging(
     peers: &mut PeerHandler,
@@ -891,7 +895,7 @@ pub(crate) async fn download_account_ranges_to_flat_staging(
     pivot_header: &mut BlockHeader,
     block_sync_state: &mut SnapBlockSyncState,
     diagnostics: &std::sync::Arc<tokio::sync::RwLock<crate::sync::SyncDiagnostics>>,
-    metadata: Option<(&mut AccountStorageRoots, &mut CodeHashCollector)>,
+    metadata: Option<(Option<&mut AccountStorageRoots>, &mut CodeHashCollector)>,
     history: &mut Option<tokio::sync::oneshot::Receiver<Vec<H256>>>,
 ) -> Result<bool, SnapError> {
     download_account_ranges_inner(
@@ -925,7 +929,7 @@ async fn download_account_ranges_inner(
     pivot_header: &mut BlockHeader,
     block_sync_state: &mut SnapBlockSyncState,
     diagnostics: &std::sync::Arc<tokio::sync::RwLock<crate::sync::SyncDiagnostics>>,
-    mut metadata: Option<(&mut AccountStorageRoots, &mut CodeHashCollector)>,
+    mut metadata: Option<(Option<&mut AccountStorageRoots>, &mut CodeHashCollector)>,
     history: &mut Option<tokio::sync::oneshot::Receiver<Vec<H256>>>,
 ) -> Result<bool, SnapError> {
     let mut single_pivot = true;
@@ -1149,9 +1153,11 @@ async fn download_account_ranges_inner(
                         codes.add(unit.account.code_hash);
                     }
                     if unit.account.storage_root != *EMPTY_TRIE_HASH {
-                        storage
-                            .accounts_with_storage_root
-                            .insert(unit.hash, (Some(unit.account.storage_root), Vec::new()));
+                        if let Some(storage) = storage.as_deref_mut() {
+                            storage
+                                .accounts_with_storage_root
+                                .insert(unit.hash, (Some(unit.account.storage_root), Vec::new()));
+                        }
                         if flat_sink.is_some_and(|(_, early)| early.is_some()) {
                             early_batch.push((unit.hash, unit.account.storage_root));
                         }
