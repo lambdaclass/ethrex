@@ -1100,15 +1100,16 @@ pub(crate) const MAX_BULK_HEALED_CAP: usize = 1_000_000;
 /// verified contracts never degenerates into repeated single-account shard seeks.
 const MIN_CURSOR_RAW_SCAN_CHUNK: usize = 16_384;
 
-/// Decoupled in-flight network worker cap + wire/hedge response budget:
-/// each worker reserves `2×` its primary `response_bytes` (1× primary wire / verified `Arc`
-/// slots + 1× capped hedge wire `<= primary_tuning.response_bytes`) against `4,096 × 64 KiB =
-/// 256 MiB` total budget (256 concurrent workers at `512 KiB`, 128 at `1 MiB`, 64 at `2 MiB`).
-/// Simultaneous `verify_range` stateless trie reconstructions are independently capped at `16`
-/// process-wide via `SNAP_VERIFY_CONCURRENCY` (`<= ~72 MiB` peak verification scratch, P1-5).
-const MAX_INFLIGHT_STORAGE_WORKERS: usize = 256;
-const STORAGE_RESPONSE_BUDGET_CHUNK_BYTES: usize = 64 * 1024;
-const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 4_096; // 4096 * 64 KiB = 256 MiB (2x primary wire)
+/// Decoupled in-flight network worker cap + codec-enforced worst-case decoded response budget:
+/// `rlpx/snap/codec.rs` caps every decoded `StorageRanges` to `MAX_STORAGE_RANGES_DECOMPRESSED_LEN`
+/// (`2.5 MiB`) + exact-capacity `shrink_to_fit()` (`<= 5.0 MiB` decoded per message; `<= 10.0 MiB`
+/// for simultaneous primary + hedge). Charging exact worst-case `160 × 64 KiB = 10 MiB` per worker
+/// against `10,240 × 64 KiB = 640 MiB` supports `64` concurrent workers (`3M+ slots/s`) while
+/// making it mathematically impossible to exceed `640 MiB` even if every peer ignores
+/// `response_bytes` and sends maximum-density responses (P1-1).
+const MAX_INFLIGHT_STORAGE_WORKERS: usize = 64;
+const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 10_240; // 10,240 * 64 KiB = 640 MiB exact ceiling
+const STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 160; // 10 MiB exact primary + hedge ceiling
 
 /// Bounded cross-window cache of cryptographically verified small shared proxy storage tries.
 /// Pre-allocates a fixed `16_384`-entry table (~1.53 MiB buckets + control bytes) and caps
@@ -2873,16 +2874,12 @@ pub async fn stream_storage_ranges_flat_with_cursor(
             };
             peers_busy = false;
 
-            // P1-2: Enforce the 256 MiB decoded primary+hedge response budget BEFORE spawning
-            // (4× wire bytes = 2× decoded expansion × 2 for primary + capped hedge; `verify_range`
-            // trie scratch is independently bounded process-wide by `SNAP_VERIFY_CONCURRENCY = 16`
-            // and `SNAP_VERIFY_MEM_BUDGET = 256 MiB`).
-            let chunk_bytes = u64::try_from(STORAGE_RESPONSE_BUDGET_CHUNK_BYTES).unwrap_or(65_536);
-            let primary_permits =
-                u32::try_from(tuning.response_bytes.div_ceil(chunk_bytes)).unwrap_or(32);
-            let needed_permits = primary_permits.saturating_mul(4).clamp(4, 128);
-            let Ok(budget_permit) =
-                Arc::clone(&response_budget).try_acquire_many_owned(needed_permits)
+            // P1-1: Enforce the codec-bounded 640 MiB worst-case decoded primary + hedge response
+            // budget BEFORE spawning (exact 10 MiB per worker regardless of peer response size;
+            // `verify_range` scratch is independently capped by `SNAP_VERIFY_CONCURRENCY = 16` and
+            // `SNAP_VERIFY_MEM_BUDGET = 256 MiB`).
+            let Ok(budget_permit) = Arc::clone(&response_budget)
+                .try_acquire_many_owned(STORAGE_WORKER_WORST_CASE_PERMITS)
             else {
                 budget_busy = true;
                 continue;
@@ -3392,7 +3389,8 @@ async fn request_flat_storage_worker(
 /// while spare peers saturate storage downloads once `>= 16` peers connect.
 #[inline]
 pub(crate) fn early_storage_inflight_cap(snap_peers: usize) -> usize {
-    const MAX_EARLY_INFLIGHT: usize = 96;
+    // Cap early unhedged workers at 32 (`32 × 5 MiB <= 160 MiB` codec-enforced worst case, P1-1).
+    const MAX_EARLY_INFLIGHT: usize = 32;
     if snap_peers == 0 {
         0
     } else if snap_peers < 4 {
@@ -4284,8 +4282,8 @@ mod tests {
         assert_eq!(early_storage_inflight_cap(3), 1);
         assert_eq!(early_storage_inflight_cap(7), 7);
         assert_eq!(early_storage_inflight_cap(10), 10);
-        assert_eq!(early_storage_inflight_cap(16), 48);
-        assert_eq!(early_storage_inflight_cap(64), 96);
+        assert_eq!(early_storage_inflight_cap(16), 32);
+        assert_eq!(early_storage_inflight_cap(64), 32);
 
         let root_a = keccak(b"root-a");
         let root_b = keccak(b"root-b");

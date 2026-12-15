@@ -912,11 +912,14 @@ impl HealedAccountsOverflow {
     /// P1-4: Validates that the overflow file exists and contains EXACTLY `self.count` complete
     /// 33-byte records with zero trailing bytes BEFORE committing in-memory updates or replacing
     /// the original overflow file — missing or truncated files latch `io_error` and return `Err`.
+    #[allow(clippy::too_many_arguments)]
     fn refill_into(
         &mut self,
         healed_accounts: &mut HashSet<H256>,
+        incomplete_bulk_accounts: &mut HashSet<H256>,
         account_flags: &mut rustc_hash::FxHashMap<H256, u8>,
         persisted_storage_count: &mut usize,
+        post_heal_deferred_count: &mut usize,
         verified_roots: &verified_roots::VerifiedStorageRoots,
         ram_cap: usize,
     ) -> std::io::Result<usize> {
@@ -1045,15 +1048,34 @@ impl HealedAccountsOverflow {
 
         let loaded = staged_set.len();
         healed_accounts.extend(staged_set);
-        for (acct, flags) in staged {
-            // P2-2: Skip resurrecting stale auxiliary flags for accounts that already achieved
-            // verified storage while spilled.
-            if flags != 0 && !verified_roots.contains_key(&acct) {
+        for (acct, raw_flags) in staged {
+            let had_deferred_in_record = (raw_flags & FLAG_POST_HEAL_DEFERRED) != 0;
+            let was_incomplete_in_record = (raw_flags & FLAG_OVERFLOW_INCOMPLETE_BULK) != 0;
+            let clean_flags = raw_flags & !FLAG_OVERFLOW_INCOMPLETE_BULK;
+            // P2-2 + P2-1: Skip resurrecting stale auxiliary flags or incomplete markers for
+            // accounts that already achieved verified storage while spilled, and reconcile
+            // `post_heal_deferred_count` so retired/duplicate spilled records never leak budget!
+            if verified_roots.contains_key(&acct) {
+                if had_deferred_in_record {
+                    *post_heal_deferred_count = post_heal_deferred_count.saturating_sub(1);
+                }
+                continue;
+            }
+            if was_incomplete_in_record {
+                incomplete_bulk_accounts.insert(acct);
+            }
+            if clean_flags != 0 {
                 let entry = account_flags.entry(acct).or_insert(0);
                 let had_persisted = (*entry & FLAG_PERSISTED_STORAGE) != 0;
-                *entry |= flags;
+                let already_had_deferred = (*entry & FLAG_POST_HEAL_DEFERRED) != 0;
+                *entry |= clean_flags;
                 if !had_persisted && (*entry & FLAG_PERSISTED_STORAGE) != 0 {
                     *persisted_storage_count = persisted_storage_count.saturating_add(1);
+                }
+                // Duplicate spilled record carrying `FLAG_POST_HEAL_DEFERRED` for an account that
+                // already holds that bit in RAM: decrement duplicate reservation cleanly.
+                if had_deferred_in_record && already_had_deferred {
+                    *post_heal_deferred_count = post_heal_deferred_count.saturating_sub(1);
                 }
             }
         }
@@ -1118,6 +1140,9 @@ const FLAG_PERSISTED_STORAGE: u8 = 0x02;
 const FLAG_POST_HEAL_DEFERRED: u8 = 0x04;
 const FLAG_RETRY_SHIFT: u8 = 3;
 const FLAG_RETRY_MASK: u8 = 0x18;
+/// Stored only inside `HealedAccountsOverflow` 33-byte records (never in RAM `account_flags`) so
+/// `incomplete_bulk_accounts` is popped out of RAM on spill and restored on refill (P1-2).
+const FLAG_OVERFLOW_INCOMPLETE_BULK: u8 = 0x20;
 
 impl AccountStorageRoots {
     #[inline]
@@ -1270,8 +1295,9 @@ impl AccountStorageRoots {
     }
 
     /// Insert `account_hash` into `healed_accounts`, spilling to disk (along with its packed
-    /// `account_flags` byte!) if `healed_accounts` has reached `MAX_HEALED_ACCOUNTS_RAM` so both
-    /// `healed_accounts` and `account_flags` stay strictly bounded in RAM (P1-3 + P1-5).
+    /// `account_flags` byte AND `incomplete_bulk_accounts` membership!) if `healed_accounts` has
+    /// reached `MAX_HEALED_ACCOUNTS_RAM` so `healed_accounts`, `incomplete_bulk_accounts`, and
+    /// `account_flags` all stay strictly bounded in RAM (P1-2 + P1-3 + P1-5).
     #[inline]
     pub fn insert_healed_account(&mut self, account_hash: H256) {
         if self.healed_accounts.contains(&account_hash) {
@@ -1280,7 +1306,11 @@ impl AccountStorageRoots {
         if self.healed_accounts.len() < MAX_HEALED_ACCOUNTS_RAM {
             self.healed_accounts.insert(account_hash);
         } else {
-            let flags = self.account_flags.remove(&account_hash).unwrap_or(0);
+            let mut flags = self.account_flags.remove(&account_hash).unwrap_or(0);
+            let was_incomplete = self.incomplete_bulk_accounts.remove(&account_hash);
+            if was_incomplete {
+                flags |= FLAG_OVERFLOW_INCOMPLETE_BULK;
+            }
             if self.healed_overflow.push(account_hash, flags) {
                 if (flags & FLAG_PERSISTED_STORAGE) != 0 {
                     self.persisted_storage_count = self.persisted_storage_count.saturating_sub(1);
@@ -1288,9 +1318,13 @@ impl AccountStorageRoots {
                 }
             } else {
                 // Spill directory not configured (e.g. legacy non-flat path or unit test):
-                // restore flags and retain in RAM.
-                if flags != 0 {
-                    self.account_flags.insert(account_hash, flags);
+                // restore flags + incomplete marker and retain in RAM.
+                if was_incomplete {
+                    self.incomplete_bulk_accounts.insert(account_hash);
+                }
+                let clean_flags = flags & !FLAG_OVERFLOW_INCOMPLETE_BULK;
+                if clean_flags != 0 {
+                    self.account_flags.insert(account_hash, clean_flags);
                 }
                 self.healed_accounts.insert(account_hash);
             }
@@ -1307,21 +1341,24 @@ impl AccountStorageRoots {
         !self.healed_accounts.is_empty() || self.healed_overflow.count > 0
     }
 
-    /// Stream spilled overflow `(account_hash, flags)` records back into `healed_accounts` and
-    /// `account_flags` up to `MAX_HEALED_ACCOUNTS_RAM`.
+    /// Stream spilled overflow `(account_hash, flags)` records back into `healed_accounts`,
+    /// `incomplete_bulk_accounts`, and `account_flags` up to `MAX_HEALED_ACCOUNTS_RAM`.
     pub fn refill_healed_accounts_from_overflow(&mut self) -> std::io::Result<usize> {
         self.healed_overflow.refill_into(
             &mut self.healed_accounts,
+            &mut self.incomplete_bulk_accounts,
             &mut self.account_flags,
             &mut self.persisted_storage_count,
+            &mut self.post_heal_deferred_count,
             &self.verified_storage_roots,
             MAX_HEALED_ACCOUNTS_RAM,
         )
     }
 
     /// Spill up to `target_spill` entries out of `healed_accounts` (along with their auxiliary
-    /// `account_flags` byte) into `healed_overflow` to immediately restore `heal_headroom` for
-    /// bulk `GetStorageRanges` admission when trie-node recovery peers are unavailable (P1-5).
+    /// `account_flags` byte AND `incomplete_bulk_accounts` membership!) into `healed_overflow` to
+    /// immediately restore `heal_headroom` for bulk `GetStorageRanges` admission while keeping ALL
+    /// auxiliary collections bounded in RAM (P1-2 + P1-5).
     pub fn spill_healed_accounts_batch(&mut self, target_spill: usize) -> std::io::Result<usize> {
         self.check_healthy()?;
         if target_spill == 0
@@ -1338,7 +1375,11 @@ impl AccountStorageRoots {
             .collect();
         let mut spilled = 0usize;
         for acct in to_spill {
-            let flags = self.account_flags.remove(&acct).unwrap_or(0);
+            let mut flags = self.account_flags.remove(&acct).unwrap_or(0);
+            let was_incomplete = self.incomplete_bulk_accounts.remove(&acct);
+            if was_incomplete {
+                flags |= FLAG_OVERFLOW_INCOMPLETE_BULK;
+            }
             if self.healed_overflow.push(acct, flags) {
                 self.healed_accounts.remove(&acct);
                 if (flags & FLAG_PERSISTED_STORAGE) != 0 {
@@ -1347,8 +1388,12 @@ impl AccountStorageRoots {
                 }
                 spilled = spilled.saturating_add(1);
             } else {
-                if flags != 0 {
-                    self.account_flags.insert(acct, flags);
+                if was_incomplete {
+                    self.incomplete_bulk_accounts.insert(acct);
+                }
+                let clean_flags = flags & !FLAG_OVERFLOW_INCOMPLETE_BULK;
+                if clean_flags != 0 {
+                    self.account_flags.insert(acct, clean_flags);
                 }
                 break;
             }
@@ -1718,16 +1763,20 @@ mod healed_overflow_tests {
         assert!(nested_dir.exists());
 
         let mut healed = HashSet::new();
+        let mut incomplete = HashSet::new();
         let mut flags_map = rustc_hash::FxHashMap::default();
         let mut persisted_count = 0usize;
+        let mut deferred_count = 0usize;
         let verified = verified_roots::VerifiedStorageRoots::default();
 
         // First partial refill with ram_cap = 4: pulls 4 unique accounts + restores their flags.
         let loaded1 = overflow
             .refill_into(
                 &mut healed,
+                &mut incomplete,
                 &mut flags_map,
                 &mut persisted_count,
+                &mut deferred_count,
                 &verified,
                 4,
             )
@@ -1743,8 +1792,10 @@ mod healed_overflow_tests {
         let loaded2 = overflow
             .refill_into(
                 &mut healed,
+                &mut incomplete,
                 &mut flags_map,
                 &mut persisted_count,
+                &mut deferred_count,
                 &verified,
                 4,
             )
@@ -1756,8 +1807,10 @@ mod healed_overflow_tests {
         let loaded3 = overflow
             .refill_into(
                 &mut healed,
+                &mut incomplete,
                 &mut flags_map,
                 &mut persisted_count,
+                &mut deferred_count,
                 &verified,
                 4,
             )
@@ -1795,11 +1848,21 @@ mod healed_overflow_tests {
         std::fs::remove_file(&path1).expect("remove overflow file");
 
         let mut healed = HashSet::new();
+        let mut incomplete = HashSet::new();
         let mut flags = rustc_hash::FxHashMap::default();
         let mut persisted = 0usize;
+        let mut deferred = 0usize;
         let verified = verified_roots::VerifiedStorageRoots::default();
         let err1 = ov1
-            .refill_into(&mut healed, &mut flags, &mut persisted, &verified, 4)
+            .refill_into(
+                &mut healed,
+                &mut incomplete,
+                &mut flags,
+                &mut persisted,
+                &mut deferred,
+                &verified,
+                4,
+            )
             .expect_err("missing overflow file must error");
         assert_eq!(err1.kind(), std::io::ErrorKind::NotFound);
         assert!(ov1.check_healthy().is_err());
@@ -1826,7 +1889,15 @@ mod healed_overflow_tests {
         drop(file);
 
         let err2 = ov2
-            .refill_into(&mut healed, &mut flags, &mut persisted, &verified, 4)
+            .refill_into(
+                &mut healed,
+                &mut incomplete,
+                &mut flags,
+                &mut persisted,
+                &mut deferred,
+                &verified,
+                4,
+            )
             .expect_err("truncated overflow file must error");
         assert_eq!(err2.kind(), std::io::ErrorKind::UnexpectedEof);
         assert!(ov2.check_healthy().is_err());
@@ -1836,8 +1907,10 @@ mod healed_overflow_tests {
             "original overflow file must be preserved on error"
         );
 
-        // 3. P1-5 + P2-2: `spill_healed_accounts_batch` frees `heal_headroom` immediately under
-        //    recovery saturation and skips resurrecting flags for accounts verified while spilled.
+        // 3. P1-2 + P1-5 + P2-1 + P2-2: `spill_healed_accounts_batch` pops `healed_accounts`,
+        //    `incomplete_bulk_accounts`, AND `account_flags` out of RAM; refill restores incomplete
+        //    + flags for unverified accounts, skips resurrecting flags/incomplete for accounts
+        //    verified while spilled, and decrements `post_heal_deferred_count` cleanly!
         let tmp3 = tempfile::tempdir().expect("tempdir");
         let mut roots = AccountStorageRoots::default();
         roots.set_spill_dir(tmp3.path().join("spill3"));
@@ -1845,23 +1918,36 @@ mod healed_overflow_tests {
         let a2 = H256::from_low_u64_be(102);
         roots.healed_accounts.insert(a1);
         roots.healed_accounts.insert(a2);
+        roots.incomplete_bulk_accounts.insert(a1);
+        roots.incomplete_bulk_accounts.insert(a2);
         roots.mark_delta_heal_eligible(a1);
         roots.mark_persisted_storage(a1);
+        roots.mark_post_heal_deferred(a1);
         roots.mark_delta_heal_eligible(a2);
+        roots.mark_post_heal_deferred(a2);
+        assert_eq!(roots.post_heal_deferred_count, 2);
 
         let spilled = roots.spill_healed_accounts_batch(2).expect("spill batch");
         assert_eq!(spilled, 2);
         assert!(roots.healed_accounts.is_empty());
+        assert!(roots.incomplete_bulk_accounts.is_empty());
         assert!(roots.account_flags.is_empty());
         assert!(roots.persisted_storage_overflowed);
+        assert_eq!(roots.post_heal_deferred_count, 2);
 
-        // Verify `a1` while spilled — refill must NOT resurrect its retired flags!
+        // Verify `a1` while spilled — refill must NOT resurrect its retired flags/incomplete AND
+        // must decrement `post_heal_deferred_count` from 2 -> 1!
         roots.record_verified_storage_root(a1, H256::from_low_u64_be(999));
         let refilled = roots
             .refill_healed_accounts_from_overflow()
             .expect("refill");
         assert_eq!(refilled, 2);
         assert!(!roots.is_delta_heal_eligible(&a1));
+        assert!(!roots.is_post_heal_deferred(&a1));
+        assert!(!roots.incomplete_bulk_accounts.contains(&a1));
         assert!(roots.is_delta_heal_eligible(&a2));
+        assert!(roots.is_post_heal_deferred(&a2));
+        assert!(roots.incomplete_bulk_accounts.contains(&a2));
+        assert_eq!(roots.post_heal_deferred_count, 1);
     }
 }

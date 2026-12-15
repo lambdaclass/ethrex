@@ -13,10 +13,12 @@ use crate::rlpx::{
     utils::{snappy_compress, snappy_decompress, snappy_decompress_bounded},
 };
 
-/// Upper bound on decompressed `AccountRange` / `StorageRanges` RLP payloads (4 MiB — 2× the
-/// largest `response_bytes = 2 MiB` snap/1 request soft cap, preventing 16 MiB raw snappy spikes
-/// during concurrent range downloads).
-const MAX_SNAP_RANGE_DECOMPRESSED_LEN: usize = 4 * 1024 * 1024;
+/// Upper bounds on decompressed `AccountRange` (1.5 MiB, 1.5× the 1 MiB request cap) and
+/// `StorageRanges` (2.5 MiB, 1.25× the 2 MiB max request cap) RLP payloads. Combined with
+/// exact-capacity `shrink_to_fit()` below, this establishes a strict per-message decoded RAM
+/// ceiling (`<= 5.0 MiB` per decoded message) enforced before downstream queues (P1-1).
+const MAX_ACCOUNT_RANGE_DECOMPRESSED_LEN: usize = 1_572_864;
+const MAX_STORAGE_RANGES_DECOMPRESSED_LEN: usize = 2_621_440;
 
 /// Streaming codec bounds enforced element-by-element DURING RLP decoding (before growing `Vec`
 /// containers) so compact RLP encodings cannot expand into unbounded container metadata (P1-1).
@@ -45,6 +47,7 @@ fn decode_bounded_list<'a, T: RLPDecode>(
         sub = next_sub;
     }
     sub.finish()?;
+    out.shrink_to_fit();
     Ok((out, rest_decoder))
 }
 
@@ -63,17 +66,23 @@ fn decode_bounded_proof(
                 "field 'proof' exceeded maximum {max_items} elements"
             )));
         }
-        let (item, next_sub) = sub.decode_field::<Bytes>("proof")?;
-        total_bytes = total_bytes.saturating_add(item.len());
+        // P2-3: Inspect the borrowed RLP byte slice length BEFORE allocating an owned `Bytes`.
+        let (encoded_elem, next_sub) = sub.get_encoded_item_ref()?;
+        let (borrowed, trailing) = ethrex_rlp::decode::decode_bytes(encoded_elem)?;
+        if !trailing.is_empty() {
+            return Err(RLPDecodeError::MalformedData);
+        }
+        total_bytes = total_bytes.saturating_add(borrowed.len());
         if total_bytes > max_total_bytes {
             return Err(RLPDecodeError::Custom(format!(
                 "field 'proof' exceeded maximum {max_total_bytes} bytes"
             )));
         }
-        out.push(item);
+        out.push(Bytes::copy_from_slice(borrowed));
         sub = next_sub;
     }
     sub.finish()?;
+    out.shrink_to_fit();
     Ok((out, rest_decoder))
 }
 
@@ -107,10 +116,12 @@ fn decode_bounded_storage_slots(
             inner = next_inner;
         }
         inner.finish()?;
+        acct_slots.shrink_to_fit();
         out.push(acct_slots);
         outer = next_outer;
     }
     outer.finish()?;
+    out.shrink_to_fit();
     Ok((out, rest_decoder))
 }
 use bytes::{BufMut, Bytes};
@@ -204,7 +215,7 @@ impl RLPxMessage for AccountRange {
 
     fn decode(msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
         let decompressed_data =
-            snappy_decompress_bounded(msg_data, MAX_SNAP_RANGE_DECOMPRESSED_LEN)?;
+            snappy_decompress_bounded(msg_data, MAX_ACCOUNT_RANGE_DECOMPRESSED_LEN)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder) = decoder.decode_field("request-id")?;
         let (accounts, decoder) = decode_bounded_list::<AccountRangeUnit>(
@@ -297,7 +308,7 @@ impl RLPxMessage for StorageRanges {
 
     fn decode(msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
         let decompressed_data =
-            snappy_decompress_bounded(msg_data, MAX_SNAP_RANGE_DECOMPRESSED_LEN)?;
+            snappy_decompress_bounded(msg_data, MAX_STORAGE_RANGES_DECOMPRESSED_LEN)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder) = decoder.decode_field("request-id")?;
         let (slots, decoder) = decode_bounded_storage_slots(

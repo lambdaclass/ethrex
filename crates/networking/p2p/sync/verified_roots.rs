@@ -77,6 +77,8 @@ struct SpilledShard {
     record_count: usize,
     /// First key of every `SPARSE_INDEX_STRIDE`-record block.
     sparse_index: Vec<H256>,
+    /// Largest key stored in this sorted spilled generation for O(1) upper-bound rejection (P2-4).
+    max_key: H256,
 }
 
 impl std::fmt::Debug for SpilledShard {
@@ -116,7 +118,7 @@ impl SpilledShard {
         let Some(&first_key) = self.sparse_index.first() else {
             return Ok(None);
         };
-        if *acct < first_key {
+        if *acct < first_key || *acct > self.max_key {
             return Ok(None);
         }
         let block_idx = match self.sparse_index.binary_search(acct) {
@@ -541,11 +543,13 @@ impl VerifiedStorageRoots {
         let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, out_file);
         let mut sparse_index: Vec<H256> = Vec::new();
         let mut record_count: usize = 0;
+        let mut max_key = H256::zero();
 
         let mut emit = |acct: H256, root: H256| -> io::Result<()> {
             if record_count.is_multiple_of(SPARSE_INDEX_STRIDE) {
                 sparse_index.push(acct);
             }
+            max_key = acct;
             writer.write_all(&acct.0)?;
             writer.write_all(&root.0)?;
             record_count = record_count.saturating_add(1);
@@ -642,6 +646,7 @@ impl VerifiedStorageRoots {
                 file: read_file,
                 record_count,
                 sparse_index,
+                max_key,
             });
             shard.hot = FxHashMap::default();
             shard.hot_ops = 0;

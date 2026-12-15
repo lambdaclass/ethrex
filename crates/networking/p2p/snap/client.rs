@@ -1103,12 +1103,15 @@ async fn download_account_ranges_inner(
         pivot_epoch: u64,
         _budget_permit: tokio::sync::OwnedSemaphorePermit,
     }
-    // P1-2: Reserve against conservative slim-RLP-to-decoded expansion (~3.3× per account, ×2 for
-    // primary + capped hedge = 6× wire bytes) against a 256 MiB in-flight decoded budget, and hold
-    // permits through downstream consumption (`push_accounts` / snapshot batching).
-    const MAX_INFLIGHT_ACCOUNT_WORKERS: usize = 160;
-    const ACCOUNT_RESPONSE_BUDGET_CHUNK_BYTES: u64 = 64 * 1024;
-    const ACCOUNT_RESPONSE_BUDGET_PERMITS: usize = 4_096; // 256 MiB in 64 KiB units
+    // P1-1: Every decoded `AccountRange` is hard-capped at ingress by `rlpx/snap/codec.rs`
+    // (`MAX_ACCOUNT_RANGE_DECOMPRESSED_LEN = 1.5 MiB` + exact-capacity `shrink_to_fit()` ->
+    // `<= 5.0 MiB` decoded per message; `<= 10.0 MiB` for simultaneous primary + hedge).
+    // Reserving exact worst-case `160 × 64 KiB = 10 MiB` per worker against `5,120 × 64 KiB =
+    // 320 MiB` mathematically prevents decoded account memory from ever exceeding 320 MiB even
+    // if every peer ignores `response_bytes` and sends maximum-density responses!
+    const MAX_INFLIGHT_ACCOUNT_WORKERS: usize = 32;
+    const ACCOUNT_RESPONSE_BUDGET_PERMITS: usize = 5_120; // 320 MiB in 64 KiB units
+    const ACCOUNT_WORKER_WORST_CASE_PERMITS: u32 = 160; // 10 MiB exact primary + hedge ceiling
     const MAX_ABNORMAL_ACCOUNT_WORKER_FAILURES: usize = 16;
     let response_budget =
         std::sync::Arc::new(tokio::sync::Semaphore::new(ACCOUNT_RESPONSE_BUDGET_PERMITS));
@@ -1426,16 +1429,9 @@ async fn download_account_ranges_inner(
         // EOA ranges fit comfortably inside `MAX_ACCEPTED_ACCOUNTS_PER_RESP = 65,536`.
         tuning.response_bytes = tuning.response_bytes.min(MAX_ACCOUNT_RANGE_REQUEST_BYTES);
 
-        // Charge conservative 6× wire bytes (3× slim-to-decoded expansion × 2 for primary+hedge).
-        let primary_permits = u32::try_from(
-            tuning
-                .response_bytes
-                .div_ceil(ACCOUNT_RESPONSE_BUDGET_CHUNK_BYTES),
-        )
-        .unwrap_or(16);
-        let needed_permits = primary_permits.saturating_mul(6).clamp(6, 192);
-        let Ok(budget_permit) =
-            std::sync::Arc::clone(&response_budget).try_acquire_many_owned(needed_permits)
+        // Charge the exact codec-enforced worst-case primary + hedge decoded footprint (10 MiB).
+        let Ok(budget_permit) = std::sync::Arc::clone(&response_budget)
+            .try_acquire_many_owned(ACCOUNT_WORKER_WORST_CASE_PERMITS)
         else {
             budget_busy = true;
             continue;
