@@ -1472,6 +1472,19 @@ fn start_block_executor_inner(
 /// * `ipc` - An IPC socket, already bound, to serve the public API on as well. It serves
 ///   `eth_subscribe` too, so the subscription feeds run even without a WebSocket server.
 ///
+/// Pre-bound RPC TCP/IPC listeners and their already-resolved socket addresses reserved up front
+/// before destructive datadir transitions so occupied ports, DNS/hostname re-resolution drift, or
+/// invalid IPC paths always abort startup before any database state is modified.
+pub struct PreboundRpcListeners {
+    pub http_addr: SocketAddr,
+    pub authrpc_addr: SocketAddr,
+    pub ws_addr: Option<SocketAddr>,
+    pub http: TcpListener,
+    pub authrpc: TcpListener,
+    pub ws: Option<TcpListener>,
+    pub ipc: Option<IpcListener>,
+}
+
 /// # Errors
 ///
 /// Returns [`RpcStartupError`] — naming the endpoint role, address, and the CLI flag to
@@ -1499,6 +1512,104 @@ pub async fn bind_api(
     log_query_limits: LogQueryLimits,
     authrpc_max_inflight_body_size: usize,
     ipc: Option<IpcListener>,
+) -> Result<BoundRpc, RpcStartupError> {
+    bind_api_inner(
+        cancel_token,
+        http_addr,
+        ws,
+        authrpc_addr,
+        storage,
+        blockchain,
+        jwt_secret,
+        shared_local_node,
+        syncer,
+        peer_handler,
+        client_version,
+        log_filter_handler,
+        gas_ceil,
+        rpc_gas_cap,
+        extra_data,
+        allowed_namespaces,
+        log_query_limits,
+        authrpc_max_inflight_body_size,
+        ipc,
+        None,
+    )
+    .await
+}
+
+/// Variant of [`bind_api`] that consumes already-bound [`PreboundRpcListeners`] reserved during
+/// startup preflight.
+#[allow(clippy::too_many_arguments)]
+pub async fn bind_api_with_listeners(
+    cancel_token: CancellationToken,
+    http_addr: SocketAddr,
+    ws: Option<WebSocketConfig>,
+    authrpc_addr: SocketAddr,
+    storage: Store,
+    blockchain: Arc<Blockchain>,
+    jwt_secret: Bytes,
+    shared_local_node: SharedLocalNode,
+    syncer: SyncManager,
+    peer_handler: PeerHandler,
+    client_version: ClientVersion,
+    log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
+    gas_ceil: u64,
+    rpc_gas_cap: u64,
+    extra_data: String,
+    allowed_namespaces: HashSet<RpcNamespace>,
+    log_query_limits: LogQueryLimits,
+    authrpc_max_inflight_body_size: usize,
+    prebound: PreboundRpcListeners,
+) -> Result<BoundRpc, RpcStartupError> {
+    let ipc = prebound.ipc;
+    bind_api_inner(
+        cancel_token,
+        http_addr,
+        ws,
+        authrpc_addr,
+        storage,
+        blockchain,
+        jwt_secret,
+        shared_local_node,
+        syncer,
+        peer_handler,
+        client_version,
+        log_filter_handler,
+        gas_ceil,
+        rpc_gas_cap,
+        extra_data,
+        allowed_namespaces,
+        log_query_limits,
+        authrpc_max_inflight_body_size,
+        ipc,
+        Some((prebound.http, prebound.authrpc, prebound.ws)),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn bind_api_inner(
+    cancel_token: CancellationToken,
+    http_addr: SocketAddr,
+    ws: Option<WebSocketConfig>,
+    authrpc_addr: SocketAddr,
+    storage: Store,
+    blockchain: Arc<Blockchain>,
+    jwt_secret: Bytes,
+    shared_local_node: SharedLocalNode,
+    syncer: SyncManager,
+    peer_handler: PeerHandler,
+    client_version: ClientVersion,
+    log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
+    gas_ceil: u64,
+    rpc_gas_cap: u64,
+    extra_data: String,
+    allowed_namespaces: HashSet<RpcNamespace>,
+    log_query_limits: LogQueryLimits,
+    authrpc_max_inflight_body_size: usize,
+    ipc: Option<IpcListener>,
+    prebound_tcp: Option<(TcpListener, TcpListener, Option<TcpListener>)>,
 ) -> Result<BoundRpc, RpcStartupError> {
     // Subscriptions are served on WebSocket and IPC connections alike. Without a
     // WebSocket server, IPC alone gets a manager of its own; the address it is filed
@@ -1617,16 +1728,22 @@ pub async fn bind_api(
         AUTHRPC_BODY_READ_TIMEOUT,
     );
 
-    // Bind everything up front. The first failure aborts with an actionable error naming
-    // the role, address, and flag; no listener is announced unless it actually bound.
-    let http_listener = bind_listener(RpcRole::Http, http_addr).await?;
+    // Bind everything up front (or reuse pre-bound listeners reserved before datadir transitions).
+    // The first failure aborts with an actionable error naming the role, address, and flag; no
+    // listener is announced unless it actually bound.
+    let (http_listener, authrpc_listener, prebound_ws) = match prebound_tcp {
+        Some((http_l, auth_l, ws_l)) => (http_l, auth_l, ws_l),
+        None => {
+            let http_l = bind_listener(RpcRole::Http, http_addr).await?;
+            let auth_l = bind_listener(RpcRole::AuthRpc, authrpc_addr).await?;
+            (http_l, auth_l, None)
+        }
+    };
     if merged {
         info!("HTTP-RPC + WebSocket server listening on {http_addr}");
     } else {
         info!("HTTP-RPC server listening on {http_addr}");
     }
-
-    let authrpc_listener = bind_listener(RpcRole::AuthRpc, authrpc_addr).await?;
     info!("Auth-RPC server listening on {authrpc_addr}");
 
     let ws_bound = match &ws {
@@ -1635,7 +1752,10 @@ pub async fn bind_api(
                 .route("/", axum::routing::any(ws_upgrade_handler))
                 .layer(cors)
                 .with_state(service_context.clone());
-            let ws_listener = bind_listener(RpcRole::Ws, ws_config.addr).await?;
+            let ws_listener = match prebound_ws {
+                Some(listener) => listener,
+                None => bind_listener(RpcRole::Ws, ws_config.addr).await?,
+            };
             info!("WebSocket server listening on {}", ws_config.addr);
             Some((ws_listener, ws_router))
         }

@@ -2964,11 +2964,7 @@ impl RocksDBBackend {
         Self::open_inner(path, block_cache_size, true)
     }
 
-    fn open_inner(
-        path: impl AsRef<Path>,
-        block_cache_size: usize,
-        force_statistics: bool,
-    ) -> Result<Self, StoreError> {
+    pub(crate) fn validate_block_cache_size(block_cache_size: usize) -> Result<(), StoreError> {
         if block_cache_size == 0 {
             return Err(StoreError::Custom(
                 "RocksDB block_cache_size must be greater than 0".to_string(),
@@ -2979,6 +2975,15 @@ impl RocksDBBackend {
                 "RocksDB block_cache_size ({block_cache_size}) exceeds maximum supported size ({MAX_VALID_ROCKSDB_BLOCK_CACHE_SIZE})"
             )));
         }
+        Ok(())
+    }
+
+    fn open_inner(
+        path: impl AsRef<Path>,
+        block_cache_size: usize,
+        force_statistics: bool,
+    ) -> Result<Self, StoreError> {
+        Self::validate_block_cache_size(block_cache_size)?;
         let memory_limit = detected_memory_limit_bytes();
         let cold_cache_bytes = cold_block_cache_bytes(block_cache_size, memory_limit);
         // Rocksdb optimizations options

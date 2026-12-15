@@ -219,7 +219,7 @@ pub async fn init_l2(
 ) -> eyre::Result<()> {
     raise_fd_limit()?;
     let datadir = opts.node_opts.datadir.clone();
-    if opts.node_opts.storage_backend == crate::cli::StorageBackendArg::Ethrexdb
+    if opts.node_opts.storage_backend == Some(crate::cli::StorageBackendArg::Ethrexdb)
         || std::env::var("ETHREX_STORAGE_BACKEND")
             .ok()
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("ethrexdb"))
@@ -553,7 +553,7 @@ pub async fn init_native_rollup_l2(
 
     raise_fd_limit()?;
     let datadir = opts.node_opts.datadir.clone();
-    if opts.node_opts.storage_backend == crate::cli::StorageBackendArg::Ethrexdb
+    if opts.node_opts.storage_backend == Some(crate::cli::StorageBackendArg::Ethrexdb)
         || std::env::var("ETHREX_STORAGE_BACKEND")
             .ok()
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("ethrexdb"))
