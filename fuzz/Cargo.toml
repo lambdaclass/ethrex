@@ -34,6 +34,7 @@ secp256k1 = { version = "0.30.0", default-features = false, features = ["global-
 serde_json = { version = "1.0.117", features = ["raw_value"] }
 tokio = { version = "1.41.1", features = ["rt", "rt-multi-thread", "macros"] }
 hex = "0.4.3"
+tokio-util = "0.7.15"
 
 [lints.clippy]
 unwrap_used = "deny"

@@ -4,7 +4,9 @@
 //! Every `map_<namespace>_requests*` function in `crates/networking/rpc/rpc.rs` (public or
 //! not) is either a `match` on the method name with one string-literal arm per method and an
 //! `unknown_*` fallback, or a wrapper that only forwards to another `map_*` function. Each
-//! literal becomes an entry of `RPC_METHODS` (in `OUT_DIR/rpc_methods.rs`). Anything else
+//! literal becomes an entry of `RPC_METHODS` (in `OUT_DIR/rpc_methods.rs`), and so does
+//! each literal arm of any other function's `match req.method.as_str()` (the ports' fast
+//! paths), so a method served only there is in the table too. Anything else
 //! fails the build: an arm in another shape, a router whose `match` this reader does not
 //! find, or one that yields no method. A router that changes shape must not quietly drop
 //! methods (or a whole namespace) from the fuzz coverage.
@@ -20,10 +22,10 @@ fn main() {
     let mut routers = 0;
     let mut lines = source.lines();
     while let Some(line) = lines.next() {
-        let Some(name) = router_name(line) else {
+        let Some((name, required)) = router_name(line) else {
             continue;
         };
-        routers += 1;
+        routers += usize::from(required);
         let before = methods.len();
         let mut arm_indent = None;
         let mut in_match = false;
@@ -43,7 +45,9 @@ fn main() {
             if indent != arm_indent || trimmed.starts_with("//") {
                 continue;
             }
-            if !trimmed.contains("=>") {
+            // The first line of a pattern that goes on below (`"a"` then `| "b" => ...`).
+            let continues = !trimmed.contains("=>") && trimmed.starts_with('"');
+            if !trimmed.contains("=>") && !continues {
                 // The closing line of a multi-line arm body (`}`, `))`, `.await,`).
                 assert!(
                     trimmed.starts_with(['}', ')', ']', '.']),
@@ -58,8 +62,10 @@ fn main() {
                 .unwrap_or_default()
                 .trim()
                 .trim_start_matches('|')
+                .trim_end_matches('|')
                 .trim();
-            if pattern.starts_with("unknown_") {
+            // The fallback: `unknown_*` in a namespace router, `_` in a port's fast path.
+            if pattern.starts_with("unknown_") || pattern == "_" {
                 continue;
             }
             let literals: Vec<&str> = pattern
@@ -81,7 +87,7 @@ fn main() {
         }
         let found = methods.len() - before;
         assert!(
-            if in_match { found > 0 } else { forwards },
+            !required || if in_match { found > 0 } else { forwards },
             "{ROUTER}: `{name}` is neither a `match req.method.as_str()` with string-literal \
              arms (found {found} methods) nor a wrapper forwarding to another `map_*` \
              function. Teach fuzz/build.rs the new shape."
@@ -108,14 +114,28 @@ fn main() {
     fs::write(&dest, out).unwrap_or_else(|err| panic!("{}: {err}", dest.display()));
 }
 
-/// `Some(name)` when `line` opens one of the router's per-namespace dispatch functions.
-fn router_name(line: &str) -> Option<&str> {
-    let rest = line.strip_prefix("pub ").unwrap_or(line);
+/// `Some((name, required))` when `line` opens a function whose `match req.method.as_str()`
+/// arms, if it has one, dispatch methods. `required` for the per-namespace routers, which
+/// must match or forward; the other functions are the ports' fast paths (a method served
+/// only there is still in the table) and the dispatch of their namespaces. The WebSocket
+/// subscription methods are not served over HTTP or Auth-RPC, so the WebSocket
+/// functions are left out.
+fn router_name(line: &str) -> Option<(&str, bool)> {
+    let rest = ["pub ", "pub(crate) ", "pub(super) "]
+        .iter()
+        .find_map(|visibility| line.strip_prefix(visibility))
+        .unwrap_or(line);
     let rest = rest.strip_prefix("async ").unwrap_or(rest);
     let rest = rest.strip_prefix("fn ")?;
     let name = rest.split(['(', '<']).next()?;
     // The per-port routers dispatch on the namespace, not the method name.
     let port_router =
         name.starts_with("map_http_requests") || name.starts_with("map_authrpc_requests");
-    (name.starts_with("map_") && name.contains("_requests") && !port_router).then_some(name)
+    if name.contains("ws") {
+        return None;
+    }
+    Some((
+        name,
+        name.starts_with("map_") && name.contains("_requests") && !port_router,
+    ))
 }

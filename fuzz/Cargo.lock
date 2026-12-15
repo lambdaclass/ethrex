@@ -1167,6 +1167,7 @@ dependencies = [
  "secp256k1",
  "serde_json",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

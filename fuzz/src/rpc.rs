@@ -18,17 +18,18 @@ use ethrex_rlp::encode::RLPEncode as _;
 use ethrex_rpc::{
     RpcApiContext, RpcRequestWrapper,
     test_utils::{
-        call_authrpc_body, call_http, context_without_p2p, default_context_with_storage,
-        setup_store, with_fresh_caches,
+        call_authrpc_body, call_http, context_without_p2p, dummy_peer_handler,
+        dummy_sync_manager_with, setup_store, with_fresh_caches,
     },
     types::transaction::SendRawTransactionRequest,
 };
 use secp256k1::SecretKey;
 use serde_json::Value;
 use std::sync::{
-    Mutex,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+use tokio_util::sync::CancellationToken;
 
 include!(concat!(env!("OUT_DIR"), "/rpc_methods.rs"));
 
@@ -113,6 +114,8 @@ pub struct RpcHarness {
     chain: Vec<Block>,
     /// The state the current input runs on.
     context: Mutex<RpcApiContext>,
+    /// Stops the tasks of `context`'s sync manager.
+    cancel: Mutex<CancellationToken>,
     /// Whether an earlier input may have changed `context`.
     dirty: AtomicBool,
     /// The funded account that sent the chain's transactions; also the sender the mempool
@@ -238,12 +241,13 @@ impl RpcHarness {
         )
         .expect("valid test key");
         let funded = address_of(&funded_key);
-        let (chain, context, chain_id, next_block) =
+        let (chain, context, chain_id, next_block, cancel) =
             runtime.block_on(Self::build_chain(&funded_key));
         Self {
             runtime,
             chain,
             context: Mutex::new(context),
+            cancel: Mutex::new(cancel),
             dirty: AtomicBool::new(false),
             funded,
             funded_key,
@@ -254,7 +258,9 @@ impl RpcHarness {
 
     /// Builds and executes the harness chain on a fresh store, and the block on top of it
     /// that the store does not have.
-    async fn build_chain(funded_key: &SecretKey) -> (Vec<Block>, RpcApiContext, u64, Block) {
+    async fn build_chain(
+        funded_key: &SecretKey,
+    ) -> (Vec<Block>, RpcApiContext, u64, Block, CancellationToken) {
         let store = setup_store().await;
         let chain_id = store.get_chain_config().chain_id;
         let blockchain = Blockchain::for_test_harness(store.clone());
@@ -330,8 +336,9 @@ impl RpcHarness {
                 "harness block {number} carries its transactions"
             );
             if number > HARNESS_CHAIN_LEN {
-                let context = Self::context_over(&chain, None).await;
-                return (chain, context, chain_id, block);
+                let cancel = CancellationToken::new();
+                let context = Self::context_over(&chain, None, cancel.clone()).await;
+                return (chain, context, chain_id, block, cancel);
             }
             blockchain
                 .add_block(block.clone())
@@ -355,10 +362,16 @@ impl RpcHarness {
     /// over it. The context is detached: its block executor thread ends once the last clone
     /// of the context (in a task still running, say) is gone.
     ///
-    /// The sync manager and peer handler (no peers; the Engine API refuses to work without
-    /// them) are `previous`'s when given: they are actors that run as long as the runtime
-    /// does, so new ones on every reset would pile up until the fuzzer runs out of memory.
-    async fn context_over(chain: &[Block], previous: Option<&RpcApiContext>) -> RpcApiContext {
+    /// The Engine API refuses to work without a sync manager and a peer handler, so the
+    /// context has both, with no peers. The peer handler is `previous`'s when given: it
+    /// is actors that run as long as the runtime does, so a new one on every reset would
+    /// pile up until the fuzzer runs out of memory. The sync manager is new, as an Engine
+    /// request may have started a sync cycle on the old one; its tasks stop with `cancel`.
+    async fn context_over(
+        chain: &[Block],
+        previous: Option<&RpcApiContext>,
+        cancel: CancellationToken,
+    ) -> RpcApiContext {
         let store = setup_store().await;
         let blockchain = Blockchain::for_test_harness(store.clone());
         for block in chain {
@@ -370,17 +383,23 @@ impl RpcHarness {
                 .await
                 .expect("harness block becomes the head");
         }
-        let mut context = match previous {
-            None => default_context_with_storage(store).await.into_detached(),
-            Some(previous) => {
-                let mut context = context_without_p2p(store).into_detached();
-                context.syncer = previous.syncer.clone();
-                context.peer_handler = previous.peer_handler.clone();
-                context
-            }
+        let peer_handler = match previous.and_then(|previous| previous.peer_handler.clone()) {
+            Some(peer_handler) => peer_handler,
+            None => dummy_peer_handler(store.clone()).await,
         };
+        let mut context = context_without_p2p(store).into_detached();
+        context.syncer = Some(Arc::new(
+            dummy_sync_manager_with(peer_handler.clone(), cancel).await,
+        ));
+        context.peer_handler = Some(peer_handler);
         context.rpc_gas_cap = FUZZ_RPC_GAS_CAP;
         context
+    }
+
+    fn lock_cancel(&self) -> std::sync::MutexGuard<'_, CancellationToken> {
+        self.cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, RpcApiContext> {
@@ -395,10 +414,15 @@ impl RpcHarness {
     pub fn context(&self) -> RpcApiContext {
         if self.dirty.swap(false, Ordering::SeqCst) {
             let previous = with_fresh_caches(&self.lock());
-            let fresh = self
-                .runtime
-                .block_on(Self::context_over(&self.chain, Some(&previous)));
+            let cancel = CancellationToken::new();
+            let fresh = self.runtime.block_on(Self::context_over(
+                &self.chain,
+                Some(&previous),
+                cancel.clone(),
+            ));
             *self.lock() = fresh;
+            // The old sync manager's tasks.
+            std::mem::replace(&mut *self.lock_cancel(), cancel).cancel();
         }
         with_fresh_caches(&self.lock())
     }
@@ -670,8 +694,9 @@ fn p2p_form(request: &SendRawTransactionRequest) -> Option<P2PTransaction> {
 /// its network form with the sidecar.
 ///
 /// - The decoder the RPC method uses (`SendRawTransactionRequest::decode_canonical`) must
-///   accept only the canonical encoding of what it returns (a blob transaction without its
-///   sidecar is let through on purpose, and rejected by admission).
+///   accept only the canonical encoding of what it returns (for a blob transaction without
+///   its sidecar, which it lets through on purpose and admission rejects, the canonical
+///   encoding of the bare transaction).
 /// - With an even `mode`, the bytes go to `eth_sendRawTransaction` through the node's
 ///   router, signature recovery and mempool admission included.
 /// - With an odd `mode`, the decoded transaction goes straight to the mempool's admission
@@ -689,21 +714,31 @@ pub fn raw_transaction(harness: &RpcHarness, data: &[u8]) -> Option<RawTxOutcome
         rpc_response = Some(response);
     }
     let request = SendRawTransactionRequest::decode_canonical(bytes).ok()?;
-    let p2p = p2p_form(&request);
-    let blobless = matches!(
-        &request,
-        SendRawTransactionRequest::EIP4844(wrapped)
-            if wrapped.wrapper_version.is_none() && wrapped.blobs_bundle.blobs.is_empty()
-    );
-    if let Some(p2p) = &p2p
-        && !blobless
-    {
-        assert_eq!(
-            p2p.encode_canonical_to_vec(),
-            bytes,
-            "eth_sendRawTransaction accepted a non-canonical encoding of {request:?}"
-        );
+    // The canonical encodings of what was decoded: its network form, and for a blob
+    // transaction without a sidecar also the bare transaction, which the decoder takes
+    // too. A privileged L2 transaction has no network form: its envelope is the type
+    // byte and the transaction.
+    let mut canonical = Vec::new();
+    match &request {
+        SendRawTransactionRequest::PrivilegedL2(tx) => {
+            let mut envelope = vec![*bytes.first()?];
+            tx.encode(&mut envelope);
+            canonical.push(envelope);
+        }
+        _ => canonical.extend(p2p_form(&request).map(|p2p| p2p.encode_canonical_to_vec())),
     }
+    if let SendRawTransactionRequest::EIP4844(wrapped) = &request
+        && wrapped.wrapper_version.is_none()
+        && wrapped.blobs_bundle.blobs.is_empty()
+    {
+        let mut bare = vec![*bytes.first()?];
+        wrapped.tx.encode(&mut bare);
+        canonical.push(bare);
+    }
+    assert!(
+        canonical.iter().any(|encoding| encoding == bytes),
+        "eth_sendRawTransaction accepted a non-canonical encoding of {request:?}"
+    );
     let transaction = request.to_transaction();
     let mut admission = match &rpc_response {
         Some(response) => match response.get("result") {

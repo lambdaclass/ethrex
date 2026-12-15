@@ -552,11 +552,21 @@ fn context_with(
 /// This should only be used in tests as it won't be able to connect to the p2p network
 pub async fn dummy_sync_manager() -> SyncManager {
     let store = Store::new("", EngineType::InMemory).expect("Failed to start Store Engine");
+    dummy_sync_manager_with(dummy_peer_handler(store).await, CancellationToken::new()).await
+}
+
+/// [`dummy_sync_manager`] over `peer_handler`, its tasks stopped by `cancel_token`: a
+/// caller that builds many can share one peer handler and cancel each manager it drops.
+pub async fn dummy_sync_manager_with(
+    peer_handler: PeerHandler,
+    cancel_token: CancellationToken,
+) -> SyncManager {
+    let store = Store::new("", EngineType::InMemory).expect("Failed to start Store Engine");
     let blockchain = Arc::new(Blockchain::for_test_harness(store.clone()));
     SyncManager::new(
-        dummy_peer_handler(store).await,
+        peer_handler,
         &SyncMode::Full,
-        CancellationToken::new(),
+        cancel_token,
         blockchain,
         Store::new("temp.db", ethrex_storage::EngineType::InMemory)
             .expect("Failed to start Storage Engine"),

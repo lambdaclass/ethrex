@@ -122,6 +122,8 @@ covers = [
     "crates/networking/p2p/types.rs",
     "crates/networking/rpc/**",
     "cmd/ethrex/networks/mainnet/bootnodes.json",
+    "fixtures/genesis/l1.json",
+    "fixtures/keys/private_keys_l1.txt",
 ]
 harness = [
     "fuzz/**",

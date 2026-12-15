@@ -40,6 +40,9 @@ on:
       - "crates/networking/rpc/**"
       # The ENR seeds and their coverage test follow the mainnet bootnode records.
       - "cmd/ethrex/networks/mainnet/bootnodes.json"
+      # The RPC harness chain: its genesis and the key that sends its transactions.
+      - "fixtures/genesis/l1.json"
+      - "fixtures/keys/private_keys_l1.txt"
       - "fuzz/**"
       - ".github/workflows/pr-daily_fuzz.yaml"
   schedule:
