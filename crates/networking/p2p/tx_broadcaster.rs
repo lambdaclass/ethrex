@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, HashSet, hash_map::Entry},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -13,7 +13,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, send_interval},
+    tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, Response, send_interval},
 };
 use tracing::{debug, error, trace};
 
@@ -60,7 +60,39 @@ pub trait TxBroadcasterProtocol: Send + Sync {
         peer_id: H256,
         connection_id: u64,
     ) -> Result<(), ActorError>;
+    fn mark_known_txs(
+        &self,
+        tx_hashes: Vec<H256>,
+        peer_id: H256,
+        connection_id: u64,
+    ) -> Result<(), ActorError>;
+    /// Marks the transactions `deliverer` delivered in its session `deliverer_connection_id`,
+    /// before the pool admits them, on the deliverer and on `announcers` (each with the delivered
+    /// transactions it announced). The delivery `delivery_id` holds these marks until
+    /// `finish_pending_delivery`.
+    fn mark_pending_delivery(
+        &self,
+        delivery_id: u64,
+        deliverer: H256,
+        deliverer_connection_id: u64,
+        delivered: Vec<H256>,
+        announcers: Vec<(H256, Vec<H256>)>,
+    ) -> Result<(), ActorError>;
+    /// Ends the delivery `delivery_id` once its admission is over, `unadmitted` being the
+    /// delivered transactions the pool does not hold. Sent for every delivery, whatever the pool
+    /// kept, so that the broadcaster lets go of it.
+    fn finish_pending_delivery(
+        &self,
+        delivery_id: u64,
+        unadmitted: Vec<H256>,
+    ) -> Result<(), ActorError>;
     fn forget_txs(&self, tx_hashes: Vec<H256>, peer_id: H256) -> Result<(), ActorError>;
+    /// Whether `peer_id` is marked as knowing `tx_hash`, which keeps the broadcaster from
+    /// sending the transaction to it.
+    fn knows_tx(&self, peer_id: H256, tx_hash: H256) -> Response<bool>;
+    /// How many deliveries still hold marks, between `mark_pending_delivery` and
+    /// `finish_pending_delivery`.
+    fn pending_delivery_count(&self) -> Response<usize>;
     fn forget_txs_for_connection(
         &self,
         tx_hashes: Vec<H256>,
@@ -143,6 +175,23 @@ impl Default for BroadcastRecord {
     }
 }
 
+/// The mark of `peer` on `tx`, set for a delivery in the peer's session `connection_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DeliveryMark {
+    tx: H256,
+    peer: H256,
+    connection_id: u64,
+}
+
+/// The pending deliveries holding a [`DeliveryMark`].
+#[derive(Debug, Clone, Copy)]
+struct DeliveryMarkHolders {
+    count: u32,
+    // Whether a holder that already finished saw the pool admit the transaction, which makes
+    // the mark stay.
+    admitted: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct TxBroadcaster {
     peer_table: PeerTable,
@@ -160,6 +209,11 @@ pub struct TxBroadcaster {
     // Indices freed by disconnected peers, reused before allocating new ones. Without this,
     // next_peer_idx (and therefore every PeerMask's width) grows unbounded with peer churn.
     free_indices: Vec<u32>,
+    // The marks each delivery being admitted holds, by delivery id (see
+    // `do_mark_pending_delivery`).
+    pending_deliveries: HashMap<u64, Vec<DeliveryMark>>,
+    // The holders of each mark that pending deliveries hold.
+    delivery_marks: HashMap<DeliveryMark, DeliveryMarkHolders>,
     tx_broadcasting_time_interval: u64,
 }
 
@@ -262,6 +316,8 @@ impl TxBroadcaster {
             peer_connection_ids: HashMap::new(),
             next_peer_idx: 0,
             free_indices: Vec::new(),
+            pending_deliveries: HashMap::new(),
+            delivery_marks: HashMap::new(),
             tx_broadcasting_time_interval,
         };
 
@@ -314,6 +370,63 @@ impl TxBroadcaster {
             connection_id = msg.connection_id
         );
         self.do_add_txs_for_connection(msg.tx_hashes, msg.peer_id, msg.connection_id);
+    }
+
+    #[send_handler]
+    async fn handle_mark_known_txs(
+        &mut self,
+        msg: tx_broadcaster_protocol::MarkKnownTxs,
+        _ctx: &Context<Self>,
+    ) {
+        self.do_mark_known_txs(msg.tx_hashes, msg.peer_id, msg.connection_id);
+    }
+
+    #[send_handler]
+    async fn handle_mark_pending_delivery(
+        &mut self,
+        msg: tx_broadcaster_protocol::MarkPendingDelivery,
+        _ctx: &Context<Self>,
+    ) {
+        self.do_mark_pending_delivery(
+            msg.delivery_id,
+            msg.deliverer,
+            msg.deliverer_connection_id,
+            msg.delivered,
+            msg.announcers,
+        );
+    }
+
+    #[send_handler]
+    async fn handle_finish_pending_delivery(
+        &mut self,
+        msg: tx_broadcaster_protocol::FinishPendingDelivery,
+        _ctx: &Context<Self>,
+    ) {
+        self.do_finish_pending_delivery(msg.delivery_id, msg.unadmitted);
+    }
+
+    #[request_handler]
+    async fn handle_pending_delivery_count(
+        &mut self,
+        _msg: tx_broadcaster_protocol::PendingDeliveryCount,
+        _ctx: &Context<Self>,
+    ) -> usize {
+        self.pending_deliveries.len()
+    }
+
+    #[request_handler]
+    async fn handle_knows_tx(
+        &mut self,
+        msg: tx_broadcaster_protocol::KnowsTx,
+        _ctx: &Context<Self>,
+    ) -> bool {
+        self.peer_indexer
+            .get(&msg.peer_id)
+            .is_some_and(|&peer_idx| {
+                self.known_txs
+                    .get(&msg.tx_hash)
+                    .is_some_and(|record| record.peers.is_set(peer_idx))
+            })
     }
 
     #[send_handler]
@@ -469,9 +582,12 @@ impl TxBroadcaster {
         }
     }
 
-    fn do_add_txs_for_connection(&mut self, txs: Vec<H256>, peer_id: H256, connection_id: u64) {
+    // Track `connection_id` as the session of `peer_id` that marks land on, and say whether
+    // they land: a newer session replaces the registered one and clears its marks, an older one
+    // is stale and marks nothing.
+    fn adopt_session(&mut self, peer_id: H256, connection_id: u64) -> bool {
         match self.peer_connection_ids.get(&peer_id) {
-            Some(&current) if connection_id < current => return,
+            Some(&current) if connection_id < current => return false,
             Some(&current) if connection_id > current => {
                 self.clear_peer_bits(peer_id);
                 self.peer_connection_ids.insert(peer_id, connection_id);
@@ -481,7 +597,152 @@ impl TxBroadcaster {
             }
             Some(_) => {}
         }
-        self.do_add_txs(txs, peer_id);
+        true
+    }
+
+    fn do_add_txs_for_connection(&mut self, txs: Vec<H256>, peer_id: H256, connection_id: u64) {
+        if self.adopt_session(peer_id, connection_id) {
+            self.do_add_txs(txs, peer_id);
+        }
+    }
+
+    // Mark `peer_id` as knowing the transactions of `txs` it announced, so they are never sent
+    // back to it. Only those with a record or in the pool are marked; no record is created for
+    // any other hash. A transaction outside the pool is never broadcast, and recording it would
+    // let a peer fill `known_txs` with hashes it made up. Only the live session `connection_id`
+    // is marked. Unlike `do_add_txs`, a peer the broadcaster does not track (one that already
+    // disconnected) never gets an index, which no teardown would free, and records keep their
+    // prune time, so a transaction announced again and again does not keep its record alive.
+    fn do_mark_known_txs(&mut self, txs: Vec<H256>, peer_id: H256, connection_id: u64) {
+        if self.peer_connection_ids.get(&peer_id) != Some(&connection_id) {
+            return;
+        }
+        let known = self.recorded_or_pooled(txs);
+        if known.is_empty() {
+            return;
+        }
+        let peer_idx = self.peer_index(peer_id);
+        for tx in known {
+            self.known_txs.entry(tx).or_default().peers.set(peer_idx);
+        }
+    }
+
+    // The transactions of `txs` with a record or in the pool, the only ones a peer that did not
+    // deliver them is marked on (see `do_mark_known_txs`).
+    fn recorded_or_pooled(&self, txs: Vec<H256>) -> Vec<H256> {
+        let (mut known, unrecorded): (Vec<H256>, Vec<H256>) = txs
+            .into_iter()
+            .partition(|tx| self.known_txs.contains_key(tx));
+        if !unrecorded.is_empty() {
+            match self.blockchain.mempool.pooled_txs(&unrecorded) {
+                Ok(pooled) => known.extend(pooled),
+                Err(err) => {
+                    debug!(err = ?err, "Failed to read the pool for announced transactions")
+                }
+            }
+        }
+        known
+    }
+
+    // Mark the transactions a peer delivered before the pool admits any of them, so that no
+    // broadcast tick sends them back to a peer that knows them: the deliverer, as
+    // `do_add_txs_for_connection` marks it, and the peers that announced them, each with the
+    // delivered transactions it announced, as `do_mark_known_txs` marks them on their live
+    // session. The deliverer is never marked as an announcer, which could mark a newer session
+    // than the one that delivered.
+    //
+    // The delivery `delivery_id` holds each mark it sets, and each one another pending delivery
+    // set and still holds, until `do_finish_pending_delivery`. A mark that was set any other way
+    // (an announcement, a send, a delivery the pool admitted) is not held, and no delivery
+    // clears it.
+    fn do_mark_pending_delivery(
+        &mut self,
+        delivery_id: u64,
+        deliverer: H256,
+        deliverer_connection_id: u64,
+        delivered: Vec<H256>,
+        announcers: Vec<(H256, Vec<H256>)>,
+    ) {
+        let mut held = Vec::new();
+        if self.adopt_session(deliverer, deliverer_connection_id) && !delivered.is_empty() {
+            let now = Instant::now();
+            let peer_idx = self.peer_index(deliverer);
+            for tx in delivered {
+                let record = self.known_txs.entry(tx).or_default();
+                record.last_sent = now;
+                let mark = DeliveryMark {
+                    tx,
+                    peer: deliverer,
+                    connection_id: deliverer_connection_id,
+                };
+                if hold_delivery_mark(record, &mut self.delivery_marks, mark, peer_idx) {
+                    held.push(mark);
+                }
+            }
+        }
+        for (peer, txs) in announcers {
+            if peer == deliverer {
+                continue;
+            }
+            let Some(&live) = self.peer_connection_ids.get(&peer) else {
+                continue;
+            };
+            let txs = self.recorded_or_pooled(txs);
+            if txs.is_empty() {
+                continue;
+            }
+            let peer_idx = self.peer_index(peer);
+            for tx in txs {
+                let record = self.known_txs.entry(tx).or_default();
+                let mark = DeliveryMark {
+                    tx,
+                    peer,
+                    connection_id: live,
+                };
+                if hold_delivery_mark(record, &mut self.delivery_marks, mark, peer_idx) {
+                    held.push(mark);
+                }
+            }
+        }
+        if !held.is_empty() {
+            self.pending_deliveries.insert(delivery_id, held);
+        }
+    }
+
+    // End the delivery `delivery_id`, releasing the marks it holds. A mark is cleared once its
+    // last holder releases it, and only if no holder saw the pool admit its transaction and the
+    // session it was set in is still the peer's live one: a reconnect's marks are its own.
+    // Records left with no peer are dropped, so `known_txs` keeps only what the pool admitted.
+    fn do_finish_pending_delivery(&mut self, delivery_id: u64, unadmitted: Vec<H256>) {
+        let Some(held) = self.pending_deliveries.remove(&delivery_id) else {
+            return;
+        };
+        let unadmitted: HashSet<H256> = unadmitted.into_iter().collect();
+        for mark in held {
+            let Entry::Occupied(mut holders) = self.delivery_marks.entry(mark) else {
+                continue;
+            };
+            let remaining = holders.get_mut();
+            remaining.admitted |= !unadmitted.contains(&mark.tx);
+            remaining.count = remaining.count.saturating_sub(1);
+            if remaining.count > 0 {
+                continue;
+            }
+            if holders.remove().admitted
+                || self.peer_connection_ids.get(&mark.peer) != Some(&mark.connection_id)
+            {
+                continue;
+            }
+            let Some(&peer_idx) = self.peer_indexer.get(&mark.peer) else {
+                continue;
+            };
+            if let Entry::Occupied(mut record) = self.known_txs.entry(mark.tx) {
+                record.get_mut().peers.clear(peer_idx);
+                if record.get().peers.is_empty() {
+                    record.remove();
+                }
+            }
+        }
     }
 
     // Undo `do_add_txs` for transactions a peer sent that the mempool did not keep: clear the
@@ -544,6 +805,25 @@ impl TxBroadcaster {
             }
         }
         (txs_to_send, hashes_to_mark, overflow_announce_txs)
+    }
+
+    /// The transactions of `txs` to announce by hash to the peer at `peer_idx`: the
+    /// non-privileged ones it is not known to have.
+    fn views_to_announce<'a>(
+        &self,
+        txs: &[&BroadcastTxEntry<'a>],
+        peer_idx: u32,
+    ) -> Vec<BroadcastTxView<'a>> {
+        txs.iter()
+            .filter(|entry| {
+                !entry.is_privileged
+                    && !self
+                        .known_txs
+                        .get(&entry.view.hash)
+                        .is_some_and(|record| record.peers.is_set(peer_idx))
+            })
+            .map(|entry| entry.view)
+            .collect()
     }
 
     async fn do_broadcast_txs(&mut self) -> Result<(), TxBroadcasterError> {
@@ -693,17 +973,7 @@ impl TxBroadcaster {
             self.do_register_peer(peer_id, cid);
         }
         let peer_idx = self.peer_index(peer_id);
-        let views_to_send: Vec<BroadcastTxView<'_>> = txs
-            .iter()
-            .filter(|entry| {
-                !entry.is_privileged
-                    && !self
-                        .known_txs
-                        .get(&entry.view.hash)
-                        .is_some_and(|record| record.peers.is_set(peer_idx))
-            })
-            .map(|entry| entry.view)
-            .collect();
+        let views_to_send = self.views_to_announce(txs, peer_idx);
         if views_to_send.is_empty() {
             return Ok(());
         }
@@ -723,6 +993,32 @@ impl TxBroadcaster {
         }
         Ok(())
     }
+}
+
+/// Sets `mark` on `record` (`peer_idx` being the index of the marked peer) for a pending
+/// delivery, and says whether the delivery holds it: when the mark was not set yet, or when other
+/// pending deliveries hold it. A mark set some other way stays as it is.
+fn hold_delivery_mark(
+    record: &mut BroadcastRecord,
+    delivery_marks: &mut HashMap<DeliveryMark, DeliveryMarkHolders>,
+    mark: DeliveryMark,
+    peer_idx: u32,
+) -> bool {
+    if let Some(holders) = delivery_marks.get_mut(&mark) {
+        holders.count = holders.count.saturating_add(1);
+    } else if record.peers.is_set(peer_idx) {
+        return false;
+    } else {
+        delivery_marks.insert(
+            mark,
+            DeliveryMarkHolders {
+                count: 1,
+                admitted: false,
+            },
+        );
+    }
+    record.peers.set(peer_idx);
+    true
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -751,6 +1047,8 @@ mod tests {
             peer_connection_ids: HashMap::new(),
             next_peer_idx: 0,
             free_indices: Vec::new(),
+            pending_deliveries: HashMap::new(),
+            delivery_marks: HashMap::new(),
             tx_broadcasting_time_interval: BROADCAST_INTERVAL_MS,
         }
     }
@@ -1053,5 +1351,389 @@ mod tests {
             6,
             "remaining 6 ordinary txs must overflow to hash announcements instead of dropping"
         );
+    }
+
+    fn entry(tx: &Transaction) -> BroadcastTxEntry<'_> {
+        BroadcastTxEntry {
+            view: BroadcastTxView::from_tx(tx),
+            estimated_bytes: estimated_tx_bytes(tx),
+            is_privileged: false,
+        }
+    }
+
+    /// Puts a transaction with `nonce` in the broadcaster's pool, skipping validation, and
+    /// returns it.
+    fn pool_tx(broadcaster: &TxBroadcaster, nonce: u64) -> Transaction {
+        use ethrex_common::types::EIP1559Transaction;
+        use ethrex_crypto::NativeCrypto;
+
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            nonce,
+            ..Default::default()
+        });
+        let sender = ethrex_common::Address::from_low_u64_be(0x5e);
+        broadcaster
+            .blockchain
+            .mempool
+            .add_transaction(
+                tx.hash(&NativeCrypto),
+                sender,
+                MempoolTransaction::new(tx.clone(), sender),
+                None,
+                None,
+            )
+            .expect("pooled");
+        tx
+    }
+
+    /// A transaction a peer announced is sent neither in full nor by hash to that peer, and is
+    /// still sent to a peer that did not announce it.
+    #[tokio::test]
+    async fn a_peer_that_announced_a_transaction_is_not_sent_it_back() {
+        let mut broadcaster = broadcaster();
+        let (announcer, other) = (H256::from_low_u64_be(1), H256::from_low_u64_be(2));
+        broadcaster.do_register_peer(announcer, 1);
+        broadcaster.do_register_peer(other, 2);
+        let tx = pool_tx(&broadcaster, 0);
+        let entry = entry(&tx);
+        let hash = entry.view.hash;
+
+        broadcaster.do_mark_known_txs(vec![hash], announcer, 1);
+
+        let announcer_idx = broadcaster.peer_index(announcer);
+        let (full, _, overflow) =
+            broadcaster.partition_full_body_for_peer(&[&entry], announcer_idx);
+        assert!(full.is_empty() && overflow.is_empty(), "no Transactions");
+        assert!(
+            broadcaster
+                .views_to_announce(&[&entry], announcer_idx)
+                .is_empty(),
+            "no NewPooledTransactionHashes"
+        );
+
+        let other_idx = broadcaster.peer_index(other);
+        let (full, full_hashes, _) = broadcaster.partition_full_body_for_peer(&[&entry], other_idx);
+        assert_eq!((full.len(), full_hashes), (1, vec![hash]));
+        let announced: Vec<H256> = broadcaster
+            .views_to_announce(&[&entry], other_idx)
+            .iter()
+            .map(|view| view.hash)
+            .collect();
+        assert_eq!(announced, vec![hash]);
+    }
+
+    /// A peer announcing 4,095 hashes of transactions we do not hold, plus one we do, adds a
+    /// record only for the one we hold. A transaction with a record but not in the pool yet (one
+    /// a peer delivered that is still being admitted) is marked as well.
+    #[tokio::test]
+    async fn marks_add_no_record_for_a_transaction_outside_the_pool() {
+        let mut broadcaster = broadcaster();
+        let (announcer, sender) = (H256::from_low_u64_be(1), H256::from_low_u64_be(2));
+        broadcaster.do_register_peer(announcer, 1);
+        let pooled = pool_tx(&broadcaster, 0).hash(&ethrex_crypto::NativeCrypto);
+        let being_admitted = H256::from_low_u64_be(0xadd);
+        broadcaster.do_add_txs(vec![being_admitted], sender);
+
+        let mut announced: Vec<H256> = (0..4095u64)
+            .map(|n| H256::from_low_u64_be(0x1_0000 + n))
+            .collect();
+        announced.push(pooled);
+        announced.push(being_admitted);
+        broadcaster.do_mark_known_txs(announced, announcer, 1);
+
+        let mut recorded: Vec<H256> = broadcaster.known_txs.keys().copied().collect();
+        recorded.sort();
+        let mut expected = vec![pooled, being_admitted];
+        expected.sort();
+        assert_eq!(recorded, expected);
+        let announcer_idx = broadcaster.peer_index(announcer);
+        assert!(broadcaster.known_txs[&pooled].peers.is_set(announcer_idx));
+        assert!(
+            broadcaster.known_txs[&being_admitted]
+                .peers
+                .is_set(announcer_idx)
+        );
+
+        // Nothing we hold: no record, and the peer gets no index either.
+        let stranger = H256::from_low_u64_be(3);
+        broadcaster.do_register_peer(stranger, 7);
+        broadcaster.do_mark_known_txs(vec![H256::from_low_u64_be(0xfade)], stranger, 7);
+        assert_eq!(broadcaster.known_txs.len(), 2);
+        assert!(!broadcaster.peer_indexer.contains_key(&stranger));
+    }
+
+    /// Marks land only on a peer's live session. A peer the broadcaster does not track gets no
+    /// index (which no teardown would free), a closed session marks nothing, and a teardown clears
+    /// the marks of the session it ends.
+    #[tokio::test]
+    async fn marks_need_the_peers_live_session() {
+        let mut broadcaster = broadcaster();
+        let peer = H256::from_low_u64_be(0x33);
+        let [tx_a, tx_b, tx_c] =
+            [0, 1, 2].map(|nonce| pool_tx(&broadcaster, nonce).hash(&ethrex_crypto::NativeCrypto));
+
+        broadcaster.do_mark_known_txs(vec![tx_a], peer, 1);
+        assert!(broadcaster.known_txs.is_empty());
+        assert!(!broadcaster.peer_indexer.contains_key(&peer));
+        assert!(!broadcaster.peer_connection_ids.contains_key(&peer));
+
+        broadcaster.do_register_peer(peer, 2);
+        broadcaster.do_mark_known_txs(vec![tx_a], peer, 1);
+        assert!(broadcaster.known_txs.is_empty(), "an older session");
+        broadcaster.do_mark_known_txs(vec![tx_a], peer, 2);
+        broadcaster.do_mark_known_txs(vec![tx_b], peer, 2);
+        let peer_idx = broadcaster.peer_index(peer);
+        assert!(broadcaster.known_txs[&tx_a].peers.is_set(peer_idx));
+        assert!(broadcaster.known_txs[&tx_b].peers.is_set(peer_idx));
+
+        broadcaster.do_remove_peer_for_connection(peer, 2);
+        assert!(broadcaster.known_txs.values().all(|r| r.peers.is_empty()));
+        broadcaster.do_mark_known_txs(vec![tx_c], peer, 2);
+        assert!(
+            !broadcaster.known_txs.contains_key(&tx_c),
+            "a closed session"
+        );
+        assert!(!broadcaster.peer_indexer.contains_key(&peer));
+        assert!(!broadcaster.peer_connection_ids.contains_key(&peer));
+
+        // A reconnect marks again under its own session only.
+        broadcaster.do_register_peer(peer, 3);
+        broadcaster.do_mark_known_txs(vec![tx_c], peer, 2);
+        assert!(!broadcaster.known_txs.contains_key(&tx_c));
+        broadcaster.do_mark_known_txs(vec![tx_c], peer, 3);
+        let peer_idx = broadcaster.peer_index(peer);
+        assert!(broadcaster.known_txs[&tx_c].peers.is_set(peer_idx));
+        assert!(!broadcaster.known_txs[&tx_a].peers.is_set(peer_idx));
+    }
+
+    /// Marking a transaction the broadcaster already has a record of keeps the record's prune
+    /// time, so a peer announcing it again and again does not keep the record alive.
+    #[tokio::test]
+    async fn marks_keep_the_records_prune_time() {
+        let mut broadcaster = broadcaster();
+        let (sender, announcer) = (H256::from_low_u64_be(1), H256::from_low_u64_be(2));
+        let tx = H256::from_low_u64_be(0x99);
+        broadcaster.do_add_txs(vec![tx], sender);
+        let earlier = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("an instant a minute ago");
+        broadcaster
+            .known_txs
+            .get_mut(&tx)
+            .expect("record")
+            .last_sent = earlier;
+
+        broadcaster.do_register_peer(announcer, 1);
+        broadcaster.do_mark_known_txs(vec![tx], announcer, 1);
+
+        let announcer_idx = broadcaster.peer_index(announcer);
+        assert!(broadcaster.known_txs[&tx].peers.is_set(announcer_idx));
+        assert_eq!(broadcaster.known_txs[&tx].last_sent, earlier);
+    }
+
+    /// Whether `peer` is marked on `tx`.
+    fn marked(broadcaster: &TxBroadcaster, peer: H256, tx: H256) -> bool {
+        broadcaster
+            .peer_indexer
+            .get(&peer)
+            .is_some_and(|&peer_idx| {
+                broadcaster
+                    .known_txs
+                    .get(&tx)
+                    .is_some_and(|record| record.peers.is_set(peer_idx))
+            })
+    }
+
+    /// Whether the broadcaster holds nothing for deliveries.
+    fn holds_no_delivery(broadcaster: &TxBroadcaster) -> bool {
+        broadcaster.pending_deliveries.is_empty() && broadcaster.delivery_marks.is_empty()
+    }
+
+    /// A delivery that ends after its deliverer and the transaction's announcer reconnected
+    /// leaves the marks of their new sessions alone.
+    #[tokio::test]
+    async fn a_delivery_ending_after_a_reconnect_keeps_the_new_sessions_marks() {
+        let mut broadcaster = broadcaster();
+        let (deliverer, announcer) = (H256::from_low_u64_be(1), H256::from_low_u64_be(2));
+        let tx = H256::from_low_u64_be(0x99);
+        broadcaster.do_register_peer(deliverer, 1);
+        broadcaster.do_register_peer(announcer, 2);
+        broadcaster.do_mark_pending_delivery(
+            1,
+            deliverer,
+            1,
+            vec![tx],
+            vec![(announcer, vec![tx])],
+        );
+        assert!(marked(&broadcaster, deliverer, tx) && marked(&broadcaster, announcer, tx));
+
+        // Both reconnect. The deliverer delivers `tx` again and the announcer announces it.
+        broadcaster.do_remove_peer_for_connection(deliverer, 1);
+        broadcaster.do_remove_peer_for_connection(announcer, 2);
+        broadcaster.do_register_peer(deliverer, 3);
+        broadcaster.do_register_peer(announcer, 4);
+        broadcaster.do_mark_pending_delivery(2, deliverer, 3, vec![tx], Vec::new());
+        broadcaster.do_mark_known_txs(vec![tx], announcer, 4);
+
+        broadcaster.do_finish_pending_delivery(1, vec![tx]);
+        assert!(
+            marked(&broadcaster, deliverer, tx),
+            "the deliverer's new session"
+        );
+        assert!(
+            marked(&broadcaster, announcer, tx),
+            "the announcer's new session"
+        );
+
+        // The new delivery clears what it set when the pool turns the transaction away.
+        broadcaster.do_finish_pending_delivery(2, vec![tx]);
+        assert!(!marked(&broadcaster, deliverer, tx));
+        assert!(marked(&broadcaster, announcer, tx));
+        assert!(holds_no_delivery(&broadcaster));
+    }
+
+    /// Two deliveries of a transaction from the same session, both announced by another peer:
+    /// the first to end while the transaction is not in the pool keeps the marks the second
+    /// still holds, and the second clears them and drops the record.
+    #[tokio::test]
+    async fn a_delivery_end_keeps_the_marks_another_pending_delivery_holds() {
+        let mut broadcaster = broadcaster();
+        let (deliverer, announcer) = (H256::from_low_u64_be(1), H256::from_low_u64_be(2));
+        let tx = H256::from_low_u64_be(0x99);
+        broadcaster.do_register_peer(deliverer, 1);
+        broadcaster.do_register_peer(announcer, 2);
+        for delivery_id in [1, 2] {
+            broadcaster.do_mark_pending_delivery(
+                delivery_id,
+                deliverer,
+                1,
+                vec![tx],
+                vec![(announcer, vec![tx])],
+            );
+        }
+
+        broadcaster.do_finish_pending_delivery(1, vec![tx]);
+        assert!(marked(&broadcaster, deliverer, tx));
+        assert!(marked(&broadcaster, announcer, tx));
+
+        broadcaster.do_finish_pending_delivery(2, vec![tx]);
+        assert!(!broadcaster.known_txs.contains_key(&tx));
+        assert!(holds_no_delivery(&broadcaster));
+    }
+
+    /// Two deliveries of a transaction: the first ends with it in the pool, and the second,
+    /// which read the pool before the transaction got there, ends after. The marks stay.
+    #[tokio::test]
+    async fn a_mark_stays_once_a_delivery_saw_its_transaction_admitted() {
+        let mut broadcaster = broadcaster();
+        let (deliverer, announcer) = (H256::from_low_u64_be(1), H256::from_low_u64_be(2));
+        let tx = H256::from_low_u64_be(0x99);
+        broadcaster.do_register_peer(deliverer, 1);
+        broadcaster.do_register_peer(announcer, 2);
+        for delivery_id in [1, 2] {
+            broadcaster.do_mark_pending_delivery(
+                delivery_id,
+                deliverer,
+                1,
+                vec![tx],
+                vec![(announcer, vec![tx])],
+            );
+        }
+
+        broadcaster.do_finish_pending_delivery(1, Vec::new());
+        broadcaster.do_finish_pending_delivery(2, vec![tx]);
+
+        assert!(marked(&broadcaster, deliverer, tx));
+        assert!(marked(&broadcaster, announcer, tx));
+        assert!(holds_no_delivery(&broadcaster));
+    }
+
+    /// Marks set before a delivery (a transaction we sent the deliverer, one the announcer
+    /// announced) stay when the pool turns the delivered transaction away. A transaction of the
+    /// same delivery no peer was marked on loses the marks the delivery set.
+    #[tokio::test]
+    async fn a_delivery_end_keeps_the_marks_set_before_it() {
+        let mut broadcaster = broadcaster();
+        let (deliverer, announcer) = (H256::from_low_u64_be(1), H256::from_low_u64_be(2));
+        let (known, fresh) = (H256::from_low_u64_be(0x99), H256::from_low_u64_be(0x9a));
+        broadcaster.do_register_peer(deliverer, 1);
+        broadcaster.do_register_peer(announcer, 2);
+        broadcaster.do_add_txs_for_connection(vec![known], deliverer, 1);
+        broadcaster.do_mark_known_txs(vec![known], announcer, 2);
+
+        broadcaster.do_mark_pending_delivery(
+            1,
+            deliverer,
+            1,
+            vec![known, fresh],
+            vec![(announcer, vec![known, fresh])],
+        );
+        broadcaster.do_finish_pending_delivery(1, vec![known, fresh]);
+
+        assert!(marked(&broadcaster, deliverer, known));
+        assert!(marked(&broadcaster, announcer, known));
+        assert!(!broadcaster.known_txs.contains_key(&fresh));
+        assert!(holds_no_delivery(&broadcaster));
+    }
+
+    /// The broadcaster lets go of a delivery once it ends, whether the pool admitted its
+    /// transactions or not, and an end it does not know of (repeated, or of a delivery that held
+    /// nothing) changes nothing.
+    #[tokio::test]
+    async fn a_delivery_end_leaves_nothing_pending() {
+        let mut broadcaster = broadcaster();
+        let (deliverer, announcer) = (H256::from_low_u64_be(1), H256::from_low_u64_be(2));
+        let (kept, rejected) = (H256::from_low_u64_be(0x99), H256::from_low_u64_be(0x9a));
+        broadcaster.do_register_peer(deliverer, 1);
+        broadcaster.do_register_peer(announcer, 2);
+        broadcaster.do_mark_pending_delivery(
+            1,
+            deliverer,
+            1,
+            vec![kept],
+            vec![(announcer, vec![kept])],
+        );
+        broadcaster.do_mark_pending_delivery(
+            2,
+            deliverer,
+            1,
+            vec![rejected],
+            vec![(announcer, vec![rejected])],
+        );
+        assert_eq!(broadcaster.pending_deliveries.len(), 2);
+        assert_eq!(broadcaster.delivery_marks.len(), 4);
+
+        broadcaster.do_finish_pending_delivery(1, Vec::new());
+        broadcaster.do_finish_pending_delivery(2, vec![rejected]);
+
+        assert!(holds_no_delivery(&broadcaster));
+        assert!(marked(&broadcaster, deliverer, kept) && marked(&broadcaster, announcer, kept));
+        assert!(!broadcaster.known_txs.contains_key(&rejected));
+
+        broadcaster.do_finish_pending_delivery(1, vec![kept]);
+        broadcaster.do_finish_pending_delivery(7, vec![kept]);
+        assert!(marked(&broadcaster, deliverer, kept) && marked(&broadcaster, announcer, kept));
+    }
+
+    /// A batch from a session the deliverer has since replaced marks no one, also when the
+    /// mempool lists the deliverer among the transaction's announcers: that would mark its newer
+    /// session.
+    #[tokio::test]
+    async fn a_stale_delivery_marks_not_the_deliverers_newer_session() {
+        let mut broadcaster = broadcaster();
+        let deliverer = H256::from_low_u64_be(1);
+        let tx = pool_tx(&broadcaster, 0).hash(&ethrex_crypto::NativeCrypto);
+        broadcaster.do_register_peer(deliverer, 2);
+
+        broadcaster.do_mark_pending_delivery(
+            1,
+            deliverer,
+            1,
+            vec![tx],
+            vec![(deliverer, vec![tx])],
+        );
+
+        assert!(!marked(&broadcaster, deliverer, tx));
+        assert!(holds_no_delivery(&broadcaster));
     }
 }

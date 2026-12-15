@@ -1964,6 +1964,103 @@ fn is_short_tx_answer(requested_hashes: &[H256], delivered: &HashMap<H256, usize
     delivered_count * 4 < requested_hashes.len() && delivered_bytes < MAX_POOLED_RESPONSE_BYTES / 4
 }
 
+/// Tells the broadcaster that the peer knows the announced transactions we hold, so they are
+/// never sent back to it: devp2p eth has a node never send a transaction back to a peer it can
+/// determine already knows of it. The broadcaster marks only transactions it has a record of or
+/// the pool holds. Only pooled hashes are passed on, so an announcement of hashes we do not hold,
+/// which are never broadcast, costs the broadcaster nothing. One we go on to request is marked
+/// when an answer delivers it (see [`DeliveredTxMarks`]).
+fn mark_announced_pooled_txs(
+    state: &Established,
+    announced: &[H256],
+) -> Result<(), PeerConnectionError> {
+    let pooled = state.blockchain.mempool.pooled_txs(announced)?;
+    if pooled.is_empty() {
+        return Ok(());
+    }
+    let connection_id = state
+        .broadcaster_session_id
+        .unwrap_or(state.connection_id.as_u64());
+    state
+        .tx_broadcaster
+        .mark_known_txs(pooled, state.node.node_id(), connection_id)
+        .map_err(|e| PeerConnectionError::BroadcastError(e.to_string()))
+}
+
+/// The broadcaster marks for the transactions a peer delivers, in an answer to one of our
+/// `GetPooledTransactions` requests or in an unsolicited `Transactions` batch. They are set
+/// before the pool admits any of them, so that no broadcast tick sends them back to a peer that
+/// knows them: the peer that delivered them, and the peers the mempool tracks as their announcers
+/// (see `Mempool::reserve_unknown_hashes`), that is the peer one is requested from when another
+/// peer delivers it, and the fallback announcers. The broadcaster holds the marks it set for this
+/// delivery until this is dropped, on any way out of the handler or of the admission task. It then
+/// clears those on the delivered transactions the pool did not keep, so that it keeps records only
+/// of transactions it may broadcast, but never a mark that another delivery still being admitted
+/// holds, that was set before this delivery, or that belongs to a newer session of the peer.
+struct DeliveredTxMarks {
+    tx_broadcaster: ActorRef<TxBroadcaster>,
+    blockchain: Arc<Blockchain>,
+    delivery_id: u64,
+    delivered: Vec<H256>,
+}
+
+impl DeliveredTxMarks {
+    fn mark(state: &Established, delivered: Vec<H256>) -> Result<Self, PeerConnectionError> {
+        static NEXT_DELIVERY_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let announcers = state.blockchain.mempool.tracked_announcers(&delivered)?;
+        let delivery_id = NEXT_DELIVERY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state
+            .tx_broadcaster
+            .mark_pending_delivery(
+                delivery_id,
+                state.node.node_id(),
+                state
+                    .broadcaster_session_id
+                    .unwrap_or(state.connection_id.as_u64()),
+                delivered.clone(),
+                announcers,
+            )
+            .map_err(|e| PeerConnectionError::BroadcastError(e.to_string()))?;
+        Ok(Self {
+            tx_broadcaster: state.tx_broadcaster.clone(),
+            blockchain: state.blockchain.clone(),
+            delivery_id,
+            delivered,
+        })
+    }
+
+    /// The delivered transactions the pool does not hold. All of them when the pool cannot be
+    /// read, so that a failure never leaves records behind.
+    fn not_pooled(&self) -> Vec<H256> {
+        let pooled: HashSet<H256> = match self.blockchain.mempool.pooled_txs(&self.delivered) {
+            Ok(pooled) => pooled.into_iter().collect(),
+            Err(e) => {
+                debug!(error = %e, "Failed to read the pool for delivered transactions");
+                HashSet::new()
+            }
+        };
+        self.delivered
+            .iter()
+            .filter(|hash| !pooled.contains(*hash))
+            .copied()
+            .collect()
+    }
+}
+
+impl Drop for DeliveredTxMarks {
+    fn drop(&mut self) {
+        // Sent also when the pool kept every delivered transaction, so that the broadcaster
+        // lets go of the delivery.
+        if let Err(e) = self
+            .tx_broadcaster
+            .finish_pending_delivery(self.delivery_id, self.not_pooled())
+        {
+            debug!(error = %e, "Failed to end the marks of delivered transactions");
+        }
+    }
+}
+
 /// Drops the alternate announcers of transactions this peer delivered for one of our requests;
 /// see `Mempool::forget_alternates`.
 fn forget_delivered_alternates(state: &Established, delivered: HashMap<H256, usize>) {
@@ -2184,9 +2281,6 @@ async fn handle_incoming_message(
             }
             if state.blockchain.is_synced() && !txs.transactions.is_empty() {
                 let peer_id = state.node.node_id();
-                let connection_id = state
-                    .broadcaster_session_id
-                    .unwrap_or(state.connection_id.as_u64());
                 let batch_bytes = estimated_batch_bytes(&txs.transactions);
 
                 // Bound queued batches, bytes, and per-peer detached share BEFORE hashing,
@@ -2217,18 +2311,17 @@ async fn handle_incoming_message(
                 // Tell the broadcaster right away that the peer knows these, before
                 // any of them can reach the pool: it only tracks hashes to avoid
                 // re-broadcasting to the sender, and the actual broadcast happens on
-                // a periodic timer that queries the mempool directly. Those the pool
-                // does not keep are forgotten again (scoped to `connection_id`) once
-                // admission finishes, cancels, or panics.
-                let marked = state.tx_broadcaster.add_txs_for_connection(
-                    tx_hashes.clone(),
-                    peer_id,
-                    connection_id,
-                );
-                if let Err(e) = marked {
-                    drop(reservation);
-                    return Err(PeerConnectionError::BroadcastError(e.to_string()));
-                }
+                // a periodic timer that queries the mempool directly. The peers that
+                // announced them are marked too. Those the pool does not keep are
+                // forgotten again once admission finishes, cancels, or panics, when the
+                // marks are dropped at the end of the admission task.
+                let marks = match DeliveredTxMarks::mark(state, tx_hashes) {
+                    Ok(marks) => marks,
+                    Err(e) => {
+                        drop(reservation);
+                        return Err(e);
+                    }
+                };
 
                 // Offload regular tx admission (secp256k1 sender recovery + trie lookup +
                 // mempool locks) through the node-wide FIFO `tx_admission_limiter` off the
@@ -2238,12 +2331,15 @@ async fn handle_incoming_message(
                 let limiter = state.tx_admission_limiter.clone();
                 let shutdown = state.node_shutdown.clone();
                 let blockchain = state.blockchain.clone();
-                let tx_broadcaster = state.tx_broadcaster.clone();
                 let peer = state.node.to_string();
                 #[cfg(feature = "l2")]
                 let is_l2_mode = state.l2_state.is_supported();
                 tokio::spawn(async move {
                     let _reservation = reservation;
+                    // Dropped when the task ends (normal exit, pre-dispatch cancel, or worker
+                    // panic), clearing the marks on what the pool did not admit, but never
+                    // those of a reconnect or of another batch still being admitted.
+                    let _marks = marks;
                     let mut remaining = txs.transactions.into_iter();
                     while remaining.len() > 0 {
                         if shutdown.is_cancelled() {
@@ -2288,22 +2384,6 @@ async fn handle_incoming_message(
                             );
                             break;
                         }
-                    }
-                    // Always forget unadmitted hashes (normal exit, pre-dispatch cancel, or
-                    // worker panic), scoped to `connection_id` so late cleanup cannot erase
-                    // marks recorded by a subsequent reconnect of the same peer_id.
-                    let not_admitted: Vec<H256> = tx_hashes
-                        .into_iter()
-                        .filter(|hash| !blockchain.mempool.contains_tx(*hash).unwrap_or(false))
-                        .collect();
-                    if !not_admitted.is_empty()
-                        && let Err(e) = tx_broadcaster.forget_txs_for_connection(
-                            not_admitted,
-                            peer_id,
-                            connection_id,
-                        )
-                    {
-                        debug!(peer=%peer, error=%e, "Failed to forget unadmitted transactions");
                     }
                 });
             }
@@ -2446,6 +2526,9 @@ async fn handle_incoming_message(
             }
         }
         Message::NewPooledTransactionHashes(new_pooled_transaction_hashes) if peer_supports_eth => {
+            // Outside the sync check: the broadcaster sends what the pool holds whether or not
+            // we are synced.
+            mark_announced_pooled_txs(state, &new_pooled_transaction_hashes.transaction_hashes)?;
             // Don't request transactions if we're not synced — we won't be building blocks soon.
             if state.blockchain.is_synced() {
                 let hashes = new_pooled_transaction_hashes
@@ -2463,6 +2546,7 @@ async fn handle_incoming_message(
         }
         // eth/72 (EIP-8070): provider/sampler split based on blob_sampling_enabled.
         Message::NewPooledTransactionHashes72(announcement) if peer_supports_eth => {
+            mark_announced_pooled_txs(state, &announcement.transaction_hashes)?;
             if state.blockchain.is_synced() {
                 let peer_id = state.node.node_id();
                 // Record peer cell availability from the announced mask, but only when
@@ -2604,6 +2688,10 @@ async fn handle_incoming_message(
                     account_tx_answer(state, &announced.transaction_hashes, &sizes).await?;
                     delivered = Some(sizes);
                 }
+                let _delivered_marks = delivered
+                    .as_ref()
+                    .map(|sizes| DeliveredTxMarks::mark(state, sizes.keys().copied().collect()))
+                    .transpose()?;
                 #[cfg(feature = "l2")]
                 let is_l2_mode = state.l2_state.is_supported();
 
@@ -2724,6 +2812,10 @@ async fn handle_incoming_message(
                     account_tx_answer(state, &announced.transaction_hashes, &sizes).await?;
                     delivered = Some(sizes);
                 }
+                let _delivered_marks = delivered
+                    .as_ref()
+                    .map(|sizes| DeliveredTxMarks::mark(state, sizes.keys().copied().collect()))
+                    .transpose()?;
                 #[cfg(feature = "l2")]
                 let is_l2_mode = state.l2_state.is_supported();
                 #[cfg(not(feature = "l2"))]
@@ -4262,14 +4354,19 @@ async fn retry_on_alternates(
 #[cfg(test)]
 mod tx_announcement_tests {
     use super::*;
-    use crate::{peer_table::PeerTableServer, rlpx::eth::transactions::PooledTransactions};
+    use crate::{
+        peer_table::PeerTableServer,
+        rlpx::eth::transactions::{GetPooledTransactions, PooledTransactions, Transactions},
+    };
     use bytes::Bytes;
     use ethrex_blockchain::{
         BlockchainOptions,
         mempool::{MAX_ANNOUNCED_HASHES_PER_PEER, MIN_PROVIDERS_BEFORE_SAMPLING},
     };
+    use ethrex_common::Address;
     use ethrex_common::types::{
-        BlobsBundle, EIP1559Transaction, EIP4844Transaction, WrappedEIP4844Transaction,
+        BlobsBundle, EIP1559Transaction, EIP4844Transaction, MempoolTransaction, Transaction,
+        WrappedEIP4844Transaction,
     };
     use ethrex_storage::EngineType;
     use std::net::{IpAddr, Ipv4Addr};
@@ -4616,6 +4713,257 @@ mod tx_announcement_tests {
                 .unwrap();
             assert_eq!(state.short_tx_answer_strikes, 0, "eth/{eth_version}");
         }
+    }
+
+    /// Puts the transaction `txs` builds for `nonce` in the pool, skipping validation, and returns
+    /// it.
+    fn pool_tx(state: &Established, nonce: u64) -> P2PTransaction {
+        let inner = EIP1559Transaction {
+            nonce,
+            ..Default::default()
+        };
+        let tx = Transaction::EIP1559Transaction(inner.clone());
+        let sender = Address::from_low_u64_be(0x5e);
+        state
+            .blockchain
+            .mempool
+            .add_transaction(
+                tx.hash(&NativeCrypto),
+                sender,
+                MempoolTransaction::new(tx, sender),
+                None,
+                None,
+            )
+            .expect("pooled");
+        P2PTransaction::EIP1559Transaction(inner)
+    }
+
+    /// Registers `peer` with the broadcaster under `session_id`, as its handshake does.
+    fn register_peer(state: &Established, peer: H256, session_id: u64) {
+        state
+            .tx_broadcaster
+            .register_peer(peer, session_id)
+            .expect("register");
+    }
+
+    /// Registers the session with the broadcaster, as the handshake does.
+    fn register_with_broadcaster(state: &mut Established) {
+        let session_id = state.connection_id.as_u64();
+        state.broadcaster_session_id = Some(session_id);
+        register_peer(state, state.node.node_id(), session_id);
+    }
+
+    /// Whether the broadcaster holds `tx` back from `peer`. The broadcaster handles messages in
+    /// order, so this sees every mark the handler sent before it.
+    async fn knows(state: &Established, peer: H256, tx: H256) -> bool {
+        state
+            .tx_broadcaster
+            .knows_tx(peer, tx)
+            .await
+            .expect("broadcaster")
+    }
+
+    /// A peer that announces a transaction we hold is marked as knowing it, so the broadcaster
+    /// does not send it back. Of the 4,095 hashes we do not hold in the same announcement, none
+    /// is passed on.
+    #[tokio::test]
+    async fn an_announcement_marks_the_peer_on_the_transactions_we_hold() {
+        for eth_version in [68, 72] {
+            let (mut state, _outbound) = session(eth_version);
+            register_with_broadcaster(&mut state);
+            let peer = state.node.node_id();
+            let mut announced = vec![pool_tx(&state, 0)];
+            announced.extend(txs(1, 4095));
+            let hashes: Vec<H256> = announced.iter().map(|tx| tx.compute_hash()).collect();
+            assert_eq!(
+                state.blockchain.mempool.pooled_txs(&hashes).unwrap(),
+                vec![hashes[0]],
+                "eth/{eth_version}"
+            );
+
+            handle_incoming_message(&mut state, announcement(eth_version, &announced))
+                .await
+                .unwrap();
+
+            assert!(knows(&state, peer, hashes[0]).await, "eth/{eth_version}");
+            assert!(!knows(&state, peer, hashes[1]).await, "eth/{eth_version}");
+        }
+    }
+
+    /// An answer to our request marks the peer that delivered it, and once admission ends the
+    /// marks stay only on what the pool holds: the delivered transaction the pool already has
+    /// keeps them, the one it turns away (unsigned) loses them, for the fallback announcer too.
+    #[tokio::test]
+    async fn an_answer_marks_its_deliverer_on_what_the_pool_keeps() {
+        for eth_version in [68, 72] {
+            let (mut state, mut outbound) = session(eth_version);
+            register_with_broadcaster(&mut state);
+            let peer = state.node.node_id();
+            let other_peer = H256::from_low_u64_be(0xfa11);
+            register_peer(&state, other_peer, u64::MAX);
+            let announced = txs(0, 2);
+            let hashes: Vec<H256> = announced.iter().map(|tx| tx.compute_hash()).collect();
+            handle_incoming_message(&mut state, announcement(eth_version, &announced))
+                .await
+                .unwrap();
+            // Another peer announced the first one meanwhile and is its fallback.
+            state
+                .blockchain
+                .mempool
+                .reserve_unknown_hashes(&hashes[..1], &[2], &[100], other_peer)
+                .unwrap();
+            let (id, _) = flush_requests(&mut state, &mut outbound).await[0];
+            // The second one reaches the pool another way before the answer does.
+            pool_tx(&state, 1);
+
+            handle_incoming_message(&mut state, answer(eth_version, id, announced))
+                .await
+                .unwrap();
+
+            assert!(knows(&state, peer, hashes[1]).await, "eth/{eth_version}");
+            assert!(!knows(&state, peer, hashes[0]).await, "eth/{eth_version}");
+            assert!(
+                !knows(&state, other_peer, hashes[0]).await,
+                "eth/{eth_version}"
+            );
+        }
+    }
+
+    /// An unsolicited `Transactions` batch marks its sender and the peers that announced its
+    /// transaction: the peer it is in flight from and its fallback announcer.
+    #[tokio::test]
+    async fn an_unsolicited_batch_marks_the_peers_that_announced_its_transactions() {
+        let (mut state, _outbound) = session(68);
+        register_with_broadcaster(&mut state);
+        let peer = state.node.node_id();
+        let (announcer, fallback) = (H256::from_low_u64_be(0xa11), H256::from_low_u64_be(0xfa11));
+        register_peer(&state, announcer, u64::MAX - 1);
+        register_peer(&state, fallback, u64::MAX);
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction::default());
+        let hash = tx.hash(&NativeCrypto);
+        for announced_by in [announcer, fallback] {
+            state
+                .blockchain
+                .mempool
+                .reserve_unknown_hashes(&[hash], &[2], &[100], announced_by)
+                .unwrap();
+        }
+
+        handle_incoming_message(
+            &mut state,
+            Message::Transactions(Transactions::new(vec![tx])),
+        )
+        .await
+        .unwrap();
+        // The handler marked them before handing the batch to an admission task, which this
+        // single-threaded runtime has not run yet. The pool holds the transaction by the time
+        // the task ends, so the marks stay.
+        pool_tx(&state, 0);
+
+        for who in [peer, announcer, fallback] {
+            assert!(knows(&state, who, hash).await);
+        }
+    }
+
+    /// A peer that announced a transaction we hold still gets it when it asks for it: the marks
+    /// only hold back unsolicited sends.
+    #[tokio::test]
+    async fn a_peer_that_announced_a_pooled_transaction_still_gets_it_on_request() {
+        for eth_version in [68, 72] {
+            let (mut state, mut outbound) = session(eth_version);
+            register_with_broadcaster(&mut state);
+            let tx = pool_tx(&state, 0);
+            let hash = tx.compute_hash();
+            handle_incoming_message(&mut state, announcement(eth_version, &[tx]))
+                .await
+                .unwrap();
+            assert!(knows(&state, state.node.node_id(), hash).await);
+
+            handle_incoming_message(
+                &mut state,
+                Message::GetPooledTransactions(GetPooledTransactions::new(7, vec![hash])),
+            )
+            .await
+            .unwrap();
+            let mut answered = Vec::new();
+            while let Ok(item) = outbound.try_recv() {
+                match item.message {
+                    Message::PooledTransactions(answer) => answered.extend(
+                        answer
+                            .pooled_transactions
+                            .iter()
+                            .map(|tx| tx.compute_hash()),
+                    ),
+                    Message::PooledTransactions72(answer) => answered.extend(
+                        answer
+                            .pooled_transactions
+                            .iter()
+                            .map(|tx| tx.compute_hash()),
+                    ),
+                    _ => {}
+                }
+            }
+            assert_eq!(answered, vec![hash], "eth/{eth_version}");
+        }
+    }
+
+    /// How many deliveries the broadcaster still holds marks for.
+    async fn pending_deliveries(state: &Established) -> usize {
+        state
+            .tx_broadcaster
+            .pending_delivery_count()
+            .await
+            .expect("broadcaster")
+    }
+
+    /// Once a delivery's marks are dropped, the broadcaster holds nothing for it, whether the
+    /// pool kept every delivered transaction or none.
+    #[tokio::test]
+    async fn delivered_marks_leave_nothing_pending_once_dropped() {
+        let (mut state, _outbound) = session(68);
+        register_with_broadcaster(&mut state);
+        let peer = state.node.node_id();
+        let kept = pool_tx(&state, 0).compute_hash();
+        let rejected = H256::from_low_u64_be(0xbad);
+
+        let marks = DeliveredTxMarks::mark(&state, vec![kept]).unwrap();
+        assert_eq!(pending_deliveries(&state).await, 1);
+        drop(marks);
+        assert_eq!(pending_deliveries(&state).await, 0, "all admitted");
+        assert!(knows(&state, peer, kept).await);
+
+        drop(DeliveredTxMarks::mark(&state, vec![rejected]).unwrap());
+        assert_eq!(pending_deliveries(&state).await, 0, "none admitted");
+        assert!(!knows(&state, peer, rejected).await);
+    }
+
+    /// Two batches from a peer deliver the same transaction. The first to end while the pool
+    /// does not hold the transaction leaves the marks the second still needs, on the peer and on
+    /// the peer the transaction is in flight from.
+    #[tokio::test]
+    async fn delivered_marks_outlive_the_first_of_two_deliveries() {
+        let (mut state, _outbound) = session(68);
+        register_with_broadcaster(&mut state);
+        let peer = state.node.node_id();
+        let announcer = H256::from_low_u64_be(0xa11);
+        register_peer(&state, announcer, u64::MAX);
+        let tx = H256::from_low_u64_be(0x7e);
+        state
+            .blockchain
+            .mempool
+            .reserve_unknown_hashes(&[tx], &[2], &[100], announcer)
+            .unwrap();
+
+        let first = DeliveredTxMarks::mark(&state, vec![tx]).unwrap();
+        let second = DeliveredTxMarks::mark(&state, vec![tx]).unwrap();
+        drop(first);
+        assert!(knows(&state, peer, tx).await);
+        assert!(knows(&state, announcer, tx).await);
+
+        drop(second);
+        assert!(!knows(&state, peer, tx).await);
+        assert!(!knows(&state, announcer, tx).await);
+        assert_eq!(pending_deliveries(&state).await, 0);
     }
 
     /// `session(72)` with blob sampling on, as on a node that offers eth/72.
