@@ -6,12 +6,14 @@ use crate::snap::{
     request_bytecodes, request_bytecodes_speculative, request_bytecodes_streaming,
 };
 use crate::sync::SyncError;
+use crate::sync::flat_staging::VerifiedCodeSet;
 use crate::utils::{dump_to_file, get_code_hashes_snapshot_file};
 use ethrex_common::{H256, types::Code};
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::Store;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
@@ -241,6 +243,7 @@ async fn download_speculative_batch(
     store: &Store,
     hashes: &mut Vec<H256>,
     cancel: &CancellationToken,
+    verified_codes: &VerifiedCodeSet,
 ) -> Result<u64, SyncError> {
     if hashes.is_empty() || cancel.is_cancelled() {
         hashes.clear();
@@ -265,16 +268,27 @@ async fn download_speculative_batch(
     if verified.is_empty() {
         return Ok(0);
     }
-    let count = u64::try_from(verified.len()).unwrap_or(u64::MAX);
+    // Construct each `Code` with full inline `keccak256` verification + fresh `JUMPDEST` bitmap
+    // so once `write_account_code_batch` succeeds, every persisted hash can be recorded directly
+    // in `verified_codes` without re-reading and re-hashing 3M+ bytecodes during final reconciliation!
+    let mut batch_to_write = Vec::with_capacity(verified.len());
+    let mut written_hashes = Vec::with_capacity(verified.len());
+    for (hash, raw) in verified {
+        let code = Code::from_bytecode(raw, &ethrex_crypto::NativeCrypto);
+        if code.hash == hash {
+            written_hashes.push(hash);
+            batch_to_write.push((hash, code));
+        }
+    }
+    if batch_to_write.is_empty() {
+        return Ok(0);
+    }
+    let count = u64::try_from(batch_to_write.len()).unwrap_or(u64::MAX);
     let write_start = Instant::now();
-    store
-        .write_account_code_batch(
-            verified
-                .into_iter()
-                .map(|(hash, code)| (hash, Code::from_bytecode_unchecked(code, hash)))
-                .collect(),
-        )
-        .await?;
+    store.write_account_code_batch(batch_to_write).await?;
+    for hash in written_hashes {
+        verified_codes.insert(hash);
+    }
     SNAP_TELEMETRY.record_disk_write(write_start.elapsed());
     Ok(count)
 }
@@ -285,6 +299,7 @@ async fn download_speculative_batch(
 pub struct BackgroundCodeDownloader {
     tx: Option<mpsc::Sender<Vec<H256>>>,
     cancel: CancellationToken,
+    verified_codes: Arc<VerifiedCodeSet>,
     handle: Option<JoinHandle<Result<u64, SyncError>>>,
 }
 
@@ -308,6 +323,8 @@ impl BackgroundCodeDownloader {
         let (tx, mut rx) = mpsc::channel::<Vec<H256>>(BG_CODE_CHANNEL_CAPACITY);
         let cancel = CancellationToken::new();
         let worker_cancel = cancel.clone();
+        let verified_codes = Arc::new(VerifiedCodeSet::new());
+        let worker_verified = Arc::clone(&verified_codes);
 
         let handle = tokio::spawn(async move {
             let mut total_downloaded = 0u64;
@@ -335,8 +352,14 @@ impl BackgroundCodeDownloader {
                 }
                 if push_hash(hash, &mut seen, &mut batch)? {
                     total_downloaded = total_downloaded.saturating_add(
-                        download_speculative_batch(&mut peers, &store, &mut batch, &worker_cancel)
-                            .await?,
+                        download_speculative_batch(
+                            &mut peers,
+                            &store,
+                            &mut batch,
+                            &worker_cancel,
+                            &worker_verified,
+                        )
+                        .await?,
                     );
                 }
             }
@@ -363,6 +386,7 @@ impl BackgroundCodeDownloader {
                                 &store,
                                 &mut batch,
                                 &worker_cancel,
+                                &worker_verified,
                             )
                             .await?,
                         );
@@ -375,8 +399,14 @@ impl BackgroundCodeDownloader {
 
             if !batch.is_empty() && !worker_cancel.is_cancelled() {
                 total_downloaded = total_downloaded.saturating_add(
-                    download_speculative_batch(&mut peers, &store, &mut batch, &worker_cancel)
-                        .await?,
+                    download_speculative_batch(
+                        &mut peers,
+                        &store,
+                        &mut batch,
+                        &worker_cancel,
+                        &worker_verified,
+                    )
+                    .await?,
                 );
             }
 
@@ -400,6 +430,7 @@ impl BackgroundCodeDownloader {
                                 &store,
                                 &mut batch,
                                 &worker_cancel,
+                                &worker_verified,
                             )
                             .await?,
                         );
@@ -417,6 +448,7 @@ impl BackgroundCodeDownloader {
                                     &store,
                                     &mut batch,
                                     &worker_cancel,
+                                    &worker_verified,
                                 )
                                 .await?,
                             );
@@ -425,8 +457,14 @@ impl BackgroundCodeDownloader {
                 }
                 if !batch.is_empty() && !worker_cancel.is_cancelled() {
                     total_downloaded = total_downloaded.saturating_add(
-                        download_speculative_batch(&mut peers, &store, &mut batch, &worker_cancel)
-                            .await?,
+                        download_speculative_batch(
+                            &mut peers,
+                            &store,
+                            &mut batch,
+                            &worker_cancel,
+                            &worker_verified,
+                        )
+                        .await?,
                     );
                 }
             }
@@ -437,8 +475,16 @@ impl BackgroundCodeDownloader {
         Self {
             tx: Some(tx),
             cancel,
+            verified_codes,
             handle: Some(handle),
         }
+    }
+
+    /// Return the shared set of code hashes freshly verified (`keccak256` + `JUMPDEST`) and
+    /// written to `store` by this background downloader (flushed to disk by
+    /// `prepare_pivot_body_and_flush` before pivot activation).
+    pub fn verified_codes(&self) -> Arc<VerifiedCodeSet> {
+        Arc::clone(&self.verified_codes)
     }
 
     /// Best-effort non-blocking hint push (never blocks callers or grows unboundedly).

@@ -1533,7 +1533,7 @@ pub(crate) async fn request_bytecodes_speculative(
     // 50,000-hash disk batch size, with bounded concurrency and tracked worker JoinSet so
     // cancellation immediately drops in-flight peer permits (P2-4).
     const SPECULATIVE_WIRE_BATCH_SIZE: usize = 100;
-    const MAX_SPEC_INFLIGHT: usize = 48;
+    const MAX_SPEC_INFLIGHT: usize = 96;
 
     let mut tasks_queue_not_started: VecDeque<(Vec<usize>, u8)> = (0..all_bytecode_hashes.len())
         .step_by(SPECULATIVE_WIRE_BATCH_SIZE)
@@ -1857,7 +1857,7 @@ async fn request_bytecodes_streaming_with_limits(
 ) -> Result<u64, crate::sync::SyncError> {
     const WIRE_BATCH_SIZE: usize = 100;
     const MAX_STREAM_INFLIGHT: usize = 128;
-    const MAX_QUEUED_WIRE_TASKS: usize = 512;
+    const MAX_QUEUED_WIRE_TASKS: usize = 256;
     const MAX_SCANNER_BATCHES_PER_ITER: usize = 8;
     const CODE_WRITE_FLUSH_COUNT: usize = 1_000;
     const CODE_WRITE_FLUSH_BYTES: usize = 16 * 1024 * 1024;
