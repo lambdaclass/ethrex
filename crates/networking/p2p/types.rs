@@ -3,7 +3,7 @@ use ethrex_common::types::ForkId;
 use ethrex_common::{H256, H264, H512};
 use ethrex_crypto::keccak::keccak_hash;
 use ethrex_rlp::{
-    decode::RLPDecode,
+    decode::{RLPDecode, get_item_with_prefix},
     encode::RLPEncode,
     error::RLPDecodeError,
     structs::{self, Decoder, Encoder},
@@ -85,6 +85,7 @@ pub enum NodeError {
     SignatureError(String),
 }
 
+/// EIP-778 limits the whole RLP encoding of a record, its list header included.
 const MAX_NODE_RECORD_ENCODED_SIZE: usize = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -588,6 +589,8 @@ impl NodeRecord {
     /// identity scheme and the signer, not chosen by the caller. Every other
     /// entry is taken verbatim, so a node with no TCP listener simply leaves
     /// `tcp_port` unset rather than encoding that intent as a port of 0.
+    ///
+    /// Fails if the record does not fit in the 300 bytes EIP-778 allows.
     pub fn from_pairs(
         seq: u64,
         signer: &SecretKey,
@@ -598,14 +601,24 @@ impl NodeRecord {
             &PublicKey::from_secret_key(secp256k1::SECP256K1, signer).serialize(),
         ));
 
-        let mut record = NodeRecord {
+        NodeRecord {
             seq,
             pairs,
             ..Default::default()
-        };
-        record.signature = record.sign_record(signer)?;
+        }
+        .into_signed(signer)
+    }
 
-        Ok(record)
+    /// Signs the record, unless its encoding is over the size limit: no peer would accept it.
+    fn into_signed(mut self, signer: &SecretKey) -> Result<Self, NodeError> {
+        self.signature = self.sign_record(signer)?;
+        let encoded_len = self.encode_to_vec().len();
+        if encoded_len > MAX_NODE_RECORD_ENCODED_SIZE {
+            return Err(NodeError::InvalidFormat(format!(
+                "record takes {encoded_len} bytes, over the limit of {MAX_NODE_RECORD_ENCODED_SIZE}"
+            )));
+        }
+        Ok(self)
     }
 
     pub fn set_fork_id(&mut self, fork_id: ForkId, signer: &SecretKey) -> Result<(), NodeError> {
@@ -620,8 +633,9 @@ impl NodeRecord {
     /// entry set, bump `seq` once, and re-sign.
     ///
     /// All or nothing. The edit lands on a copy that is committed only once the
-    /// new signature is in hand, so a failure leaves the record exactly as it
-    /// was instead of at a bumped `seq` its signature no longer covers. A
+    /// new signature is in hand and the record is known to fit in the 300 bytes
+    /// EIP-778 allows, so a failure leaves the record exactly as it was instead
+    /// of at a bumped `seq` its signature no longer covers. A
     /// half-updated record is worse than an unchanged one: it verifies nowhere,
     /// and the next edit bumps past the `seq` peers have already seen.
     ///
@@ -637,9 +651,8 @@ impl NodeRecord {
         let mut edited = self.clone();
         apply_edit(&mut edited.pairs);
         edited.seq += 1;
-        edited.signature = edited.sign_record(signer)?;
 
-        *self = edited;
+        *self = edited.into_signed(signer)?;
         Ok(())
     }
 
@@ -697,7 +710,9 @@ impl NodeRecord {
 impl RLPDecode for NodeRecord {
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
         let decoder = Decoder::new(rlp)?;
-        if decoder.get_payload_len() > MAX_NODE_RECORD_ENCODED_SIZE {
+        // Only the record counts: inside a discovery message `rlp` continues past it.
+        let (encoded_record, _) = get_item_with_prefix(rlp)?;
+        if encoded_record.len() > MAX_NODE_RECORD_ENCODED_SIZE {
             return Err(RLPDecodeError::InvalidLength);
         }
         let (signature, decoder) = decoder.decode_field("signature")?;
@@ -916,5 +931,149 @@ mod tests {
                 "expected ParseError for {enode:?}, got {result:?}"
             );
         }
+    }
+
+    fn endpoint_pairs() -> NodeRecordPairs {
+        NodeRecordPairs {
+            ip: Some(Ipv4Addr::LOCALHOST),
+            tcp_port: Some(30303),
+            udp_port: Some(30303),
+            ..Default::default()
+        }
+    }
+
+    /// Signs `pairs` as they are, with `id` and without the checks of [`NodeRecord::from_pairs`],
+    /// as another node could.
+    fn sign_unchecked(id: Option<&str>, pairs: NodeRecordPairs) -> NodeRecord {
+        let signer = test_signer();
+        let public_key = PublicKey::from_secret_key(secp256k1::SECP256K1, &signer);
+        let pairs = NodeRecordPairs {
+            id: id.map(str::to_string),
+            secp256k1: Some(H264::from_slice(&public_key.serialize())),
+            ..pairs
+        };
+        let mut record = NodeRecord::new(H512::zero(), 1, pairs);
+        record.signature = record.sign_record(&signer).unwrap();
+        record
+    }
+
+    /// An entry set with an opaque entry of `filler_len` bytes.
+    fn pairs_with_filler(filler_len: usize) -> NodeRecordPairs {
+        let mut pairs = endpoint_pairs();
+        assert!(pairs.set_extra(b"zz", vec![0xaa; filler_len]));
+        pairs
+    }
+
+    /// The filler that makes a record of [`pairs_with_filler`] take `encoded_len` bytes.
+    fn filler_for(encoded_len: usize) -> usize {
+        (0..encoded_len)
+            .find(|filler_len| {
+                let record = sign_unchecked(Some("v4"), pairs_with_filler(*filler_len));
+                record.encode_to_vec().len() == encoded_len
+            })
+            .unwrap()
+    }
+
+    fn signed_record_of_len(encoded_len: usize) -> NodeRecord {
+        sign_unchecked(Some("v4"), pairs_with_filler(filler_for(encoded_len)))
+    }
+
+    #[test]
+    fn node_record_size_limit_covers_the_whole_encoding() {
+        for encoded_len in [299, 300] {
+            let record = signed_record_of_len(encoded_len);
+            let encoded = record.encode_to_vec();
+            assert_eq!(encoded.len(), encoded_len);
+
+            let decoded = NodeRecord::decode(&encoded).unwrap();
+            assert_eq!(decoded, record);
+            assert!(decoded.verify_signature());
+            assert!(Node::from_enr_url(&record.enr_url().unwrap()).is_ok());
+        }
+        // The payload of these is at most 300 bytes: the list header is what exceeds the limit.
+        for encoded_len in [301, 302, 303] {
+            let record = signed_record_of_len(encoded_len);
+            let encoded = record.encode_to_vec();
+            assert_eq!(encoded.len(), encoded_len);
+            assert!(record.verify_signature());
+
+            assert_eq!(
+                NodeRecord::decode(&encoded),
+                Err(RLPDecodeError::InvalidLength)
+            );
+            assert_eq!(
+                NodeRecord::decode_unfinished(&encoded),
+                Err(RLPDecodeError::InvalidLength)
+            );
+            assert!(Node::from_enr_url(&record.enr_url().unwrap()).is_err());
+        }
+    }
+
+    /// Discovery messages carry records inside lists, so what follows a record must not count
+    /// towards its size.
+    #[test]
+    fn node_record_size_limit_ignores_the_bytes_after_the_record() {
+        let record = signed_record_of_len(300);
+        let next = signed_record_of_len(299);
+        let data = [record.encode_to_vec(), next.encode_to_vec()].concat();
+
+        let (decoded, rest) = NodeRecord::decode_unfinished(&data).unwrap();
+        assert_eq!(decoded, record);
+        assert_eq!(rest, next.encode_to_vec());
+        assert_eq!(
+            NodeRecord::decode(&data),
+            Err(RLPDecodeError::InvalidLength)
+        );
+
+        let records = vec![record, next];
+        assert_eq!(
+            Vec::<NodeRecord>::decode(&records.encode_to_vec()),
+            Ok(records)
+        );
+    }
+
+    #[test]
+    fn local_records_over_the_size_limit_are_not_created() {
+        let signer = test_signer();
+        let fitting = filler_for(300);
+
+        let record = NodeRecord::from_pairs(1, &signer, pairs_with_filler(fitting)).unwrap();
+        assert_eq!(record.encode_to_vec().len(), 300);
+        assert!(record.verify_signature());
+        for oversized in [fitting + 1, 1_000] {
+            assert!(matches!(
+                NodeRecord::from_pairs(1, &signer, pairs_with_filler(oversized)),
+                Err(NodeError::InvalidFormat(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn an_edit_over_the_size_limit_leaves_the_record_unchanged() {
+        let signer = test_signer();
+        let fitting = filler_for(300);
+        let mut record = NodeRecord::from_pairs(1, &signer, endpoint_pairs()).unwrap();
+        let original = record.clone();
+
+        let result = record.edit(&signer, |pairs| {
+            pairs.set_extra(b"zz", vec![0xaa; fitting + 1]);
+        });
+        assert!(matches!(result, Err(NodeError::InvalidFormat(_))));
+        assert_eq!(record, original);
+
+        record
+            .edit(&signer, |pairs| {
+                pairs.set_extra(b"zz", vec![0xaa; fitting]);
+            })
+            .unwrap();
+        assert_eq!(record.encode_to_vec().len(), 300);
+        assert_eq!(record.seq, original.seq + 1);
+        assert!(record.verify_signature());
+
+        // The record is full, so there is no room for a fork id.
+        let full = record.clone();
+        let result = record.set_fork_id(ForkId::default(), &signer);
+        assert!(matches!(result, Err(NodeError::InvalidFormat(_))));
+        assert_eq!(record, full);
     }
 }
