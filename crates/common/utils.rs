@@ -1320,18 +1320,19 @@ pub fn supports_direct_io(dir: &std::path::Path) -> bool {
 pub mod backend_read_metrics {
     use std::cell::Cell;
 
-    const DISK_READ_NANOS: u128 = 120_000;
+    const DISK_READ_NANOS: u128 = 45_000;
+    const BATCH_PER_KEY_NANOS: u128 = 10_000;
 
     /// Returns whether a single batched backing-store `multi_get` of `count` keys crossed
-    /// the disk-latency threshold (>120 us for 1 key, scaling by 25 us/key for larger batches).
+    /// the disk-latency threshold (>45 us for 1 key, scaling by 10 us/key for larger batches).
     #[inline]
     pub fn is_batch_disk_read(elapsed: std::time::Duration, count: usize) -> bool {
         if count == 0 {
             return false;
         }
         let threshold_nanos = (DISK_READ_NANOS
-            + (count.saturating_sub(1).min(4) as u128).saturating_mul(25_000))
-        .max((count as u128).saturating_mul(25_000));
+            + (count.saturating_sub(1).min(4) as u128).saturating_mul(BATCH_PER_KEY_NANOS))
+        .max((count as u128).saturating_mul(BATCH_PER_KEY_NANOS));
         elapsed.as_nanos() > threshold_nanos
     }
 
@@ -1471,6 +1472,26 @@ mod tests {
         assert_eq!(parse_linux_cpulist(""), None);
         assert_eq!(parse_linux_cpulist("5-3"), None);
         assert_eq!(parse_linux_cpulist("abc"), None);
+    }
+
+    #[test]
+    fn is_batch_disk_read_calibrates_single_and_batched_nvme_reads() {
+        use super::backend_read_metrics::is_batch_disk_read;
+        use std::time::Duration;
+
+        assert!(!is_batch_disk_read(Duration::from_micros(500), 0));
+        // Warm page-cache decompression (~15-35 us) stays warm; 1-hop NVMe misses (>45 us) register cold.
+        assert!(!is_batch_disk_read(Duration::from_micros(35), 1));
+        assert!(!is_batch_disk_read(Duration::from_micros(45), 1));
+        assert!(is_batch_disk_read(Duration::from_micros(46), 1));
+        assert!(is_batch_disk_read(Duration::from_micros(82), 1));
+        // Small batch (5 keys -> threshold 85 us).
+        assert!(!is_batch_disk_read(Duration::from_micros(85), 5));
+        assert!(is_batch_disk_read(Duration::from_micros(86), 5));
+        // Large io_uring batch (64 keys -> threshold 640 us, i.e., 10 us/key).
+        assert!(!is_batch_disk_read(Duration::from_micros(300), 64));
+        assert!(!is_batch_disk_read(Duration::from_micros(640), 64));
+        assert!(is_batch_disk_read(Duration::from_micros(641), 64));
     }
 
     #[test]

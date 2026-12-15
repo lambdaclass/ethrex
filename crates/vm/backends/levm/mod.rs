@@ -5178,6 +5178,13 @@ impl Database for SpeculativeForwardDb {
 #[cfg(feature = "rayon")]
 const READ_AHEAD_AFTER_COLD_READS: u32 = 16;
 
+/// Lower read-ahead trigger threshold used on non-Ira cold stores (e.g. cold RocksDB): fires
+/// after 8 slow disk reads while Tier-3's yield gate (`DISCOVERY_MAX_GAS_PER_KEY`) caps
+/// low-yield gas burn. When `ira-feeder` is concurrently running coalesced multi-tx discovery,
+/// Core 0 keeps [`READ_AHEAD_AFTER_COLD_READS`] (16) so Tier-3 does not contend with `ira-feeder`.
+#[cfg(feature = "rayon")]
+const READ_AHEAD_AFTER_COLD_READS_COLD: u32 = 8;
+
 /// Most transactions of one block read ahead.
 #[cfg(feature = "rayon")]
 const MAX_READ_AHEAD_TXS: usize = 16;
@@ -5533,6 +5540,10 @@ pub(crate) struct ReadAhead {
     armed: AtomicUsize,
     /// Its reads that waited on the disk.
     armed_cold_reads: std::sync::atomic::AtomicU32,
+    /// Whether the currently armed transaction has already attempted to post read-ahead.
+    armed_posted: AtomicBool,
+    /// Slow-read count required to post read-ahead (16 on warm/Ira stores, 8 on non-Ira cold).
+    cold_read_threshold: std::sync::atomic::AtomicU32,
     /// A Core-0 transaction waiting for a read-ahead thread, or [`NO_POSITION`].
     posted: AtomicUsize,
     /// Secondary slot for a Wave-1 heavy-lane warm-store transaction waiting for read-ahead.
@@ -5612,7 +5623,7 @@ struct ReadAheadStats {
     accounts: AtomicU64,
     io_nanos: AtomicU64,
     execution_cold_reads: AtomicU64,
-    /// Core-0 backing-store point reads exceeding the classifier's `DISK_READ_NANOS` (120 µs)
+    /// Core-0 backing-store point reads exceeding the classifier's `DISK_READ_NANOS` (45 µs)
     /// threshold, measured directly at the `Store` backend boundary (excluding in-memory caches).
     execution_disk_reads: AtomicU64,
     execution_backend_reads: AtomicU64,
@@ -5938,6 +5949,8 @@ impl ReadAhead {
             coinbase: std::sync::OnceLock::new(),
             armed: AtomicUsize::new(NO_POSITION),
             armed_cold_reads: std::sync::atomic::AtomicU32::new(0),
+            armed_posted: AtomicBool::new(false),
+            cold_read_threshold: std::sync::atomic::AtomicU32::new(READ_AHEAD_AFTER_COLD_READS),
             posted: AtomicUsize::new(NO_POSITION),
             posted_wave1: AtomicUsize::new(NO_POSITION),
             wave1_in_flight: AtomicBool::new(false),
@@ -5966,6 +5979,22 @@ impl ReadAhead {
     /// Records the block's fee recipient, which a discovery round never takes for a callee.
     fn set_coinbase(&self, coinbase: Address) {
         let _ = self.coinbase.set(coinbase);
+    }
+
+    /// Selects the slow-read threshold for posting Core-0 read-ahead: 8 on non-Ira cold stores
+    /// while keeping 16 on warm stores and when `ira-feeder` is concurrently running.
+    fn set_cold_mode(&self, cold: bool) {
+        let threshold = if cold {
+            READ_AHEAD_AFTER_COLD_READS_COLD
+        } else {
+            READ_AHEAD_AFTER_COLD_READS
+        };
+        self.cold_read_threshold.store(threshold, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn cold_read_threshold(&self) -> u32 {
+        self.cold_read_threshold.load(Ordering::Relaxed)
     }
 
     /// Gives Core-0 and Wave-1 read-aheads their separate bounded gas budgets:
@@ -6110,6 +6139,7 @@ impl ReadAhead {
 
     fn arm(&self, position: usize) {
         self.armed_cold_reads.store(0, Ordering::Relaxed);
+        self.armed_posted.store(false, Ordering::Release);
         self.armed.store(position, Ordering::Release);
     }
 
@@ -6178,7 +6208,10 @@ impl ReadAhead {
             return;
         }
         let reads = self.armed_cold_reads.fetch_add(1, Ordering::Relaxed) + 1;
-        if reads != READ_AHEAD_AFTER_COLD_READS {
+        if reads < self.cold_read_threshold()
+            || self.armed_posted.load(Ordering::Relaxed)
+            || self.armed_posted.swap(true, Ordering::AcqRel)
+        {
             return;
         }
         // `AtomicUsize::try_update` is not yet stabilized in `rust-toolchain.toml` (1.93.0).
@@ -6785,6 +6818,7 @@ enum ReadAheadWatcher {
     Wave1 {
         read_ahead: Arc<ReadAhead>,
         position: usize,
+        threshold: u32,
         slow_reads: std::cell::Cell<u32>,
         posted: std::cell::Cell<bool>,
     },
@@ -6820,12 +6854,13 @@ pub(crate) fn timed_store_read<T>(read: impl FnOnce() -> T) -> T {
         Some(ReadAheadWatcher::Wave1 {
             read_ahead,
             position,
+            threshold,
             slow_reads,
             posted,
         }) if cold && !posted.get() => {
             let n = slow_reads.get().saturating_add(1);
             slow_reads.set(n);
-            if n == READ_AHEAD_AFTER_COLD_READS {
+            if n >= *threshold {
                 posted.set(true);
                 read_ahead.post_wave1(*position);
             }
@@ -6910,6 +6945,7 @@ impl ReadAheadWatch {
             *watched = Some(ReadAheadWatcher::Wave1 {
                 read_ahead: results.read_ahead.clone(),
                 position,
+                threshold: READ_AHEAD_AFTER_COLD_READS,
                 slow_reads: std::cell::Cell::new(0),
                 posted: std::cell::Cell::new(false),
             });
@@ -12434,18 +12470,17 @@ fn speculative_writes(db: &GeneralizedDatabase) -> (Vec<(Address, H256)>, Vec<Ad
 }
 
 /// Read time above which a read is taken to have gone to the disk rather than to memory
-/// for the global cold-store EWMA. Kept at 120 µs so warm page-cache decompression / lock
-/// contention never falsely trips full-block cold discovery; genuinely cold monster txs on a
-/// warm store are caught on-demand by [`ReadAhead`].
+/// for the global cold-store EWMA. Calibrated to 45 µs (aligned with
+/// [`READ_AHEAD_SLOW_READ_NANOS`] and `backend_read_metrics`) so 1-hop NVMe misses on Gen4/Gen5
+/// drives (25–120 µs) keep the classifier in cold mode while staying above warm page-cache
+/// decompression (~15–35 µs).
 #[cfg(feature = "rayon")]
-const DISK_READ_NANOS: u128 = 120_000;
+const DISK_READ_NANOS: u128 = 45_000;
 
 /// Per-read threshold (45 µs) for Tier-3 in-flight [`ReadAhead`] on Core 0 and Wave-1 workers.
-/// Lower than [`DISK_READ_NANOS`] (120 µs) so cold point reads on fast Gen4/Gen5 NVMe (45–100 µs)
-/// still trigger batched `io_uring` read-ahead after `READ_AHEAD_AFTER_COLD_READS` slow uncached
-/// reads within a single transaction, while staying above warm RocksDB page-cache decompression
-/// (~15–35 µs) so warm blocks do not false-trigger speculative reruns or affect the global
-/// cold-store discovery EWMA.
+/// Aligned with [`DISK_READ_NANOS`] (45 µs) so cold point reads on fast Gen4/Gen5 NVMe (45–100 µs)
+/// trigger batched `io_uring` read-ahead while staying above warm RocksDB page-cache decompression
+/// (~15–35 µs) so warm blocks do not false-trigger speculative reruns.
 #[cfg(feature = "rayon")]
 const READ_AHEAD_SLOW_READ_NANOS: u128 = 45_000;
 
@@ -16952,6 +16987,12 @@ impl LEVM {
 
         let mut run_window = |initial_txs: Vec<usize>, max_passes: usize| {
             let mut active_txs = initial_txs;
+            // Track keys already fetched by earlier passes of this window so unfetchable keys
+            // cannot spin redundant passes, WITHOUT suppressing sibling txs in the same pass
+            // that share a missing key or keys skipped due to `MAX_IRA_FEEDER_DISC_KEYS`.
+            let mut fetched_accts: SeededHashSet<Address> = Default::default();
+            let mut fetched_slots: SeededHashSet<(Address, H256)> = Default::default();
+            let mut fetched_codes: SeededHashSet<H256> = Default::default();
             for _pass in 0..max_passes {
                 if active_txs.is_empty() || sync_cancel() {
                     break;
@@ -16988,8 +17029,13 @@ impl LEVM {
                     let Ok(sender) = tx.sender(crypto) else {
                         continue;
                     };
+                    // Answer missing storage slots with `U256::one()` (matching `ReadAhead` pass 0
+                    // so `balance > 0`, `reserve != 0`, `initialized != 0`, and OpenZeppelin
+                    // `ReentrancyGuard::_NOT_ENTERED == 1` pass on the first pass instead of
+                    // reverting on the first `SLOAD` and discovering only 1 key per wave).
                     let disc_view = Arc::new(
-                        DiscoveryDb::new(feeder_store.clone()).with_callable_stubs(sender),
+                        DiscoveryDb::answering_missing_slots(feeder_store.clone(), U256::one())
+                            .with_callable_stubs(sender),
                     );
                     let mut db = GeneralizedDatabase::new(disc_view.clone());
                     let tx_gas_limit = tx.gas_limit();
@@ -17019,9 +17065,29 @@ impl LEVM {
                     let gas_used =
                         rerun_gas_used(&report, tx_gas_limit, pre_floor_gas_used, is_frame_tx);
                     discovery_gas.settle(tx_gas_limit, gas_used);
-                    let misses = disc_view.take_misses();
+                    let tx_intrinsic_gas = discovery_tx_intrinsic_gas(
+                        tx,
+                        sender,
+                        evm_config.fork,
+                        block.header.gas_limit,
+                    );
+                    let work_gas = pre_floor_gas_used
+                        .unwrap_or(gas_used)
+                        .min(tx_gas_limit)
+                        .saturating_sub(tx_intrinsic_gas);
+                    let mut misses = disc_view.take_misses();
+                    misses.accounts.retain(|a| !fetched_accts.contains(a));
+                    misses.slots.retain(|sl| !fetched_slots.contains(sl));
+                    misses.codes.retain(|c| !fetched_codes.contains(c));
+                    misses.code_lengths.retain(|c| !fetched_codes.contains(c));
                     if !misses.is_empty() {
-                        next_active.push(pos);
+                        if !discovery_yield_too_low(
+                            misses.len(),
+                            work_gas,
+                            DISCOVERY_YIELD_GATE_MIN_ROUND_GAS,
+                        ) {
+                            next_active.push(pos);
+                        }
                         for a in misses.accounts {
                             if total_keys >= MAX_IRA_FEEDER_DISC_KEYS {
                                 break;
@@ -17062,6 +17128,8 @@ impl LEVM {
                         Some(cancelled),
                     )
                 {
+                    fetched_accts.extend(accts_vec.iter().copied());
+                    fetched_slots.extend(slots_vec.iter().copied());
                     for h in new_codes {
                         if !feeder_store.has_resident_code(h) {
                             codes_vec.push(h);
@@ -17069,6 +17137,7 @@ impl LEVM {
                     }
                 }
                 prefetch_codes_bounded(&codes_vec);
+                fetched_codes.extend(codes_vec.iter().copied());
                 active_txs = next_active;
             }
         };
@@ -17092,7 +17161,7 @@ impl LEVM {
             }
         }
         if !w0_txs.is_empty() {
-            run_window(w0_txs, 2);
+            run_window(w0_txs, MAX_IRA_FEEDER_PASSES);
         }
         if sync_cancel() {
             return;
@@ -17129,6 +17198,9 @@ impl LEVM {
                     slots: Vec::new(),
                     accounts: guaranteed_dirty_accts,
                 });
+                // Flush immediately so small blocks below the sink's batch threshold do not
+                // strand Wave-0B guaranteed-dirty Merkle prefetch entries.
+                writes.on_event(WarmWritesEvent::Flush);
             }
             if !sender_accts.is_empty() && !sync_cancel() {
                 let _ =
@@ -17190,13 +17262,16 @@ impl LEVM {
                 wave1_done,
                 external_sampler,
                 &discovery_gas,
+                false,
             );
         }
         let block_chain_config = store.get_chain_config()?;
         let cold = store_reads_are_cold();
         let fast_cpus = ethrex_common::utils::effective_fast_cpus();
         let feeder_writes = writes.filter(|w| {
-            w.always_active() || (discovery && cold) || warm_store_trie_prefetch_enabled(fast_cpus)
+            w.always_active()
+                || (discovery && (cold || ira_feeder_enabled))
+                || warm_store_trie_prefetch_enabled(fast_cpus)
         });
         let feeder_results = results.filter(|_| crypto.is_native_crypto());
         let ira_feeder_cancel = AtomicBool::new(false);
@@ -17209,7 +17284,7 @@ impl LEVM {
             }
         }
         std::thread::scope(|scope| {
-            let _feeder = std::thread::Builder::new()
+            let feeder_spawned = std::thread::Builder::new()
                 .name("ira-feeder".to_string())
                 .spawn_scoped(scope, || {
                     ethrex_common::utils::seed_inherited_baseline_affinity(inherited_baseline);
@@ -17231,7 +17306,8 @@ impl LEVM {
                     {
                         dispose_panic_payload(payload);
                     }
-                });
+                })
+                .is_ok();
             // Unwind-safe drop guard guarantees `ira_feeder_cancel` fires even if `warm_block_inner` panics.
             let _cancel_guard = FeederCancelGuard(&ira_feeder_cancel);
             Self::warm_block_inner(
@@ -17246,6 +17322,7 @@ impl LEVM {
                 wave1_done,
                 external_sampler,
                 &discovery_gas,
+                feeder_spawned,
             )
         })
     }
@@ -17269,6 +17346,7 @@ impl LEVM {
         // is `None` (committed by the caller only after both warming and execution finish).
         external_sampler: Option<&ColdBlockSampler>,
         discovery_gas: &DiscoveryGas,
+        ira_feeder_active: bool,
     ) -> Result<(), EvmError> {
         const HEAD_PRE_RECOVER_TXS: usize = 32;
         const HEAD_HEAVY_GAS: u64 = 1_000_000;
@@ -17284,15 +17362,23 @@ impl LEVM {
                     r.overlay.done.load(Ordering::Acquire) || r.circuit_breaker.is_tripped()
                 })
         };
+        let cold = store_reads_are_cold();
+        let effective_cold = cold || ira_feeder_active;
+        // On 6-core hosts where `ira-feeder` already occupies a thread alongside Core 0 + Wave-1,
+        // keep low-core lookahead/cutoff throttling active so light Wave-1 units overtaken by
+        // Core 0 yield immediately instead of contending with Core 0 and `ira-feeder`.
+        let disable_low_core_cutoff = cold && !ira_feeder_active;
         // Head and prelaunched tail units can discover or post before full sender recovery.
         if let Some(results) = results {
             results.read_ahead.set_coinbase(block.header.coinbase);
             results.read_ahead.set_gas(block.header.gas_limit);
+            results.read_ahead.set_cold_mode(cold && !ira_feeder_active);
         }
-        let cold = store_reads_are_cold();
         let fast_cpus = ethrex_common::utils::effective_fast_cpus();
         let writes = writes.filter(|w| {
-            w.always_active() || (discovery && cold) || warm_store_trie_prefetch_enabled(fast_cpus)
+            w.always_active()
+                || (discovery && effective_cold)
+                || warm_store_trie_prefetch_enabled(fast_cpus)
         });
         let block_chain_config = store.get_chain_config()?;
         let block_chain_id = block_chain_config.chain_id;
@@ -17323,11 +17409,12 @@ impl LEVM {
         };
         let txs = &block.body.transactions;
 
-        // Warm-store fast path: recover the first 32 senders fine-grained (~50 µs across all
-        // workers) so Core 0 hits cached senders immediately, then start warming `0..32` right
-        // away while recovering senders `32..N` concurrently in parallel. Requires >= 2 Rayon
-        // threads so head warming never sits queued behind a single-thread Wave-2 join.
-        let warmed = if !cold
+        // Warm-store and Ira-feeder fast path: recover the first 32 senders fine-grained (~50 µs
+        // across all workers) so Core 0 hits cached senders immediately, then start warming `0..32`
+        // + tail monsters right away while recovering senders `32..N` concurrently in parallel.
+        // When `ira_feeder_active`, `ira-feeder` handles static prefetch + coalesced discovery
+        // concurrently so we keep Head/Monster prelaunch without duplicating static prefetch.
+        let warmed = if (!cold || ira_feeder_active)
             && let Some(results) = results
             && txs.len() > HEAD_PRE_RECOVER_TXS
             && rayon::current_num_threads() >= 2
@@ -17401,7 +17488,8 @@ impl LEVM {
             let chain_id = chain_config.chain_id;
             let base_blob_fee_per_gas =
                 get_base_fee_per_blob_gas(block.header.excess_blob_gas, &evm_config)?;
-            if !defer_warm_wave1_done(fast_cpus)
+            if !effective_cold
+                && !defer_warm_wave1_done(fast_cpus)
                 && let Some(done) = wave1_done
             {
                 done.signal();
@@ -17452,7 +17540,8 @@ impl LEVM {
                         if aborted() || results.passed(unit) {
                             return;
                         }
-                        if allow_upfront
+                        if !disable_low_core_cutoff
+                            && allow_upfront
                             && fast_cpus <= LOW_CORE_WARM_LOOKAHEAD_MAX_CPUS
                             && let Some(core0_pos) = results.read_ahead.core0_progress()
                         {
@@ -17838,7 +17927,7 @@ impl LEVM {
                                     || (allow_upfront
                                         && batch_idx + 1 == batch.len()
                                         && ReadAhead::low_core_warm_cutoff_applies(
-                                            false,
+                                            disable_low_core_cutoff,
                                             tx.gas_limit(),
                                             fast_cpus,
                                         ))) {
@@ -18546,7 +18635,8 @@ impl LEVM {
                             writes,
                             Some(results),
                             discovery,
-                            false,
+                            effective_cold,
+                            ira_feeder_active,
                             sampler,
                             discovery_gas,
                             wave1_done,
@@ -18628,7 +18718,7 @@ impl LEVM {
                 )
             };
 
-            if cold {
+            if cold && !ira_feeder_active {
                 // Up-front t=0 batched prefetch of statically-known block keys on a cold store
                 // (senders, recipients, EIP-2930 access-list accounts+slots, EIP-7702 delegation
                 // targets, system contracts, coinbase, withdrawals). Dedup before probing the cache
@@ -18770,6 +18860,23 @@ impl LEVM {
                     || {
                         if let Err(payload) =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                const MAX_STATIC_PREFETCH_CODES: usize = 512;
+                                const MAX_STATIC_PREFETCH_CODE_BYTES: u64 = 4 * 1024 * 1024;
+                                const STATIC_PREFETCH_CODE_CHUNK: usize = 16;
+                                let mut seen_codes: SeededHashSet<H256> = Default::default();
+                                let mut discovered_codes: Vec<H256> = Vec::new();
+                                let mut record_codes = |hashes: Vec<H256>| {
+                                    for h in hashes {
+                                        if discovered_codes.len() >= MAX_STATIC_PREFETCH_CODES {
+                                            break;
+                                        }
+                                        if seen_codes.insert(h)
+                                            && !prefetch_store.has_resident_code(h)
+                                        {
+                                            discovered_codes.push(h);
+                                        }
+                                    }
+                                };
                                 let mut acct_chunks =
                                     prefetch_accounts.chunks(PREFETCH_ACCOUNT_CHUNK);
                                 let mut slot_chunks = prefetch_slots.chunks(PREFETCH_SLOT_CHUNK);
@@ -18784,19 +18891,29 @@ impl LEVM {
                                     }
                                     match (accts, slots) {
                                         (Some(a), Some(s)) => {
-                                            rayon::join(
-                                                || {
-                                                    if let Err(payload) = std::panic::catch_unwind(
+                                            let (acct_codes, _) = rayon::join(
+                                                || -> Option<Vec<H256>> {
+                                                    match std::panic::catch_unwind(
                                                         std::panic::AssertUnwindSafe(|| {
-                                                            if let Ok((_, counts)) = prefetch_store
-                                                                .prefetch_accounts_batched(a, true)
+                                                            if let Ok((codes, counts)) =
+                                                                prefetch_store
+                                                                    .prefetch_accounts_batched(
+                                                                        a, true,
+                                                                    )
                                                             {
                                                                 sampler
                                                                     .record_static_counts(counts);
+                                                                Some(codes)
+                                                            } else {
+                                                                None
                                                             }
                                                         }),
                                                     ) {
-                                                        dispose_panic_payload(payload);
+                                                        Ok(codes) => codes,
+                                                        Err(payload) => {
+                                                            dispose_panic_payload(payload);
+                                                            None
+                                                        }
                                                     }
                                                 },
                                                 || {
@@ -18814,14 +18931,18 @@ impl LEVM {
                                                     }
                                                 },
                                             );
+                                            if let Some(codes) = acct_codes {
+                                                record_codes(codes);
+                                            }
                                         }
                                         (Some(a), None) => {
-                                            let Ok((_, counts)) =
+                                            let Ok((codes, counts)) =
                                                 prefetch_store.prefetch_accounts_batched(a, true)
                                             else {
                                                 break;
                                             };
                                             sampler.record_static_counts(counts);
+                                            record_codes(codes);
                                         }
                                         (None, Some(s)) => {
                                             let Ok(counts) =
@@ -18832,6 +18953,29 @@ impl LEVM {
                                             sampler.record_static_counts(counts);
                                         }
                                         (None, None) => break,
+                                    }
+                                }
+                                // Batch-prefetch statically discovered contract bytecodes in
+                                // bounded 16-code chunks, checking `auth_stop()` before each chunk
+                                // so cancellation or Wave-1 completion stops within one small batch.
+                                let mut fetched_code_bytes = 0u64;
+                                for chunk in discovered_codes.chunks(STATIC_PREFETCH_CODE_CHUNK) {
+                                    let remaining_bytes = MAX_STATIC_PREFETCH_CODE_BYTES
+                                        .saturating_sub(fetched_code_bytes);
+                                    if auth_stop() || remaining_bytes == 0 {
+                                        break;
+                                    }
+                                    match prefetch_store.prefetch_codes_batched_bounded(
+                                        chunk,
+                                        true,
+                                        remaining_bytes,
+                                    ) {
+                                        Ok((bytes_warmed, _, counts)) => {
+                                            fetched_code_bytes =
+                                                fetched_code_bytes.saturating_add(bytes_warmed);
+                                            sampler.record_static_counts(counts);
+                                        }
+                                        Err(_) => break,
                                     }
                                 }
                                 // Follow-up AFTER static flat-KV reads finish (and strictly while
@@ -18873,6 +19017,7 @@ impl LEVM {
                                 results,
                                 discovery,
                                 cold,
+                                ira_feeder_active,
                                 sampler,
                                 discovery_gas,
                                 wave1_done,
@@ -18907,7 +19052,8 @@ impl LEVM {
                     writes,
                     results,
                     discovery,
-                    cold,
+                    effective_cold,
+                    ira_feeder_active,
                     sampler,
                     discovery_gas,
                     wave1_done,
@@ -19244,6 +19390,7 @@ impl LEVM {
         results: Option<&WarmedTxs>,
         discovery: bool,
         cold: bool,
+        ira_feeder_active: bool,
         sampler: &BlockReadSampler<'_>,
         discovery_gas: &DiscoveryGas,
         wave1_done: Option<&dyn Wave1DoneSignal>,
@@ -19460,6 +19607,7 @@ impl LEVM {
                 results,
                 discovery,
                 cold,
+                ira_feeder_active,
                 sampler,
                 discovery_gas,
                 wave1_done,
@@ -19508,6 +19656,7 @@ impl LEVM {
         results: Option<&WarmedTxs>,
         discovery: bool,
         cold: bool,
+        ira_feeder_active: bool,
         sampler: &BlockReadSampler<'_>,
         discovery_gas: &DiscoveryGas,
         wave1_done: Option<&dyn Wave1DoneSignal>,
@@ -19527,13 +19676,18 @@ impl LEVM {
                 })
         };
         let fast_cpus = ethrex_common::utils::effective_fast_cpus();
-        let discover = discovery && cold;
+        // When `ira-feeder` is concurrently running coalesced multi-tx discovery over the shared
+        // Ira Arena, Wave-1 workers skip duplicate per-unit cold `DiscoveryDb` passes (while
+        // preserving heavy upfront discovery and warm-store probes via `discovery`) and keep
+        // low-core cutoff throttling active so overtaken light units do not contend with Core 0
+        // and `ira-feeder`.
+        let discover = discovery && cold && !ira_feeder_active;
         // On a warm store with spare cores (`> 6` fast CPUs), the warmer is not competing for
         // cold NVMe IOPS or saturating the host, so release the concurrent merkleizer immediately
         // to flush storage tries in parallel with execution instead of dumping flushes into drain.
         // On `<= 6`-CPU hosts (`SIGMA`), keep the merkleizer at `exec_warming` during active
         // Wave-1 warming and release `wave1_done` as soon as the first Wave-1 worker finishes.
-        if !discover
+        if !cold
             && !defer_warm_wave1_done(fast_cpus)
             && let Some(done) = wave1_done
         {
@@ -19544,6 +19698,7 @@ impl LEVM {
         // On <= 16-CPU hosts with a warm flat-KV store (`nuc6t`, `s6`, `ccd16`), skipping mid-exec
         // trie sweeps avoids stealing CPU from Core 0 / Wave-1 / Wave-2.
         let writes = writes.filter(|_| discover || warm_store_trie_prefetch_enabled(fast_cpus));
+        let low_core_cutoff_cold = cold && !ira_feeder_active;
         // Workers take units in order from a shared counter, so units start in the order
         // they were sorted: a parallel iterator would split the list and start halfway in.
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -19677,7 +19832,7 @@ impl LEVM {
                         && (unit.shadow_prewarm
                             || (position == unit.last_position()
                                 && ReadAhead::low_core_warm_cutoff_applies(
-                                    cold,
+                                    low_core_cutoff_cold,
                                     tx.gas_limit(),
                                     fast_cpus,
                                 ))) {
@@ -20373,7 +20528,7 @@ impl LEVM {
                 let is_probe = !unit.prior_head_sender
                     && !unit.shadow_prewarm
                     && i.is_multiple_of(DISCOVERY_PROBE_EVERY);
-                if !cold
+                if !low_core_cutoff_cold
                     && fast_cpus <= LOW_CORE_WARM_LOOKAHEAD_MAX_CPUS
                     && n_txs > LOW_CORE_WARM_MIN_LEAD
                     && !is_probe
@@ -20599,7 +20754,7 @@ impl LEVM {
                             db.tx_reads = Some(TxReads::default());
                             let use_cutoff = near_frontier
                                 || ReadAhead::low_core_warm_cutoff_applies(
-                                    cold,
+                                    low_core_cutoff_cold,
                                     tx.gas_limit(),
                                     fast_cpus,
                                 );
@@ -27917,6 +28072,42 @@ mod reuse_tests {
         assert_eq!(read_ahead.posted_wave1.load(Ordering::Acquire), 1);
         assert!(matches!(read_ahead.take_posted(), Some((1, Some(_)))));
         assert!(read_ahead.take_posted().is_none());
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn cold_mode_lowers_read_ahead_threshold_and_handles_late_toggle() {
+        let slots = WarmedTxs::new(8);
+        let ra = &slots.read_ahead;
+        ra.set_gas(0);
+        assert_eq!(ra.cold_read_threshold(), READ_AHEAD_AFTER_COLD_READS);
+
+        ra.set_cold_mode(true);
+        assert_eq!(ra.cold_read_threshold(), READ_AHEAD_AFTER_COLD_READS_COLD);
+
+        ra.arm(0);
+        for _ in 0..READ_AHEAD_AFTER_COLD_READS_COLD - 1 {
+            ra.count_store_read(true, true, true);
+        }
+        assert!(ra.take_posted().is_none());
+        ra.count_store_read(true, true, true);
+        assert!(matches!(ra.take_posted(), Some((0, None))));
+        // Additional cold reads for the same armed tx must not double-post.
+        ra.count_store_read(true, true, true);
+        assert!(ra.take_posted().is_none());
+
+        // Late toggle: even if Core 0 crossed the cold threshold before `set_cold_mode(true)`,
+        // the next slow read still fires cleanly.
+        ra.disarm(0);
+        ra.set_cold_mode(false);
+        ra.arm(1);
+        for _ in 0..READ_AHEAD_AFTER_COLD_READS_COLD + 2 {
+            ra.count_store_read(true, true, true);
+        }
+        assert!(ra.take_posted().is_none());
+        ra.set_cold_mode(true);
+        ra.count_store_read(true, true, true);
+        assert!(matches!(ra.take_posted(), Some((1, None))));
     }
 
     #[cfg(feature = "rayon")]
