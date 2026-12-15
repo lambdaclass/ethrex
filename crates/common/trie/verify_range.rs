@@ -213,12 +213,19 @@ fn process_proof_nodes(
     //   1. Nodes that fall within bounds will be filtered out.
     //   2. Nodes for which we have the proof will push themselves into the queue.
     //   3. Nodes for which we do not have the proof are treated as external references.
-    let mut stack = VecDeque::from_iter([(
+    //
+    // The root is visited as a child at the empty path, so a root leaf gets its full key as
+    // its path and is compared with the bounds like any other leaf.
+    let mut stack = VecDeque::new();
+    num_right_references += visit_child_node(
+        &mut stack,
+        &mut external_references,
+        &proof,
+        &bounds,
+        first_key.as_ref(),
         Nibbles::default(),
-        proof.get_node(root)?.ok_or(TrieError::Verify(format!(
-            "root node missing from proof: {root:?}"
-        )))?,
-    )]);
+        NodeRef::Hash(root),
+    )?;
     while let Some((mut current_path, current_node)) = stack.pop_front() {
         let value = match current_node {
             Node::Branch(node) => {
@@ -290,6 +297,9 @@ fn visit_child_node(
         unreachable!()
     };
 
+    // left_bound < partial_path && right_bound < partial_path
+    let mut is_right_of_bounds = cmp_l.is_lt() && cmp_r.is_lt();
+
     match proof.get_node(hash)? {
         Some(node) => {
             // Handle proofs of absences in the left bound.
@@ -317,6 +327,11 @@ fn visit_child_node(
                 // Append implicit leaf extension when pushing leaves.
                 if let Node::Leaf(node) = &node {
                     partial_path.extend(&node.partial);
+                    // A leaf holds a single key, which can sort to the right of a bound
+                    // even when the path to the leaf is a prefix of that bound, so compare
+                    // the full key.
+                    is_right_of_bounds = left_bound.compare_prefix(&partial_path).is_lt()
+                        && right_bound.compare_prefix(&partial_path).is_lt();
                 }
                 if right_bound.compare_prefix(&partial_path).is_lt() {
                     external_refs.push((partial_path.clone(), hash));
@@ -334,8 +349,5 @@ fn visit_child_node(
         }
     }
 
-    // left_bound < partial_path && right_bound < partial_path
-    let n_right_references = if cmp_l.is_lt() && cmp_r.is_lt() { 1 } else { 0 };
-
-    Ok(n_right_references)
+    Ok(usize::from(is_right_of_bounds))
 }

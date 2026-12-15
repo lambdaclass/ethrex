@@ -143,6 +143,87 @@ fn test_inlined_outside_right_bound() {
     .unwrap();
 }
 
+/// A key of 32 bytes: `first` followed by `rest` repeated.
+fn key(first: u8, rest: u8) -> H256 {
+    let mut key = [rest; 32];
+    key[0] = first;
+    H256(key)
+}
+
+/// A trie with a leaf below 0x10 and a single leaf at 0x15..55, which hangs from the root
+/// branch at nibble 1 with the rest of its key compressed into the leaf.
+fn trie_with_compressed_leaf() -> (Trie, H256) {
+    let mut trie = Trie::new_temp();
+    for key in [key(0x05, 0x05), key(0x15, 0x55)] {
+        trie.insert(key.0.to_vec(), key.0.to_vec()).unwrap();
+    }
+    let root = trie.hash(&NativeCrypto).unwrap();
+    (trie, root)
+}
+
+#[test]
+fn verify_range_absence_proof_rejects_compressed_leaf_after_left_bound() {
+    let (trie, root) = trie_with_compressed_leaf();
+    // The left bound shares nibble 1 with the leaf at 0x15..55, which sorts after it.
+    let left_bound = key(0x10, 0x00);
+    let proof = trie.get_proof(&left_bound.0.to_vec()).unwrap();
+    assert!(verify_range(root, &left_bound, &[], &[], &proof).is_err());
+}
+
+#[test]
+fn verify_range_absence_proof_accepts_compressed_leaf_before_left_bound() {
+    let (trie, root) = trie_with_compressed_leaf();
+    // The left bound shares nibble 1 with the leaf at 0x15..55, which sorts before it.
+    let left_bound = key(0x18, 0x00);
+    let proof = trie.get_proof(&left_bound.0.to_vec()).unwrap();
+    let fetch_more = verify_range(root, &left_bound, &[], &[], &proof).unwrap();
+    assert!(!fetch_more);
+}
+
+/// A trie holding a single key, so its root is a leaf.
+fn trie_with_root_leaf(leaf_key: H256) -> (Trie, H256) {
+    let mut trie = Trie::new_temp();
+    trie.insert(leaf_key.0.to_vec(), leaf_key.0.to_vec())
+        .unwrap();
+    let root = trie.hash(&NativeCrypto).unwrap();
+    (trie, root)
+}
+
+#[test]
+fn verify_range_absence_proof_rejects_root_leaf_at_left_bound() {
+    let leaf_key = key(0x42, 0x42);
+    let (trie, root) = trie_with_root_leaf(leaf_key);
+    let proof = trie.get_proof(&leaf_key.0.to_vec()).unwrap();
+    assert!(verify_range(root, &leaf_key, &[], &[], &proof).is_err());
+}
+
+#[test]
+fn verify_range_absence_proof_rejects_root_leaf_after_left_bound() {
+    let (trie, root) = trie_with_root_leaf(key(0x42, 0x42));
+    let left_bound = key(0x41, 0x00);
+    let proof = trie.get_proof(&left_bound.0.to_vec()).unwrap();
+    assert!(verify_range(root, &left_bound, &[], &[], &proof).is_err());
+}
+
+#[test]
+fn verify_range_absence_proof_accepts_root_leaf_before_left_bound() {
+    let (trie, root) = trie_with_root_leaf(key(0x42, 0x42));
+    let left_bound = key(0x43, 0x00);
+    let proof = trie.get_proof(&left_bound.0.to_vec()).unwrap();
+    let fetch_more = verify_range(root, &left_bound, &[], &[], &proof).unwrap();
+    assert!(!fetch_more);
+}
+
+#[test]
+fn verify_range_one_element_proves_root_leaf() {
+    let leaf_key = key(0x42, 0x42);
+    let (trie, root) = trie_with_root_leaf(leaf_key);
+    let proof = trie.get_proof(&leaf_key.0.to_vec()).unwrap();
+    let fetch_more =
+        verify_range(root, &leaf_key, &[leaf_key], &[leaf_key.0.to_vec()], &proof).unwrap();
+    assert!(!fetch_more);
+}
+
 // Proptests for verify_range
 proptest! {
 
@@ -319,6 +400,82 @@ proptest! {
             // Our trie contains more elements to the right
             assert!(fetch_more)
         }
+    }
+
+    #[test]
+    // Special Case: No values, one edge proof at any left bound: it proves the absence exactly
+    // when no key is at or after the left bound
+    fn proptest_verify_range_no_values_any_left_bound(data in btree_set(vec(any::<u8>(), 32), 1..50), left_bound in vec(any::<u8>(), 32)) {
+        // Build trie
+        let mut trie = Trie::new_temp();
+        for val in data.iter() {
+            trie.insert(val.clone(), val.clone()).unwrap()
+        }
+        let root = trie.hash(&NativeCrypto).unwrap();
+        let proof = trie.get_proof(&left_bound).unwrap();
+        let result = verify_range(root, &H256::from_slice(&left_bound), &[], &[], &proof);
+        if data.range(left_bound..).next().is_some() {
+            assert!(result.is_err());
+        } else {
+            assert!(!result.unwrap());
+        }
+    }
+
+    #[test]
+    // Special Case: No values, one edge proof next to the last key, sharing all but its last
+    // byte: it proves the absence exactly when the left bound is after the last key
+    fn proptest_verify_range_no_values_next_to_last_key(data in btree_set(vec(any::<u8>(), 32), 1..200), after_last_key in bool::ANY) {
+        let mut left_bound = data.last().unwrap().clone();
+        if after_last_key {
+            if left_bound[31] == u8::MAX {
+                // Skip test
+                return Ok(());
+            }
+            left_bound[31] += 1;
+        } else {
+            if left_bound[31] == 0 {
+                // Skip test
+                return Ok(());
+            }
+            left_bound[31] -= 1;
+        }
+        // Build trie
+        let mut trie = Trie::new_temp();
+        for val in data.iter() {
+            trie.insert(val.clone(), val.clone()).unwrap()
+        }
+        let root = trie.hash(&NativeCrypto).unwrap();
+        let proof = trie.get_proof(&left_bound).unwrap();
+        let result = verify_range(root, &H256::from_slice(&left_bound), &[], &[], &proof);
+        if after_last_key {
+            assert!(!result.unwrap());
+        } else {
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    // Ranges of small tries, down to a single leaf at the root: more is reported exactly when
+    // a key after the range exists
+    fn proptest_verify_range_small_trie(data in btree_set(vec(any::<u8>(), 32), 1..8), start in any::<usize>(), len in any::<usize>()) {
+        let data = data.into_iter().collect::<Vec<_>>();
+        // Build trie
+        let mut trie = Trie::new_temp();
+        for val in data.iter() {
+            trie.insert(val.clone(), val.clone()).unwrap()
+        }
+        let root = trie.hash(&NativeCrypto).unwrap();
+        // Select range to prove
+        let start = start % data.len();
+        let end = start + len % (data.len() - start);
+        let values = data[start..=end].to_vec();
+        let keys = values.iter().map(|a| H256::from_slice(a)).collect::<Vec<_>>();
+        // Generate proofs
+        let mut proof = trie.get_proof(&values[0]).unwrap();
+        proof.extend(trie.get_proof(values.last().unwrap()).unwrap());
+        // Verify the range proof
+        let fetch_more = verify_range(root, &keys[0], &keys, &values, &proof).unwrap();
+        assert_eq!(fetch_more, end < data.len() - 1);
     }
 
 // Unsuccesful Cases
