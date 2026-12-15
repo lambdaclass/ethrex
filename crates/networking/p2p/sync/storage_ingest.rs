@@ -26,7 +26,7 @@ use ethrex_storage::Store;
 use ethrex_storage::store::StorageUpdates;
 use ethrex_trie::{TrieNode, verify_range};
 use indexmap::IndexMap;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, trace, warn};
 
@@ -58,8 +58,28 @@ pub const WRITER_SHARD_QUEUE_DEPTH: usize = 64;
 /// Number of flat account entries buffered per shard before flushing a sorted segment (~18 MiB).
 const ACCOUNT_SHARD_FLUSH_ENTRIES: usize = 131_072;
 
-/// Number of flat storage slots buffered per shard before flushing a sorted segment (~20 MiB).
-const STORAGE_SHARD_FLUSH_SLOTS: usize = 262_144;
+/// Number of flat storage slots buffered per shard before flushing a sorted segment (`3.0 MiB`
+/// exact capacity via `reserve_exact` + chunked ingestion — never doubles; `16 * 3 = 48 MiB`).
+const STORAGE_SHARD_FLUSH_SLOTS: usize = 32_768;
+
+/// Maximum queued replacement-account tombstones per shard before triggering a flush
+/// (`16 * (65,536 + 8,192) * 33 B <= 38 MiB` worst-case HashSet tables across all 16 shards,
+/// freed via `HashSet::new()` / `std::mem::take` on every flush).
+const MAX_STORAGE_SHARD_PENDING_REPLACES: usize = 4_096;
+
+/// Aggregate RAM ceiling (in KiB) for unique queued `Arc<[(H256, U256)]>` payloads across all 16
+/// shard writer channels (`32 MiB`). Charged once per shared-root `Arc` (preserving deduplication).
+const MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB: usize = 32 * 1024;
+
+/// Aggregate RAM ceiling (in KiB) across all concurrent in-flight storage shard flush vectors,
+/// `sort_by` stable-sort scratch (`2x` vector capacity), 256 KiB write buffers, and replacement
+/// scratch (`48 MiB`, including shutdown tail flushes).
+/// Combined worst-case transient RAM across `ParallelFlatStorageWriters` + 4 concurrent replace
+/// overlays (excluding persistent per-shard sparse indexes owned by `SnapFlatStaging`):
+/// `32 MiB` queued `Arc`s + `48 MiB` active `buf`s + `~54 MiB` active HashSets (incl. transient
+/// resize) + `48 MiB` in-flight flushes/sorts + `~19 MiB` replacement overlays/flush snapshots
+/// = `~201 MiB < 256 MiB`.
+const MAX_STORAGE_WRITER_INFLIGHT_FLUSH_KIB: usize = 48 * 1024;
 
 /// Number of trie nodes buffered per shard before issuing a RocksDB/Store write batch.
 const TRIE_SHARD_FLUSH_NODES: usize = 20_000;
@@ -145,6 +165,9 @@ pub struct StorageIngestStats {
     /// Accounts that received at least one verified storage range or verified empty interval
     /// during this round (used to distinguish genuine progress from unservable roots).
     pub progressed_accounts: HashSet<H256>,
+    /// Accounts that received a partial (non-complete-range) storage write during this round and
+    /// therefore may hold incomplete staged slots on disk if the round stops before completion.
+    pub touched_accounts: HashSet<H256>,
     pub wait_peer_ms: u64,
     pub verify_cpu_ms: u64,
     pub disk_write_ms: u64,
@@ -324,6 +347,10 @@ impl ParallelFlatAccountWriters {
 struct FlatStorageWriteMsg {
     account: H256,
     slots: Arc<[(H256, U256)]>,
+    /// Shared byte-budget permit charged once per unique `Arc<[(H256, U256)]>` payload in
+    /// `push_shared_with_replace` and released when the last owner's shard worker finishes
+    /// ingesting `slots` (bounds aggregate queued payload RAM across all 16 channels to <= 64 MiB).
+    _payload_permit: Arc<tokio::sync::OwnedSemaphorePermit>,
     /// When true, clear any previously staged slots for `account` before writing this complete
     /// storage range so stale slots from a prior pivot/crash can never survive (P1-2).
     replace_account: bool,
@@ -337,6 +364,7 @@ struct FlatStorageWriteMsg {
 pub struct ParallelFlatStorageWriters {
     senders: [Option<mpsc::Sender<FlatStorageWriteMsg>>; SHARD_COUNT],
     handles: Vec<JoinHandle<Result<(), SyncError>>>,
+    queue_mem_sem: Arc<tokio::sync::Semaphore>,
     cancelled: Arc<AtomicBool>,
     queue_depth: Arc<AtomicUsize>,
     disk_write_us: Arc<AtomicU64>,
@@ -365,6 +393,15 @@ impl ParallelFlatStorageWriters {
         // Bound concurrent replacement scans across all 16 shard writers to at most 4
         // (<= 4 * 64 = 256 open segment FDs) so `ulimit -n 1024` can never hit EMFILE.
         let replace_scan_sem = Arc::new(tokio::sync::Semaphore::new(4));
+        // Shared byte-budget semaphores (1 KiB permits):
+        // - `queue_mem_sem`: <= 64 MiB unique queued `Arc<[(H256, U256)]>` payloads across 16 channels
+        // - `flush_mem_sem`: <= 64 MiB concurrent in-flight flush vectors + write buffers + replaces
+        let queue_mem_sem = Arc::new(tokio::sync::Semaphore::new(
+            MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB,
+        ));
+        let flush_mem_sem = Arc::new(tokio::sync::Semaphore::new(
+            MAX_STORAGE_WRITER_INFLIGHT_FLUSH_KIB,
+        ));
 
         for (shard, slot) in senders.iter_mut().enumerate() {
             let cycle_guard = barrier.clone().read_owned().await;
@@ -376,11 +413,11 @@ impl ParallelFlatStorageWriters {
             let dus = disk_write_us.clone();
             let sw = slots_written.clone();
             let replace_sem = replace_scan_sem.clone();
+            let mem_sem = flush_mem_sem.clone();
 
             handles.push(tokio::spawn(async move {
                 let _cycle_guard = cycle_guard;
-                let mut buf: Vec<(H256, H256, U256)> =
-                    Vec::with_capacity(STORAGE_SHARD_FLUSH_SLOTS);
+                let mut buf: Vec<(H256, H256, U256)> = Vec::new();
                 let mut buf_accounts: HashSet<H256> = HashSet::new();
                 let mut pending_replaces: HashSet<H256> = HashSet::new();
                 let mut prev_flush: Option<JoinHandle<Result<u64, SyncError>>> = None;
@@ -404,65 +441,101 @@ impl ParallelFlatStorageWriters {
                     if msg.replace_account {
                         // P2-2: Only scan `buf` when `msg.account` actually has buffered slots
                         // in memory (O(1) skip for distinct single-slot replacements), and batch
-                        // on-disk tombstone replacement once per 20 MiB shard flush.
+                        // on-disk tombstone replacement once per shard flush.
                         if buf_accounts.remove(&msg.account) {
                             buf.retain(|(a, _, _)| *a != msg.account);
                         }
                         pending_replaces.insert(msg.account);
                     }
-                    buf_accounts.insert(msg.account);
-                    buf.reserve(msg.slots.len());
-                    for &(slot_hash, val) in msg.slots.iter() {
-                        buf.push((msg.account, slot_hash, val));
-                    }
-                    if buf.len() >= STORAGE_SHARD_FLUSH_SLOTS {
-                        // Pipeline: wait for at most 1 prior in-flight flush (preserving strict
-                        // per-shard FIFO ordering) while draining `rx` into `buf` concurrently.
-                        if let Some(handle) = prev_flush.take() {
-                            let flushed_count = handle.await??;
-                            sw.fetch_add(flushed_count, Ordering::Relaxed);
-                            SNAP_TELEMETRY.record_persisted_slots(flushed_count);
-                            METRICS.storage_leaves_inserted.inc_by(flushed_count);
+                    // Chunk incoming slots so `buf` NEVER exceeds `STORAGE_SHARD_FLUSH_SLOTS`
+                    // (`3.0 MiB` exact capacity, zero Vec doubling beyond 3 MiB).
+                    let mut offset = 0usize;
+                    let mut force_replace_flush =
+                        pending_replaces.len() >= MAX_STORAGE_SHARD_PENDING_REPLACES;
+                    while offset < msg.slots.len() || force_replace_flush {
+                        if offset < msg.slots.len() {
+                            if buf.is_empty() {
+                                buf.reserve_exact(STORAGE_SHARD_FLUSH_SLOTS);
+                            }
+                            let space = STORAGE_SHARD_FLUSH_SLOTS.saturating_sub(buf.len());
+                            let take = (msg.slots.len() - offset).min(space);
+                            buf_accounts.insert(msg.account);
+                            for &(slot_hash, val) in &msg.slots[offset..offset + take] {
+                                buf.push((msg.account, slot_hash, val));
+                            }
+                            offset += take;
                         }
-                        let to_flush = std::mem::replace(
-                            &mut buf,
-                            Vec::with_capacity(STORAGE_SHARD_FLUSH_SLOTS),
-                        );
-                        buf_accounts.clear();
-                        let replaces: Vec<H256> = pending_replaces.drain().collect();
-                        let flushed_count = u64::try_from(to_flush.len()).unwrap_or(u64::MAX);
-                        let st = staging.clone();
-                        let dus_inner = dus.clone();
-                        let replace_permit = if !replaces.is_empty() {
-                            Some(
-                                replace_sem
-                                    .clone()
-                                    .acquire_owned()
-                                    .await
-                                    .map_err(|_| SyncError::FlatStatePoisoned)?,
+                        if buf.len() >= STORAGE_SHARD_FLUSH_SLOTS || force_replace_flush {
+                            force_replace_flush = false;
+                            // Pipeline: wait for at most 1 prior in-flight flush (preserving strict
+                            // per-shard FIFO ordering) while draining `rx` into `buf` concurrently.
+                            if let Some(handle) = prev_flush.take() {
+                                let flushed_count = handle.await??;
+                                sw.fetch_add(flushed_count, Ordering::Relaxed);
+                                SNAP_TELEMETRY.record_persisted_slots(flushed_count);
+                                METRICS.storage_leaves_inserted.inc_by(flushed_count);
+                            }
+                            let to_flush = std::mem::take(&mut buf);
+                            // Free HashSet backing tables on flush so idle/post-burst shards do
+                            // not retain peak allocation across all 16 shards.
+                            buf_accounts = HashSet::new();
+                            let replaces: Vec<H256> =
+                                std::mem::take(&mut pending_replaces).into_iter().collect();
+                            let flushed_count = to_flush.len() as u64;
+                            // Charge 2x slot vec capacity (vec + `sort_by` stable-sort scratch) +
+                            // 256 KiB BufWriter + replacement scratch.
+                            let flush_kib = u32::try_from(
+                                to_flush
+                                    .capacity()
+                                    .saturating_mul(std::mem::size_of::<(H256, H256, U256)>())
+                                    .saturating_mul(2)
+                                    .saturating_add(replaces.len().saturating_mul(64))
+                                    .saturating_add(256 * 1024)
+                                    .div_ceil(1024)
+                                    .clamp(1, MAX_STORAGE_WRITER_INFLIGHT_FLUSH_KIB),
                             )
-                        } else {
-                            None
-                        };
-                        prev_flush = Some(tokio::task::spawn_blocking(
-                            move || -> Result<u64, SyncError> {
-                                let t0 = Instant::now();
-                                if !replaces.is_empty() {
-                                    st.clear_accounts_storage_for_replacement_batch(
-                                        shard, &replaces,
-                                    )?;
-                                    drop(replace_permit);
-                                }
-                                st.write_storage_batch(shard, to_flush)?;
-                                let elapsed = t0.elapsed();
-                                dus_inner.fetch_add(
-                                    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
-                                    Ordering::Relaxed,
-                                );
-                                SNAP_TELEMETRY.record_disk_write(elapsed);
-                                Ok(flushed_count)
-                            },
-                        ));
+                            .unwrap_or(u32::MAX);
+                            let mem_permit = mem_sem
+                                .clone()
+                                .acquire_many_owned(flush_kib)
+                                .await
+                                .map_err(|_| SyncError::FlatStatePoisoned)?;
+                            let st = staging.clone();
+                            let dus_inner = dus.clone();
+                            let replace_permit = if !replaces.is_empty() {
+                                Some(
+                                    replace_sem
+                                        .clone()
+                                        .acquire_owned()
+                                        .await
+                                        .map_err(|_| SyncError::FlatStatePoisoned)?,
+                                )
+                            } else {
+                                None
+                            };
+                            prev_flush = Some(tokio::task::spawn_blocking(
+                                move || -> Result<u64, SyncError> {
+                                    let _mem_permit = mem_permit;
+                                    let t0 = Instant::now();
+                                    if !replaces.is_empty() {
+                                        st.clear_accounts_storage_for_replacement_batch(
+                                            shard, &replaces,
+                                        )?;
+                                        drop(replace_permit);
+                                    }
+                                    if !to_flush.is_empty() {
+                                        st.write_storage_batch(shard, to_flush)?;
+                                    }
+                                    let elapsed = t0.elapsed();
+                                    dus_inner.fetch_add(
+                                        u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
+                                        Ordering::Relaxed,
+                                    );
+                                    SNAP_TELEMETRY.record_disk_write(elapsed);
+                                    Ok(flushed_count)
+                                },
+                            ));
+                        }
                     }
                 }
                 if let Some(handle) = prev_flush.take() {
@@ -471,11 +544,28 @@ impl ParallelFlatStorageWriters {
                     SNAP_TELEMETRY.record_persisted_slots(flushed_count);
                     METRICS.storage_leaves_inserted.inc_by(flushed_count);
                 }
+                drop(buf_accounts);
                 if (!buf.is_empty() || !pending_replaces.is_empty())
                     && !cancelled.load(Ordering::Acquire)
                 {
                     let flushed_count = u64::try_from(buf.len()).unwrap_or(u64::MAX);
-                    let replaces: Vec<H256> = pending_replaces.drain().collect();
+                    let replaces: Vec<H256> =
+                        std::mem::take(&mut pending_replaces).into_iter().collect();
+                    let flush_kib = u32::try_from(
+                        buf.capacity()
+                            .saturating_mul(std::mem::size_of::<(H256, H256, U256)>())
+                            .saturating_mul(2)
+                            .saturating_add(replaces.len().saturating_mul(64))
+                            .saturating_add(256 * 1024)
+                            .div_ceil(1024)
+                            .clamp(1, MAX_STORAGE_WRITER_INFLIGHT_FLUSH_KIB),
+                    )
+                    .unwrap_or(u32::MAX);
+                    let mem_permit = mem_sem
+                        .clone()
+                        .acquire_many_owned(flush_kib)
+                        .await
+                        .map_err(|_| SyncError::FlatStatePoisoned)?;
                     let st = staging.clone();
                     let dus_inner = dus.clone();
                     let replace_permit = if !replaces.is_empty() {
@@ -490,6 +580,7 @@ impl ParallelFlatStorageWriters {
                         None
                     };
                     tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
+                        let _mem_permit = mem_permit;
                         let t0 = Instant::now();
                         if !replaces.is_empty() {
                             st.clear_accounts_storage_for_replacement_batch(shard, &replaces)?;
@@ -521,6 +612,7 @@ impl ParallelFlatStorageWriters {
         Self {
             senders,
             handles,
+            queue_mem_sem,
             cancelled,
             queue_depth,
             disk_write_us,
@@ -530,6 +622,7 @@ impl ParallelFlatStorageWriters {
 
     /// Push a verified slice of slots for one or more shared-root owner accounts.
     /// Shared owners share the same `Arc<[(H256, U256)]>` allocation with zero cloning.
+    #[allow(dead_code)]
     pub async fn push_shared(
         &self,
         accounts: &[H256],
@@ -552,17 +645,38 @@ impl ParallelFlatStorageWriters {
         let Some((&last, others)) = accounts.split_last() else {
             return Err(SnapError::NoAccountHashes);
         };
+        // Charge the shared `Arc<[(H256, U256)]>` allocation ONCE across all shared owners,
+        // bounding aggregate queued payload RAM across all 16 channels to `<= 64 MiB`.
+        let payload_kib = slots
+            .len()
+            .saturating_mul(std::mem::size_of::<(H256, U256)>())
+            .div_ceil(1024)
+            .clamp(1, MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB) as u32;
+        let payload_permit = Arc::new(
+            self.queue_mem_sem
+                .clone()
+                .acquire_many_owned(payload_kib)
+                .await
+                .map_err(|_| SnapError::InternalError("flat storage writer closed".into()))?,
+        );
         for &account in others {
-            self.send_one(account, Arc::clone(&slots), replace_account)
-                .await?;
+            self.send_one(
+                account,
+                Arc::clone(&slots),
+                Arc::clone(&payload_permit),
+                replace_account,
+            )
+            .await?;
         }
-        self.send_one(last, slots, replace_account).await
+        self.send_one(last, slots, payload_permit, replace_account)
+            .await
     }
 
     async fn send_one(
         &self,
         account: H256,
         slots: Arc<[(H256, U256)]>,
+        payload_permit: Arc<tokio::sync::OwnedSemaphorePermit>,
         replace_account: bool,
     ) -> Result<(), SnapError> {
         let shard = shard_for_account(account);
@@ -575,6 +689,7 @@ impl ParallelFlatStorageWriters {
         tx.send(FlatStorageWriteMsg {
             account,
             slots,
+            _payload_permit: payload_permit,
             replace_account,
         })
         .await
@@ -613,6 +728,18 @@ impl ParallelFlatStorageWriters {
             self.disk_write_us.load(Ordering::Relaxed) / 1_000,
             self.slots_written.load(Ordering::Relaxed),
         ))
+    }
+
+    /// Cancel all 16 shard writers immediately (skipping buffered tail flushes) and await every
+    /// spawned writer task so all `Arc<SnapFlatStaging>` clones are deterministically released.
+    pub async fn cancel_and_drain(mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        for slot in &mut self.senders {
+            let _ = slot.take();
+        }
+        for handle in std::mem::take(&mut self.handles) {
+            let _ = handle.await;
+        }
     }
 }
 
@@ -1717,6 +1844,9 @@ pub async fn stream_storage_ranges_flat(
                         // keys from an earlier pivot or crash can never resurrect.
                         let is_complete_range =
                             task_start_hash.is_zero() && hash_end.is_none() && completed[index];
+                        if !is_complete_range {
+                            stats.touched_accounts.extend(accounts.iter().copied());
+                        }
                         if let Err(err) = writers
                             .push_shared_with_replace(
                                 accounts,
@@ -2182,11 +2312,33 @@ async fn request_flat_storage_worker(
 // PIPELINED EARLY ACCOUNT -> STORAGE STREAMER (OVERLAPS WITH ACCOUNT DOWNLOAD)
 // =============================================================================
 
+/// Compute a non-starving concurrent batch cap for early Account -> Storage overlap based on the
+/// live snap peer count so cold startup's initial account + header ramp always keeps priority,
+/// while spare peers saturate storage downloads once `>= 16` peers connect.
+#[inline]
+pub(crate) fn early_storage_inflight_cap(snap_peers: usize) -> usize {
+    const MAX_EARLY_INFLIGHT: usize = 48;
+    if snap_peers == 0 {
+        0
+    } else if snap_peers < 8 {
+        1
+    } else if snap_peers < 16 {
+        snap_peers / 2
+    } else {
+        (snap_peers * 2).min(MAX_EARLY_INFLIGHT)
+    }
+}
+
 /// Receives verified `(account_hash, storage_root)` pairs while account ranges are
-/// still downloading and immediately fetches small/medium contract storages in
-/// parallel on spare peer permits, recording completed `verified_storage_roots`!
+/// still downloading (including cold syncs with concurrent historical headers!) and
+/// immediately fetches small/medium contract storages in parallel on spare peer permits,
+/// with live pivot-refresh tracking, shared-root deduplication, and exact touched tracking.
+type EarlyEnqueueBatch = (u64, Vec<(H256, H256)>);
+
 pub struct EarlyFlatStoragePipeline {
-    tx: Option<mpsc::Sender<Vec<(H256, H256)>>>,
+    tx: Option<mpsc::Sender<EarlyEnqueueBatch>>,
+    pivot_tx: watch::Sender<(u64, BlockHeader)>,
+    pivot_epoch: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
     handle: Option<JoinHandle<Result<EarlyStorageResult, SyncError>>>,
 }
@@ -2202,6 +2354,9 @@ impl Drop for EarlyFlatStoragePipeline {
 pub struct EarlyStorageResult {
     /// Accounts whose full storage was downloaded and cryptographically verified during account download.
     pub verified_roots: HashMap<H256, H256>,
+    /// Every account for which ANY storage slot was written to flat staging during early overlap
+    /// (always a superset of `verified_roots.keys()`).
+    pub touched_accounts: HashSet<H256>,
     pub stats: StorageIngestStats,
 }
 
@@ -2214,127 +2369,411 @@ impl EarlyFlatStoragePipeline {
         let writers = ParallelFlatStorageWriters::spawn(staging).await;
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_worker = cancelled.clone();
-        let (tx, mut rx) = mpsc::channel::<Vec<(H256, H256)>>(64);
+        let pivot_epoch = Arc::new(AtomicU64::new(0));
+        let (pivot_tx, mut pivot_rx) = watch::channel((0u64, pivot_header.clone()));
+        let (tx, mut rx) = mpsc::channel::<(u64, Vec<(H256, H256)>)>(128);
         let handle = tokio::spawn(async move {
             let mut result = EarlyStorageResult::default();
-            // P1-12: Bounded VecDeque avoids unbounded RAM growth and O(n) front-drain shifts.
-            const MAX_EARLY_PENDING: usize = 16_384;
+            // Bounded VecDeque (~4 MiB RAM) holds incoming contracts while grouping duplicate
+            // storage roots into shared fetches without back-pressuring account downloads.
+            const MAX_EARLY_PENDING: usize = 65_536;
+            const HANDOFF_DRAIN_DEADLINE: Duration = Duration::from_secs(2);
             let mut pending: VecDeque<(H256, H256)> = VecDeque::new();
-            let mut inflight: usize = 0;
-            const MAX_EARLY_INFLIGHT: usize = 32;
-
-            let (res_tx, mut res_rx) = mpsc::channel::<EarlyStorageBatchMsg>(64);
+            let mut queued_accounts: HashSet<H256> = HashSet::new();
+            // Tracks active in-flight worker count per account AND per JoinSet task ID so
+            // `latest_desired` is strictly bounded to `O(MAX_EARLY_PENDING + in-flight)` even
+            // if a single worker panics/aborts while other workers stay active.
+            let mut inflight_account_counts: HashMap<H256, usize> = HashMap::new();
+            let mut inflight_by_task: HashMap<tokio::task::Id, Vec<H256>> = HashMap::new();
+            // Tracks latest desired `(epoch, storage_root)` for currently queued or in-flight
+            // accounts (even on cache hits!) so `A -> B -> A` with a delayed `B` response can
+            // never overwrite `A` (P2-2).
+            let mut latest_desired: HashMap<H256, (u64, H256)> = HashMap::new();
+            let mut current_pivot = pivot_header;
+            let mut current_epoch: u64 = 0;
+            let mut worker_set: tokio::task::JoinSet<EarlyStorageBatchMsg> =
+                tokio::task::JoinSet::new();
+            let mut cached_snap_peers = peers
+                .peer_table
+                .peer_count_by_capabilities(SUPPORTED_SNAP_CAPABILITIES.to_vec())
+                .await
+                .unwrap_or(0);
+            let mut last_peer_poll = Instant::now();
+            let mut oldest_pending_since: Option<Instant> = None;
 
             let mut channel_closed = false;
+            let mut closed_at: Option<Instant> = None;
 
-            // P1-6: Always drain shard writers before returning even on write errors.
+            // P1-2: Unconditionally read `borrow_and_update()` (NEVER guard with `has_changed()`,
+            // because `pivot_rx.changed()` already marks the value as seen!).
+            let apply_pivot_update =
+                |pivot_rx: &mut watch::Receiver<(u64, BlockHeader)>,
+                 current_epoch: &mut u64,
+                 current_pivot: &mut BlockHeader,
+                 pending: &mut VecDeque<(H256, H256)>,
+                 queued_accounts: &mut HashSet<H256>,
+                 inflight_account_counts: &HashMap<H256, usize>,
+                 latest_desired: &mut HashMap<H256, (u64, H256)>,
+                 oldest_pending_since: &mut Option<Instant>| {
+                    let (new_epoch, new_pivot) = pivot_rx.borrow_and_update().clone();
+                    if new_epoch > *current_epoch {
+                        *current_epoch = new_epoch;
+                        *current_pivot = new_pivot;
+                        // Drop queued accounts from the old pivot so we never request old
+                        // storage roots against the new pivot's state_root, and prune
+                        // `latest_desired` to only accounts still in flight.
+                        pending.clear();
+                        queued_accounts.clear();
+                        latest_desired.retain(|acct, _| inflight_account_counts.contains_key(acct));
+                        *oldest_pending_since = None;
+                    }
+                };
+
+            let handle_enqueue_batch =
+                |batch_epoch: u64,
+                 batch: Vec<(H256, H256)>,
+                 current_epoch: u64,
+                 result: &EarlyStorageResult,
+                 inflight_account_counts: &HashMap<H256, usize>,
+                 latest_desired: &mut HashMap<H256, (u64, H256)>,
+                 pending: &mut VecDeque<(H256, H256)>,
+                 queued_accounts: &mut HashSet<H256>| {
+                    if batch_epoch != current_epoch {
+                        return;
+                    }
+                    let mut avail = MAX_EARLY_PENDING.saturating_sub(pending.len());
+                    for (acct, root) in batch {
+                        let is_active = queued_accounts.contains(&acct)
+                            || inflight_account_counts.contains_key(&acct);
+                        if is_active {
+                            // Keep latest desired `(epoch, root)` fresh for any queued/in-flight
+                            // account (even on cache hits or full queue) so delayed stale
+                            // responses are rejected (P2-2) without unbounded memory growth.
+                            let should_update = latest_desired
+                                .get(&acct)
+                                .is_none_or(|&(prev_ep, _)| batch_epoch >= prev_ep);
+                            if should_update {
+                                latest_desired.insert(acct, (batch_epoch, root));
+                            }
+                        }
+                        if result.verified_roots.get(&acct) == Some(&root) {
+                            continue;
+                        }
+                        if avail == 0 {
+                            continue;
+                        }
+                        if queued_accounts.insert(acct) {
+                            latest_desired.insert(acct, (batch_epoch, root));
+                            pending.push_back((acct, root));
+                            avail -= 1;
+                        }
+                    }
+                };
+
+            let release_inflight_accounts =
+                |dispatched_accts: Vec<H256>,
+                 inflight_account_counts: &mut HashMap<H256, usize>,
+                 queued_accounts: &HashSet<H256>,
+                 latest_desired: &mut HashMap<H256, (u64, H256)>| {
+                    for acct in dispatched_accts {
+                        let remove_acct = match inflight_account_counts.get_mut(&acct) {
+                            Some(cnt) if *cnt > 1 => {
+                                *cnt -= 1;
+                                false
+                            }
+                            Some(_) => true,
+                            None => false,
+                        };
+                        if remove_acct {
+                            inflight_account_counts.remove(&acct);
+                            if !queued_accounts.contains(&acct) {
+                                latest_desired.remove(&acct);
+                            }
+                        }
+                    }
+                };
+
+            // P1-6: Always drain shard writers and JoinSet workers before returning.
             let loop_res: Result<(), SyncError> = async {
                 loop {
                     if cancelled_worker.load(Ordering::Acquire) {
                         break;
                     }
-                    // Drain incoming account batches without blocking, respecting MAX_EARLY_PENDING.
-                    while let Ok(batch) = rx.try_recv() {
-                        let avail = MAX_EARLY_PENDING.saturating_sub(pending.len());
-                        if avail > 0 {
-                            pending.extend(batch.into_iter().take(avail));
-                        }
-                    }
+                    // Synchronize pivot epoch BEFORE draining incoming batches (P1-2).
+                    apply_pivot_update(
+                        &mut pivot_rx,
+                        &mut current_epoch,
+                        &mut current_pivot,
+                        &mut pending,
+                        &mut queued_accounts,
+                        &inflight_account_counts,
+                        &mut latest_desired,
+                        &mut oldest_pending_since,
+                    );
 
-                    // Drain finished worker responses.
-                    while let Ok((peer_id, _batch, outcome, worker_outcome, wms, vms)) =
-                        res_rx.try_recv()
-                    {
-                        inflight = inflight.saturating_sub(1);
-                        result.stats.wait_peer_ms = result.stats.wait_peer_ms.saturating_add(wms);
-                        result.stats.verify_cpu_ms =
-                            result.stats.verify_cpu_ms.saturating_add(vms);
-                        let _ = record_worker_feedback(&peers, peer_id, worker_outcome);
-                        if let Ok(completed_list) = outcome {
-                            for (acct, root, slots) in completed_list {
-                                let n = slots.len();
-                                let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
-                                SNAP_TELEMETRY.record_storage_batch_verified(n, 1, 0);
-                                writers.push_shared(&[acct], slots).await?;
-                                result.verified_roots.insert(acct, root);
-                                result.stats.slots_downloaded =
-                                    result.stats.slots_downloaded.saturating_add(n_u64);
-                                result.stats.accounts_completed =
-                                    result.stats.accounts_completed.saturating_add(1);
-                                METRICS.storage_leaves_downloaded.inc_by(n_u64);
+                    // Drain incoming account batches without blocking, explicitly catching
+                    // `TryRecvError::Disconnected` BEFORE dispatching new work (P2-4).
+                    if !channel_closed {
+                        loop {
+                            match rx.try_recv() {
+                                Ok((batch_epoch, batch)) => {
+                                    // Re-check watch channel if a newer-epoch batch beat the watch wakeup.
+                                    if batch_epoch > current_epoch {
+                                        apply_pivot_update(
+                                            &mut pivot_rx,
+                                            &mut current_epoch,
+                                            &mut current_pivot,
+                                            &mut pending,
+                                            &mut queued_accounts,
+                                            &inflight_account_counts,
+                                            &mut latest_desired,
+                                            &mut oldest_pending_since,
+                                        );
+                                    }
+                                    handle_enqueue_batch(
+                                        batch_epoch,
+                                        batch,
+                                        current_epoch,
+                                        &result,
+                                        &inflight_account_counts,
+                                        &mut latest_desired,
+                                        &mut pending,
+                                        &mut queued_accounts,
+                                    );
+                                }
+                                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                                    channel_closed = true;
+                                    closed_at = Some(Instant::now());
+                                    break;
+                                }
                             }
                         }
                     }
 
-                    if block_is_stale(&pivot_header) {
-                        result.stats.pivot_went_stale = true;
-                        break;
+                    // Drain finished worker tasks from `JoinSet` without blocking (P2-3).
+                    while let Some(joined) = worker_set.try_join_next_with_id() {
+                        match joined {
+                            Ok((
+                                task_id,
+                                (
+                                    peer_id,
+                                    resp_epoch,
+                                    dispatched_accts,
+                                    outcome,
+                                    worker_outcome,
+                                    wms,
+                                    vms,
+                                ),
+                            )) => {
+                                let tracked =
+                                    inflight_by_task.remove(&task_id).unwrap_or(dispatched_accts);
+                                let apply_res = apply_early_worker_result(
+                                    &peers,
+                                    &writers,
+                                    &mut result,
+                                    &latest_desired,
+                                    peer_id,
+                                    resp_epoch,
+                                    outcome,
+                                    worker_outcome,
+                                    wms,
+                                    vms,
+                                )
+                                .await;
+                                release_inflight_accounts(
+                                    tracked,
+                                    &mut inflight_account_counts,
+                                    &queued_accounts,
+                                    &mut latest_desired,
+                                );
+                                apply_res?;
+                            }
+                            Err(join_err) => {
+                                if let Some(tracked) = inflight_by_task.remove(&join_err.id()) {
+                                    release_inflight_accounts(
+                                        tracked,
+                                        &mut inflight_account_counts,
+                                        &queued_accounts,
+                                        &mut latest_desired,
+                                    );
+                                }
+                                warn!(error = %join_err, "Early flat storage worker panicked/aborted; ignoring optional batch");
+                            }
+                        }
                     }
 
-                    // Dispatch a batch when we have enough accounts or channel is closing.
-                    if inflight < MAX_EARLY_INFLIGHT
-                        && (pending.len() >= STORAGE_BATCH_SIZE
-                            || (channel_closed && !pending.is_empty()))
-                        && let Ok(Some((peer_id, connection, permit, tuning, sched_guard))) =
-                            peers.select_snap_peer(&SUPPORTED_SNAP_CAPABILITIES).await
-                    {
-                        let take_n = pending.len().min(tuning.storage_batch_size);
-                        let batch: Vec<(H256, H256)> = pending.drain(..take_n).collect();
-                        let state_root = pivot_header.state_root;
-                        let tx_out = res_tx.clone();
-                        inflight = inflight.saturating_add(1);
-                        tokio::spawn(async move {
-                            run_early_storage_batch(
-                                peer_id,
-                                connection,
-                                permit,
-                                sched_guard,
-                                tuning,
-                                state_root,
-                                batch,
-                                tx_out,
-                            )
-                            .await;
-                        });
-                        continue;
-                    }
-
-                    if channel_closed && inflight == 0 {
-                        break;
-                    }
-
-                    tokio::select! {
-                        maybe_batch = rx.recv(), if !channel_closed => {
-                            match maybe_batch {
-                                Some(batch) => {
-                                    let avail = MAX_EARLY_PENDING.saturating_sub(pending.len());
-                                    if avail > 0 {
-                                        pending.extend(batch.into_iter().take(avail));
+                    // Once account download closes the channel, stop dispatching NEW early batches
+                    // and bound the drain of in-flight speculative batches to `HANDOFF_DRAIN_DEADLINE` (P2-4).
+                    if channel_closed {
+                        if worker_set.is_empty() {
+                            break;
+                        }
+                        if closed_at
+                            .is_some_and(|t| t.elapsed() >= HANDOFF_DRAIN_DEADLINE)
+                        {
+                            worker_set.abort_all();
+                            while worker_set.join_next().await.is_some() {}
+                            break;
+                        }
+                    } else if !block_is_stale(&current_pivot) {
+                        if last_peer_poll.elapsed() >= Duration::from_millis(500) {
+                            cached_snap_peers = peers
+                                .peer_table
+                                .peer_count_by_capabilities(SUPPORTED_SNAP_CAPABILITIES.to_vec())
+                                .await
+                                .unwrap_or(cached_snap_peers);
+                            last_peer_poll = Instant::now();
+                        }
+                        let inflight_cap = early_storage_inflight_cap(cached_snap_peers);
+                        if pending.is_empty() {
+                            oldest_pending_since = None;
+                        } else if oldest_pending_since.is_none() {
+                            oldest_pending_since = Some(Instant::now());
+                        }
+                        let ready_to_dispatch = pending.len() >= STORAGE_BATCH_SIZE
+                            || oldest_pending_since
+                                .is_some_and(|t| t.elapsed() >= Duration::from_millis(50));
+                        if worker_set.len() < inflight_cap
+                            && ready_to_dispatch
+                            && let Ok(Some((peer_id, connection, permit, tuning, sched_guard))) =
+                                peers.select_snap_peer(&SUPPORTED_SNAP_CAPABILITIES).await
+                        {
+                            let batch = take_deduped_early_batch(
+                                &mut pending,
+                                &mut queued_accounts,
+                                tuning.storage_batch_size,
+                            );
+                            if pending.is_empty() {
+                                oldest_pending_since = None;
+                            }
+                            if !batch.is_empty() {
+                                let mut task_accts = Vec::new();
+                                for (_, owners) in &batch {
+                                    for &acct in owners {
+                                        let entry = inflight_account_counts.entry(acct).or_insert(0);
+                                        *entry = entry.saturating_add(1);
+                                        task_accts.push(acct);
                                     }
                                 }
-                                None => channel_closed = true,
+                                let state_root = current_pivot.state_root;
+                                let dispatch_epoch = current_epoch;
+                                let abort_handle = worker_set.spawn(async move {
+                                    run_early_storage_batch(
+                                        peer_id,
+                                        connection,
+                                        permit,
+                                        sched_guard,
+                                        tuning,
+                                        state_root,
+                                        dispatch_epoch,
+                                        batch,
+                                    )
+                                    .await
+                                });
+                                inflight_by_task.insert(abort_handle.id(), task_accts);
+                                continue;
                             }
                         }
-                        maybe_resp = res_rx.recv(), if inflight > 0 => {
-                            if let Some((peer_id, _batch, outcome, worker_outcome, wms, vms)) = maybe_resp {
-                                inflight = inflight.saturating_sub(1);
-                                result.stats.wait_peer_ms =
-                                    result.stats.wait_peer_ms.saturating_add(wms);
-                                result.stats.verify_cpu_ms =
-                                    result.stats.verify_cpu_ms.saturating_add(vms);
-                                let _ = record_worker_feedback(&peers, peer_id, worker_outcome);
-                                if let Ok(completed_list) = outcome {
-                                    for (acct, root, slots) in completed_list {
-                                        let n = slots.len();
-                                        let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
-                                        SNAP_TELEMETRY.record_storage_batch_verified(n, 1, 0);
-                                        writers.push_shared(&[acct], slots).await?;
-                                        result.verified_roots.insert(acct, root);
-                                        result.stats.slots_downloaded =
-                                            result.stats.slots_downloaded.saturating_add(n_u64);
-                                        result.stats.accounts_completed =
-                                            result.stats.accounts_completed.saturating_add(1);
-                                        METRICS.storage_leaves_downloaded.inc_by(n_u64);
+                    }
+
+                    // Biased select ensures pending pivot updates and account enqueues are
+                    // applied BEFORE processing completed worker responses.
+                    tokio::select! {
+                        biased;
+                        Ok(()) = pivot_rx.changed(), if !channel_closed => {
+                            apply_pivot_update(
+                                &mut pivot_rx,
+                                &mut current_epoch,
+                                &mut current_pivot,
+                                &mut pending,
+                                &mut queued_accounts,
+                                &inflight_account_counts,
+                                &mut latest_desired,
+                                &mut oldest_pending_since,
+                            );
+                        }
+                        maybe_batch = rx.recv(), if !channel_closed => {
+                            match maybe_batch {
+                                Some((batch_epoch, batch)) => {
+                                    if batch_epoch > current_epoch {
+                                        apply_pivot_update(
+                                            &mut pivot_rx,
+                                            &mut current_epoch,
+                                            &mut current_pivot,
+                                            &mut pending,
+                                            &mut queued_accounts,
+                                            &inflight_account_counts,
+                                            &mut latest_desired,
+                                            &mut oldest_pending_since,
+                                        );
+                                    }
+                                    handle_enqueue_batch(
+                                        batch_epoch,
+                                        batch,
+                                        current_epoch,
+                                        &result,
+                                        &inflight_account_counts,
+                                        &mut latest_desired,
+                                        &mut pending,
+                                        &mut queued_accounts,
+                                    );
+                                }
+                                None => {
+                                    channel_closed = true;
+                                    closed_at = Some(Instant::now());
+                                }
+                            }
+                        }
+                        maybe_joined = worker_set.join_next_with_id(), if !worker_set.is_empty() => {
+                            if let Some(joined) = maybe_joined {
+                                match joined {
+                                    Ok((
+                                        task_id,
+                                        (
+                                            peer_id,
+                                            resp_epoch,
+                                            dispatched_accts,
+                                            outcome,
+                                            worker_outcome,
+                                            wms,
+                                            vms,
+                                        ),
+                                    )) => {
+                                        let tracked = inflight_by_task
+                                            .remove(&task_id)
+                                            .unwrap_or(dispatched_accts);
+                                        let apply_res = apply_early_worker_result(
+                                            &peers,
+                                            &writers,
+                                            &mut result,
+                                            &latest_desired,
+                                            peer_id,
+                                            resp_epoch,
+                                            outcome,
+                                            worker_outcome,
+                                            wms,
+                                            vms,
+                                        )
+                                        .await;
+                                        release_inflight_accounts(
+                                            tracked,
+                                            &mut inflight_account_counts,
+                                            &queued_accounts,
+                                            &mut latest_desired,
+                                        );
+                                        apply_res?;
+                                    }
+                                    Err(join_err) => {
+                                        if let Some(tracked) = inflight_by_task.remove(&join_err.id()) {
+                                            release_inflight_accounts(
+                                                tracked,
+                                                &mut inflight_account_counts,
+                                                &queued_accounts,
+                                                &mut latest_desired,
+                                            );
+                                        }
+                                        warn!(error = %join_err, "Early flat storage worker panicked/aborted; ignoring optional batch");
                                     }
                                 }
                             }
@@ -2346,8 +2785,13 @@ impl EarlyFlatStoragePipeline {
             }
             .await;
 
+            // P2-3: Always abort & join any remaining network workers so peer permits are
+            // released deterministically before returning.
+            worker_set.abort_all();
+            while worker_set.join_next().await.is_some() {}
+
             if cancelled_worker.load(Ordering::Acquire) {
-                drop(writers);
+                writers.cancel_and_drain().await;
                 return Ok(result);
             }
             let finish_res = writers.finish().await;
@@ -2359,18 +2803,41 @@ impl EarlyFlatStoragePipeline {
 
         Self {
             tx: Some(tx),
+            pivot_tx,
+            pivot_epoch,
             cancelled,
             handle: Some(handle),
         }
     }
 
+    /// Current active pivot epoch (captured by account downloaders at request dispatch so late
+    /// responses from an older pivot are never mislabeled with a newer epoch — P2-1).
+    #[inline]
+    pub fn current_epoch(&self) -> u64 {
+        self.pivot_epoch.load(Ordering::Acquire)
+    }
+
+    #[allow(dead_code)]
     pub fn try_enqueue(&self, batch: Vec<(H256, H256)>) {
+        self.try_enqueue_for_epoch(self.current_epoch(), batch);
+    }
+
+    /// Non-blocking enqueue tagged with the originating `epoch` captured when the account range
+    /// request was dispatched (P2-1).
+    pub fn try_enqueue_for_epoch(&self, epoch: u64, batch: Vec<(H256, H256)>) {
         if !batch.is_empty()
             && let Some(tx) = &self.tx
         {
             // Non-blocking: never back-pressure account range download!
-            let _ = tx.try_send(batch);
+            let _ = tx.try_send((epoch, batch));
         }
+    }
+
+    /// Advance the active pivot header mid-account-download so early storage seamlessly drops
+    /// stale-pivot queued work and continues streaming contracts verified under the new pivot.
+    pub fn update_pivot(&self, new_pivot: BlockHeader) {
+        let next_epoch = self.pivot_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.pivot_tx.send((next_epoch, new_pivot));
     }
 
     pub async fn finish(mut self) -> Result<EarlyStorageResult, SyncError> {
@@ -2380,17 +2847,131 @@ impl EarlyFlatStoragePipeline {
             None => Ok(EarlyStorageResult::default()),
         }
     }
+
+    /// Immediately cancel background early-storage work and wait for the task to drop its
+    /// `Arc<SnapFlatStaging>` handle (e.g., before destroying staging on account/history failure).
+    pub async fn cancel_and_finish(mut self) -> Result<EarlyStorageResult, SyncError> {
+        self.cancelled.store(true, Ordering::Release);
+        let _ = self.tx.take();
+        match self.handle.take() {
+            Some(handle) => handle.await?,
+            None => Ok(EarlyStorageResult::default()),
+        }
+    }
 }
 
-type EarlyStorageBatchOutcome = Result<Vec<(H256, H256, Arc<[(H256, U256)]>)>, ()>;
+/// Pop up to `max_unique_roots` unique `storage_root` groups from `pending`, collapsing identical
+/// proxy/clone `storage_root`s into a single wire request whose verified slots fan out to all owners.
+fn take_deduped_early_batch(
+    pending: &mut VecDeque<(H256, H256)>,
+    queued_accounts: &mut HashSet<H256>,
+    max_unique_roots: usize,
+) -> Vec<(H256, Vec<H256>)> {
+    if max_unique_roots == 0 || pending.is_empty() {
+        return Vec::new();
+    }
+    let mut grouped: IndexMap<H256, Vec<H256>> = IndexMap::with_capacity(max_unique_roots);
+    // Cap total scanned queue entries per dispatch so a burst of clones cannot monopolize the loop.
+    let max_scan = max_unique_roots.saturating_mul(8).max(max_unique_roots);
+    let mut scanned = 0usize;
+    while scanned < max_scan {
+        let Some(&(acct, root)) = pending.front() else {
+            break;
+        };
+        if !grouped.contains_key(&root) && grouped.len() >= max_unique_roots {
+            break;
+        }
+        pending.pop_front();
+        queued_accounts.remove(&acct);
+        grouped.entry(root).or_default().push(acct);
+        scanned += 1;
+    }
+    grouped.into_iter().collect()
+}
+
+type EarlyStorageBatchOutcome = Result<Vec<(Vec<H256>, H256, Arc<[(H256, U256)]>)>, ()>;
 type EarlyStorageBatchMsg = (
     H256,
-    Vec<(H256, H256)>,
+    u64,
+    Vec<H256>,
     EarlyStorageBatchOutcome,
     WorkerOutcome,
     u64,
     u64,
 );
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_early_worker_result(
+    peers: &PeerHandler,
+    writers: &ParallelFlatStorageWriters,
+    result: &mut EarlyStorageResult,
+    latest_desired: &HashMap<H256, (u64, H256)>,
+    peer_id: H256,
+    resp_epoch: u64,
+    outcome: EarlyStorageBatchOutcome,
+    worker_outcome: WorkerOutcome,
+    wms: u64,
+    vms: u64,
+) -> Result<(), SyncError> {
+    result.stats.wait_peer_ms += wms;
+    result.stats.verify_cpu_ms += vms;
+    let _ = record_worker_feedback(peers, peer_id, worker_outcome);
+    if let Ok(completed_list) = outcome {
+        for (owners, root, slots) in completed_list {
+            let mut fresh_owners: Vec<H256> = Vec::new();
+            let mut replace_owners: Vec<H256> = Vec::new();
+            for acct in owners {
+                // P2-2: Reject any response superseded by a newer desired `(epoch, root)`.
+                if let Some(&(desired_ep, desired_root)) = latest_desired.get(&acct)
+                    && (resp_epoch < desired_ep
+                        || (resp_epoch == desired_ep && root != desired_root))
+                {
+                    continue;
+                }
+                if result.verified_roots.get(&acct) == Some(&root) {
+                    continue;
+                }
+                if result.touched_accounts.contains(&acct) {
+                    replace_owners.push(acct);
+                } else {
+                    fresh_owners.push(acct);
+                }
+            }
+            let total_owners = fresh_owners.len() + replace_owners.len();
+            if total_owners == 0 {
+                continue;
+            }
+            let n = slots.len();
+            SNAP_TELEMETRY.record_storage_batch_verified(n, total_owners, 0);
+            if !fresh_owners.is_empty() {
+                for &acct in &fresh_owners {
+                    result.touched_accounts.insert(acct);
+                }
+                writers
+                    .push_shared_with_replace(&fresh_owners, Arc::clone(&slots), false)
+                    .await?;
+                for acct in fresh_owners {
+                    result.verified_roots.insert(acct, root);
+                }
+            }
+            if !replace_owners.is_empty() {
+                for &acct in &replace_owners {
+                    result.touched_accounts.insert(acct);
+                }
+                writers
+                    .push_shared_with_replace(&replace_owners, slots, true)
+                    .await?;
+                for acct in replace_owners {
+                    result.verified_roots.insert(acct, root);
+                }
+            }
+            result.stats.slots_downloaded += n as u64;
+            result.stats.accounts_completed += total_owners as u64;
+            METRICS.storage_leaves_downloaded.inc_by(n as u64);
+        }
+    }
+    Ok(())
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn run_early_storage_batch(
@@ -2400,10 +2981,17 @@ async fn run_early_storage_batch(
     sched_guard: SnapInFlightGuard,
     tuning: PeerRequestTuning,
     state_root: H256,
-    batch: Vec<(H256, H256)>,
-    tx: mpsc::Sender<EarlyStorageBatchMsg>,
-) {
-    let account_hashes: Vec<H256> = batch.iter().map(|(a, _)| *a).collect();
+    pivot_epoch: u64,
+    batch: Vec<(H256, Vec<H256>)>,
+) -> EarlyStorageBatchMsg {
+    let dispatched_accts: Vec<H256> = batch
+        .iter()
+        .flat_map(|(_, owners)| owners.iter().copied())
+        .collect();
+    let account_hashes: Vec<H256> = batch
+        .iter()
+        .filter_map(|(_, owners)| owners.first().copied())
+        .collect();
     let request = RLPxMessage::GetStorageRanges(GetStorageRanges {
         id: rand::random(),
         root_hash: state_root,
@@ -2437,7 +3025,7 @@ async fn run_early_storage_batch(
             if acct_slots.is_empty() {
                 break 'check (Err(()), 0u64);
             }
-            let Some(&(acct, root)) = batch.get(i) else {
+            let Some((root, owners)) = batch.get(i) else {
                 break 'check (Err(()), 0u64);
             };
             let edge = if i == last_idx {
@@ -2453,15 +3041,15 @@ async fn run_early_storage_batch(
                 s.data.encode(&mut rlp);
                 vals.push(rlp);
             }
-            match verify_range(root, &H256::zero(), &keys, &vals, edge) {
+            match verify_range(*root, &H256::zero(), &keys, &vals, edge) {
                 Ok(false) => {
-                    // Complete verified storage for this contract!
+                    // Complete verified storage for this contract (and any shared-root clones)!
                     let flat: Arc<[(H256, U256)]> = acct_slots
                         .into_iter()
                         .map(|s| (s.hash, s.data))
                         .collect::<Vec<_>>()
                         .into();
-                    out.push((acct, root, flat));
+                    out.push((owners.clone(), *root, flat));
                 }
                 Ok(true) => {
                     // Partial large contract: leave for main storage downloader to split cleanly.
@@ -2482,9 +3070,15 @@ async fn run_early_storage_batch(
         },
         Err(()) => WorkerOutcome::TimeoutOrEmpty { rtt },
     };
-    let _ = tx
-        .send((peer_id, batch, outcome, worker_outcome, wait_ms, verify_ms))
-        .await;
+    (
+        peer_id,
+        pivot_epoch,
+        dispatched_accts,
+        outcome,
+        worker_outcome,
+        wait_ms,
+        verify_ms,
+    )
 }
 
 #[cfg(test)]
@@ -2575,5 +3169,39 @@ mod tests {
             p_trie.validate().expect("validate parallel");
             s_trie.validate().expect("validate single");
         }
+    }
+
+    #[test]
+    fn early_storage_dedup_groups_shared_roots_and_respects_cap() {
+        assert_eq!(early_storage_inflight_cap(0), 0);
+        assert_eq!(early_storage_inflight_cap(1), 1);
+        assert_eq!(early_storage_inflight_cap(7), 1);
+        assert_eq!(early_storage_inflight_cap(10), 5);
+        assert_eq!(early_storage_inflight_cap(16), 32);
+        assert_eq!(early_storage_inflight_cap(64), 48);
+
+        let root_a = keccak(b"root-a");
+        let root_b = keccak(b"root-b");
+        let root_c = keccak(b"root-c");
+        let a1 = keccak(b"acct-a1");
+        let a2 = keccak(b"acct-a2");
+        let b1 = keccak(b"acct-b1");
+        let c1 = keccak(b"acct-c1");
+
+        let mut pending =
+            VecDeque::from(vec![(a1, root_a), (a2, root_a), (b1, root_b), (c1, root_c)]);
+        let mut queued: HashSet<H256> = [a1, a2, b1, c1].into_iter().collect();
+
+        // Request at most 2 unique storage roots -> must group a1 & a2 together + b1, leaving c1 queued.
+        let batch = take_deduped_early_batch(&mut pending, &mut queued, 2);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0], (root_a, vec![a1, a2]));
+        assert_eq!(batch[1], (root_b, vec![b1]));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0], (c1, root_c));
+        assert!(queued.contains(&c1));
+        assert!(!queued.contains(&a1));
+        assert!(!queued.contains(&a2));
+        assert!(!queued.contains(&b1));
     }
 }

@@ -2497,6 +2497,12 @@ impl CodeCache {
         Ok(())
     }
 
+    fn remove(&mut self, hash: &H256) {
+        if let Some((_, evicted_size)) = self.entries.swap_remove(hash) {
+            self.cache_size = self.cache_size.saturating_sub(evicted_size);
+        }
+    }
+
     fn next_random(&mut self) -> u64 {
         self.rng ^= self.rng >> 12;
         self.rng ^= self.rng << 25;
@@ -2525,6 +2531,9 @@ struct ShardedCodeCache {
     shard_hasher: SeededState,
     /// The budget the shards share.
     max_size: u64,
+    /// Monotonic invalidation generation bumped under shard lock on every repair/eviction so
+    /// concurrent reads that loaded corrupt bytes before repair cannot repopulate the cache.
+    invalidation_gen: AtomicU64,
 }
 
 impl std::fmt::Debug for ShardedCodeCache {
@@ -2557,6 +2566,7 @@ impl ShardedCodeCache {
             shards,
             shard_hasher: SeededState::default(),
             max_size,
+            invalidation_gen: AtomicU64::new(0),
         }
     }
 
@@ -2587,6 +2597,25 @@ impl ShardedCodeCache {
     fn code_len(&self, code_hash: &H256) -> Result<Option<u64>, StoreError> {
         Ok(self.shard(code_hash)?.code_len(code_hash))
     }
+
+    fn generation(&self) -> u64 {
+        self.invalidation_gen.load(Ordering::Acquire)
+    }
+
+    fn insert_if_gen(&self, code: &Code, expected_gen: u64) -> Result<(), StoreError> {
+        let mut shard = self.shard(&code.hash)?;
+        if self.invalidation_gen.load(Ordering::Acquire) == expected_gen {
+            shard.insert(code)?;
+        }
+        Ok(())
+    }
+
+    fn remove(&self, code_hash: &H256) -> Result<(), StoreError> {
+        let mut shard = self.shard(code_hash)?;
+        self.invalidation_gen.fetch_add(1, Ordering::AcqRel);
+        shard.remove(code_hash);
+        Ok(())
+    }
 }
 
 /// The code-metadata LRU split into [`CODE_CACHE_MAX_SHARDS`] shards that share
@@ -2594,6 +2623,8 @@ impl ShardedCodeCache {
 struct ShardedCodeMetadataCache {
     shards: Box<[Mutex<LruCache<H256, CodeMetadata, SeededState>>]>,
     shard_hasher: SeededState,
+    /// Monotonic invalidation generation preventing stale concurrent metadata fills after repair.
+    invalidation_gen: AtomicU64,
 }
 
 impl std::fmt::Debug for ShardedCodeMetadataCache {
@@ -2613,6 +2644,7 @@ impl Default for ShardedCodeMetadataCache {
                 .map(|_| Mutex::new(LruCache::with_hasher(per_shard, SeededState::default())))
                 .collect(),
             shard_hasher: SeededState::default(),
+            invalidation_gen: AtomicU64::new(0),
         }
     }
 }
@@ -2624,6 +2656,30 @@ impl ShardedCodeMetadataCache {
     ) -> Result<MutexGuard<'_, LruCache<H256, CodeMetadata, SeededState>>, StoreError> {
         let index = shard_of(self.shard_hasher.hash_one(code_hash), self.shards.len());
         self.shards[index].lock().map_err(|_| StoreError::LockError)
+    }
+
+    fn generation(&self) -> u64 {
+        self.invalidation_gen.load(Ordering::Acquire)
+    }
+
+    fn put_if_gen(
+        &self,
+        code_hash: H256,
+        metadata: CodeMetadata,
+        expected_gen: u64,
+    ) -> Result<(), StoreError> {
+        let mut shard = self.shard(&code_hash)?;
+        if self.invalidation_gen.load(Ordering::Acquire) == expected_gen {
+            shard.put(code_hash, metadata);
+        }
+        Ok(())
+    }
+
+    fn remove(&self, code_hash: &H256) -> Result<(), StoreError> {
+        let mut shard = self.shard(code_hash)?;
+        self.invalidation_gen.fetch_add(1, Ordering::AcqRel);
+        shard.pop(code_hash);
+        Ok(())
     }
 }
 
@@ -6127,6 +6183,7 @@ impl Store {
         if let Some(code) = self.account_code_cache.shard(&code_hash)?.get(&code_hash)? {
             return Ok(Some(code));
         }
+        let cache_gen = self.account_code_cache.generation();
 
         let mut decoded: Option<Result<(Code, bool), StoreError>> = None;
         let io_start =
@@ -6185,15 +6242,20 @@ impl Store {
 
         // Self-heal a legacy (pre-bitmap) row so the jumpdest recompute above is
         // paid at most once. Fire-and-forget, and only when a Tokio runtime is
-        // reachable: this read runs on rayon execution-path workers, where
-        // `spawn` would panic. Skipping just leaves the next read to recompute
-        // again; there is no correctness dependency (matches the code-metadata
-        // backfill in `get_code_metadata`).
-        if was_legacy && let Ok(handle) = tokio::runtime::Handle::try_current() {
+        // reachable AND the bytes cryptographically authenticate against `code_hash`
+        // (so a delayed backfill can never overwrite a concurrent repair with corrupt bytes).
+        if was_legacy
+            && ethrex_common::utils::keccak(code.code()) == code_hash
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
             let buf = encode_code(&code);
             let hash_key = code_hash.0.to_vec();
             let backend = self.backend.clone();
+            let code_cache = self.account_code_cache.clone();
             handle.spawn(async move {
+                if code_cache.generation() != cache_gen {
+                    return;
+                }
                 if let Err(e) = async {
                     let mut tx = backend.begin_write()?;
                     tx.put(ACCOUNT_CODES, &hash_key, &buf)?;
@@ -6206,8 +6268,8 @@ impl Store {
             });
         }
 
-        // insert into cache and evict if needed
-        self.account_code_cache.shard(&code_hash)?.insert(&code)?;
+        // insert into cache and evict if needed (skip if a concurrent repair invalidated cache)
+        self.account_code_cache.insert_if_gen(&code, cache_gen)?;
 
         Ok(Some(code))
     }
@@ -6270,6 +6332,7 @@ impl Store {
         // Positions the buffer does not hold, by cache shard, so each shard is locked once
         // for the whole batch.
         let cache = &self.account_code_cache;
+        let cache_gen = cache.generation();
         let mut by_shard: Vec<Vec<usize>> = vec![Vec::new(); cache.shards.len()];
         {
             let buffer = self.buffer()?;
@@ -6504,7 +6567,7 @@ impl Store {
         }
 
         for code in &fetched {
-            self.account_code_cache.shard(&code.hash)?.insert(code)?;
+            self.account_code_cache.insert_if_gen(code, cache_gen)?;
         }
 
         Ok((out, read_counts))
@@ -6561,11 +6624,11 @@ impl Store {
 
         // Check bytecode cache (zero-clone length lookup) before hitting RocksDB.
         // Best-effort: if the bytecode cache lock is unavailable, fall through to RocksDB.
+        let meta_gen = self.code_metadata_cache.generation();
         if let Ok(Some(length)) = self.account_code_cache.code_len(&code_hash) {
             let metadata = CodeMetadata { length };
             self.code_metadata_cache
-                .shard(&code_hash)?
-                .put(code_hash, metadata);
+                .put_if_gen(code_hash, metadata, meta_gen)?;
             return Ok(Some(metadata));
         }
 
@@ -6611,16 +6674,20 @@ impl Store {
 
             // Backfill the row for future reads, fire and forget.
             //
-            // Only when a Tokio runtime is reachable: this read is on the execution
-            // path (`EXTCODESIZE`), which runs on rayon workers, and
-            // `tokio::task::spawn` panics outside a runtime. Skipping the backfill
-            // costs one code read the next time that hash is asked for; panicking
-            // would take the node down.
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            // Only when a Tokio runtime is reachable AND `code` cryptographically authenticates
+            // against `code_hash` (so a delayed backfill can never persist a corrupt length over
+            // a concurrent repair).
+            if ethrex_common::utils::keccak(code.code()) == code_hash
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
                 let metadata_buf = metadata.length.to_be_bytes().to_vec();
                 let hash_key = code_hash.0.to_vec();
                 let backend = self.backend.clone();
+                let meta_cache = self.code_metadata_cache.clone();
                 handle.spawn(async move {
+                    if meta_cache.generation() != meta_gen {
+                        return;
+                    }
                     if let Err(e) = async {
                         let mut tx = backend.begin_write()?;
                         tx.put(ACCOUNT_CODE_METADATA, &hash_key, &metadata_buf)?;
@@ -6636,10 +6703,9 @@ impl Store {
             metadata
         };
 
-        // Update cache
+        // Update cache (skip if a concurrent repair invalidated metadata cache)
         self.code_metadata_cache
-            .shard(&code_hash)?
-            .put(code_hash, metadata);
+            .put_if_gen(code_hash, metadata, meta_gen)?;
 
         Ok(Some(metadata))
     }
@@ -7972,21 +8038,60 @@ impl Store {
         &self,
         account_codes: Vec<(H256, Code)>,
     ) -> Result<(), StoreError> {
-        let mut code_batch_items = Vec::new();
-        let mut metadata_batch_items = Vec::new();
+        let mut code_hashes = Vec::with_capacity(account_codes.len());
+        let mut code_batch_items = Vec::with_capacity(account_codes.len());
+        let mut metadata_batch_items = Vec::with_capacity(account_codes.len());
 
         for (code_hash, code) in account_codes {
+            code_hashes.push(code_hash);
             let buf = encode_code(&code);
             let metadata_buf = (code.len() as u64).to_be_bytes().to_vec();
             code_batch_items.push((code_hash.as_bytes().to_vec(), buf));
             metadata_batch_items.push((code_hash.as_bytes().to_vec(), metadata_buf));
         }
 
-        // Write both batches
-        self.write_batch_async(ACCOUNT_CODES, code_batch_items)
-            .await?;
-        self.write_batch_async(ACCOUNT_CODE_METADATA, metadata_batch_items)
-            .await
+        // Commit ACCOUNT_CODES + ACCOUNT_CODE_METADATA in a single write transaction AND
+        // unconditionally invalidate both in-memory caches INSIDE the blocking closure so neither
+        // task cancellation during `.await` nor partial slab-vs-RocksDB commit failure can leave
+        // stale/corrupt cached entries behind.
+        let backend = self.backend.clone();
+        let code_cache = self.account_code_cache.clone();
+        let meta_cache = self.code_metadata_cache.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), StoreError> {
+            let commit_res = (|| -> Result<(), StoreError> {
+                let mut tx = backend.begin_write()?;
+                for (key, val) in code_batch_items {
+                    tx.put(ACCOUNT_CODES, &key, &val)?;
+                }
+                for (key, val) in metadata_batch_items {
+                    tx.put(ACCOUNT_CODE_METADATA, &key, &val)?;
+                }
+                tx.commit()
+            })();
+            // Always invalidate cached entries for every touched hash (bumping invalidation_gen
+            // under shard lock), even if a multi-store commit partially failed after persisting
+            // code to CodeSlab before RocksDB metadata commit failed.
+            let mut inv_err: Option<StoreError> = None;
+            for hash in &code_hashes {
+                if let Err(e) = code_cache.remove(hash)
+                    && inv_err.is_none()
+                {
+                    inv_err = Some(e);
+                }
+                if let Err(e) = meta_cache.remove(hash)
+                    && inv_err.is_none()
+                {
+                    inv_err = Some(e);
+                }
+            }
+            commit_res?;
+            if let Some(e) = inv_err {
+                return Err(e);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
     }
 
     /// Acquires a brief shared read guard to the in-memory block-data buffer.
@@ -8982,16 +9087,98 @@ impl Store {
         self.backend.flush_code_slab()
     }
 
-    /// Fast existence check for an account bytecode by `code_hash` (checks `CodeSlab` in O(1)
-    /// when enabled, otherwise checks code cache and RocksDB).
+    /// Fast existence check for an account bytecode by `code_hash` (checks write buffer,
+    /// in-memory code cache, `CodeSlab`, and zero-copy backend key lookup without decoding
+    /// bytecodes, computing jumpdests, or polluting the bytecode LRU cache).
     pub fn has_account_code(&self, code_hash: H256) -> Result<bool, StoreError> {
         if code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH {
+            return Ok(true);
+        }
+        if self.buffer()?.get_code(&code_hash).is_some() {
+            return Ok(true);
+        }
+        if self
+            .account_code_cache
+            .shard(&code_hash)?
+            .get(&code_hash)?
+            .is_some()
+        {
             return Ok(true);
         }
         if let Some(present) = self.backend.contains_raw_code_typed(&code_hash.0) {
             return Ok(present);
         }
-        Ok(self.get_account_code(code_hash)?.is_some())
+        Ok(self.get_account_code_no_cache(code_hash)?.is_some())
+    }
+
+    /// Cryptographically authenticates that `code_hash` exists in persistent storage, decodes
+    /// cleanly (valid bytecode + exact JUMPDEST bitmap authentication), satisfies
+    /// `keccak256(bytecode) == code_hash`, and that any persisted `ACCOUNT_CODE_METADATA` row
+    /// matches the exact bytecode length — without polluting the bytecode LRU cache.
+    /// Used at Snap Sync reconciliation / activation boundaries (P1-1).
+    pub fn verify_account_code_integrity(&self, code_hash: H256) -> Result<bool, StoreError> {
+        if code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH {
+            return Ok(true);
+        }
+        let expected_len: Option<u64> =
+            if let Some(raw_res) = self.backend.get_raw_code_typed(&code_hash.0) {
+                match raw_res? {
+                    Some(raw_bytes)
+                        if ethrex_common::utils::keccak(raw_bytes.as_ref()) == code_hash =>
+                    {
+                        Some(raw_bytes.len() as u64)
+                    }
+                    _ => None,
+                }
+            } else {
+                let mut verified_len: Option<u64> = None;
+                let found = self.backend.get_pinned_no_cache_with(
+                    ACCOUNT_CODES,
+                    code_hash.as_bytes(),
+                    &mut |bytes| {
+                        if let Ok((bytecode_slice, rest)) = decode_bytes(bytes)
+                            && let Ok((is_list, payload, trailing)) = decode_rlp_item(rest)
+                            && trailing.is_empty()
+                            && ethrex_common::utils::keccak(bytecode_slice) == code_hash
+                        {
+                            let jumpdests_ok = if is_list {
+                                // Legacy RLP-list format is recomputed from bytecode on read.
+                                true
+                            } else {
+                                Code::compute_jumpdests(bytecode_slice).as_ref() == payload
+                            };
+                            if jumpdests_ok {
+                                verified_len = Some(bytecode_slice.len() as u64);
+                            }
+                        }
+                    },
+                )?;
+                if found { verified_len } else { None }
+            };
+
+        let ok = if let Some(expected_len) = expected_len {
+            // If `ACCOUNT_CODE_METADATA` has a persisted length row, verify it matches the
+            // authenticated bytecode length (missing metadata safely falls back to code.len()).
+            let mut metadata_ok = true;
+            self.backend.get_pinned_no_cache_with(
+                ACCOUNT_CODE_METADATA,
+                code_hash.as_bytes(),
+                &mut |meta_bytes| {
+                    metadata_ok = <[u8; 8]>::try_from(meta_bytes)
+                        .map(u64::from_be_bytes)
+                        .is_ok_and(|stored_len| stored_len == expected_len);
+                },
+            )?;
+            metadata_ok
+        } else {
+            false
+        };
+
+        if !ok {
+            self.account_code_cache.remove(&code_hash)?;
+            self.code_metadata_cache.remove(&code_hash)?;
+        }
+        Ok(ok)
     }
 
     /// Atomically bulk-load a sorted flat state at `(block_number, block_hash)` into an

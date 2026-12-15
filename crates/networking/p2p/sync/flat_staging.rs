@@ -25,12 +25,14 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use ethrex_common::constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH};
 use ethrex_common::types::AccountState;
@@ -63,11 +65,11 @@ const ACCOUNT_SPARSE_INDEX_STRIDE: usize = 256;
 const STORAGE_SPARSE_INDEX_STRIDE: usize = 1024;
 
 /// Maximum runs per shard during bulk download before running size-tiered compaction so open
-/// file descriptors stay strictly bounded.
-const MAX_RUNS_PER_SHARD: usize = 48;
+/// file descriptors stay strictly bounded and v6 bulk-build fan-in stays low.
+const MAX_RUNS_PER_SHARD: usize = 24;
 
 /// Hard FD safety ceiling for runs per shard during healing before forcing heavy compaction.
-pub(crate) const MAX_HEALING_RUNS_PER_SHARD: usize = 64;
+pub(crate) const MAX_HEALING_RUNS_PER_SHARD: usize = 40;
 
 /// Maximum individual run size compacted inline during healing overlay flushes so tiny
 /// healing writes never stall behind multi-GiB shard rewrites.
@@ -86,7 +88,9 @@ const MAX_UNSYNCED_FDS_PER_SHARD: usize = 8;
 
 /// Flush in-memory healing overlay to a disk segment once it grows past this many entries.
 const ACCOUNT_OVERLAY_FLUSH_LIMIT: usize = 200_000;
-const STORAGE_OVERLAY_FLUSH_LIMIT: usize = 500_000;
+/// Flush per-shard in-memory storage overlay once it reaches 16,384 entries (~2.8 MiB worst-case
+/// including BTreeMap node overhead), keeping 4 concurrent replacement tombstone scans `<= 12 MiB`.
+const STORAGE_OVERLAY_FLUSH_LIMIT: usize = 16_384;
 /// Bounded per-shard flush limit for [`StorageHealWriteBatch`] so giant range deletions stay
 /// compact in RAM (~2.5 MiB/shard cap) while normal healing responses still flush once.
 const STORAGE_HEAL_BATCH_FLUSH_LIMIT: usize = 32_768;
@@ -105,12 +109,75 @@ const STORAGE_SEG_MAGIC: &[u8; 8] = b"EXFLATST";
 const MANIFEST_MAGIC: &[u8; 8] = b"EXFLATM2";
 const SEG_END_MAGIC: &[u8; 8] = b"EXFLATND";
 const SEG_VERSION: u32 = 2;
+const STORAGE_SEG_VERSION_V2: u32 = 2;
+const STORAGE_SEG_VERSION_V3: u32 = 3;
+const STORAGE_V3_SAME_ACCOUNT_BIT: u8 = 0x80;
+const STORAGE_V3_RESERVED_BIT: u8 = 0x40;
+const STORAGE_V3_VLEN_MASK: u8 = 0x3f;
 const SEG_HEADER_LEN: u64 = 12;
 const SEG_FOOTER_LEN: u64 = 16;
 
-const IO_BUF_CAPACITY: usize = 64 * 1024;
+const IO_BUF_CAPACITY: usize = 128 * 1024;
+const BULK_READ_IO_BUF_CAPACITY: usize = 256 * 1024;
 const WRITE_IO_BUF_CAPACITY: usize = 256 * 1024;
 const RANGE_READ_BUF_CAPACITY: usize = 16 * 1024;
+
+/// Max merged slots cached between Pass 2a and Pass 2b on a single bulk-load worker (~4 MiB/worker).
+const REWIND_SLOT_CACHE_CAP: usize = 65_536;
+
+/// Safety cap for per-D3-bucket exact run-offset memo entries in `ActiveShardCursor`.
+const BUCKET_OFFSET_MEMO_CAP: usize = 32_768;
+
+/// Per-bucket capacity of [`VerifiedCodeSet`] (16 * 262,144 = 4,194,304 unique code hashes ≈ 128 MiB).
+const VERIFIED_CODE_PER_BUCKET_CAP: usize = 262_144;
+
+/// Bounded 16-way sharded set of `code_hash` values already verified present in `Store`.
+///
+/// Partitioned by `code_hash.0[0] >> 4` for lock-free cross-shard scalability across 16 workers.
+/// Only hashes positively confirmed via `store.has_account_code(h) == Ok(true)` should ever be
+/// inserted, guaranteeing 100% bytecode completeness without repeated RocksDB / CodeSlab lookups.
+pub struct VerifiedCodeSet {
+    buckets: [RwLock<FxHashSet<H256>>; SHARD_COUNT],
+    per_bucket_cap: usize,
+}
+
+impl Default for VerifiedCodeSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VerifiedCodeSet {
+    pub fn new() -> Self {
+        Self::with_per_bucket_cap(VERIFIED_CODE_PER_BUCKET_CAP)
+    }
+
+    pub fn with_per_bucket_cap(per_bucket_cap: usize) -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| RwLock::new(FxHashSet::default())),
+            per_bucket_cap,
+        }
+    }
+
+    #[inline]
+    pub fn contains(&self, code_hash: &H256) -> bool {
+        let idx = (code_hash.0[0] >> 4) as usize;
+        self.buckets[idx]
+            .read()
+            .map(|g| g.contains(code_hash))
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn insert(&self, code_hash: H256) {
+        let idx = (code_hash.0[0] >> 4) as usize;
+        if let Ok(mut g) = self.buckets[idx].write()
+            && g.len() < self.per_bucket_cap
+        {
+            g.insert(code_hash);
+        }
+    }
+}
 
 /// Partition shard index (`0..16`) for an account hash, keyed by top nibble.
 #[inline]
@@ -195,6 +262,7 @@ struct StorageRunMeta {
     seq: u64,
     path: PathBuf,
     size_bytes: u64,
+    compact_v3: bool,
     min_account: H256,
     max_account: H256,
     sparse_index: Arc<[(H256, H256, u64)]>,
@@ -1247,18 +1315,31 @@ impl SnapFlatStaging {
         account_hash: H256,
         slots: Vec<H256>,
     ) -> Result<(), SyncError> {
-        let needs_flush = {
-            let mut guard = self
-                .storage_shard(shard)?
-                .write()
-                .map_err(|_| SyncError::FlatStatePoisoned)?;
-            for slot in slots {
-                guard.overlay.insert((account_hash, slot), None);
+        let mut offset = 0usize;
+        while offset < slots.len() {
+            let needs_flush = {
+                let mut guard = self
+                    .storage_shard(shard)?
+                    .write()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                let avail = STORAGE_OVERLAY_FLUSH_LIMIT.saturating_sub(guard.overlay.len());
+                if avail == 0 {
+                    true
+                } else {
+                    let take = slots.len().saturating_sub(offset).min(avail);
+                    let end = offset.saturating_add(take);
+                    if let Some(chunk) = slots.get(offset..end) {
+                        for &slot in chunk {
+                            guard.overlay.insert((account_hash, slot), None);
+                        }
+                    }
+                    offset = end;
+                    guard.overlay.len() >= STORAGE_OVERLAY_FLUSH_LIMIT
+                }
+            };
+            if needs_flush {
+                self.flush_storage_overlay(shard)?;
             }
-            guard.overlay.len() >= STORAGE_OVERLAY_FLUSH_LIMIT
-        };
-        if needs_flush {
-            self.flush_storage_overlay(shard)?;
         }
         Ok(())
     }
@@ -2477,6 +2558,7 @@ impl SnapFlatStaging {
     /// off-line verified EthrexDB Format v6 staging file WITHOUT mutating live `ethrexdb.dat`,
     /// enforcing release-mode bytecode completeness. Activate under `Store::lock_fcu` via
     /// `target_store.activate_staged_inline_merkle_v2_pivot(staged)`.
+    #[allow(dead_code)]
     pub fn stage_into_ethrexdb_v6(
         &self,
         target_store: &Store,
@@ -2484,8 +2566,30 @@ impl SnapFlatStaging {
         pivot_hash: H256,
         pivot_state_root: H256,
     ) -> Result<Box<dyn ethrex_storage::api::StagedInlineMerkleV2Pivot>, SyncError> {
+        self.stage_into_ethrexdb_v6_with_verified_codes(
+            target_store,
+            pivot_number,
+            pivot_hash,
+            pivot_state_root,
+            None,
+        )
+    }
+
+    /// Like [`Self::stage_into_ethrexdb_v6`], reusing a shared [`VerifiedCodeSet`] of code hashes
+    /// already confirmed present and cryptographically verified in `target_store` (e.g. from
+    /// `reconcile_required_flat_bytecodes`) so repeated RocksDB / CodeSlab checks are eliminated
+    /// while every uncached code hash is still directly verified via
+    /// `target_store.verify_account_code_integrity`.
+    pub fn stage_into_ethrexdb_v6_with_verified_codes(
+        &self,
+        target_store: &Store,
+        pivot_number: u64,
+        pivot_hash: H256,
+        pivot_state_root: H256,
+        pre_verified_codes: Option<Arc<VerifiedCodeSet>>,
+    ) -> Result<Box<dyn ethrex_storage::api::StagedInlineMerkleV2Pivot>, SyncError> {
         self.flush_all_overlays()?;
-        for shard in 0..SHARD_COUNT {
+        (0..SHARD_COUNT).into_par_iter().try_for_each(|shard| {
             {
                 let _io = self
                     .account_io_lock(shard)?
@@ -2502,7 +2606,8 @@ impl SnapFlatStaging {
                 self.compact_storage_shard_locked(shard, false)?;
                 self.flush_excess_unsynced_storage_fds_locked(shard)?;
             }
-        }
+            Ok::<(), SyncError>(())
+        })?;
 
         const STAGING_SHARD_RANGES_16: [(u8, u8); SHARD_COUNT] = [
             (0x00, 0x0f),
@@ -2526,6 +2631,7 @@ impl SnapFlatStaging {
         struct SnapStagingShardedSource<'a> {
             staging: &'a SnapFlatStaging,
             target_store: &'a Store,
+            verified_codes: Arc<VerifiedCodeSet>,
         }
 
         impl ShardedFlatStateSource for SnapStagingShardedSource<'_> {
@@ -2552,32 +2658,35 @@ impl SnapFlatStaging {
                 let lo = H256::from(lo_bytes);
                 let hi = H256::from(hi_bytes);
                 let target_store = self.target_store;
-                // Per-worker memoization of verified non-empty code hashes (bounded to 16,384
-                // entries = ~512 KiB/worker) eliminates repeated cross-shard cache/lock lookups
-                // for widely deployed proxy/ERC-20 bytecodes.
-                let mut verified_codes: HashSet<H256> = HashSet::new();
+                let shared_verified = Arc::clone(&self.verified_codes);
+                // Small thread-local L1 cache in front of the 16-bucket shared `VerifiedCodeSet`
+                // avoids even uncontended `RwLock::read` for hot proxy/ERC-20 bytecodes.
+                let mut local_verified: FxHashSet<H256> = FxHashSet::default();
                 let accounts: BulkAccountIter<'a> = Box::new(
                     self.staging.iter_accounts_range(lo, hi).map(move |res| {
                         let (acct_hash, account) =
                             res.map_err(|e| store_io_err(e.to_string()))?;
                         if account.code_hash != *EMPTY_KECCAK_HASH
-                            && !verified_codes.contains(&account.code_hash)
+                            && !local_verified.contains(&account.code_hash)
                         {
-                            if !target_store.has_account_code(account.code_hash)? {
-                                return Err(StoreError::Custom(format!(
-                                    "missing bytecode {:x} for account {:x} before pivot activation",
-                                    account.code_hash, acct_hash
-                                )));
+                            if !shared_verified.contains(&account.code_hash) {
+                                if !target_store.verify_account_code_integrity(account.code_hash)? {
+                                    return Err(StoreError::Custom(format!(
+                                        "missing or corrupt bytecode {:x} for account {:x} before pivot activation",
+                                        account.code_hash, acct_hash
+                                    )));
+                                }
+                                shared_verified.insert(account.code_hash);
                             }
-                            if verified_codes.len() < 16_384 {
-                                verified_codes.insert(account.code_hash);
+                            if local_verified.len() < 16_384 {
+                                local_verified.insert(account.code_hash);
                             }
                         }
                         Ok((acct_hash, account))
                     }),
                 );
                 let opener: Box<dyn ShardedFlatStateSlotOpener<'a> + 'a> =
-                    Box::new(StagingSlotOpener::new(self.staging));
+                    Box::new(StagingSlotOpener::new_read_only(self.staging));
                 Ok((accounts, opener))
             }
         }
@@ -2585,6 +2694,7 @@ impl SnapFlatStaging {
         let source = SnapStagingShardedSource {
             staging: self,
             target_store,
+            verified_codes: pre_verified_codes.unwrap_or_else(|| Arc::new(VerifiedCodeSet::new())),
         };
 
         let staged = match target_store.stage_inline_merkle_v2_sharded_pivot(
@@ -2617,8 +2727,32 @@ impl SnapFlatStaging {
         pivot_hash: H256,
         pivot_state_root: H256,
     ) -> Result<H256, SyncError> {
-        let staged =
-            self.stage_into_ethrexdb_v6(target_store, pivot_number, pivot_hash, pivot_state_root)?;
+        self.ingest_into_ethrexdb_v6_with_verified_codes(
+            target_store,
+            pivot_number,
+            pivot_hash,
+            pivot_state_root,
+            None,
+        )
+    }
+
+    /// Like [`Self::ingest_into_ethrexdb_v6`], reusing a shared [`VerifiedCodeSet`].
+    #[cfg(all(test, feature = "ethrexdb"))]
+    pub fn ingest_into_ethrexdb_v6_with_verified_codes(
+        &self,
+        target_store: &Store,
+        pivot_number: u64,
+        pivot_hash: H256,
+        pivot_state_root: H256,
+        pre_verified_codes: Option<Arc<VerifiedCodeSet>>,
+    ) -> Result<H256, SyncError> {
+        let staged = self.stage_into_ethrexdb_v6_with_verified_codes(
+            target_store,
+            pivot_number,
+            pivot_hash,
+            pivot_state_root,
+            pre_verified_codes,
+        )?;
         target_store
             .activate_staged_inline_merkle_v2_pivot(staged)
             .map_err(SyncError::Store)
@@ -3617,12 +3751,14 @@ impl Iterator for CachedAccountMergeIter<'_> {
 
 struct CachedStorageRun {
     seq: u64,
+    compact_v3: bool,
     min_account: H256,
     max_account: H256,
     sparse_index: Arc<[(H256, H256, u64)]>,
     reader: BufReader<File>,
     pos: u64,
     data_end: u64,
+    prev_account: Option<H256>,
     peeked: Option<(H256, H256, Option<U256>)>,
     valid_from_key: Option<(H256, H256)>,
 }
@@ -3638,12 +3774,14 @@ impl CachedStorageRun {
             .saturating_sub(SEG_FOOTER_LEN);
         Ok(Self {
             seq: meta.seq,
+            compact_v3: meta.compact_v3,
             min_account: meta.min_account,
             max_account: meta.max_account,
             sparse_index: Arc::clone(&meta.sparse_index),
             reader: BufReader::with_capacity(RANGE_READ_BUF_CAPACITY, file),
             pos: 0,
             data_end,
+            prev_account: None,
             peeked: None,
             valid_from_key: None,
         })
@@ -3652,11 +3790,18 @@ impl CachedStorageRun {
     fn seek_to_offset(&mut self, offset: u64) -> Result<(), SyncError> {
         self.valid_from_key = None;
         self.peeked = None;
+        self.prev_account = None;
         self.reader
             .seek(SeekFrom::Start(offset))
             .map_err(|e| io_err(format!("seek cached storage run: {e}")))?;
         self.pos = offset;
-        self.peeked = read_storage_record(&mut self.reader, &mut self.pos, self.data_end)?;
+        self.peeked = read_storage_record(
+            &mut self.reader,
+            &mut self.pos,
+            self.data_end,
+            self.compact_v3,
+            &mut self.prev_account,
+        )?;
         Ok(())
     }
 
@@ -3686,6 +3831,8 @@ impl CachedStorageRun {
                                 &mut self.reader,
                                 &mut self.pos,
                                 self.data_end,
+                                self.compact_v3,
+                                &mut self.prev_account,
                             )?;
                         } else {
                             break;
@@ -3700,7 +3847,13 @@ impl CachedStorageRun {
         self.seek_to_offset(sparse_off)?;
         while let Some((a, s, _)) = self.peeked {
             if (a, s) < lo {
-                self.peeked = read_storage_record(&mut self.reader, &mut self.pos, self.data_end)?;
+                self.peeked = read_storage_record(
+                    &mut self.reader,
+                    &mut self.pos,
+                    self.data_end,
+                    self.compact_v3,
+                    &mut self.prev_account,
+                )?;
             } else {
                 break;
             }
@@ -3713,7 +3866,13 @@ impl CachedStorageRun {
         self.valid_from_key = None;
         let out = self.peeked.take();
         if let Some((a, s, _)) = out {
-            self.peeked = read_storage_record(&mut self.reader, &mut self.pos, self.data_end)?;
+            self.peeked = read_storage_record(
+                &mut self.reader,
+                &mut self.pos,
+                self.data_end,
+                self.compact_v3,
+                &mut self.prev_account,
+            )?;
             self.valid_from_key = inc_storage_key_opt(a, s);
         }
         Ok(out)
@@ -4005,15 +4164,22 @@ impl Iterator for AllAccountsIter<'_> {
     }
 }
 
+#[inline]
+fn d3_bucket_key(account_hash: H256) -> u16 {
+    ((account_hash.0[0] as u16) << 4) | ((account_hash.0[1] as u16) >> 4)
+}
+
 struct OpenStorageRun {
     meta: StorageRunMeta,
     reader: BufReader<File>,
+    /// Start file offset of the currently `peeked` record.
+    peeked_offset: u64,
+    /// File offset immediately after the currently `peeked` record.
     pos: u64,
     data_end: u64,
+    prev_account: Option<H256>,
     /// Currently buffered head record `(account_hash, slot_hash, value_opt)` at or ahead of cursor.
     peeked: Option<(H256, H256, Option<U256>)>,
-    /// Last `target` passed to `position_at` (used to distinguish monotonic advances from rewinds).
-    last_target: Option<H256>,
 }
 
 impl OpenStorageRun {
@@ -4027,65 +4193,108 @@ impl OpenStorageRun {
             .saturating_sub(SEG_FOOTER_LEN);
         file.seek(SeekFrom::Start(SEG_HEADER_LEN))
             .map_err(|e| store_io_err(format!("seek storage run start: {e}")))?;
-        let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
+        let mut reader = BufReader::with_capacity(BULK_READ_IO_BUF_CAPACITY, file);
         let mut pos = SEG_HEADER_LEN;
-        let peeked = read_storage_record(&mut reader, &mut pos, data_end)
-            .map_err(|e| store_io_err(e.to_string()))?;
+        let mut prev_account = None;
+        let peeked = read_storage_record(
+            &mut reader,
+            &mut pos,
+            data_end,
+            meta.compact_v3,
+            &mut prev_account,
+        )
+        .map_err(|e| store_io_err(e.to_string()))?;
         Ok(Self {
             meta,
             reader,
+            peeked_offset: SEG_HEADER_LEN,
             pos,
             data_end,
+            prev_account,
             peeked,
-            last_target: None,
         })
     }
 
+    #[inline]
+    fn read_next_into_peeked(&mut self) -> Result<(), StoreError> {
+        self.peeked_offset = self.pos;
+        self.peeked = read_storage_record(
+            &mut self.reader,
+            &mut self.pos,
+            self.data_end,
+            self.meta.compact_v3,
+            &mut self.prev_account,
+        )
+        .map_err(|e| store_io_err(e.to_string()))?;
+        Ok(())
+    }
+
+    #[inline]
     fn advance(&mut self) -> Result<Option<(H256, H256, Option<U256>)>, StoreError> {
         let out = self.peeked.take();
         if out.is_some() {
-            self.peeked = read_storage_record(&mut self.reader, &mut self.pos, self.data_end)
-                .map_err(|e| store_io_err(e.to_string()))?;
+            self.read_next_into_peeked()?;
         }
         Ok(out)
     }
 
-    /// Position this open reader at the first record with `account_hash >= target` (P1-11).
-    ///
-    /// On strictly ascending `target`:
-    /// - If `self.peeked` is already `> target` (or `None` at EOF), immediately returns `Ok(false)`
-    ///   with ZERO seeks (because `target` has no entries in this run!).
-    /// - Otherwise advances sequentially through the buffered reader with zero `open`/`seek` calls.
-    ///
-    /// Only rewinds via `sparse_index` when `target <= last_target` (pass 2 of a >4,096-slot
-    /// contract or an out-of-order lookup).
-    fn position_at(&mut self, target: H256) -> Result<bool, StoreError> {
+    fn seek_to_offset(&mut self, offset: u64) -> Result<(), StoreError> {
+        self.reader
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| store_io_err(format!("seek storage run: {e}")))?;
+        self.pos = offset;
+        self.prev_account = None;
+        self.read_next_into_peeked()
+    }
+
+    /// Seek directly to the exact first-record offset of `target` recorded in `bucket_offsets`
+    /// (zero sparse-index search, zero linear skip of preceding records).
+    fn seek_exact_account(&mut self, offset: u64, target: H256) -> Result<bool, StoreError> {
+        if self.peeked.is_some_and(|(a, _, _)| a == target) && self.peeked_offset == offset {
+            return Ok(true);
+        }
+        self.seek_to_offset(offset)?;
+        Ok(self.peeked.is_some_and(|(acct, _, _)| acct == target))
+    }
+
+    /// Advance monotonically forward to `target` (valid ONLY when `target` is strictly greater than
+    /// every prior high-water target, guaranteeing this run's current position is at or before
+    /// `target`). Uses a forward `sparse_index` jump when resuming after an earlier-bucket rewind.
+    fn position_at_forward(&mut self, target: H256) -> Result<bool, StoreError> {
         if target < self.meta.min_account || target > self.meta.max_account {
             return Ok(false);
         }
-        let is_rewind = self.last_target.is_some_and(|prev| target <= prev);
-        self.last_target = Some(target);
-
-        if is_rewind {
-            let offset = seek_offset_for_storage(&self.meta.sparse_index, (target, H256::zero()));
-            self.reader
-                .seek(SeekFrom::Start(offset))
-                .map_err(|e| store_io_err(format!("rewind storage run: {e}")))?;
-            self.pos = offset;
-            self.peeked = read_storage_record(&mut self.reader, &mut self.pos, self.data_end)
-                .map_err(|e| store_io_err(e.to_string()))?;
-        } else {
-            match self.peeked {
-                None => return Ok(false),
-                Some((acct, _, _)) if acct > target => return Ok(false),
-                _ => {}
-            }
+        match self.peeked {
+            None => return Ok(false),
+            Some((acct, _, _)) if acct > target => return Ok(false),
+            Some((acct, _, _)) if acct == target => return Ok(true),
+            Some(_) => {}
         }
-
+        let sparse_off = seek_offset_for_storage(&self.meta.sparse_index, (target, H256::zero()));
+        if sparse_off > self.pos {
+            self.seek_to_offset(sparse_off)?;
+        }
         while let Some((acct, _, _)) = self.peeked {
             if acct < target {
-                self.peeked = read_storage_record(&mut self.reader, &mut self.pos, self.data_end)
-                    .map_err(|e| store_io_err(e.to_string()))?;
+                self.read_next_into_peeked()?;
+            } else {
+                break;
+            }
+        }
+        Ok(self.peeked.is_some_and(|(acct, _, _)| acct == target))
+    }
+
+    /// Rewind/reposition via `sparse_index` when `target <= high_water_target` and no exact offset
+    /// was memoized for `target`.
+    fn position_at_rewind(&mut self, target: H256) -> Result<bool, StoreError> {
+        if target < self.meta.min_account || target > self.meta.max_account {
+            return Ok(false);
+        }
+        let offset = seek_offset_for_storage(&self.meta.sparse_index, (target, H256::zero()));
+        self.seek_to_offset(offset)?;
+        while let Some((acct, _, _)) = self.peeked {
+            if acct < target {
+                self.read_next_into_peeked()?;
             } else {
                 break;
             }
@@ -4097,10 +4306,29 @@ impl OpenStorageRun {
 struct ActiveShardCursor {
     shard: usize,
     runs: Vec<OpenStorageRun>,
+    overlay_known_empty: bool,
+    /// Strict maximum `target` ever requested on this cursor. A request is fresh monotonic iff
+    /// `high_water_target.is_none_or(|hw| target > hw)`.
+    high_water_target: Option<H256>,
+    /// Minimum `account_hash` across all `runs[i].peeked` valid on fresh monotonic advances.
+    /// If `target < min_next_account` during Pass 1, NO run has slots for `target` -> O(1) skip!
+    min_next_account: Option<H256>,
+    /// Current D=3 bucket prefix for `bucket_offsets` (cleared automatically on bucket change).
+    current_d3_bucket: Option<u16>,
+    /// Exact `(run_idx, first_record_offset)` for contracts visited in Pass 1 of the current D=3
+    /// bucket, enabling O(1) exact-run seeks on Pass 2a & Pass 2b rewinds.
+    bucket_offsets: FxHashMap<H256, Vec<(usize, u64)>>,
+    /// Single-entry Pass 2a -> Pass 2b merged slot cache for contracts up to `REWIND_SLOT_CACHE_CAP`
+    /// slots (~4 MiB/worker), eliminating disk I/O + heap merge on Pass 2b.
+    last_rewind_cache: Option<(H256, Vec<(H256, U256)>)>,
 }
 
 impl ActiveShardCursor {
-    fn open(staging: &SnapFlatStaging, shard: usize) -> Result<Self, StoreError> {
+    fn open(
+        staging: &SnapFlatStaging,
+        shard: usize,
+        overlay_known_empty: bool,
+    ) -> Result<Self, StoreError> {
         let metas = {
             let guard = staging
                 .storage_shards
@@ -4114,25 +4342,60 @@ impl ActiveShardCursor {
         for meta in metas {
             runs.push(OpenStorageRun::open(meta)?);
         }
-        Ok(Self { shard, runs })
+        let min_next_account = runs
+            .iter()
+            .filter_map(|r| r.peeked.map(|(a, _, _)| a))
+            .min();
+        Ok(Self {
+            shard,
+            runs,
+            overlay_known_empty,
+            high_water_target: None,
+            min_next_account,
+            current_d3_bucket: None,
+            bucket_offsets: FxHashMap::default(),
+            last_rewind_cache: None,
+        })
+    }
+
+    #[inline]
+    fn recompute_min_next_account(&mut self) {
+        self.min_next_account = self
+            .runs
+            .iter()
+            .filter_map(|r| r.peeked.map(|(a, _, _)| a))
+            .min();
     }
 }
 
 /// Streaming `FlatStateSlotOpener` over `SnapFlatStaging`.
 ///
 /// Keeps one shard's `BufReader<File>` handles open across all contracts in that shard
-/// with zero backwards seeks for absent accounts (P1-11), closes shard `s` immediately
-/// when `account_hash` advances to `s + 1`, and supports 2-pass rewinds on large
-/// (>4,096-slot) contracts via `sparse_index`.
+/// with O(1) EOA skipping (`min_next_account`), zero-heap single-run streaming, per-bucket
+/// exact-offset memoization for 2/3-pass large (>4,096-slot) contracts, and single-entry
+/// Pass 2a -> Pass 2b merged slot caching.
 pub struct StagingSlotOpener<'a> {
     staging: &'a SnapFlatStaging,
+    overlay_known_empty: bool,
     active_shard: Rc<RefCell<Option<ActiveShardCursor>>>,
 }
 
 impl<'a> StagingSlotOpener<'a> {
+    #[allow(dead_code)]
     pub fn new(staging: &'a SnapFlatStaging) -> Self {
         Self {
             staging,
+            overlay_known_empty: false,
+            active_shard: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    /// Construct a read-only opener for immutable post-flush bulk ingestion (eliminates per-account
+    /// storage-shard `RwLock::read` acquisitions and enables O(1) EOA fast-skip + Pass 2a->2b cache).
+    pub fn new_read_only(staging: &'a SnapFlatStaging) -> Self {
+        Self {
+            staging,
+            overlay_known_empty: true,
             active_shard: Rc::new(RefCell::new(None)),
         }
     }
@@ -4143,27 +4406,62 @@ impl<'a> StagingSlotOpener<'a> {
             let existing = self.active_shard.borrow_mut().take();
             match existing {
                 Some(c) if c.shard == shard => c,
-                _ => ActiveShardCursor::open(self.staging, shard)?,
+                _ => ActiveShardCursor::open(self.staging, shard, self.overlay_known_empty)?,
             }
         };
 
-        let mut heap = BinaryHeap::new();
-        for (idx, run) in cursor.runs.iter_mut().enumerate() {
-            if run.position_at(account_hash)?
-                && let Some((_, slot, val)) = run.advance()?
-            {
-                heap.push(SlotMergeEntry {
-                    slot,
-                    seq: run.meta.seq,
-                    source_idx: idx,
-                    value: val,
-                });
+        let is_fresh_monotonic = cursor.high_water_target.is_none_or(|hw| account_hash > hw);
+
+        // Pass 2b instant RAM hit: if Pass 2a just finished merging this exact contract cleanly
+        // into `last_rewind_cache` (<= 65,536 slots), hand the merged Vec straight over!
+        if !is_fresh_monotonic
+            && cursor.overlay_known_empty
+            && cursor
+                .last_rewind_cache
+                .as_ref()
+                .is_some_and(|(acct, _)| *acct == account_hash)
+        {
+            let (_, cached_slots) = cursor.last_rewind_cache.take().expect("checked above");
+            *self.active_shard.borrow_mut() = Some(cursor);
+            return Ok(Box::new(cached_slots.into_iter().map(Ok)));
+        }
+
+        // Fresh monotonic O(1) EOA fast-skip: when overlays are empty and `target < min_next_account`,
+        // NO run in this shard has any record for `account_hash` -> zero lock, zero loop, zero malloc!
+        if is_fresh_monotonic && cursor.overlay_known_empty {
+            match cursor.min_next_account {
+                None if cursor.high_water_target.is_none() => {
+                    cursor.high_water_target = Some(account_hash);
+                    *self.active_shard.borrow_mut() = Some(cursor);
+                    return Ok(Box::new(std::iter::empty()));
+                }
+                Some(min_acct) if account_hash < min_acct => {
+                    cursor.high_water_target = Some(account_hash);
+                    *self.active_shard.borrow_mut() = Some(cursor);
+                    return Ok(Box::new(std::iter::empty()));
+                }
+                _ => {}
             }
         }
 
-        let lo = (account_hash, H256::zero());
-        let hi = (account_hash, H256::repeat_byte(0xff));
-        let overlay_vec: Vec<(H256, Option<U256>)> = {
+        if is_fresh_monotonic {
+            cursor.high_water_target = Some(account_hash);
+            cursor.last_rewind_cache = None;
+            let b = d3_bucket_key(account_hash);
+            if cursor.current_d3_bucket != Some(b) {
+                cursor.current_d3_bucket = Some(b);
+                cursor.bucket_offsets.clear();
+            }
+        } else {
+            // Rewind invalidates monotonic lower bound until the next fresh monotonic advance.
+            cursor.min_next_account = None;
+        }
+
+        let overlay_vec: Vec<(H256, Option<U256>)> = if cursor.overlay_known_empty {
+            Vec::new()
+        } else {
+            let lo = (account_hash, H256::zero());
+            let hi = (account_hash, H256::repeat_byte(0xff));
             let guard = self
                 .staging
                 .storage_shards
@@ -4180,6 +4478,74 @@ impl<'a> StagingSlotOpener<'a> {
                     .collect()
             }
         };
+
+        let mut matching_runs: Vec<(usize, u64)> = Vec::new();
+        if is_fresh_monotonic {
+            for (idx, run) in cursor.runs.iter_mut().enumerate() {
+                if run.position_at_forward(account_hash)? {
+                    matching_runs.push((idx, run.peeked_offset));
+                }
+            }
+            if !matching_runs.is_empty() && cursor.bucket_offsets.len() < BUCKET_OFFSET_MEMO_CAP {
+                cursor
+                    .bucket_offsets
+                    .insert(account_hash, matching_runs.clone());
+            }
+        } else if let Some(memo) = cursor.bucket_offsets.get(&account_hash).cloned() {
+            for (idx, off) in memo {
+                if let Some(run) = cursor.runs.get_mut(idx)
+                    && run.seek_exact_account(off, account_hash)?
+                {
+                    matching_runs.push((idx, off));
+                }
+            }
+        } else {
+            for (idx, run) in cursor.runs.iter_mut().enumerate() {
+                if run.position_at_rewind(account_hash)? {
+                    matching_runs.push((idx, run.peeked_offset));
+                }
+            }
+        }
+
+        // Zero-allocation empty return (EOA or account with no staged slots).
+        if matching_runs.is_empty() && overlay_vec.is_empty() {
+            if is_fresh_monotonic {
+                cursor.recompute_min_next_account();
+            }
+            *self.active_shard.borrow_mut() = Some(cursor);
+            return Ok(Box::new(std::iter::empty()));
+        }
+
+        // Record merged slots during Pass 2a rewind so Pass 2b hits RAM when `<= REWIND_SLOT_CACHE_CAP`.
+        let record_rewind_cache = !is_fresh_monotonic && cursor.overlay_known_empty;
+
+        // Zero-heap fast path when exactly 1 run contains `account_hash` and overlay is empty.
+        if matching_runs.len() == 1 && overlay_vec.is_empty() {
+            let run_idx = matching_runs[0].0;
+            return Ok(Box::new(SingleRunAccountSlotIter {
+                active_shard: Rc::clone(&self.active_shard),
+                cursor: Some(cursor),
+                run_idx,
+                account_hash,
+                is_fresh_monotonic,
+                rewind_cache: record_rewind_cache.then(Vec::new),
+                exhausted: false,
+                failed: false,
+            }));
+        }
+
+        let mut heap = BinaryHeap::with_capacity(matching_runs.len() + 1);
+        for (idx, _) in matching_runs {
+            let run = &mut cursor.runs[idx];
+            if let Some((_, slot, val)) = run.advance()? {
+                heap.push(SlotMergeEntry {
+                    slot,
+                    seq: run.meta.seq,
+                    source_idx: idx,
+                    value: val,
+                });
+            }
+        }
         let mut overlay = overlay_vec.into_iter();
         if let Some((slot, val)) = overlay.next() {
             heap.push(SlotMergeEntry {
@@ -4196,8 +4562,89 @@ impl<'a> StagingSlotOpener<'a> {
             account_hash,
             overlay,
             heap,
+            is_fresh_monotonic,
+            rewind_cache: record_rewind_cache.then(Vec::new),
+            exhausted: false,
             failed: false,
         }))
+    }
+}
+
+struct SingleRunAccountSlotIter {
+    active_shard: Rc<RefCell<Option<ActiveShardCursor>>>,
+    cursor: Option<ActiveShardCursor>,
+    run_idx: usize,
+    account_hash: H256,
+    is_fresh_monotonic: bool,
+    rewind_cache: Option<Vec<(H256, U256)>>,
+    exhausted: bool,
+    failed: bool,
+}
+
+impl Drop for SingleRunAccountSlotIter {
+    fn drop(&mut self) {
+        if let Some(mut cursor) = self.cursor.take() {
+            // P2-7: Never return a damaged cursor after an I/O or decode failure.
+            if self.failed {
+                return;
+            }
+            if self.is_fresh_monotonic && self.exhausted {
+                cursor.recompute_min_next_account();
+            } else if !self.exhausted {
+                cursor.min_next_account = None;
+            }
+            if self.exhausted
+                && let Some(cached) = self.rewind_cache.take()
+            {
+                cursor.last_rewind_cache = Some((self.account_hash, cached));
+            }
+            let mut slot = self.active_shard.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(cursor);
+            }
+        }
+    }
+}
+
+impl Iterator for SingleRunAccountSlotIter {
+    type Item = Result<(H256, U256), StoreError>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed || self.exhausted {
+            return None;
+        }
+        let cursor = self.cursor.as_mut()?;
+        let run = &mut cursor.runs[self.run_idx];
+        loop {
+            match run.peeked {
+                Some((acct, _, _)) if acct == self.account_hash => match run.advance() {
+                    Ok(Some((_, slot, Some(val)))) => {
+                        if let Some(cache) = self.rewind_cache.as_mut() {
+                            if cache.len() < REWIND_SLOT_CACHE_CAP {
+                                cache.push((slot, val));
+                            } else {
+                                self.rewind_cache = None;
+                            }
+                        }
+                        return Some(Ok((slot, val)));
+                    }
+                    Ok(Some((_, _, None))) => continue,
+                    Ok(None) => {
+                        self.exhausted = true;
+                        return None;
+                    }
+                    Err(e) => {
+                        self.failed = true;
+                        return Some(Err(e));
+                    }
+                },
+                _ => {
+                    self.exhausted = true;
+                    return None;
+                }
+            }
+        }
     }
 }
 
@@ -4207,6 +4654,9 @@ struct ActiveAccountSlotIter {
     account_hash: H256,
     overlay: std::vec::IntoIter<(H256, Option<U256>)>,
     heap: BinaryHeap<SlotMergeEntry>,
+    is_fresh_monotonic: bool,
+    rewind_cache: Option<Vec<(H256, U256)>>,
+    exhausted: bool,
     failed: bool,
 }
 
@@ -4242,7 +4692,21 @@ impl Ord for SlotMergeEntry {
 
 impl Drop for ActiveAccountSlotIter {
     fn drop(&mut self) {
-        if let Some(cursor) = self.cursor.take() {
+        if let Some(mut cursor) = self.cursor.take() {
+            // P2-7: Never return a damaged cursor after an I/O or decode failure.
+            if self.failed {
+                return;
+            }
+            if self.is_fresh_monotonic && self.exhausted {
+                cursor.recompute_min_next_account();
+            } else if !self.exhausted {
+                cursor.min_next_account = None;
+            }
+            if self.exhausted
+                && let Some(cached) = self.rewind_cache.take()
+            {
+                cursor.last_rewind_cache = Some((self.account_hash, cached));
+            }
             let mut slot = self.active_shard.borrow_mut();
             if slot.is_none() {
                 *slot = Some(cursor);
@@ -4284,11 +4748,14 @@ impl Iterator for ActiveAccountSlotIter {
     type Item = Result<(H256, U256), StoreError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.failed {
+        if self.failed || self.exhausted {
             return None;
         }
         loop {
-            let winner = self.heap.pop()?;
+            let Some(winner) = self.heap.pop() else {
+                self.exhausted = true;
+                return None;
+            };
             if let Err(e) = self.refill(winner.source_idx) {
                 self.failed = true;
                 return Some(Err(e));
@@ -4302,6 +4769,13 @@ impl Iterator for ActiveAccountSlotIter {
                 }
             }
             if let Some(val) = winner.value {
+                if let Some(cache) = self.rewind_cache.as_mut() {
+                    if cache.len() < REWIND_SLOT_CACHE_CAP {
+                        cache.push((winner.slot, val));
+                    } else {
+                        self.rewind_cache = None;
+                    }
+                }
                 return Some(Ok((winner.slot, val)));
             }
         }
@@ -4882,12 +5356,20 @@ fn dedup_keep_last<T>(items: &mut Vec<T>, same_key: impl Fn(&T, &T) -> bool) {
     items.truncate(write_idx);
 }
 
-fn write_seg_header(w: &mut BufWriter<File>, magic: &[u8; 8]) -> Result<(), SyncError> {
+fn write_seg_header_with_version(
+    w: &mut BufWriter<File>,
+    magic: &[u8; 8],
+    version: u32,
+) -> Result<(), SyncError> {
     w.write_all(magic)
         .map_err(|e| io_err(format!("write segment magic: {e}")))?;
-    w.write_all(&SEG_VERSION.to_le_bytes())
+    w.write_all(&version.to_le_bytes())
         .map_err(|e| io_err(format!("write segment version: {e}")))?;
     Ok(())
+}
+
+fn write_seg_header(w: &mut BufWriter<File>, magic: &[u8; 8]) -> Result<(), SyncError> {
+    write_seg_header_with_version(w, magic, SEG_VERSION)
 }
 
 fn write_seg_footer(w: &mut BufWriter<File>, count: u64) -> Result<(), SyncError> {
@@ -4905,7 +5387,7 @@ fn write_seg_footer(w: &mut BufWriter<File>, count: u64) -> Result<(), SyncError
 fn validate_seg_framing(
     file: &mut File,
     expected_magic: &[u8; 8],
-) -> Result<Option<(u64, u64, u64)>, SyncError> {
+) -> Result<Option<(u32, u64, u64, u64)>, SyncError> {
     let file_len = file
         .metadata()
         .map_err(|e| io_err(format!("stat segment: {e}")))?
@@ -4927,7 +5409,12 @@ fn validate_seg_framing(
         return Ok(None);
     }
     let ver = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-    if ver != SEG_VERSION {
+    let valid_ver = if expected_magic == STORAGE_SEG_MAGIC {
+        ver == STORAGE_SEG_VERSION_V2 || ver == STORAGE_SEG_VERSION_V3
+    } else {
+        ver == SEG_VERSION
+    };
+    if !valid_ver {
         return Ok(None);
     }
     let footer_offset = i64::try_from(SEG_FOOTER_LEN)
@@ -4951,7 +5438,7 @@ fn validate_seg_framing(
         ftr[0], ftr[1], ftr[2], ftr[3], ftr[4], ftr[5], ftr[6], ftr[7],
     ]);
     let data_end = file_len.saturating_sub(SEG_FOOTER_LEN);
-    Ok(Some((count, data_end, file_len)))
+    Ok(Some((ver, count, data_end, file_len)))
 }
 
 fn write_account_run_file(
@@ -5139,7 +5626,7 @@ fn index_account_run_file(
         }
         Err(_) => return Ok(None),
     };
-    let Some((expected_count, data_end, size_bytes)) =
+    let Some((_ver, expected_count, data_end, size_bytes)) =
         validate_seg_framing(&mut file, ACCOUNT_SEG_MAGIC)?
     else {
         return Ok(None);
@@ -5226,6 +5713,24 @@ fn write_storage_run_file(
         .ok_or_else(|| io_err("attempted to write empty storage run"))
 }
 
+#[inline]
+fn decode_u256_minimal_be_checked(bytes: &[u8]) -> Result<U256, SegReadError> {
+    // P2-8: Reject non-canonical minimal big-endian encodings (empty slice or leading zero byte,
+    // which includes `vlen=1, [0x00]` masquerading as live `Some(U256::zero())` instead of a
+    // `vlen=0` tombstone).
+    if bytes.is_empty() || bytes[0] == 0 {
+        return Err(SegReadError::Corrupt(
+            "non-canonical leading zero in storage value".into(),
+        ));
+    }
+    if bytes.len() <= 8 {
+        let mut buf = [0u8; 8];
+        buf[8 - bytes.len()..].copy_from_slice(bytes);
+        return Ok(U256::from(u64::from_be_bytes(buf)));
+    }
+    Ok(U256::from_big_endian(bytes))
+}
+
 fn write_storage_run_file_fallible_opt(
     dir: &Path,
     file_id: u64,
@@ -5236,15 +5741,17 @@ fn write_storage_run_file_fallible_opt(
     let final_path = seg_path(dir, file_id);
     let file = File::create(&tmp_path).map_err(|e| io_err(format!("create storage seg: {e}")))?;
     let mut w = BufWriter::with_capacity(WRITE_IO_BUF_CAPACITY, file);
-    write_seg_header(&mut w, STORAGE_SEG_MAGIC)?;
+    write_seg_header_with_version(&mut w, STORAGE_SEG_MAGIC, STORAGE_SEG_VERSION_V3)?;
 
     let mut offset: u64 = SEG_HEADER_LEN;
     let mut count: u64 = 0;
     let mut min_account = H256::repeat_byte(0xff);
     let mut max_account = H256::zero();
+    let mut prev_account: Option<H256> = None;
     let mut sparse_index = Vec::new();
     let mut val_buf = [0u8; 32];
-    let mut rec_head = [0u8; 65];
+    let mut full_head = [0u8; 65];
+    let mut compact_head = [0u8; 33];
 
     for item in entries {
         let (acct, slot, val_opt) = item?;
@@ -5252,27 +5759,48 @@ fn write_storage_run_file_fallible_opt(
             min_account = acct;
         }
         max_account = acct;
-        if count.is_multiple_of(u64::try_from(STORAGE_SPARSE_INDEX_STRIDE).unwrap_or(1)) {
+        let is_sparse_boundary =
+            count.is_multiple_of(u64::try_from(STORAGE_SPARSE_INDEX_STRIDE).unwrap_or(1));
+        if is_sparse_boundary {
             sparse_index.push((acct, slot, offset));
         }
-        rec_head[..32].copy_from_slice(&acct.0);
-        rec_head[32..64].copy_from_slice(&slot.0);
         let vlen = match val_opt {
             Some(v) => encode_u256_minimal_be(v, &mut val_buf),
             None => 0,
         };
-        rec_head[64] = u8::try_from(vlen).unwrap_or(32);
-        w.write_all(&rec_head)
-            .map_err(|e| io_err(format!("write storage rec head: {e}")))?;
-        if let Some(val_slice) = val_buf.get(..vlen)
-            && !val_slice.is_empty()
-        {
-            w.write_all(val_slice)
-                .map_err(|e| io_err(format!("write storage rec val: {e}")))?;
+        let vlen_u8 = u8::try_from(vlen).unwrap_or(32);
+        let vlen_u64 = u64::from(vlen_u8);
+        // Compact v3 account-prefix elision: omit the 32-byte `account_hash` for consecutive slots
+        // of the same contract, while ALWAYS emitting full 32-byte `account_hash` at every sparse
+        // index boundary and at the first slot of every contract so random seeks are self-contained.
+        let same_account = !is_sparse_boundary && prev_account == Some(acct);
+        if same_account {
+            compact_head[0] = STORAGE_V3_SAME_ACCOUNT_BIT | vlen_u8;
+            compact_head[1..33].copy_from_slice(&slot.0);
+            w.write_all(&compact_head)
+                .map_err(|e| io_err(format!("write storage compact rec head: {e}")))?;
+            if let Some(val_slice) = val_buf.get(..vlen)
+                && !val_slice.is_empty()
+            {
+                w.write_all(val_slice)
+                    .map_err(|e| io_err(format!("write storage rec val: {e}")))?;
+            }
+            offset = offset.saturating_add(33).saturating_add(vlen_u64);
+        } else {
+            full_head[0] = vlen_u8;
+            full_head[1..33].copy_from_slice(&acct.0);
+            full_head[33..65].copy_from_slice(&slot.0);
+            w.write_all(&full_head)
+                .map_err(|e| io_err(format!("write storage full rec head: {e}")))?;
+            if let Some(val_slice) = val_buf.get(..vlen)
+                && !val_slice.is_empty()
+            {
+                w.write_all(val_slice)
+                    .map_err(|e| io_err(format!("write storage rec val: {e}")))?;
+            }
+            offset = offset.saturating_add(65).saturating_add(vlen_u64);
+            prev_account = Some(acct);
         }
-        offset = offset
-            .saturating_add(65)
-            .saturating_add(u64::try_from(vlen).unwrap_or(32));
         count = count.saturating_add(1);
     }
 
@@ -5294,6 +5822,7 @@ fn write_storage_run_file_fallible_opt(
         seq,
         path: final_path,
         size_bytes,
+        compact_v3: true,
         min_account,
         max_account,
         sparse_index: sparse_index.into(),
@@ -5301,69 +5830,279 @@ fn write_storage_run_file_fallible_opt(
     }))
 }
 
+fn map_seg_read_err(ctx: &'static str, e: std::io::Error) -> SegReadError {
+    if is_operational_io_error(&e) {
+        SegReadError::Io(e)
+    } else {
+        SegReadError::Corrupt(format!("{ctx}: {e}"))
+    }
+}
+
 fn read_storage_record_checked(
     reader: &mut BufReader<File>,
     pos: &mut u64,
     data_end: u64,
+    compact_v3: bool,
+    prev_account: &mut Option<H256>,
 ) -> Result<Option<(H256, H256, Option<U256>)>, SegReadError> {
     if *pos >= data_end {
         return Ok(None);
     }
-    if data_end.saturating_sub(*pos) < 65 {
-        return Err(SegReadError::Corrupt(
-            "truncated storage record header".into(),
-        ));
-    }
-    let mut head = [0u8; 65];
-    reader.read_exact(&mut head).map_err(|e| {
-        if is_operational_io_error(&e) {
-            SegReadError::Io(e)
-        } else {
-            SegReadError::Corrupt(format!("storage rec head read: {e}"))
+    let remaining = data_end.saturating_sub(*pos);
+
+    // Zero-copy fast path directly from `BufReader`'s internal buffer (~99.5%+ of all records).
+    let buf = reader
+        .fill_buf()
+        .map_err(|e| map_seg_read_err("storage fill_buf", e))?;
+    if compact_v3 {
+        if let Some(&tag) = buf.first() {
+            if (tag & STORAGE_V3_RESERVED_BIT) != 0 {
+                return Err(SegReadError::Corrupt(format!(
+                    "invalid storage v3 tag 0x{tag:02x}"
+                )));
+            }
+            let same_acct = (tag & STORAGE_V3_SAME_ACCOUNT_BIT) != 0;
+            let vlen_u8 = tag & STORAGE_V3_VLEN_MASK;
+            let vlen = usize::from(vlen_u8);
+            if vlen > 32 {
+                return Err(SegReadError::Corrupt(format!(
+                    "invalid storage value length {vlen}"
+                )));
+            }
+            let rec_len = if same_acct {
+                33usize.saturating_add(vlen)
+            } else {
+                65usize.saturating_add(vlen)
+            };
+            let rec_len_u64 = u64::try_from(rec_len).unwrap_or(u64::MAX);
+            if remaining < rec_len_u64 {
+                return Err(SegReadError::Corrupt("truncated storage v3 record".into()));
+            }
+            if let Some(rec_slice) = buf.get(..rec_len) {
+                let (acct, slot, val) = if same_acct {
+                    let Some(prev) = *prev_account else {
+                        return Err(SegReadError::Corrupt(
+                            "storage v3 same-account record without prior account".into(),
+                        ));
+                    };
+                    let slot = H256::from_slice(
+                        rec_slice
+                            .get(1..33)
+                            .ok_or_else(|| SegReadError::Corrupt("short v3 slot".into()))?,
+                    );
+                    let val = if vlen == 0 {
+                        None
+                    } else {
+                        let val_slice = rec_slice
+                            .get(33..rec_len)
+                            .ok_or_else(|| SegReadError::Corrupt("short v3 val".into()))?;
+                        Some(decode_u256_minimal_be_checked(val_slice)?)
+                    };
+                    (prev, slot, val)
+                } else {
+                    let acct = H256::from_slice(
+                        rec_slice
+                            .get(1..33)
+                            .ok_or_else(|| SegReadError::Corrupt("short v3 acct".into()))?,
+                    );
+                    let slot = H256::from_slice(
+                        rec_slice
+                            .get(33..65)
+                            .ok_or_else(|| SegReadError::Corrupt("short v3 slot".into()))?,
+                    );
+                    let val = if vlen == 0 {
+                        None
+                    } else {
+                        let val_slice = rec_slice
+                            .get(65..rec_len)
+                            .ok_or_else(|| SegReadError::Corrupt("short v3 val".into()))?;
+                        Some(decode_u256_minimal_be_checked(val_slice)?)
+                    };
+                    *prev_account = Some(acct);
+                    (acct, slot, val)
+                };
+                reader.consume(rec_len);
+                *pos = pos.saturating_add(rec_len_u64);
+                return Ok(Some((acct, slot, val)));
+            }
         }
-    })?;
-    *pos = pos.saturating_add(65);
-    let acct = H256::from_slice(&head[..32]);
-    let slot = H256::from_slice(&head[32..64]);
-    let vlen_u8 = head[64];
-    let vlen = usize::from(vlen_u8);
-    if vlen > 32 {
-        return Err(SegReadError::Corrupt(format!(
-            "invalid storage value length {vlen}"
-        )));
-    }
-    if vlen == 0 {
-        return Ok(Some((acct, slot, None)));
-    }
-    let vlen_u64 = u64::from(vlen_u8);
-    if data_end.saturating_sub(*pos) < vlen_u64 {
-        return Err(SegReadError::Corrupt(
-            "truncated storage record value".into(),
-        ));
-    }
-    let mut vbuf = [0u8; 32];
-    let Some(val_slice) = vbuf.get_mut(..vlen) else {
-        return Err(SegReadError::Corrupt(format!(
-            "invalid storage value length {vlen}"
-        )));
-    };
-    reader.read_exact(val_slice).map_err(|e| {
-        if is_operational_io_error(&e) {
-            SegReadError::Io(e)
-        } else {
-            SegReadError::Corrupt(format!("storage rec val read: {e}"))
+        // Slow path straddling `BufReader` boundary.
+        let mut tag_b = [0u8; 1];
+        reader
+            .read_exact(&mut tag_b)
+            .map_err(|e| map_seg_read_err("storage v3 tag read", e))?;
+        let tag = tag_b[0];
+        if (tag & STORAGE_V3_RESERVED_BIT) != 0 {
+            return Err(SegReadError::Corrupt(format!(
+                "invalid storage v3 tag 0x{tag:02x}"
+            )));
         }
-    })?;
-    *pos = pos.saturating_add(vlen_u64);
-    Ok(Some((acct, slot, Some(U256::from_big_endian(val_slice)))))
+        let same_acct = (tag & STORAGE_V3_SAME_ACCOUNT_BIT) != 0;
+        let vlen_u8 = tag & STORAGE_V3_VLEN_MASK;
+        let vlen = usize::from(vlen_u8);
+        if vlen > 32 {
+            return Err(SegReadError::Corrupt(format!(
+                "invalid storage value length {vlen}"
+            )));
+        }
+        let rec_len = if same_acct {
+            33usize.saturating_add(vlen)
+        } else {
+            65usize.saturating_add(vlen)
+        };
+        let rec_len_u64 = u64::try_from(rec_len).unwrap_or(u64::MAX);
+        if remaining < rec_len_u64 {
+            return Err(SegReadError::Corrupt("truncated storage v3 record".into()));
+        }
+        let body_len = rec_len.saturating_sub(1);
+        let mut rest = [0u8; 96];
+        let body_slice = rest
+            .get_mut(..body_len)
+            .ok_or_else(|| SegReadError::Corrupt("invalid storage v3 body length".into()))?;
+        reader
+            .read_exact(body_slice)
+            .map_err(|e| map_seg_read_err("storage v3 body read", e))?;
+        *pos = pos.saturating_add(rec_len_u64);
+        if same_acct {
+            let Some(prev) = *prev_account else {
+                return Err(SegReadError::Corrupt(
+                    "storage v3 same-account record without prior account".into(),
+                ));
+            };
+            let slot = H256::from_slice(
+                body_slice
+                    .get(..32)
+                    .ok_or_else(|| SegReadError::Corrupt("short v3 body slot".into()))?,
+            );
+            let val = if vlen == 0 {
+                None
+            } else {
+                let val_slice = body_slice
+                    .get(32..body_len)
+                    .ok_or_else(|| SegReadError::Corrupt("short v3 body val".into()))?;
+                Some(decode_u256_minimal_be_checked(val_slice)?)
+            };
+            Ok(Some((prev, slot, val)))
+        } else {
+            let acct = H256::from_slice(
+                body_slice
+                    .get(..32)
+                    .ok_or_else(|| SegReadError::Corrupt("short v3 body acct".into()))?,
+            );
+            let slot = H256::from_slice(
+                body_slice
+                    .get(32..64)
+                    .ok_or_else(|| SegReadError::Corrupt("short v3 body slot".into()))?,
+            );
+            let val = if vlen == 0 {
+                None
+            } else {
+                let val_slice = body_slice
+                    .get(64..body_len)
+                    .ok_or_else(|| SegReadError::Corrupt("short v3 body val".into()))?;
+                Some(decode_u256_minimal_be_checked(val_slice)?)
+            };
+            *prev_account = Some(acct);
+            Ok(Some((acct, slot, val)))
+        }
+    } else {
+        // Legacy v2 reader (`[32B acct][32B slot][1B vlen][vlen B val]`).
+        if remaining < 65 {
+            return Err(SegReadError::Corrupt(
+                "truncated storage record header".into(),
+            ));
+        }
+        if let Some(&vlen_u8) = buf.get(64) {
+            let vlen = usize::from(vlen_u8);
+            if vlen > 32 {
+                return Err(SegReadError::Corrupt(format!(
+                    "invalid storage value length {vlen}"
+                )));
+            }
+            let rec_len = 65usize.saturating_add(vlen);
+            let rec_len_u64 = u64::try_from(rec_len).unwrap_or(u64::MAX);
+            if remaining < rec_len_u64 {
+                return Err(SegReadError::Corrupt(
+                    "truncated storage record value".into(),
+                ));
+            }
+            if let Some(rec_slice) = buf.get(..rec_len) {
+                let acct = H256::from_slice(
+                    rec_slice
+                        .get(..32)
+                        .ok_or_else(|| SegReadError::Corrupt("short v2 acct".into()))?,
+                );
+                let slot = H256::from_slice(
+                    rec_slice
+                        .get(32..64)
+                        .ok_or_else(|| SegReadError::Corrupt("short v2 slot".into()))?,
+                );
+                let val = if vlen == 0 {
+                    None
+                } else {
+                    let val_slice = rec_slice
+                        .get(65..rec_len)
+                        .ok_or_else(|| SegReadError::Corrupt("short v2 val".into()))?;
+                    Some(decode_u256_minimal_be_checked(val_slice)?)
+                };
+                reader.consume(rec_len);
+                *pos = pos.saturating_add(rec_len_u64);
+                *prev_account = Some(acct);
+                return Ok(Some((acct, slot, val)));
+            }
+        }
+        let mut head = [0u8; 65];
+        reader
+            .read_exact(&mut head)
+            .map_err(|e| map_seg_read_err("storage rec head read", e))?;
+        *pos = pos.saturating_add(65);
+        let acct = H256::from_slice(&head[..32]);
+        let slot = H256::from_slice(&head[32..64]);
+        let vlen_u8 = head[64];
+        let vlen = usize::from(vlen_u8);
+        if vlen > 32 {
+            return Err(SegReadError::Corrupt(format!(
+                "invalid storage value length {vlen}"
+            )));
+        }
+        *prev_account = Some(acct);
+        if vlen == 0 {
+            return Ok(Some((acct, slot, None)));
+        }
+        let vlen_u64 = u64::from(vlen_u8);
+        if data_end.saturating_sub(*pos) < vlen_u64 {
+            return Err(SegReadError::Corrupt(
+                "truncated storage record value".into(),
+            ));
+        }
+        let mut vbuf = [0u8; 32];
+        let Some(val_slice) = vbuf.get_mut(..vlen) else {
+            return Err(SegReadError::Corrupt(format!(
+                "invalid storage value length {vlen}"
+            )));
+        };
+        reader
+            .read_exact(val_slice)
+            .map_err(|e| map_seg_read_err("storage rec val read", e))?;
+        *pos = pos.saturating_add(vlen_u64);
+        Ok(Some((
+            acct,
+            slot,
+            Some(decode_u256_minimal_be_checked(val_slice)?),
+        )))
+    }
 }
 
+#[inline]
 fn read_storage_record(
     reader: &mut BufReader<File>,
     pos: &mut u64,
     data_end: u64,
+    compact_v3: bool,
+    prev_account: &mut Option<H256>,
 ) -> Result<Option<(H256, H256, Option<U256>)>, SyncError> {
-    read_storage_record_checked(reader, pos, data_end).map_err(SyncError::from)
+    read_storage_record_checked(reader, pos, data_end, compact_v3, prev_account)
+        .map_err(SyncError::from)
 }
 
 fn index_storage_run_file(
@@ -5379,11 +6118,12 @@ fn index_storage_run_file(
         }
         Err(_) => return Ok(None),
     };
-    let Some((expected_count, data_end, size_bytes)) =
+    let Some((ver, expected_count, data_end, size_bytes)) =
         validate_seg_framing(&mut file, STORAGE_SEG_MAGIC)?
     else {
         return Ok(None);
     };
+    let compact_v3 = ver == STORAGE_SEG_VERSION_V3;
     if expected_count == 0 {
         return Ok(None);
     }
@@ -5395,11 +6135,23 @@ fn index_storage_run_file(
     let mut min_account = H256::repeat_byte(0xff);
     let mut max_account = H256::zero();
     let mut prev_key: Option<(H256, H256)> = None;
+    let mut prev_account: Option<H256> = None;
     let mut sparse_index = Vec::new();
 
     while pos < data_end {
         let rec_offset = pos;
-        let rec = match read_storage_record_checked(&mut reader, &mut pos, data_end) {
+        let is_sparse_boundary = (count as usize).is_multiple_of(STORAGE_SPARSE_INDEX_STRIDE);
+        if is_sparse_boundary {
+            // Enforce that every sparse-index boundary in v3 is a self-contained full-account record.
+            prev_account = None;
+        }
+        let rec = match read_storage_record_checked(
+            &mut reader,
+            &mut pos,
+            data_end,
+            compact_v3,
+            &mut prev_account,
+        ) {
             Ok(r) => r,
             Err(SegReadError::Corrupt(_)) => return Ok(None),
             Err(SegReadError::Io(e)) => return Err(io_err(format!("read storage seg: {e}"))),
@@ -5417,7 +6169,7 @@ fn index_storage_run_file(
             min_account = acct;
         }
         max_account = acct;
-        if count.is_multiple_of(u64::try_from(STORAGE_SPARSE_INDEX_STRIDE).unwrap_or(1)) {
+        if is_sparse_boundary {
             sparse_index.push((acct, slot, rec_offset));
         }
         count = count.saturating_add(1);
@@ -5430,6 +6182,7 @@ fn index_storage_run_file(
         seq,
         path: path.to_path_buf(),
         size_bytes,
+        compact_v3,
         min_account,
         max_account,
         sparse_index: sparse_index.into(),
@@ -5660,6 +6413,8 @@ enum StorageSource {
         reader: BufReader<File>,
         pos: u64,
         data_end: u64,
+        compact_v3: bool,
+        prev_account: Option<H256>,
     },
     Overlay {
         iter: std::vec::IntoIter<(H256, H256, Option<U256>)>,
@@ -5673,7 +6428,9 @@ impl StorageSource {
                 reader,
                 pos,
                 data_end,
-            } => read_storage_record(reader, pos, *data_end),
+                compact_v3,
+                prev_account,
+            } => read_storage_record(reader, pos, *data_end, *compact_v3, prev_account),
             Self::Overlay { iter } => Ok(iter.next()),
         }
     }
@@ -5746,6 +6503,8 @@ impl StorageMergeIter {
                 reader: BufReader::with_capacity(IO_BUF_CAPACITY, file),
                 pos: start_offset,
                 data_end,
+                compact_v3: run.compact_v3,
+                prev_account: None,
             };
             while let Some((a, s, v)) = src.next_entry()? {
                 if (a, s) < lo {
@@ -6235,11 +6994,12 @@ mod tests {
         assert_eq!(slots.len(), 4);
         drop(resumed_staging);
 
-        // 3. Corrupt the value-length byte inside a committed storage segment (valid header/footer,
-        //    invalid internal record vlen = 0xff) -> open_or_resume must recover cleanly (P1-3).
+        // 3. Corrupt the v3 tag/value-length byte inside a committed storage segment (valid
+        //    header/footer, invalid internal record tag = 0xff) -> open_or_resume must recover
+        //    cleanly (P1-3).
         let seg0 = storage_shard_dir(&staging_path, shard).join("run_000000.seg");
         let mut raw = fs::read(&seg0).expect("read seg0");
-        raw[(SEG_HEADER_LEN as usize) + 64] = 0xff;
+        raw[SEG_HEADER_LEN as usize] = 0xff;
         fs::write(&seg0, raw).expect("write corrupt seg0");
 
         let (_fresh, after_corrupt) = SnapFlatStaging::open_or_resume(staging_path, genesis)
@@ -6532,5 +7292,288 @@ mod tests {
                 "Tokio worker scheduling jitter ({max_jitter:?}) exceeded 50 ms during flat index rebuild"
             );
         });
+    }
+
+    #[test]
+    fn compact_v3_storage_segment_size_savings_resume_and_random_seeks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("stage_v3");
+        let genesis = keccak(b"v3-genesis");
+        let staging = SnapFlatStaging::open_fresh(root.clone()).expect("open fresh");
+
+        // Create 4 contracts in shard 0 with 1,500 slots each (> STORAGE_SPARSE_INDEX_STRIDE = 1024
+        // so sparse-index boundary full-account records are exercised on seek and resume!).
+        let mut contracts: Vec<(H256, Vec<(H256, U256)>)> = Vec::new();
+        let mut batch = Vec::new();
+        for c in 0u8..4 {
+            let mut acct = [0u8; 32];
+            acct[0] = 0x05; // shard 0
+            acct[1] = c + 1;
+            let acct_h = H256(acct);
+            let mut slots = Vec::with_capacity(1_500);
+            for s in 0u64..1_500 {
+                let slot_h = keccak((u64::from(c) * 100_000 + s).to_be_bytes());
+                let val = if s % 5 == 0 {
+                    // >8 bytes U256 exercises full big-endian path
+                    U256::from_big_endian(&keccak((s + 7).to_be_bytes()).0)
+                } else {
+                    // <=8 bytes U256 exercises fast 64-bit decode path
+                    U256::from(s + 1)
+                };
+                slots.push((slot_h, val));
+                batch.push((acct_h, slot_h, val));
+            }
+            slots.sort_by_key(|(k, _)| *k);
+            contracts.push((acct_h, slots));
+        }
+
+        staging.write_storage_batch(0, batch).expect("write v3");
+        staging
+            .commit_manifest(
+                genesis,
+                true,
+                1,
+                H256::zero(),
+                H256::zero(),
+                &HashMap::new(),
+            )
+            .expect("commit manifest");
+
+        // Verify v3 segment is significantly smaller than uncompressed v2 (~65B+val/slot).
+        let disk_bytes = staging.disk_usage_bytes();
+        // 6,000 slots in v2 would be >= 6000 * (65 + 4) = ~414 KiB; v3 elides 32B/slot -> < 310 KiB.
+        assert!(
+            disk_bytes < 320 * 1024,
+            "v3 compact storage segment expected < 320 KiB, got {disk_bytes} bytes"
+        );
+
+        drop(staging);
+        let (resumed, prog) =
+            SnapFlatStaging::open_or_resume(root, genesis).expect("resume v3 staging");
+        assert!(prog.is_some(), "v3 manifest must resume cleanly");
+
+        // Verify random seeks via `scan_slots_range` and `CachedStorageRun` (including past stride 1,024!).
+        let mut cache = StorageShardReaderCache::new();
+        for (acct_h, expected_slots) in &contracts {
+            let got = resumed
+                .scan_slots_range(*acct_h, H256::zero(), H256::repeat_byte(0xff))
+                .expect("scan");
+            assert_eq!(&got, expected_slots);
+            // Seek straight to slot #1200 (past stride 1024).
+            let mid_slot = expected_slots[1_200].0;
+            let tail = resumed
+                .scan_slots_range(*acct_h, mid_slot, H256::repeat_byte(0xff))
+                .expect("scan mid");
+            assert_eq!(&tail, &expected_slots[1_200..]);
+            assert!(
+                resumed
+                    .account_has_any_storage_cached(&mut cache, *acct_h)
+                    .expect("has storage cached")
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_v2_storage_segment_readable_alongside_v3() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seg_dir = dir.path().join("segs");
+        fs::create_dir_all(&seg_dir).expect("mkdir");
+
+        // Manually write a valid legacy v2 storage segment file.
+        let v2_path = seg_path(&seg_dir, 1);
+        let acct = H256::from_low_u64_be(0x01);
+        let s1 = H256::from_low_u64_be(10);
+        let s2 = H256::from_low_u64_be(20);
+        {
+            let file = File::create(&v2_path).expect("create v2");
+            let mut w = BufWriter::new(file);
+            write_seg_header_with_version(&mut w, STORAGE_SEG_MAGIC, STORAGE_SEG_VERSION_V2)
+                .expect("hdr");
+            let mut vbuf = [0u8; 32];
+            for (slot, val) in [(s1, U256::from(42)), (s2, U256::from(99))] {
+                let vlen = encode_u256_minimal_be(val, &mut vbuf);
+                w.write_all(&acct.0).unwrap();
+                w.write_all(&slot.0).unwrap();
+                w.write_all(&[vlen as u8]).unwrap();
+                w.write_all(&vbuf[..vlen]).unwrap();
+            }
+            write_seg_footer(&mut w, 2).expect("ftr");
+        }
+
+        let meta = index_storage_run_file(&v2_path, 1, 1)
+            .expect("index v2")
+            .expect("valid v2 meta");
+        assert!(!meta.compact_v3);
+        let mut iter = StorageMergeIter::from_runs(
+            &[meta],
+            None,
+            (acct, H256::zero()),
+            (acct, H256::repeat_byte(0xff)),
+            false,
+        )
+        .expect("merge v2");
+        let got: Vec<(H256, H256, Option<U256>)> = iter.by_ref().map(|r| r.expect("rec")).collect();
+        assert_eq!(
+            got,
+            vec![
+                (acct, s1, Some(U256::from(42))),
+                (acct, s2, Some(U256::from(99))),
+            ]
+        );
+    }
+
+    #[test]
+    fn staging_slot_opener_three_pass_bucket_rewind_and_cache_parity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staging = SnapFlatStaging::open_fresh(dir.path().join("stage_3pass")).expect("open");
+
+        // Build 2 D=3 buckets inside shard 0 (bucket 0x000 and bucket 0x001), mixing:
+        // - EOAs (no storage)
+        // - Single-run small contracts
+        // - Multi-run contracts with overwrites & tombstones (exercising Pass 1 -> Pass 2a -> Pass 2b!)
+        let make_acct = |b1: u8, id: u8| {
+            let mut raw = [0u8; 32];
+            raw[0] = 0x00;
+            raw[1] = b1;
+            raw[31] = id;
+            H256(raw)
+        };
+        let b0_eoa1 = make_acct(0x00, 1);
+        let b0_small = make_acct(0x00, 2);
+        let b0_eoa2 = make_acct(0x00, 3);
+        let b0_multi_a = make_acct(0x00, 4);
+        let b0_multi_b = make_acct(0x00, 5);
+        let b0_eoa3 = make_acct(0x00, 6);
+
+        let b1_eoa1 = make_acct(0x10, 1);
+        let b1_large = make_acct(0x10, 2);
+
+        // Run 1: initial slots for b0_small, b0_multi_a, b0_multi_b, b1_large.
+        let mut run1 = Vec::new();
+        for i in 1u64..=10 {
+            run1.push((b0_small, keccak((100 + i).to_be_bytes()), U256::from(i)));
+        }
+        for i in 1u64..=120 {
+            run1.push((b0_multi_a, keccak((200 + i).to_be_bytes()), U256::from(i)));
+        }
+        for i in 1u64..=80 {
+            run1.push((b0_multi_b, keccak((300 + i).to_be_bytes()), U256::from(i)));
+        }
+        for i in 1u64..=5_000 {
+            run1.push((b1_large, keccak((10_000 + i).to_be_bytes()), U256::from(i)));
+        }
+        staging.write_storage_batch(0, run1).expect("run 1");
+
+        // Run 2: overwrite + add slots on b0_multi_a & b0_multi_b, plus tombstone on b0_multi_a.
+        let mut run2 = Vec::new();
+        for i in 1u64..=20 {
+            run2.push((
+                b0_multi_a,
+                keccak((200 + i).to_be_bytes()),
+                U256::from(9_000 + i),
+            ));
+        }
+        for i in 1u64..=10 {
+            run2.push((
+                b0_multi_b,
+                keccak((400 + i).to_be_bytes()),
+                U256::from(5_000 + i),
+            ));
+        }
+        staging.write_storage_batch(0, run2).expect("run 2");
+        // Write a tombstone into overlay then flush so run 3 has a deletion.
+        staging
+            .upsert_slot(b0_multi_a, keccak(201u64.to_be_bytes()), U256::zero())
+            .expect("tombstone");
+        staging.flush_all_overlays().expect("flush");
+
+        let expected = |acct: H256| -> Vec<(H256, U256)> {
+            staging
+                .scan_slots_range(acct, H256::zero(), H256::repeat_byte(0xff))
+                .expect("scan")
+        };
+
+        let mut opener = StagingSlotOpener::new_read_only(&staging);
+        let read_open = |opener: &mut StagingSlotOpener<'_>, acct: H256| -> Vec<(H256, U256)> {
+            opener
+                .open_slots(acct)
+                .expect("open")
+                .map(|r| r.expect("slot"))
+                .collect()
+        };
+
+        // Bucket 0 Pass 1 (strictly ascending).
+        for acct in [b0_eoa1, b0_small, b0_eoa2, b0_multi_a, b0_multi_b, b0_eoa3] {
+            assert_eq!(read_open(&mut opener, acct), expected(acct));
+        }
+        // Bucket 0 Pass 2a + Pass 2b for b0_multi_a (rewind #1 -> populates last_rewind_cache; rewind #2 -> RAM hit!).
+        assert_eq!(read_open(&mut opener, b0_multi_a), expected(b0_multi_a));
+        assert_eq!(read_open(&mut opener, b0_multi_a), expected(b0_multi_a));
+        // Bucket 0 Pass 2a + Pass 2b for b0_multi_b (`b0_multi_b > b0_multi_a` yet STILL <= high_water!).
+        assert_eq!(read_open(&mut opener, b0_multi_b), expected(b0_multi_b));
+        assert_eq!(read_open(&mut opener, b0_multi_b), expected(b0_multi_b));
+        // Bucket 0 rewind to an EOA (not in bucket_offsets -> sparse fallback -> empty).
+        assert!(read_open(&mut opener, b0_eoa2).is_empty());
+
+        // Bucket 1 Pass 1 (fresh monotonic advance past high_water after earlier-bucket rewinds!).
+        assert!(read_open(&mut opener, b1_eoa1).is_empty());
+        assert_eq!(read_open(&mut opener, b1_large), expected(b1_large));
+        // Bucket 1 Pass 2a + Pass 2b for 5,000-slot single-run contract!
+        assert_eq!(read_open(&mut opener, b1_large), expected(b1_large));
+        assert_eq!(read_open(&mut opener, b1_large), expected(b1_large));
+    }
+
+    #[test]
+    fn verified_code_set_sharded_dedup_and_cap() {
+        let set = VerifiedCodeSet::with_per_bucket_cap(2);
+        let mut h1 = [0u8; 32];
+        h1[0] = 0x31;
+        let mut h2 = [0u8; 32];
+        h2[0] = 0x32;
+        let mut h3 = [0u8; 32];
+        h3[0] = 0x33;
+        let mut other_bucket = [0u8; 32];
+        other_bucket[0] = 0x91;
+
+        assert!(!set.contains(&H256(h1)));
+        set.insert(H256(h1));
+        set.insert(H256(h2));
+        set.insert(H256(h3)); // exceeds cap=2 in bucket 3 -> ignored safely
+        set.insert(H256(other_bucket)); // bucket 9 still has capacity
+
+        assert!(set.contains(&H256(h1)));
+        assert!(set.contains(&H256(h2)));
+        assert!(!set.contains(&H256(h3)));
+        assert!(set.contains(&H256(other_bucket)));
+    }
+
+    #[test]
+    fn compact_v3_rejects_noncanonical_leading_zero_values() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seg_dir = dir.path().join("segs_noncanon");
+        fs::create_dir_all(&seg_dir).expect("mkdir");
+
+        // 1. `vlen = 1` with payload `[0x00]` (masquerading zero as live value instead of tombstone)
+        //    and `vlen = 2` with payload `[0x00, 0x01]` MUST both be rejected as corrupt (P2-8).
+        for (file_id, payload) in [(1u64, &[0x00u8][..]), (2u64, &[0x00u8, 0x01u8][..])] {
+            let p = seg_path(&seg_dir, file_id);
+            let file = File::create(&p).expect("create");
+            let mut w = BufWriter::new(file);
+            write_seg_header_with_version(&mut w, STORAGE_SEG_MAGIC, STORAGE_SEG_VERSION_V3)
+                .expect("hdr");
+            let acct = H256::from_low_u64_be(1);
+            let slot = H256::from_low_u64_be(2);
+            w.write_all(&[payload.len() as u8]).unwrap();
+            w.write_all(&acct.0).unwrap();
+            w.write_all(&slot.0).unwrap();
+            w.write_all(payload).unwrap();
+            write_seg_footer(&mut w, 1).expect("ftr");
+            assert!(
+                index_storage_run_file(&p, file_id, 1)
+                    .expect("index")
+                    .is_none(),
+                "non-canonical storage value {payload:?} must be rejected as corrupt"
+            );
+        }
     }
 }

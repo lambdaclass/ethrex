@@ -48,7 +48,7 @@ use crate::sync::flat_healing::{
     partition_healed_storage_for_bulk_redownload,
 };
 use crate::sync::flat_staging::{
-    ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, SHARD_COUNT, SnapFlatStaging,
+    ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, SHARD_COUNT, SnapFlatStaging, VerifiedCodeSet,
     log_staging_summary,
 };
 use crate::sync::healing::{heal_state_trie_wrap_with_barrier, heal_storage_trie_with_barrier};
@@ -2675,7 +2675,7 @@ async fn snap1_ethrexdb_direct_sync(
     let mut verify_cpu_ms = 0u64;
     let mut disk_write_ms = 0u64;
     let mut single_pivot = true;
-    let mut early_storage_touched: HashSet<H256> = HashSet::new();
+    let mut storage_touched_accounts: HashSet<H256> = HashSet::new();
 
     let has_resumed_manifest = resumed_progress.is_some();
     let resumed_accounts = resumed_progress
@@ -2799,7 +2799,12 @@ async fn snap1_ethrexdb_direct_sync(
         diagnostics.write().await.current_phase = "account_ranges".to_string();
 
         let account_writers = ParallelFlatAccountWriters::spawn(staging.clone()).await;
-        let early_storage = if !has_pending_history && !block_is_stale(pivot_header) {
+        // #1c: Stream verified contract accounts directly into parallel early storage downloads
+        // even during cold sync (`has_pending_history == true`), overlapping storage downloads with
+        // account ranges and historical headers while tracking live pivot updates cleanly.
+        // Disabled on any resumed manifest (`has_resumed_manifest`) so stale staged slots from an
+        // incomplete manifest can never bypass replacement (P2-6).
+        let early_storage = if !has_resumed_manifest && !block_is_stale(pivot_header) {
             Some(
                 EarlyFlatStoragePipeline::spawn(
                     peers.clone(),
@@ -2827,7 +2832,13 @@ async fn snap1_ethrexdb_direct_sync(
 
         let writers_res = account_writers.finish().await;
         let early_res = match early_storage {
-            Some(pipe) => Some(pipe.finish().await),
+            Some(pipe) => {
+                if dl_res.is_err() || writers_res.is_err() {
+                    Some(pipe.cancel_and_finish().await)
+                } else {
+                    Some(pipe.finish().await)
+                }
+            }
             None => None,
         };
 
@@ -2859,8 +2870,11 @@ async fn snap1_ethrexdb_direct_sync(
             wait_peer_ms = wait_peer_ms.saturating_add(early_out.stats.wait_peer_ms);
             verify_cpu_ms = verify_cpu_ms.saturating_add(early_out.stats.verify_cpu_ms);
             disk_write_ms = disk_write_ms.saturating_add(early_out.stats.disk_write_ms);
+            let early_verified_accounts = early_out.verified_roots.len();
+            let early_slots = early_out.stats.slots_downloaded;
+            storage_touched_accounts.extend(early_out.touched_accounts);
             for (acct, verified_root) in early_out.verified_roots {
-                early_storage_touched.insert(acct);
+                storage_touched_accounts.insert(acct);
                 storage_accounts.record_verified_storage_root(acct, verified_root);
                 if let Some((Some(pending_root), ivs)) =
                     storage_accounts.accounts_with_storage_root.get(&acct)
@@ -2869,6 +2883,14 @@ async fn snap1_ethrexdb_direct_sync(
                 {
                     storage_accounts.accounts_with_storage_root.remove(&acct);
                 }
+            }
+            if early_verified_accounts > 0 || early_slots > 0 {
+                info!(
+                    early_verified_accounts,
+                    early_slots,
+                    remaining_pending_storage = storage_accounts.accounts_with_storage_root.len(),
+                    "Completed overlapped early Account->Storage download during account ranges"
+                );
             }
         }
 
@@ -2989,22 +3011,27 @@ async fn snap1_ethrexdb_direct_sync(
             break;
         }
 
-        let replace_existing = resumed_accounts || pivot_refreshed;
+        let replace_existing =
+            has_resumed_manifest || pivot_refreshed || !storage_touched_accounts.is_empty();
         let deferral_mode = if pivot_refreshed {
             StorageRangeDeferralMode::StalePivotRoots
         } else {
             StorageRangeDeferralMode::StrictFreshRoots
         };
-        let initial_clean_empty =
-            if !has_resumed_manifest && !pivot_refreshed && storage_attempts == 1 {
-                if early_storage_touched.is_empty() {
-                    CleanEmptyScope::All
-                } else {
-                    CleanEmptyScope::AllExcept(&early_storage_touched)
-                }
+        // #4 Sound clean-empty scope across ALL remaining initial bulk candidates on fresh staging
+        // (including after proactive or mid-storage pivot refreshes!): any remaining candidate NOT
+        // in `storage_touched_accounts` has ZERO prior staged slots on disk, so multi-interval
+        // contracts completing `[0x00..=0xff]` cleanly promote directly to `verified_storage_roots`
+        // without redundant multi-GB re-scans during delta storage healing.
+        let initial_clean_empty = if !has_resumed_manifest {
+            if storage_touched_accounts.is_empty() {
+                CleanEmptyScope::All
             } else {
-                CleanEmptyScope::None
-            };
+                CleanEmptyScope::AllExcept(&storage_touched_accounts)
+            }
+        } else {
+            CleanEmptyScope::None
+        };
         match stream_storage_ranges_flat(
             peers,
             &mut storage_accounts,
@@ -3024,6 +3051,7 @@ async fn snap1_ethrexdb_direct_sync(
                     downloaded_storage_accounts.saturating_add(round_stats.accounts_completed);
                 downloaded_storage_slots =
                     downloaded_storage_slots.saturating_add(round_stats.slots_downloaded);
+                storage_touched_accounts.extend(round_stats.touched_accounts);
                 if let Err(err) = save_flat_staging_progress(
                     &staging,
                     datadir,
@@ -3468,7 +3496,8 @@ async fn snap1_ethrexdb_direct_sync(
         warn!(error = %err, "Failed to clean up speculative code hash spill files (ignored; final reconciliation reads healed state)");
     }
 
-    let reconciled = reconcile_required_flat_bytecodes(peers, store, &staging, diagnostics).await?;
+    let (reconciled, verified_codes) =
+        reconcile_required_flat_bytecodes(peers, store, &staging, diagnostics).await?;
     debug!(
         speculative = spec_codes,
         reconciled, "Reconciled exact required bytecodes for final healed flat state"
@@ -3523,11 +3552,12 @@ async fn snap1_ethrexdb_direct_sync(
         let _rebuild_timer = SNAP_TELEMETRY.time_rebuild();
         tokio::task::spawn_blocking(move || {
             let _guard = ingest_guard;
-            staging_ingest.stage_into_ethrexdb_v6(
+            staging_ingest.stage_into_ethrexdb_v6_with_verified_codes(
                 &target_store,
                 pivot_number,
                 pivot_hash,
                 pivot_state_root,
+                Some(verified_codes),
             )
         })
         .await?
@@ -3652,12 +3682,14 @@ async fn reconcile_required_flat_bytecodes(
     store: &Store,
     staging: &Arc<SnapFlatStaging>,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
-) -> Result<u64, SyncError> {
+) -> Result<(u64, Arc<VerifiedCodeSet>), SyncError> {
     const RECONCILE_SCAN_CHUNK: usize = 2_048;
-    const KNOWN_PRESENT_CACHE_CAP: usize = 65_536;
+    const LOCAL_PRESENT_CACHE_CAP: usize = 16_384;
     const MAX_CODE_SCAN_PARALLELISM: usize = 4;
     let staging_codes = staging.clone();
     let store_codes = store.clone();
+    let verified_codes = Arc::new(VerifiedCodeSet::new());
+    let verified_codes_scan = Arc::clone(&verified_codes);
     let scan_guard = snap_cycle_barrier(staging.root_dir().parent().unwrap_or(staging.root_dir()))
         .read_owned()
         .await;
@@ -3691,7 +3723,7 @@ async fn reconcile_required_flat_bytecodes(
                         RECONCILE_SCAN_CHUNK,
                         Default::default(),
                     );
-                    let mut known_present = rustc_hash::FxHashSet::default();
+                    let mut local_present = rustc_hash::FxHashSet::default();
                     for (scanned, entry) in staging_codes.iter_account_shard_all(shard)?.enumerate()
                     {
                         if scanned.is_multiple_of(4_096) && cancel_worker.load(Ordering::Acquire) {
@@ -3699,16 +3731,22 @@ async fn reconcile_required_flat_bytecodes(
                         }
                         let (_, acct) = entry?;
                         if acct.code_hash == *EMPTY_KECCAK_HASH
-                            || known_present.contains(&acct.code_hash)
+                            || local_present.contains(&acct.code_hash)
                             || batch_seen.contains(&acct.code_hash)
                         {
                             continue;
                         }
-                        if store_codes.has_account_code(acct.code_hash)? {
-                            if known_present.len() >= KNOWN_PRESENT_CACHE_CAP {
-                                known_present.clear();
+                        if verified_codes_scan.contains(&acct.code_hash) {
+                            if local_present.len() < LOCAL_PRESENT_CACHE_CAP {
+                                local_present.insert(acct.code_hash);
                             }
-                            known_present.insert(acct.code_hash);
+                            continue;
+                        }
+                        if store_codes.verify_account_code_integrity(acct.code_hash)? {
+                            verified_codes_scan.insert(acct.code_hash);
+                            if local_present.len() < LOCAL_PRESENT_CACHE_CAP {
+                                local_present.insert(acct.code_hash);
+                            }
                             continue;
                         }
                         // P1-4: Only insert missing code hashes into `batch_seen` so its size is
@@ -3769,7 +3807,7 @@ async fn reconcile_required_flat_bytecodes(
     };
     scan_handle.await??;
     *METRICS.bytecode_download_end_time.lock().await = Some(SystemTime::now());
-    Ok(total_reconciled)
+    Ok((total_reconciled, verified_codes))
 }
 
 /// P0-3 + P1-7: Stream missing required bytecodes directly from the final healed trie in `store`
@@ -3821,7 +3859,7 @@ async fn reconcile_required_trie_bytecodes(
             {
                 continue;
             }
-            if store_codes.has_account_code(acct.code_hash)? {
+            if store_codes.verify_account_code_integrity(acct.code_hash)? {
                 if known_present.len() >= KNOWN_PRESENT_CACHE_CAP {
                     known_present.clear();
                 }
@@ -4780,8 +4818,14 @@ async fn finish_snap_sync_inner(
             .get_or_insert_with(SystemTime::now);
         diagnostics.write().await.current_phase = "bytecodes".to_string();
         code_hash_collector.download_pending(peers, store).await?;
+        // Release-mode cryptographic + JUMPDEST bytecode completeness check across the verified
+        // pivot state trie so non-inline snap/2 backends uphold the exact same invariant as inline
+        // snap/2 and trie snap/1 before canonical finalization.
+        reconcile_required_trie_bytecodes(peers, store, pivot_header.state_root, diagnostics)
+            .await?;
         *METRICS.bytecode_download_end_time.lock().await = Some(SystemTime::now());
     }
+    store.flush_all_cfs()?;
     if code_hashes_dir.exists() {
         async_fs::remove_dir_all(&code_hashes_dir).await?;
     }
@@ -5547,16 +5591,18 @@ async fn verify_flat_bytecodes_present(
     let flat = flat.clone();
     tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
         let _guard = cycle_guard;
+        let verified = VerifiedCodeSet::new();
         for entry in flat.iter_accounts() {
             let (account_hash, encoded) = entry?;
             let account = AccountState::decode(&encoded)?;
-            if account.code_hash != *EMPTY_KECCAK_HASH
-                && !store.has_account_code(account.code_hash)?
-            {
-                return Err(SyncError::Store(StoreError::Custom(format!(
-                    "missing bytecode {:x} for account {:x} before snap/2 pivot activation",
-                    account.code_hash, account_hash
-                ))));
+            if account.code_hash != *EMPTY_KECCAK_HASH && !verified.contains(&account.code_hash) {
+                if !store.verify_account_code_integrity(account.code_hash)? {
+                    return Err(SyncError::Store(StoreError::Custom(format!(
+                        "missing or corrupt bytecode {:x} for account {:x} before snap/2 pivot activation",
+                        account.code_hash, account_hash
+                    ))));
+                }
+                verified.insert(account.code_hash);
             }
         }
         Ok(())
