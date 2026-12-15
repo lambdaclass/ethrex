@@ -59,7 +59,8 @@ async fn amsterdam_context() -> TestContext {
 #[tokio::test]
 async fn blobs_v4_pre_amsterdam_returns_null() {
     // amsterdam.md getBlobsV4 §6: while unable to serve (here pre-Amsterdam /
-    // syncing) the method MUST return `null` per hash, not a bespoke -38005.
+    // syncing) the method MUST return the `null` literal, neither an array of nulls nor a
+    // bespoke -38005.
     let ctx = fresh_context().await; // no fork times configured
     let req = BlobsV4Request::parse(&raw_params(&Some(vec![
         json!([H256::zero()]),
@@ -67,9 +68,7 @@ async fn blobs_v4_pre_amsterdam_returns_null() {
     ])))
     .unwrap();
     let result = req.handle(ctx.clone()).await.unwrap();
-    let arr = result.as_array().unwrap();
-    assert_eq!(arr.len(), 1);
-    assert!(arr[0].is_null(), "pre-Amsterdam must return null entry");
+    assert_eq!(result, Value::Null);
 }
 
 #[tokio::test]

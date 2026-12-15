@@ -1,7 +1,7 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use ethrex_blockchain::mempool::BlobProofKind;
+use ethrex_blockchain::mempool::{BlobProofKind, Mempool};
 use ethrex_common::{
     H256,
     serde_utils::{self},
@@ -18,6 +18,10 @@ use crate::{
 
 // -> https://github.com/ethereum/execution-apis/blob/d41fdf10fabbb73c4d126fb41809785d830acace/src/engine/cancun.md?plain=1#L186
 pub(crate) const GET_BLOBS_V1_REQUEST_MAX_SIZE: usize = 128;
+
+/// Time `engine_getBlobsV4` may spend resolving blobs, out of the 1 s after which the caller
+/// gives up.
+const GET_BLOBS_V4_BUDGET: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BlobsV1Request {
@@ -551,6 +555,75 @@ fn derive_blob_cells(_bundle: &BlobsBundle, _blob_idx: usize) -> Option<Vec<[u8;
     None
 }
 
+/// The cells and proofs of one blob at the columns `mask` selects, or `None` when its bundle
+/// has no cell proofs.
+fn blob_cells_and_proofs(
+    mempool: &Mempool,
+    tx_hash: H256,
+    blob_idx: usize,
+    bundle: &BlobsBundle,
+    mask: u128,
+) -> Option<BlobCellsAndProofsV1> {
+    // Cell proofs only exist in the cell-proof wrapper (version != 0,
+    // Osaka). A version-0 bundle cannot supply per-cell proofs, so
+    // return null rather than fabricating a zero proof.
+    if bundle.version == 0 {
+        return None;
+    }
+
+    // Compact matrices: only the mask-selected columns, ascending, so
+    // `blob_cells[k]` is the k-th requested column (amsterdam.md
+    // getBlobsV4 §1). Cell and proof stay in lock-step so the caller can
+    // verify each cell against its positionally-aligned proof.
+    let requested: Vec<usize> = (0..CELLS_PER_EXT_BLOB)
+        .filter(|col| (mask >> col) & 1 == 1)
+        .collect();
+    let mut cells: Vec<Option<Bytes>> = Vec::with_capacity(requested.len());
+    let mut proofs: Vec<Option<Proof>> = Vec::with_capacity(requested.len());
+
+    // Cells sampled from peers are served as-is. Whatever is missing is
+    // derived from the full blob; that extends all 128 columns at once, so
+    // it runs at most once per blob and only on the first miss.
+    let mut derived_cells: Option<Vec<[u8; BYTES_PER_CELL]>> = None;
+    let mut derivation_attempted = false;
+
+    for col in requested {
+        // Cell: prefer stored (verified), then derived from the full blob.
+        let cell_opt = if let Some(cell) = mempool.get_cell(tx_hash, blob_idx, col) {
+            Some(Bytes::copy_from_slice(cell.as_ref()))
+        } else {
+            if !derivation_attempted {
+                derivation_attempted = true;
+                derived_cells = derive_blob_cells(bundle, blob_idx);
+            }
+            derived_cells
+                .as_ref()
+                .and_then(|all| all.get(col))
+                .map(|cell| Bytes::copy_from_slice(cell.as_ref()))
+        };
+        // Only emit a cell when we also have its sidecar proof; a cell
+        // without a verifiable proof is useless to the caller, so emit
+        // null for both rather than pairing a cell with no proof (or a
+        // proof with no cell).
+        let proof_idx = blob_idx * CELLS_PER_EXT_BLOB + col;
+        match (cell_opt, bundle.proofs.get(proof_idx)) {
+            (Some(cell), Some(&proof)) => {
+                cells.push(Some(cell));
+                proofs.push(Some(proof));
+            }
+            _ => {
+                cells.push(None);
+                proofs.push(None);
+            }
+        }
+    }
+
+    Some(BlobCellsAndProofsV1 {
+        blob_cells: cells,
+        proofs,
+    })
+}
+
 /// Request body for `engine_getBlobsV4`.
 pub struct BlobsV4Request {
     /// Versioned blob hashes to look up.
@@ -559,6 +632,43 @@ pub struct BlobsV4Request {
     /// Encoded as a 16-byte little-endian hex string on the wire (column i →
     /// byte i/8, bit i%8; same CustodyBitmap layout as `custodyColumns`).
     pub(crate) indices_bitarray: u128,
+}
+
+impl BlobsV4Request {
+    /// The response for the blobs in `mempool`: one entry per requested hash, or `null` when
+    /// `deadline` passes before every hash is resolved.
+    ///
+    /// Resolving a blob never yields to the runtime, so a timer could not interrupt the loop:
+    /// it checks the clock itself before each blob.
+    fn respond_by(&self, mempool: &Mempool, deadline: Instant) -> Result<Value, RpcErr> {
+        let mut responses: Vec<Option<BlobCellsAndProofsV1>> =
+            Vec::with_capacity(self.versioned_blob_hashes.len());
+
+        for versioned_hash in &self.versioned_blob_hashes {
+            if Instant::now() >= deadline {
+                debug!("getBlobsV4 ran out of time, returning null");
+                return Ok(Value::Null);
+            }
+
+            let response = match mempool.get_tx_and_blob_idx_by_versioned_hash(*versioned_hash)? {
+                Some((tx_hash, blob_idx)) => {
+                    mempool.get_blobs_bundle(tx_hash)?.and_then(|bundle| {
+                        blob_cells_and_proofs(
+                            mempool,
+                            tx_hash,
+                            blob_idx,
+                            &bundle,
+                            self.indices_bitarray,
+                        )
+                    })
+                }
+                None => None,
+            };
+            responses.push(response);
+        }
+
+        serde_json::to_value(responses).map_err(|e| RpcErr::Internal(e.to_string()))
+    }
 }
 
 impl RpcHandler for BlobsV4Request {
@@ -584,16 +694,18 @@ impl RpcHandler for BlobsV4Request {
         debug!("Received new engine request: getBlobsV4");
 
         // Spec (execution-apis amsterdam.md, getBlobsV4 §5): clients MUST support at
-        // least 128 hashes, so exactly MAX must be accepted; reject only above it.
+        // least 128 hashes, so exactly MAX must be accepted; reject only above it. This is a
+        // property of the request, so it comes before whether the node can serve it.
         if self.versioned_blob_hashes.len() > GET_BLOBS_V1_REQUEST_MAX_SIZE {
             return Err(RpcErr::TooLargeRequest);
         }
 
         // getBlobsV4 (EIP-8070) is an Amsterdam Engine API method. Per amsterdam.md
         // getBlobsV4 §6, its contract is to return `null` (not a bespoke -38005)
-        // while syncing or otherwise unable to serve, mirroring getBlobsV3. Before
-        // our canonical tip is at Amsterdam — including while the local head is still
-        // pre-fork during sync — return `null` for every requested hash.
+        // while syncing or otherwise unable to serve. That is the `null` literal for the
+        // whole response: an array of nulls would claim that each blob was looked up and is
+        // missing (§3). Before our canonical tip is at Amsterdam, including while the local
+        // head is still pre-fork during sync, the node does not serve the method.
         let head_ts = context
             .storage
             .get_block_header(context.storage.get_latest_block_number()?)?
@@ -604,114 +716,13 @@ impl RpcHandler for BlobsV4Request {
             .get_chain_config()
             .is_amsterdam_activated(head_ts)
         {
-            let nulls: Vec<Option<BlobCellsAndProofsV1>> = (0..self.versioned_blob_hashes.len())
-                .map(|_| None)
-                .collect();
-            return serde_json::to_value(nulls).map_err(|e| RpcErr::Internal(e.to_string()));
+            return Ok(Value::Null);
         }
 
-        let mask = self.indices_bitarray;
-        let hashes = self.versioned_blob_hashes.clone();
-        let mempool = &context.blockchain.mempool;
-
-        // Wrap the per-hash resolution in a 500 ms timeout; return whatever
-        // is ready on elapse rather than erroring.
-        let result = tokio::time::timeout(Duration::from_millis(500), async {
-            let mut responses: Vec<Option<BlobCellsAndProofsV1>> = Vec::with_capacity(hashes.len());
-
-            for versioned_hash in &hashes {
-                // Resolve: versioned_hash → (tx_hash, blob_index).
-                let lookup = mempool
-                    .get_tx_and_blob_idx_by_versioned_hash(*versioned_hash)
-                    .map_err(|e| RpcErr::Internal(e.to_string()))?;
-
-                let Some((tx_hash, blob_idx)) = lookup else {
-                    responses.push(None);
-                    continue;
-                };
-
-                let bundle = mempool
-                    .get_blobs_bundle(tx_hash)
-                    .map_err(|e| RpcErr::Internal(e.to_string()))?;
-
-                let Some(bundle) = bundle else {
-                    responses.push(None);
-                    continue;
-                };
-
-                // Cell proofs only exist in the cell-proof wrapper (version != 0,
-                // Osaka). A version-0 bundle cannot supply per-cell proofs, so
-                // return null rather than fabricating a zero proof.
-                if bundle.version == 0 {
-                    responses.push(None);
-                    continue;
-                }
-
-                // Compact matrices: only the mask-selected columns, ascending, so
-                // `blob_cells[k]` is the k-th requested column (amsterdam.md
-                // getBlobsV4 §1). Cell and proof stay in lock-step so the caller can
-                // verify each cell against its positionally-aligned proof.
-                let requested: Vec<usize> = (0..CELLS_PER_EXT_BLOB)
-                    .filter(|col| (mask >> col) & 1 == 1)
-                    .collect();
-                let mut cells: Vec<Option<Bytes>> = Vec::with_capacity(requested.len());
-                let mut proofs: Vec<Option<Proof>> = Vec::with_capacity(requested.len());
-
-                // Cells sampled from peers are served as-is. Whatever is missing is
-                // derived from the full blob; that extends all 128 columns at once, so
-                // it runs at most once per blob and only on the first miss.
-                let mut derived_cells: Option<Vec<[u8; BYTES_PER_CELL]>> = None;
-                let mut derivation_attempted = false;
-
-                for col in requested {
-                    // Cell: prefer stored (verified), then derived from the full blob.
-                    let cell_opt = if let Some(cell) = mempool.get_cell(tx_hash, blob_idx, col) {
-                        Some(Bytes::copy_from_slice(cell.as_ref()))
-                    } else {
-                        if !derivation_attempted {
-                            derivation_attempted = true;
-                            derived_cells = derive_blob_cells(&bundle, blob_idx);
-                        }
-                        derived_cells
-                            .as_ref()
-                            .and_then(|all| all.get(col))
-                            .map(|cell| Bytes::copy_from_slice(cell.as_ref()))
-                    };
-                    // Only emit a cell when we also have its sidecar proof; a cell
-                    // without a verifiable proof is useless to the caller, so emit
-                    // null for both rather than pairing a cell with no proof (or a
-                    // proof with no cell).
-                    let proof_idx = blob_idx * CELLS_PER_EXT_BLOB + col;
-                    match (cell_opt, bundle.proofs.get(proof_idx)) {
-                        (Some(cell), Some(&proof)) => {
-                            cells.push(Some(cell));
-                            proofs.push(Some(proof));
-                        }
-                        _ => {
-                            cells.push(None);
-                            proofs.push(None);
-                        }
-                    }
-                }
-
-                responses.push(Some(BlobCellsAndProofsV1 {
-                    blob_cells: cells,
-                    proofs,
-                }));
-            }
-
-            Ok::<_, RpcErr>(responses)
-        })
-        .await;
-
-        let responses = match result {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => return Err(e),
-            // Timeout: return nulls for all hashes rather than erroring.
-            Err(_elapsed) => (0..hashes.len()).map(|_| None).collect(),
-        };
-
-        serde_json::to_value(responses).map_err(|e| RpcErr::Internal(e.to_string()))
+        self.respond_by(
+            &context.blockchain.mempool,
+            Instant::now() + GET_BLOBS_V4_BUDGET,
+        )
     }
 }
 
@@ -1281,7 +1292,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(result, serde_json::to_value(vec![None::<u8>]).unwrap());
+        assert_eq!(result, Value::Null);
     }
 
     #[tokio::test]
@@ -1373,6 +1384,43 @@ mod tests {
         let entry = result[0].as_object().expect("blob is available");
         let keys: Vec<_> = entry.keys().map(String::as_str).collect();
         assert_eq!(keys, ["blob_cells", "proofs"]);
+    }
+
+    /// The size of the request is checked before whether the node can serve it.
+    #[tokio::test]
+    async fn blobs_v4_size_limit_applies_before_amsterdam() {
+        let context = context_with_chain_config(false).await;
+        let at_max = vec![H256::zero(); GET_BLOBS_V1_REQUEST_MAX_SIZE];
+        assert_eq!(blobs_v4(&context, &at_max, 1).await, Value::Null);
+
+        let error = BlobsV4Request {
+            versioned_blob_hashes: vec![H256::zero(); GET_BLOBS_V1_REQUEST_MAX_SIZE + 1],
+            indices_bitarray: 1,
+        }
+        .handle(context.clone())
+        .await
+        .unwrap_err();
+        assert_eq!(crate::utils::RpcErrorMetadata::from(error).code, -38004);
+    }
+
+    #[tokio::test]
+    async fn blobs_v4_returns_null_once_the_deadline_passes() {
+        let context = context_with_chain_config(true).await;
+        let tx_hash = H256::from_low_u64_be(1);
+        let hashes = add_elided_bundle(&context, tx_hash, 1);
+        seed_cells(&context, tx_hash, 1, &[5]);
+        let request = BlobsV4Request {
+            versioned_blob_hashes: hashes,
+            indices_bitarray: mask_of(&[5]),
+        };
+        let mempool = &context.blockchain.mempool;
+
+        let expired = Instant::now();
+        assert_eq!(request.respond_by(mempool, expired).unwrap(), Value::Null);
+
+        let distant = Instant::now() + Duration::from_secs(3600);
+        let result = request.respond_by(mempool, distant).unwrap();
+        assert!(v4_entry(&result, 0).is_some());
     }
 
     #[tokio::test]
