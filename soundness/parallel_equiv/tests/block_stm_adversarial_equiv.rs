@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use bytes::Bytes;
 use ethrex_blockchain::Blockchain;
@@ -32,7 +32,7 @@ use ethrex_storage::{EngineType, Store};
 use ethrex_vm::Evm;
 use ethrex_vm::backends::VMType;
 use ethrex_vm::backends::levm::block_stm::BlockExecutionPlan;
-use ethrex_vm::backends::levm::{LEVM, WarmedTxs, Wave1DoneSignal};
+use ethrex_vm::backends::levm::{LEVM, WarmedTxs};
 use secp256k1::{Message, SECP256K1};
 
 use ethrex_soundness_parallel_equiv::{
@@ -337,7 +337,12 @@ async fn block_stm_same_sender_nonce_chains_and_interleaved_transfers_equiv() {
                     STORAGE_RW_ADDR,
                     U256::zero(),
                     encode_storage_rw_call(1, (s_idx as u64) + 10, (round as u64) + 1),
-                    200_000,
+                    // Give tx #1 a >10M gas limit so upfront discovery capture is exercised live!
+                    if round == 0 && s_idx == 1 {
+                        12_000_000
+                    } else {
+                        200_000
+                    },
                 ),
                 _ => senders[s_idx].sign_eip1559(
                     chain_id,
@@ -821,33 +826,21 @@ async fn block_stm_hostile_100pct_conflict_circuit_breaker_and_equiv() {
     let store_for_warm = Arc::clone(&evm.db.store);
     let warmed = Arc::new(WarmedTxs::new(block.body.transactions.len()));
     warmed.set_parent_store(&store_for_warm);
+    // Disable speculative forwarding so all 80 Wave-1 captures deterministically observe
+    // parent-state `slot[0] == 0` independent of Rayon worker count or thread scheduling.
+    warmed.disable_speculative_forwarding();
 
-    // Finish the warmer cleanly once Wave-1 completes all 80 captures (brief grace window lets
-    // remaining sibling Wave-1 workers finish publishing before Wave-2 exits on `finish()`).
-    struct FinishAfterWave1 {
-        warmed: Arc<WarmedTxs>,
-        done: AtomicBool,
-    }
-    impl Wave1DoneSignal for FinishAfterWave1 {
-        fn signal(&self) {
-            if !self.done.swap(true, Ordering::AcqRel) {
-                let w = Arc::clone(&self.warmed);
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    w.finish();
-                });
-            }
+    // Synchronize explicitly on all `N_TXS` Wave-1 captures publishing before ending the warmer
+    // (zero fixed sleeps and zero dependence on `wave1_done` timing across core counts).
+    let warmed_wait = Arc::clone(&warmed);
+    let waiter = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while warmed_wait.warmed_count() < N_TXS && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
         }
-
-        fn is_done(&self) -> bool {
-            self.done.load(Ordering::Acquire)
-        }
-    }
+        warmed_wait.finish();
+    });
     let cancelled = AtomicBool::new(false);
-    let signal = FinishAfterWave1 {
-        warmed: Arc::clone(&warmed),
-        done: AtomicBool::new(false),
-    };
     LEVM::warm_block(
         &block,
         store_for_warm,
@@ -857,10 +850,18 @@ async fn block_stm_hostile_100pct_conflict_circuit_breaker_and_equiv() {
         None,
         Some(&warmed),
         false,
-        Some(&signal),
+        None,
         None,
     )
     .unwrap_or_else(|e| panic!("warm_block hostile chain failed: {e}"));
+    waiter
+        .join()
+        .unwrap_or_else(|_| panic!("hostile-block warmer waiter thread panicked"));
+    assert_eq!(
+        warmed.warmed_count(),
+        N_TXS,
+        "all {N_TXS} hostile parent-state captures must publish deterministically before Core-0 check"
+    );
 
     // Execute the block against the pre-warmed hostile captures: tx 0 hits (1 hit), txs 1..79
     // conflict on slot[0], which MUST trip Level-1 and Level-2 (`is_conflict_circuit_tripped()`).
