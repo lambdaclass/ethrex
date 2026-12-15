@@ -17,9 +17,13 @@
 use bytes::Bytes;
 use ethrex_blockchain::vm::StoreVmDatabase;
 use ethrex_common::types::{
-    AccessListEntry, Account, BlockHeader, ChainConfig, Code, GenericTransaction, TxKind,
+    AccessListEntry, Account, BlockHeader, ChainConfig, Code, EIP1559Transaction,
+    GenericTransaction, Transaction, TxKind,
 };
-use ethrex_common::{Address, H256, U256, constants::EMPTY_TRIE_HASH};
+use ethrex_common::{
+    Address, H256, U256,
+    constants::{EMPTY_TRIE_HASH, POST_OSAKA_GAS_LIMIT_CAP},
+};
 use ethrex_crypto::NativeCrypto;
 use ethrex_levm::db::gen_db::GeneralizedDatabase;
 use ethrex_levm::errors::TxValidationError;
@@ -27,7 +31,7 @@ use ethrex_levm::vm::VMType;
 use ethrex_storage::{EngineType, Store};
 use ethrex_vm::backends::ExecutionGasCap;
 use ethrex_vm::backends::levm::LEVM;
-use ethrex_vm::{DynVmDatabase, EvmError, ExecutionResult, VMError};
+use ethrex_vm::{DynVmDatabase, EvmError, ExecutionResult, SimulationTxError, VMError};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
@@ -634,4 +638,52 @@ fn simulation_treats_blob_hashes_without_a_cap_as_a_blob_call() {
         simulated_blob_base_fee(None, vec![H256(valid_hash)]),
         U256::zero()
     );
+}
+
+fn osaka_db_and_header() -> (GeneralizedDatabase, BlockHeader) {
+    let chain_config = ChainConfig {
+        shanghai_time: Some(0),
+        cancun_time: Some(0),
+        prague_time: Some(0),
+        osaka_time: Some(0),
+        ..Default::default()
+    };
+    db_and_header(chain_config, None)
+}
+
+fn simulate_v1_transfer(gas_limit: u64, validate: bool) -> Result<(), SimulationTxError> {
+    let (mut db, header) = osaka_db_and_header();
+    let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+        gas_limit,
+        max_fee_per_gas: 7,
+        to: TxKind::Call(Address::repeat_byte(0xEE)),
+        ..Default::default()
+    });
+    LEVM::execute_tx_for_simulation(
+        &tx,
+        SENDER,
+        &header,
+        &mut db,
+        VMType::L1,
+        &NativeCrypto,
+        validate,
+        false,
+    )
+    .map(|_| ())
+}
+
+#[test]
+fn simulate_v1_applies_the_osaka_tx_gas_cap_only_with_validation() {
+    // `eth_simulateV1` without `validation` runs like `eth_call`: the EIP-7825 cap on
+    // the gas limit does not apply. With it the cap holds as for a transaction.
+    simulate_v1_transfer(POST_OSAKA_GAS_LIMIT_CAP + 1, false)
+        .expect("a gas limit above the cap must run without validation");
+    simulate_v1_transfer(POST_OSAKA_GAS_LIMIT_CAP, true)
+        .expect("a gas limit at the cap must run with validation");
+    assert!(matches!(
+        simulate_v1_transfer(POST_OSAKA_GAS_LIMIT_CAP + 1, true),
+        Err(SimulationTxError::Validation(
+            TxValidationError::TxMaxGasLimitExceeded { .. }
+        ))
+    ));
 }
