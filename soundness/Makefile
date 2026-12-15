@@ -75,7 +75,7 @@ parallel-equiv:
 	trap 'rm -f "$$log"' EXIT; \
 	cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-parallel-equiv | tee "$$log"; \
 	grep -Fq "test result: ok. 7 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: parallel_equiv did not run all 7 expected tests!" >&2; exit 1; }; \
-	grep -Fq "test result: ok. 8 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: block_stm_adversarial_equiv did not run all 8 expected tests!" >&2; exit 1; }; \
+	grep -Fq "test result: ok. 9 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: block_stm_adversarial_equiv did not run all 9 expected tests!" >&2; exit 1; }; \
 	for t in \
 		independent_mpt_reconstruction_catches_unwatched_leaf_corruption \
 		prague_optimized_pipeline_matches_naive_serial_across_block_n_and_n_plus_1 \
@@ -89,6 +89,7 @@ parallel-equiv:
 		block_stm_selfdestruct_recreate_and_reverted_readsets_equiv \
 		block_stm_eip7702_delegation_conflicts_equiv \
 		block_stm_hostile_100pct_conflict_circuit_breaker_and_equiv \
+		block_stm_padding_bypass_attempts_trip_gas_weighted_circuit_breaker_and_equiv \
 		block_stm_randomized_multi_tx_blocks_equiv \
 		block_stm_bal_whole_block_planner_amsterdam_equiv \
 		block_stm_speculative_reuse_with_compiled_bb_ir_and_tco_fusions_equiv; do \

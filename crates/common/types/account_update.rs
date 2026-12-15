@@ -60,9 +60,40 @@ impl AccountUpdate {
     }
 
     pub fn merge(&mut self, other: AccountUpdate) {
-        self.removed = other.removed;
-        self.removed_storage |= other.removed_storage;
+        if other.removed {
+            self.removed = true;
+            self.removed_storage = true;
+            self.info = None;
+            self.code = None;
+            self.added_storage.clear();
+            return;
+        }
+
+        let recreated = self.removed
+            && (other.removed_storage
+                || other.info.is_some()
+                || other.code.is_some()
+                || !other.added_storage.is_empty());
+        if recreated {
+            self.removed = false;
+            self.removed_storage = true;
+            self.info = None;
+            self.code = None;
+            self.added_storage.clear();
+        } else if other.removed_storage {
+            self.removed_storage = true;
+            self.added_storage.clear();
+        }
+
         if let Some(info) = other.info {
+            if other.code.is_none()
+                && self
+                    .code
+                    .as_ref()
+                    .is_some_and(|code| code.hash != info.code_hash)
+            {
+                self.code = None;
+            }
             self.info = Some(info);
         }
         if let Some(code) = other.code {
@@ -76,9 +107,40 @@ impl AccountUpdate {
     /// Merges a [`CompactAccountUpdate`] and its storage slice into `self`, matching
     /// [`Self::merge`] bit-for-bit without allocating an intermediate `SeededHashMap`.
     pub fn merge_compact(&mut self, other: &CompactAccountUpdate, slots: &[(H256, U256)]) {
-        self.removed = other.removed;
-        self.removed_storage |= other.removed_storage;
+        if other.removed {
+            self.removed = true;
+            self.removed_storage = true;
+            self.info = None;
+            self.code = None;
+            self.added_storage.clear();
+            return;
+        }
+
+        let recreated = self.removed
+            && (other.removed_storage
+                || other.info.is_some()
+                || other.code.is_some()
+                || !slots.is_empty());
+        if recreated {
+            self.removed = false;
+            self.removed_storage = true;
+            self.info = None;
+            self.code = None;
+            self.added_storage.clear();
+        } else if other.removed_storage {
+            self.removed_storage = true;
+            self.added_storage.clear();
+        }
+
         if let Some(info) = &other.info {
+            if other.code.is_none()
+                && self
+                    .code
+                    .as_ref()
+                    .is_some_and(|code| code.hash != info.code_hash)
+            {
+                self.code = None;
+            }
             self.info = Some(info.clone());
         }
         if let Some(code) = &other.code {
@@ -401,10 +463,156 @@ mod tests {
             batch.accounts[0].to_account_update(batch.storage_slice(&batch.accounts[0]));
         merged.merge_compact(&batch.accounts[1], batch.storage_slice(&batch.accounts[1]));
         assert_eq!(merged, expected);
+        assert!(merged.removed_storage);
+        assert!(!merged.added_storage.contains_key(&slot(2)));
+        assert_eq!(merged.added_storage.get(&slot(1)), Some(&U256::from(12)));
+        assert_eq!(merged.added_storage.get(&slot(3)), Some(&U256::from(33)));
 
         let frozen = batch.clone().into_frozen();
         assert_eq!(frozen.accounts.len(), 2);
         assert_eq!(frozen.storage_slots.len(), 4);
         assert_eq!(batch.into_account_updates(), vec![u1, u2]);
+    }
+
+    fn merge_both(updates: Vec<AccountUpdate>) -> (AccountUpdate, AccountUpdate) {
+        let mut iter = updates.clone().into_iter();
+        let mut merged = iter.next().expect("at least one update");
+        for u in iter {
+            merged.merge(u);
+        }
+
+        let batch = CompactAccountUpdateBatch::from_account_updates(updates);
+        let mut merged_compact =
+            batch.accounts[0].to_account_update(batch.storage_slice(&batch.accounts[0]));
+        for account in &batch.accounts[1..] {
+            merged_compact.merge_compact(account, batch.storage_slice(account));
+        }
+
+        assert_eq!(
+            merged_compact, merged,
+            "merge_compact must match merge bit-for-bit"
+        );
+        (merged, merged_compact)
+    }
+
+    #[test]
+    fn merge_clears_state_and_storage_on_removed() {
+        let code = Code::from_bytecode_unchecked(
+            bytes::Bytes::from_static(&[0x60, 0x00, 0x00]),
+            H256::from_low_u64_be(0xc0de1),
+        );
+        let mut u1 = AccountUpdate::new(addr(1));
+        u1.info = Some(AccountInfo {
+            balance: U256::from(500),
+            nonce: 2,
+            code_hash: code.hash,
+        });
+        u1.code = Some(code);
+        u1.added_storage.insert(slot(1), U256::from(100));
+        u1.added_storage.insert(slot(2), U256::from(200));
+
+        // Even if the removal update carries empty AccountInfo (as emitted by LEVM),
+        // removal must clear all prior info, code, and added_storage.
+        let mut u2 = AccountUpdate::removed(addr(1));
+        u2.info = Some(AccountInfo::default());
+
+        let (merged, _) = merge_both(vec![u1, u2]);
+        assert!(merged.removed);
+        assert!(merged.removed_storage);
+        assert!(merged.info.is_none());
+        assert!(merged.code.is_none());
+        assert!(merged.added_storage.is_empty());
+    }
+
+    #[test]
+    fn merge_clears_prior_storage_and_stale_code_on_removed_storage() {
+        let old_code = Code::from_bytecode_unchecked(
+            bytes::Bytes::from_static(&[0x60, 0x01]),
+            H256::from_low_u64_be(0xc0de2),
+        );
+        let mut u1 = AccountUpdate::new(addr(2));
+        u1.info = Some(AccountInfo {
+            balance: U256::from(1000),
+            nonce: 1,
+            code_hash: old_code.hash,
+        });
+        u1.code = Some(old_code);
+        u1.added_storage.insert(slot(1), U256::from(100));
+        u1.added_storage.insert(slot(2), U256::from(200));
+
+        // DestroyedModified (e.g. Amsterdam EIP-8246 / Shanghai SELFDESTRUCT + value transfer):
+        // storage is wiped, code becomes empty, and only post-wipe slot(3) is written.
+        let mut u2 = AccountUpdate::new(addr(2));
+        u2.removed_storage = true;
+        u2.info = Some(AccountInfo {
+            balance: U256::from(1),
+            nonce: 0,
+            code_hash: *crate::constants::EMPTY_KECCAK_HASH,
+        });
+        u2.added_storage.insert(slot(3), U256::from(300));
+
+        let (merged, _) = merge_both(vec![u1, u2]);
+        assert!(!merged.removed);
+        assert!(merged.removed_storage);
+        assert_eq!(merged.info.as_ref().map(|i| i.balance), Some(U256::from(1)));
+        assert_eq!(
+            merged.info.as_ref().map(|i| i.code_hash),
+            Some(*crate::constants::EMPTY_KECCAK_HASH)
+        );
+        assert!(
+            merged.code.is_none(),
+            "stale bytecode from before code_hash change must be cleared"
+        );
+        assert_eq!(merged.added_storage.len(), 1);
+        assert!(!merged.added_storage.contains_key(&slot(1)));
+        assert!(!merged.added_storage.contains_key(&slot(2)));
+        assert_eq!(merged.added_storage.get(&slot(3)), Some(&U256::from(300)));
+    }
+
+    #[test]
+    fn merge_write_then_removed_then_recreate_preserves_storage_wipe() {
+        let mut u1 = AccountUpdate::new(addr(3));
+        u1.info = Some(AccountInfo {
+            balance: U256::from(500),
+            nonce: 1,
+            ..Default::default()
+        });
+        u1.added_storage.insert(slot(1), U256::from(100));
+
+        let u2 = AccountUpdate::removed(addr(3));
+
+        // Later tx in the same block recreates/funds the account without setting removed_storage.
+        let new_code = Code::from_bytecode_unchecked(
+            bytes::Bytes::from_static(&[0x60, 0x2a, 0x00]),
+            H256::from_low_u64_be(0xc0de3),
+        );
+        let mut u3 = AccountUpdate::new(addr(3));
+        u3.info = Some(AccountInfo {
+            balance: U256::from(77),
+            nonce: 1,
+            code_hash: new_code.hash,
+        });
+        u3.code = Some(new_code.clone());
+        u3.added_storage.insert(slot(4), U256::from(400));
+
+        let (merged, _) = merge_both(vec![u1, u2, u3]);
+        assert!(!merged.removed);
+        assert!(
+            merged.removed_storage,
+            "recreation after removal must retain removed_storage=true so pre-block storage is wiped"
+        );
+        assert_eq!(
+            merged.info.as_ref().map(|i| i.balance),
+            Some(U256::from(77))
+        );
+        assert_eq!(merged.code, Some(new_code));
+        assert_eq!(merged.added_storage.len(), 1);
+        assert!(!merged.added_storage.contains_key(&slot(1)));
+        assert_eq!(merged.added_storage.get(&slot(4)), Some(&U256::from(400)));
+
+        // Merging a no-op empty update onto a removed account must not resurrect it.
+        let mut rem = AccountUpdate::removed(addr(4));
+        rem.merge(AccountUpdate::new(addr(4)));
+        assert!(rem.removed);
     }
 }

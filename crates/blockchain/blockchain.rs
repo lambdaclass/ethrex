@@ -16028,6 +16028,353 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn witness_pipeline_merge_compact_does_not_leak_pre_wipe_storage() {
+        use ethrex_common::types::{ChainConfig, EIP1559Transaction, GenesisAccount, TxKind};
+        use std::collections::BTreeMap;
+
+        // Pre-Cancun (Shanghai) config so SELFDESTRUCT destroys pre-existing contracts and wipes
+        // their storage across transactions in the same block.
+        let mut config = ChainConfig {
+            chain_id: 1,
+            homestead_block: Some(0),
+            dao_fork_block: Some(0),
+            eip150_block: Some(0),
+            eip155_block: Some(0),
+            eip158_block: Some(0),
+            byzantium_block: Some(0),
+            constantinople_block: Some(0),
+            petersburg_block: Some(0),
+            istanbul_block: Some(0),
+            muir_glacier_block: Some(0),
+            berlin_block: Some(0),
+            london_block: Some(0),
+            arrow_glacier_block: Some(0),
+            gray_glacier_block: Some(0),
+            merge_netsplit_block: Some(0),
+            terminal_total_difficulty: Some(0),
+            terminal_total_difficulty_passed: true,
+            shanghai_time: Some(0),
+            ..Default::default()
+        };
+        // Ensure Cancun/Prague are inactive so EIP-6780 does not keep storage on SELFDESTRUCT.
+        config.cancun_time = None;
+        config.prague_time = None;
+        config.osaka_time = None;
+        config.amsterdam_time = None;
+
+        // Bytecode:
+        //   if calldatasize == 0: SSTORE(slot 1, 100); STOP
+        //   else:                 SELFDESTRUCT(CALLER)
+        let bytecode = Bytes::from_static(&[
+            0x36, // 0x00: CALLDATASIZE
+            0x60, 0x0a, // 0x01: PUSH1 0x0a
+            0x57, // 0x03: JUMPI
+            0x60, 0x64, // 0x04: PUSH1 100
+            0x60, 0x01, // 0x06: PUSH1 1
+            0x55, // 0x08: SSTORE
+            0x00, // 0x09: STOP
+            0x5b, // 0x0a: JUMPDEST
+            0x33, // 0x0b: CALLER
+            0xff, // 0x0c: SELFDESTRUCT
+        ]);
+
+        let contract_recreate = Address::from_low_u64_be(0xCAFE_0001);
+        let contract_destroy = Address::from_low_u64_be(0xCAFE_0002);
+
+        let make_tx =
+            |to: Address, value: U256, data: Bytes, sig_seed: u64| -> (Transaction, Address) {
+                let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                    chain_id: 1,
+                    nonce: 0,
+                    max_priority_fee_per_gas: 1,
+                    max_fee_per_gas: 1_000_000_000_000,
+                    gas_limit: 200_000,
+                    to: TxKind::Call(to),
+                    value,
+                    data,
+                    access_list: Vec::new(),
+                    signature_y_parity: U256::zero(),
+                    signature_r: U256::from(1u64),
+                    signature_s: U256::from(sig_seed),
+                    ..Default::default()
+                });
+                let sender = tx
+                    .sender(&NativeCrypto)
+                    .expect("synthetic signature recovers valid sender");
+                (tx, sender)
+            };
+
+        // Separate each lifecycle transition with 25 independent ETH transfers so the streaming
+        // merkleizer (which unconditionally flushes at `tx_since_last_flush >= 24`, even if the
+        // queue is non-empty) ALWAYS emits distinct batches for write, destroy, and recreate —
+        // guaranteeing `merge_compact` runs on occupied entries in
+        // `handle_merkleization_inner_with_handoff` rather than collapsing inside `gen_db`.
+        let mut txs = Vec::new();
+        let mut senders = Vec::new();
+        let mut push_tx = |to: Address, value: U256, data: Bytes, seed: u64| {
+            let (tx, sender) = make_tx(to, value, data, seed);
+            txs.push(tx);
+            senders.push(sender);
+        };
+        let mut seed = 11u64;
+        // Batch 1: write slot[1]=100 on both contracts
+        push_tx(contract_recreate, U256::zero(), Bytes::new(), seed);
+        seed += 1;
+        push_tx(contract_destroy, U256::zero(), Bytes::new(), seed);
+        seed += 1;
+        for i in 0..25u64 {
+            push_tx(
+                Address::from_low_u64_be(0xF111_0000 + i),
+                U256::from(1u64),
+                Bytes::new(),
+                seed,
+            );
+            seed += 1;
+        }
+        // Batch 2: SELFDESTRUCT both contracts
+        push_tx(
+            contract_recreate,
+            U256::zero(),
+            Bytes::from_static(&[0x01]),
+            seed,
+        );
+        seed += 1;
+        push_tx(
+            contract_destroy,
+            U256::zero(),
+            Bytes::from_static(&[0x01]),
+            seed,
+        );
+        seed += 1;
+        for i in 0..25u64 {
+            push_tx(
+                Address::from_low_u64_be(0xF222_0000 + i),
+                U256::from(1u64),
+                Bytes::new(),
+                seed,
+            );
+            seed += 1;
+        }
+        // Batch 3: send 1 wei to contract_recreate (recreate over tombstone)
+        push_tx(contract_recreate, U256::from(1u64), Bytes::new(), seed);
+
+        let mut alloc = BTreeMap::new();
+        for sender in senders {
+            alloc.insert(
+                sender,
+                GenesisAccount {
+                    code: Bytes::new(),
+                    storage: BTreeMap::new(),
+                    balance: U256::from(10u128.pow(18)),
+                    nonce: 0,
+                },
+            );
+        }
+        for contract in [contract_recreate, contract_destroy] {
+            let mut storage = BTreeMap::new();
+            storage.insert(U256::zero(), U256::from(7u64));
+            alloc.insert(
+                contract,
+                GenesisAccount {
+                    code: bytecode.clone(),
+                    storage,
+                    balance: U256::from(1_000_000u64),
+                    nonce: 1,
+                },
+            );
+        }
+
+        let genesis = Genesis {
+            config,
+            alloc,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(1),
+            ..Default::default()
+        };
+
+        // Build canonical block with all 5 transactions.
+        let mut builder_store =
+            Store::new("witness_wipe_builder.db", EngineType::InMemory).expect("builder store");
+        builder_store
+            .add_initial_state(genesis.clone())
+            .await
+            .expect("init builder genesis");
+        let builder_chain = Blockchain::default_with_store(builder_store.clone());
+        let genesis_header = builder_store
+            .get_block_header(0)
+            .expect("genesis header")
+            .expect("genesis exists");
+        let args = BuildPayloadArgs {
+            parent: genesis_header.hash(),
+            timestamp: genesis_header.timestamp + 12,
+            fee_recipient: H160::from_low_u64_be(0xfee),
+            random: H256::zero(),
+            withdrawals: Some(Vec::new()),
+            beacon_root: None,
+            slot_number: None,
+            version: 1,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+        };
+        let expected_txs = txs.len();
+        let template = create_payload(&args, &builder_store, Bytes::new()).expect("template");
+        let block = builder_chain
+            .build_payload_with_transactions(template, txs)
+            .expect("build block with write->destroy->recreate txs")
+            .payload;
+        assert_eq!(block.body.transactions.len(), expected_txs);
+
+        // Confirm directly that `Evm::execute_block_pipeline` emits both target contracts across
+        // multiple streamed batches (proving `merge_compact` is exercised on occupied entries).
+        {
+            let mut probe_store =
+                Store::new("witness_wipe_probe.db", EngineType::InMemory).expect("probe store");
+            probe_store
+                .add_initial_state(genesis.clone())
+                .await
+                .expect("init probe genesis");
+            let probe_vm_db =
+                StoreVmDatabase::new(probe_store, genesis_header.clone()).expect("probe vm db");
+            let mut probe_vm = Evm::new_for_l1(probe_vm_db, Arc::new(NativeCrypto));
+            let (probe_tx, probe_rx) =
+                std::sync::mpsc::channel::<ethrex_common::types::CompactAccountUpdateBatch>();
+            let qlen = AtomicUsize::new(0);
+            probe_vm
+                .execute_block_pipeline_compact(&block, Some(probe_tx), &qlen, None, false, None)
+                .expect("probe streaming execution");
+            let mut recreate_batches = 0usize;
+            let mut destroy_batches = 0usize;
+            for batch in probe_rx {
+                if batch
+                    .accounts
+                    .iter()
+                    .any(|u| u.address == contract_recreate)
+                {
+                    recreate_batches += 1;
+                }
+                if batch.accounts.iter().any(|u| u.address == contract_destroy) {
+                    destroy_batches += 1;
+                }
+            }
+            assert!(
+                recreate_batches >= 3,
+                "contract_recreate must span write/destroy/recreate batches, got {recreate_batches}"
+            );
+            assert!(
+                destroy_batches >= 2,
+                "contract_destroy must span write/destroy batches, got {destroy_batches}"
+            );
+        }
+
+        // Verify accumulated_updates produced by the witness-collecting pipeline directly:
+        // neither pre-wipe slot[1]=100 may leak into accumulated_updates, and replaying
+        // accumulated_updates through apply_account_updates_from_trie_with_witness_in_ctx
+        // must produce the exact canonical post-state root!
+        let mut check_store =
+            Store::new("witness_wipe_check.db", EngineType::InMemory).expect("check store");
+        check_store
+            .add_initial_state(genesis.clone())
+            .await
+            .expect("init check genesis");
+        let check_chain = Blockchain::default_with_store(check_store.clone());
+        let parent_trie_ctx = check_store
+            .open_trie_read_context(genesis_header.state_root)
+            .expect("parent trie ctx");
+        let vm_db =
+            StoreVmDatabase::new(check_store.clone(), genesis_header.clone()).expect("vm db");
+        let vm = check_chain.new_evm_pooled(vm_db).expect("vm");
+        let sized = SizedBlock::new(block.clone());
+        let (_, account_updates_list, accumulated_updates, _, _, _, _, _, _, _, _) = check_chain
+            .execute_block_pipeline(
+                &sized,
+                &genesis_header,
+                parent_trie_ctx.clone(),
+                vm,
+                None,
+                true,
+                BodyCheck::Verify,
+                None,
+            )
+            .expect("execute_block_pipeline with collect_witness=true");
+        assert_eq!(
+            account_updates_list.state_trie_hash, block.header.state_root,
+            "streaming merkleizer state root must match built block"
+        );
+        let accumulated = accumulated_updates.expect("collect_witness=true must return updates");
+        let upd_recreate = accumulated
+            .iter()
+            .find(|u| u.address == contract_recreate)
+            .expect("contract_recreate update");
+        assert!(!upd_recreate.removed);
+        assert!(upd_recreate.removed_storage);
+        assert!(
+            upd_recreate.added_storage.is_empty(),
+            "pre-wipe slot[1]=100 must NOT leak into recreated contract update: {:?}",
+            upd_recreate.added_storage
+        );
+        let upd_destroy = accumulated
+            .iter()
+            .find(|u| u.address == contract_destroy)
+            .expect("contract_destroy update");
+        assert!(upd_destroy.removed);
+        assert!(
+            upd_destroy.added_storage.is_empty(),
+            "pre-wipe slot[1]=100 must NOT leak into destroyed contract update: {:?}",
+            upd_destroy.added_storage
+        );
+
+        let state_trie = parent_trie_ctx.open_state_trie().expect("open state trie");
+        let (_storage_tries, witness_updates_list) = check_store
+            .apply_account_updates_from_trie_with_witness_in_ctx(
+                state_trie,
+                &accumulated,
+                HashMap::new(),
+                Some(&parent_trie_ctx),
+            )
+            .expect("apply_account_updates_from_trie_with_witness_in_ctx");
+        assert_eq!(
+            witness_updates_list.state_trie_hash, block.header.state_root,
+            "witness trie post-state root must match canonical block state root without leaked slots"
+        );
+
+        // End-to-end: add_block_pipeline_with_witness + generate_witness_for_blocks + stateless validation.
+        let mut import_store =
+            Store::new("witness_wipe_import.db", EngineType::InMemory).expect("import store");
+        import_store
+            .add_initial_state(genesis.clone())
+            .await
+            .expect("init import genesis");
+        let import_chain = Blockchain::default_with_store(import_store.clone());
+        let pipeline_witness = import_chain
+            .add_block_pipeline_with_witness(block.clone(), None)
+            .expect("add_block_pipeline_with_witness must succeed");
+        ethrex_guest_program::l1::validate_blocks_statelessly(
+            std::slice::from_ref(&block),
+            pipeline_witness,
+            Arc::new(NativeCrypto),
+        )
+        .expect("pipeline witness must pass stateless validation");
+
+        let mut gen_store =
+            Store::new("witness_wipe_gen.db", EngineType::InMemory).expect("gen store");
+        gen_store
+            .add_initial_state(genesis)
+            .await
+            .expect("init gen genesis");
+        let gen_chain = Blockchain::default_with_store(gen_store);
+        let generated_witness = gen_chain
+            .generate_witness_for_blocks(std::slice::from_ref(&block))
+            .await
+            .expect("generate_witness_for_blocks must succeed");
+        ethrex_guest_program::l1::validate_blocks_statelessly(
+            std::slice::from_ref(&block),
+            generated_witness,
+            Arc::new(NativeCrypto),
+        )
+        .expect("generated witness must pass stateless validation");
+    }
+
+    #[tokio::test]
     async fn prewarmed_entry_state_view_reuse_hit_and_fallbacks() {
         let (blockchain, blocks) = build_test_blockchain_with_one_block().await;
         let store = blockchain.storage.clone();
