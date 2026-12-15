@@ -141,7 +141,7 @@ async fn blobs_v4_single_column_mask_returns_one_entry() {
     assert_eq!(arr.len(), 1);
     let entry = &arr[0];
     assert!(!entry.is_null(), "known hash must return non-null entry");
-    let blob_cells = entry["blobCells"].as_array().unwrap();
+    let blob_cells = entry["blob_cells"].as_array().unwrap();
     let proofs = entry["proofs"].as_array().unwrap();
     // Compact matrices (amsterdam.md getBlobsV4 §1): the single selected column
     // gives a single entry per matrix, not a length-128 matrix holding the value
@@ -419,7 +419,7 @@ async fn blobs_v4_response_is_compact() {
     let request = blobs_v4_request(vec![hashes[0]], mask);
     let result = request.handle(context.clone()).await.unwrap();
     let entry = &result.as_array().unwrap()[0];
-    let blob_cells = entry["blobCells"].as_array().unwrap();
+    let blob_cells = entry["blob_cells"].as_array().unwrap();
     let proofs = entry["proofs"].as_array().unwrap();
     assert_eq!(blob_cells.len(), columns.len());
     assert_eq!(proofs.len(), columns.len());
@@ -459,7 +459,7 @@ async fn blobs_v4_missing_stored_and_no_blob_returns_null_cell() {
     // The hash resolved, so we get Some(BlobCellsAndProofsV1) with a null cell.
     let entry = &arr[0];
     if !entry.is_null() {
-        let blob_cells = entry["blobCells"].as_array().unwrap();
+        let blob_cells = entry["blob_cells"].as_array().unwrap();
         assert!(blob_cells[0].is_null());
     }
     // else: blob_idx=0 is out of bounds for empty blobs slice → None entry, also acceptable.

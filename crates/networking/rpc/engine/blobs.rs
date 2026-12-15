@@ -464,15 +464,17 @@ fn handle_blobs_v2_or_v3_raw_json(
 /// fixed length-128 matrix indexed by absolute column, `null` at unrequested
 /// indices. It is not: §1 is decisive, and a length-128 response fails every
 /// partial-mask conformance test.
+///
+/// The field names go on the wire as they are: the spec defines this structure
+/// in snake_case, unlike the other structures of the Engine API.
 #[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct BlobCellsAndProofsV1 {
-    /// Sparse length-128 column matrix: hex-encoded cell (2048 bytes) at
-    /// requested+held indices, `null` everywhere else.
+    /// One entry per requested column: the hex-encoded cell (2048 bytes), or `null` when the
+    /// cell is not available.
     #[serde(with = "opt_bytes_vec")]
     pub blob_cells: Vec<Option<Bytes>>,
-    /// Sparse length-128 KZG cell proofs (48 bytes each), positionally aligned
-    /// with `blob_cells`: `null` at every index where `blob_cells` is `null`.
+    /// One entry per requested column: the KZG proof (48 bytes) of the cell at the same
+    /// position of `blob_cells`, or `null` when that cell is `null`.
     #[serde(with = "opt_proofs_vec")]
     pub proofs: Vec<Option<Proof>>,
 }
@@ -1059,7 +1061,7 @@ mod tests {
     ) -> Option<(Vec<Option<Vec<u8>>>, Vec<Option<Vec<u8>>>)> {
         let entry = result.as_array().expect("expected a JSON array")[index].as_object()?;
         Some((
-            hex_opt_array(&entry["blobCells"]),
+            hex_opt_array(&entry["blob_cells"]),
             hex_opt_array(&entry["proofs"]),
         ))
     }
@@ -1333,6 +1335,40 @@ mod tests {
             );
             assert!(proofs[position].is_some(), "proof at {position}");
         }
+    }
+
+    async fn blobs_v4(context: &RpcApiContext, hashes: &[H256], mask: u128) -> Value {
+        BlobsV4Request {
+            versioned_blob_hashes: hashes.to_vec(),
+            indices_bitarray: mask,
+        }
+        .handle(context.clone())
+        .await
+        .unwrap()
+    }
+
+    /// Adds an elided bundle of `count` blobs, whose cells only come from [`seed_cells`].
+    fn add_elided_bundle(context: &TestContext, tx_hash: H256, count: usize) -> Vec<H256> {
+        let (bundle, hashes) = sample_bundle_elided(count);
+        context
+            .blockchain
+            .mempool
+            .add_blobs_bundle(tx_hash, bundle)
+            .unwrap();
+        hashes
+    }
+
+    #[tokio::test]
+    async fn blobs_v4_entry_has_the_field_names_of_the_spec() {
+        let context = context_with_chain_config(true).await;
+        let tx_hash = H256::from_low_u64_be(1);
+        let hashes = add_elided_bundle(&context, tx_hash, 1);
+        seed_cells(&context, tx_hash, 1, &[3]);
+
+        let result = blobs_v4(&context, &hashes, mask_of(&[3, 4])).await;
+        let entry = result[0].as_object().expect("blob is available");
+        let keys: Vec<_> = entry.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["blob_cells", "proofs"]);
     }
 
     #[tokio::test]
