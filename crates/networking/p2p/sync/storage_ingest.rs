@@ -57,11 +57,20 @@ use crate::sync::{
 };
 use crate::utils::current_unix_time;
 
-/// Bounded per-shard channel depth (16 shards × 64 = 1,024 queued batches max).
+/// Bounded per-shard channel depth for storage writers (16 shards × 64, independently
+/// byte-capped to `MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB = 32 MiB`).
 pub const WRITER_SHARD_QUEUE_DEPTH: usize = 64;
 
-/// Number of flat account entries buffered per shard before flushing a sorted segment (~18 MiB).
-const ACCOUNT_SHARD_FLUSH_ENTRIES: usize = 131_072;
+/// Bounded per-shard channel depth for flat account writers (16 shards × 4, independently
+/// byte-capped to `MAX_ACCOUNT_WRITER_QUEUE_KIB = 64 MiB`, P1-2).
+const ACCOUNT_WRITER_SHARD_QUEUE_DEPTH: usize = 4;
+
+/// Aggregate RAM ceiling (in KiB) for queued account batches across all 16 account shard writer
+/// channels (`64 MiB`).
+const MAX_ACCOUNT_WRITER_QUEUE_KIB: usize = 64 * 1024;
+
+/// Number of flat account entries buffered per shard before flushing a sorted segment (~9 MiB).
+const ACCOUNT_SHARD_FLUSH_ENTRIES: usize = 65_536;
 
 /// Number of flat storage slots buffered per shard before flushing a sorted segment (`3.0 MiB`
 /// exact capacity via `reserve_exact` + chunked ingestion — never doubles; `16 * 3 = 48 MiB`).
@@ -189,7 +198,8 @@ pub struct StorageIngestStats {
 // PARALLEL 16-SHARD FLAT ACCOUNT WRITERS (ETHREXDB PATH)
 // =============================================================================
 
-type AccountShardSender = mpsc::Sender<Vec<(H256, AccountState)>>;
+type AccountShardSender =
+    mpsc::Sender<(Vec<(H256, AccountState)>, tokio::sync::OwnedSemaphorePermit)>;
 
 /// 16 parallel account shard writers feeding [`SnapFlatStaging`] directly during
 /// account-range download (zero RocksDB SSTs or temporary account DBs).
@@ -199,6 +209,7 @@ pub struct ParallelFlatAccountWriters {
     cancelled: Arc<AtomicBool>,
     disk_write_us: Arc<AtomicU64>,
     queue_depth: Arc<AtomicUsize>,
+    queue_budget: Arc<tokio::sync::Semaphore>,
 }
 
 impl Drop for ParallelFlatAccountWriters {
@@ -216,12 +227,16 @@ impl ParallelFlatAccountWriters {
         let cancelled = Arc::new(AtomicBool::new(false));
         let disk_write_us = Arc::new(AtomicU64::new(0));
         let queue_depth = Arc::new(AtomicUsize::new(0));
+        let queue_budget = Arc::new(tokio::sync::Semaphore::new(MAX_ACCOUNT_WRITER_QUEUE_KIB));
         let mut senders: [Option<AccountShardSender>; SHARD_COUNT] = Default::default();
         let mut handles = Vec::with_capacity(SHARD_COUNT);
 
         for (shard, slot) in senders.iter_mut().enumerate() {
             let cycle_guard = barrier.clone().read_owned().await;
-            let (tx, mut rx) = mpsc::channel::<Vec<(H256, AccountState)>>(WRITER_SHARD_QUEUE_DEPTH);
+            let (tx, mut rx) = mpsc::channel::<(
+                Vec<(H256, AccountState)>,
+                tokio::sync::OwnedSemaphorePermit,
+            )>(ACCOUNT_WRITER_SHARD_QUEUE_DEPTH);
             *slot = Some(tx);
             let staging = staging.clone();
             let cancelled = cancelled.clone();
@@ -232,13 +247,14 @@ impl ParallelFlatAccountWriters {
                 let mut buf: Vec<(H256, AccountState)> =
                     Vec::with_capacity(ACCOUNT_SHARD_FLUSH_ENTRIES);
                 let mut prev_flush: Option<JoinHandle<Result<(), SyncError>>> = None;
-                while let Some(batch) = rx.recv().await {
+                while let Some((batch, _permit)) = rx.recv().await {
                     qdepth.fetch_sub(1, Ordering::Relaxed);
                     if cancelled.load(Ordering::Acquire) {
                         buf.clear();
                         break;
                     }
                     buf.extend(batch);
+                    drop(_permit);
                     if buf.len() >= ACCOUNT_SHARD_FLUSH_ENTRIES {
                         if let Some(handle) = prev_flush.take() {
                             handle.await??;
@@ -293,6 +309,7 @@ impl ParallelFlatAccountWriters {
             cancelled,
             disk_write_us,
             queue_depth,
+            queue_budget,
         }
     }
 
@@ -307,13 +324,26 @@ impl ParallelFlatAccountWriters {
                 bucket.push((hash, state));
             }
         }
+        let entry_bytes = std::mem::size_of::<(H256, AccountState)>();
         for (shard, batch) in buckets.into_iter().enumerate() {
             if batch.is_empty() {
                 continue;
             }
             if let Some(Some(tx)) = self.senders.get(shard) {
+                let permits = u32::try_from(
+                    batch
+                        .len()
+                        .saturating_mul(entry_bytes)
+                        .div_ceil(1024)
+                        .clamp(1, MAX_ACCOUNT_WRITER_QUEUE_KIB),
+                )
+                .unwrap_or(1);
+                let permit = Arc::clone(&self.queue_budget)
+                    .acquire_many_owned(permits)
+                    .await
+                    .map_err(|_| SyncError::Send("flat account queue budget closed".into()))?;
                 self.queue_depth.fetch_add(1, Ordering::Relaxed);
-                tx.send(batch)
+                tx.send((batch, permit))
                     .await
                     .map_err(|_| SyncError::Send("flat account shard writer stopped".into()))?;
             }
@@ -4360,12 +4390,14 @@ mod tests {
     fn estimate_snap_verify_permits_enforces_decoded_caps_and_scales_with_actual_size() {
         use crate::rlpx::snap::{AccountRange, StorageSlot};
         use crate::snap::client::{
-            MAX_ACCEPTED_ACCOUNTS_PER_RESP, MAX_ACCEPTED_STORAGE_PROOF_BYTES,
-            MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP, estimate_snap_verify_permits,
+            MAX_ACCEPTED_ACCOUNT_PROOF_BYTES, MAX_ACCEPTED_ACCOUNTS_PER_RESP,
+            MAX_ACCEPTED_PROOF_ELEMENTS, MAX_ACCEPTED_STORAGE_LISTS_PER_RESP,
+            MAX_ACCEPTED_STORAGE_PROOF_BYTES, MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP,
+            estimate_snap_verify_permits,
         };
         use bytes::Bytes;
 
-        // 1. Normal 8,191-slot response scales proportionally (~64 units = 4 MiB).
+        // 1. Normal 8,191-slot response scales proportionally (8191*512 + 64 = 4,193,856 B -> 64 units).
         let normal_slots = vec![
             (0..8_191u32)
                 .map(|i| StorageSlot {
@@ -4382,24 +4414,26 @@ mod tests {
         let normal_permits = estimate_snap_verify_permits(&normal_msg).expect("normal fits");
         assert_eq!(normal_permits, 64);
 
-        // 2. Large 32,768-slot response scales 4x (~256 units = 16 MiB).
-        let large_slots = vec![
-            (0..32_768u32)
+        // 2. Combined maximum accepted payload (32,768 slots + 2 MiB proof) is fully charged
+        //    without clamping down (> 256 units, <= 512 units).
+        let max_slots = vec![
+            (0..MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP)
                 .map(|i| StorageSlot {
-                    hash: H256::from_low_u64_be(u64::from(i)),
+                    hash: H256::from_low_u64_be(u64::try_from(i).unwrap_or(0)),
                     data: U256::from(i),
                 })
                 .collect(),
         ];
-        let large_msg = RLPxMessage::StorageRanges(StorageRanges {
+        let combined_msg = RLPxMessage::StorageRanges(StorageRanges {
             id: 2,
-            slots: large_slots,
-            proof: Vec::new(),
+            slots: max_slots,
+            proof: vec![Bytes::from(vec![0u8; MAX_ACCEPTED_STORAGE_PROOF_BYTES])],
         });
-        let large_permits = estimate_snap_verify_permits(&large_msg).expect("32k fits");
-        assert_eq!(large_permits, 256);
+        let combined_permits =
+            estimate_snap_verify_permits(&combined_msg).expect("combined max fits <= 32 MiB");
+        assert!(combined_permits > 350 && combined_permits <= 512);
 
-        // 3. Oversized slot count (> 65,536) is rejected immediately BEFORE allocating scratch.
+        // 3. Oversized slot count (> 32,768) is rejected immediately BEFORE allocating scratch.
         let oversized_slots = vec![
             (0..=MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP)
                 .map(|i| StorageSlot {
@@ -4418,9 +4452,30 @@ mod tests {
             Err(VerifyFailure::InvalidProof)
         ));
 
-        // 4. Oversized proof (> 4 MiB) is rejected immediately BEFORE allocating scratch.
-        let oversized_proof_msg = RLPxMessage::StorageRanges(StorageRanges {
+        // 4. Oversized outer storage lists (> 2,048) & oversized proof element count (> 4,096)
+        //    are rejected even with 0 slots / 0 payload bytes (P1-1).
+        let too_many_lists = RLPxMessage::StorageRanges(StorageRanges {
             id: 4,
+            slots: vec![Vec::new(); MAX_ACCEPTED_STORAGE_LISTS_PER_RESP.saturating_add(1)],
+            proof: Vec::new(),
+        });
+        assert!(matches!(
+            estimate_snap_verify_permits(&too_many_lists),
+            Err(VerifyFailure::InvalidProof)
+        ));
+        let too_many_proof_elems = RLPxMessage::StorageRanges(StorageRanges {
+            id: 5,
+            slots: Vec::new(),
+            proof: vec![Bytes::new(); MAX_ACCEPTED_PROOF_ELEMENTS.saturating_add(1)],
+        });
+        assert!(matches!(
+            estimate_snap_verify_permits(&too_many_proof_elems),
+            Err(VerifyFailure::InvalidProof)
+        ));
+
+        // 5. Oversized storage proof (> 2 MiB) & oversized AccountRange proof (> 2 MiB) are rejected.
+        let oversized_proof_msg = RLPxMessage::StorageRanges(StorageRanges {
+            id: 6,
             slots: Vec::new(),
             proof: vec![Bytes::from(vec![
                 0u8;
@@ -4432,10 +4487,21 @@ mod tests {
             estimate_snap_verify_permits(&oversized_proof_msg),
             Err(VerifyFailure::InvalidProof)
         ));
-
-        // 5. Oversized AccountRange proof is rejected too.
+        let oversized_acct_proof = RLPxMessage::AccountRange(AccountRange {
+            id: 7,
+            accounts: Vec::new(),
+            proof: vec![Bytes::from(vec![
+                0u8;
+                MAX_ACCEPTED_ACCOUNT_PROOF_BYTES
+                    .saturating_add(1)
+            ])],
+        });
+        assert!(matches!(
+            estimate_snap_verify_permits(&oversized_acct_proof),
+            Err(VerifyFailure::InvalidProof)
+        ));
         let empty_acct_ok = RLPxMessage::AccountRange(AccountRange {
-            id: 5,
+            id: 8,
             accounts: Vec::new(),
             proof: Vec::new(),
         });

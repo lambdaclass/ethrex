@@ -5629,6 +5629,7 @@ fn load_manifest(root: &Path) -> Result<ManifestLoadOutcome, SyncError> {
     };
     let mut verified_storage_roots =
         VerifiedStorageRoots::with_spill_dir(root.join("verified_roots_spill"));
+    let mut last_key_per_shard: [Option<H256>; SHARD_COUNT] = [None; SHARD_COUNT];
     let mut pair64 = [0u8; 64];
     for _ in 0..verified_count {
         if read_bytes(&mut pair64)?.is_none() {
@@ -5636,12 +5637,26 @@ fn load_manifest(root: &Path) -> Result<ManifestLoadOutcome, SyncError> {
                 "truncated verified entry".into(),
             ));
         }
-        verified_storage_roots
-            .try_insert(
-                H256::from_slice(&pair64[..32]),
-                H256::from_slice(&pair64[32..64]),
-            )
-            .map_err(|e| io_err(format!("spill verified storage roots on resume: {e}")))?;
+        let acct = H256::from_slice(&pair64[..32]);
+        let sroot = H256::from_slice(&pair64[32..64]);
+        let shard = shard_for_account(acct);
+        let strictly_monotonic = last_key_per_shard
+            .get(shard)
+            .copied()
+            .flatten()
+            .is_none_or(|prev| acct > prev);
+        if strictly_monotonic {
+            if let Some(slot) = last_key_per_shard.get_mut(shard) {
+                *slot = Some(acct);
+            }
+            verified_storage_roots
+                .try_insert_fresh_sorted(acct, sroot)
+                .map_err(|e| io_err(format!("spill verified storage roots on resume: {e}")))?;
+        } else {
+            verified_storage_roots
+                .try_insert(acct, sroot)
+                .map_err(|e| io_err(format!("spill verified storage roots on resume: {e}")))?;
+        }
     }
 
     let mut end = [0u8; 8];

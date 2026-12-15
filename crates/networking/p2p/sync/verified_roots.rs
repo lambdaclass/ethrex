@@ -366,6 +366,25 @@ impl VerifiedStorageRoots {
         self.spill_shard(shard_idx)
     }
 
+    /// Fast monotonic import path for sorted checkpoint manifests (P2-2): inserts a key that the
+    /// caller guarantees is strictly greater than every key previously inserted into its shard
+    /// (avoiding per-entry point lookups into previously spilled shard generations), while still
+    /// enforcing all hot-memory spill bounds.
+    pub fn try_insert_fresh_sorted(&mut self, acct: H256, root: H256) -> io::Result<()> {
+        self.check_healthy()?;
+        let idx = verified_shard_for_account(acct);
+        if let Some(shard) = self.shards.get_mut(idx) {
+            shard.hot.insert(acct, Some(root));
+            shard.hot_ops = shard.hot_ops.saturating_add(1);
+        }
+        self.len = self.len.saturating_add(1);
+        if let Err(err) = self.enforce_hot_limits(idx) {
+            self.latch_io_error("verified roots auto-spill on sorted insert", &err);
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Fallible insertion that enforces per-shard and global hot-memory bounds and preserves
     /// the hot overlay atomically if a spill fails.
     pub fn try_insert(&mut self, acct: H256, root: H256) -> io::Result<Option<H256>> {

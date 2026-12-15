@@ -6773,19 +6773,13 @@ async fn three_pivot_p0_single_p1_delete_p2_multi_interval_blocks_clean_empty_an
     );
     server_p0_handle.abort();
 
-    // 2. Pivot P1: `deleted_slot_key` is deleted! Simulate state healing invalidating A and P1
-    //    reconciliation consuming `invalidated_verified_accounts` before P2 arrives.
+    // 2. Pivot P1: `deleted_slot_key` is deleted! Simulate state healing invalidating A so
+    //    `delta_heal_eligible` and `persisted_storage` flags persist across P1 -> P2!
     let p1_root = keccak(b"pivot-p1-root");
     roots.mark_account_storage_changed(contract_hash, p1_root);
-    assert!(roots.invalidated_verified_accounts.contains(&contract_hash));
     assert!(roots.is_delta_heal_eligible(&contract_hash));
     assert!(roots.is_persisted_storage(&contract_hash));
     assert!(!roots.verified_storage_roots.contains_key(&contract_hash));
-    // P1 reconciliation drains `invalidated_verified_accounts`, leaving `delta_heal_eligible`
-    // and `persisted_storage` flags intact across P1 -> P2!
-    let _ = std::mem::take(&mut roots.invalidated_verified_accounts);
-    assert!(roots.is_delta_heal_eligible(&contract_hash));
-    assert!(roots.is_persisted_storage(&contract_hash));
 
     // P1-6 check: unchanged `storage_root` (e.g. balance/nonce change) preserves partial intervals.
     let probe_acct = keccak(b"probe-unchanged-root");

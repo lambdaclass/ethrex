@@ -10,8 +10,13 @@ use super::messages::{
 };
 use crate::rlpx::{
     message::RLPxMessage,
-    utils::{snappy_compress, snappy_decompress},
+    utils::{snappy_compress, snappy_decompress, snappy_decompress_bounded},
 };
+
+/// Upper bound on decompressed `AccountRange` / `StorageRanges` RLP payloads (4 MiB — 2× the
+/// largest `response_bytes = 2 MiB` snap/1 request soft cap, preventing 16 MiB raw snappy spikes
+/// during concurrent range downloads).
+const MAX_SNAP_RANGE_DECOMPRESSED_LEN: usize = 4 * 1024 * 1024;
 use bytes::{BufMut, Bytes};
 use ethrex_common::{
     H256, U256, types::AccountStateSlimCodec, types::block_access_list::BlockAccessList,
@@ -102,7 +107,8 @@ impl RLPxMessage for AccountRange {
     }
 
     fn decode(msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
-        let decompressed_data = snappy_decompress(msg_data)?;
+        let decompressed_data =
+            snappy_decompress_bounded(msg_data, MAX_SNAP_RANGE_DECOMPRESSED_LEN)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder) = decoder.decode_field("request-id")?;
         let (accounts, decoder) = decoder.decode_field("accounts")?;
@@ -189,7 +195,8 @@ impl RLPxMessage for StorageRanges {
     }
 
     fn decode(msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
-        let decompressed_data = snappy_decompress(msg_data)?;
+        let decompressed_data =
+            snappy_decompress_bounded(msg_data, MAX_SNAP_RANGE_DECOMPRESSED_LEN)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder) = decoder.decode_field("request-id")?;
         let (slots, decoder) = decoder.decode_field("slots")?;

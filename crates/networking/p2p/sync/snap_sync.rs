@@ -2808,6 +2808,12 @@ async fn run_mid_bulk_healing_flush(
         pivot = pivot_header.number,
         "Recovery set saturated during sliding-window bulk storage; running bounded mid-bulk healing drain"
     );
+    /// Maximum wall-clock seconds spent in a single mid-bulk recovery flush so slow/broken
+    /// trie-node peers can never monopolize a fresh pivot window and starve `GetStorageRanges`
+    /// bulk work (P1-6).
+    const MID_BULK_HEAL_MAX_SECONDS: u64 = 60;
+    let mid_bulk_deadline = calculate_staleness_timestamp(pivot_header.timestamp)
+        .min(current_unix_time().saturating_add(MID_BULK_HEAL_MAX_SECONDS));
     let heal_res = heal_flat_storage(
         pivot_header.state_root,
         staging,
@@ -2815,7 +2821,7 @@ async fn run_mid_bulk_healing_flush(
         &no_escalate,
         mid_bulk_heal_start_group,
         peers,
-        calculate_staleness_timestamp(pivot_header.timestamp),
+        mid_bulk_deadline,
         global_storage_leafs_healed,
         heal_timings,
     )
@@ -2840,7 +2846,12 @@ async fn run_mid_bulk_healing_flush(
             if !escalated_to_clear.is_empty() {
                 clear_escalated_storage_accounts(staging, escalated_to_clear, heal_timings).await?;
             }
-            (storage_accounts.healed_accounts.len() < before_healed, true)
+            // Only report pivot staleness if the pivot itself expired — NOT if our local 60s
+            // mid-bulk recovery budget elapsed while the pivot is still fresh (P1-6).
+            (
+                storage_accounts.healed_accounts.len() < before_healed,
+                block_is_stale(pivot_header),
+            )
         }
         FlatStorageHealOutcome::EscalatedHeavy(escalated) => {
             let escalated_to_clear: Vec<H256> = escalated
@@ -3288,6 +3299,10 @@ async fn snap1_ethrexdb_direct_sync(
                     *pivot_header = new_pivot;
                     pivot_refreshed = true;
                     roots_fresh_for_current_pivot = false;
+                    // P2-1: Clear the previous pivot's stale-round latch immediately after
+                    // installing the new pivot so a subsequent bounded recovery flush does not
+                    // spuriously re-trigger another pivot refresh.
+                    last_round_pivot_went_stale = false;
                 }
                 Err(err) => {
                     let _ = bg_codes.cancel_and_drain().await;
@@ -3358,12 +3373,10 @@ async fn snap1_ethrexdb_direct_sync(
                 pair
             };
 
-            // Track accounts whose complete verified storage root is invalidated by
-            // `mark_account_storage_changed` during `heal_flat_state_wrap`, while keeping
-            // `verified_storage_roots` live so `remove_deleted_account`, `mark_empty_storage`,
-            // and `is_verified_for_root` apply cleanly in place.
-            storage_accounts.invalidated_verified_accounts.clear();
-
+            // Track previously verified accounts invalidated by `mark_account_storage_changed`
+            // via `FLAG_DELTA_HEAL_ELIGIBLE` (zero duplicate `HashSet`, P1-5), while keeping
+            // `verified_storage_roots` live for `remove_deleted_account`, `mark_empty_storage`,
+            // and `is_verified_for_root`.
             let state_done = if idx_root == pivot_header.state_root {
                 true
             } else {
@@ -3395,8 +3408,6 @@ async fn snap1_ethrexdb_direct_sync(
                     }
                 }
             };
-            let mutated_previously_verified =
-                std::mem::take(&mut storage_accounts.invalidated_verified_accounts);
             bg_codes.try_push(code_hash_collector.drain_buffer_hints());
             if let Err(err) = storage_accounts.check_healthy() {
                 let _ = bg_codes.cancel_and_drain().await;
@@ -3550,8 +3561,7 @@ async fn snap1_ethrexdb_direct_sync(
                                     storage_accounts.accounts_with_storage_root.remove(&acct);
                                     storage_accounts.insert_healed_account(acct);
                                 } else if !storage_accounts.incomplete_bulk_accounts.contains(&acct)
-                                    && (mutated_previously_verified.contains(&acct)
-                                        || storage_accounts.is_delta_heal_eligible(&acct))
+                                    && storage_accounts.is_delta_heal_eligible(&acct)
                                 {
                                     // P1-1 + P1-5: Contract already has a complete storage base on
                                     // disk (previously verified at P0 -> P1 -> P2 or completed
@@ -3666,14 +3676,11 @@ async fn snap1_ethrexdb_direct_sync(
                     if went_stale {
                         last_round_pivot_went_stale = true;
                     }
-                    if storage_accounts.healed_accounts.len()
-                        < crate::sync::storage_ingest::MAX_BULK_HEALED_CAP
-                        && !storage_accounts.has_healed_overflow()
-                        && storage_accounts.post_heal_deferred_count
-                            < crate::sync::storage_ingest::MAX_POST_HEAL_DEFERRED_ACCOUNTS
-                    {
-                        pending_mid_bulk_healing_flush = false;
-                    }
+                    // P1-6: Always yield back to the bulk feeder after spending up to
+                    // `MID_BULK_HEAL_MAX_SECONDS` on a fresh pivot so broken trie-node peers can
+                    // never monopolize successive pivot windows (re-arms automatically if bulk
+                    // hits saturation again).
+                    pending_mid_bulk_healing_flush = false;
                 }
                 Err(err) => {
                     let _ = bg_codes.cancel_and_drain().await;
@@ -4013,7 +4020,6 @@ async fn snap1_ethrexdb_direct_sync(
             };
 
             // Forward newly discovered healing code hashes as non-blocking speculative hints.
-            storage_accounts.invalidated_verified_accounts.clear();
             bg_codes.try_push(code_hash_collector.drain_buffer_hints());
             if let Err(err) = storage_accounts.check_healthy() {
                 let _ = bg_codes.cancel_and_drain().await;
