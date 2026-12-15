@@ -169,6 +169,7 @@ jobs:
     if: ${{ needs.detect-changes.outputs.run_tests == 'true' }}
     runs-on: ${{ matrix.runner }}
     strategy:
+      fail-fast: false
       matrix:
         runner: [ubuntu-22.04, ubuntu-22.04-arm, macos-15]
     steps:
@@ -190,6 +191,14 @@ jobs:
       # those files compile to nothing.
       - name: Run unit tests
         run: |
+          if [ "${{ matrix.runner }}" = "ubuntu-22.04-arm" ]; then
+            # Standard arm64 runners (16 GiB RAM) OOM (`exit 143`) when GNU ld
+            # links `ethrex-test`, `ethrex-partial`, and `ethrex-monitor` in
+            # parallel with full `debug = 2` DWARF info.
+            export CARGO_PROFILE_DEV_DEBUG=0
+            export CARGO_INCREMENTAL=0
+            export CARGO_BUILD_JOBS=2
+          fi
           cargo test --workspace --features rocksdb --exclude 'ethrex-l2*' --exclude ethrex-prover --exclude ethrex-guest-program
 
       - name: Run Blockchain EF tests
