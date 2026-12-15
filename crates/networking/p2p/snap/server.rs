@@ -1286,10 +1286,12 @@ mod tests {
 mod storage_ranges_tests {
     use super::*;
     use crate::snap::encodable_to_proof;
-    use ethrex_common::types::{Genesis, GenesisAccount};
+    use ethrex_common::types::{
+        AccountInfo, AccountUpdate, Block, BlockHeader, Genesis, GenesisAccount,
+    };
     use ethrex_common::{Address, U256};
     use ethrex_crypto::keccak::keccak_hash;
-    use ethrex_storage::EngineType;
+    use ethrex_storage::{EngineType, UpdateBatch};
     use ethrex_trie::verify_range;
 
     /// A genesis state with accounts holding 3, 4 and 2 storage slots, an account without
@@ -1591,6 +1593,131 @@ mod storage_ranges_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Store::new(dir.path(), EngineType::RocksDB).expect("store");
         assert_an_unavailable_root_empties_the_reply(state_in(store).await).await;
+    }
+
+    /// A root whose state the node does not hold gets the empty account range too, though the
+    /// disk holds accounts, which the node serves under the root it does hold.
+    async fn assert_an_unavailable_root_empties_the_account_range(state: State) {
+        let account_range = |root_hash| {
+            process_account_range_request(
+                GetAccountRange {
+                    id: 1,
+                    root_hash,
+                    starting_hash: H256::zero(),
+                    limit_hash: H256::repeat_byte(0xff),
+                    response_bytes: 1 << 20,
+                },
+                state.store.clone(),
+            )
+        };
+        let held = account_range(state.root).await.expect("account range");
+        assert_eq!(held.accounts.len(), 4);
+        assert!(!held.proof.is_empty());
+
+        let unavailable = account_range(H256::repeat_byte(0x42))
+            .await
+            .expect("account range");
+        assert_eq!(unavailable.id, 1);
+        assert!(unavailable.accounts.is_empty());
+        assert!(unavailable.proof.is_empty());
+    }
+
+    /// The state root of a block whose sibling's state was committed to disk. The nodes its
+    /// own block changed are still in memory, but their layers no longer lead to the state the
+    /// disk holds, where the account with the last hash is the sibling's, so the store refuses
+    /// to read the root.
+    async fn partly_held_root(store: &Store) -> H256 {
+        let genesis = store.get_block_header(0).expect("header").expect("genesis");
+        let mut addresses = [1, 2, 3, 4].map(|n| Address::from_low_u64_be(0x1000 + n));
+        addresses.sort_by_key(|address| keccak_hash(address.as_bytes()));
+        let store_child = |parent: &BlockHeader, funded: Option<Address>| {
+            let updates = funded.map(|address| AccountUpdate {
+                info: Some(AccountInfo {
+                    balance: U256::from(1_000),
+                    ..Default::default()
+                }),
+                ..AccountUpdate::new(address)
+            });
+            let applied = store
+                .apply_account_updates_batch(parent.hash(), updates.as_slice())
+                .expect("apply")
+                .expect("parent state");
+            let header = BlockHeader {
+                parent_hash: parent.hash(),
+                number: parent.number + 1,
+                state_root: applied.state_trie_hash,
+                ..Default::default()
+            };
+            let block = Block::new(header.clone(), Default::default());
+            store
+                .store_block_updates(UpdateBatch {
+                    account_updates: applied.state_updates,
+                    storage_updates: applied.storage_updates,
+                    wiped_storages: applied.wiped_storages,
+                    receipts: vec![(block.hash(), vec![])],
+                    blocks: vec![block],
+                    code_updates: applied.code_updates,
+                    // Commits the parent's state to disk, if it is not there.
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                })
+                .expect("store block");
+            header
+        };
+        let sibling = store_child(&genesis, Some(addresses[3]));
+        let block = store_child(&genesis, Some(addresses[0]));
+        store_child(&sibling, None);
+
+        let refused = || {
+            matches!(
+                store.open_snap_range_read_context(block.state_root),
+                Err(StoreError::StateUnavailable(_))
+            )
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !refused() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the sibling's state must be committed");
+        block.state_root
+    }
+
+    /// A root the node holds only in part gets the empty account range and not the accounts
+    /// the disk holds under it.
+    #[tokio::test]
+    async fn a_partly_held_root_empties_the_account_range() {
+        let store = state().await.store;
+        let root = partly_held_root(&store).await;
+
+        let response = process_account_range_request(
+            GetAccountRange {
+                id: 1,
+                root_hash: root,
+                starting_hash: H256::zero(),
+                limit_hash: H256::repeat_byte(0xff),
+                response_bytes: 1 << 20,
+            },
+            store,
+        )
+        .await
+        .expect("account range");
+        assert!(response.accounts.is_empty());
+        assert!(response.proof.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_root_empties_the_account_range() {
+        assert_an_unavailable_root_empties_the_account_range(state().await).await;
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[tokio::test]
+    async fn an_unavailable_root_empties_the_account_range_on_rocksdb() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::new(dir.path(), EngineType::RocksDB).expect("store");
+        assert_an_unavailable_root_empties_the_account_range(state_in(store).await).await;
     }
 
     /// A byte budget spent on an account's last slot serves its whole storage, with no
