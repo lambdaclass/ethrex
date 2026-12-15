@@ -520,9 +520,10 @@ EOF
 
 
 # --- Runtime ---
-# ubuntu:24.04 keeps glibc + libssl3 available. Network genesis/bootnodes are
-# embedded into the binary via include_str!, so no extra files are needed.
-FROM ubuntu:24.04
+# debian:bookworm-slim matches the rust:1.93-slim-bookworm builder glibc/OpenSSL ABI
+# with a smaller footprint. Network genesis/bootnodes are embedded into the binary
+# via include_str!, so no extra files are needed.
+FROM debian:bookworm-slim
 
 ARG GIT_SHA=unknown
 ARG VERSION=dev
@@ -540,6 +541,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
         libssl3 \
+        libstdc++6 \
         ca-certificates
 
 WORKDIR /usr/local/bin
