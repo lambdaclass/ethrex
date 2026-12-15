@@ -2765,6 +2765,29 @@ async fn cleanup_scratch_dir(dir: &Path) {
     }
 }
 
+/// Prune lifetime-wide recovery bookkeeping to accounts still live in `healed_accounts` or
+/// `accounts_with_storage_root` (retiring verified, deleted, pruned, and overflow-spilled entries;
+/// durable global exhaustion state is persisted in `account_flags` bits `0x40`/`0x80` and spilled
+/// with `healed_overflow`, P1-3).
+fn prune_recovery_bookkeeping(
+    storage_accounts: &AccountStorageRoots,
+    bulk_redownload_attempts: &mut HashMap<H256, (u8, u8)>,
+    bulk_exhausted: &mut HashSet<H256>,
+    heavy_escalation_count: &mut HashMap<H256, u8>,
+    escalated_on_current_pivot: &mut HashSet<H256>,
+) {
+    let is_live = |acct: &H256| -> bool {
+        storage_accounts.healed_accounts.contains(acct)
+            || storage_accounts
+                .accounts_with_storage_root
+                .contains_key(acct)
+    };
+    bulk_redownload_attempts.retain(|acct, _| is_live(acct));
+    bulk_exhausted.retain(|acct| is_live(acct));
+    heavy_escalation_count.retain(|acct, _| is_live(acct));
+    escalated_on_current_pivot.retain(|acct| is_live(acct));
+}
+
 /// Bounded mid-bulk healing drain shared between post-reconciliation saturation checks (P1-3) and
 /// post-round saturation / 3-retry transfer checks (P1-4). Returns `(drained_any, went_stale)`.
 #[allow(clippy::too_many_arguments)]
@@ -2772,7 +2795,8 @@ async fn run_mid_bulk_healing_flush(
     pivot_header: &BlockHeader,
     staging: &Arc<SnapFlatStaging>,
     storage_accounts: &mut AccountStorageRoots,
-    bulk_exhausted: &HashSet<H256>,
+    bulk_redownload_attempts: &mut HashMap<H256, (u8, u8)>,
+    bulk_exhausted: &mut HashSet<H256>,
     escalated_on_current_pivot: &mut HashSet<H256>,
     heavy_escalation_count: &mut HashMap<H256, u8>,
     mid_bulk_heal_start_group: &mut usize,
@@ -2798,6 +2822,11 @@ async fn run_mid_bulk_healing_flush(
     no_escalate.extend(escalated_on_current_pivot.iter().copied());
     for (&acct, &count) in heavy_escalation_count.iter() {
         if count >= 2 {
+            no_escalate.insert(acct);
+        }
+    }
+    for &acct in &storage_accounts.healed_accounts {
+        if storage_accounts.is_bulk_exhausted(&acct) || storage_accounts.is_heavy_exhausted(&acct) {
             no_escalate.insert(acct);
         }
     }
@@ -2839,10 +2868,13 @@ async fn run_mid_bulk_healing_flush(
                 .collect();
             for &acct in &escalated_to_clear {
                 escalated_on_current_pivot.insert(acct);
-                heavy_escalation_count
+                let count = heavy_escalation_count
                     .entry(acct)
                     .and_modify(|c| *c = c.saturating_add(1))
                     .or_insert(1);
+                if *count >= 2 {
+                    storage_accounts.mark_heavy_exhausted(acct);
+                }
             }
             if !escalated_to_clear.is_empty() {
                 clear_escalated_storage_accounts(staging, escalated_to_clear.clone(), heal_timings)
@@ -2883,27 +2915,46 @@ async fn run_mid_bulk_healing_flush(
             .refill_healed_accounts_from_overflow()
             .map_err(|e| SyncError::FileSystem(format!("refill healed overflow: {e}")))?;
     }
-    // P1-3 + P1-5: Restore bulk admission headroom (`>= SLIDING_WINDOW_REFILL_BATCH = 250,000`)
-    // via local overflow spill INDEPENDENTLY of pivot freshness (`went_stale`) so an expiring
-    // pivot during unsuccessful trie-node healing can NEVER leave `healed_accounts` saturated!
+    // P1-2 + P1-3 + P1-5: Restore bulk admission headroom (`>= SLIDING_WINDOW_REFILL_BATCH`) AND
+    // free saturated `post_heal_deferred_count` via local overflow spill INDEPENDENTLY of pivot
+    // freshness (`went_stale`) so an expiring pivot or saturated deferred cap can NEVER block
+    // `disk_cursor` or initial bulk termination!
     let target_ram_ceiling = crate::sync::storage_ingest::MAX_BULK_HEALED_CAP
         .saturating_sub(crate::sync::storage_ingest::SLIDING_WINDOW_REFILL_BATCH);
-    if storage_accounts.healed_accounts.len() > target_ram_ceiling {
-        let excess = storage_accounts
-            .healed_accounts
-            .len()
-            .saturating_sub(target_ram_ceiling);
+    let ram_excess = storage_accounts
+        .healed_accounts
+        .len()
+        .saturating_sub(target_ram_ceiling);
+    let deferred_excess = if storage_accounts.post_heal_deferred_count
+        >= crate::sync::storage_ingest::MAX_POST_HEAL_DEFERRED_ACCOUNTS
+    {
+        storage_accounts
+            .post_heal_deferred_count
+            .saturating_sub(crate::sync::storage_ingest::MAX_POST_HEAL_DEFERRED_ACCOUNTS / 2)
+    } else {
+        0
+    };
+    let spill_target = ram_excess.max(deferred_excess);
+    if spill_target > 0 {
         let spilled = storage_accounts
-            .spill_healed_accounts_batch(excess)
+            .spill_healed_accounts_batch(spill_target)
             .map_err(|e| SyncError::FileSystem(format!("spill saturated healed accounts: {e}")))?;
         if spilled > 0 {
             info!(
                 spilled,
                 remaining_healed_ram = storage_accounts.healed_accounts.len(),
+                remaining_post_heal_deferred = storage_accounts.post_heal_deferred_count,
                 "Spilled saturated healed accounts to disk overflow to guarantee bulk storage admission headroom"
             );
         }
     }
+    prune_recovery_bookkeeping(
+        storage_accounts,
+        bulk_redownload_attempts,
+        bulk_exhausted,
+        heavy_escalation_count,
+        escalated_on_current_pivot,
+    );
     Ok((drained, went_stale))
 }
 
@@ -3658,26 +3709,46 @@ async fn snap1_ethrexdb_direct_sync(
             diagnostics.write().await.current_phase = "storage_ranges".to_string();
         }
 
-        // P1-3 + P1-4: If a previous round or mid-storage state heal saturated `healed_accounts`
-        // or `post_heal_deferred_count`, drain it on a FRESH pivot BEFORE re-entering bulk storage
-        // — UNLESS the immediately preceding recovery attempt expired with the previous pivot, in
-        // which case guarantee local headroom via spill and dispatch bulk `GetStorageRanges` FIRST!
+        // P1-3 + P1-4 + P2-1: If a previous round or mid-storage state heal saturated
+        // `healed_accounts` or `post_heal_deferred_count`, drain it on a FRESH pivot BEFORE
+        // re-entering bulk storage — UNLESS the immediately preceding recovery attempt expired
+        // with the previous pivot, in which case guarantee local headroom via spill and ONLY
+        // consume `skip_pre_bulk_recovery_once` once a fresh pivot actually enters bulk!
         if skip_pre_bulk_recovery_once {
-            skip_pre_bulk_recovery_once = false;
-            pending_mid_bulk_healing_flush = false;
             let target_ram_ceiling = crate::sync::storage_ingest::MAX_BULK_HEALED_CAP
                 .saturating_sub(crate::sync::storage_ingest::SLIDING_WINDOW_REFILL_BATCH);
-            if storage_accounts.healed_accounts.len() > target_ram_ceiling {
-                let excess = storage_accounts
-                    .healed_accounts
-                    .len()
-                    .saturating_sub(target_ram_ceiling);
-                if let Err(err) = storage_accounts.spill_healed_accounts_batch(excess) {
+            let ram_excess = storage_accounts
+                .healed_accounts
+                .len()
+                .saturating_sub(target_ram_ceiling);
+            let deferred_excess = if storage_accounts.post_heal_deferred_count
+                >= crate::sync::storage_ingest::MAX_POST_HEAL_DEFERRED_ACCOUNTS
+            {
+                storage_accounts.post_heal_deferred_count.saturating_sub(
+                    crate::sync::storage_ingest::MAX_POST_HEAL_DEFERRED_ACCOUNTS / 2,
+                )
+            } else {
+                0
+            };
+            let spill_target = ram_excess.max(deferred_excess);
+            if spill_target > 0 {
+                if let Err(err) = storage_accounts.spill_healed_accounts_batch(spill_target) {
                     let _ = bg_codes.cancel_and_drain().await;
                     return Err(SyncError::FileSystem(format!(
                         "spill saturated healed accounts before bulk: {err}"
                     )));
                 }
+                prune_recovery_bookkeeping(
+                    &storage_accounts,
+                    &mut bulk_redownload_attempts,
+                    &mut bulk_exhausted,
+                    &mut heavy_escalation_count,
+                    &mut escalated_on_current_pivot,
+                );
+            }
+            if !block_is_stale(pivot_header) {
+                skip_pre_bulk_recovery_once = false;
+                pending_mid_bulk_healing_flush = false;
             }
         } else if pending_mid_bulk_healing_flush
             && storage_accounts.has_pending_healed_accounts()
@@ -3687,7 +3758,8 @@ async fn snap1_ethrexdb_direct_sync(
                 pivot_header,
                 &staging,
                 &mut storage_accounts,
-                &bulk_exhausted,
+                &mut bulk_redownload_attempts,
+                &mut bulk_exhausted,
                 &mut escalated_on_current_pivot,
                 &mut heavy_escalation_count,
                 &mut mid_bulk_heal_start_group,
@@ -3835,7 +3907,8 @@ async fn snap1_ethrexdb_direct_sync(
                         pivot_header,
                         &staging,
                         &mut storage_accounts,
-                        &bulk_exhausted,
+                        &mut bulk_redownload_attempts,
+                        &mut bulk_exhausted,
                         &mut escalated_on_current_pivot,
                         &mut heavy_escalation_count,
                         &mut mid_bulk_heal_start_group,
@@ -4236,6 +4309,9 @@ async fn snap1_ethrexdb_direct_sync(
                         }
                         if *fresh_tries >= 2 || *total_tries >= 8 {
                             bulk_exhausted.insert(acct);
+                            if *total_tries >= 8 {
+                                storage_accounts.mark_bulk_exhausted(acct);
+                            }
                             storage_accounts.incomplete_bulk_accounts.remove(&acct);
                         } else if pivot_fresh {
                             any_retryable_bulk = true;
@@ -4246,6 +4322,7 @@ async fn snap1_ethrexdb_direct_sync(
                         *total_tries = total_tries.saturating_add(1);
                         if *total_tries >= 8 {
                             bulk_exhausted.insert(acct);
+                            storage_accounts.mark_bulk_exhausted(acct);
                             storage_accounts.incomplete_bulk_accounts.remove(&acct);
                         }
                     } else if !storage_accounts.incomplete_bulk_accounts.contains(&acct) {
@@ -4330,6 +4407,13 @@ async fn snap1_ethrexdb_direct_sync(
                     no_escalate.insert(acct);
                 }
             }
+            for &acct in &storage_accounts.healed_accounts {
+                if storage_accounts.is_bulk_exhausted(&acct)
+                    || storage_accounts.is_heavy_exhausted(&acct)
+                {
+                    no_escalate.insert(acct);
+                }
+            }
 
             // Any remaining cleared-empty account that was not dispatched to bulk could be written
             // by `heal_flat_storage`, so clear provenance before entering delta healing.
@@ -4363,6 +4447,13 @@ async fn snap1_ethrexdb_direct_sync(
             let is_stale_outcome = matches!(storage_outcome, FlatStorageHealOutcome::Stale { .. });
             match storage_outcome {
                 FlatStorageHealOutcome::Complete => {
+                    prune_recovery_bookkeeping(
+                        &storage_accounts,
+                        &mut bulk_redownload_attempts,
+                        &mut bulk_exhausted,
+                        &mut heavy_escalation_count,
+                        &mut escalated_on_current_pivot,
+                    );
                     if storage_accounts.has_healed_overflow() {
                         if let Err(err) = storage_accounts.refill_healed_accounts_from_overflow() {
                             let _ = bg_codes.cancel_and_drain().await;
@@ -4376,6 +4467,13 @@ async fn snap1_ethrexdb_direct_sync(
                 }
                 FlatStorageHealOutcome::Stale { escalated }
                 | FlatStorageHealOutcome::EscalatedHeavy(escalated) => {
+                    prune_recovery_bookkeeping(
+                        &storage_accounts,
+                        &mut bulk_redownload_attempts,
+                        &mut bulk_exhausted,
+                        &mut heavy_escalation_count,
+                        &mut escalated_on_current_pivot,
+                    );
                     if is_stale_outcome
                         && escalated.is_empty()
                         && storage_accounts.healed_accounts.len() >= healed_before_storage_heal
@@ -4390,14 +4488,20 @@ async fn snap1_ethrexdb_direct_sync(
                     if !escalated.is_empty() {
                         let escalated_to_clear: Vec<H256> = escalated
                             .into_iter()
-                            .filter(|a| !bulk_exhausted.contains(a))
+                            .filter(|a| {
+                                !bulk_exhausted.contains(a)
+                                    && !storage_accounts.is_bulk_exhausted(a)
+                            })
                             .collect();
                         for &acct in &escalated_to_clear {
                             escalated_on_current_pivot.insert(acct);
-                            heavy_escalation_count
+                            let count = heavy_escalation_count
                                 .entry(acct)
                                 .and_modify(|c| *c = c.saturating_add(1))
                                 .or_insert(1);
+                            if *count >= 2 {
+                                storage_accounts.mark_heavy_exhausted(acct);
+                            }
                         }
                         // Clear stale partial staged slots so the upcoming bulk `GetStorageRanges`
                         // pass produces an exact local storage root (even for multi-interval

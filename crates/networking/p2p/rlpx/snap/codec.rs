@@ -15,18 +15,31 @@ use crate::rlpx::{
 
 /// Upper bounds on decompressed `AccountRange` (1.5 MiB, 1.5× the 1 MiB request cap) and
 /// `StorageRanges` (2.5 MiB, 1.25× the 2 MiB max request cap) RLP payloads. Combined with
-/// exact-capacity `shrink_to_fit()` below, this establishes a strict per-message decoded RAM
-/// ceiling (`<= 5.0 MiB` per decoded message) enforced before downstream queues (P1-1).
+/// bounded exact-capacity growth below (never doubling past `CODEC_MAX_*`), this establishes a
+/// strict per-message decoded RAM ceiling (`<= 6.0 MiB` peak even before `shrink_to_fit()`)
+/// enforced at ingress before downstream queues (P1-1).
 const MAX_ACCOUNT_RANGE_DECOMPRESSED_LEN: usize = 1_572_864;
 const MAX_STORAGE_RANGES_DECOMPRESSED_LEN: usize = 2_621_440;
 
-/// Streaming codec bounds enforced element-by-element DURING RLP decoding (before growing `Vec`
-/// containers) so compact RLP encodings cannot expand into unbounded container metadata (P1-1).
-pub(crate) const CODEC_MAX_ACCOUNTS_PER_RESP: usize = 65_536;
+/// Streaming codec bounds enforced element-by-element DURING RLP decoding (with bounded
+/// `reserve_exact` growth so `Vec` capacity never overshoots these ceilings, P1-1):
+/// - `32,768` accounts × `136 B` = `4.25 MiB` + `1 MiB` proof + metadata `<= 5.4 MiB < 6.0 MiB`
+///   (outgoing `GetAccountRange.response_bytes` is capped at `1 MiB`, yielding `<= ~26,900`
+///   compact slim accounts, well below `32,768`).
+/// - `65,536` slots × `64 B` = `4.0 MiB` + `2,048` lists + `1 MiB` proof `<= 5.2 MiB < 6.0 MiB`.
+pub(crate) const CODEC_MAX_ACCOUNTS_PER_RESP: usize = 32_768;
 pub(crate) const CODEC_MAX_STORAGE_SLOTS_PER_RESP: usize = 65_536;
 pub(crate) const CODEC_MAX_STORAGE_LISTS_PER_RESP: usize = 2_048;
 pub(crate) const CODEC_MAX_PROOF_ELEMENTS: usize = 4_096;
-pub(crate) const CODEC_MAX_PROOF_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const CODEC_MAX_PROOF_BYTES: usize = 1024 * 1024;
+
+#[inline]
+fn grow_bounded_vec<T>(vec: &mut Vec<T>, max_items: usize) {
+    if vec.len() == vec.capacity() && vec.capacity() < max_items {
+        let next_cap = vec.capacity().saturating_mul(2).clamp(256, max_items);
+        vec.reserve_exact(next_cap.saturating_sub(vec.len()));
+    }
+}
 
 fn decode_bounded_list<'a, T: RLPDecode>(
     decoder: Decoder<'a>,
@@ -43,6 +56,7 @@ fn decode_bounded_list<'a, T: RLPDecode>(
             )));
         }
         let (item, next_sub) = sub.decode_field::<T>(field_name)?;
+        grow_bounded_vec(&mut out, max_items);
         out.push(item);
         sub = next_sub;
     }
@@ -78,6 +92,7 @@ fn decode_bounded_proof(
                 "field 'proof' exceeded maximum {max_total_bytes} bytes"
             )));
         }
+        grow_bounded_vec(&mut out, max_items);
         out.push(Bytes::copy_from_slice(borrowed));
         sub = next_sub;
     }
@@ -104,6 +119,7 @@ fn decode_bounded_storage_slots(
         let (inner_rlp, next_outer) = outer.get_encoded_item_ref()?;
         let mut inner = Decoder::new(inner_rlp)?;
         let mut acct_slots = Vec::new();
+        let remaining_slot_cap = max_total_slots.saturating_sub(total_slots);
         while !inner.is_done() {
             if total_slots >= max_total_slots {
                 return Err(RLPDecodeError::Custom(format!(
@@ -111,12 +127,14 @@ fn decode_bounded_storage_slots(
                 )));
             }
             let (slot, next_inner) = inner.decode_field::<StorageSlot>("slot")?;
+            grow_bounded_vec(&mut acct_slots, remaining_slot_cap);
             acct_slots.push(slot);
             total_slots = total_slots.saturating_add(1);
             inner = next_inner;
         }
         inner.finish()?;
         acct_slots.shrink_to_fit();
+        grow_bounded_vec(&mut out, max_lists);
         out.push(acct_slots);
         outer = next_outer;
     }

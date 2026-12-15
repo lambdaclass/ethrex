@@ -1101,15 +1101,15 @@ pub(crate) const MAX_BULK_HEALED_CAP: usize = 1_000_000;
 const MIN_CURSOR_RAW_SCAN_CHUNK: usize = 16_384;
 
 /// Decoupled in-flight network worker cap + codec-enforced worst-case decoded response budget:
-/// `rlpx/snap/codec.rs` caps every decoded `StorageRanges` to `MAX_STORAGE_RANGES_DECOMPRESSED_LEN`
-/// (`2.5 MiB`) + exact-capacity `shrink_to_fit()` (`<= 5.0 MiB` decoded per message; `<= 10.0 MiB`
-/// for simultaneous primary + hedge). Charging exact worst-case `160 × 64 KiB = 10 MiB` per worker
-/// against `10,240 × 64 KiB = 640 MiB` supports `64` concurrent workers (`3M+ slots/s`) while
-/// making it mathematically impossible to exceed `640 MiB` even if every peer ignores
-/// `response_bytes` and sends maximum-density responses (P1-1).
+/// `rlpx/snap/codec.rs` caps every decoded `StorageRanges` to `65,536` slots with bounded
+/// `reserve_exact` + `2,048` outer lists + `1 MiB` proof (`<= 5.2 MiB < 6.0 MiB` peak decoded per
+/// message, even BEFORE `shrink_to_fit()`; `<= 12.0 MiB` for simultaneous primary + hedge).
+/// Charging exact worst-case `192 × 64 KiB = 12 MiB` per worker against `12,288 × 64 KiB =
+/// 768 MiB` supports `64` concurrent workers (`3M+ slots/s`) while making it mathematically
+/// impossible to exceed `768 MiB` even at peak transient capacity (P1-1).
 const MAX_INFLIGHT_STORAGE_WORKERS: usize = 64;
-const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 10_240; // 10,240 * 64 KiB = 640 MiB exact ceiling
-const STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 160; // 10 MiB exact primary + hedge ceiling
+const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 12_288; // 12,288 * 64 KiB = 768 MiB exact ceiling
+const STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 192; // 12 MiB exact primary + hedge ceiling
 
 /// Bounded cross-window cache of cryptographically verified small shared proxy storage tries.
 /// Pre-allocates a fixed `16_384`-entry table (~1.53 MiB buckets + control bytes) and caps
@@ -3389,7 +3389,7 @@ async fn request_flat_storage_worker(
 /// while spare peers saturate storage downloads once `>= 16` peers connect.
 #[inline]
 pub(crate) fn early_storage_inflight_cap(snap_peers: usize) -> usize {
-    // Cap early unhedged workers at 32 (`32 × 5 MiB <= 160 MiB` codec-enforced worst case, P1-1).
+    // Cap early unhedged workers at 32 (`32 × 6 MiB <= 192 MiB` codec-enforced peak, P1-1).
     const MAX_EARLY_INFLIGHT: usize = 32;
     if snap_peers == 0 {
         0
