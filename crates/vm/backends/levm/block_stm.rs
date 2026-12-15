@@ -220,6 +220,12 @@ impl ConflictCircuitBreaker {
         default_max
     }
 
+    /// Returns the total number of canonical `holds()` validations that passed (reused on Core 0).
+    #[inline]
+    pub(crate) fn holds_passed_count(&self) -> usize {
+        self.holds_passed.load(Ordering::Relaxed)
+    }
+
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn snapshot_counts(&self) -> (usize, usize, usize, usize, usize, usize) {

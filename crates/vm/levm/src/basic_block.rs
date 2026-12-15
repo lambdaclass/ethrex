@@ -521,6 +521,22 @@ pub fn get_or_compile(code: &Code) -> Option<BasicBlockHandle> {
     local
 }
 
+/// Returns whether `code_hash` currently has a compiled [`BasicBlockTable`] resident in the
+/// global cache (exposed for cross-feature soundness harnesses verifying BB-IR compilation ran).
+pub fn is_cached_compiled(code_hash: H256) -> bool {
+    if code_hash.is_zero() {
+        return false;
+    }
+    let (set_idx, _) = cache_indices(&code_hash);
+    #[expect(clippy::indexing_slicing, reason = "set_idx masked to 0..GLOBAL_SETS")]
+    let set = &GLOBAL_BB_CACHE[set_idx];
+    set.read()
+        .ok()
+        .and_then(|guard| guard.get(&code_hash))
+        .flatten()
+        .is_some()
+}
+
 /// Sentinel opcode written into a quickened copy of `dispatch_buf` at the start PC of each
 /// compiled basic block. Real bytecode occurrences of [`FUSED_BLOCK_SENTINEL`] at an instruction
 /// boundary are rewritten to [`QUICKENED_ESCAPE_SENTINEL`] so they always fall through to

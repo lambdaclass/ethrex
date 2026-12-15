@@ -9268,6 +9268,15 @@ impl WarmedTxs {
         self.circuit_breaker.is_tripped()
     }
 
+    /// Returns the number of speculatively warmed transactions whose captures passed canonical
+    /// `holds()` validation and were reused on Core 0 (exposed for testing and soundness
+    /// harnesses verifying speculative reuse actually occurred).
+    #[cfg(feature = "rayon")]
+    #[inline]
+    pub fn reused_holds_passed(&self) -> usize {
+        self.circuit_breaker.holds_passed_count()
+    }
+
     /// Canonical Core-0 rejection entry point: atomically retires any live producer generation
     /// and permanently closes `position` in `SpeculativeSlotIndex` when `holds()` returns `false`.
     #[cfg(feature = "rayon")]

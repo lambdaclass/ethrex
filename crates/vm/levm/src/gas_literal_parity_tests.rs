@@ -184,6 +184,7 @@ enum Path {
 }
 
 fn paths_for(fork: Fork) -> Vec<Path> {
+    #[allow(unused_mut)]
     let mut paths = vec![Path::Plain, Path::Fast];
     #[cfg(all(
         feature = "nightly-tco",
