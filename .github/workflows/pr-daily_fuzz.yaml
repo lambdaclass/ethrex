@@ -38,7 +38,7 @@ on:
       - "crates/networking/p2p/peer_handler.rs"
       - "crates/networking/p2p/peer_table.rs"
       - "crates/networking/p2p/sync.rs"
-      - "crates/networking/p2p/sync/**"
+      - "crates/networking/p2p/sync/full.rs"
       - "crates/networking/p2p/sync_manager.rs"
       - "crates/networking/p2p/rlpx/**"
       - "crates/networking/p2p/types.rs"

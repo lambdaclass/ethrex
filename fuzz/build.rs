@@ -169,22 +169,8 @@ fn check_every_method_literal_is_listed(source: &str, methods: &[String]) {
     const NAMESPACES: &[&str] = &[
         "eth", "engine", "debug", "admin", "net", "web3", "txpool", "mempool", "testing", "ethrex",
     ];
-    // The unit tests, whose requests name made-up methods, are the file's last item.
-    let code = match source.split_once("\n#[cfg(test)]\nmod tests {\n") {
-        Some((code, tests)) => {
-            assert!(
-                tests
-                    .split_once("\n}\n")
-                    .is_none_or(|(_, after)| after.trim().is_empty()),
-                "{ROUTER}: code follows the unit-test module; teach fuzz/build.rs where the \
-                 router's code ends"
-            );
-            code
-        }
-        None => source,
-    };
     let mut unlisted = Vec::new();
-    for literal in string_literals(code) {
+    for literal in string_literals(source) {
         let Some((namespace, name)) = literal.split_once('_') else {
             continue;
         };
@@ -207,80 +193,111 @@ fn check_every_method_literal_is_listed(source: &str, methods: &[String]) {
     );
 }
 
-/// The contents of the string literals in Rust `code`, skipping comments and character
-/// literals; escapes are kept as written. Raw strings are read as plain ones, which is
-/// enough for the router's code (it has none with a `"` inside).
+/// The contents of the string literals in Rust `code` outside `#[cfg(test)] mod` blocks
+/// (whose requests name made-up methods), skipping comments (nested ones too) and
+/// character literals. Raw strings are read to their closing `"#...`; escapes in plain
+/// strings are kept as written.
 fn string_literals(code: &str) -> Vec<String> {
+    let bytes = code.as_bytes();
     let mut literals = Vec::new();
-    let mut chars = code.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '/' if chars.peek() == Some(&'/') => {
-                for c in chars.by_ref() {
-                    if c == '\n' {
+    let mut depth = 0usize;
+    // The brace depth a `#[cfg(test)] mod` block was opened at, while inside one.
+    let mut test_module: Option<usize> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        if rest.starts_with(b"//") {
+            i += rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+        } else if rest.starts_with(b"/*") {
+            let mut nesting = 0usize;
+            while i < bytes.len() {
+                if bytes[i..].starts_with(b"/*") {
+                    nesting += 1;
+                    i += 2;
+                } else if bytes[i..].starts_with(b"*/") {
+                    nesting -= 1;
+                    i += 2;
+                    if nesting == 0 {
                         break;
                     }
+                } else {
+                    i += 1;
                 }
             }
-            // Block comments nest in Rust.
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut depth = 1;
-                let mut previous = ' ';
-                for c in chars.by_ref() {
-                    match (previous, c) {
-                        ('*', '/') => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                            previous = ' ';
-                            continue;
-                        }
-                        ('/', '*') => {
-                            depth += 1;
-                            previous = ' ';
-                            continue;
-                        }
-                        _ => {}
+        } else if rest.starts_with(b"#[cfg(test)]") && test_module.is_none() {
+            i += "#[cfg(test)]".len();
+            let item = code[i..].trim_start();
+            if item.starts_with("mod ")
+                && item
+                    .find('{')
+                    .is_some_and(|brace| item.find(';').is_none_or(|semicolon| brace < semicolon))
+            {
+                test_module = Some(depth);
+            }
+        } else if let Some(hashes) = raw_string_start(rest) {
+            // `r"`, `r#"`, `br#"`...: up to `"` followed by the same number of `#`.
+            let open = rest.iter().position(|&b| b == b'"').unwrap_or(0);
+            let close = format!("\"{}", "#".repeat(hashes));
+            let body = &rest[open + 1..];
+            let end = body
+                .windows(close.len())
+                .position(|window| window == close.as_bytes())
+                .unwrap_or(body.len());
+            if test_module.is_none() {
+                literals.push(String::from_utf8_lossy(&body[..end]).into_owned());
+            }
+            i += open + 1 + end + close.len();
+        } else {
+            match bytes[i] {
+                b'"' => {
+                    let start = i + 1;
+                    i = start;
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        i += if bytes[i] == b'\\' { 2 } else { 1 };
                     }
-                    previous = c;
-                }
-            }
-            // A character literal (`'"'`, `'\''`); a lifetime (`'a`) is left as is.
-            '\'' => {
-                let mut ahead = chars.clone();
-                let first = ahead.next();
-                let literal_end = match first {
-                    Some('\\') => {
-                        ahead.next();
-                        ahead.next() == Some('\'')
+                    if test_module.is_none() {
+                        let end = i.min(bytes.len());
+                        literals.push(String::from_utf8_lossy(&bytes[start..end]).into_owned());
                     }
-                    Some(_) => ahead.next() == Some('\''),
-                    None => false,
-                };
-                if literal_end {
-                    chars = ahead;
+                    i += 1;
                 }
-            }
-            '"' => {
-                let mut literal = String::new();
-                while let Some(c) = chars.next() {
-                    match c {
-                        '\\' => {
-                            literal.push(c);
-                            if let Some(escaped) = chars.next() {
-                                literal.push(escaped);
-                            }
-                        }
-                        '"' => break,
-                        _ => literal.push(c),
+                // A character literal (`'"'`, `'\''`); a lifetime (`'a`) is left as is.
+                b'\'' => {
+                    let len = if bytes.get(i + 1) == Some(&b'\\') {
+                        4
+                    } else {
+                        3
+                    };
+                    i += if bytes.get(i + len - 1) == Some(&b'\'') {
+                        len
+                    } else {
+                        1
+                    };
+                }
+                b'{' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if test_module == Some(depth) {
+                        test_module = None;
                     }
+                    i += 1;
                 }
-                literals.push(literal);
+                _ => i += 1,
             }
-            _ => {}
         }
     }
     literals
+}
+
+/// The number of `#` of a raw string literal starting at `rest`, if one does.
+fn raw_string_start(rest: &[u8]) -> Option<usize> {
+    let after = rest.strip_prefix(b"b").unwrap_or(rest).strip_prefix(b"r")?;
+    let hashes = after.iter().take_while(|&&b| b == b'#').count();
+    after
+        .get(hashes)
+        .is_some_and(|&b| b == b'"')
+        .then_some(hashes)
 }

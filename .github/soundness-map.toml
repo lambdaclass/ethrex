@@ -102,10 +102,14 @@ requires = ["inputs_reach_success_and_failure_of_every_precompile"]
 [harness.fuzz-decoders]
 # fuzz/: cargo-fuzz targets for RLP, RLPx frames and handshake, eth/snap/p2p message
 # dispatch, trie node decoding, GetBlockHeaders (#7740), discv4/discv5 packets, node
-# records, JSON-RPC requests and raw transactions. `covers` is
-# pr-daily_fuzz.yaml's path filter.
+# records, JSON-RPC requests and raw transactions. `covers` is the decoding code they
+# check, the part of pr-daily_fuzz.yaml's path filter a change to which should come with
+# a harness change (the RPC router, whose methods the seeds must reach, the request and
+# transaction decoders, and the handler the RPC planted patch mutates). The filter also
+# runs the fuzz CI, coverage tests included, on the rest of what the targets execute and
+# what the harnesses are built from (the RPC handlers, blockchain, sync and peer code,
+# fixtures, bootnodes), which needs no harness change of its own.
 covers = [
-    "crates/blockchain/**",
     "crates/common/rlp/**",
     "crates/common/trie/rlp.rs",
     "crates/common/trie/node.rs",
@@ -114,21 +118,15 @@ covers = [
     "crates/common/trie/node_hash.rs",
     "crates/common/serde_utils.rs",
     "crates/common/types/**",
-    "crates/networking/p2p/discovery/**",
+    "crates/networking/p2p/discovery/codec.rs",
     "crates/networking/p2p/discv4/**",
     "crates/networking/p2p/discv5/**",
     "crates/networking/p2p/peer_filter.rs",
-    "crates/networking/p2p/peer_handler.rs",
-    "crates/networking/p2p/peer_table.rs",
-    "crates/networking/p2p/sync.rs",
-    "crates/networking/p2p/sync/**",
-    "crates/networking/p2p/sync_manager.rs",
     "crates/networking/p2p/rlpx/**",
     "crates/networking/p2p/types.rs",
-    "crates/networking/rpc/**",
-    "cmd/ethrex/networks/mainnet/bootnodes.json",
-    "fixtures/genesis/l1.json",
-    "fixtures/keys/private_keys_l1.txt",
+    "crates/networking/rpc/rpc.rs",
+    "crates/networking/rpc/eth/account.rs",
+    "crates/networking/rpc/types/transaction.rs",
 ]
 harness = [
     "fuzz/**",
