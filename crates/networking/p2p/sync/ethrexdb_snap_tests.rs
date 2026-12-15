@@ -5547,3 +5547,870 @@ async fn rollback_pending_pivot_succeeds_with_pinned_reader_and_already_canonica
     assert!(!dir.path().join("ethrexdb.dat.prev").exists());
     drop(pinned_trie);
 }
+
+/// Exercises `#1c` pipelined `EarlyFlatStoragePipeline` streaming against a real loopback RLPx
+/// snap/1 server WITH a live mid-overlap pivot refresh (`Pivot 1 -> Pivot 2`):
+/// - Shared-root proxy contracts are deduplicated into a single wire request and fanned out.
+/// - A contract whose storage changes across the pivot refresh has its old slots cleanly replaced
+///   (no resurrection of deleted slots!) when re-verified under Pivot 2.
+/// - Stale-pivot queued work is discarded on `update_pivot`, `touched_accounts` tracks every
+///   written account, and final v6 bulk ingestion matches Pivot 2's exact `state_root`!
+#[tokio::test]
+async fn early_flat_storage_pipeline_streams_and_handles_mid_overlap_pivot_refresh() {
+    use crate::sync::flat_staging::{
+        SnapFlatStaging, VerifiedCodeSet, partition_accounts_by_shard,
+    };
+    use crate::sync::storage_ingest::EarlyFlatStoragePipeline;
+    use ethrex_common::types::{Code, GenesisAccount};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let genesis = load_l1_genesis_clean();
+
+    let proxy_code = Bytes::from_static(&[0x60, 0x01, 0x60, 0x00, 0x55, 0x00]);
+    let mut proxy_storage = BTreeMap::new();
+    for i in 1u64..=12 {
+        proxy_storage.insert(U256::from(i), U256::from(1_000 + i));
+    }
+
+    let mut changing_p1 = BTreeMap::new();
+    for i in 1u64..=10 {
+        changing_p1.insert(U256::from(i), U256::from(500 + i));
+    }
+
+    let proxy1 = Address::from_low_u64_be(0x1101);
+    let proxy2 = Address::from_low_u64_be(0x1102);
+    let changing = Address::from_low_u64_be(0x1103);
+
+    let mut p1_alloc = BTreeMap::new();
+    for addr in [proxy1, proxy2] {
+        p1_alloc.insert(
+            addr,
+            GenesisAccount {
+                balance: U256::from(100),
+                nonce: 1,
+                code: proxy_code.clone(),
+                storage: proxy_storage.clone(),
+            },
+        );
+    }
+    p1_alloc.insert(
+        changing,
+        GenesisAccount {
+            balance: U256::from(200),
+            nonce: 1,
+            code: proxy_code.clone(),
+            storage: changing_p1.clone(),
+        },
+    );
+
+    let mut provider = Store::new("", EngineType::InMemory).expect("provider");
+    provider
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("provider genesis");
+
+    let mut p1_block = genesis.get_block();
+    p1_block.header.parent_hash = p1_block.hash();
+    p1_block.header.number = 1;
+    p1_block.header.timestamp = current_unix_time();
+    p1_block.header.state_root = provider
+        .setup_genesis_state_trie(p1_alloc)
+        .await
+        .expect("p1 trie");
+    p1_block.header.hash = Default::default();
+    let p1_hash = p1_block.hash();
+    provider.add_block(p1_block.clone()).await.expect("add p1");
+    provider
+        .forkchoice_update(vec![(1, p1_hash)], 1, p1_hash, None, None)
+        .await
+        .expect("fcu p1");
+
+    // Apply Pivot 2 as a trie layer on top of Pivot 1 so BOTH Pivot 1 and Pivot 2 state roots
+    // remain simultaneously queryable on the loopback snap/1 server.
+    let mut p2_storage_diff: std::collections::HashMap<_, _, _> = Default::default();
+    p2_storage_diff.insert(H256::from_low_u64_be(1), U256::from(99_999));
+    for i in 6u64..=10 {
+        p2_storage_diff.insert(H256::from_low_u64_be(i), U256::zero());
+    }
+    let p2_update = ethrex_common::types::AccountUpdate {
+        address: changing,
+        removed: false,
+        info: None,
+        code: None,
+        added_storage: p2_storage_diff,
+        removed_storage: false,
+    };
+    let applied_p2 = provider
+        .apply_account_updates_batch(p1_hash, &[p2_update])
+        .expect("apply p2")
+        .expect("p2 updates");
+    let mut p2_block = genesis.get_block();
+    p2_block.header.parent_hash = p1_hash;
+    p2_block.header.number = 2;
+    p2_block.header.timestamp = current_unix_time();
+    p2_block.header.state_root = applied_p2.state_trie_hash;
+    p2_block.header.hash = Default::default();
+    let p2_hash = p2_block.hash();
+    provider
+        .store_block_updates(ethrex_storage::UpdateBatch {
+            account_updates: applied_p2.state_updates,
+            storage_updates: applied_p2.storage_updates,
+            wiped_storages: applied_p2.wiped_storages,
+            receipts: vec![(p2_hash, vec![])],
+            blocks: vec![p2_block.clone()],
+            code_updates: applied_p2.code_updates,
+            commit_depth: None,
+            wait_for_flush: false,
+        })
+        .expect("store p2 updates");
+    provider
+        .forkchoice_update(vec![(2, p2_hash)], 2, p2_hash, None, None)
+        .await
+        .expect("fcu p2");
+
+    let server = p2p_context(41, provider.clone());
+    server.blockchain.set_synced();
+    let server_node = server.local_node.clone();
+    let server_handle = tokio::spawn(serve_p2p_requests(server));
+
+    let client_dir = dir.path().join("ethrexdb_early_client");
+    let mut client_store = open_hybrid_store(&client_dir);
+    client_store
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("client genesis");
+    client_store
+        .add_account_code(Code::from_bytecode(
+            proxy_code.clone(),
+            &ethrex_crypto::NativeCrypto,
+        ))
+        .await
+        .expect("add code");
+
+    let client_ctx = p2p_context(42, client_store.clone());
+    client_ctx.blockchain.set_state_sync_needs_trie_nodes(true);
+    let initiator = RLPxInitiator::spawn(client_ctx.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    initiator.initiate(server_node).expect("dial");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while client_ctx.table.peer_count().await.expect("count") < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("peer connect");
+
+    let peers = PeerHandler::new(client_ctx.table.clone(), initiator);
+    let staging =
+        Arc::new(SnapFlatStaging::open_fresh(dir.path().join("early_stage")).expect("stage"));
+
+    let p1_hash_acct = |addr: Address| keccak(addr.as_bytes());
+    let st_p1 = |addr: Address| {
+        provider
+            .get_account_state_by_root_and_acc_hash(p1_block.header.state_root, p1_hash_acct(addr))
+            .unwrap()
+            .unwrap()
+    };
+    let st_p2 = |addr: Address| {
+        provider
+            .get_account_state_by_root_and_acc_hash(p2_block.header.state_root, p1_hash_acct(addr))
+            .unwrap()
+            .unwrap()
+    };
+
+    let early =
+        EarlyFlatStoragePipeline::spawn(peers.clone(), p1_block.header.clone(), staging.clone())
+            .await;
+
+    // Stream Pivot 1 contracts (including shared-root proxy1 & proxy2 + changing contract).
+    early.try_enqueue(vec![
+        (p1_hash_acct(proxy1), st_p1(proxy1).storage_root),
+        (p1_hash_acct(proxy2), st_p1(proxy2).storage_root),
+        (p1_hash_acct(changing), st_p1(changing).storage_root),
+    ]);
+    // Allow Pivot 1 batch to complete over loopback.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    // Live mid-overlap pivot refresh to Pivot 2!
+    // Exercise P1-2 & P2-1: immediately update pivot, enqueue a stale epoch-0 batch (which MUST
+    // be ignored), and enqueue the Pivot 2 changing contract under the new epoch.
+    early.update_pivot(p2_block.header.clone());
+    early.try_enqueue_for_epoch(
+        0,
+        vec![(p1_hash_acct(changing), st_p1(changing).storage_root)],
+    );
+    early.try_enqueue(vec![(p1_hash_acct(changing), st_p2(changing).storage_root)]);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let early_out = early.finish().await.expect("early finish");
+    server_handle.abort();
+
+    assert_eq!(
+        early_out.verified_roots.get(&p1_hash_acct(proxy1)),
+        Some(&st_p2(proxy1).storage_root),
+        "proxy1 must be verified during early overlap"
+    );
+    assert_eq!(
+        early_out.verified_roots.get(&p1_hash_acct(proxy2)),
+        Some(&st_p2(proxy2).storage_root),
+        "shared-root proxy2 must be fanned out and verified during early overlap"
+    );
+    assert_eq!(
+        early_out.verified_roots.get(&p1_hash_acct(changing)),
+        Some(&st_p2(changing).storage_root),
+        "changing contract must be updated to Pivot 2 root after mid-overlap pivot refresh"
+    );
+    assert!(early_out.touched_accounts.contains(&p1_hash_acct(proxy1)));
+    assert!(early_out.touched_accounts.contains(&p1_hash_acct(proxy2)));
+    assert!(early_out.touched_accounts.contains(&p1_hash_acct(changing)));
+
+    // Write Pivot 2 accounts to flat staging and ingest directly into EthrexDB v6:
+    // MUST reproduce EXACT Pivot 2 `state_root` (proving zero stale Pivot 1 slot resurrection!).
+    let p2_accts = vec![
+        (p1_hash_acct(proxy1), st_p2(proxy1)),
+        (p1_hash_acct(proxy2), st_p2(proxy2)),
+        (p1_hash_acct(changing), st_p2(changing)),
+    ];
+    for (shard, entries) in partition_accounts_by_shard(p2_accts)
+        .into_iter()
+        .enumerate()
+    {
+        staging
+            .write_account_batch(shard, entries)
+            .expect("write accts");
+    }
+
+    let verified_codes = Arc::new(VerifiedCodeSet::new());
+    let computed = staging
+        .ingest_into_ethrexdb_v6_with_verified_codes(
+            &client_store,
+            2,
+            p2_hash,
+            p2_block.header.state_root,
+            Some(verified_codes),
+        )
+        .expect("v6 ingest");
+    assert_eq!(computed, p2_block.header.state_root);
+    assert_eq!(
+        client_store.verify_inline_merkle_v2().expect("verify v2"),
+        Some(p2_block.header.state_root)
+    );
+}
+
+/// Benchmarks direct flat-staging (v3 compact segments + fast `StagingSlotOpener` + zero-jumpdest
+/// `has_account_code` + `io_uring` post-verify) into EthrexDB Format v6 across all 16 shards,
+/// verifying:
+/// 1. Exact state-root reconstruction & `verify_inline_merkle_v2` integrity across EOAs, small
+///    contracts, and multi-run `>4,096`-slot mega-contracts (exercising Pass 1 / 2a / 2b!).
+/// 2. Release-mode bytecode completeness (both success when all bytecodes exist AND fail-closed
+///    rejection when a single contract bytecode is missing).
+#[tokio::test]
+async fn ethrexdb_v6_direct_flat_bulk_build_throughput_and_integrity_bench() {
+    use crate::sync::flat_staging::{
+        SnapFlatStaging, VerifiedCodeSet, partition_accounts_by_shard, shard_for_account,
+    };
+    use ethrex_common::constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH};
+    use ethrex_common::types::{AccountState, Code};
+    use ethrex_rlp::encode::RLPEncode;
+    use ethrex_trie::Trie;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let genesis = load_l1_genesis_clean();
+    let mut store = open_hybrid_store(&dir.path().join("ethrexdb_bench"));
+    store
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("init genesis");
+
+    // Seed 64 distinct bytecodes in store (verifying zero-jumpdest `has_account_code` fast path).
+    let mut code_hashes = Vec::with_capacity(64);
+    for i in 0u64..64 {
+        let mut raw = vec![0x60u8; 256];
+        raw[..8].copy_from_slice(&i.to_be_bytes());
+        let code = Code::from_bytecode(Bytes::from(raw), &ethrex_crypto::NativeCrypto);
+        let h = code.hash;
+        store.add_account_code(code).await.expect("add code");
+        assert!(store.has_account_code(h).expect("has_account_code"));
+        code_hashes.push(h);
+    }
+
+    let staging = SnapFlatStaging::open_fresh(dir.path().join("stage_bench")).expect("stage");
+
+    // Populate across all 16 shards:
+    // - 16,000 EOAs (1,000 per shard) -> tests O(1) `min_next_account` EOA skip!
+    // - 320 medium contracts (20/shard × 100 slots = 32,000 slots)
+    // - 16 large contracts (1/shard × 6,000 slots across 2 runs = 96,000 slots, >4,096 threshold
+    //   forcing 3-pass Pass 1 -> Pass 2a -> Pass 2b rewinds on every shard!)
+    let mut accounts_all: Vec<(H256, AccountState)> = Vec::with_capacity(16_336);
+    let mut run1_by_shard: Vec<Vec<(H256, H256, U256)>> = vec![Vec::new(); 16];
+    let mut run2_by_shard: Vec<Vec<(H256, H256, U256)>> = vec![Vec::new(); 16];
+
+    for shard in 0u8..16 {
+        // 1,000 EOAs per shard
+        for i in 0u64..1_000 {
+            let mut h = keccak((u64::from(shard) << 40 | i).to_be_bytes());
+            h.0[0] = (shard << 4) | (h.0[0] & 0x0f);
+            accounts_all.push((
+                h,
+                AccountState {
+                    nonce: i,
+                    balance: U256::from(i + 1),
+                    storage_root: *EMPTY_TRIE_HASH,
+                    code_hash: *EMPTY_KECCAK_HASH,
+                },
+            ));
+        }
+
+        // 20 medium contracts per shard (100 slots each)
+        for c in 0u64..20 {
+            let mut h = keccak((0xAAu64 << 48 | (u64::from(shard) << 32) | c).to_be_bytes());
+            h.0[0] = (shard << 4) | (h.0[0] & 0x0f);
+            let mut trie = Trie::empty_in_memory();
+            for s in 0u64..100 {
+                let slot_h = keccak((c * 1_000 + s).to_be_bytes());
+                let val = U256::from(s + 1);
+                trie.insert(slot_h.0.to_vec(), val.encode_to_vec()).unwrap();
+                run1_by_shard[shard as usize].push((h, slot_h, val));
+            }
+            let sroot = trie.hash_no_commit(&ethrex_crypto::NativeCrypto);
+            accounts_all.push((
+                h,
+                AccountState {
+                    nonce: 1,
+                    balance: U256::from(1_000),
+                    storage_root: sroot,
+                    code_hash: code_hashes[(c as usize) % code_hashes.len()],
+                },
+            ));
+        }
+
+        // 1 large >4,096-slot contract per shard split across 2 runs (6,000 slots total)
+        let mut big_h = keccak((0xBBu64 << 48 | u64::from(shard)).to_be_bytes());
+        big_h.0[0] = (shard << 4) | (big_h.0[0] & 0x0f);
+        let mut trie = Trie::empty_in_memory();
+        for s in 0u64..6_000 {
+            let slot_h = keccak((0xCCu64 << 48 | (u64::from(shard) << 32) | s).to_be_bytes());
+            let val = U256::from(s + 10);
+            trie.insert(slot_h.0.to_vec(), val.encode_to_vec()).unwrap();
+            if s % 2 == 0 {
+                run1_by_shard[shard as usize].push((big_h, slot_h, val));
+            } else {
+                run2_by_shard[shard as usize].push((big_h, slot_h, val));
+            }
+        }
+        let sroot = trie.hash_no_commit(&ethrex_crypto::NativeCrypto);
+        accounts_all.push((
+            big_h,
+            AccountState {
+                nonce: 2,
+                balance: U256::from(9_999),
+                storage_root: sroot,
+                code_hash: code_hashes[shard as usize],
+            },
+        ));
+    }
+
+    let write_t0 = std::time::Instant::now();
+    for (shard, entries) in partition_accounts_by_shard(accounts_all.clone())
+        .into_iter()
+        .enumerate()
+    {
+        staging
+            .write_account_batch(shard, entries)
+            .expect("write accts");
+    }
+    for shard in 0..16 {
+        staging
+            .write_storage_batch(shard, std::mem::take(&mut run1_by_shard[shard]))
+            .expect("write run 1");
+        staging
+            .write_storage_batch(shard, std::mem::take(&mut run2_by_shard[shard]))
+            .expect("write run 2");
+    }
+    let stage_write_ms = write_t0.elapsed().as_secs_f64() * 1000.0;
+    let staging_bytes = staging.disk_usage_bytes();
+
+    // Compute exact expected state root from flat staging.
+    let (expected_root, _) = staging
+        .build_account_hash_index(crate::sync::flat_staging::ACCOUNT_HASH_CACHE_DEPTH)
+        .expect("compute expected root");
+
+    // Pre-populate verified code set using full cryptographic + JUMPDEST integrity verification
+    // (matching production `reconcile_required_flat_bytecodes`).
+    let verified_codes = Arc::new(VerifiedCodeSet::new());
+    for &ch in &code_hashes {
+        assert!(
+            store
+                .verify_account_code_integrity(ch)
+                .expect("verify code")
+        );
+        verified_codes.insert(ch);
+    }
+
+    let ingest_t0 = std::time::Instant::now();
+    let computed = staging
+        .ingest_into_ethrexdb_v6_with_verified_codes(
+            &store,
+            10,
+            keccak(b"bench-block-10"),
+            expected_root,
+            Some(verified_codes),
+        )
+        .expect("v6 sharded parallel ingest");
+    let ingest_secs = ingest_t0.elapsed().as_secs_f64().max(1e-6);
+    assert_eq!(computed, expected_root);
+    assert_eq!(
+        store.verify_inline_merkle_v2().expect("verify v2"),
+        Some(expected_root)
+    );
+
+    let total_entries = accounts_all.len() as f64 + 128_000.0;
+    let staging_mb = staging_bytes as f64 / (1024.0 * 1024.0);
+    let entries_per_sec = total_entries / ingest_secs;
+    let read_mb_per_sec = staging_mb / ingest_secs;
+    println!(
+        "BENCH_V6_DIRECT_FLAT: entries={} staging_mb={:.2} stage_write_ms={:.1} ingest_ms={:.1} entries_per_sec={:.0} staging_read_mb_per_sec={:.1}",
+        total_entries as u64,
+        staging_mb,
+        stage_write_ms,
+        ingest_secs * 1000.0,
+        entries_per_sec,
+        read_mb_per_sec
+    );
+
+    // Soundness check: missing bytecode MUST fail closed before pivot activation!
+    let missing_acct = keccak(b"missing-code-contract");
+    staging
+        .write_account_batch(
+            shard_for_account(missing_acct),
+            vec![(
+                missing_acct,
+                AccountState {
+                    nonce: 1,
+                    balance: U256::one(),
+                    storage_root: *EMPTY_TRIE_HASH,
+                    code_hash: keccak(b"nonexistent-bytecode"),
+                },
+            )],
+        )
+        .expect("write missing-code acct");
+    let (bad_root, _) = staging
+        .build_account_hash_index(crate::sync::flat_staging::ACCOUNT_HASH_CACHE_DEPTH)
+        .expect("bad root");
+    let err = staging
+        .ingest_into_ethrexdb_v6(&store, 11, keccak(b"bench-block-11"), bad_root)
+        .expect_err("missing bytecode must fail closed");
+    assert!(
+        err.to_string().contains("missing or corrupt bytecode"),
+        "expected missing/corrupt bytecode error, got: {err}"
+    );
+
+    // P1-1 cryptographic + JUMPDEST integrity checks (end-to-end through v6 bulk ingest +
+    // bitmap-backed RocksDB store independent of `ETHREXDB_CODE_SLAB`):
+    // 1. A persisted entry in `ACCOUNT_CODES` whose bytes hash to a different code_hash MUST fail
+    //    either at write time (when `ETHREXDB_CODE_SLAB` enforces hash-keyed writes) OR during
+    //    `verify_account_code_integrity` AND `ingest_into_ethrexdb_v6_with_verified_codes`.
+    let bitmap_store = Store::new_with_config(
+        dir.path().join("bitmap_code_store"),
+        EngineType::RocksDB,
+        StoreConfig {
+            rocksdb_block_cache_size: 16 * 1024 * 1024,
+            ..Default::default()
+        },
+    )
+    .expect("open bitmap store");
+    let wrong_hash = keccak(b"expected-hash-mismatch");
+    let wrong_code = Code::from_bytecode(
+        Bytes::from_static(&[0x60, 0x00, 0x00]),
+        &ethrex_crypto::NativeCrypto,
+    );
+    bitmap_store
+        .write_account_code_batch(vec![(wrong_hash, wrong_code.clone())])
+        .await
+        .expect("write mismatched code to bitmap store");
+    assert!(
+        !bitmap_store
+            .verify_account_code_integrity(wrong_hash)
+            .expect("verify bitmap integrity"),
+        "mismatched bytecode hash in ACCOUNT_CODES must fail verify_account_code_integrity"
+    );
+
+    // On hybrid store: if CodeSlab is off, write succeeds and BOTH integrity check & v6 bulk
+    // ingest must reject it; if CodeSlab is on, CodeSlab MUST fail specifically with a hash
+    // mismatch error at write time (never silently swallowing unrelated write failures).
+    let hybrid_uses_bitmap_codes = match store
+        .write_account_code_batch(vec![(wrong_hash, wrong_code)])
+        .await
+    {
+        Ok(()) => true,
+        Err(err) => {
+            let msg = err.to_string().to_lowercase();
+            assert!(
+                msg.contains("hash") || msg.contains("mismatch"),
+                "expected CodeSlab hash-mismatch error, got unexpected error: {err}"
+            );
+            false
+        }
+    };
+    if hybrid_uses_bitmap_codes {
+        assert!(
+            !store
+                .verify_account_code_integrity(wrong_hash)
+                .expect("verify hybrid integrity"),
+            "mismatched bytecode hash in hybrid ACCOUNT_CODES must fail verify_account_code_integrity"
+        );
+        let bad_hash_acct = keccak(b"mismatched-hash-contract");
+        let bad_hash_stage =
+            SnapFlatStaging::open_fresh(dir.path().join("bad_hash_stage")).expect("open bad stage");
+        bad_hash_stage
+            .write_account_batch(
+                shard_for_account(bad_hash_acct),
+                vec![(
+                    bad_hash_acct,
+                    AccountState {
+                        nonce: 1,
+                        balance: U256::one(),
+                        storage_root: *EMPTY_TRIE_HASH,
+                        code_hash: wrong_hash,
+                    },
+                )],
+            )
+            .expect("write bad-hash acct");
+        let (bad_hash_root, _) = bad_hash_stage
+            .build_account_hash_index(crate::sync::flat_staging::ACCOUNT_HASH_CACHE_DEPTH)
+            .expect("bad hash root");
+        let err = bad_hash_stage
+            .ingest_into_ethrexdb_v6_with_verified_codes(
+                &store,
+                12,
+                keccak(b"bench-block-12"),
+                bad_hash_root,
+                Some(Arc::new(VerifiedCodeSet::new())),
+            )
+            .expect_err("mismatched bytecode hash must fail closed during v6 ingest");
+        assert!(
+            err.to_string().contains("missing or corrupt bytecode"),
+            "expected missing/corrupt bytecode error, got: {err}"
+        );
+    }
+
+    // 2. A persisted entry with a VALID keccak256(bytecode) == code_hash but a CORRUPT JUMPDEST
+    //    bitmap MUST ALSO fail `verify_account_code_integrity` AND fail closed during v6 ingest!
+    //    Test BOTH write-side cache invalidation (code + metadata) AND verification-side eviction
+    //    independently on the bitmap-backed RocksDB store!
+    let valid_bytes = [0x5b, 0x60, 0x5b, 0x00]; // JUMPDEST at 0, PUSH1 0x5b (not a jumpdest at 2), STOP
+    let valid_hash = keccak(valid_bytes);
+    let corrupt_jumpdests: Arc<[u8]> = Arc::from([0xffu8]); // flips PUSH1 immediate bit into fake JUMPDEST
+    let corrupt_jd_code = Code::from_parts_unchecked(valid_hash, &valid_bytes, corrupt_jumpdests);
+    let repaired_code = Code::from_bytecode(
+        Bytes::copy_from_slice(&valid_bytes),
+        &ethrex_crypto::NativeCrypto,
+    );
+
+    // 2a. Write-side invalidation test (code + metadata caches) WITHOUT calling verify first:
+    let wrong_len_bytes = [0x00u8; 7];
+    let wrong_len_code =
+        Code::from_bytecode_unchecked(Bytes::copy_from_slice(&wrong_len_bytes), valid_hash);
+    bitmap_store
+        .write_account_code_batch(vec![(valid_hash, wrong_len_code)])
+        .await
+        .expect("write wrong-len corrupt code");
+    // Prime BOTH account_code_cache and code_metadata_cache with the corrupt entry (len=7).
+    assert_eq!(
+        bitmap_store
+            .get_account_code(valid_hash)
+            .expect("prime code cache")
+            .expect("code exists")
+            .len(),
+        7
+    );
+    assert_eq!(
+        bitmap_store
+            .get_code_metadata(valid_hash)
+            .expect("prime metadata cache")
+            .expect("meta exists")
+            .length,
+        7
+    );
+    // Repair directly via `write_account_code_batch` (no prior verify call!) — MUST evict both caches!
+    bitmap_store
+        .write_account_code_batch(vec![(valid_hash, repaired_code.clone())])
+        .await
+        .expect("repair code directly");
+    assert_eq!(
+        bitmap_store
+            .get_account_code(valid_hash)
+            .expect("read repaired code")
+            .expect("repaired code exists")
+            .len(),
+        valid_bytes.len(),
+        "write_account_code_batch must invalidate stale account_code_cache"
+    );
+    assert_eq!(
+        bitmap_store
+            .get_code_metadata(valid_hash)
+            .expect("read repaired metadata")
+            .expect("repaired metadata exists")
+            .length,
+        valid_bytes.len() as u64,
+        "write_account_code_batch must invalidate stale code_metadata_cache"
+    );
+
+    // 2b. Verification-side eviction test on corrupt JUMPDEST bitmap:
+    bitmap_store
+        .write_account_code_batch(vec![(valid_hash, corrupt_jd_code.clone())])
+        .await
+        .expect("write corrupt-jumpdest code to bitmap store");
+    let cached_before = bitmap_store
+        .get_account_code(valid_hash)
+        .expect("prime corrupt jumpdest cache")
+        .expect("code exists");
+    assert!(
+        cached_before.is_valid_jumpdest(2),
+        "expected primed cache to initially reflect corrupt jumpdest"
+    );
+    assert!(
+        !bitmap_store
+            .verify_account_code_integrity(valid_hash)
+            .expect("verify bitmap jumpdest integrity"),
+        "corrupt JUMPDEST bitmap with valid code_hash must fail verify_account_code_integrity"
+    );
+    assert!(
+        bitmap_store.peek_account_code(valid_hash).is_none(),
+        "failed verify_account_code_integrity must evict corrupt entry from account_code_cache"
+    );
+
+    if hybrid_uses_bitmap_codes {
+        store
+            .write_account_code_batch(vec![(valid_hash, corrupt_jd_code)])
+            .await
+            .expect("write corrupt-jumpdest code");
+        assert!(
+            !store
+                .verify_account_code_integrity(valid_hash)
+                .expect("verify jumpdest integrity"),
+            "corrupt JUMPDEST bitmap with valid code_hash must fail verify_account_code_integrity"
+        );
+        let bad_jd_acct = keccak(b"corrupt-jumpdest-contract");
+        let bad_jd_stage = SnapFlatStaging::open_fresh(dir.path().join("bad_jd_stage"))
+            .expect("open bad jd stage");
+        bad_jd_stage
+            .write_account_batch(
+                shard_for_account(bad_jd_acct),
+                vec![(
+                    bad_jd_acct,
+                    AccountState {
+                        nonce: 1,
+                        balance: U256::one(),
+                        storage_root: *EMPTY_TRIE_HASH,
+                        code_hash: valid_hash,
+                    },
+                )],
+            )
+            .expect("write bad-jd acct");
+        let (bad_jd_root, _) = bad_jd_stage
+            .build_account_hash_index(crate::sync::flat_staging::ACCOUNT_HASH_CACHE_DEPTH)
+            .expect("bad jd root");
+        let err = bad_jd_stage
+            .ingest_into_ethrexdb_v6_with_verified_codes(
+                &store,
+                13,
+                keccak(b"bench-block-13"),
+                bad_jd_root,
+                Some(Arc::new(VerifiedCodeSet::new())),
+            )
+            .expect_err("corrupt JUMPDEST bitmap must fail closed during v6 ingest");
+        assert!(
+            err.to_string().contains("missing or corrupt bytecode"),
+            "expected missing/corrupt bytecode error for corrupt jumpdest, got: {err}"
+        );
+    }
+}
+
+/// Realistic Mainnet-mix 16-shard staging + Format v6 bulk-build throughput benchmark (~1.47M
+/// entries across 160k EOAs, 32k contracts sharing 20k distinct 4 KiB bytecodes, and 16 multi-run
+/// 40k-slot contracts across 16 runs/shard). Run with `--release -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "release throughput micro-benchmark"]
+async fn bench_v6_direct_flat_16shard_realistic_mainnet_mix() {
+    use crate::sync::flat_staging::{
+        SnapFlatStaging, VerifiedCodeSet, partition_accounts_by_shard,
+    };
+    use ethrex_common::constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH};
+    use ethrex_common::types::{AccountState, Code};
+    use ethrex_rlp::encode::RLPEncode;
+    use ethrex_trie::Trie;
+    use rayon::prelude::*;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let genesis = load_l1_genesis_clean();
+    let mut store = open_hybrid_store(&dir.path().join("ethrexdb_ab_bench"));
+    store
+        .add_initial_state(genesis)
+        .await
+        .expect("init genesis");
+
+    // Seed 20,000 distinct 4 KiB EVM bytecodes (exceeds the legacy 16,384 per-worker cap so
+    // `has_account_code` rocksdb existence checks + `VerifiedCodeSet` are genuinely exercised!).
+    const NUM_CODES: usize = 20_000;
+    let mut code_hashes = Vec::with_capacity(NUM_CODES);
+    let mut code_batch = Vec::with_capacity(512);
+    for i in 0..NUM_CODES {
+        let mut raw = vec![0x5bu8; 4096]; // JUMPDEST-heavy bytecode exercises jumpdest cost if decoded
+        raw[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        let code = Code::from_bytecode(Bytes::from(raw), &ethrex_crypto::NativeCrypto);
+        code_hashes.push(code.hash);
+        code_batch.push((code.hash, code));
+        if code_batch.len() >= 512 {
+            store
+                .write_account_code_batch(std::mem::take(&mut code_batch))
+                .await
+                .expect("add code batch");
+        }
+    }
+    if !code_batch.is_empty() {
+        store
+            .write_account_code_batch(code_batch)
+            .await
+            .expect("add code batch");
+    }
+
+    let staging =
+        SnapFlatStaging::open_fresh(dir.path().join("stage_ab_bench")).expect("open stage");
+
+    // Build shard data in parallel:
+    // - 10,000 EOAs / shard (160,000 total)
+    // - 2,000 medium contracts / shard (32,000 total, 20 slots each = 640,000 slots)
+    // - 1 large 40,000-slot contract / shard split across 16 runs (640,000 slots, >4,096 threshold)
+    type ShardBenchData = (Vec<(H256, AccountState)>, Vec<Vec<(H256, H256, U256)>>);
+    let code_hashes_ref = &code_hashes;
+    let shard_data: Vec<ShardBenchData> = (0u8..16)
+        .into_par_iter()
+        .map(|shard| {
+            let mut accts = Vec::with_capacity(35_001);
+            let mut runs: Vec<Vec<(H256, H256, U256)>> = vec![Vec::new(); 24];
+
+            for i in 0u64..10_000 {
+                let mut h = keccak((0x01u64 << 56 | (u64::from(shard) << 40) | i).to_be_bytes());
+                h.0[0] = (shard << 4) | (h.0[0] & 0x0f);
+                accts.push((
+                    h,
+                    AccountState {
+                        nonce: i,
+                        balance: U256::from(i + 1),
+                        storage_root: *EMPTY_TRIE_HASH,
+                        code_hash: *EMPTY_KECCAK_HASH,
+                    },
+                ));
+            }
+
+            for c in 0u64..25_000 {
+                let mut h = keccak((0x02u64 << 56 | (u64::from(shard) << 40) | c).to_be_bytes());
+                h.0[0] = (shard << 4) | (h.0[0] & 0x0f);
+                let mut trie = Trie::empty_in_memory();
+                let run_idx = (c as usize) % 24;
+                for s in 0u64..2 {
+                    let slot_h = keccak((c * 64 + s).to_be_bytes());
+                    let val = U256::from(s + 1);
+                    trie.insert(slot_h.0.to_vec(), val.encode_to_vec()).unwrap();
+                    runs[run_idx].push((h, slot_h, val));
+                }
+                let sroot = trie.hash_no_commit(&ethrex_crypto::NativeCrypto);
+                let ch = code_hashes_ref[((shard as usize) * 2_000 + c as usize) % NUM_CODES];
+                accts.push((
+                    h,
+                    AccountState {
+                        nonce: 1,
+                        balance: U256::from(1000),
+                        storage_root: sroot,
+                        code_hash: ch,
+                    },
+                ));
+            }
+
+            let mut big_h = keccak((0x03u64 << 56 | u64::from(shard)).to_be_bytes());
+            big_h.0[0] = (shard << 4) | (big_h.0[0] & 0x0f);
+            let mut trie = Trie::empty_in_memory();
+            for s in 0u64..40_000 {
+                let slot_h = keccak((0x04u64 << 56 | (u64::from(shard) << 40) | s).to_be_bytes());
+                let val = U256::from(s + 100);
+                trie.insert(slot_h.0.to_vec(), val.encode_to_vec()).unwrap();
+                runs[(s as usize) % 24].push((big_h, slot_h, val));
+            }
+            let sroot = trie.hash_no_commit(&ethrex_crypto::NativeCrypto);
+            accts.push((
+                big_h,
+                AccountState {
+                    nonce: 5,
+                    balance: U256::from(99_999),
+                    storage_root: sroot,
+                    code_hash: code_hashes_ref[shard as usize],
+                },
+            ));
+            (accts, runs)
+        })
+        .collect();
+
+    let write_t0 = std::time::Instant::now();
+    let total_accounts: usize = shard_data.iter().map(|(a, _)| a.len()).sum();
+    let all_accts: Vec<(H256, AccountState)> = shard_data
+        .iter()
+        .flat_map(|(a, _)| a.iter().copied())
+        .collect();
+    for (shard, entries) in partition_accounts_by_shard(all_accts)
+        .into_iter()
+        .enumerate()
+    {
+        staging
+            .write_account_batch(shard, entries)
+            .expect("write accts");
+    }
+    shard_data
+        .into_par_iter()
+        .enumerate()
+        .for_each(|(shard, (_, runs))| {
+            for run in runs {
+                staging.write_storage_batch(shard, run).expect("write run");
+            }
+        });
+    let stage_write_secs = write_t0.elapsed().as_secs_f64();
+    let staging_bytes = staging.disk_usage_bytes();
+
+    let (expected_root, _) = staging
+        .build_account_hash_index(crate::sync::flat_staging::ACCOUNT_HASH_CACHE_DEPTH)
+        .expect("expected root");
+
+    // Time cold `has_account_code` verification + full 16-shard parallel v6 bulk build + verify.
+    let ingest_t0 = std::time::Instant::now();
+    let verified = Arc::new(VerifiedCodeSet::new());
+    let computed = staging
+        .ingest_into_ethrexdb_v6_with_verified_codes(
+            &store,
+            100,
+            keccak(b"ab-bench-100"),
+            expected_root,
+            Some(verified),
+        )
+        .expect("v6 bulk build");
+    let ingest_secs = ingest_t0.elapsed().as_secs_f64();
+    assert_eq!(computed, expected_root);
+
+    let total_entries = total_accounts as f64 + (16.0 * (25_000.0 * 2.0 + 40_000.0));
+    let staging_mib = staging_bytes as f64 / (1024.0 * 1024.0);
+    let db_bytes = std::fs::metadata(dir.path().join("ethrexdb_ab_bench/ethrexdb.dat"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let db_mib = db_bytes as f64 / (1024.0 * 1024.0);
+    println!(
+        "AB_BENCH_AFTER: entries={} staging_mib={:.2} db_mib={:.2} stage_write_s={:.3} stage_write_mib_s={:.1} ingest_s={:.3} entries_per_s={:.0} ingest_read_mib_s={:.1} ingest_out_mib_s={:.1}",
+        total_entries as u64,
+        staging_mib,
+        db_mib,
+        stage_write_secs,
+        staging_mib / stage_write_secs.max(1e-6),
+        ingest_secs,
+        total_entries / ingest_secs.max(1e-6),
+        staging_mib / ingest_secs.max(1e-6),
+        db_mib / ingest_secs.max(1e-6),
+    );
+}

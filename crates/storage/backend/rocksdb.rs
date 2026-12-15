@@ -3675,6 +3675,12 @@ impl StorageBackend for RocksDBBackend {
         true
     }
 
+    #[inline]
+    fn contains_raw_code_typed(&self, code_hash: &[u8; 32]) -> Option<bool> {
+        self.get_pinned_with(ACCOUNT_CODES, code_hash, &mut |_| ())
+            .ok()
+    }
+
     fn db_stats(&self) -> Option<crate::api::RocksDbStats> {
         use crate::api::{CfStats, RocksDbStats, tables::TABLES};
 

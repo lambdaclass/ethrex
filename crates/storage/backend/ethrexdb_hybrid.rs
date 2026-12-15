@@ -1311,6 +1311,17 @@ fn fsync_file_and_parent(file_path: &Path, parent_dir: &Path) -> Result<(), Stor
     Ok(())
 }
 
+/// Safely compute the `io_uring` worker pool size for bulk load & post-verify (`4..=16`) without
+/// ever panicking when `ETHREXDB_WORKERS` is configured outside `4..=16` (e.g., `0`, `1`, or `32`).
+#[inline]
+fn compute_bulk_io_workers(configured_workers: usize) -> usize {
+    let min_workers = configured_workers.clamp(4, 16);
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(min_workers)
+        .clamp(min_workers, 16)
+}
+
 fn open_existing_database_with_mode(
     state_path: &Path,
     cfg: Config,
@@ -2259,6 +2270,8 @@ impl EthrexDbHybridBackend {
         ));
         let staging_guard = StagingFileGuard::new(staging_path.clone());
 
+        let bulk_io_workers = compute_bulk_io_workers(self.workers);
+
         let staging_store: Arc<dyn PageStore> = {
             #[cfg(target_os = "linux")]
             {
@@ -2272,7 +2285,7 @@ impl EthrexDbHybridBackend {
                         IoUringDirectStore::create_new_buffered(
                             &staging_path,
                             self.queue_depth,
-                            self.workers,
+                            bulk_io_workers,
                         )
                         .map_err(|e| StoreError::Custom(format!("staging uring create: {e}")))?,
                     )
@@ -2280,6 +2293,7 @@ impl EthrexDbHybridBackend {
             }
             #[cfg(not(target_os = "linux"))]
             {
+                let _ = bulk_io_workers;
                 Arc::new(
                     PosixFileStore::create_new(&staging_path)
                         .map_err(|e| StoreError::Custom(format!("staging create: {e}")))?,
@@ -2319,11 +2333,35 @@ impl EthrexDbHybridBackend {
             state_root: computed_root,
         };
 
+        let verify_t0 = std::time::Instant::now();
         if verify_merkle_after_load {
-            let verify_store = Arc::new(
-                PosixFileStore::open(&staging_path)
-                    .map_err(|e| StoreError::Custom(format!("reopen staging for verify: {e}")))?,
-            );
+            let verify_store: Arc<dyn PageStore> = {
+                #[cfg(target_os = "linux")]
+                {
+                    if matches!(self.io_mode, EthrexDbIoMode::Posix) {
+                        Arc::new(PosixFileStore::open(&staging_path).map_err(|e| {
+                            StoreError::Custom(format!("reopen staging for verify: {e}"))
+                        })?)
+                    } else {
+                        Arc::new(
+                            IoUringDirectStore::open_buffered(
+                                &staging_path,
+                                self.queue_depth,
+                                bulk_io_workers,
+                            )
+                            .map_err(|e| {
+                                StoreError::Custom(format!("reopen staging uring for verify: {e}"))
+                            })?,
+                        )
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Arc::new(PosixFileStore::open(&staging_path).map_err(|e| {
+                        StoreError::Custom(format!("reopen staging for verify: {e}"))
+                    })?)
+                }
+            };
             let verify_db = Database::open(verify_store, staging_cfg).map_err(map_db_err)?;
             if verify_db.head_block() != expected_head {
                 let actual = verify_db.head_block();
@@ -2341,11 +2379,14 @@ impl EthrexDbHybridBackend {
                 )));
             }
         }
+        let verify_ms = verify_t0.elapsed().as_secs_f64() * 1000.0;
 
         // Flush staging file data before opening in runtime mode.
+        let fsync_t0 = std::time::Instant::now();
         std::fs::File::open(&staging_path)
             .and_then(|f| f.sync_all())
             .map_err(|e| StoreError::Custom(format!("fsync staging file: {e}")))?;
+        let fsync_ms = fsync_t0.elapsed().as_secs_f64() * 1000.0;
 
         // Open and validate the staged database in its intended runtime configuration BEFORE
         // touching the live destination file so runtime open failures can NEVER split disk
@@ -2399,6 +2440,8 @@ impl EthrexDbHybridBackend {
             block_hash,
             computed_h256,
             stats,
+            verify_ms,
+            fsync_ms,
             verify_merkle_after_load,
         })
     }
@@ -2763,6 +2806,8 @@ impl EthrexDbHybridBackend {
             total_pages = staged.stats.total_pages,
             physical_mb = staged.stats.physical_bytes / (1024 * 1024),
             elapsed_ms = staged.stats.elapsed_ms,
+            verify_ms = staged.verify_ms,
+            fsync_ms = staged.fsync_ms,
             verified = staged.verify_merkle_after_load,
             "Atomically activated bulk-loaded ethrexdb Format v6 state"
         );
@@ -2789,6 +2834,8 @@ struct StagedEthrexDbPivot {
     block_hash: ethrex_common::H256,
     computed_h256: ethrex_common::H256,
     stats: ethrexdb::BulkLoadStats,
+    verify_ms: f64,
+    fsync_ms: f64,
     verify_merkle_after_load: bool,
 }
 
@@ -3948,16 +3995,15 @@ impl StorageBackend for EthrexDbHybridBackend {
 
     #[inline]
     fn contains_raw_code_typed(&self, code_hash: &[u8; 32]) -> Option<bool> {
-        if !self.code_slab_enabled {
-            return None;
-        }
-        if self.state_store().contains_code(H256(*code_hash)) {
+        if self.code_slab_enabled && self.state_store().contains_code(H256(*code_hash)) {
             return Some(true);
         }
-        // Return `None` on RocksDB read errors so the fallible general lookup path propagates them.
-        let view = self.rocks.begin_read().ok()?;
-        let val = view.get(ACCOUNT_CODES, code_hash).ok()?;
-        Some(val.is_some())
+        // Zero-copy RocksDB existence check (no Vec<u8> allocation, no jumpdest scan, no
+        // bytecode LRU thrash). Return `None` on RocksDB read errors so the fallible general
+        // lookup path propagates them.
+        self.rocks
+            .get_pinned_with(ACCOUNT_CODES, code_hash, &mut |_| ())
+            .ok()
     }
 
     #[inline]
@@ -6153,5 +6199,18 @@ mod tests {
             ),
             "block 2 at sealed_rollback_floor=2 remains extendable"
         );
+    }
+
+    #[test]
+    fn compute_bulk_io_workers_handles_all_worker_counts_without_panic() {
+        for configured in [0usize, 1, 2, 4, 8, 16, 17, 32, 128] {
+            let w = compute_bulk_io_workers(configured);
+            assert!(
+                (4..=16).contains(&w),
+                "bulk_io_workers({configured}) = {w} must lie in 4..=16"
+            );
+        }
+        assert_eq!(compute_bulk_io_workers(16), 16);
+        assert_eq!(compute_bulk_io_workers(32), 16);
     }
 }

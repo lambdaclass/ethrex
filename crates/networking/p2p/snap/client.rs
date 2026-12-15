@@ -974,6 +974,7 @@ async fn download_account_ranges_inner(
         peer_id: H256,
         outcome: WorkerOutcome,
         chunk_left: Option<(H256, H256)>,
+        pivot_epoch: u64,
     }
     let (task_sender, mut task_receiver) = tokio::sync::mpsc::channel::<AccountTaskResult>(1000);
 
@@ -1110,6 +1111,7 @@ async fn download_account_ranges_inner(
             peer_id,
             outcome,
             chunk_left: chunk_start_end,
+            pivot_epoch: task_pivot_epoch,
         }) = next
         {
             if let Some((chunk_start, chunk_end)) = chunk_start_end {
@@ -1150,7 +1152,7 @@ async fn download_account_ranges_inner(
                         storage
                             .accounts_with_storage_root
                             .insert(unit.hash, (Some(unit.account.storage_root), Vec::new()));
-                        if single_pivot && flat_sink.is_some_and(|(_, early)| early.is_some()) {
+                        if flat_sink.is_some_and(|(_, early)| early.is_some()) {
                             early_batch.push((unit.hash, unit.account.storage_root));
                         }
                     }
@@ -1158,7 +1160,7 @@ async fn download_account_ranges_inner(
                 if !early_batch.is_empty()
                     && let Some((_, Some(early_pipe))) = flat_sink
                 {
-                    early_pipe.try_enqueue(early_batch);
+                    early_pipe.try_enqueue_for_epoch(task_pivot_epoch, early_batch);
                 }
                 codes
                     .flush_if_needed()
@@ -1203,6 +1205,9 @@ async fn download_account_ranges_inner(
             )
             .await
             .map_err(|err| SnapError::PivotUpdate(Box::new(err)))?;
+            if let Some((_, Some(early_pipe))) = flat_sink {
+                early_pipe.update_pivot(pivot_header.clone());
+            }
         }
 
         let Some((peer_id, connection, permit, tuning, sched_guard)) = peers
@@ -1226,6 +1231,9 @@ async fn download_account_ranges_inner(
         let tx = task_sender.clone();
         let worker_peers = peers.clone();
         let state_root = pivot_header.state_root;
+        let dispatch_epoch = flat_sink
+            .and_then(|(_, early)| early)
+            .map_or(0, |early| early.current_epoch());
 
         tokio::spawn(async move {
             let (accounts, final_peer_id, outcome, chunk_left) = request_account_range_worker(
@@ -1246,6 +1254,7 @@ async fn download_account_ranges_inner(
                     peer_id: final_peer_id,
                     outcome,
                     chunk_left,
+                    pivot_epoch: dispatch_epoch,
                 })
                 .await;
         });
