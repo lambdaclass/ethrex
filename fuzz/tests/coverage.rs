@@ -355,7 +355,15 @@ mod rpc {
             harness.mark_dirty();
             // With the body-budget permit, as on the live port: the raw-JSON
             // `engine_newPayload` path.
-            let (auth_raw, _) = harness.authrpc(request_body(method, "[]"), true);
+            let (auth_raw, took_permit) = harness.authrpc(request_body(method, "[]"), true);
+            assert_eq!(
+                took_permit,
+                matches!(
+                    method,
+                    "engine_newPayloadV3" | "engine_newPayloadV4" | "engine_newPayloadV5"
+                ),
+                "{method} took the raw-JSON newPayload path: {took_permit}"
+            );
             // A call may change the state (`[]` params are mostly rejected, but not
             // always): start the next one afresh.
             harness.mark_dirty();

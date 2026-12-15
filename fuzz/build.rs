@@ -162,7 +162,7 @@ const NOT_METHODS: &[(&str, &str)] = &[
 ];
 
 /// Every string literal in the router's non-test code that looks like a method name
-/// (`<namespace>_<name>`) must be in the table or in [`NOT_METHODS`]: a method dispatched in
+/// (`<namespace>_<name>`, comments aside) must be in the table or in [`NOT_METHODS`]: a method dispatched in
 /// a shape this reader does not parse (a `matches!`, a `match` on `as_ref()`) then fails
 /// the build instead of going unseeded.
 fn check_every_method_literal_is_listed(source: &str, methods: &[String]) {
@@ -173,22 +173,18 @@ fn check_every_method_literal_is_listed(source: &str, methods: &[String]) {
         .split_once("#[cfg(test)]\nmod tests {")
         .map_or(source, |(code, _)| code);
     let mut unlisted = Vec::new();
-    for (i, literal) in code.split('"').enumerate() {
-        // Odd pieces are the insides of string literals (good enough for this file).
-        if i % 2 == 0 {
-            continue;
-        }
+    for literal in string_literals(code) {
         let Some((namespace, name)) = literal.split_once('_') else {
             continue;
         };
         let method_like = NAMESPACES.contains(&namespace)
-            && !name.is_empty()
-            && name.chars().all(|c| c.is_ascii_alphanumeric());
+            && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         if method_like
-            && !methods.iter().any(|method| method == literal)
-            && !NOT_METHODS.iter().any(|(name, _)| name == &literal)
+            && !methods.contains(&literal)
+            && !NOT_METHODS.iter().any(|(name, _)| *name == literal)
         {
-            unlisted.push(literal.to_string());
+            unlisted.push(literal);
         }
     }
     unlisted.sort();
@@ -198,4 +194,66 @@ fn check_every_method_literal_is_listed(source: &str, methods: &[String]) {
         "{ROUTER}: {unlisted:?} look like methods but are not in the method table: \
          teach fuzz/build.rs how they are dispatched, or add them to NOT_METHODS with a reason"
     );
+}
+
+/// The contents of the string literals in Rust `code`, skipping comments and character
+/// literals; escapes are kept as written. Raw strings are read as plain ones, which is
+/// enough for the router's code (it has none with a `"` inside).
+fn string_literals(code: &str) -> Vec<String> {
+    let mut literals = Vec::new();
+    let mut chars = code.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '/' if chars.peek() == Some(&'/') => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                let mut previous = ' ';
+                for c in chars.by_ref() {
+                    if previous == '*' && c == '/' {
+                        break;
+                    }
+                    previous = c;
+                }
+            }
+            // A character literal (`'"'`, `'\''`); a lifetime (`'a`) is left as is.
+            '\'' => {
+                let mut ahead = chars.clone();
+                let first = ahead.next();
+                let literal_end = match first {
+                    Some('\\') => {
+                        ahead.next();
+                        ahead.next() == Some('\'')
+                    }
+                    Some(_) => ahead.next() == Some('\''),
+                    None => false,
+                };
+                if literal_end {
+                    chars = ahead;
+                }
+            }
+            '"' => {
+                let mut literal = String::new();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => {
+                            literal.push(c);
+                            if let Some(escaped) = chars.next() {
+                                literal.push(escaped);
+                            }
+                        }
+                        '"' => break,
+                        _ => literal.push(c),
+                    }
+                }
+                literals.push(literal);
+            }
+            _ => {}
+        }
+    }
+    literals
 }
