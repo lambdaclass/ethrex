@@ -219,19 +219,32 @@ fn run_single(
         None,
     )
     .unwrap();
+    #[cfg(feature = "debug")]
+    {
+        vm.debug_mode.enabled = false;
+    }
 
     let outcome = match dispatch {
         Dispatch::Default => {
+            #[cfg(all(
+                feature = "nightly-tco",
+                not(feature = "perf_opcode_timings"),
+                not(target_os = "zkvm"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            let _ = crate::tco_dispatch::test_probe::take();
             let report = vm.execute().unwrap();
             #[cfg(all(
                 feature = "nightly-tco",
                 not(feature = "perf_opcode_timings"),
+                not(target_os = "zkvm"),
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             if fork >= Fork::Shanghai {
+                let probe = crate::tco_dispatch::test_probe::take();
                 assert!(
-                    vm.current_call_frame.basic_blocks.is_none(),
-                    "VM::execute did not take the TCO loop"
+                    probe.runs >= 1 && probe.chains >= 1,
+                    "VM::execute did not take the TCO loop (probe={probe:?})"
                 );
             }
             RunOutcome {
@@ -628,6 +641,10 @@ fn uninit_stack_evm_1024_boundary_overflow_and_pool_reuse_across_txs() {
             Some(&mut scratch.substate_pool),
         )
         .unwrap();
+        #[cfg(feature = "debug")]
+        {
+            vm.debug_mode.enabled = false;
+        }
         let report = vm.execute().unwrap();
         vm.reclaim_into_with_substate(
             &mut scratch.stack_pool,
@@ -1189,6 +1206,10 @@ fn transient_storage_8slot_inline_spill_revert_static_and_cross_tx_torture() {
             Some(&mut scratch.substate_pool),
         )
         .unwrap();
+        #[cfg(feature = "debug")]
+        {
+            vm.debug_mode.enabled = false;
+        }
         let report = vm.execute().unwrap();
         vm.reclaim_into_with_substate(
             &mut scratch.stack_pool,
