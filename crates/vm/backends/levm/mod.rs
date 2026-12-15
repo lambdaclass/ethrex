@@ -16996,7 +16996,8 @@ impl LEVM {
                     if !discovery_gas.claim(tx_gas_limit) {
                         break;
                     }
-                    let report = Self::run_tx_in_block_with_atomic_cancel(
+                    let mut pre_floor_gas_used = None;
+                    let report = Self::run_tx_in_block_inner(
                         tx,
                         sender,
                         &block.header,
@@ -17010,9 +17011,13 @@ impl LEVM {
                         evm_config,
                         block_chain_id,
                         None,
-                        atomic_cancel,
+                        None,
+                        Some(atomic_cancel),
+                        Some(&mut pre_floor_gas_used),
                     );
-                    let gas_used = rerun_gas_used(&report, tx_gas_limit);
+                    let is_frame_tx = matches!(tx, Transaction::FrameTransaction(_));
+                    let gas_used =
+                        rerun_gas_used(&report, tx_gas_limit, pre_floor_gas_used, is_frame_tx);
                     discovery_gas.settle(tx_gas_limit, gas_used);
                     let misses = disc_view.take_misses();
                     if !misses.is_empty() {
