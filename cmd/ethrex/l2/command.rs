@@ -81,7 +81,7 @@ impl L2Command {
         // Validate L2 backend compatibility BEFORE dev-mode `remove_db` or option replacement so
         // `--storage-backend ethrexdb` / `ETHREX_STORAGE_BACKEND=ethrexdb` is always rejected
         // up front and never performs destructive dev-mode cleanup first.
-        if l2_options.node_opts.storage_backend == crate::cli::StorageBackendArg::Ethrexdb
+        if l2_options.node_opts.storage_backend == Some(crate::cli::StorageBackendArg::Ethrexdb)
             || std::env::var("ETHREX_STORAGE_BACKEND")
                 .ok()
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("ethrexdb"))
