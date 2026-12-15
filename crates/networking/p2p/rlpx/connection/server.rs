@@ -62,6 +62,7 @@ use ethrex_blockchain::{
     sampling::{is_provider_role, pick_random_extra_column},
 };
 use ethrex_common::H256;
+use ethrex_common::constants::EMPTY_TRIE_HASH;
 #[cfg(feature = "l2")]
 use ethrex_common::types::Transaction;
 use ethrex_common::types::block_access_list::BlockAccessList;
@@ -3236,8 +3237,12 @@ fn receipt_wire_len_estimate(receipt: &Receipt, include_bloom: bool) -> usize {
 /// - Visits at most [`MAX_RECEIPTS_SERVE_HASHES`] (256) hashes, including misses.
 /// - Applies whole-block truncation against the complete uncompressed RLP response
 ///   `RLP([id, RLP([block_0, ...])])` at [`RECEIPTS_68_69_SOFT_RESPONSE_LIMIT`] (2 MiB),
-///   always serving at least one block and preserving empty slots (`vec![]`, 1 byte `0xc0`)
-///   for blocks with no receipts or unknown hashes.
+///   always serving at least one block and an empty list (`vec![]`, 1 byte `0xc0`) for a
+///   known block without transactions.
+/// - Stops at the first hash whose header is unknown, whose block has transactions but no
+///   stored receipts (a snap-sync pivot, or pruned history), or whose stored receipts skip
+///   an index: an empty or short list there would misstate the block's receipts, and
+///   skipping it would shift every later list onto the wrong hash.
 /// - Checks `cancel` before every hash and on every receipt scanned.
 pub(crate) fn fetch_receipts_bounded_sync(
     id: u64,
@@ -3255,17 +3260,31 @@ pub(crate) fn fetch_receipts_bounded_sync(
         if cancel.is_cancelled() {
             return Err(BlockingRunError::Cancelled);
         }
+        let Some(header) = storage
+            .get_block_header_by_hash(*hash)
+            .map_err(BlockingRunError::Work)?
+        else {
+            break;
+        };
         let mut block_receipts: Vec<Receipt> = Vec::new();
         let mut block_payload_bytes: usize = 0;
         let mut cancelled = false;
         let mut exceeded_budget = false;
+        let mut missing_receipt = false;
+        let mut next_index: u64 = 0;
 
         storage
-            .visit_receipts_for_block_from_index_sync(hash, 0, |receipt| {
+            .visit_indexed_receipts_sync(hash, 0, |index, receipt| {
                 if cancel.is_cancelled() {
                     cancelled = true;
                     return std::ops::ControlFlow::Break(());
                 }
+                // A receipt stored past a missing one: the block's receipts are incomplete.
+                if index != next_index {
+                    missing_receipt = true;
+                    return std::ops::ControlFlow::Break(());
+                }
+                next_index = next_index.saturating_add(1);
                 let item_len = receipt_wire_len_estimate(&receipt, include_bloom);
                 block_payload_bytes = block_payload_bytes.saturating_add(item_len);
                 // Whole-block truncation: if we already have at least one block in the
@@ -3289,7 +3308,10 @@ pub(crate) fn fetch_receipts_bounded_sync(
         if cancelled {
             return Err(BlockingRunError::Cancelled);
         }
-        if exceeded_budget {
+        if exceeded_budget || missing_receipt {
+            break;
+        }
+        if block_receipts.is_empty() && header.receipts_root != *EMPTY_TRIE_HASH {
             break;
         }
         let block_list_len = list_length(block_payload_bytes);
@@ -3311,6 +3333,16 @@ pub(crate) fn fetch_receipts_bounded_sync(
 /// `RLP([id, last_block_incomplete, RLP([RLP(block_0), ...])])` against
 /// [`SOFT_RESPONSE_LIMIT`] during the receipt scan itself so trailing receipts of large
 /// blocks are never decoded unnecessarily.
+///
+/// Stops at the first hash whose header is unknown, whose block has transactions but no
+/// stored receipts (a snap-sync pivot, or pruned history), or whose stored receipts skip an
+/// index among those read, or, for the first block with a nonzero
+/// `first_block_receipt_index`, whose receipt just before that index is not stored: an empty
+/// or short list there would misstate the block's receipts, and skipping it would shift every
+/// later list onto the wrong hash. The first block's scan starts at that receipt, which it
+/// does not serve, so a first block whose receipts end exactly at `first_block_receipt_index`
+/// gets an empty list (the peer already holds all of them) on the evidence of the same
+/// iterator. A receipt missing further below that index is not read and does not show.
 pub(crate) fn fetch_receipts_70_bounded_sync(
     id: u64,
     first_block_receipt_index: u64,
@@ -3329,17 +3361,46 @@ pub(crate) fn fetch_receipts_70_bounded_sync(
         if cancel.is_cancelled() {
             return Err(BlockingRunError::Cancelled);
         }
+        let Some(header) = storage
+            .get_block_header_by_hash(*hash)
+            .map_err(BlockingRunError::Work)?
+        else {
+            break;
+        };
         let start_index = if i == 0 { first_block_receipt_index } else { 0 };
+        let has_receipts = header.receipts_root != *EMPTY_TRIE_HASH;
+        // A block without transactions has no receipt at any index past 0.
+        if !has_receipts && start_index > 0 {
+            break;
+        }
+        // From a nonzero first index the scan starts one receipt earlier, at the receipt the
+        // peer holds last, which must be stored and is not served. The same iterator then
+        // tells receipts that end exactly at `start_index` from an index past their end: a
+        // second read could see receipts stored after the first one ran.
+        let scan_start = start_index.saturating_sub(1);
         let mut block_receipt_list: Vec<Receipt> = Vec::new();
         let mut block_payload_bytes: usize = 0;
         let mut hit_limit = false;
         let mut cancelled = false;
+        let mut missing_receipt = false;
+        let mut saw_predecessor = false;
+        let mut next_index = scan_start;
 
         storage
-            .visit_receipts_for_block_from_index_sync(hash, start_index, |receipt| {
+            .visit_indexed_receipts_sync(hash, scan_start, |index, receipt| {
                 if cancel.is_cancelled() {
                     cancelled = true;
                     return std::ops::ControlFlow::Break(());
+                }
+                // A receipt stored past a missing one: the block's receipts are incomplete.
+                if index != next_index {
+                    missing_receipt = true;
+                    return std::ops::ControlFlow::Break(());
+                }
+                next_index = next_index.saturating_add(1);
+                if index < start_index {
+                    saw_predecessor = true;
+                    return std::ops::ControlFlow::Continue(());
                 }
                 let next_block_payload = block_payload_bytes.saturating_add(receipt.length());
                 let candidate_outer_payload =
@@ -3368,6 +3429,18 @@ pub(crate) fn fetch_receipts_70_bounded_sync(
 
         if cancelled {
             return Err(BlockingRunError::Cancelled);
+        }
+        // Nothing of a block whose stored receipts have a gap is served.
+        if missing_receipt {
+            break;
+        }
+        // No receipt served for a block with transactions. A first block whose scan read the
+        // receipt at `first_block_receipt_index - 1` and none after it has its receipts end
+        // exactly at that index: none are left to serve, its list is empty, and the next block
+        // starts at index 0. Otherwise its receipts are not stored, the index is past their
+        // end, or the budget ran out before the first fitted.
+        if has_receipts && block_receipt_list.is_empty() && (hit_limit || !saw_predecessor) {
+            break;
         }
 
         // For an empty block (0 receipts visited) when we already have earlier blocks, also
@@ -5440,6 +5513,7 @@ mod tx_announcement_tests {
 
     #[tokio::test]
     async fn receipts_and_bodies_sync_builders_cap_lookups_and_preserve_eth70_partial_semantics() {
+        use super::receipts_serving_tests::{store_block_with_receipts, store_header};
         use crate::rlpx::eth::blocks::{BLOCK_BODY_LIMIT, GetBlockBodies};
         use ethrex_common::types::{Block, BlockBody, BlockHeader, Log};
 
@@ -5468,9 +5542,10 @@ mod tx_announcement_tests {
         );
 
         // 2. Receipts68/69 cap lookups at MAX_RECEIPTS_SERVE_HASHES and preserve empty slots.
-        let many_hashes: Vec<H256> = (0..(MAX_RECEIPTS_SERVE_HASHES as u64 + 10))
-            .map(H256::from_low_u64_be)
-            .collect();
+        let mut many_hashes = Vec::new();
+        for number in 0..(MAX_RECEIPTS_SERVE_HASHES as u64 + 10) {
+            many_hashes.push(store_header(&store, 0x1000 + number, *EMPTY_TRIE_HASH).await);
+        }
         let r68 = fetch_receipts_bounded_sync(1, &many_hashes, &store, true, &cancel).expect("r68");
         assert_eq!(r68.len(), MAX_RECEIPTS_SERVE_HASHES);
         assert!(r68.iter().all(Vec::is_empty));
@@ -5491,19 +5566,11 @@ mod tx_announcement_tests {
                 }],
             )
         };
-        let b1_hash = H256::from_low_u64_be(0x101);
-        let b2_hash = H256::from_low_u64_be(0x102);
         // 5 receipts × ~3 MiB = ~15 MiB > SOFT_RESPONSE_LIMIT (10 MiB): 3 fit on page 1,
         // and the remaining 2 + b2's 1 receipt (~9 MiB) fit on page 2.
         let b1_receipts: Vec<Receipt> = (0..5).map(make_big_receipt).collect();
-        store
-            .add_receipts(b1_hash, b1_receipts)
-            .await
-            .expect("add b1 receipts");
-        store
-            .add_receipts(b2_hash, vec![make_big_receipt(10)])
-            .await
-            .expect("add b2 receipts");
+        let b1_hash = store_block_with_receipts(&store, 0x101, b1_receipts).await;
+        let b2_hash = store_block_with_receipts(&store, 0x102, vec![make_big_receipt(10)]).await;
 
         let first_page = fetch_receipts_70_bounded_sync(7, 0, &[b1_hash, b2_hash], &store, &cancel)
             .expect("eth70 first page");
@@ -5546,11 +5613,8 @@ mod tx_announcement_tests {
         };
         let mut r69_hashes = Vec::new();
         for idx in 0..6u64 {
-            let h = H256::from_low_u64_be(0x200 + idx);
-            store
-                .add_receipts(h, vec![make_med_receipt(idx)])
-                .await
-                .expect("add med receipt");
+            let h =
+                store_block_with_receipts(&store, 0x200 + idx, vec![make_med_receipt(idx)]).await;
             r69_hashes.push(h);
         }
         let r69_framed = fetch_receipts_bounded_sync(u64::MAX, &r69_hashes, &store, false, &cancel)
@@ -6201,5 +6265,240 @@ mod bal_serving_tests {
 
         assert!(resp.bals.len() < BAL_MAX_REQUEST_HASHES);
         assert!(encoded_len(&resp.bals) < BAL_RESPONSE_SOFT_CAP_BYTES + one);
+    }
+}
+
+#[cfg(test)]
+mod receipts_serving_tests {
+    use super::*;
+    use ethrex_common::types::{BlockHeader, compute_receipts_root};
+    use ethrex_storage::EngineType;
+
+    /// Stores the header of block `number` with `receipts_root`, and returns its hash.
+    pub(super) async fn store_header(store: &Store, number: u64, receipts_root: H256) -> H256 {
+        let header = BlockHeader {
+            number,
+            receipts_root,
+            ..Default::default()
+        };
+        let hash = header.hash();
+        store
+            .add_block_headers(vec![header])
+            .await
+            .expect("add header");
+        hash
+    }
+
+    /// Stores block `number`'s header and its `receipts`, and returns its hash.
+    pub(super) async fn store_block_with_receipts(
+        store: &Store,
+        number: u64,
+        receipts: Vec<Receipt>,
+    ) -> H256 {
+        let receipts_root = compute_receipts_root(&receipts, &NativeCrypto);
+        let hash = store_header(store, number, receipts_root).await;
+        store
+            .add_receipts(hash, receipts)
+            .await
+            .expect("add receipts");
+        hash
+    }
+
+    fn receipt(cumulative_gas_used: u64) -> Receipt {
+        Receipt::new(TxType::EIP1559, true, cumulative_gas_used, vec![])
+    }
+
+    /// A block with two stored receipts, a second one with one, a block without
+    /// transactions, a block with transactions whose receipts are not stored (a snap-sync
+    /// pivot, or pruned history), and a hash with no header.
+    struct Blocks {
+        store: Store,
+        two_receipts: H256,
+        one_receipt: H256,
+        no_transactions: H256,
+        receipts_missing: H256,
+        unknown: H256,
+    }
+
+    async fn blocks() -> Blocks {
+        let store = Store::new("memory", EngineType::InMemory).expect("store");
+        let two_receipts =
+            store_block_with_receipts(&store, 1, vec![receipt(21_000), receipt(42_000)]).await;
+        let one_receipt = store_block_with_receipts(&store, 2, vec![receipt(21_000)]).await;
+        let no_transactions = store_header(&store, 3, *EMPTY_TRIE_HASH).await;
+        let receipts_missing = store_header(
+            &store,
+            4,
+            compute_receipts_root(&[receipt(21_000)], &NativeCrypto),
+        )
+        .await;
+        Blocks {
+            store,
+            two_receipts,
+            one_receipt,
+            no_transactions,
+            receipts_missing,
+            unknown: H256::repeat_byte(0xee),
+        }
+    }
+
+    impl Blocks {
+        /// The eth/68 and eth/69 answers to `hashes`, which must agree.
+        fn receipts_68_69(&self, hashes: &[H256]) -> Vec<Vec<Receipt>> {
+            let cancel = CancellationToken::new();
+            let r68 = fetch_receipts_bounded_sync(1, hashes, &self.store, true, &cancel)
+                .expect("receipts 68");
+            let r69 = fetch_receipts_bounded_sync(1, hashes, &self.store, false, &cancel)
+                .expect("receipts 69");
+            assert_eq!(r68, r69);
+            r68
+        }
+
+        fn receipts_70(&self, first_block_receipt_index: u64, hashes: &[H256]) -> Receipts70 {
+            fetch_receipts_70_bounded_sync(
+                1,
+                first_block_receipt_index,
+                hashes,
+                &self.store,
+                &CancellationToken::new(),
+            )
+            .expect("receipts 70")
+        }
+    }
+
+    #[tokio::test]
+    async fn receipts_68_69_stop_at_an_unknown_hash() {
+        let blocks = blocks().await;
+        assert!(blocks.receipts_68_69(&[blocks.unknown]).is_empty());
+        assert_eq!(
+            blocks.receipts_68_69(&[blocks.two_receipts, blocks.unknown, blocks.one_receipt]),
+            vec![vec![receipt(21_000), receipt(42_000)]]
+        );
+    }
+
+    #[tokio::test]
+    async fn receipts_68_69_answer_an_empty_list_only_for_a_block_without_transactions() {
+        let blocks = blocks().await;
+        assert_eq!(
+            blocks.receipts_68_69(&[blocks.no_transactions, blocks.one_receipt]),
+            vec![vec![], vec![receipt(21_000)]]
+        );
+        assert!(blocks.receipts_68_69(&[blocks.receipts_missing]).is_empty());
+        assert_eq!(
+            blocks.receipts_68_69(&[
+                blocks.one_receipt,
+                blocks.receipts_missing,
+                blocks.no_transactions
+            ]),
+            vec![vec![receipt(21_000)]]
+        );
+    }
+
+    #[tokio::test]
+    async fn receipts_70_stop_at_an_unknown_hash() {
+        let blocks = blocks().await;
+        assert!(blocks.receipts_70(0, &[blocks.unknown]).receipts.is_empty());
+        assert!(blocks.receipts_70(1, &[blocks.unknown]).receipts.is_empty());
+        let answer = blocks.receipts_70(
+            0,
+            &[blocks.two_receipts, blocks.unknown, blocks.one_receipt],
+        );
+        assert_eq!(
+            answer.receipts,
+            vec![vec![receipt(21_000), receipt(42_000)]]
+        );
+        assert!(!answer.last_block_incomplete);
+    }
+
+    #[tokio::test]
+    async fn receipts_70_answer_an_empty_list_only_for_a_block_without_transactions() {
+        let blocks = blocks().await;
+        assert_eq!(
+            blocks
+                .receipts_70(0, &[blocks.no_transactions, blocks.one_receipt])
+                .receipts,
+            vec![vec![], vec![receipt(21_000)]]
+        );
+        // A block without transactions has no receipt at index 1.
+        assert!(
+            blocks
+                .receipts_70(1, &[blocks.no_transactions, blocks.one_receipt])
+                .receipts
+                .is_empty()
+        );
+        for first_block_receipt_index in [0, 1, 2] {
+            assert!(
+                blocks
+                    .receipts_70(first_block_receipt_index, &[blocks.receipts_missing])
+                    .receipts
+                    .is_empty()
+            );
+        }
+        let answer = blocks.receipts_70(
+            1,
+            &[
+                blocks.two_receipts,
+                blocks.no_transactions,
+                blocks.receipts_missing,
+            ],
+        );
+        assert_eq!(answer.receipts, vec![vec![receipt(42_000)], vec![]]);
+        assert!(!answer.last_block_incomplete);
+    }
+
+    /// The first block's two receipts end exactly at index 2: the peer holds them all, so
+    /// that block gets an empty list and the next one is served from index 0. Index 3 is
+    /// past their end.
+    #[tokio::test]
+    async fn receipts_70_continue_past_a_first_block_whose_receipts_end_at_the_first_index() {
+        let blocks = blocks().await;
+        let answer = blocks.receipts_70(2, &[blocks.two_receipts, blocks.one_receipt]);
+        assert_eq!(answer.receipts, vec![vec![], vec![receipt(21_000)]]);
+        assert!(!answer.last_block_incomplete);
+        assert!(
+            blocks
+                .receipts_70(3, &[blocks.two_receipts, blocks.one_receipt])
+                .receipts
+                .is_empty()
+        );
+    }
+
+    /// A block whose stored receipts skip an index (0 and 2 of 3) is not served, and nothing
+    /// after it is. As eth/70's first block from index 2, the receipt the peer holds last
+    /// (index 1) is the missing one.
+    #[tokio::test]
+    async fn a_block_whose_stored_receipts_skip_an_index_ends_the_reply() {
+        let blocks = blocks().await;
+        let three = [receipt(21_000), receipt(42_000), receipt(63_000)];
+        let gap = store_header(
+            &blocks.store,
+            5,
+            compute_receipts_root(&three, &NativeCrypto),
+        )
+        .await;
+        for (index, receipt) in [(0, &three[0]), (2, &three[2])] {
+            blocks
+                .store
+                .add_receipt(gap, index, receipt.clone())
+                .await
+                .expect("add receipt");
+        }
+
+        assert_eq!(
+            blocks.receipts_68_69(&[blocks.one_receipt, gap, blocks.no_transactions]),
+            vec![vec![receipt(21_000)]]
+        );
+        let answer = blocks.receipts_70(0, &[blocks.one_receipt, gap, blocks.no_transactions]);
+        assert_eq!(answer.receipts, vec![vec![receipt(21_000)]]);
+        assert!(!answer.last_block_incomplete);
+        for first_block_receipt_index in [0, 1, 2] {
+            assert!(
+                blocks
+                    .receipts_70(first_block_receipt_index, &[gap, blocks.one_receipt])
+                    .receipts
+                    .is_empty(),
+                "first index {first_block_receipt_index}"
+            );
+        }
     }
 }
