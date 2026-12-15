@@ -9,7 +9,9 @@ use ethrex_common::types::block_execution_witness::{
 };
 use ethrex_common::types::payload::PayloadBundle;
 use ethrex_common::types::requests::{EncodedRequests, compute_requests_hash};
-use ethrex_common::types::{Block, BlockBody, BlockHash, BlockHeader, BlockNumber, Fork};
+use ethrex_common::types::{
+    Block, BlockBody, BlockHash, BlockHeader, BlockNumber, ChainConfig, Fork,
+};
 use ethrex_common::validate_bal_code_sizes;
 use ethrex_common::{H256, SizedBlock, U256};
 use ethrex_crypto::NativeCrypto;
@@ -653,20 +655,16 @@ impl NewPayloadV5Request {
         ingress_at: Option<std::time::Instant>,
         receiving: Option<ReceivingGuard>,
     ) -> Result<Value, RpcErr> {
-        // The payload fields, the requests and the fork are checked before anything is
-        // decoded: an INVALID status for an undecodable BAL (engine spec, amsterdam.md
-        // newPayloadV5 spec 3) or transaction answers only a payload that passed them
-        // (spec 1 and 2). An undecodable BAL was dropped from `self.payload` at parse
-        // time, so it must not be checked for presence, or it would be misreported as
-        // missing (-32602).
-        if self.undecodable_bal {
-            validate_execution_payload_v5_without_block_access_list(&self.payload)?;
-        } else {
-            validate_execution_payload_v5(&self.payload)?;
-        }
+        // The other payload fields, the requests and the fork are checked before the BAL:
+        // a payload for another fork is answered -38005 whether its BAL is missing,
+        // undecodable or well-formed (engine spec, amsterdam.md newPayloadV5 spec 1 to 3,
+        // in that order).
+        validate_execution_payload_v5(&self.payload)?;
         validate_execution_requests(&self.execution_requests)?;
-        check_new_payload_v5_fork(self.payload.timestamp, &context)?;
+        check_new_payload_v5_fork(self.payload.timestamp, &context.storage.get_chain_config())?;
 
+        // An undecodable BAL was dropped from `self.payload` at parse time, so it is
+        // answered before the check for a missing one, which would report it as -32602.
         if self.undecodable_bal {
             // Wording matters: EEST's ethrex exception mapper resolves
             // BlockException.INVALID_BLOCK_ACCESS_LIST by matching the substring
@@ -677,6 +675,9 @@ impl NewPayloadV5Request {
                 "Failed to RLP decode BAL: blockAccessList is not a valid RLP \
                  encoding of the block access list",
             ))?);
+        }
+        if self.payload.block_access_list.is_none() {
+            return Err(RpcErr::WrongParam("block_access_list".to_string()));
         }
 
         let requests_hash = compute_requests_hash(&self.execution_requests);
@@ -731,9 +732,7 @@ impl NewPayloadV5Request {
 }
 
 /// `engine_newPayloadV5` serves Amsterdam blocks only.
-fn check_new_payload_v5_fork(timestamp: u64, context: &RpcApiContext) -> Result<(), RpcErr> {
-    let chain_config = context.storage.get_chain_config();
-
+fn check_new_payload_v5_fork(timestamp: u64, chain_config: &ChainConfig) -> Result<(), RpcErr> {
     // Pre-Amsterdam timestamps must use V4, not V5. Per engine-API spec
     // (amsterdam.md): "Client software MUST return -38005: Unsupported fork
     // if the timestamp of the payload does not fall within the time frame of
@@ -812,23 +811,56 @@ struct NewPayloadV5Parts<'a> {
 /// execution requests. `None` for anything else, all of which the standard handler
 /// answers.
 ///
+/// `Some(Err(_))` is the [`NewPayloadV5Request`] answer to a payload for a fork V5 does not
+/// serve, given before its block access list, which may then be missing or undecodable, or
+/// its transactions are decoded or hashed.
+///
 /// The request is registered in `in_flight` as receiving the block as soon as its hash is
 /// read, before the block access list is decoded and hashed.
 fn well_formed_new_payload_v5<'a>(
     body: &'a str,
     ranges: &[Range<usize>],
     in_flight: &Arc<InFlightPayloads>,
-) -> Option<NewPayloadV5Parts<'a>> {
+    chain_config: &ChainConfig,
+) -> Option<Result<NewPayloadV5Parts<'a>, RpcErr>> {
     let [payload, blob_hashes, beacon_root, requests] = ranges else {
         return None;
     };
-    let payload = body.get(payload.clone())?;
+    let payload_text = body.get(payload.clone())?;
     // A non-object payload is left for the standard handler to reject.
-    reject_non_object_payload(payload).ok()?;
-    let payload: BorrowedExecutionPayloadV5<'a> = serde_json::from_str(payload).ok()?;
+    reject_non_object_payload(payload_text).ok()?;
+    let payload: BorrowedExecutionPayloadV5<'a> = serde_json::from_str(payload_text).ok()?;
     // A forkchoice update for this block waits for this request from here on.
     let receiving = in_flight.begin_receiving(payload.block_hash);
     let (payload, block_access_list_text) = payload.split_block_access_list();
+    let expected_blob_versioned_hashes =
+        serde_json::from_str(body.get(blob_hashes.clone())?).ok()?;
+    let parent_beacon_block_root = serde_json::from_str(body.get(beacon_root.clone())?).ok()?;
+    let execution_requests: Vec<EncodedRequests> =
+        serde_json::from_str(body.get(requests.clone())?).ok()?;
+    // What `validate_execution_payload_v5` requires.
+    if payload.withdrawals.is_none()
+        || payload.blob_gas_used.is_none()
+        || payload.excess_blob_gas.is_none()
+        || payload.slot_number.is_none()
+    {
+        return None;
+    }
+    validate_execution_requests(&execution_requests).ok()?;
+    if let Err(unsupported_fork) = check_new_payload_v5_fork(payload.timestamp, chain_config) {
+        // The standard handler refuses a list that is `null` or not hex, or a transaction that
+        // is not hex, when it parses the request, before the fork, so such a request is left
+        // to it. `null` was read as a missing list above.
+        let well_formed_list = match block_access_list_text {
+            Some(text) => text.strip_prefix("0x").is_some_and(|hex_body| {
+                hex_body.len() % 2 == 0 && hex_body.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }),
+            None => serde_json::from_str::<PayloadBlockAccessListField>(payload_text)
+                .is_ok_and(|field| field.block_access_list.is_none()),
+        };
+        return (well_formed_list && !has_invalid_tx_hex(&payload.transactions))
+            .then_some(Err(unsupported_fork));
+    }
     // The header commits to the bytes `hex::decode` reads after exactly one `0x`.
     // `decode_hex_into` would strip any further `0x` that decoder rejects, so such a
     // text, like an empty or odd-length one, is left to the standard handler.
@@ -840,21 +872,7 @@ fn well_formed_new_payload_v5<'a>(
     ethrex_common::serde_utils::decode_hex_into(hex_body, &mut block_access_list_bytes).ok()?;
     let block_access_list = BlockAccessList::decode(&block_access_list_bytes).ok()?;
     let block_access_list_hash = ethrex_common::utils::keccak(&block_access_list_bytes);
-    let expected_blob_versioned_hashes =
-        serde_json::from_str(body.get(blob_hashes.clone())?).ok()?;
-    let parent_beacon_block_root = serde_json::from_str(body.get(beacon_root.clone())?).ok()?;
-    let execution_requests: Vec<EncodedRequests> =
-        serde_json::from_str(body.get(requests.clone())?).ok()?;
-    // What `validate_execution_payload_v5` requires of the payload besides the list.
-    if payload.withdrawals.is_none()
-        || payload.blob_gas_used.is_none()
-        || payload.excess_blob_gas.is_none()
-        || payload.slot_number.is_none()
-    {
-        return None;
-    }
-    validate_execution_requests(&execution_requests).ok()?;
-    Some(NewPayloadV5Parts {
+    Some(Ok(NewPayloadV5Parts {
         payload,
         block_access_list,
         block_access_list_hash,
@@ -862,7 +880,7 @@ fn well_formed_new_payload_v5<'a>(
         parent_beacon_block_root,
         execution_requests,
         receiving,
-    })
+    }))
 }
 
 /// Answers an `engine_newPayloadV5` request the fast path leaves alone with
@@ -933,9 +951,12 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
         .map(RpcOutput::Value);
     };
     let (block, claimed_header, block_access_list, expected_blob_versioned_hashes, receiving) = {
-        let Some(parts) =
-            well_formed_new_payload_v5(&body, &ranges, context.block_worker_channel.in_flight())
-        else {
+        let Some(parts) = well_formed_new_payload_v5(
+            &body,
+            &ranges,
+            context.block_worker_channel.in_flight(),
+            &context.storage.get_chain_config(),
+        ) else {
             return Box::pin(new_payload_v5_from_body(
                 &body,
                 Some(&ranges),
@@ -946,6 +967,7 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
             .await
             .map(RpcOutput::Value);
         };
+        let parts = parts?;
         let claimed_hash = parts.payload.block_hash;
         let block_number = parts.payload.block_number;
         let lookup =
@@ -1002,7 +1024,6 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
     };
     let claimed_hash = claimed_header.claimed_hash;
 
-    check_new_payload_v5_fork(block.header.timestamp, &context)?;
     reject_header_without_block_access_list_hash(&block, claimed_hash)?;
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -1634,38 +1655,11 @@ fn validate_execution_payload_v3(payload: &ExecutionPayload) -> Result<(), RpcEr
     reject_amsterdam_payload_fields(payload)
 }
 
-#[inline]
-fn validate_execution_payload_v4(payload: &ExecutionPayload) -> Result<(), RpcErr> {
-    // The Amsterdam payload shape: the Cancun fields plus a block access list. Reached only
-    // through `validate_execution_payload_v5`, so the Amsterdam fields are required here
-    // rather than rejected.
-
-    if payload.block_access_list.is_none() {
-        return Err(RpcErr::WrongParam("block_access_list".to_string()));
-    }
-
-    validate_execution_payload_cancun_fields(payload)?;
-
-    Ok(())
-}
-
-/// [`validate_execution_payload_v5`] for a payload whose block access list was present
-/// but did not decode, and was dropped at parse: every other field is still required.
-fn validate_execution_payload_v5_without_block_access_list(
-    payload: &ExecutionPayload,
-) -> Result<(), RpcErr> {
-    validate_execution_payload_cancun_fields(payload)?;
-
-    if payload.slot_number.is_none() {
-        return Err(RpcErr::WrongParam("slot_number".to_string()));
-    }
-
-    Ok(())
-}
-
-#[inline]
+/// What `engine_newPayloadV5` requires of the payload besides its block access list, whose
+/// presence is checked after the fork (execution-apis amsterdam.md, engine_newPayloadV5,
+/// points 1 and 2).
 fn validate_execution_payload_v5(payload: &ExecutionPayload) -> Result<(), RpcErr> {
-    validate_execution_payload_v4(payload)?;
+    validate_execution_payload_cancun_fields(payload)?;
 
     if payload.slot_number.is_none() {
         return Err(RpcErr::WrongParam("slot_number".to_string()));
@@ -3577,7 +3571,6 @@ mod tests {
     use super::*;
     use crate::test_utils::{TestContext, default_context_with_storage, raw_params};
     use crate::types::payload::EncodedTransaction;
-    use ethrex_common::types::ChainConfig;
     use ethrex_rlp::encode::RLPEncode;
     use ethrex_storage::{EngineType, Store};
 
@@ -4434,8 +4427,9 @@ mod tests {
         well_formed: bool,
     ) -> Value {
         let (body, ranges) = new_payload_v5_body(payload, requests);
+        let chain_config = amsterdam_store(amsterdam).await.get_chain_config();
         assert_eq!(
-            well_formed_new_payload_v5(&body, &ranges, &Arc::default()).is_some(),
+            well_formed_new_payload_v5(&body, &ranges, &Arc::default(), &chain_config).is_some(),
             well_formed,
             "{payload}"
         );
@@ -4784,8 +4778,12 @@ mod tests {
                 serde_json::json!(Vec::<EncodedRequests>::new()),
             ],
         );
+        let chain_config = ctx.storage.get_chain_config();
         assert!(
-            well_formed_new_payload_v5(&body, &ranges, &Arc::default()).is_some(),
+            matches!(
+                well_formed_new_payload_v5(&body, &ranges, &Arc::default(), &chain_config),
+                Some(Ok(_))
+            ),
             "the request must take the fast path"
         );
 
@@ -5109,8 +5107,9 @@ mod tests {
                 "[]".to_string(),
             ],
         );
+        let chain_config = ctx.storage.get_chain_config();
         assert!(
-            well_formed_new_payload_v5(&body, &ranges, &Arc::default()).is_none(),
+            well_formed_new_payload_v5(&body, &ranges, &Arc::default(), &chain_config).is_none(),
             "the request must be left to the standard handler"
         );
 
@@ -5199,7 +5198,10 @@ mod tests {
             "engine_newPayloadV5",
             &unparsable_new_payload_v5_params(block_hash),
         );
-        assert!(well_formed_new_payload_v5(&body, &ranges, &Arc::default()).is_none());
+        let chain_config = ctx.storage.get_chain_config();
+        assert!(
+            well_formed_new_payload_v5(&body, &ranges, &Arc::default(), &chain_config).is_none()
+        );
 
         let answer =
             handle_new_payload_v5_raw_json(body, Some(ranges), body_permit(), 0, ctx.clone(), None)
@@ -7499,6 +7501,126 @@ mod tests {
         )
         .await;
         assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
+
+    /// engine_newPayloadV5 checks the fork (-38005) before the presence of the block access
+    /// list (-32602), so a payload from before Amsterdam, which has no list, is answered that
+    /// the fork is wrong (execution-apis amsterdam.md, engine_newPayloadV5, points 1 and 2).
+    /// The other payload fields are still checked first, and a list given as `null` is
+    /// malformed, not missing.
+    #[tokio::test]
+    async fn new_payload_v5_answers_an_unsupported_fork_before_a_missing_block_access_list() {
+        let absent = {
+            let mut payload = serde_json::json!(ExecutionPayload {
+                timestamp: 12,
+                ..v5_payload()
+            });
+            payload.as_object_mut().unwrap().remove("blockAccessList");
+            payload
+        };
+        let mut null = absent.clone();
+        null["blockAccessList"] = Value::Null;
+        let params = |payload: &Value| {
+            [
+                payload.clone(),
+                serde_json::json!(Vec::<H256>::new()),
+                serde_json::json!(H256::zero()),
+                serde_json::json!(Vec::<EncodedRequests>::new()),
+            ]
+        };
+
+        for (payload, amsterdam, code) in [
+            (&absent, false, -38005),
+            (&absent, true, -32602),
+            (&null, false, -32602),
+            (&null, true, -32602),
+        ] {
+            let response =
+                engine_response_on_both_paths("engine_newPayloadV5", &params(payload), amsterdam)
+                    .await;
+            assert_eq!(
+                response["error"]["code"], code,
+                "Amsterdam {amsterdam}, {payload}: {response}"
+            );
+        }
+
+        for field in ["withdrawals", "blobGasUsed", "excessBlobGas", "slotNumber"] {
+            let mut payload = absent.clone();
+            payload.as_object_mut().unwrap().remove(field);
+            let response =
+                engine_response_on_both_paths("engine_newPayloadV5", &params(&payload), false)
+                    .await;
+            assert_eq!(
+                response["error"]["code"], -32602,
+                "without {field}: {response}"
+            );
+        }
+    }
+
+    /// The raw-body path answers a V5 payload for an unsupported fork itself, without
+    /// decoding or hashing its block access list or its transactions: content that decodes
+    /// to nothing does not stop that answer, while on Amsterdam the same list is what keeps
+    /// the request off the fast path. Text that is not hex is still left to the standard
+    /// handler, which answers -32602 when it parses the request.
+    #[tokio::test]
+    async fn raw_new_payload_v5_answers_an_unsupported_fork_before_decoding() {
+        let osaka = amsterdam_store(false).await.get_chain_config();
+        let amsterdam = amsterdam_store(true).await.get_chain_config();
+        let block_hash = H256::repeat_byte(0x6e);
+        let request = |block_access_list: &str, transaction: &str| {
+            let mut payload = serde_json::json!(ExecutionPayload {
+                timestamp: 12,
+                block_hash,
+                ..v5_payload()
+            });
+            payload["blockAccessList"] = block_access_list.into();
+            payload["transactions"] = serde_json::json!([transaction]);
+            new_payload_v5_body(&payload, &[])
+        };
+        let read = |(body, ranges): &(String, Vec<Range<usize>>), chain_config: &ChainConfig| {
+            well_formed_new_payload_v5(body, ranges, &Arc::default(), chain_config)
+                .map(|parts| parts.map(|_| ()))
+        };
+
+        // "0x01" is no RLP list and "0x02" is a transaction type with nothing after it.
+        let undecodable = request("0x01", "0x02");
+        assert!(matches!(
+            read(&undecodable, &osaka),
+            Some(Err(RpcErr::UnsupportedFork(_)))
+        ));
+        assert!(read(&undecodable, &amsterdam).is_none());
+
+        for not_hex in [
+            request("0xzz", "0x02"),
+            request("0x1", "0x02"),
+            request("01", "0x02"),
+            request("0xc0", "0xzz"),
+            request("0xc0", "0x2"),
+        ] {
+            assert!(read(&not_hex, &osaka).is_none(), "{}", not_hex.0);
+            let (standard, _) = auth_response(&not_hex.0, false, false).await;
+            let (fast, _) = auth_response(&not_hex.0, false, true).await;
+            assert_eq!(standard, fast, "{}", not_hex.0);
+            let response: Value = serde_json::from_slice(&fast).unwrap();
+            assert_eq!(response["error"]["code"], -32602, "{response}");
+        }
+
+        // The request still counts as receiving its block from when its hash is read, and
+        // no longer once it is answered.
+        let ctx = default_context_with_storage(amsterdam_store(false).await).await;
+        let in_flight = ctx.block_worker_channel.in_flight();
+        let duplicate = ended_execution_with_a_duplicate_receiving(&ctx, block_hash);
+        let (body, ranges) = undecodable;
+        let answer =
+            handle_new_payload_v5_raw_json(body, Some(ranges), body_permit(), 0, ctx.clone(), None)
+                .await;
+        assert!(matches!(answer, Err(RpcErr::UnsupportedFork(_))));
+        assert!(matches!(
+            in_flight.observe(block_hash),
+            in_flight::InFlightState::Receiving { .. }
+        ));
+        drop(duplicate);
+        assert!(!in_flight.is_receiving(block_hash));
     }
 
     /// newPayload V3 and V4 check the payload fields (-32602) before the fork (-38005), so

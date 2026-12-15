@@ -13,11 +13,6 @@ use serde_json::{Value, json};
 
 use ethrex_rpc::test_utils::TestContext;
 
-async fn fresh_context() -> TestContext {
-    let store = Store::new("test", EngineType::InMemory).expect("store");
-    default_context_with_storage(store).await
-}
-
 /// A context on the `l1-bal.json` genesis, which activates Amsterdam at timestamp 0.
 async fn amsterdam_context() -> TestContext {
     let genesis = ethrex_common::types::Genesis::try_from(std::path::Path::new(concat!(
@@ -60,6 +55,15 @@ fn v5_params(bal: Option<Value>) -> Option<Vec<Value>> {
     ])
 }
 
+/// Fills in the payload fields Amsterdam requires besides the block access list.
+fn complete_amsterdam_fields(params: &mut Option<Vec<Value>>) {
+    let payload = &mut params.as_mut().expect("params")[0];
+    payload["withdrawals"] = json!([]);
+    payload["blobGasUsed"] = json!("0x0");
+    payload["excessBlobGas"] = json!("0x0");
+    payload["slotNumber"] = json!("0x0");
+}
+
 /// amsterdam.md newPayloadV5 spec 3: a `blockAccessList` that is well-formed DATA but
 /// not a valid RLP encoding of the BAL MUST produce
 /// `{status: INVALID, latestValidHash: null}` — a payload status, not -32602. The fork
@@ -69,11 +73,7 @@ fn v5_params(bal: Option<Value>) -> Option<Vec<Value>> {
 async fn undecodable_bal_returns_invalid_status_not_an_error() {
     // 0xde opens a 30-byte RLP list but only 3 bytes follow: valid DATA, invalid RLP.
     let mut params = v5_params(Some(json!("0xdeadbeef")));
-    let payload = &mut params.as_mut().expect("params")[0];
-    payload["withdrawals"] = json!([]);
-    payload["blobGasUsed"] = json!("0x0");
-    payload["excessBlobGas"] = json!("0x0");
-    payload["slotNumber"] = json!("0x0");
+    complete_amsterdam_fields(&mut params);
 
     let request = NewPayloadV5Request::parse(&raw_params(&params)).expect("parse must not fail");
     assert!(
@@ -115,19 +115,26 @@ fn well_formed_bal_is_not_flagged() {
 
 /// amsterdam.md newPayloadV5 spec 2 (unchanged): a MISSING blockAccessList stays a
 /// -32602 error — the INVALID-status rule is only for present-but-undecodable values.
+/// The payload is otherwise a complete Amsterdam one, so only the list is missing.
 #[tokio::test]
 async fn missing_bal_still_returns_invalid_params() {
-    let params = v5_params(None);
+    let mut params = v5_params(None);
+    complete_amsterdam_fields(&mut params);
     let request = NewPayloadV5Request::parse(&raw_params(&params)).expect("parse");
     assert!(!request.undecodable_bal);
 
-    let ctx = fresh_context().await;
+    let ctx = amsterdam_context().await;
     let err = request
         .handle(ctx.clone())
         .await
         .expect_err("must be an error");
     let metadata = RpcErrorMetadata::from(err);
     assert_eq!(metadata.code, -32602);
+    assert!(
+        metadata.message.contains("block_access_list"),
+        "the missing list must be the reason, got {}",
+        metadata.message
+    );
 }
 
 /// A schema-invalid value (missing the mandatory 0x prefix) is not "undecodable RLP";
