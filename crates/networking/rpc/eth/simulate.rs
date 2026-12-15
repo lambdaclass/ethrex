@@ -26,7 +26,7 @@ use serde_json::{Value, value::RawValue};
 use ethrex_rlp::encode::RLPEncode;
 
 use crate::{
-    rpc::{RpcApiContext, RpcHandler},
+    rpc::{RpcApiContext, RpcHandler, TypedRpcHandler},
     types::{
         block::{BlockBodyWrapper, FullBlockBody, RpcBlock},
         block_identifier::{BlockIdentifier, BlockIdentifierOrHash},
@@ -175,6 +175,67 @@ impl RpcHandler for EthSimulateRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        self.to_owned_request()
+            .simulate(context, |blocks| Ok(serde_json::to_value(blocks)?))
+            .await
+    }
+}
+
+impl TypedRpcHandler for EthSimulateRequest {
+    type Output = Box<RawValue>;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<Box<RawValue>, RpcErr> {
+        self.to_owned_request().simulate_raw(context).await
+    }
+}
+
+impl EthSimulateRequest {
+    /// [`TypedRpcHandler::call_direct`] that hands the parsed request to the simulation
+    /// rather than lending it, so its calls and override sets are moved into the engine's
+    /// block specs instead of copied. The blocks are serialized once, on the blocking pool,
+    /// into the bytes the response carries.
+    pub(crate) async fn call_owned(
+        req: &crate::utils::RpcRequest,
+        context: RpcApiContext,
+    ) -> Result<crate::response::RpcOutput, RpcErr> {
+        let request = Self::parse(&req.params)?;
+        crate::rpc::record_rpc_call(
+            req,
+            Box::pin(async move {
+                request
+                    .simulate(context, |blocks| {
+                        crate::response::RpcOutput::serialize(&blocks)
+                    })
+                    .await
+            }),
+        )
+        .await
+    }
+
+    /// A copy of the request, for the entry points that only borrow it.
+    fn to_owned_request(&self) -> Self {
+        Self {
+            payload: self.payload.clone(),
+            block: self.block.clone(),
+        }
+    }
+
+    /// The simulation's blocks, serialized on the blocking pool along with the simulation.
+    async fn simulate_raw(self, context: RpcApiContext) -> Result<Box<RawValue>, RpcErr> {
+        self.simulate(context, |blocks| {
+            serde_json::value::to_raw_value(&blocks)
+                .map_err(|error| RpcErr::Internal(error.to_string()))
+        })
+        .await
+    }
+
+    /// Runs the simulation and hands the resulting blocks to `finish`, on the blocking
+    /// pool, for it to turn them into the response.
+    async fn simulate<T: Send + 'static>(
+        self,
+        context: RpcApiContext,
+        finish: fn(Vec<RpcSimulatedBlock>) -> Result<T, RpcErr>,
+    ) -> Result<T, RpcErr> {
         let base_header = match self.block.resolve_block_header(&context.storage).await? {
             Some(header) => header,
             // The result schema is an array, so eth_call's `Null` convention
@@ -183,9 +244,19 @@ impl RpcHandler for EthSimulateRequest {
         };
         let chain_config = context.storage.get_chain_config();
         let vm_type = context.blockchain.vm_type()?;
-        let request = SimulationRequest {
+        // Acquire bounded queue + execution permit BEFORE materializing up to 256 block specs
+        // and state overrides, sharing `SIMULATE_TIMEOUT` across queue wait + execution.
+        let started = std::time::Instant::now();
+        let permit = crate::eth::acquire_rpc_evm_permit(
+            crate::eth::RpcEvmClass::Heavy,
+            Some(SIMULATE_TIMEOUT),
+            "eth_simulateV1 timeout",
+        )
+        .await?;
+        let return_full_transactions = self.payload.return_full_transactions;
+        let mut request = SimulationRequest {
             blocks: block_state_calls_to_specs(
-                &self.payload.block_state_calls,
+                self.payload.block_state_calls,
                 &base_header,
                 &chain_config,
                 vm_type,
@@ -194,29 +265,39 @@ impl RpcHandler for EthSimulateRequest {
             validation: self.payload.validation,
             trace_transfers: self.payload.trace_transfers,
             gas_cap: context.rpc_gas_cap,
+            cancelled: None,
         };
+        let remaining = SIMULATE_TIMEOUT
+            .checked_sub(started.elapsed())
+            .ok_or_else(|| RpcErr::Internal("eth_simulateV1 timeout".to_string()))?;
         let blockchain: Arc<Blockchain> = context.blockchain.clone();
-        let return_full_transactions = self.payload.return_full_transactions;
 
-        let operation = move || -> Result<Value, RpcErr> {
-            let simulated = blockchain
-                .simulate_v1(request)
-                .map_err(simulation_error_to_rpc)?;
-            let blocks = simulated
-                .into_iter()
-                .map(|block| build_simulated_block(block, return_full_transactions))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(serde_json::to_value(blocks)?)
-        };
-        // Up to 256 blocks of EVM execution, so run it off the async runtime. The
-        // timeout bounds the response, not the work: a `spawn_blocking` task has no
-        // cancellation point, so an expired request leaves the simulation running until
-        // it exhausts the request's gas budget (`--rpc.gascap`), which is what actually
-        // bounds the CPU.
-        tokio::time::timeout(SIMULATE_TIMEOUT, tokio::task::spawn_blocking(operation))
-            .await
-            .map_err(|_| RpcErr::Internal("eth_simulateV1 timeout".to_string()))?
-            .map_err(|_| RpcErr::Internal("Unexpected runtime error".to_string()))?
+        // Up to 256 blocks of EVM execution, so run it on the bounded RPC EVM blocking pool
+        // with cooperative cancellation so a timed-out simulation stops promptly instead of
+        // burning CPU in the background.
+        crate::eth::spawn_rpc_evm_blocking_with_timeout(
+            permit,
+            remaining,
+            "eth_simulateV1 timeout",
+            move |cancelled| {
+                request.cancelled = Some(Arc::clone(&cancelled));
+                let simulated = blockchain
+                    .simulate_v1(request)
+                    .map_err(simulation_error_to_rpc)?;
+                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(RpcErr::Internal("eth_simulateV1 timeout".to_string()));
+                }
+                let blocks = simulated
+                    .into_iter()
+                    .map(|block| build_simulated_block(block, return_full_transactions))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(RpcErr::Internal("eth_simulateV1 timeout".to_string()));
+                }
+                finish(blocks)
+            },
+        )
+        .await
     }
 }
 
@@ -229,7 +310,7 @@ fn invalid_params(message: String) -> RpcErr {
 }
 
 fn block_state_calls_to_specs(
-    entries: &[BlockStateCall],
+    entries: Vec<BlockStateCall>,
     base_header: &ethrex_common::types::BlockHeader,
     chain_config: &ChainConfig,
     vm_type: VMType,
@@ -237,12 +318,17 @@ fn block_state_calls_to_specs(
     let mut specs = Vec::with_capacity(entries.len());
     let mut prev_number = base_header.number;
     let mut prev_timestamp = base_header.timestamp;
-    for entry in entries.iter().cloned() {
-        let number = entry
+    for entry in entries {
+        let number = match entry
             .block_overrides
             .as_ref()
             .and_then(|overrides| overrides.number)
-            .unwrap_or(prev_number + 1);
+        {
+            Some(number) => number,
+            None => prev_number
+                .checked_add(1)
+                .ok_or_else(|| invalid_params("block number overflow".to_string()))?,
+        };
         if number <= prev_number {
             return Err(simulation_error_to_rpc(
                 SimulationError::BlockNumberNotAscending {
@@ -255,7 +341,9 @@ fn block_state_calls_to_specs(
             return Err(simulation_error_to_rpc(SimulationError::TooManyBlocks));
         }
         for _ in (prev_number + 1)..number {
-            prev_timestamp += 12;
+            prev_timestamp = prev_timestamp
+                .checked_add(12)
+                .ok_or_else(|| invalid_params("block timestamp overflow".to_string()))?;
         }
         let time_override = entry
             .block_overrides
@@ -273,7 +361,9 @@ fn block_state_calls_to_specs(
                 }
                 time
             }
-            None => prev_timestamp + 12,
+            None => prev_timestamp
+                .checked_add(12)
+                .ok_or_else(|| invalid_params("block timestamp overflow".to_string()))?,
         };
         prev_number = number;
         prev_timestamp = timestamp;
@@ -410,23 +500,25 @@ fn build_simulated_block(
         // RpcBlock::build recovers senders from signatures, which are zeroed
         // in simulated transactions — build the full body from the engine's
         // out-of-band senders instead.
+        let size = simulated.block.length() as u64;
         let transactions = simulated
             .block
             .body
             .transactions
-            .iter()
+            .into_iter()
+            .zip(tx_hashes)
             .enumerate()
-            .map(|(index, tx)| {
-                RpcTransaction::build_with_sender(
-                    tx.clone(),
+            .map(|(index, (tx, hash))| {
+                RpcTransaction::build_with_sender_and_hash(
+                    tx,
                     Some(block_number),
                     Some(block_hash),
                     Some(index),
                     simulated.senders.get(index).copied().unwrap_or_default(),
+                    hash,
                 )
             })
             .collect();
-        let size = simulated.block.length() as u64;
         RpcBlock {
             hash: block_hash,
             size,
@@ -635,7 +727,7 @@ mod tests {
             prague_time: Some(1000),
             ..Default::default()
         };
-        let specs = block_state_calls_to_specs(&entries, &base, &chain_config, VMType::L1)
+        let specs = block_state_calls_to_specs(entries, &base, &chain_config, VMType::L1)
             .expect("the second block is at Prague activation");
         assert_eq!(
             specs[1].state_overrides[&Address::from_low_u64_be(0x0b)].move_precompile_to,
@@ -816,6 +908,50 @@ mod tests {
         assert!(set.blob_base_fee_per_gas.is_some());
         assert_eq!(set.withdrawals.as_deref(), Some(&[][..]));
         assert!(!set.is_empty());
+    }
+
+    #[test]
+    fn block_state_calls_to_specs_rejects_timestamp_overflow_with_invalid_params() {
+        let base_header = BlockHeader {
+            number: 1,
+            timestamp: 1_000,
+            ..Default::default()
+        };
+        let chain_config = ChainConfig::default();
+
+        // Block 1 sets time = u64::MAX - 5, block 2 omits time (+12 overflows u64).
+        let req = parse(vec![json!({
+            "blockStateCalls": [
+                {"blockOverrides": {"time": format!("{:#x}", u64::MAX - 5)}},
+                {}
+            ]
+        })])
+        .unwrap();
+        let err = block_state_calls_to_specs(
+            req.payload.block_state_calls,
+            &base_header,
+            &chain_config,
+            VMType::L1,
+        )
+        .unwrap_err();
+        assert_eq!(error_code(err), -32602);
+
+        // Gap-block overflow: block 1 sets time = u64::MAX - 5, block 2 jumps to number 4.
+        let req = parse(vec![json!({
+            "blockStateCalls": [
+                {"blockOverrides": {"time": format!("{:#x}", u64::MAX - 5)}},
+                {"blockOverrides": {"number": "0x4", "time": format!("{:#x}", u64::MAX)}}
+            ]
+        })])
+        .unwrap();
+        let err = block_state_calls_to_specs(
+            req.payload.block_state_calls,
+            &base_header,
+            &chain_config,
+            VMType::L1,
+        )
+        .unwrap_err();
+        assert_eq!(error_code(err), -32602);
     }
 }
 
@@ -1037,6 +1173,63 @@ mod integration_tests {
         assert_eq!(call["logs"], json!([]));
         // Hash-only transactions by default.
         assert!(blocks[0]["transactions"][0].is_string());
+    }
+
+    /// The bytes `eth_simulateV1` answers with on the public endpoints SHALL be the
+    /// typed result's serialization, byte for byte, for single and gap-filled block
+    /// chains, with hashes or full transactions, with validation on or off.
+    #[tokio::test]
+    async fn owned_simulation_bytes_match_the_typed_result() {
+        use crate::response::RpcOutput;
+        use crate::rpc::{RpcHandler, TypedRpcHandler};
+        let storage = setup_store().await;
+        let context = default_context_with_storage(storage).await;
+        let payloads = [
+            json!([{"blockStateCalls": [{}]}, "latest"]),
+            json!([{
+                "blockStateCalls": [
+                    {
+                        "stateOverrides": {FRESH_A: {"balance": "0xde0b6b3a7640000"}},
+                        "calls": [{"from": FRESH_A, "to": FRESH_B, "value": "0x1"}],
+                    },
+                    {"blockOverrides": {"number": "0x5"}},
+                    {"calls": [{"from": RICH, "to": FRESH_B, "value": "0x2"}]},
+                ],
+                "returnFullTransactions": true,
+                "traceTransfers": true,
+            }, "latest"]),
+            json!([{
+                "blockStateCalls": [{
+                    "calls": [{
+                        "from": RICH, "to": FRESH_A, "value": "0x3",
+                        "maxFeePerGas": "0xe8d4a51000", "maxPriorityFeePerGas": "0x1",
+                    }],
+                }],
+                "validation": true,
+            }, "latest"]),
+        ];
+        for params in payloads {
+            let request: RpcRequest = serde_json::from_value(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "eth_simulateV1", "params": params,
+            }))
+            .unwrap();
+            let owned = super::EthSimulateRequest::call_owned(&request, context.clone())
+                .await
+                .unwrap();
+            let RpcOutput::Raw(owned) = owned else {
+                panic!("the simulation must be answered with its serialized blocks");
+            };
+            let typed = super::EthSimulateRequest::parse(&request.params)
+                .unwrap()
+                .handle_typed(context.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                owned.as_ref(),
+                serde_json::to_vec(&typed).unwrap().as_slice(),
+                "{params}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -1,4 +1,5 @@
-use crate::rpc::{RpcApiContext, RpcHandler};
+use crate::eth::gas_tip_estimator::estimate_gas_tip;
+use crate::rpc::{RpcApiContext, RpcHandler, TypedRpcHandler};
 use crate::utils::RpcErr;
 use serde_json::{Value, value::RawValue};
 
@@ -16,15 +17,21 @@ impl RpcHandler for MaxPriorityFee {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let gas_tip = context
-            .gas_tip_estimator
-            .lock()
-            .await
-            .estimate_gas_tip(&context.storage, context.blockchain.options.min_tip_wei)
-            .await?;
+        self.handle_typed(context).await.map(Value::String)
+    }
+}
 
-        let gas_as_hex = format!("0x{gas_tip:x}");
-        Ok(serde_json::Value::String(gas_as_hex))
+impl TypedRpcHandler for MaxPriorityFee {
+    type Output = String;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<String, RpcErr> {
+        let gas_tip = estimate_gas_tip(
+            &context.gas_tip_estimator,
+            &context.storage,
+            context.blockchain.options.min_tip_wei,
+        )
+        .await?;
+        Ok(format!("0x{gas_tip:x}"))
     }
 }
 

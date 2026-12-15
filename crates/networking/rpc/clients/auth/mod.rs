@@ -86,7 +86,7 @@ impl EngineClient {
                 let error_message = if let Some(data) = error_response.error.data {
                     format!("{}: {:?}", error_response.error.message, data)
                 } else {
-                    error_response.error.message.to_string()
+                    error_response.error.message
                 };
                 Err(ExchangeCapabilitiesError::RPCError(error_message).into())
             }
@@ -111,7 +111,7 @@ impl EngineClient {
                 let error_message = if let Some(data) = error_response.error.data {
                     format!("{}: {:?}", error_response.error.message, data)
                 } else {
-                    error_response.error.message.to_string()
+                    error_response.error.message
                 };
                 Err(ForkChoiceUpdatedError::RPCError(error_message).into())
             }
@@ -139,7 +139,7 @@ impl EngineClient {
                 let error_message = if let Some(data) = error_response.error.data {
                     format!("{}: {:?}", error_response.error.message, data)
                 } else {
-                    error_response.error.message.to_string()
+                    error_response.error.message
                 };
                 Err(ForkChoiceUpdatedError::RPCError(error_message).into())
             }
@@ -160,7 +160,7 @@ impl EngineClient {
                 let error_message = if let Some(data) = error_response.error.data {
                     format!("{}: {:?}", error_response.error.message, data)
                 } else {
-                    error_response.error.message.to_string()
+                    error_response.error.message
                 };
                 Err(GetPayloadError::RPCError(error_message).into())
             }
@@ -181,7 +181,7 @@ impl EngineClient {
                 let error_message = if let Some(data) = error_response.error.data {
                     format!("{}: {:?}", error_response.error.message, data)
                 } else {
-                    error_response.error.message.to_string()
+                    error_response.error.message
                 };
                 Err(GetPayloadError::RPCError(error_message).into())
             }
@@ -210,7 +210,7 @@ impl EngineClient {
                 let error_message = if let Some(data) = error_response.error.data {
                     format!("{}: {:?}", error_response.error.message, data)
                 } else {
-                    error_response.error.message.to_string()
+                    error_response.error.message
                 };
                 Err(NewPayloadError::RPCError(error_message).into())
             }
@@ -247,7 +247,7 @@ impl EngineClient {
                 let error_message = if let Some(data) = error_response.error.data {
                     format!("{}: {:?}", error_response.error.message, data)
                 } else {
-                    error_response.error.message.to_string()
+                    error_response.error.message
                 };
                 Err(NewPayloadError::RPCError(error_message).into())
             }

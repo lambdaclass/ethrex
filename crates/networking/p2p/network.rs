@@ -12,6 +12,7 @@ use crate::{
         message::Message,
         p2p::SUPPORTED_SNAP_CAPABILITIES,
     },
+    snap::telemetry::{SNAP_TELEMETRY, SnapTelemetrySnapshot},
     tx_broadcaster::{TxBroadcaster, TxBroadcasterError},
     types::{INITIAL_ENR_SEQ, NetworkConfig, Node, NodeError, NodeRecord, SharedLocalNode},
 };
@@ -29,7 +30,7 @@ use std::{
 };
 use tokio::net::{TcpListener, TcpSocket, UdpSocket};
 use tokio::sync::watch;
-use tokio_util::task::TaskTracker;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{debug, error, info};
 
 pub const MAX_MESSAGES_TO_BROADCAST: usize = 100000;
@@ -56,11 +57,42 @@ pub struct P2PContext {
     /// dials can't accumulate connection actors/sockets without bound. Each inbound connection
     /// actor holds a permit for its lifetime; the permit is released when the actor is dropped.
     pub(crate) inbound_admission: Arc<tokio::sync::Semaphore>,
+    /// Shared FIFO concurrency limiter and shutdown drainer for blocking snap serving jobs
+    /// across all inbound and outbound peer connections (`GetAccountRange`, `GetStorageRanges`,
+    /// `GetByteCodes`, `GetTrieNodes`, and `Snap2GetBlockAccessLists`).
+    pub(crate) snap_serving_limiter: crate::snap::SnapServingLimiter,
+    /// Shared FIFO concurrency limiter and shutdown drainer for expensive ETH/68–71 serving
+    /// jobs (`GetBlockHeaders`, `GetBlockBodies`, `GetReceipts68/69/70`, `GetBlockAccessLists`).
+    pub(crate) eth_serving_limiter: crate::rlpx::serving_limiter::BlockingServingLimiter,
+    /// Dedicated 1-permit FIFO limiter for outbound eth/72 `GetCells` serving so CPU-heavy
+    /// KZG cell expansion cannot consume DB-serving slots.
+    pub(crate) cells_serving_limiter: crate::rlpx::serving_limiter::BlockingServingLimiter,
+    /// Node-wide FIFO concurrency limiter and bounded queue for regular P2P transaction
+    /// admission (`Message::Transactions` and regular branches of `PooledTransactions{,72}`).
+    /// Kept independent of `kzg_verify_limiter()`.
+    pub(crate) tx_admission_limiter: crate::rlpx::tx_admission::TxAdmissionLimiter,
+    /// Node-wide shutdown token; each established connection derives a child token so node
+    /// shutdown cancels queued and in-flight serving and admission across all connections.
+    pub(crate) shutdown: CancellationToken,
 }
 
 /// Max concurrent inbound connections (peer_table TARGET_PEERS = 100, plus headroom for
 /// pre-handshake churn and short-lived overlap).
 const MAX_INBOUND_CONNECTIONS: usize = 150;
+
+/// Computes the node-wide concurrent snap/eth serving cap from the host's fast CPU count:
+/// `(fast_cpus / 3).clamp(1, 4)` (`2` on 6-thread hosts, `4` on 16-thread hosts).
+pub(crate) fn snap_serving_permits_for_cpus(fast_cpus: usize) -> usize {
+    (fast_cpus / 3).clamp(1, 4)
+}
+
+/// Default node-wide concurrent snap/eth serving cap for this host.
+pub(crate) fn default_snap_serving_permits() -> usize {
+    snap_serving_permits_for_cpus(ethrex_common::utils::effective_fast_cpus())
+}
+
+/// Dedicated 1-permit cap for outbound eth/72 `GetCells` serving.
+pub(crate) const CELLS_SERVING_PERMITS: usize = 1;
 
 impl P2PContext {
     #[allow(clippy::too_many_arguments)]
@@ -109,7 +141,52 @@ impl P2PContext {
             tx_broadcaster,
             initial_lookup_interval: lookup_interval,
             inbound_admission: Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS)),
+            snap_serving_limiter: crate::snap::SnapServingLimiter::new(
+                default_snap_serving_permits(),
+            ),
+            eth_serving_limiter: crate::rlpx::serving_limiter::BlockingServingLimiter::new(
+                default_snap_serving_permits(),
+            ),
+            cells_serving_limiter: crate::rlpx::serving_limiter::BlockingServingLimiter::new(
+                CELLS_SERVING_PERMITS,
+            ),
+            tx_admission_limiter: crate::rlpx::tx_admission::TxAdmissionLimiter::for_cpus(
+                ethrex_common::utils::effective_fast_cpus(),
+            ),
+            shutdown: CancellationToken::new(),
         })
+    }
+
+    /// Closes snap serving, ETH serving, `GetCells` serving, and regular P2P transaction
+    /// admission, and cancels all connection-scoped tokens immediately (non-blocking) so
+    /// active blocking workers begin unwinding right away.
+    pub fn begin_snap_serving_shutdown(&self) {
+        self.shutdown.cancel();
+        self.snap_serving_limiter.close();
+        self.eth_serving_limiter.close();
+        self.cells_serving_limiter.close();
+        self.tx_admission_limiter.close();
+    }
+
+    /// Waits for all admitted blocking P2P serving and regular transaction admission jobs
+    /// to finish (bounded by `timeout`). Returns `true` iff all four limiters drained before
+    /// `timeout`.
+    pub async fn drain_snap_serving(&self, timeout: Duration) -> bool {
+        let (snap_ok, eth_ok, cells_ok, tx_ok) = tokio::join!(
+            self.snap_serving_limiter.drain(timeout),
+            self.eth_serving_limiter.drain(timeout),
+            self.cells_serving_limiter.drain(timeout),
+            self.tx_admission_limiter.drain(timeout),
+        );
+        snap_ok && eth_ok && cells_ok && tx_ok
+    }
+
+    /// Cancels all connection-scoped snap serving tokens, closes the shared snap serving
+    /// limiter, and drains admitted blocking snap jobs (bounded by `timeout`) so no snap
+    /// serving worker outlives shutdown or holds storage handles during DB flush.
+    pub async fn shutdown_snap_serving(&self, timeout: Duration) -> bool {
+        self.begin_snap_serving_shutdown();
+        self.drain_snap_serving(timeout).await
     }
 }
 
@@ -187,6 +264,12 @@ pub async fn start_network(
     // decides what the node announces, discovery only republishes.
     let fork_id_rx = spawn_fork_id_publisher(&context, initial_fork_id);
 
+    #[cfg(feature = "ethrexdb")]
+    let seed_snap = context.storage.is_inline_merkle_v2()
+        && (config.discv4_enabled || config.discv5_enabled)
+        && context.storage.get_chain_config().chain_id == 1
+        && !context.blockchain.is_synced()
+        && !std::env::var("ETHREXDB_SNAP_DNS").is_ok_and(|v| v == "0");
     DiscoveryServer::spawn(
         context.local_node.clone(),
         local_node_record,
@@ -203,6 +286,18 @@ pub async fn start_network(
         error!("Failed to start discovery server: {e}");
     })?;
 
+    #[cfg(feature = "ethrexdb")]
+    if seed_snap {
+        let table = context.table.clone();
+        let blockchain = context.blockchain.clone();
+        let shutdown = context.shutdown.clone();
+        context.tracker.spawn(async move {
+            tokio::select! {
+                _ = shutdown.cancelled() => {},
+                _ = crate::discovery::snap_dns::bootstrap_and_maintain(table, blockchain) => {},
+            }
+        });
+    }
     context.tracker.spawn(serve_p2p_requests(context.clone()));
 
     Ok(())
@@ -296,13 +391,17 @@ impl PhaseCounters {
     }
 }
 
+#[allow(clippy::as_conversions)]
 pub async fn periodically_show_peer_stats_during_syncing(
     blockchain: Arc<Blockchain>,
     peer_table: &PeerTable,
 ) {
     let start = std::time::Instant::now();
+    let sync_start_telemetry = SNAP_TELEMETRY.snapshot();
     let mut previous_step = CurrentStepValue::None;
     let mut phase_start_time = std::time::Instant::now();
+    let mut last_interval_time = std::time::Instant::now();
+    let mut prev_telemetry = sync_start_telemetry;
     let mut sync_started_logged = false;
 
     // Track metrics at phase start for phase summaries
@@ -317,7 +416,10 @@ pub async fn periodically_show_peer_stats_during_syncing(
                 return;
             }
             // Log sync complete summary
-            let total_elapsed = format_duration(start.elapsed());
+            let total_duration = start.elapsed();
+            let total_elapsed = format_duration(total_duration);
+            let final_telemetry = SNAP_TELEMETRY.snapshot();
+            let total_report = final_telemetry.report_since(&sync_start_telemetry, total_duration);
             let headers_downloaded = METRICS.downloaded_headers.get();
             let accounts_downloaded = METRICS.downloaded_account_tries.load(Ordering::Relaxed);
             let storage_downloaded = METRICS.storage_leaves_downloaded.get();
@@ -353,11 +455,28 @@ pub async fn periodically_show_peer_stats_during_syncing(
             );
             info!("│ {:<76}│", headers_accounts);
             let storage_bytecodes = format!(
-                "  Storage: {:<14} │  Bytecodes: {}",
+                "  Unique slots: {:<10} │  Dedup slots: {} │ Bytecodes: {}",
                 format_thousands(storage_downloaded),
+                format_thousands(total_report.shared_root_dedup_slots),
                 format_thousands(bytecodes_downloaded)
             );
             info!("│ {:<76}│", storage_bytecodes);
+            let rates_line = format!(
+                "  Rates: {} B/s net │ {} unique/s │ {} persisted/s",
+                format_thousands(total_report.network_bytes_per_sec),
+                format_thousands(total_report.unique_verified_slots_per_sec),
+                format_thousands(total_report.persisted_slots_per_sec),
+            );
+            info!("│ {:<76}│", rates_line);
+            let timing_line = format!(
+                "  Time(ms): wait_peer={} verify={} disk={} rebuild={} heal={}",
+                total_report.wait_peer_ms,
+                total_report.verify_cpu_ms,
+                total_report.disk_write_ms,
+                total_report.rebuild_ms,
+                total_report.healing_ms,
+            );
+            info!("│ {:<76}│", timing_line);
             let healed = format!(
                 "  Healed: {} state paths + {} storage accounts",
                 format_thousands(healed_accounts),
@@ -366,6 +485,20 @@ pub async fn periodically_show_peer_stats_during_syncing(
             info!("│ {:<76}│", healed);
             info!(
                 "╰──────────────────────────────────────────────────────────────────────────────╯"
+            );
+            info!(
+                network_bytes_per_sec = total_report.network_bytes_per_sec,
+                unique_verified_slots_per_sec = total_report.unique_verified_slots_per_sec,
+                persisted_slots_per_sec = total_report.persisted_slots_per_sec,
+                shared_root_dedup_slots = total_report.shared_root_dedup_slots,
+                wait_peer_ms = total_report.wait_peer_ms,
+                verify_cpu_ms = total_report.verify_cpu_ms,
+                disk_write_ms = total_report.disk_write_ms,
+                rebuild_ms = total_report.rebuild_ms,
+                healing_ms = total_report.healing_ms,
+                hedges_triggered = total_report.hedges_triggered,
+                hedges_won = total_report.hedges_won,
+                "Snap sync final separated telemetry"
             );
             return;
         }
@@ -466,6 +599,9 @@ pub async fn periodically_show_peer_stats_during_syncing(
         // Log phase-specific progress update
         let phase_elapsed = phase_start_time.elapsed();
         let total_elapsed = format_duration(start.elapsed());
+        let telemetry_now_ts = std::time::Instant::now();
+        let interval_elapsed = telemetry_now_ts.saturating_duration_since(last_interval_time);
+        let current_telemetry = SNAP_TELEMETRY.snapshot();
 
         log_phase_progress(
             current_step,
@@ -475,6 +611,7 @@ pub async fn periodically_show_peer_stats_during_syncing(
             &prev_interval,
         )
         .await;
+        log_separated_telemetry_interval(&current_telemetry, &prev_telemetry, interval_elapsed);
 
         // Push progress + peer health to Prometheus
         #[cfg(feature = "metrics")]
@@ -492,8 +629,10 @@ pub async fn periodically_show_peer_stats_during_syncing(
             ethrex_metrics::sync::METRICS_SYNC.set_inflight_requests(inflight);
         }
 
-        // Update previous interval counters for next rate calculation
+        // Update previous interval counters using the exact snapshot timestamp to prevent clock skew.
         prev_interval = PhaseCounters::capture_current();
+        prev_telemetry = current_telemetry;
+        last_interval_time = telemetry_now_ts;
 
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
@@ -596,6 +735,7 @@ async fn phase_metrics(step: CurrentStepValue, phase_start: &PhaseCounters) -> S
 /// Interval in seconds between progress updates
 const PROGRESS_INTERVAL_SECS: u64 = 30;
 
+#[allow(clippy::as_conversions)]
 async fn log_phase_progress(
     step: CurrentStepValue,
     phase_elapsed: Duration,
@@ -760,9 +900,32 @@ async fn log_phase_progress(
     }
 }
 
+fn log_separated_telemetry_interval(
+    current: &SnapTelemetrySnapshot,
+    previous: &SnapTelemetrySnapshot,
+    elapsed: Duration,
+) {
+    let report = current.report_since(previous, elapsed);
+    info!(
+        network_bytes_per_sec = report.network_bytes_per_sec,
+        unique_verified_slots_per_sec = report.unique_verified_slots_per_sec,
+        persisted_slots_per_sec = report.persisted_slots_per_sec,
+        shared_root_dedup_slots = report.shared_root_dedup_slots,
+        wait_peer_ms = report.wait_peer_ms,
+        verify_cpu_ms = report.verify_cpu_ms,
+        disk_write_ms = report.disk_write_ms,
+        rebuild_ms = report.rebuild_ms,
+        healing_ms = report.healing_ms,
+        hedges_triggered = report.hedges_triggered,
+        hedges_won = report.hedges_won,
+        "Snap sync separated telemetry"
+    );
+}
+
 /// Push snap sync progress to Prometheus gauges (from METRICS atomics).
 /// Called each polling cycle. Rates are NOT computed here — use rate() in Grafana.
 #[cfg(feature = "metrics")]
+#[allow(clippy::as_conversions)]
 fn push_sync_prometheus_metrics(step: CurrentStepValue) {
     use ethrex_metrics::sync::METRICS_SYNC;
     use std::sync::atomic::Ordering::Relaxed;
@@ -832,6 +995,7 @@ fn push_sync_prometheus_metrics(step: CurrentStepValue) {
     }
 }
 
+#[allow(clippy::as_conversions)]
 fn progress_bar(percentage: f64, width: usize) -> String {
     let clamped_percentage = percentage.clamp(0.0, 100.0);
     let filled = ((clamped_percentage / 100.0) * width as f64) as usize;
@@ -926,4 +1090,21 @@ fn spawn_fork_id_publisher(
         }
     });
     rx
+}
+
+#[cfg(test)]
+mod snap_serving_cap_tests {
+    use super::snap_serving_permits_for_cpus;
+
+    #[test]
+    fn snap_serving_permits_scales_with_fast_cpus() {
+        assert_eq!(snap_serving_permits_for_cpus(0), 1);
+        assert_eq!(snap_serving_permits_for_cpus(1), 1);
+        assert_eq!(snap_serving_permits_for_cpus(3), 1);
+        assert_eq!(snap_serving_permits_for_cpus(6), 2);
+        assert_eq!(snap_serving_permits_for_cpus(9), 3);
+        assert_eq!(snap_serving_permits_for_cpus(12), 4);
+        assert_eq!(snap_serving_permits_for_cpus(16), 4);
+        assert_eq!(snap_serving_permits_for_cpus(64), 4);
+    }
 }

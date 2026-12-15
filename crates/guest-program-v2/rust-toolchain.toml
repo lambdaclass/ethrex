@@ -1,5 +1,5 @@
-# This workspace needs Rust 1.95 or newer (`if let` match guards), so it pins its own toolchain
-# rather than inheriting ethrex's. bin/zisk builds with ZisK's own toolchain instead.
+# Matches the root pinned nightly toolchain so fuzz-diff compiles and fuzzes ethrex-levm with its
+# default `nightly-tco` interpreter. bin/zisk builds with ZisK's own toolchain instead.
 [toolchain]
-channel = "1.97.1"
+channel = "nightly-2026-11-30"
 profile = "default"

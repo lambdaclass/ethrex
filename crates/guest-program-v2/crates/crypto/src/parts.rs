@@ -15,6 +15,10 @@
 //! `keccak256_resumed` hashes another message from the last of them its own leading blocks still
 //! match: the post-state root re-hashes an edited trie node from the state its unchanged leading
 //! blocks left when the witness index hashed the node.
+//!
+//! The `unsafe` code here runs under Miri (.github/scripts/miri.sh, `parts::tests::miri_`), so
+//! every block must say why it is sound.
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use core::mem::MaybeUninit;
 
@@ -1288,6 +1292,105 @@ mod tests {
                     HostCrypto.keccak256(&bytes)
                 );
                 assert_eq!(HostCrypto.sha256_parts(&parts), HostCrypto.sha256(&bytes));
+            }
+        }
+    }
+
+    // Miri-sized versions of the tests above, against the same oracle (`HostCrypto`, over
+    // tiny-keccak's one-shot `Keccak`), on the lengths and offsets where the `unsafe` code
+    // (`as_bytes`/`as_bytes_mut`, `lanes`, `with_capacity`, `copy_capacity`) and the aligned
+    // and misaligned block paths change behaviour. .github/scripts/miri.sh runs them
+    // (`parts::tests::miri_`) under Stacked and Tree Borrows; the exhaustive tests above take
+    // hours under Miri.
+
+    /// Rest lengths around the 136-byte rate: empty, one byte, a block less or more one byte,
+    /// a whole block, two blocks less one byte, two blocks, and a [`BRANCH_TAIL`]-byte tail
+    /// (the resumed hash's second first-absorption path).
+    const MIRI_RESTS: [usize; 8] = [0, 1, 135, 136, 137, BRANCH_TAIL, 271, 272];
+
+    #[test]
+    fn miri_one_shot_and_parts_at_the_rate_boundary_and_every_offset() {
+        let (mut whole, mut first, mut second) = (Vec::new(), Vec::new(), Vec::new());
+        for length in [0usize, 1, 135, 136, 137, 272, 273] {
+            let bytes = data(length);
+            let expected = HostCrypto.keccak256(&bytes);
+            for offset in 0..8 {
+                let placed = at_offset(&mut whole, &bytes, offset);
+                assert_eq!(
+                    keccak256(placed, tiny_keccak::keccakf),
+                    expected,
+                    "{length} bytes at offset {offset}"
+                );
+                // Two parts cut so that the first stops short of, reaches or straddles the
+                // rate, each misaligned differently.
+                for cut in [0usize, 1, 135, 136, 137]
+                    .into_iter()
+                    .filter(|cut| *cut <= length)
+                {
+                    let parts = [
+                        at_offset(&mut first, &bytes[..cut], offset),
+                        at_offset(&mut second, &bytes[cut..], (offset + 3) % 8),
+                    ];
+                    assert_eq!(
+                        keccak256_parts(&parts, tiny_keccak::keccakf),
+                        expected,
+                        "{length} bytes cut at {cut}, offset {offset}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn miri_resumed_hashing_at_the_rate_boundary_and_every_offset() {
+        let mut buffer = Vec::new();
+        // A trie branch's length: three kept states and a BRANCH_TAIL-byte tail.
+        let original = data(532);
+        let mut kept = [[0u64; 25]; 3];
+        let (hash, count) = keccak256_keeping(&original, &mut kept, tiny_keccak::keccakf);
+        assert_eq!(hash, HostCrypto.keccak256(&original));
+        assert_eq!(count, 3);
+        assert_eq!(kept[..], states_after_blocks(&original)[..3]);
+        for blocks in 1..=3 {
+            for rest_len in MIRI_RESTS {
+                let rest: Vec<u8> = data(rest_len + 7).split_off(7);
+                let mut whole = original[..blocks * KECCAK_RATE].to_vec();
+                whole.extend_from_slice(&rest);
+                let expected = HostCrypto.keccak256(&whole);
+                for offset in 0..8 {
+                    let placed = at_offset(&mut buffer, &rest, offset);
+                    assert_eq!(
+                        keccak256_resumed_from(&kept[blocks - 1], placed, tiny_keccak::keccakf),
+                        expected,
+                        "{blocks} blocks, then {rest_len} bytes at offset {offset}"
+                    );
+                }
+                // Through `keccak256_resumed`, which finds the shared blocks itself.
+                assert_eq!(
+                    keccak256_resumed(&whole, &original, &kept, tiny_keccak::keccakf),
+                    expected,
+                    "{blocks} blocks, then {rest_len} bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn miri_keeping_at_the_rate_boundary_and_every_offset() {
+        let mut buffer = Vec::new();
+        for length in [135usize, 136, 137, 271, 272, 273, 532] {
+            let bytes = data(length);
+            let expected = HostCrypto.keccak256(&bytes);
+            let states = states_after_blocks(&bytes);
+            for offset in 0..8 {
+                let placed = at_offset(&mut buffer, &bytes, offset);
+                // The slots start as garbage: every kept lane must be written.
+                let mut kept = [[0xa5u64; 25]; 2];
+                let (hash, count) = keccak256_keeping(placed, &mut kept, tiny_keccak::keccakf);
+                assert_eq!(hash, expected, "{length} bytes at offset {offset}");
+                assert_eq!(count, (length / KECCAK_RATE).min(2));
+                assert_eq!(kept[..count], states[..count]);
+                assert!(kept[count..].iter().all(|state| *state == [0xa5u64; 25]));
             }
         }
     }

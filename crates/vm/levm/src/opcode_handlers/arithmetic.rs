@@ -177,17 +177,66 @@ pub struct OpMulModHandler;
 impl OpcodeHandler for OpMulModHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
-        vm.current_call_frame
-            .increase_consumed_gas(gas_cost::MULMOD)?;
+        // Validate gas and stack depth before invoking `Crypto::mulmod256` (so OOG / stack
+        // underflow never call the provider), while deferring gas deduction and stack mutation
+        // until after a custom provider returns so unwinding leaves an exact, retryable
+        // pre-instruction checkpoint.
+        let cost =
+            i64::try_from(gas_cost::MULMOD).map_err(|_| crate::errors::InternalError::Overflow)?;
+        if vm.current_call_frame.gas_remaining < cost {
+            vm.current_call_frame
+                .increase_consumed_gas(gas_cost::MULMOD)?;
+        }
+        let Ok(&[multiplicand, multiplier, modulus]) = vm.current_call_frame.stack.peek::<3>()
+        else {
+            vm.current_call_frame
+                .increase_consumed_gas(gas_cost::MULMOD)?;
+            return Err(crate::errors::ExceptionalHalt::StackUnderflow.into());
+        };
 
-        let [multiplicand, multiplier, modulus] = *vm.current_call_frame.stack.pop()?;
         if modulus.is_zero() || multiplicand.is_zero() || multiplier.is_zero() {
+            vm.current_call_frame
+                .increase_consumed_gas(gas_cost::MULMOD)?;
+            let _ = vm.current_call_frame.stack.pop::<3>()?;
             vm.current_call_frame.stack.push_zero()?;
+        } else if vm.crypto.is_native_keccak256() {
+            let product_mod = u256_div::mul_mod(multiplicand, multiplier, modulus);
+            vm.current_call_frame
+                .increase_consumed_gas(gas_cost::MULMOD)?;
+            let _ = vm.current_call_frame.stack.pop::<3>()?;
+            vm.current_call_frame.stack.push(product_mod)?;
         } else {
             let a_bytes = multiplicand.to_big_endian();
             let b_bytes = multiplier.to_big_endian();
             let m_bytes = modulus.to_big_endian();
-            let result_bytes = vm.crypto.mulmod256(&a_bytes, &b_bytes, &m_bytes);
+            struct MulModUnwindGuard<'a> {
+                call_frame: &'a mut crate::call_frame::CallFrame,
+                opcode_tracer: &'a mut crate::opcode_tracer::LevmOpcodeTracer,
+                completed: bool,
+            }
+            impl Drop for MulModUnwindGuard<'_> {
+                #[inline]
+                fn drop(&mut self) {
+                    self.call_frame.memory.refresh_cached_base_no_alloc();
+                    if !self.completed {
+                        self.call_frame.pc = self.call_frame.pc.saturating_sub(1);
+                        self.opcode_tracer.rollback_last_step();
+                    }
+                }
+            }
+            let crypto = vm.crypto;
+            let mut guard = MulModUnwindGuard {
+                call_frame: &mut vm.current_call_frame,
+                opcode_tracer: &mut vm.opcode_tracer,
+                completed: false,
+            };
+            let result_bytes = crypto.mulmod256(&a_bytes, &b_bytes, &m_bytes);
+            guard.call_frame.memory.refresh_cached_base()?;
+            guard.completed = true;
+            drop(guard);
+            vm.current_call_frame
+                .increase_consumed_gas(gas_cost::MULMOD)?;
+            let _ = vm.current_call_frame.stack.pop::<3>()?;
             let product_mod = U256::from_big_endian(&result_bytes);
             vm.current_call_frame.stack.push(product_mod)?;
         }
@@ -250,7 +299,7 @@ impl OpcodeHandler for OpClzHandler {
     clippy::indexing_slicing,
     reason = "i + j < 4, and a 64x64-bit product plus two words fits in 128 bits"
 )]
-fn wrapping_mul(a: &U256, b: &U256) -> U256 {
+pub(crate) fn wrapping_mul(a: &U256, b: &U256) -> U256 {
     let mut product = [0u64; 4];
     for i in 0..4 {
         let mut carry = 0u64;
@@ -274,7 +323,7 @@ fn wrapping_mul(a: &U256, b: &U256) -> U256 {
     clippy::arithmetic_side_effects,
     reason = "shift amounts and the exponent bit index stay below 256"
 )]
-fn wrapping_pow(base: U256, exponent: U256) -> U256 {
+pub(crate) fn wrapping_pow(base: U256, exponent: U256) -> U256 {
     if exponent.is_zero() {
         return U256::one();
     }
@@ -327,7 +376,7 @@ fn wrapping_pow(base: U256, exponent: U256) -> U256 {
     clippy::indexing_slicing,
     reason = "byte_index < 31, so the sign bit is below 255 and its word below 4"
 )]
-fn sign_extend(byte_index: U256, value: U256) -> U256 {
+pub(crate) fn sign_extend(byte_index: U256, value: U256) -> U256 {
     let byte_index = match usize::try_from(byte_index) {
         Ok(i) if i < 31 => i,
         _ => return value,

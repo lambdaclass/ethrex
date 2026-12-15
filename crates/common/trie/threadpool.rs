@@ -41,10 +41,12 @@ impl<'scope> ThreadPool<'scope> {
         }
     }
 
+    #[allow(clippy::unwrap_used)]
     pub fn execute(&self, task: Box<dyn 'scope + Send + FnOnce()>) {
         self.nice_sender.send(task).unwrap();
     }
 
+    #[allow(clippy::unwrap_used)]
     pub fn execute_priority(&self, task: Box<dyn 'scope + Send + FnOnce()>) {
         self.priority_sender.send(task).unwrap();
     }

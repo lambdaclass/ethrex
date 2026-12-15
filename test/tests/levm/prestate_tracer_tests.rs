@@ -35,6 +35,7 @@ fn call_contract_tx(contract: Address, sender: Address, slot: H256, nonce: u64) 
             cell
         },
         cached_canonical: OnceCell::new(),
+        verified_digest: Default::default(),
     };
     Transaction::EIP1559Transaction(tx)
 }
@@ -403,6 +404,7 @@ fn prestate_diff_includes_created_account() {
                 cell
             },
             cached_canonical: OnceCell::new(),
+            verified_digest: Default::default(),
         };
         Transaction::EIP1559Transaction(inner)
     };
@@ -931,6 +933,7 @@ fn prestate_diff_post_emits_only_changed_fields() {
                 cell
             },
             cached_canonical: OnceCell::new(),
+            verified_digest: Default::default(),
         };
         Transaction::EIP1559Transaction(inner)
     };

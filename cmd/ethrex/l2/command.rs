@@ -1,5 +1,5 @@
 use crate::{
-    cli::{DB_ETHREX_DEV_L1, DB_ETHREX_DEV_L2, remove_db},
+    cli::remove_db,
     initializers::{init_l1, init_store, init_tracing},
     l2::{
         self,
@@ -70,7 +70,7 @@ impl L2Command {
 
         let args = std::env::args().skip(2).collect::<Vec<_>>();
         let args_with_program = std::iter::once("init".to_string())
-            .chain(args.into_iter())
+            .chain(args)
             .collect::<Vec<_>>();
 
         let matches = app.try_get_matches_from(args_with_program)?;
@@ -78,21 +78,51 @@ impl L2Command {
         let (log_filter_handler, _guard) = l2::init_tracing(&init_options);
         let mut l2_options = init_options;
 
+        // Validate L2 backend compatibility BEFORE dev-mode `remove_db` or option replacement so
+        // `--storage-backend ethrexdb` / `ETHREX_STORAGE_BACKEND=ethrexdb` is always rejected
+        // up front and never performs destructive dev-mode cleanup first.
+        if l2_options.node_opts.storage_backend == crate::cli::StorageBackendArg::Ethrexdb
+            || std::env::var("ETHREX_STORAGE_BACKEND")
+                .ok()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("ethrexdb"))
+        {
+            return Err(eyre::eyre!(
+                "EthrexDB hybrid backend (`--storage-backend ethrexdb`) is currently supported for L1 nodes only; L2 requires MPT state trie storage for prover witness generation"
+            ));
+        }
+
+        // Keep any embedded L1 handle (including its `DatadirLock`) alive for the entire L2
+        // process lifetime rather than dropping it at the end of the dev-mode block.
+        let mut _embedded_l1_handle = None;
         if l2_options.node_opts.dev {
             println!("Removing L1 and L2 databases...");
-            remove_db(DB_ETHREX_DEV_L1.as_ref(), true);
-            remove_db(DB_ETHREX_DEV_L2.as_ref(), true);
+            let l1_default_opts = crate::cli::Options::default_l1();
+            let l2_default_opts = crate::cli::Options::default_l2();
+            let l1_effective_datadir = crate::cli::compute_effective_datadir(
+                &l1_default_opts.datadir,
+                &crate::initializers::get_network(&l1_default_opts),
+                l1_default_opts.dev,
+            );
+            let l2_effective_datadir = crate::cli::compute_effective_datadir(
+                &l2_default_opts.datadir,
+                &crate::initializers::get_network(&l2_default_opts),
+                l2_default_opts.dev,
+            );
+            remove_db(&l1_default_opts.datadir, true)?;
+            if l1_effective_datadir != l1_default_opts.datadir {
+                remove_db(&l1_effective_datadir, true)?;
+            }
+            remove_db(&l2_default_opts.datadir, true)?;
+            if l2_effective_datadir != l2_default_opts.datadir {
+                remove_db(&l2_effective_datadir, true)?;
+            }
             println!("Initializing L1");
-            init_l1(
-                crate::cli::Options::default_l1(),
-                log_filter_handler.clone(),
-            )
-            .await?;
+            _embedded_l1_handle = Some(init_l1(l1_default_opts, log_filter_handler.clone()).await?);
             println!("Deploying contracts...");
             let contract_addresses =
                 l2::deployer::deploy_l1_contracts(l2::deployer::DeployerOptions::default()).await?;
 
-            l2_options.node_opts = crate::cli::Options::default_l2();
+            l2_options.node_opts = l2_default_opts;
             l2_options.populate_with_defaults();
             l2_options
                 .sequencer_opts
@@ -282,6 +312,7 @@ pub enum Command {
 }
 
 impl Command {
+    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     pub async fn run(self) -> eyre::Result<()> {
         match &self {
             Command::Prover {
@@ -298,7 +329,7 @@ impl Command {
                 prover_client_options,
             } => ethrex_l2_prover::init_client(prover_client_options.into()).await,
             Self::RemoveDB { datadir, force } => {
-                remove_db(&datadir, force);
+                remove_db(&datadir, force)?;
             }
             Command::BlobsSaver {
                 l1_eth_rpc,
@@ -395,6 +426,20 @@ impl Command {
                 let rollup_store_type = ethrex_storage_rollup::EngineTypeRollup::SQL;
                 #[cfg(not(feature = "l2-sql"))]
                 let rollup_store_type = ethrex_storage_rollup::EngineTypeRollup::InMemory;
+
+                // Acquire exclusive datadir lock whenever any selected store is persistent
+                // (RocksDB or SQL rollup store, or any non-memory path).
+                let _datadir_lock = if cfg!(feature = "rocksdb")
+                    || cfg!(feature = "l2-sql")
+                    || !crate::utils::is_memory_datadir(&store_path)
+                {
+                    init_datadir(&store_path);
+                    Some(crate::labs_self_heal::DatadirLock::try_acquire(
+                        &store_path,
+                    )?)
+                } else {
+                    None
+                };
 
                 // Init stores
                 let store = Store::new_from_genesis(
@@ -562,6 +607,12 @@ impl Command {
                 pause_contracts,
             } => {
                 init_datadir(&datadir);
+                let _datadir_lock =
+                    if cfg!(feature = "l2-sql") || !crate::utils::is_memory_datadir(&datadir) {
+                        Some(crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?)
+                    } else {
+                        None
+                    };
                 let rollup_store_dir = datadir.join("rollup_store");
                 let owner_contract_options = ContractCallOptions {
                     contract_address,

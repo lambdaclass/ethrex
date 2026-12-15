@@ -69,6 +69,9 @@ impl OpcodeHandler for OpCoinbaseHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::COINBASE)?;
 
+        if let Some(reads) = vm.db.tx_reads.as_mut() {
+            reads.env.used_coinbase = true;
+        }
         vm.current_call_frame
             .stack
             .push(address_to_word(vm.env.coinbase))?;
@@ -85,6 +88,9 @@ impl OpcodeHandler for OpTimestampHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::TIMESTAMP)?;
 
+        if let Some(reads) = vm.db.tx_reads.as_mut() {
+            reads.env.used_timestamp = true;
+        }
         vm.current_call_frame.stack.push(vm.env.timestamp.into())?;
 
         Ok(OpcodeResult::Continue)
@@ -115,6 +121,9 @@ impl OpcodeHandler for OpPrevRandaoHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::PREVRANDAO)?;
 
+        if let Some(reads) = vm.db.tx_reads.as_mut() {
+            reads.env.used_prevrandao = true;
+        }
         // After Paris, `PREVRANDAO` is the prev_randao (or current_random) field.
         // Source: https://eips.ethereum.org/EIPS/eip-4399
         #[expect(unsafe_code, reason = "safe")]
@@ -136,6 +145,9 @@ impl OpcodeHandler for OpGasLimitHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::GASLIMIT)?;
 
+        if let Some(reads) = vm.db.tx_reads.as_mut() {
+            reads.env.used_gaslimit = true;
+        }
         vm.current_call_frame
             .stack
             .push(vm.env.block_gas_limit.into())?;

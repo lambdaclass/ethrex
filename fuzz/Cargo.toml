@@ -1,0 +1,120 @@
+[package]
+name = "ethrex-fuzz"
+version = "0.0.0"
+edition = "2024"
+authors = ["LambdaClass"]
+license = "MIT OR Apache-2.0"
+description = "cargo-fuzz (libFuzzer) targets for the ethrex decoders peers and API clients can feed"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# A standalone workspace: the fuzz targets need a nightly toolchain (pinned in
+# ./rust-toolchain.toml), so they stay out of the root workspace and its default
+# members, and normal builds and CI never compile them.
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4.10"
+bytes = "1.6.0"
+ethereum-types = { version = "0.15.1", default-features = false, features = ["ethbloom"] }
+ethrex-rlp = { path = "../crates/common/rlp" }
+ethrex-common = { path = "../crates/common" }
+ethrex-trie = { path = "../crates/common/trie" }
+ethrex-crypto = { path = "../crates/common/crypto" }
+ethrex-p2p = { path = "../crates/networking/p2p", features = ["fuzzing"] }
+# `test-utils` builds an RPC context over an in-memory store, so the RPC targets drive the
+# node's own request handling without a listening server.
+ethrex-rpc = { path = "../crates/networking/rpc", features = ["test-utils"] }
+ethrex-blockchain = { path = "../crates/blockchain" }
+ethrex-storage = { path = "../crates/storage" }
+secp256k1 = { version = "0.30.0", default-features = false, features = ["global-context", "recovery"] }
+serde_json = { version = "1.0.117", features = ["raw_value"] }
+tokio = { version = "1.41.1", features = ["rt", "rt-multi-thread", "macros"] }
+hex = "0.4.3"
+tokio-util = "0.7.15"
+
+[lints.clippy]
+unwrap_used = "deny"
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "rlp_decode"
+path = "fuzz_targets/rlp_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rlp_roundtrip"
+path = "fuzz_targets/rlp_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rlpx_frame"
+path = "fuzz_targets/rlpx_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rlpx_handshake"
+path = "fuzz_targets/rlpx_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "p2p_message"
+path = "fuzz_targets/p2p_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "block_headers"
+path = "fuzz_targets/block_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "discv4_packet"
+path = "fuzz_targets/discv4_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "discv5_packet"
+path = "fuzz_targets/discv5_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "enr"
+path = "fuzz_targets/enr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rpc_request"
+path = "fuzz_targets/rpc_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raw_transaction"
+path = "fuzz_targets/raw_transaction.rs"
+test = false
+doc = false
+bench = false

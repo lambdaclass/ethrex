@@ -1,0 +1,6 @@
+[toolchain]
+# cargo-fuzz needs nightly (`-Zsanitizer`). Pinned so local runs and CI build the
+# same compiler; bump it deliberately. Only this directory uses it.
+channel = "nightly-2026-11-30"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

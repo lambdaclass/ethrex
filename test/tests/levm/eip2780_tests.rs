@@ -359,6 +359,7 @@ fn legacy_call(nonce: u64, gas: u64, to: Address, value: U256) -> Transaction {
         s: U256::zero(),
         inner_hash: OnceCell::new(),
         sender_cache: OnceCell::new(),
+        verified_digest: Default::default(),
     })
 }
 

@@ -165,6 +165,7 @@ pub enum Message {
 }
 
 impl Message {
+    #[allow(clippy::arithmetic_side_effects)]
     pub const fn code(&self, eth_version: EthCapVersion) -> u8 {
         match self {
             Message::Hello(_) => HelloMessage::CODE,
@@ -251,6 +252,7 @@ impl Message {
             }
         }
     }
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn decode(
         msg_id: u8,
         data: &[u8],
@@ -492,6 +494,7 @@ impl Message {
 
     /// For a response to a request in [`Self::routed_request_id`], reads the request id
     /// without decoding the rest of the message. `None` for every other message code.
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn routed_response_id(
         msg_id: u8,
         data: &[u8],

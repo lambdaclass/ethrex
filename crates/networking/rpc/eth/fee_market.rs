@@ -1,10 +1,15 @@
+use std::sync::Arc;
+
 use ethrex_blockchain::payload::calc_gas_limit;
+#[cfg(test)]
+use ethrex_common::types::Block;
 use ethrex_common::{
     U256,
     constants::GAS_PER_BLOB,
     types::{
-        Block, BlockHeader, ELASTICITY_MULTIPLIER, Fork, ForkBlobSchedule, Transaction,
-        calc_excess_blob_gas, calculate_base_fee_per_blob_gas, calculate_base_fee_per_gas,
+        BlockHash, BlockHeader, BlockNumber, ChainConfig, ELASTICITY_MULTIPLIER, Fork,
+        ForkBlobSchedule, Transaction, calc_excess_blob_gas, calculate_base_fee_per_blob_gas,
+        calculate_base_fee_per_gas,
     },
 };
 use serde::Serialize;
@@ -12,8 +17,10 @@ use serde_json::{Value, value::RawValue};
 use tracing::debug;
 
 use crate::{
-    eth::block::{get_block_body, pruned_history},
-    rpc::{RpcApiContext, RpcHandler},
+    cache::{FeeHistoryBlockEntry, RpcResultCache, map_each_in_order},
+    eth::block::{get_block_body, pruned_history, run_build},
+    response::RpcOutput,
+    rpc::{RawRpcHandler, RpcApiContext, RpcHandler},
     types::block_identifier::BlockIdentifier,
     utils::{RpcErr, parse_json_hex},
 };
@@ -22,6 +29,15 @@ use ethrex_storage::Store;
 // Those are some offspec constants
 const MAX_PERCENTILE_ARRAY_LEN: usize = 128;
 const MAX_BLOCK_COUNT: u64 = 1024;
+
+/// Most blocks a fee history answered in place, on the async worker, from kept per-block
+/// entries may span: checking them costs a canonical hash read each.
+const MAX_IN_PLACE_BLOCKS: u64 = 256;
+/// Most reward values a fee history answered in place may hold, so formatting them stays
+/// cheap enough for an async worker.
+const MAX_IN_PLACE_REWARDS: u64 = 2048;
+/// Fewest blocks missing from the cache for which their entries are built in parallel.
+const PARALLEL_FILL_MIN_BLOCKS: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct FeeHistoryRequest {
@@ -87,16 +103,42 @@ impl RpcHandler for FeeHistoryRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        self.fee_history(&context, |response| {
+            serde_json::to_value(response).map_err(|error| RpcErr::Internal(error.to_string()))
+        })
+        .await
+    }
+}
+
+impl RawRpcHandler for FeeHistoryRequest {
+    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        self.fee_history(&context, |response| RpcOutput::serialize(&response))
+            .await
+    }
+}
+
+impl FeeHistoryRequest {
+    /// The request's fee history, handed to `finish`.
+    ///
+    /// Each block's fields are kept by its hash (see [`crate::cache`]), its rewards' sorted
+    /// fees too once asked for. A short history all of whose blocks are kept is answered in
+    /// place. Any other history of more than one block, or with rewards, is read, computed
+    /// and finished on a blocking thread once a build permit is free, so its header and
+    /// body reads, its sorts and its serialization stay off the async workers; there the
+    /// entries missing are built, in parallel when many are, and kept.
+    async fn fee_history<T: Send + 'static>(
+        &self,
+        context: &RpcApiContext,
+        finish: fn(FeeHistoryResponse) -> Result<T, RpcErr>,
+    ) -> Result<T, RpcErr> {
         let storage = &context.storage;
-        let config = storage.get_chain_config();
         debug!(
             "Requested fee history for {} blocks starting from {}",
             self.block_count, self.newest_block
         );
 
         if self.block_count == 0 {
-            return serde_json::to_value(FeeHistoryResponse::default())
-                .map_err(|error| RpcErr::Internal(error.to_string()));
+            return finish(FeeHistoryResponse::default());
         }
 
         let (start_block, end_block) = get_range(
@@ -106,6 +148,357 @@ impl RpcHandler for FeeHistoryRequest {
             !self.reward_percentiles.is_empty(),
         )
         .await?;
+        if let Some(response) = in_place_fee_history(
+            storage,
+            &context.result_cache,
+            start_block,
+            end_block,
+            &self.reward_percentiles,
+            context.gas_ceil,
+        )? {
+            return finish(response);
+        }
+        let inline = start_block == end_block && self.reward_percentiles.is_empty();
+        let mut retried = false;
+        loop {
+            let fill = FeeHistoryFill {
+                storage: storage.clone(),
+                cache: context.result_cache.clone(),
+                start_block,
+                end_block,
+                reward_percentiles: self.reward_percentiles.clone(),
+                gas_ceil: context.gas_ceil,
+            };
+            let missing_body =
+                match run_build(context, inline, move || Ok(fill.run()?.map(finish))).await? {
+                    Ok(output) => return output,
+                    Err(block_number) => block_number,
+                };
+            // Read as `get_block_body` reads a body it cannot find: pruned history is an
+            // error, and backfill may have stored it since, which a second scan then sees.
+            if retried || get_block_body(storage, missing_body).await?.is_none() {
+                return Err(RpcErr::Internal(format!(
+                    "Could not get body for block {missing_body}"
+                )));
+            }
+            retried = true;
+        }
+    }
+}
+
+/// The fee history of blocks `start_block..=end_block` if every block's entry is kept, with
+/// its sorted fees when `reward_percentiles` asks for rewards, and the history is short
+/// enough to answer in place; `None` otherwise, for the full computation to answer.
+fn in_place_fee_history(
+    storage: &Store,
+    cache: &RpcResultCache,
+    start_block: BlockNumber,
+    end_block: BlockNumber,
+    reward_percentiles: &[f32],
+    gas_ceil: u64,
+) -> Result<Option<FeeHistoryResponse>, RpcErr> {
+    let block_count = end_block - start_block + 1;
+    let rewards = block_count.saturating_mul(reward_percentiles.len() as u64);
+    if block_count > MAX_IN_PLACE_BLOCKS || rewards > MAX_IN_PLACE_REWARDS {
+        return Ok(None);
+    }
+    let need_rewards = !reward_percentiles.is_empty();
+    let mut entries = Vec::with_capacity(block_count as usize);
+    let mut end_hash = None;
+    for block_number in start_block..=end_block {
+        let Some(hash) = storage.get_canonical_block_hash_sync(block_number)? else {
+            return Ok(None);
+        };
+        let Some(entry) = cache
+            .cached_fee_history(&hash)
+            .filter(|entry| !need_rewards || entry.sorted_priority_fees.is_some())
+        else {
+            return Ok(None);
+        };
+        entries.push(entry);
+        end_hash = Some(hash);
+    }
+    let Some(end_header) = end_hash
+        .map(|hash| storage.get_block_header_by_hash(hash))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    fee_history_response(
+        &storage.get_chain_config(),
+        start_block,
+        &entries,
+        &end_header,
+        reward_percentiles,
+        gas_ceil,
+    )
+    .map(Some)
+}
+
+/// The blocks a fee history covers and what it needs to compute it from the cache, filling
+/// what the cache misses, on any thread.
+struct FeeHistoryFill {
+    storage: Store,
+    cache: Arc<RpcResultCache>,
+    start_block: BlockNumber,
+    end_block: BlockNumber,
+    reward_percentiles: Vec<f32>,
+    gas_ceil: u64,
+}
+
+impl FeeHistoryFill {
+    /// The fee history of blocks `start_block..=end_block`, or the first block whose body
+    /// the rewards need and the store does not hold, as [`FeeHistoryScan::run`] gives
+    /// them. Each block's entry is taken from the cache when kept, with its sorted fees if
+    /// rewards are asked for, and otherwise read, on the build pool when many are, and
+    /// kept. Reads the store on the calling thread, so call from a blocking context.
+    fn run(self) -> Result<Result<FeeHistoryResponse, BlockNumber>, RpcErr> {
+        let Self {
+            storage,
+            cache,
+            start_block,
+            end_block,
+            reward_percentiles,
+            gas_ceil,
+        } = self;
+        let config = storage.get_chain_config();
+        let need_rewards = !reward_percentiles.is_empty();
+        let mut blocks = Vec::with_capacity((end_block - start_block + 1) as usize);
+        let mut missing = Vec::new();
+        for block_number in start_block..=end_block {
+            let hash = storage.get_canonical_block_hash_sync(block_number)?;
+            let kept = hash
+                .and_then(|hash| cache.cached_fee_history(&hash))
+                .filter(|entry| !need_rewards || entry.sorted_priority_fees.is_some());
+            if kept.is_none() {
+                missing.push((block_number, hash));
+            }
+            blocks.push((hash, kept));
+        }
+        let mut built = map_each_in_order(
+            &missing,
+            PARALLEL_FILL_MIN_BLOCKS,
+            |&(block_number, hash)| {
+                fee_history_entry(&storage, &config, block_number, hash, need_rewards)
+            },
+        )
+        .into_iter();
+        // In block order, so the first block that cannot be read is the one reported.
+        let mut entries = Vec::with_capacity(blocks.len());
+        let mut end_hash = None;
+        for (hash, kept) in blocks {
+            let entry = match kept {
+                Some(entry) => entry,
+                None => {
+                    let Some(entry) = built.next() else {
+                        return Err(RpcErr::Internal("Fee history entry not built".to_string()));
+                    };
+                    let (hash, entry) = match entry? {
+                        Ok(built) => built,
+                        Err(block_number) => return Ok(Err(block_number)),
+                    };
+                    let entry = Arc::new(entry);
+                    cache.insert_fee_history(hash, entry.clone());
+                    entry
+                }
+            };
+            entries.push(entry);
+            end_hash = hash;
+        }
+        let end_header = end_hash
+            .map(|hash| storage.get_block_header_by_hash(hash))
+            .transpose()?
+            .flatten()
+            .ok_or_else(|| missing_header(end_block))?;
+        fee_history_response(
+            &config,
+            start_block,
+            &entries,
+            &end_header,
+            &reward_percentiles,
+            gas_ceil,
+        )
+        .map(Ok)
+    }
+}
+
+fn missing_header(block_number: BlockNumber) -> RpcErr {
+    RpcErr::Internal(format!("Could not get header for block {block_number}"))
+}
+
+/// The fee history entry of block `block_number`, whose canonical hash is `hash`, read from
+/// its header and, when `need_rewards`, from its body, with its hash; or the block's number
+/// when its body is needed and not stored.
+fn fee_history_entry(
+    storage: &Store,
+    config: &ChainConfig,
+    block_number: BlockNumber,
+    hash: Option<BlockHash>,
+    need_rewards: bool,
+) -> Result<Result<(BlockHash, FeeHistoryBlockEntry), BlockNumber>, RpcErr> {
+    let header = match hash {
+        Some(hash) => storage.get_block_header_by_hash(hash)?,
+        None => None,
+    };
+    let (Some(hash), Some(header)) = (hash, header) else {
+        return Err(missing_header(block_number));
+    };
+    let blob_schedule_opt = config.get_fork_blob_schedule(header.timestamp);
+    let max_blob_gas_per_block = blob_schedule_opt.map(|schedule| schedule.max * GAS_PER_BLOB);
+    let blob_gas_used_ratio = match (header.blob_gas_used, max_blob_gas_per_block) {
+        (Some(blob_gas_used), Some(max_blob_gas)) => blob_gas_used as f64 / max_blob_gas as f64,
+        _ => 0.0,
+    };
+    let blob_schedule = blob_schedule_opt.unwrap_or_default();
+    let base_fee_per_gas = header.base_fee_per_gas.unwrap_or_default();
+    let sorted_priority_fees = if need_rewards {
+        let Some(body) = storage.get_block_body_by_hash_sync(hash)? else {
+            return Ok(Err(block_number));
+        };
+        Some(sorted_priority_fees(&body.transactions, base_fee_per_gas).into())
+    } else {
+        None
+    };
+    Ok(Ok((
+        hash,
+        FeeHistoryBlockEntry {
+            base_fee_per_gas,
+            base_fee_per_blob_gas: calculate_base_fee_per_blob_gas(
+                header.excess_blob_gas.unwrap_or_default(),
+                blob_schedule.base_fee_update_fraction,
+            ),
+            gas_used_ratio: header.gas_used as f64 / header.gas_limit as f64,
+            blob_gas_used_ratio,
+            sorted_priority_fees,
+        },
+    )))
+}
+
+/// The fee history of the blocks from `oldest_block` whose `entries` are given in order,
+/// with the fees projected for the block after `end_header`'s, the last of them.
+fn fee_history_response(
+    config: &ChainConfig,
+    oldest_block: BlockNumber,
+    entries: &[Arc<FeeHistoryBlockEntry>],
+    end_header: &BlockHeader,
+    reward_percentiles: &[f32],
+    gas_ceil: u64,
+) -> Result<FeeHistoryResponse, RpcErr> {
+    let blob_schedule = config
+        .get_fork_blob_schedule(end_header.timestamp)
+        .unwrap_or_default();
+    let fork = config.get_fork(end_header.timestamp);
+    let (next_base_fee_per_gas, next_base_fee_per_blob_gas) =
+        project_next_block_base_fee_values(end_header, blob_schedule, fork, gas_ceil)?;
+    let u64_to_hex_str = |x: u64| format!("0x{x:x}");
+    let u256_to_hex_str = |x: U256| format!("{x:#x}");
+    let reward = if reward_percentiles.is_empty() {
+        Vec::new()
+    } else {
+        entries
+            .iter()
+            .map(|entry| {
+                let fees = entry.sorted_priority_fees.as_deref().unwrap_or_default();
+                percentiles_of(fees, reward_percentiles)
+                    .into_iter()
+                    .map(u64_to_hex_str)
+                    .collect()
+            })
+            .collect()
+    };
+    Ok(FeeHistoryResponse {
+        oldest_block: u64_to_hex_str(oldest_block),
+        base_fee_per_gas: entries
+            .iter()
+            .map(|entry| entry.base_fee_per_gas)
+            .chain(std::iter::once(next_base_fee_per_gas))
+            .map(u64_to_hex_str)
+            .collect(),
+        base_fee_per_blob_gas: entries
+            .iter()
+            .map(|entry| entry.base_fee_per_blob_gas)
+            .chain(std::iter::once(next_base_fee_per_blob_gas))
+            .map(u256_to_hex_str)
+            .collect(),
+        gas_used_ratio: entries.iter().map(|entry| entry.gas_used_ratio).collect(),
+        blob_gas_used_ratio: entries
+            .iter()
+            .map(|entry| entry.blob_gas_used_ratio)
+            .collect(),
+        reward,
+    })
+}
+
+/// The effective priority fees of `transactions` in a block whose base fee is
+/// `base_fee_per_gas`, sorted.
+fn sorted_priority_fees(transactions: &[Transaction], base_fee_per_gas: u64) -> Vec<u64> {
+    let mut fees: Vec<u64> = transactions
+        .iter()
+        .map(|transaction| match transaction {
+            Transaction::LegacyTransaction(_) | Transaction::EIP2930Transaction(_) => 0,
+            Transaction::EIP1559Transaction(t) => t
+                .max_priority_fee_per_gas
+                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
+            Transaction::EIP4844Transaction(t) => t
+                .max_priority_fee_per_gas
+                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
+            Transaction::EIP7702Transaction(t) => t
+                .max_priority_fee_per_gas
+                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
+            Transaction::PrivilegedL2Transaction(t) => t
+                .max_priority_fee_per_gas
+                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
+            Transaction::FeeTokenTransaction(t) => t
+                .max_priority_fee_per_gas
+                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
+            Transaction::FrameTransaction(t) => t
+                .max_priority_fee_per_gas
+                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
+        })
+        .collect();
+    fees.sort();
+    fees
+}
+
+/// The fee at each of `percentiles` among the `sorted` fees of a block, `0` for a block
+/// without transactions.
+fn percentiles_of(sorted: &[u64], percentiles: &[f32]) -> Vec<u64> {
+    let t_len = sorted.len() as f32;
+    percentiles
+        .iter()
+        .map(|x: &f32| {
+            let i = (x * t_len / 100_f32) as usize;
+            sorted.get(i).copied().unwrap_or_default()
+        })
+        .collect()
+}
+
+/// The blocks a fee history covers and what it needs to compute it, on any thread: the
+/// computation without the cache, which the cached one must match.
+#[cfg(test)]
+struct FeeHistoryScan {
+    storage: Store,
+    config: ChainConfig,
+    start_block: BlockNumber,
+    end_block: BlockNumber,
+    reward_percentiles: Vec<f32>,
+    gas_ceil: u64,
+}
+
+#[cfg(test)]
+impl FeeHistoryScan {
+    /// The fee history of blocks `start_block..=end_block`, or the first block whose body
+    /// the rewards need and the store does not hold. Reads the store on the calling thread.
+    fn run(self) -> Result<Result<FeeHistoryResponse, BlockNumber>, RpcErr> {
+        let Self {
+            storage,
+            config,
+            start_block,
+            end_block,
+            reward_percentiles,
+            gas_ceil,
+        } = self;
         let oldest_block = start_block;
         let block_count = (end_block - start_block + 1) as usize;
         let mut base_fee_per_gas = vec![0_u64; block_count + 1];
@@ -148,31 +541,28 @@ impl RpcHandler for FeeHistoryRequest {
 
             if block_number == end_block {
                 (base_fee_per_gas[idx + 1], base_fee_per_blob_gas[idx + 1]) =
-                    project_next_block_base_fee_values(
-                        &header,
-                        blob_schedule,
-                        fork,
-                        context.gas_ceil,
-                    )?;
+                    project_next_block_base_fee_values(&header, blob_schedule, fork, gas_ceil)?;
             }
             // Only the rewards need the block's transactions, so its body is read
             // only when percentiles are requested.
-            if !self.reward_percentiles.is_empty() {
-                let body = get_block_body(storage, block_number)
-                    .await?
-                    .ok_or(RpcErr::Internal(format!(
-                        "Could not get body for block {block_number}"
-                    )))?;
+            if !reward_percentiles.is_empty() {
+                let body = match storage.get_canonical_block_hash_sync(block_number)? {
+                    Some(block_hash) => storage.get_block_body_by_hash_sync(block_hash)?,
+                    None => None,
+                };
+                let Some(body) = body else {
+                    return Ok(Err(block_number));
+                };
                 reward.push(calculate_percentiles_for_block(
                     Block::new(header, body),
-                    &self.reward_percentiles,
+                    &reward_percentiles,
                 ));
             }
         }
 
         let u64_to_hex_str = |x: u64| format!("0x{x:x}");
         let u256_to_hex_str = |x: U256| format!("{x:#x}");
-        let response = FeeHistoryResponse {
+        Ok(Ok(FeeHistoryResponse {
             oldest_block: u64_to_hex_str(oldest_block),
             base_fee_per_gas: base_fee_per_gas.into_iter().map(u64_to_hex_str).collect(),
             base_fee_per_blob_gas: base_fee_per_blob_gas
@@ -185,8 +575,7 @@ impl RpcHandler for FeeHistoryRequest {
                 .into_iter()
                 .map(|v| v.into_iter().map(u64_to_hex_str).collect())
                 .collect(),
-        };
-        serde_json::to_value(response).map_err(|error| RpcErr::Internal(error.to_string()))
+        }))
     }
 }
 
@@ -249,6 +638,7 @@ async fn get_range(
     Ok((start_block_num, finish_block_num))
 }
 
+#[cfg(test)]
 fn calculate_percentiles_for_block(block: Block, percentiles: &[f32]) -> Vec<u64> {
     let base_fee_per_gas = block.header.base_fee_per_gas.unwrap_or_default();
     let mut effective_priority_fees: Vec<u64> = block
@@ -342,5 +732,369 @@ mod tests {
         );
         assert_eq!(without_rewards, with_rewards);
         assert_eq!(without_rewards["gasUsedRatio"].as_array().unwrap().len(), 5);
+    }
+
+    /// A fee history SHALL hold each block's fields as its header has them and its rewards
+    /// as its body gives them, and SHALL be serialized as the response is, byte for byte,
+    /// whether computed in place or on a blocking thread.
+    #[tokio::test]
+    async fn fee_history_matches_the_stored_blocks() {
+        let storage = setup_store().await;
+        add_eip1559_tx_blocks(&storage, 5, 10).await;
+        let context = default_context_with_storage(storage.clone()).await;
+        let percentiles = vec![10.0, 50.0, 90.0];
+        for (block_count, reward_percentiles) in [
+            (1, vec![]),
+            (1, percentiles.clone()),
+            (3, vec![]),
+            (5, percentiles.clone()),
+        ] {
+            let request = FeeHistoryRequest {
+                block_count,
+                newest_block: BlockIdentifier::Number(5),
+                reward_percentiles: reward_percentiles.clone(),
+            };
+            let RpcOutput::Raw(raw) = request.handle_raw(context.clone()).await.unwrap() else {
+                panic!("expected a serialized result");
+            };
+            let value = request.handle(context.clone()).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), value);
+            let oldest = 6 - block_count;
+            assert_eq!(value["oldestBlock"], format!("{oldest:#x}"));
+            for (index, number) in (oldest..=5).enumerate() {
+                let header = storage.get_block_header(number).unwrap().unwrap();
+                assert_eq!(
+                    value["baseFeePerGas"][index],
+                    format!("{:#x}", header.base_fee_per_gas.unwrap_or_default())
+                );
+                assert_eq!(
+                    value["gasUsedRatio"][index],
+                    header.gas_used as f64 / header.gas_limit as f64
+                );
+                if !reward_percentiles.is_empty() {
+                    let body = storage.get_block_body(number).await.unwrap().unwrap();
+                    let rewards: Vec<String> = calculate_percentiles_for_block(
+                        Block::new(header, body),
+                        &reward_percentiles,
+                    )
+                    .into_iter()
+                    .map(|reward| format!("{reward:#x}"))
+                    .collect();
+                    assert_eq!(value["reward"][index], serde_json::json!(rewards));
+                }
+            }
+            let response: FeeHistoryResponse = {
+                let scan = FeeHistoryScan {
+                    storage: storage.clone(),
+                    config: storage.get_chain_config(),
+                    start_block: oldest,
+                    end_block: 5,
+                    reward_percentiles,
+                    gas_ceil: context.gas_ceil,
+                };
+                scan.run().unwrap().unwrap()
+            };
+            assert_eq!(
+                raw.as_ref(),
+                serde_json::to_vec(&response).unwrap().as_slice()
+            );
+        }
+    }
+
+    /// A header of block `number` whose fee fields vary with it and with `tag`, which also
+    /// sets it apart from another block at the same height.
+    fn varied_header(number: u64, tag: u8) -> BlockHeader {
+        let tag_value = u64::from(tag);
+        BlockHeader {
+            number,
+            timestamp: number * 12,
+            base_fee_per_gas: Some(1_000_000_000 + number * 7_919 + tag_value * 13),
+            gas_limit: 30_000_000,
+            gas_used: (number * 1_234_567 + tag_value * 99_991) % 30_000_000,
+            blob_gas_used: Some((number % 7) * 131_072),
+            excess_blob_gas: Some(number * 65_536),
+            extra_data: vec![tag].into(),
+            ..Default::default()
+        }
+    }
+
+    /// The transactions of a block at `number`: none for some, legacy ones and EIP-1559
+    /// ones with fees above and below the base fee for the others.
+    fn varied_transactions(number: u64, tag: u8) -> Vec<Transaction> {
+        use ethrex_common::types::{EIP1559Transaction, LegacyTransaction};
+        (0..(number + u64::from(tag)) % 6)
+            .map(|i| {
+                if i % 3 == 2 {
+                    return Transaction::LegacyTransaction(LegacyTransaction {
+                        nonce: i,
+                        ..Default::default()
+                    });
+                }
+                Transaction::EIP1559Transaction(EIP1559Transaction {
+                    nonce: i,
+                    max_fee_per_gas: 999_000_000 + (number * (i + 1) * 31_337) % 500_000_000,
+                    max_priority_fee_per_gas: (number + i + u64::from(tag)) * 1_000,
+                    ..Default::default()
+                })
+            })
+            .collect()
+    }
+
+    /// Stores blocks `numbers` tagged `tag` as canonical, each in full except the ones
+    /// `headers_only` lists, stored without their bodies, and returns their hashes.
+    async fn store_fee_blocks(
+        storage: &Store,
+        numbers: std::ops::RangeInclusive<u64>,
+        tag: u8,
+        headers_only: &[u64],
+    ) -> Vec<(u64, BlockHash)> {
+        use ethrex_common::types::BlockBody;
+        let mut canonical = Vec::new();
+        for number in numbers {
+            let block = Block::new(
+                varied_header(number, tag),
+                BlockBody {
+                    transactions: varied_transactions(number, tag),
+                    ommers: Default::default(),
+                    withdrawals: Default::default(),
+                },
+            );
+            canonical.push((number, block.hash()));
+            if headers_only.contains(&number) {
+                storage.add_block_headers(vec![block.header]).await.unwrap();
+            } else {
+                storage.add_block(block).await.unwrap();
+            }
+        }
+        let (head_number, head_hash) = *canonical.last().unwrap();
+        storage
+            .forkchoice_update(canonical.clone(), head_number, head_hash, None, None)
+            .await
+            .unwrap();
+        canonical
+    }
+
+    /// The fee history of `block_count` blocks up to `newest` computed without the cache,
+    /// serialized.
+    async fn uncached(
+        context: &RpcApiContext,
+        block_count: u64,
+        newest: u64,
+        reward_percentiles: &[f32],
+    ) -> Vec<u8> {
+        let storage = &context.storage;
+        let (start_block, end_block) = get_range(
+            storage,
+            block_count,
+            &BlockIdentifier::Number(newest),
+            !reward_percentiles.is_empty(),
+        )
+        .await
+        .unwrap();
+        let response = FeeHistoryScan {
+            storage: storage.clone(),
+            config: storage.get_chain_config(),
+            start_block,
+            end_block,
+            reward_percentiles: reward_percentiles.to_vec(),
+            gas_ceil: context.gas_ceil,
+        }
+        .run()
+        .unwrap()
+        .unwrap();
+        serde_json::to_vec(&response).unwrap()
+    }
+
+    /// `eth_feeHistory`'s serialized answer.
+    async fn served(
+        context: &RpcApiContext,
+        block_count: u64,
+        newest: u64,
+        reward_percentiles: &[f32],
+    ) -> Result<Vec<u8>, RpcErr> {
+        let request = FeeHistoryRequest {
+            block_count,
+            newest_block: BlockIdentifier::Number(newest),
+            reward_percentiles: reward_percentiles.to_vec(),
+        };
+        match request.handle_raw(context.clone()).await? {
+            RpcOutput::Raw(raw) => Ok(raw.to_vec()),
+            RpcOutput::Value(_) => panic!("expected a serialized result"),
+        }
+    }
+
+    /// The entries kept for blocks `from..=to`: how many there are, and how many of them
+    /// hold their sorted fees.
+    fn kept_entries(context: &RpcApiContext, from: u64, to: u64) -> (usize, usize) {
+        (from..=to).fold((0, 0), |(kept, with_fees), number| {
+            let hash = context
+                .storage
+                .get_canonical_block_hash_sync(number)
+                .unwrap()
+                .unwrap();
+            match context.result_cache.cached_fee_history(&hash) {
+                Some(entry) => (
+                    kept + 1,
+                    with_fees + usize::from(entry.sorted_priority_fees.is_some()),
+                ),
+                None => (kept, with_fees),
+            }
+        })
+    }
+
+    /// A fee history SHALL be byte for byte what the computation without the cache gives,
+    /// whether its blocks are all missing from the cache and filled in parallel, all kept
+    /// and answered in place, kept without the fees its rewards need and filled again, or
+    /// some kept and some not, for any reward percentiles; and filling SHALL keep each
+    /// block's entry, with its fees once rewards were asked for.
+    #[tokio::test]
+    async fn fee_histories_from_the_cache_match_the_uncached_computation() {
+        let storage = setup_store().await;
+        store_fee_blocks(&storage, 1..=40, 0, &[]).await;
+        let context = default_context_with_storage(storage).await;
+        let percentiles: Vec<f32> = vec![0.0, 10.0, 25.5, 50.0, 90.0, 99.9, 100.0];
+
+        // Cold, 40 blocks missing at once, without rewards: kept without fees.
+        assert_eq!(kept_entries(&context, 1, 40), (0, 0));
+        let cold = served(&context, 40, 40, &[]).await.unwrap();
+        assert_eq!(cold, uncached(&context, 40, 40, &[]).await);
+        assert_eq!(kept_entries(&context, 1, 40), (40, 0));
+        // Warm: answered in place.
+        let (start, end) = (1, 40);
+        let in_place = in_place_fee_history(
+            &context.storage,
+            &context.result_cache,
+            start,
+            end,
+            &[],
+            context.gas_ceil,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(serde_json::to_vec(&in_place).unwrap(), cold);
+        assert_eq!(served(&context, 40, 40, &[]).await.unwrap(), cold);
+        // Kept without fees, so rewards fill every entry again, with its fees.
+        assert!(
+            in_place_fee_history(
+                &context.storage,
+                &context.result_cache,
+                start,
+                end,
+                &percentiles,
+                context.gas_ceil,
+            )
+            .unwrap()
+            .is_none()
+        );
+        let with_rewards = served(&context, 40, 40, &percentiles).await.unwrap();
+        assert_eq!(with_rewards, uncached(&context, 40, 40, &percentiles).await);
+        assert_eq!(kept_entries(&context, 1, 40), (40, 40));
+        // Any percentiles, any sub-range, answered from the entries kept.
+        for (block_count, newest, reward_percentiles) in [
+            (1, 40, vec![]),
+            (1, 40, vec![50.0]),
+            (5, 33, vec![1.0, 2.0, 3.0]),
+            (17, 17, percentiles.clone()),
+            (40, 40, vec![33.3, 66.6]),
+            (40, 40, vec![]),
+        ] {
+            let expected = uncached(&context, block_count, newest, &reward_percentiles).await;
+            assert_eq!(
+                served(&context, block_count, newest, &reward_percentiles)
+                    .await
+                    .unwrap(),
+                expected,
+                "{block_count} {newest} {reward_percentiles:?}"
+            );
+        }
+        // Too many reward values to answer in place, still answered from the entries.
+        let many: Vec<f32> = (0..100).map(|p| p as f32).collect();
+        assert!(
+            in_place_fee_history(
+                &context.storage,
+                &context.result_cache,
+                start,
+                end,
+                &many,
+                context.gas_ceil,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            served(&context, 40, 40, &many).await.unwrap(),
+            uncached(&context, 40, 40, &many).await
+        );
+
+        // Partly kept: the blocks after 40 are not.
+        store_fee_blocks(&context.storage, 41..=60, 0, &[]).await;
+        assert_eq!(kept_entries(&context, 41, 60), (0, 0));
+        assert_eq!(
+            served(&context, 30, 60, &percentiles).await.unwrap(),
+            uncached(&context, 30, 60, &percentiles).await
+        );
+        assert_eq!(kept_entries(&context, 31, 60), (30, 30));
+    }
+
+    /// After a reorg, a fee history SHALL hold the blocks now canonical, never entries kept
+    /// for the blocks the reorg replaced at the same heights.
+    #[tokio::test]
+    async fn fee_histories_follow_a_reorg() {
+        let storage = setup_store().await;
+        let before = store_fee_blocks(&storage, 1..=20, 0, &[]).await;
+        let context = default_context_with_storage(storage).await;
+        let percentiles = vec![20.0, 80.0];
+        let old = served(&context, 20, 20, &percentiles).await.unwrap();
+        assert_eq!(old, uncached(&context, 20, 20, &percentiles).await);
+
+        let after = store_fee_blocks(&context.storage, 12..=20, 1, &[]).await;
+        assert_ne!(before[11..], after[..]);
+        let new = served(&context, 20, 20, &percentiles).await.unwrap();
+        assert_eq!(new, uncached(&context, 20, 20, &percentiles).await);
+        assert_ne!(new, old);
+        // Both chains' entries are kept, each by its own hash.
+        let (_, replaced) = before[19];
+        assert!(context.result_cache.cached_fee_history(&replaced).is_some());
+    }
+
+    /// A body the rewards need and the store does not hold SHALL fail the fee history at
+    /// the first such block, as without the cache, leaving the history without rewards
+    /// answered; once the body is stored, the rewards SHALL be answered.
+    #[tokio::test]
+    async fn a_missing_body_fails_the_rewards_until_it_is_stored() {
+        let storage = setup_store().await;
+        let blocks = store_fee_blocks(&storage, 1..=30, 0, &[7, 9]).await;
+        let context = default_context_with_storage(storage).await;
+        let percentiles = vec![50.0];
+
+        let error = served(&context, 30, 30, &percentiles).await.unwrap_err();
+        assert!(
+            matches!(&error, RpcErr::Internal(message) if message == "Could not get body for block 7"),
+            "{error:?}"
+        );
+        assert_eq!(
+            served(&context, 30, 30, &[]).await.unwrap(),
+            uncached(&context, 30, 30, &[]).await
+        );
+
+        for number in [7, 9] {
+            let (_, hash) = blocks[number as usize - 1];
+            context
+                .storage
+                .add_block_body(
+                    hash,
+                    ethrex_common::types::BlockBody {
+                        transactions: varied_transactions(number, 0),
+                        ommers: Default::default(),
+                        withdrawals: Default::default(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            served(&context, 30, 30, &percentiles).await.unwrap(),
+            uncached(&context, 30, 30, &percentiles).await
+        );
     }
 }

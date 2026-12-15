@@ -36,7 +36,7 @@
             "type": "prometheus",
             "uid": "prom-001"
           },
-          "description": "",
+          "description": "Each line is that client's own last-block gauge, sampled per block, with no windowing or quantiles for any client. Clients time different scopes (reth: engine-tree insert; nethermind: ProcessBranch; ethrex: validate+execute+merkle+store), so read this as a trend, not a leaderboard. For a like-for-like comparison use L1 Client Comparison, which times engine_newPayload from each node's Lighthouse.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -125,24 +125,11 @@
                 "uid": "prom-001"
               },
               "editorMode": "code",
-              "expr": "reth_engine_rpc_new_payload_gas_per_second{instance=\"reth-mainnet-1:6060\", quantile=\"0.999\"}",
+              "expr": "reth_consensus_engine_beacon_new_payload_gas_per_second_last{instance=\"reth-mainnet-1:6060\"}",
               "hide": false,
-              "legendFormat": "reth mainnet p99.9",
+              "legendFormat": "reth mainnet",
               "range": true,
               "refId": "A"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "prom-001"
-              },
-              "editorMode": "code",
-              "expr": "reth_engine_rpc_new_payload_gas_per_second{instance=\"reth-mainnet-1:6060\", quantile=\"0.5\"}",
-              "hide": false,
-              "instant": false,
-              "legendFormat": "reth mainnet p50",
-              "range": true,
-              "refId": "E"
             },
             {
               "datasource": {
@@ -163,10 +150,10 @@
                 "uid": "prom-001"
               },
               "editorMode": "code",
-              "expr": "chain_mgasps{instance=\"geth-mainnet-1:6060\", job=\"geth\", quantile=\"0.999\"} * 1000000",
+              "expr": "chain_mgasps{instance=\"geth-mainnet-1:6060\", job=\"geth\", quantile=\"0.5\"} * 1000000",
               "hide": true,
               "instant": false,
-              "legendFormat": "geth mainnet p99.9",
+              "legendFormat": "geth mainnet",
               "range": true,
               "refId": "D"
             },
@@ -182,32 +169,6 @@
               "legendFormat": "{{ instance }}",
               "range": true,
               "refId": "B"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "prom-001"
-              },
-              "editorMode": "code",
-              "expr": "histogram_quantile(0.999, rate(gigagas_histogram_bucket{job=\"ethrex L1\", instance=~\"$instance(:\\\\d+)?$\"}[30s])) * 1000000000",
-              "hide": false,
-              "instant": false,
-              "legendFormat": "{{ instance }} p99.9",
-              "range": true,
-              "refId": "F"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "prom-001"
-              },
-              "editorMode": "code",
-              "expr": "histogram_quantile(0.5, rate(gigagas_histogram_bucket{job=\"ethrex L1\", instance=~\"$instance(:\\\\d+)?$\"}[30s])) * 1000000000",
-              "hide": false,
-              "instant": false,
-              "legendFormat": "{{ instance }} p50",
-              "range": true,
-              "refId": "G"
             }
           ],
           "title": "Ggas/s vs other clients (MAINNET)",
@@ -241,7 +202,7 @@
             "type": "prometheus",
             "uid": "prom-001"
           },
-          "description": "",
+          "description": "Each line is that client's own last-block gauge, sampled per block, with no windowing or quantiles for any client. Clients time different scopes (reth: engine-tree insert; nethermind: ProcessBranch; ethrex: validate+execute+merkle+store), so read this as a trend, not a leaderboard. For a like-for-like comparison use L1 Client Comparison, which times engine_newPayload from each node's Lighthouse.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -330,24 +291,11 @@
                 "uid": "prom-001"
               },
               "editorMode": "builder",
-              "expr": "reth_engine_rpc_new_payload_gas_per_second{instance=\"eth-mainnet-rpc:6060\", quantile=\"0.999\"}",
+              "expr": "reth_consensus_engine_beacon_new_payload_gas_per_second_last{instance=\"eth-mainnet-rpc:6060\"}",
               "hide": false,
-              "legendFormat": "reth mainnet p99.9",
+              "legendFormat": "reth mainnet",
               "range": true,
               "refId": "A"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "prom-001"
-              },
-              "editorMode": "code",
-              "expr": "reth_engine_rpc_new_payload_gas_per_second{instance=\"eth-mainnet-rpc:6060\", quantile=\"0.5\"}",
-              "hide": false,
-              "instant": false,
-              "legendFormat": "reth mainnet p50",
-              "range": true,
-              "refId": "E"
             },
             {
               "datasource": {
@@ -368,10 +316,10 @@
                 "uid": "prom-001"
               },
               "editorMode": "code",
-              "expr": "chain_mgasps{instance=\"eth-mainnet-rpc-2:6060\", job=\"geth\", quantile=\"0.999\"} * 1000000",
+              "expr": "chain_mgasps{instance=\"eth-mainnet-rpc-2:6060\", job=\"geth\", quantile=\"0.5\"} * 1000000",
               "hide": true,
               "instant": false,
-              "legendFormat": "geth mainnet p99.9",
+              "legendFormat": "geth mainnet",
               "range": true,
               "refId": "D"
             },
@@ -387,32 +335,6 @@
               "legendFormat": "{{ instance }}",
               "range": true,
               "refId": "B"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "prom-001"
-              },
-              "editorMode": "code",
-              "expr": "histogram_quantile(0.999, rate(gigagas_histogram_bucket{job=\"ethrex L1\", instance=~\"$instance(:\\\\d+)?$\"}[30s])) * 1000000000",
-              "hide": false,
-              "instant": false,
-              "legendFormat": "{{ instance }} p99.9",
-              "range": true,
-              "refId": "F"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "prom-001"
-              },
-              "editorMode": "code",
-              "expr": "histogram_quantile(0.5, rate(gigagas_histogram_bucket{job=\"ethrex L1\", instance=~\"$instance(:\\\\d+)?$\"}[30s])) * 1000000000",
-              "hide": false,
-              "instant": false,
-              "legendFormat": "{{ instance }} p50",
-              "range": true,
-              "refId": "G"
             }
           ],
           "title": "Ggas/s vs other clients (MAINNET)",
@@ -432,7 +354,7 @@
             "type": "prometheus",
             "uid": "prom-001"
           },
-          "description": "",
+          "description": "Each line is that client's own last-block gauge, sampled per block, with no windowing or quantiles for any client. Clients time different scopes (reth: engine-tree insert; nethermind: ProcessBranch; ethrex: validate+execute+merkle+store), so read this as a trend, not a leaderboard. For a like-for-like comparison use L1 Client Comparison, which times engine_newPayload from each node's Lighthouse.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -518,9 +440,9 @@
                 "uid": "prom-001"
               },
               "editorMode": "builder",
-              "expr": "reth_engine_rpc_new_payload_gas_per_second{instance=\"eth-mainnet-rpc:6060\", quantile=\"0.999\"}",
+              "expr": "reth_consensus_engine_beacon_new_payload_gas_per_second_last{instance=\"eth-mainnet-rpc:6060\"}",
               "hide": false,
-              "legendFormat": "reth mainnet p99.9",
+              "legendFormat": "reth mainnet",
               "range": true,
               "refId": "A"
             },
@@ -530,10 +452,10 @@
                 "uid": "prom-001"
               },
               "editorMode": "code",
-              "expr": "chain_mgasps{instance=\"eth-mainnet-rpc-2:6060\", job=\"geth\", quantile=\"0.999\"} * 1000000",
+              "expr": "chain_mgasps{instance=\"eth-mainnet-rpc-2:6060\", job=\"geth\", quantile=\"0.5\"} * 1000000",
               "hide": false,
               "instant": false,
-              "legendFormat": "geth mainnet p99.9",
+              "legendFormat": "geth mainnet",
               "range": true,
               "refId": "D"
             },
@@ -610,7 +532,7 @@
               "id": "renameByRegex",
               "options": {
                 "regex": "E",
-                "renamePattern": "reth mainnet p99.9 - ethrex mainnet 3.0.0"
+                "renamePattern": "reth mainnet - ethrex mainnet 3.0.0"
               }
             },
             {
@@ -624,7 +546,7 @@
               "id": "renameByRegex",
               "options": {
                 "regex": "G",
-                "renamePattern": "geth mainnet p99.9 - ethrex mainnet 3.0.0"
+                "renamePattern": "geth mainnet - ethrex mainnet 3.0.0"
               }
             },
             {
@@ -633,9 +555,9 @@
                 "include": {
                   "names": [
                     "Time",
-                    "reth mainnet p99.9 - ethrex mainnet 3.0.0",
+                    "reth mainnet - ethrex mainnet 3.0.0",
                     "nethermind mainnet - ethrex mainnet 3.0.0",
-                    "geth mainnet p99.9 - ethrex mainnet 3.0.0"
+                    "geth mainnet - ethrex mainnet 3.0.0"
                   ]
                 }
               }
@@ -648,7 +570,7 @@
             "type": "prometheus",
             "uid": "prom-001"
           },
-          "description": "",
+          "description": "Each line is that client's own last-block gauge, sampled per block, with no windowing or quantiles for any client. Clients time different scopes (reth: engine-tree insert; nethermind: ProcessBranch; ethrex: validate+execute+merkle+store), so read this as a trend, not a leaderboard. For a like-for-like comparison use L1 Client Comparison, which times engine_newPayload from each node's Lighthouse.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -734,9 +656,9 @@
                 "uid": "prom-001"
               },
               "editorMode": "builder",
-              "expr": "reth_engine_rpc_new_payload_gas_per_second{instance=\"eth-mainnet-rpc:6060\", quantile=\"0.999\"}",
+              "expr": "reth_consensus_engine_beacon_new_payload_gas_per_second_last{instance=\"eth-mainnet-rpc:6060\"}",
               "hide": false,
-              "legendFormat": "reth mainnet p99.9",
+              "legendFormat": "reth mainnet",
               "range": true,
               "refId": "A"
             },
@@ -746,10 +668,10 @@
                 "uid": "prom-001"
               },
               "editorMode": "code",
-              "expr": "chain_mgasps{instance=\"eth-mainnet-rpc-2:6060\", job=\"geth\", quantile=\"0.999\"} * 1000000",
+              "expr": "chain_mgasps{instance=\"eth-mainnet-rpc-2:6060\", job=\"geth\", quantile=\"0.5\"} * 1000000",
               "hide": false,
               "instant": false,
-              "legendFormat": "geth mainnet p99.9",
+              "legendFormat": "geth mainnet",
               "range": true,
               "refId": "D"
             },
@@ -826,7 +748,7 @@
               "id": "renameByRegex",
               "options": {
                 "regex": "E",
-                "renamePattern": "reth mainnet p99.9 - ethrex mainnet 3.0.0"
+                "renamePattern": "reth mainnet - ethrex mainnet 3.0.0"
               }
             },
             {
@@ -840,7 +762,7 @@
               "id": "renameByRegex",
               "options": {
                 "regex": "G",
-                "renamePattern": "geth mainnet p99.9 - ethrex mainnet 3.0.0"
+                "renamePattern": "geth mainnet - ethrex mainnet 3.0.0"
               }
             },
             {
@@ -849,9 +771,9 @@
                 "include": {
                   "names": [
                     "Time",
-                    "reth mainnet p99.9 - ethrex mainnet 3.0.0",
+                    "reth mainnet - ethrex mainnet 3.0.0",
                     "nethermind mainnet - ethrex mainnet 3.0.0",
-                    "geth mainnet p99.9 - ethrex mainnet 3.0.0"
+                    "geth mainnet - ethrex mainnet 3.0.0"
                   ]
                 }
               }
@@ -1043,7 +965,7 @@
             "type": "prometheus",
             "uid": "prom-001"
           },
-          "description": "",
+          "description": "Each line is that client's own last-block gauge, sampled per block, with no windowing or quantiles for any client. Clients time different scopes (reth: engine-tree insert; nethermind: ProcessBranch; ethrex: validate+execute+merkle+store), so read this as a trend, not a leaderboard. For a like-for-like comparison use L1 Client Comparison, which times engine_newPayload from each node's Lighthouse.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -1132,24 +1054,11 @@
                 "uid": "prom-001"
               },
               "editorMode": "code",
-              "expr": "reth_engine_rpc_new_payload_gas_per_second{instance=\"eth-hoodi-reth-lighthouse:6060\", quantile=\"0.999\"}",
+              "expr": "reth_consensus_engine_beacon_new_payload_gas_per_second_last{instance=\"eth-hoodi-reth-lighthouse:6060\"}",
               "hide": false,
-              "legendFormat": "reth hoodi p99.9",
+              "legendFormat": "reth hoodi",
               "range": true,
               "refId": "A"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "prom-001"
-              },
-              "editorMode": "code",
-              "expr": "reth_engine_rpc_new_payload_gas_per_second{instance=\"eth-hoodi-reth-lighthouse:6060\", quantile=\"0.5\"}",
-              "hide": false,
-              "instant": false,
-              "legendFormat": "reth hoodi p50",
-              "range": true,
-              "refId": "D"
             },
             {
               "datasource": {
@@ -1176,32 +1085,6 @@
               "legendFormat": "{{ instance }}",
               "range": true,
               "refId": "B"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "prom-001"
-              },
-              "editorMode": "code",
-              "expr": "histogram_quantile(0.999, rate(gigagas_histogram_bucket{job=\"ethrex L1\", instance=~\"$instance(:\\\\d+)?$\"}[30s])) * 1000000000",
-              "hide": false,
-              "instant": false,
-              "legendFormat": "{{ instance }} p99.9",
-              "range": true,
-              "refId": "F"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "prom-001"
-              },
-              "editorMode": "code",
-              "expr": "histogram_quantile(0.5, rate(gigagas_histogram_bucket{job=\"ethrex L1\", instance=~\"$instance(:\\\\d+)?$\"}[30s])) * 1000000000",
-              "hide": false,
-              "instant": false,
-              "legendFormat": "{{ instance }} p50",
-              "range": true,
-              "refId": "G"
             }
           ],
           "title": "Ggas/s vs other clients (HOODI)",
@@ -1221,7 +1104,7 @@
             "type": "prometheus",
             "uid": "prom-001"
           },
-          "description": "",
+          "description": "Each line is that client's own last-block gauge, sampled per block, with no windowing or quantiles for any client. Clients time different scopes (reth: engine-tree insert; nethermind: ProcessBranch; ethrex: validate+execute+merkle+store), so read this as a trend, not a leaderboard. For a like-for-like comparison use L1 Client Comparison, which times engine_newPayload from each node's Lighthouse.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -1307,9 +1190,9 @@
                 "uid": "prom-001"
               },
               "editorMode": "code",
-              "expr": "reth_engine_rpc_new_payload_gas_per_second{instance=\"eth-hoodi-reth-lighthouse:6060\", quantile=\"0.999\"}",
+              "expr": "reth_consensus_engine_beacon_new_payload_gas_per_second_last{instance=\"eth-hoodi-reth-lighthouse:6060\"}",
               "hide": false,
-              "legendFormat": "reth hoodi p99.9",
+              "legendFormat": "reth hoodi",
               "range": true,
               "refId": "A"
             },
@@ -1375,7 +1258,7 @@
               "id": "renameByRegex",
               "options": {
                 "regex": "E",
-                "renamePattern": "reth hoodi p99.9 - ethrex hoodi 1.0.0"
+                "renamePattern": "reth hoodi - ethrex hoodi 1.0.0"
               }
             },
             {
@@ -1390,7 +1273,7 @@
               "options": {
                 "include": {
                   "names": [
-                    "reth hoodi p99.9 - ethrex hoodi 1.0.0",
+                    "reth hoodi - ethrex hoodi 1.0.0",
                     "nethermind hoodi - ethrex hoodi 1.0.0",
                     "Time"
                   ]
@@ -1419,7 +1302,7 @@
             "type": "prometheus",
             "uid": "prom-001"
           },
-          "description": "",
+          "description": "Each line is that client's own last-block gauge, sampled per block, with no windowing or quantiles for any client. Clients time different scopes (reth: engine-tree insert; nethermind: ProcessBranch; ethrex: validate+execute+merkle+store), so read this as a trend, not a leaderboard. For a like-for-like comparison use L1 Client Comparison, which times engine_newPayload from each node's Lighthouse.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -1508,24 +1391,11 @@
                 "uid": "prom-001"
               },
               "editorMode": "code",
-              "expr": "reth_engine_rpc_new_payload_gas_per_second{instance=\"eth-sepolia-reth-lighthouse:6060\", quantile=\"0.999\"}",
+              "expr": "reth_consensus_engine_beacon_new_payload_gas_per_second_last{instance=\"eth-sepolia-reth-lighthouse:6060\"}",
               "hide": false,
-              "legendFormat": "reth sepolia p99.9",
+              "legendFormat": "reth sepolia",
               "range": true,
               "refId": "A"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "prom-001"
-              },
-              "editorMode": "code",
-              "expr": "reth_engine_rpc_new_payload_gas_per_second{instance=\"eth-sepolia-reth-lighthouse:6060\", quantile=\"0.5\"}",
-              "hide": false,
-              "instant": false,
-              "legendFormat": "reth sepolia p50",
-              "range": true,
-              "refId": "D"
             },
             {
               "datasource": {
@@ -1552,32 +1422,6 @@
               "legendFormat": "{{ instance }}",
               "range": true,
               "refId": "B"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "prom-001"
-              },
-              "editorMode": "code",
-              "expr": "histogram_quantile(0.999, rate(gigagas_histogram_bucket{job=\"ethrex L1\", instance=~\"$instance(:\\\\d+)?$\"}[30s])) * 1000000000",
-              "hide": false,
-              "instant": false,
-              "legendFormat": "{{ instance }} p99.9",
-              "range": true,
-              "refId": "F"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "prom-001"
-              },
-              "editorMode": "code",
-              "expr": "histogram_quantile(0.5, rate(gigagas_histogram_bucket{job=\"ethrex L1\", instance=~\"$instance(:\\\\d+)?$\"}[30s])) * 1000000000",
-              "hide": false,
-              "instant": false,
-              "legendFormat": "{{ instance }} p50",
-              "range": true,
-              "refId": "G"
             }
           ],
           "title": "Ggas/s vs other clients (SEPOLIA)",
@@ -1597,7 +1441,7 @@
             "type": "prometheus",
             "uid": "prom-001"
           },
-          "description": "",
+          "description": "Each line is that client's own last-block gauge, sampled per block, with no windowing or quantiles for any client. Clients time different scopes (reth: engine-tree insert; nethermind: ProcessBranch; ethrex: validate+execute+merkle+store), so read this as a trend, not a leaderboard. For a like-for-like comparison use L1 Client Comparison, which times engine_newPayload from each node's Lighthouse.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -1683,9 +1527,9 @@
                 "uid": "prom-001"
               },
               "editorMode": "code",
-              "expr": "reth_engine_rpc_new_payload_gas_per_second{instance=\"eth-sepolia-reth-lighthouse:6060\", quantile=\"0.999\"}",
+              "expr": "reth_consensus_engine_beacon_new_payload_gas_per_second_last{instance=\"eth-sepolia-reth-lighthouse:6060\"}",
               "hide": false,
-              "legendFormat": "reth sepolia p99.9",
+              "legendFormat": "reth sepolia",
               "range": true,
               "refId": "A"
             },
@@ -1751,7 +1595,7 @@
               "id": "renameByRegex",
               "options": {
                 "regex": "E",
-                "renamePattern": "reth sepolia p99.9 - ethrex sepolia 2.0.0"
+                "renamePattern": "reth sepolia - ethrex sepolia 2.0.0"
               }
             },
             {
@@ -1767,7 +1611,7 @@
                 "include": {
                   "names": [
                     "Time",
-                    "reth sepolia p99.9 - ethrex sepolia 2.0.0",
+                    "reth sepolia - ethrex sepolia 2.0.0",
                     "nethermind sepolia - ethrex sepolia 2.0.0"
                   ]
                 }

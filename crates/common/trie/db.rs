@@ -1,4 +1,4 @@
-use ethrex_rlp::encode::RLPEncode;
+use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 
 use crate::{Nibbles, Node, error::TrieError};
 use alloc::collections::BTreeMap;
@@ -12,7 +12,6 @@ use alloc::vec::Vec;
 // by design rather than necessity: the guest never builds a trie from a node dump.
 #[cfg(feature = "std")]
 use crate::Trie;
-#[cfg(feature = "std")]
 use ethereum_types::H256;
 #[cfg(not(feature = "std"))]
 use spin::Mutex;
@@ -37,6 +36,75 @@ pub trait TrieDB: Send + Sync {
     fn multi_get(&self, keys: &[Nibbles]) -> Vec<Result<Option<Vec<u8>>, TrieError>> {
         keys.iter().map(|k| self.get(k.clone())).collect()
     }
+    /// Resolves and RLP-decodes a trie node at `key` directly into an owned [`Node`].
+    ///
+    /// Persistent backends override this to decode zero-copy from in-memory layers or pinned
+    /// RocksDB slices without cloning an intermediate `Vec<u8>` or allocating a prefixed key.
+    fn get_decoded(&self, key: &[u8]) -> Result<Option<Node>, TrieError> {
+        self.get(Nibbles::from_hex(key.to_vec()))?
+            .filter(|rlp| !rlp.is_empty())
+            .map(|rlp| Node::decode(&rlp).map_err(TrieError::RLPDecode))
+            .transpose()
+    }
+    /// Batched counterpart to [`get_decoded`](Self::get_decoded) used by `Trie::prefetch_sorted`.
+    fn multi_get_decoded(&self, keys: &[Nibbles]) -> Vec<Result<Option<Node>, TrieError>> {
+        self.multi_get(keys)
+            .into_iter()
+            .map(|res| {
+                res?.filter(|rlp| !rlp.is_empty())
+                    .map(|rlp| Node::decode(&rlp).map_err(TrieError::RLPDecode))
+                    .transpose()
+            })
+            .collect()
+    }
+    /// Borrowed-slice counterpart to [`multi_get_decoded`](Self::multi_get_decoded) so hot
+    /// callers (such as [`Trie::prefetch_sorted`](crate::Trie::prefetch_sorted)) avoid
+    /// allocating a `Nibbles` per target key.
+    fn multi_get_decoded_slices(&self, keys: &[&[u8]]) -> Vec<Result<Option<Node>, TrieError>> {
+        let nibbles: Vec<Nibbles> = keys.iter().map(|k| Nibbles::from_slice(k)).collect();
+        self.multi_get_decoded(&nibbles)
+    }
+    /// Returns `true` when this DB inspects the parent's expected `NodeHash::Hashed` on
+    /// decoded reads (for example a prewarmed decoded-node handoff). Defaults to `false` so
+    /// ordinary backends keep the zero-overhead `multi_get_decoded_slices` path.
+    #[inline]
+    fn wants_expected_hashes(&self) -> bool {
+        false
+    }
+    /// Like [`get_decoded`](Self::get_decoded), also supplying the parent reference's expected
+    /// Keccak hash so an authenticated decoded-node handoff can verify identity before handing
+    /// off an owned [`Node`].
+    #[inline]
+    fn get_decoded_expected(
+        &self,
+        key: &[u8],
+        _expected_hash: H256,
+    ) -> Result<Option<Node>, TrieError> {
+        self.get_decoded(key)
+    }
+    /// Batched counterpart to [`get_decoded_expected`](Self::get_decoded_expected) used by
+    /// [`Trie::prefetch_sorted`](crate::Trie::prefetch_sorted) when
+    /// [`wants_expected_hashes`](Self::wants_expected_hashes) returns `true`.
+    fn multi_get_decoded_expected(
+        &self,
+        keys: &[(Nibbles, H256)],
+    ) -> Vec<Result<Option<Node>, TrieError>> {
+        let raw_keys: Vec<Nibbles> = keys.iter().map(|(k, _)| k.clone()).collect();
+        self.multi_get_decoded(&raw_keys)
+    }
+    /// Borrowed-slice counterpart to
+    /// [`multi_get_decoded_expected`](Self::multi_get_decoded_expected) used by
+    /// [`Trie::prefetch_sorted`](crate::Trie::prefetch_sorted).
+    fn multi_get_decoded_expected_slices(
+        &self,
+        keys: &[(&[u8], H256)],
+    ) -> Vec<Result<Option<Node>, TrieError>> {
+        let nibbles: Vec<(Nibbles, H256)> = keys
+            .iter()
+            .map(|(k, h)| (Nibbles::from_slice(k), *h))
+            .collect();
+        self.multi_get_decoded_expected(&nibbles)
+    }
     fn put_batch(&self, key_values: Vec<(Nibbles, Vec<u8>)>) -> Result<(), TrieError>;
     // TODO: replace putbatch with this function.
     fn put_batch_no_alloc(&self, key_values: &[(Nibbles, Node)]) -> Result<(), TrieError> {
@@ -57,6 +125,15 @@ pub trait TrieDB: Send + Sync {
     }
 
     fn flatkeyvalue_computed(&self, _key: Nibbles) -> bool {
+        false
+    }
+
+    /// Returns `true` if this DB implementation can ever return `true` from
+    /// [`flatkeyvalue_computed`](Self::flatkeyvalue_computed). In-memory / witness
+    /// DBs return `false`, allowing `Trie::get`/`insert` to skip `dirty` tracking
+    /// and avoid heap-allocating `Nibbles` on every lookup.
+    #[inline]
+    fn supports_flatkeyvalue(&self) -> bool {
         false
     }
 }

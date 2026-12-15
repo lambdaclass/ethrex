@@ -1,0 +1,54 @@
+# libFuzzer dictionary of RLP prefixes and Ethereum wire constants, shared by every target.
+
+# Strings: empty, single bytes at the 0x7f/0x80 boundary, short-form bounds.
+str_empty="\x80"
+str_1="\x81"
+str_1_low="\x81\x00"
+str_1_high="\x81\x80"
+str_8="\x88"
+str_20_address="\x94"
+str_32_hash="\xa0"
+str_55="\xb7"
+# Long form: length-of-length 1..8, and the 56-byte boundary.
+str_long_1="\xb8"
+str_long_56="\xb8\x38"
+str_long_55_noncanonical="\xb8\x37"
+str_long_2="\xb9"
+str_long_256_bloom="\xb9\x01\x00"
+str_long_leading_zero="\xb9\x00\x38"
+str_long_8="\xbf"
+str_long_huge="\xbf\xff\xff\xff\xff\xff\xff\xff\xff"
+
+# Lists.
+list_empty="\xc0"
+list_1="\xc1"
+list_55="\xf7"
+list_long_1="\xf8"
+list_long_56="\xf8\x38"
+list_long_55_noncanonical="\xf8\x37"
+list_long_2="\xf9"
+list_long_leading_zero="\xf9\x00\x38"
+list_long_8="\xff"
+list_long_huge="\xff\xff\xff\xff\xff\xff\xff\xff\xff"
+
+# Integers at width boundaries.
+int_zero_noncanonical="\x00"
+int_leading_zero="\x82\x00\x01"
+u64_max="\x88\xff\xff\xff\xff\xff\xff\xff\xff"
+u256_33_bytes="\xa1\x01"
+
+# EIP-2718 transaction type bytes.
+tx_2930="\x01"
+tx_1559="\x02"
+tx_4844="\x03"
+tx_7702="\x04"
+tx_privileged="\x7e"
+
+# RLPx: frame header-data [0, 0], the uncompressed key prefix, auth/ack version.
+frame_header_data="\xc2\x80\x80"
+pubkey_uncompressed="\x04"
+rlpx_version_5="\x05"
+
+# Snappy: a literal run tag and a 2-byte copy tag.
+snappy_literal="\x00"
+snappy_copy2="\x02"

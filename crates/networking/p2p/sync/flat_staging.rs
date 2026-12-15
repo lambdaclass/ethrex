@@ -1,0 +1,7736 @@
+//! Direct 16-shard sorted flat-state staging for EthrexDB Snap/1 sync.
+//!
+//! Replaces the throwaway RocksDB trie (`snap1_trie_scratch`) on the EthrexDB
+//! (`is_inline_merkle_v2()`) path with append-only, sorted flat segment files
+//! partitioned across 16 shards by the top nibble (`account_hash.0[0] >> 4`).
+//!
+//! Key properties:
+//! - Zero RocksDB trie construction (~255 GiB Mainnet write-amp eliminated).
+//! - 16 independent shard locks for lock-free cross-shard parallel writes.
+//! - Crash-consistent generation manifest (`manifest.bin`) referencing the exact
+//!   active segment set `(file_id, logical_seq)` per shard, synced in dependency
+//!   order (segment `sync_data` + rename -> dir sync -> manifest `sync_data` +
+//!   rename -> dir sync). Unreferenced/orphaned files are ignored on resume so
+//!   failed unlinks can never resurrect tombstoned records.
+//! - Size-tiered contiguous shard compaction keeping open FDs strictly bounded
+//!   (`<= MAX_RUNS_PER_SHARD`) with O(log N) write amplification (no quadratic
+//!   rewrite of accumulated shard data).
+//! - Zero-seek monotonic `StagingSlotOpener` cursor for single-pass EthrexDB v6
+//!   streaming bulk load (with `sparse_index` rewind for 2-pass >4,096-slot
+//!   contracts).
+//! - Parallel 16-shard streaming MPT hash index (`FlatAccountHashIndex` /
+//!   `FlatStorageHashIndex`) with streaming dirty-subtree hashing (zero full
+//!   state materialization) and streaming bounded-memory range deletions.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use ethrex_common::constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH};
+use ethrex_common::types::AccountState;
+use ethrex_common::{BigEndianHash, H256, U256};
+use ethrex_crypto::NativeCrypto;
+use ethrex_rlp::encode::RLPEncode;
+use ethrex_storage::Store;
+use ethrex_storage::api::{
+    BulkAccountIter, BulkSlotIter, FlatStateSlotOpener, ShardedFlatStateSlotOpener,
+    ShardedFlatStateSource,
+};
+use ethrex_storage::error::StoreError;
+use ethrex_trie::node::{BranchNode, ExtensionNode, LeafNode, Node};
+use ethrex_trie::{Nibbles, NodeHash};
+use rayon::prelude::*;
+use tracing::{debug, info, warn};
+
+use crate::sync::SyncError;
+
+/// Number of top-nibble shards (`0x0..=0xF`).
+pub const SHARD_COUNT: usize = 16;
+
+/// Subdirectory under `datadir` holding staged flat state for EthrexDB Snap/1.
+pub const FLAT_STAGING_DIR_NAME: &str = "snap1_flat_staging";
+
+/// In-memory sparse index stride for account runs (smaller stride = faster range seeks).
+const ACCOUNT_SPARSE_INDEX_STRIDE: usize = 256;
+
+/// In-memory sparse index stride for storage runs.
+const STORAGE_SPARSE_INDEX_STRIDE: usize = 1024;
+
+/// Maximum uncompacted sorted runs allowed per shard during download before triggering
+/// size-tiered compaction (`48` gives plenty of headroom across logarithmic power-of-8 tiers so
+/// heavy mega-contract shards never fall into quadratic tail-merging).
+const MAX_RUNS_PER_SHARD: usize = 48;
+
+/// Maximum runs per shard retained right before 16-shard parallel EthrexDB v6 bulk ingestion
+/// (`16 shards × (16 account + 16 storage) = 512` max reader FDs, safely under `ulimit -n 1024`
+/// while keeping `StagingSlotOpener` heap fan-in shallow).
+const MAX_INGEST_RUNS_PER_SHARD: usize = 16;
+
+/// Hard FD safety ceiling for runs per shard during healing before forcing heavy compaction.
+pub(crate) const MAX_HEALING_RUNS_PER_SHARD: usize = 64;
+
+/// Maximum account shards scanned concurrently during parallel account hash-index build/refresh
+/// and resume scans (`8 shards × 64 max healing runs = 512` peak reader FDs, strictly under `ulimit -n 1024`).
+pub(crate) const MAX_PARALLEL_ACCOUNT_SCAN_SHARDS: usize = 8;
+
+/// Maximum individual run size compacted inline during healing overlay flushes so tiny
+/// healing writes never stall behind multi-GiB shard rewrites.
+const HEALING_SMALL_RUN_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Minimum contiguous runs merged during a size-tiered compaction step.
+const TIER_COMPACT_MIN_RUNS: usize = 4;
+
+/// Maximum contiguous runs merged in a single compaction step (bounds compaction latency).
+const MAX_COMPACT_FAN_IN: usize = 8;
+
+/// Maximum open unsynced segment file descriptors retained per shard before flushing the
+/// oldest descriptor via `sync_data()` (preserves Linux VFS `errseq_t` writeback-error
+/// reporting on the original writing FD while strictly bounding open FDs <= 32 * 8 = 256).
+const MAX_UNSYNCED_FDS_PER_SHARD: usize = 8;
+
+/// Flush in-memory healing overlay to a disk segment once it grows past this many entries.
+const ACCOUNT_OVERLAY_FLUSH_LIMIT: usize = 200_000;
+/// Flush per-shard in-memory storage overlay once it reaches 16,384 entries (~2.8 MiB worst-case
+/// including BTreeMap node overhead), keeping 4 concurrent replacement tombstone scans `<= 12 MiB`.
+const STORAGE_OVERLAY_FLUSH_LIMIT: usize = 16_384;
+/// Bounded per-shard flush limit for [`StorageHealWriteBatch`] so giant range deletions stay
+/// compact in RAM (~2.5 MiB/shard cap) while normal healing responses still flush once.
+const STORAGE_HEAL_BATCH_FLUSH_LIMIT: usize = 32_768;
+
+/// Bounded chunk size for streaming range deletions so tombstones never spike RAM.
+const DELETE_STREAM_BATCH_SIZE: usize = 4_096;
+
+/// Default depth for the in-memory account MPT hash cache (depth 5 = 1,048,576 buckets ≈ 37 MiB).
+pub const ACCOUNT_HASH_CACHE_DEPTH: usize = 5;
+
+/// Default depth for per-contract storage MPT hash cache during storage healing.
+pub const STORAGE_HASH_CACHE_DEPTH: usize = 4;
+
+const ACCOUNT_SEG_MAGIC: &[u8; 8] = b"EXFLATAC";
+const STORAGE_SEG_MAGIC: &[u8; 8] = b"EXFLATST";
+const MANIFEST_MAGIC: &[u8; 8] = b"EXFLATM2";
+const SEG_END_MAGIC: &[u8; 8] = b"EXFLATND";
+const SEG_VERSION: u32 = 2;
+const STORAGE_SEG_VERSION_V2: u32 = 2;
+const STORAGE_SEG_VERSION_V3: u32 = 3;
+const STORAGE_V3_SAME_ACCOUNT_BIT: u8 = 0x80;
+const STORAGE_V3_RESERVED_BIT: u8 = 0x40;
+const STORAGE_V3_VLEN_MASK: u8 = 0x3f;
+const SEG_HEADER_LEN: u64 = 12;
+const SEG_FOOTER_LEN: u64 = 16;
+
+const IO_BUF_CAPACITY: usize = 128 * 1024;
+const BULK_READ_IO_BUF_CAPACITY: usize = 256 * 1024;
+const WRITE_IO_BUF_CAPACITY: usize = 256 * 1024;
+const RANGE_READ_BUF_CAPACITY: usize = 16 * 1024;
+
+/// Max merged slots cached between Pass 2a and Pass 2b on a single bulk-load worker (~4 MiB/worker).
+const REWIND_SLOT_CACHE_CAP: usize = 65_536;
+
+/// Safety cap for per-D3-bucket exact run-offset memo entries in `ActiveShardCursor`.
+const BUCKET_OFFSET_MEMO_CAP: usize = 32_768;
+
+/// Per-bucket capacity of [`VerifiedCodeSet`] (16 * 262,144 = 4,194,304 unique code hashes ≈ 128 MiB).
+const VERIFIED_CODE_PER_BUCKET_CAP: usize = 262_144;
+
+/// Bounded 16-way sharded set of `code_hash` values already verified present in `Store`.
+///
+/// Partitioned by `code_hash.0[0] >> 4` for lock-free cross-shard scalability across 16 workers.
+/// Only hashes positively confirmed via `store.has_account_code(h) == Ok(true)` should ever be
+/// inserted, guaranteeing 100% bytecode completeness without repeated RocksDB / CodeSlab lookups.
+pub struct VerifiedCodeSet {
+    buckets: [RwLock<FxHashSet<H256>>; SHARD_COUNT],
+    per_bucket_cap: usize,
+}
+
+impl Default for VerifiedCodeSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VerifiedCodeSet {
+    pub fn new() -> Self {
+        Self::with_per_bucket_cap(VERIFIED_CODE_PER_BUCKET_CAP)
+    }
+
+    pub fn with_per_bucket_cap(per_bucket_cap: usize) -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| RwLock::new(FxHashSet::default())),
+            per_bucket_cap,
+        }
+    }
+
+    #[inline]
+    pub fn contains(&self, code_hash: &H256) -> bool {
+        let idx = usize::from(code_hash.0[0] >> 4);
+        self.buckets
+            .get(idx)
+            .and_then(|bucket| bucket.read().ok().map(|g| g.contains(code_hash)))
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn insert(&self, code_hash: H256) {
+        let idx = usize::from(code_hash.0[0] >> 4);
+        if let Some(bucket) = self.buckets.get(idx)
+            && let Ok(mut g) = bucket.write()
+            && g.len() < self.per_bucket_cap
+        {
+            g.insert(code_hash);
+        }
+    }
+}
+
+/// Partition shard index (`0..16`) for an account hash, keyed by top nibble.
+#[inline]
+pub fn shard_for_account(account_hash: H256) -> usize {
+    usize::from(account_hash.0[0] >> 4)
+}
+
+/// Convert a nibble prefix (`len <= 64`) into the inclusive `[lo, hi]` `H256` key range.
+pub fn nibble_prefix_range(prefix: &Nibbles) -> (H256, H256) {
+    let mut lo = [0x00u8; 32];
+    let mut hi = [0xffu8; 32];
+    let raw = prefix.as_ref();
+    let len = raw.len().min(64);
+    for (i, &nibble) in raw.iter().take(len).enumerate() {
+        let byte_idx = i / 2;
+        if let (Some(lo_b), Some(hi_b)) = (lo.get_mut(byte_idx), hi.get_mut(byte_idx)) {
+            if i % 2 == 0 {
+                *lo_b = (*lo_b & 0x0f) | (nibble << 4);
+                *hi_b = (*hi_b & 0x0f) | (nibble << 4);
+            } else {
+                *lo_b = (*lo_b & 0xf0) | (nibble & 0x0f);
+                *hi_b = (*hi_b & 0xf0) | (nibble & 0x0f);
+            }
+        }
+    }
+    (H256(lo), H256(hi))
+}
+
+/// Outcome of deadline-bounded per-contract storage hash index construction (P1-6).
+pub enum StorageIndexBuildOutcome {
+    Ready(H256, FlatStorageHashIndex),
+    /// Per-wave preparation budget elapsed while indexing this contract; dispatch already-ready work!
+    PrepBudgetExceeded,
+    /// Pivot staleness deadline elapsed.
+    Stale,
+}
+
+/// Persisted resumable progress restored from a verified `manifest.bin`.
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub struct StagingProgress {
+    pub genesis_hash: H256,
+    pub accounts_complete: bool,
+    pub pivot_number: u64,
+    pub pivot_hash: H256,
+    pub pivot_state_root: H256,
+    /// Accounts whose full storage has been cryptographically verified for the recorded `storage_root`.
+    pub verified_storage_roots: HashMap<H256, H256>,
+}
+
+struct LoadedManifest {
+    progress: StagingProgress,
+    account_runs: [Vec<(u64, u64)>; SHARD_COUNT],
+    storage_runs: [Vec<(u64, u64)>; SHARD_COUNT],
+}
+
+enum ManifestLoadOutcome {
+    Missing,
+    Corrupt(String),
+    Loaded(Box<LoadedManifest>),
+}
+
+#[derive(Debug, Clone)]
+struct AccountRunMeta {
+    /// Unique monotonic file identifier (`run_{file_id:06}.seg`).
+    file_id: u64,
+    /// Logical merge-priority sequence number (higher wins on duplicate keys).
+    seq: u64,
+    path: PathBuf,
+    size_bytes: u64,
+    min_key: H256,
+    max_key: H256,
+    sparse_index: Arc<[(H256, u64)]>,
+    /// Original writing file descriptor held until `sync_data()` completes so Linux VFS
+    /// asynchronous writeback errors (`errseq_t`) can never be lost by closing & reopening.
+    pending_sync_file: Option<Arc<File>>,
+}
+
+#[derive(Debug, Clone)]
+struct StorageRunMeta {
+    file_id: u64,
+    seq: u64,
+    path: PathBuf,
+    size_bytes: u64,
+    compact_v3: bool,
+    min_account: H256,
+    max_account: H256,
+    sparse_index: Arc<[(H256, H256, u64)]>,
+    /// Original writing file descriptor held until `sync_data()` completes.
+    pending_sync_file: Option<Arc<File>>,
+}
+
+#[derive(Default)]
+struct AccountShard {
+    next_file_id: u64,
+    next_seq: u64,
+    runs_epoch: u64,
+    runs: Vec<AccountRunMeta>,
+    /// File IDs referenced by the last durably committed `manifest.bin` (P1-1).
+    /// Compaction MUST NOT unlink any file in this set until a newer manifest is durable.
+    committed_file_ids: HashSet<u64>,
+    overlay: BTreeMap<H256, Option<AccountState>>,
+}
+
+type StorageOverlaySnapshot = Arc<Vec<((H256, H256), Option<U256>)>>;
+
+#[derive(Default)]
+struct StorageShard {
+    next_file_id: u64,
+    next_seq: u64,
+    runs_epoch: u64,
+    runs: Vec<StorageRunMeta>,
+    /// File IDs referenced by the last durably committed `manifest.bin` (P1-1).
+    /// Compaction MUST NOT unlink any file in this set until a newer manifest is durable.
+    committed_file_ids: HashSet<u64>,
+    overlay: BTreeMap<(H256, H256), Option<U256>>,
+    /// Sorted snapshot of entries currently being flushed to disk by `flush_storage_overlay`.
+    /// Kept visible to concurrent readers until the new run is published into `runs` so
+    /// pipelined storage healing prep never observes a visibility gap.
+    flushing_overlay: Option<StorageOverlaySnapshot>,
+}
+
+fn merge_storage_overlays(
+    guard: &StorageShard,
+    lo: (H256, H256),
+    hi: (H256, H256),
+) -> Vec<(H256, H256, Option<U256>)> {
+    let Some(flushing) = guard.flushing_overlay.as_deref() else {
+        return guard
+            .overlay
+            .range(lo..=hi)
+            .map(|((a, s), v)| (*a, *s, *v))
+            .collect();
+    };
+    let start = flushing.partition_point(|(k, _)| *k < lo);
+    let end = flushing.partition_point(|(k, _)| *k <= hi);
+    let slice = flushing.get(start..end).unwrap_or_default();
+    let mut f_iter = slice.iter().peekable();
+    let mut o_iter = guard.overlay.range(lo..=hi).peekable();
+    let mut merged = Vec::with_capacity(slice.len().saturating_add(8));
+    loop {
+        match (f_iter.peek(), o_iter.peek()) {
+            (Some(&&(fk, fv)), Some(&(&ok, &ov))) => match fk.cmp(&ok) {
+                std::cmp::Ordering::Less => {
+                    merged.push((fk.0, fk.1, fv));
+                    f_iter.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    merged.push((ok.0, ok.1, ov));
+                    o_iter.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    // Newer `overlay` wins on duplicate keys.
+                    merged.push((ok.0, ok.1, ov));
+                    f_iter.next();
+                    o_iter.next();
+                }
+            },
+            (Some(&&(fk, fv)), None) => {
+                merged.push((fk.0, fk.1, fv));
+                f_iter.next();
+            }
+            (None, Some(&(&ok, &ov))) => {
+                merged.push((ok.0, ok.1, ov));
+                o_iter.next();
+            }
+            (None, None) => break,
+        }
+    }
+    merged
+}
+
+/// Thread-safe, 16-shard sorted flat-state staging store for EthrexDB Snap/1 sync.
+pub struct SnapFlatStaging {
+    root_dir: PathBuf,
+    account_shards: [RwLock<AccountShard>; SHARD_COUNT],
+    storage_shards: [RwLock<StorageShard>; SHARD_COUNT],
+    account_io_locks: [Mutex<()>; SHARD_COUNT],
+    storage_io_locks: [Mutex<()>; SHARD_COUNT],
+    /// Serializes manifest publication and retired-file garbage collection.
+    manifest_lock: Mutex<()>,
+    /// Paths of compacted segments that belonged to the previous committed manifest generation.
+    /// Retained on disk until the replacement `manifest.bin` is durably fsynced & renamed (P1-1).
+    retired_committed_files: Mutex<Vec<PathBuf>>,
+}
+
+fn io_err(msg: impl Into<String>) -> SyncError {
+    SyncError::FileSystem(msg.into())
+}
+
+fn store_io_err(msg: impl Into<String>) -> StoreError {
+    StoreError::Custom(msg.into())
+}
+
+/// Durably synchronize a directory's entries and propagate OS errors (P1-2).
+fn sync_dir(dir: &Path) -> Result<(), SyncError> {
+    let f = File::open(dir).map_err(|e| io_err(format!("open dir {}: {e}", dir.display())))?;
+    f.sync_all()
+        .map_err(|e| io_err(format!("fsync dir {}: {e}", dir.display())))?;
+    Ok(())
+}
+
+/// Returns `true` when an `io::Error` indicates a transient/operational OS failure
+/// rather than missing or structurally corrupt data (P1-4).
+fn is_operational_io_error(err: &std::io::Error) -> bool {
+    !matches!(
+        err.kind(),
+        ErrorKind::NotFound | ErrorKind::UnexpectedEof | ErrorKind::InvalidData
+    )
+}
+
+impl SnapFlatStaging {
+    /// Open or resume a staging directory under `root_dir`.
+    ///
+    /// - Missing manifest or genesis mismatch: wipes stale directory and starts fresh.
+    /// - Structurally corrupt manifest or missing/corrupt committed segment: logs warning,
+    ///   wipes corrupt staging, and starts fresh.
+    /// - Transient/operational I/O error (`PermissionDenied`, `TooManyOpenFiles`, etc.):
+    ///   returns `Err` WITHOUT deleting existing staging data (P1-4).
+    pub fn open_or_resume(
+        root_dir: PathBuf,
+        genesis_hash: H256,
+    ) -> Result<(Self, Option<StagingProgress>), SyncError> {
+        let loaded = match load_manifest(&root_dir)? {
+            ManifestLoadOutcome::Missing => None,
+            ManifestLoadOutcome::Corrupt(reason) => {
+                warn!(
+                    path = %root_dir.display(),
+                    reason,
+                    "Flat staging manifest is structurally corrupt; starting fresh"
+                );
+                None
+            }
+            ManifestLoadOutcome::Loaded(manifest) => {
+                if manifest.progress.genesis_hash == genesis_hash {
+                    Some(manifest)
+                } else {
+                    warn!(
+                        path = %root_dir.display(),
+                        "Flat staging manifest belongs to a different genesis; starting fresh"
+                    );
+                    None
+                }
+            }
+        };
+
+        if let Some(manifest) = loaded {
+            match Self::open_from_manifest(root_dir.clone(), &manifest)? {
+                Some(staging) => {
+                    info!(
+                        accounts_complete = manifest.progress.accounts_complete,
+                        verified_storage_accounts = manifest.progress.verified_storage_roots.len(),
+                        pivot = manifest.progress.pivot_number,
+                        "Resuming existing EthrexDB Snap/1 flat staging generation"
+                    );
+                    return Ok((staging, Some(manifest.progress)));
+                }
+                None => {
+                    warn!(
+                        path = %root_dir.display(),
+                        "Committed flat staging segment missing or corrupt on resume; discarding staging"
+                    );
+                }
+            }
+        }
+
+        if root_dir.exists() {
+            fs::remove_dir_all(&root_dir)
+                .map_err(|e| io_err(format!("failed to clear stale flat staging: {e}")))?;
+        }
+        let staging = Self::open_empty(root_dir)?;
+        Ok((staging, None))
+    }
+
+    /// Open a guaranteed-fresh staging directory (removing any prior contents).
+    pub fn open_fresh(root_dir: PathBuf) -> Result<Self, SyncError> {
+        if root_dir.exists() {
+            fs::remove_dir_all(&root_dir)
+                .map_err(|e| io_err(format!("failed to clear flat staging: {e}")))?;
+        }
+        Self::open_empty(root_dir)
+    }
+
+    fn open_empty(root_dir: PathBuf) -> Result<Self, SyncError> {
+        let mut account_shards = Vec::with_capacity(SHARD_COUNT);
+        let mut storage_shards = Vec::with_capacity(SHARD_COUNT);
+
+        for shard in 0..SHARD_COUNT {
+            fs::create_dir_all(account_shard_dir(&root_dir, shard))
+                .map_err(|e| io_err(format!("create account shard dir: {e}")))?;
+            fs::create_dir_all(storage_shard_dir(&root_dir, shard))
+                .map_err(|e| io_err(format!("create storage shard dir: {e}")))?;
+            account_shards.push(RwLock::new(AccountShard::default()));
+            storage_shards.push(RwLock::new(StorageShard::default()));
+        }
+        // P1-2 + P1-7: Durably sync newly created staging directories AND staging root's parent.
+        sync_dir(&root_dir.join("accounts"))?;
+        sync_dir(&root_dir.join("storage"))?;
+        sync_dir(&root_dir)?;
+        if let Some(parent) = root_dir.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            sync_dir(parent)?;
+        }
+
+        let account_shards: [RwLock<AccountShard>; SHARD_COUNT] = account_shards
+            .try_into()
+            .map_err(|_| SyncError::FlatStatePoisoned)?;
+        let storage_shards: [RwLock<StorageShard>; SHARD_COUNT] = storage_shards
+            .try_into()
+            .map_err(|_| SyncError::FlatStatePoisoned)?;
+
+        Ok(Self {
+            root_dir,
+            account_shards,
+            storage_shards,
+            account_io_locks: std::array::from_fn(|_| Mutex::new(())),
+            storage_io_locks: std::array::from_fn(|_| Mutex::new(())),
+            manifest_lock: Mutex::new(()),
+            retired_committed_files: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Reload ONLY the exact committed segment set referenced by `manifest` (P1-1 + P1-3).
+    /// Indexes all 16 shards in parallel via Rayon for fast resume on multi-hundred-GiB staging.
+    /// Returns `Ok(None)` if any committed segment is missing or structurally corrupt,
+    /// and `Err(...)` on transient operational I/O errors (preserving staging on disk).
+    fn open_from_manifest(
+        root_dir: PathBuf,
+        manifest: &LoadedManifest,
+    ) -> Result<Option<Self>, SyncError> {
+        type LoadedShard = (
+            AccountShard,
+            StorageShard,
+            PathBuf,
+            HashSet<u64>,
+            PathBuf,
+            HashSet<u64>,
+        );
+
+        let shard_results: Vec<Result<Option<LoadedShard>, SyncError>> = (0..SHARD_COUNT)
+            .into_par_iter()
+            .map(|shard| {
+                let acct_dir = account_shard_dir(&root_dir, shard);
+                let stor_dir = storage_shard_dir(&root_dir, shard);
+                fs::create_dir_all(&acct_dir)
+                    .map_err(|e| io_err(format!("create account shard dir: {e}")))?;
+                fs::create_dir_all(&stor_dir)
+                    .map_err(|e| io_err(format!("create storage shard dir: {e}")))?;
+
+                let mut acct_shard = AccountShard::default();
+                let mut active_acct_files = HashSet::new();
+                for &(file_id, seq) in manifest
+                    .account_runs
+                    .get(shard)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                {
+                    let path = seg_path(&acct_dir, file_id);
+                    match index_account_run_file(&path, file_id, seq)? {
+                        Some(meta) => {
+                            active_acct_files.insert(file_id);
+                            acct_shard.next_file_id =
+                                acct_shard.next_file_id.max(file_id.saturating_add(1));
+                            acct_shard.next_seq = acct_shard.next_seq.max(seq.saturating_add(1));
+                            acct_shard.runs.push(meta);
+                        }
+                        None => return Ok(None),
+                    }
+                }
+                acct_shard.runs.sort_by_key(|r| r.seq);
+                acct_shard.committed_file_ids = active_acct_files.clone();
+
+                let mut stor_shard = StorageShard::default();
+                let mut active_stor_files = HashSet::new();
+                for &(file_id, seq) in manifest
+                    .storage_runs
+                    .get(shard)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                {
+                    let path = seg_path(&stor_dir, file_id);
+                    match index_storage_run_file(&path, file_id, seq)? {
+                        Some(meta) => {
+                            active_stor_files.insert(file_id);
+                            stor_shard.next_file_id =
+                                stor_shard.next_file_id.max(file_id.saturating_add(1));
+                            stor_shard.next_seq = stor_shard.next_seq.max(seq.saturating_add(1));
+                            stor_shard.runs.push(meta);
+                        }
+                        None => return Ok(None),
+                    }
+                }
+                stor_shard.runs.sort_by_key(|r| r.seq);
+                stor_shard.committed_file_ids = active_stor_files.clone();
+
+                Ok(Some((
+                    acct_shard,
+                    stor_shard,
+                    acct_dir,
+                    active_acct_files,
+                    stor_dir,
+                    active_stor_files,
+                )))
+            })
+            .collect();
+
+        let mut loaded_shards = Vec::with_capacity(SHARD_COUNT);
+        for res in shard_results {
+            match res? {
+                Some(shard_data) => loaded_shards.push(shard_data),
+                None => return Ok(None),
+            }
+        }
+
+        let mut account_shards = Vec::with_capacity(SHARD_COUNT);
+        let mut storage_shards = Vec::with_capacity(SHARD_COUNT);
+        for (acct_shard, stor_shard, acct_dir, active_acct_files, stor_dir, active_stor_files) in
+            loaded_shards
+        {
+            // Garbage-collect any unreferenced `.seg` or `.tmp` files outside the committed manifest
+            // (so failed unlinks from prior compactions or crashed writes can never resurrect keys).
+            cleanup_unreferenced_files(&acct_dir, &active_acct_files)?;
+            cleanup_unreferenced_files(&stor_dir, &active_stor_files)?;
+
+            account_shards.push(RwLock::new(acct_shard));
+            storage_shards.push(RwLock::new(stor_shard));
+        }
+
+        let account_shards: [RwLock<AccountShard>; SHARD_COUNT] = account_shards
+            .try_into()
+            .map_err(|_| SyncError::FlatStatePoisoned)?;
+        let storage_shards: [RwLock<StorageShard>; SHARD_COUNT] = storage_shards
+            .try_into()
+            .map_err(|_| SyncError::FlatStatePoisoned)?;
+
+        Ok(Some(Self {
+            root_dir,
+            account_shards,
+            storage_shards,
+            account_io_locks: std::array::from_fn(|_| Mutex::new(())),
+            storage_io_locks: std::array::from_fn(|_| Mutex::new(())),
+            manifest_lock: Mutex::new(()),
+            retired_committed_files: Mutex::new(Vec::new()),
+        }))
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    #[inline]
+    fn account_shard(&self, shard: usize) -> Result<&RwLock<AccountShard>, SyncError> {
+        self.account_shards
+            .get(shard)
+            .ok_or(SyncError::FlatStatePoisoned)
+    }
+
+    #[inline]
+    fn storage_shard(&self, shard: usize) -> Result<&RwLock<StorageShard>, SyncError> {
+        self.storage_shards
+            .get(shard)
+            .ok_or(SyncError::FlatStatePoisoned)
+    }
+
+    #[inline]
+    fn account_io_lock(&self, shard: usize) -> Result<&Mutex<()>, SyncError> {
+        self.account_io_locks
+            .get(shard)
+            .ok_or(SyncError::FlatStatePoisoned)
+    }
+
+    #[inline]
+    fn storage_io_lock(&self, shard: usize) -> Result<&Mutex<()>, SyncError> {
+        self.storage_io_locks
+            .get(shard)
+            .ok_or(SyncError::FlatStatePoisoned)
+    }
+
+    /// Execute a blocking closure touching this staging directory while holding the persistent
+    /// snap-cycle barrier read guard, so external future cancellation can never overlap with a
+    /// subsequent sync cycle reopening or destroying the same staging directory (P1-1).
+    pub async fn spawn_blocking_guarded<F, T>(self: &Arc<Self>, f: F) -> Result<T, SyncError>
+    where
+        F: FnOnce(&SnapFlatStaging) -> Result<T, SyncError> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.spawn_blocking_guarded_handle(f).await.await?
+    }
+
+    /// Spawn a blocking task on `SnapFlatStaging` while holding the cycle barrier read guard and
+    /// return its [`tokio::task::JoinHandle`] so callers can overlap background index preparation
+    /// with concurrent network I/O and still deterministically drain/join on every exit path.
+    pub async fn spawn_blocking_guarded_handle<F, T>(
+        self: &Arc<Self>,
+        f: F,
+    ) -> tokio::task::JoinHandle<Result<T, SyncError>>
+    where
+        F: FnOnce(&SnapFlatStaging) -> Result<T, SyncError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let barrier =
+            crate::sync::snap_cycle_barrier(self.root_dir.parent().unwrap_or(&self.root_dir));
+        let cycle_guard = barrier.read_owned().await;
+        let staging = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = cycle_guard;
+            f(&staging)
+        })
+    }
+
+    /// Maximum number of on-disk sorted run files currently openable across any account or
+    /// storage shard (minimum 1), used to bound parallel reader-cache file descriptors.
+    pub fn max_shard_runs(&self) -> usize {
+        let mut max_runs = 1usize;
+        for (acct_lock, stor_lock) in self.account_shards.iter().zip(self.storage_shards.iter()) {
+            if let Ok(guard) = acct_lock.read() {
+                max_runs = max_runs.max(guard.runs.len());
+            }
+            if let Ok(guard) = stor_lock.read() {
+                max_runs = max_runs.max(guard.runs.len());
+            }
+        }
+        max_runs
+    }
+
+    /// Commit a crash-consistent generation manifest (`manifest.bin`) referencing the exact
+    /// current durable segment set and `verified_storage_roots` (P1-1 + P1-2 + P1-3 + P1-12).
+    ///
+    /// Flushes storage overlays BEFORE account overlays, durably fsyncs every unsynced active
+    /// segment and shard directory in parallel, and only then atomically installs `manifest.bin`
+    /// so a crash never observes verified roots pointing at unsynced segments.
+    pub fn commit_manifest(
+        &self,
+        genesis_hash: H256,
+        accounts_complete: bool,
+        pivot_number: u64,
+        pivot_hash: H256,
+        pivot_state_root: H256,
+        verified_storage_roots: &HashMap<H256, H256>,
+    ) -> Result<(), SyncError> {
+        let _manifest_guard = self
+            .manifest_lock
+            .lock()
+            .map_err(|_| SyncError::FlatStatePoisoned)?;
+
+        // Flush storage overlays first, then account overlays (prevents P1-2 stale-slot skew).
+        self.flush_all_overlays()?;
+
+        // Acquire all shard I/O locks in deterministic order so no concurrent write or compaction
+        // can mutate `runs` or retire files between snapshot, fsync, manifest rename, and GC (P2-1).
+        let mut acct_io_guards = Vec::with_capacity(SHARD_COUNT);
+        for lock in &self.account_io_locks {
+            acct_io_guards.push(lock.lock().map_err(|_| SyncError::FlatStatePoisoned)?);
+        }
+        let mut stor_io_guards = Vec::with_capacity(SHARD_COUNT);
+        for lock in &self.storage_io_locks {
+            stor_io_guards.push(lock.lock().map_err(|_| SyncError::FlatStatePoisoned)?);
+        }
+
+        let mut acct_refs: [Vec<(u64, u64)>; SHARD_COUNT] = Default::default();
+        let mut stor_refs: [Vec<(u64, u64)>; SHARD_COUNT] = Default::default();
+        let mut unsynced_acct: [Vec<(u64, Arc<File>)>; SHARD_COUNT] = Default::default();
+        let mut unsynced_stor: [Vec<(u64, Arc<File>)>; SHARD_COUNT] = Default::default();
+        let mut active_paths: HashSet<PathBuf> = HashSet::new();
+        for ((((acct_lock, stor_lock), acct_ref), stor_ref), (unsynced_a, unsynced_s)) in self
+            .account_shards
+            .iter()
+            .zip(self.storage_shards.iter())
+            .zip(acct_refs.iter_mut())
+            .zip(stor_refs.iter_mut())
+            .zip(unsynced_acct.iter_mut().zip(unsynced_stor.iter_mut()))
+        {
+            {
+                let guard = acct_lock.read().map_err(|_| SyncError::FlatStatePoisoned)?;
+                *acct_ref = guard.runs.iter().map(|r| (r.file_id, r.seq)).collect();
+                for run in &guard.runs {
+                    active_paths.insert(run.path.clone());
+                    if let Some(ref f) = run.pending_sync_file {
+                        unsynced_a.push((run.file_id, Arc::clone(f)));
+                    }
+                }
+            }
+            {
+                let guard = stor_lock.read().map_err(|_| SyncError::FlatStatePoisoned)?;
+                *stor_ref = guard.runs.iter().map(|r| (r.file_id, r.seq)).collect();
+                for run in &guard.runs {
+                    active_paths.insert(run.path.clone());
+                    if let Some(ref f) = run.pending_sync_file {
+                        unsynced_s.push((run.file_id, Arc::clone(f)));
+                    }
+                }
+            }
+        }
+
+        // Fsync every unsynced active segment on its ORIGINAL writing FD (preserving Linux VFS
+        // `errseq_t` writeback error reporting) + shard directories in parallel across 16 shards!
+        let sync_results: Vec<Result<(), SyncError>> = (0..SHARD_COUNT)
+            .into_par_iter()
+            .map(|shard| {
+                for (fid, file) in unsynced_acct
+                    .get(shard)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                {
+                    file.sync_data()
+                        .map_err(|e| io_err(format!("fsync account seg {fid}: {e}")))?;
+                }
+                for (fid, file) in unsynced_stor
+                    .get(shard)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                {
+                    file.sync_data()
+                        .map_err(|e| io_err(format!("fsync storage seg {fid}: {e}")))?;
+                }
+                sync_dir(&account_shard_dir(&self.root_dir, shard))?;
+                sync_dir(&storage_shard_dir(&self.root_dir, shard))?;
+                Ok(())
+            })
+            .collect();
+        for res in sync_results {
+            res?;
+        }
+        for ((acct_lock, stor_lock), (unsynced_a, unsynced_s)) in self
+            .account_shards
+            .iter()
+            .zip(self.storage_shards.iter())
+            .zip(unsynced_acct.iter().zip(unsynced_stor.iter()))
+        {
+            if !unsynced_a.is_empty() {
+                let synced_ids: HashSet<u64> = unsynced_a.iter().map(|(id, _)| *id).collect();
+                let mut guard = acct_lock
+                    .write()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                for run in &mut guard.runs {
+                    if synced_ids.contains(&run.file_id) {
+                        run.pending_sync_file = None;
+                    }
+                }
+            }
+            if !unsynced_s.is_empty() {
+                let synced_ids: HashSet<u64> = unsynced_s.iter().map(|(id, _)| *id).collect();
+                let mut guard = stor_lock
+                    .write()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                for run in &mut guard.runs {
+                    if synced_ids.contains(&run.file_id) {
+                        run.pending_sync_file = None;
+                    }
+                }
+            }
+        }
+        drop(unsynced_acct);
+        drop(unsynced_stor);
+        sync_dir(&self.root_dir.join("accounts"))?;
+        sync_dir(&self.root_dir.join("storage"))?;
+
+        let tmp = self.root_dir.join("manifest.bin.tmp");
+        let dst = self.root_dir.join("manifest.bin");
+        let mut f = File::create(&tmp).map_err(|e| io_err(format!("create manifest tmp: {e}")))?;
+        let mut w = BufWriter::with_capacity(WRITE_IO_BUF_CAPACITY, &mut f);
+
+        w.write_all(MANIFEST_MAGIC)
+            .map_err(|e| io_err(format!("write manifest magic: {e}")))?;
+        w.write_all(&SEG_VERSION.to_le_bytes())
+            .map_err(|e| io_err(format!("write manifest ver: {e}")))?;
+        w.write_all(&genesis_hash.0)
+            .map_err(|e| io_err(format!("write manifest genesis: {e}")))?;
+        w.write_all(&[u8::from(accounts_complete)])
+            .map_err(|e| io_err(format!("write manifest flag: {e}")))?;
+        w.write_all(&pivot_number.to_le_bytes())
+            .map_err(|e| io_err(format!("write manifest pivot num: {e}")))?;
+        w.write_all(&pivot_hash.0)
+            .map_err(|e| io_err(format!("write manifest pivot hash: {e}")))?;
+        w.write_all(&pivot_state_root.0)
+            .map_err(|e| io_err(format!("write manifest pivot root: {e}")))?;
+
+        for runs in &acct_refs {
+            let run_count = u32::try_from(runs.len())
+                .map_err(|_| io_err("manifest acct run count overflow"))?;
+            w.write_all(&run_count.to_le_bytes())
+                .map_err(|e| io_err(format!("write manifest acct run count: {e}")))?;
+            for &(file_id, seq) in runs {
+                w.write_all(&file_id.to_le_bytes())
+                    .map_err(|e| io_err(format!("write manifest acct file_id: {e}")))?;
+                w.write_all(&seq.to_le_bytes())
+                    .map_err(|e| io_err(format!("write manifest acct seq: {e}")))?;
+            }
+        }
+        for runs in &stor_refs {
+            let run_count = u32::try_from(runs.len())
+                .map_err(|_| io_err("manifest stor run count overflow"))?;
+            w.write_all(&run_count.to_le_bytes())
+                .map_err(|e| io_err(format!("write manifest stor run count: {e}")))?;
+            for &(file_id, seq) in runs {
+                w.write_all(&file_id.to_le_bytes())
+                    .map_err(|e| io_err(format!("write manifest stor file_id: {e}")))?;
+                w.write_all(&seq.to_le_bytes())
+                    .map_err(|e| io_err(format!("write manifest stor seq: {e}")))?;
+            }
+        }
+
+        // Stream verified_storage_roots directly without cloning into a temporary Vec (P1-12).
+        let verified_count = u64::try_from(verified_storage_roots.len())
+            .map_err(|_| io_err("manifest verified count overflow"))?;
+        w.write_all(&verified_count.to_le_bytes())
+            .map_err(|e| io_err(format!("write manifest verified count: {e}")))?;
+        for (acct, root) in verified_storage_roots {
+            w.write_all(&acct.0)
+                .map_err(|e| io_err(format!("write manifest verified acct: {e}")))?;
+            w.write_all(&root.0)
+                .map_err(|e| io_err(format!("write manifest verified root: {e}")))?;
+        }
+
+        w.write_all(SEG_END_MAGIC)
+            .map_err(|e| io_err(format!("write manifest end: {e}")))?;
+        w.flush()
+            .map_err(|e| io_err(format!("flush manifest tmp: {e}")))?;
+        drop(w);
+        f.sync_data()
+            .map_err(|e| io_err(format!("fsync manifest tmp: {e}")))?;
+        fs::rename(&tmp, &dst).map_err(|e| io_err(format!("rename manifest: {e}")))?;
+        sync_dir(&self.root_dir)?;
+
+        // P1-1: Replacement manifest is now durable on disk. Update each shard's committed
+        // generation set and garbage-collect any compacted files retired from earlier generations.
+        for ((acct_lock, stor_lock), (acct_ref, stor_ref)) in self
+            .account_shards
+            .iter()
+            .zip(self.storage_shards.iter())
+            .zip(acct_refs.iter().zip(stor_refs.iter()))
+        {
+            {
+                let mut guard = acct_lock
+                    .write()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                guard.committed_file_ids = acct_ref.iter().map(|(id, _)| *id).collect();
+            }
+            {
+                let mut guard = stor_lock
+                    .write()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                guard.committed_file_ids = stor_ref.iter().map(|(id, _)| *id).collect();
+            }
+        }
+        let to_gc: Vec<PathBuf> = {
+            let mut guard = self
+                .retired_committed_files
+                .lock()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            std::mem::take(&mut *guard)
+        };
+        drop(stor_io_guards);
+        drop(acct_io_guards);
+        for path in to_gc {
+            if !active_paths.contains(&path) {
+                let _ = fs::remove_file(path);
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_excess_unsynced_account_fds_locked(&self, shard: usize) -> Result<(), SyncError> {
+        let to_sync: Vec<(u64, Arc<File>)> = {
+            let guard = self
+                .account_shard(shard)?
+                .read()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            let unsynced: Vec<(u64, Arc<File>)> = guard
+                .runs
+                .iter()
+                .filter_map(|r| {
+                    r.pending_sync_file
+                        .as_ref()
+                        .map(|f| (r.file_id, Arc::clone(f)))
+                })
+                .collect();
+            if unsynced.len() <= MAX_UNSYNCED_FDS_PER_SHARD {
+                return Ok(());
+            }
+            let excess = unsynced.len().saturating_sub(MAX_UNSYNCED_FDS_PER_SHARD);
+            unsynced.into_iter().take(excess).collect()
+        };
+        for (fid, file) in &to_sync {
+            file.sync_data()
+                .map_err(|e| io_err(format!("fsync account seg {fid}: {e}")))?;
+        }
+        let synced_ids: HashSet<u64> = to_sync.into_iter().map(|(id, _)| id).collect();
+        let mut guard = self
+            .account_shard(shard)?
+            .write()
+            .map_err(|_| SyncError::FlatStatePoisoned)?;
+        for run in &mut guard.runs {
+            if synced_ids.contains(&run.file_id) {
+                run.pending_sync_file = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_excess_unsynced_storage_fds_locked(&self, shard: usize) -> Result<(), SyncError> {
+        let to_sync: Vec<(u64, Arc<File>)> = {
+            let guard = self
+                .storage_shard(shard)?
+                .read()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            let unsynced: Vec<(u64, Arc<File>)> = guard
+                .runs
+                .iter()
+                .filter_map(|r| {
+                    r.pending_sync_file
+                        .as_ref()
+                        .map(|f| (r.file_id, Arc::clone(f)))
+                })
+                .collect();
+            if unsynced.len() <= MAX_UNSYNCED_FDS_PER_SHARD {
+                return Ok(());
+            }
+            let excess = unsynced.len().saturating_sub(MAX_UNSYNCED_FDS_PER_SHARD);
+            unsynced.into_iter().take(excess).collect()
+        };
+        for (fid, file) in &to_sync {
+            file.sync_data()
+                .map_err(|e| io_err(format!("fsync storage seg {fid}: {e}")))?;
+        }
+        let synced_ids: HashSet<u64> = to_sync.into_iter().map(|(id, _)| id).collect();
+        let mut guard = self
+            .storage_shard(shard)?
+            .write()
+            .map_err(|_| SyncError::FlatStatePoisoned)?;
+        for run in &mut guard.runs {
+            if synced_ids.contains(&run.file_id) {
+                run.pending_sync_file = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Write a batch of verified accounts belonging to `shard` as one sorted segment.
+    pub fn write_account_batch(
+        &self,
+        shard: usize,
+        mut entries: Vec<(H256, AccountState)>,
+    ) -> Result<(), SyncError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let _io_guard = self
+            .account_io_lock(shard)?
+            .lock()
+            .map_err(|_| SyncError::FlatStatePoisoned)?;
+        // Flush any pending overlay entries first so prior healing tombstones receive a strictly
+        // lower `seq` than this batch and can never shadow newly written accounts.
+        self.flush_account_overlay_locked(shard)?;
+        entries.sort_by_key(|a| a.0);
+        dedup_keep_last(&mut entries, |a, b| a.0 == b.0);
+
+        let (file_id, seq) = {
+            let mut guard = self
+                .account_shard(shard)?
+                .write()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            let file_id = guard.next_file_id;
+            let seq = guard.next_seq;
+            guard.next_file_id = guard.next_file_id.saturating_add(1);
+            guard.next_seq = guard.next_seq.saturating_add(1);
+            (file_id, seq)
+        };
+
+        let dir = account_shard_dir(&self.root_dir, shard);
+        let meta = write_account_run_file(
+            &dir,
+            file_id,
+            seq,
+            entries.into_iter().map(|(k, v)| (k, Some(v))),
+        )?;
+
+        let should_compact = {
+            let mut guard = self
+                .account_shard(shard)?
+                .write()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            guard.runs.push(meta);
+            guard.runs.sort_by_key(|r| r.seq);
+            guard.runs_epoch = guard.runs_epoch.wrapping_add(1);
+            guard.runs.len() > MAX_RUNS_PER_SHARD
+        };
+        if should_compact {
+            self.compact_account_shard_locked(shard, false)?;
+        }
+        self.flush_excess_unsynced_account_fds_locked(shard)?;
+        Ok(())
+    }
+
+    /// Write a batch of verified storage slots belonging to `shard` as one sorted segment.
+    pub fn write_storage_batch(
+        &self,
+        shard: usize,
+        mut entries: Vec<(H256, H256, U256)>,
+    ) -> Result<(), SyncError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let _io_guard = self
+            .storage_io_lock(shard)?
+            .lock()
+            .map_err(|_| SyncError::FlatStatePoisoned)?;
+        // Flush any pending overlay entries (e.g. healing tombstones from deleted/cleared slots)
+        // FIRST so they receive a strictly lower `seq` than this bulk run and can NEVER shadow
+        // newly downloaded storage values.
+        self.flush_storage_overlay_locked(shard)?;
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        dedup_keep_last(&mut entries, |a, b| a.0 == b.0 && a.1 == b.1);
+
+        let (file_id, seq) = {
+            let mut guard = self
+                .storage_shard(shard)?
+                .write()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            let file_id = guard.next_file_id;
+            let seq = guard.next_seq;
+            guard.next_file_id = guard.next_file_id.saturating_add(1);
+            guard.next_seq = guard.next_seq.saturating_add(1);
+            (file_id, seq)
+        };
+
+        let dir = storage_shard_dir(&self.root_dir, shard);
+        let meta = write_storage_run_file(
+            &dir,
+            file_id,
+            seq,
+            entries.into_iter().map(|(a, s, v)| (a, s, Some(v))),
+        )?;
+
+        let should_compact = {
+            let mut guard = self
+                .storage_shard(shard)?
+                .write()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            guard.runs.push(meta);
+            guard.runs.sort_by_key(|r| r.seq);
+            guard.runs_epoch = guard.runs_epoch.wrapping_add(1);
+            guard.runs.len() > MAX_RUNS_PER_SHARD
+        };
+        if should_compact {
+            self.compact_storage_shard_locked(shard, false)?;
+        }
+        self.flush_excess_unsynced_storage_fds_locked(shard)?;
+        Ok(())
+    }
+
+    /// Point lookup of a live account across overlay and on-disk runs.
+    #[cfg(all(test, feature = "ethrexdb"))]
+    pub fn get_account(&self, account_hash: H256) -> Result<Option<AccountState>, SyncError> {
+        let mut cache = AccountShardReaderCache::new();
+        self.get_account_cached(&mut cache, account_hash)
+    }
+
+    /// Fast point lookup of a live account reusing open shard readers from `cache` (zero
+    /// per-account `File::open` overhead).
+    pub fn get_account_cached(
+        &self,
+        cache: &mut AccountShardReaderCache,
+        account_hash: H256,
+    ) -> Result<Option<AccountState>, SyncError> {
+        let shard = shard_for_account(account_hash);
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, account_hash, account_hash)?;
+        let mut iter =
+            CachedAccountMergeIter::new(runs, overlay_slice, account_hash, account_hash)?;
+        match iter.next() {
+            Some(Ok((_, state))) => Ok(Some(state)),
+            Some(Err(e)) => Err(e),
+            None => Ok(None),
+        }
+    }
+
+    /// O(1)-seek existence check returning `true` iff `account_hash` currently has at least one
+    /// live staged storage slot on disk or in overlay, reusing open shard readers from `cache`
+    /// without scanning the account's full storage or building a hash index.
+    pub fn account_has_any_storage_cached(
+        &self,
+        cache: &mut StorageShardReaderCache,
+        account_hash: H256,
+    ) -> Result<bool, SyncError> {
+        let shard = shard_for_account(account_hash);
+        let lo = (account_hash, H256::zero());
+        let hi = (account_hash, H256::repeat_byte(0xff));
+        // Fast path: if the in-memory overlay already holds any live slot for `account_hash`,
+        // return `true` immediately without copying overlay entries or touching disk runs.
+        {
+            let guard = self
+                .storage_shard(shard)?
+                .read()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            if guard.overlay.range(lo..=hi).any(|(_, v)| v.is_some()) {
+                return Ok(true);
+            }
+        }
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let mut iter = CachedStorageMergeIter::new(runs, overlay_slice, lo, hi)?;
+        match iter.next() {
+            Some(Ok(_)) => Ok(true),
+            Some(Err(e)) => Err(e),
+            None => Ok(false),
+        }
+    }
+
+    /// Upsert a healed account into the shard overlay (flushing to disk if oversized).
+    pub fn upsert_account(&self, account_hash: H256, state: AccountState) -> Result<(), SyncError> {
+        let shard = shard_for_account(account_hash);
+        let needs_flush = {
+            let mut guard = self
+                .account_shard(shard)?
+                .write()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            guard.overlay.insert(account_hash, Some(state));
+            guard.overlay.len() >= ACCOUNT_OVERLAY_FLUSH_LIMIT
+        };
+        if needs_flush {
+            self.flush_account_overlay(shard)?;
+        }
+        Ok(())
+    }
+
+    /// Stream-delete every live account in inclusive `[lo, hi]` except optional `keep`
+    /// in bounded memory chunks (P1-8), invoking `on_deleted` per chunk so even a 100M-account
+    /// deletion stays O(1) RAM.
+    #[cfg(test)]
+    pub fn delete_account_range(
+        &self,
+        lo: H256,
+        hi: H256,
+        keep: Option<H256>,
+        on_deleted: impl FnMut(H256) -> Result<(), SyncError>,
+    ) -> Result<u64, SyncError> {
+        let mut cache = AccountShardReaderCache::new();
+        self.delete_account_range_cached(&mut cache, lo, hi, keep, on_deleted)
+    }
+
+    fn tombstone_account_chunk(&self, shard: usize, keys: &[H256]) -> Result<(), SyncError> {
+        let needs_flush = {
+            let mut guard = self
+                .account_shard(shard)?
+                .write()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            for &key in keys {
+                guard.overlay.insert(key, None);
+            }
+            guard.overlay.len() >= ACCOUNT_OVERLAY_FLUSH_LIMIT
+        };
+        if needs_flush {
+            self.flush_account_overlay(shard)?;
+        }
+        Ok(())
+    }
+
+    /// Upsert a healed storage slot into the shard overlay (test helper; production healing
+    /// batches mutations per response via [`StorageHealWriteBatch`]).
+    #[cfg(test)]
+    pub fn upsert_slot(
+        &self,
+        account_hash: H256,
+        slot_hash: H256,
+        value: U256,
+    ) -> Result<(), SyncError> {
+        let shard = shard_for_account(account_hash);
+        let entry = if value.is_zero() { None } else { Some(value) };
+        let needs_flush = {
+            let mut guard = self.storage_shards[shard]
+                .write()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            guard.overlay.insert((account_hash, slot_hash), entry);
+            guard.overlay.len() >= STORAGE_OVERLAY_FLUSH_LIMIT
+        };
+        if needs_flush {
+            self.flush_storage_overlay(shard)?;
+        }
+        Ok(())
+    }
+
+    /// Flush all buffered storage mutations for a single shard in one write-lock acquisition.
+    fn flush_storage_heal_write_batch_shard(
+        &self,
+        shard: usize,
+        batch: &mut StorageHealWriteBatch,
+    ) -> Result<(), SyncError> {
+        let entries = batch
+            .per_shard
+            .get_mut(shard)
+            .ok_or(SyncError::FlatStatePoisoned)?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let needs_flush = {
+            let mut guard = self
+                .storage_shard(shard)?
+                .write()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            for (account_hash, slot_hash, entry) in entries.drain(..) {
+                guard.overlay.insert((account_hash, slot_hash), entry);
+            }
+            guard.overlay.len() >= STORAGE_OVERLAY_FLUSH_LIMIT
+        };
+        if entries.capacity() > STORAGE_HEAL_BATCH_FLUSH_LIMIT {
+            entries.shrink_to(STORAGE_HEAL_BATCH_FLUSH_LIMIT);
+        }
+        if needs_flush {
+            self.flush_storage_overlay(shard)?;
+        }
+        Ok(())
+    }
+
+    /// Apply every per-shard mutation buffered in `batch` with a single write-lock acquisition
+    /// per touched shard (avoiding per-leaf write locks and mid-response reader-cache invalidation).
+    pub fn apply_storage_heal_write_batch(
+        &self,
+        batch: &mut StorageHealWriteBatch,
+    ) -> Result<(), SyncError> {
+        for shard in 0..SHARD_COUNT {
+            if batch
+                .per_shard
+                .get(shard)
+                .is_some_and(|entries| !entries.is_empty())
+            {
+                self.flush_storage_heal_write_batch_shard(shard, batch)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn tombstone_storage_chunk(
+        &self,
+        shard: usize,
+        account_hash: H256,
+        slots: Vec<H256>,
+    ) -> Result<(), SyncError> {
+        let mut offset = 0usize;
+        while offset < slots.len() {
+            let needs_flush = {
+                let mut guard = self
+                    .storage_shard(shard)?
+                    .write()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                let avail = STORAGE_OVERLAY_FLUSH_LIMIT.saturating_sub(guard.overlay.len());
+                if avail == 0 {
+                    true
+                } else {
+                    let take = slots.len().saturating_sub(offset).min(avail);
+                    let end = offset.saturating_add(take);
+                    if let Some(chunk) = slots.get(offset..end) {
+                        for &slot in chunk {
+                            guard.overlay.insert((account_hash, slot), None);
+                        }
+                    }
+                    offset = end;
+                    guard.overlay.len() >= STORAGE_OVERLAY_FLUSH_LIMIT
+                }
+            };
+            if needs_flush {
+                self.flush_storage_overlay(shard)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Batched storage tombstone replacement for a single shard:
+    /// opens the shard's run files AT MOST ONCE across all accounts in `accounts`, stream-tombstones
+    /// any previously staged slots in O(1) RAM chunks (P2-2), and flushes the shard overlay if any
+    /// live slots were tombstoned OR any replaced account had existing overlay tombstones (P2-3).
+    pub fn clear_accounts_storage_for_replacement_batch(
+        &self,
+        shard: usize,
+        accounts: &[H256],
+    ) -> Result<(), SyncError> {
+        if accounts.is_empty() {
+            return Ok(());
+        }
+        let mut sorted: Vec<H256> = accounts.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut cache = StorageShardReaderCache::new();
+        let mut needs_overlay_flush = false;
+
+        // P2-3: Check whether any replaced account already has overlay entries (including
+        // tombstones masking earlier runs) that must be flushed before the replacement run.
+        {
+            let guard = self
+                .storage_shard(shard)?
+                .read()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            if !guard.overlay.is_empty() {
+                for &acct in &sorted {
+                    let lo = (acct, H256::zero());
+                    let hi = (acct, H256::repeat_byte(0xff));
+                    if guard.overlay.range(lo..=hi).next().is_some() {
+                        needs_overlay_flush = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        for acct in sorted {
+            let mut chunk = Vec::with_capacity(DELETE_STREAM_BATCH_SIZE);
+            self.for_each_live_slot_in_range_cached(
+                &mut cache,
+                shard,
+                acct,
+                H256::zero(),
+                H256::repeat_byte(0xff),
+                |slot, _| {
+                    needs_overlay_flush = true;
+                    chunk.push(slot);
+                    if chunk.len() >= DELETE_STREAM_BATCH_SIZE {
+                        self.tombstone_storage_chunk(shard, acct, std::mem::take(&mut chunk))?;
+                    }
+                    Ok(())
+                },
+            )?;
+            if !chunk.is_empty() {
+                self.tombstone_storage_chunk(shard, acct, chunk)?;
+            }
+        }
+        if needs_overlay_flush {
+            self.flush_storage_overlay(shard)?;
+        }
+        Ok(())
+    }
+
+    /// Scan all live storage slots for `account_hash` in inclusive `[slot_lo, slot_hi]`
+    /// in strictly ascending `slot_hash` order.
+    #[cfg(test)]
+    pub fn scan_slots_range(
+        &self,
+        account_hash: H256,
+        slot_lo: H256,
+        slot_hi: H256,
+    ) -> Result<Vec<(H256, U256)>, SyncError> {
+        if slot_lo > slot_hi {
+            return Ok(Vec::new());
+        }
+        let shard = shard_for_account(account_hash);
+        let mut cache = StorageShardReaderCache::new();
+        let mut out = Vec::new();
+        self.for_each_live_slot_in_range_cached(
+            &mut cache,
+            shard,
+            account_hash,
+            slot_lo,
+            slot_hi,
+            |slot, val| {
+                out.push((slot, val));
+                Ok(())
+            },
+        )?;
+        Ok(out)
+    }
+
+    /// Flush all in-memory overlays to sorted segments (storage overlays BEFORE account overlays
+    /// so storage tombstones are always durable before updated account roots — P1-2).
+    pub fn flush_all_overlays(&self) -> Result<(), SyncError> {
+        for shard in 0..SHARD_COUNT {
+            self.flush_storage_overlay(shard)?;
+        }
+        for shard in 0..SHARD_COUNT {
+            self.flush_account_overlay(shard)?;
+        }
+        Ok(())
+    }
+
+    fn flush_account_overlay(&self, shard: usize) -> Result<(), SyncError> {
+        let _io_guard = self
+            .account_io_lock(shard)?
+            .lock()
+            .map_err(|_| SyncError::FlatStatePoisoned)?;
+        self.flush_account_overlay_locked(shard)
+    }
+
+    fn flush_account_overlay_locked(&self, shard: usize) -> Result<(), SyncError> {
+        let (overlay, file_id, seq) = {
+            let mut guard = self
+                .account_shard(shard)?
+                .write()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            if guard.overlay.is_empty() {
+                return Ok(());
+            }
+            let overlay = std::mem::take(&mut guard.overlay);
+            let file_id = guard.next_file_id;
+            let seq = guard.next_seq;
+            guard.next_file_id = guard.next_file_id.saturating_add(1);
+            guard.next_seq = guard.next_seq.saturating_add(1);
+            (overlay, file_id, seq)
+        };
+        let dir = account_shard_dir(&self.root_dir, shard);
+        let meta = write_account_run_file(&dir, file_id, seq, overlay.into_iter())?;
+        let should_compact = {
+            let mut guard = self
+                .account_shard(shard)?
+                .write()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            guard.runs.push(meta);
+            guard.runs.sort_by_key(|r| r.seq);
+            guard.runs_epoch = guard.runs_epoch.wrapping_add(1);
+            guard.runs.len() > MAX_RUNS_PER_SHARD
+        };
+        if should_compact {
+            // Defer heavy multi-GiB compaction during healing overlay flushes; only merge small
+            // delta runs unless the hard FD safety ceiling is exceeded.
+            self.compact_account_shard_locked(shard, true)?;
+        }
+        self.flush_excess_unsynced_account_fds_locked(shard)?;
+        Ok(())
+    }
+
+    fn flush_storage_overlay(&self, shard: usize) -> Result<(), SyncError> {
+        let _io_guard = self
+            .storage_io_lock(shard)?
+            .lock()
+            .map_err(|_| SyncError::FlatStatePoisoned)?;
+        self.flush_storage_overlay_locked(shard)
+    }
+
+    fn flush_storage_overlay_locked(&self, shard: usize) -> Result<(), SyncError> {
+        let (flushing, file_id, seq) = {
+            let mut guard = self
+                .storage_shard(shard)?
+                .write()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            if guard.overlay.is_empty() {
+                return Ok(());
+            }
+            let entries: Vec<((H256, H256), Option<U256>)> =
+                std::mem::take(&mut guard.overlay).into_iter().collect();
+            let flushing = Arc::new(entries);
+            guard.flushing_overlay = Some(Arc::clone(&flushing));
+            let file_id = guard.next_file_id;
+            let seq = guard.next_seq;
+            guard.next_file_id = guard.next_file_id.saturating_add(1);
+            guard.next_seq = guard.next_seq.saturating_add(1);
+            (flushing, file_id, seq)
+        };
+        let dir = storage_shard_dir(&self.root_dir, shard);
+        let meta = match write_storage_run_file(
+            &dir,
+            file_id,
+            seq,
+            flushing.iter().map(|&((a, s), v)| (a, s, v)),
+        ) {
+            Ok(meta) => meta,
+            Err(err) => {
+                if let Ok(lock) = self.storage_shard(shard)
+                    && let Ok(mut guard) = lock.write()
+                {
+                    guard.flushing_overlay = None;
+                    for &((a, s), v) in flushing.iter() {
+                        guard.overlay.entry((a, s)).or_insert(v);
+                    }
+                }
+                return Err(err);
+            }
+        };
+        let should_compact = {
+            let mut guard = self
+                .storage_shard(shard)?
+                .write()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            guard.flushing_overlay = None;
+            guard.runs.push(meta);
+            guard.runs.sort_by_key(|r| r.seq);
+            guard.runs_epoch = guard.runs_epoch.wrapping_add(1);
+            guard.runs.len() > MAX_RUNS_PER_SHARD
+        };
+        if should_compact {
+            self.compact_storage_shard_locked(shard, true)?;
+        }
+        self.flush_excess_unsynced_storage_fds_locked(shard)?;
+        Ok(())
+    }
+
+    /// Size-tiered contiguous compaction for an account shard (P1-10 + P1-3).
+    ///
+    /// Selects a bounded contiguous window `[start..=end]` (`<= MAX_COMPACT_FAN_IN`) of
+    /// same-tier (or smallest-bytes) runs so accumulated multi-GB runs are NOT rewritten on
+    /// every flush. When `healing_defer_heavy` is true, only merges small runs
+    /// (`<= HEALING_SMALL_RUN_MAX_BYTES`) unless total runs exceed `MAX_HEALING_RUNS_PER_SHARD`.
+    fn compact_account_shard_locked(
+        &self,
+        shard: usize,
+        healing_defer_heavy: bool,
+    ) -> Result<(), SyncError> {
+        self.compact_account_shard_to_limit_locked(shard, healing_defer_heavy, MAX_RUNS_PER_SHARD)
+    }
+
+    fn compact_account_shard_to_limit_locked(
+        &self,
+        shard: usize,
+        healing_defer_heavy: bool,
+        max_runs: usize,
+    ) -> Result<(), SyncError> {
+        loop {
+            let (window, start_idx, new_file_id) = {
+                let mut guard = self
+                    .account_shard(shard)?
+                    .write()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                if guard.runs.len() <= max_runs {
+                    return Ok(());
+                }
+                let sizes: Vec<u64> = guard.runs.iter().map(|r| r.size_bytes).collect();
+                let (s, e) =
+                    if healing_defer_heavy && guard.runs.len() <= MAX_HEALING_RUNS_PER_SHARD {
+                        let Some(win) = pick_small_healing_compaction_window(&sizes) else {
+                            return Ok(());
+                        };
+                        win
+                    } else {
+                        pick_tiered_compaction_window(&sizes)
+                    };
+                let slice = guard
+                    .runs
+                    .get(s..=e)
+                    .ok_or(SyncError::FlatStatePoisoned)?
+                    .to_vec();
+                let file_id = guard.next_file_id;
+                guard.next_file_id = guard.next_file_id.saturating_add(1);
+                (slice, s, file_id)
+            };
+
+            let keep_tombstones = start_idx > 0;
+            let logical_seq = window.last().map_or(0, |r| r.seq);
+            // Check original-FD writeback errors on any unsynced compaction inputs before
+            // merging and discarding their descriptors (P1-2).
+            for run in &window {
+                if let Some(ref file) = run.pending_sync_file {
+                    file.sync_data().map_err(|e| {
+                        io_err(format!(
+                            "fsync account compaction input seg {}: {e}",
+                            run.file_id
+                        ))
+                    })?;
+                }
+            }
+            let mut merged = AccountMergeIter::from_runs(
+                &window,
+                None,
+                H256::zero(),
+                H256::repeat_byte(0xff),
+                keep_tombstones,
+            )?;
+
+            let old_file_ids: HashSet<u64> = window.iter().map(|r| r.file_id).collect();
+            let old_entries: Vec<(u64, PathBuf)> =
+                window.into_iter().map(|r| (r.file_id, r.path)).collect();
+            let dir = account_shard_dir(&self.root_dir, shard);
+            let new_meta =
+                write_account_run_file_fallible_opt(&dir, new_file_id, logical_seq, &mut merged)?;
+
+            let mut defer_unlink = Vec::new();
+            let mut immediate_unlink = Vec::new();
+            {
+                let mut guard = self
+                    .account_shard(shard)?
+                    .write()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                guard.runs.retain(|r| !old_file_ids.contains(&r.file_id));
+                if let Some(meta) = new_meta {
+                    guard.runs.push(meta);
+                    guard.runs.sort_by_key(|r| r.seq);
+                }
+                guard.runs_epoch = guard.runs_epoch.wrapping_add(1);
+                for (fid, path) in old_entries {
+                    if guard.committed_file_ids.contains(&fid) {
+                        defer_unlink.push(path);
+                    } else {
+                        immediate_unlink.push(path);
+                    }
+                }
+            }
+            if !defer_unlink.is_empty() {
+                self.retired_committed_files
+                    .lock()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?
+                    .extend(defer_unlink);
+            }
+            for p in immediate_unlink {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+
+    /// Size-tiered contiguous compaction for a storage shard (P1-10 + P1-3).
+    fn compact_storage_shard_locked(
+        &self,
+        shard: usize,
+        healing_defer_heavy: bool,
+    ) -> Result<(), SyncError> {
+        self.compact_storage_shard_to_limit_locked(shard, healing_defer_heavy, MAX_RUNS_PER_SHARD)
+    }
+
+    fn compact_storage_shard_to_limit_locked(
+        &self,
+        shard: usize,
+        healing_defer_heavy: bool,
+        max_runs: usize,
+    ) -> Result<(), SyncError> {
+        loop {
+            let (window, start_idx, new_file_id) = {
+                let mut guard = self
+                    .storage_shard(shard)?
+                    .write()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                if guard.runs.len() <= max_runs {
+                    return Ok(());
+                }
+                let sizes: Vec<u64> = guard.runs.iter().map(|r| r.size_bytes).collect();
+                let (s, e) =
+                    if healing_defer_heavy && guard.runs.len() <= MAX_HEALING_RUNS_PER_SHARD {
+                        let Some(win) = pick_small_healing_compaction_window(&sizes) else {
+                            return Ok(());
+                        };
+                        win
+                    } else {
+                        pick_tiered_compaction_window(&sizes)
+                    };
+                let slice = guard
+                    .runs
+                    .get(s..=e)
+                    .ok_or(SyncError::FlatStatePoisoned)?
+                    .to_vec();
+                let file_id = guard.next_file_id;
+                guard.next_file_id = guard.next_file_id.saturating_add(1);
+                (slice, s, file_id)
+            };
+
+            let keep_tombstones = start_idx > 0;
+            let logical_seq = window.last().map_or(0, |r| r.seq);
+            // Check original-FD writeback errors on any unsynced compaction inputs before
+            // merging and discarding their descriptors (P1-2).
+            for run in &window {
+                if let Some(ref file) = run.pending_sync_file {
+                    file.sync_data().map_err(|e| {
+                        io_err(format!(
+                            "fsync storage compaction input seg {}: {e}",
+                            run.file_id
+                        ))
+                    })?;
+                }
+            }
+            let mut merged = StorageMergeIter::from_runs(
+                &window,
+                None,
+                (H256::zero(), H256::zero()),
+                (H256::repeat_byte(0xff), H256::repeat_byte(0xff)),
+                keep_tombstones,
+            )?;
+
+            let old_file_ids: HashSet<u64> = window.iter().map(|r| r.file_id).collect();
+            let old_entries: Vec<(u64, PathBuf)> =
+                window.into_iter().map(|r| (r.file_id, r.path)).collect();
+            let dir = storage_shard_dir(&self.root_dir, shard);
+            let new_meta =
+                write_storage_run_file_fallible_opt(&dir, new_file_id, logical_seq, &mut merged)?;
+
+            let mut defer_unlink = Vec::new();
+            let mut immediate_unlink = Vec::new();
+            {
+                let mut guard = self
+                    .storage_shard(shard)?
+                    .write()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                guard.runs.retain(|r| !old_file_ids.contains(&r.file_id));
+                if let Some(meta) = new_meta {
+                    guard.runs.push(meta);
+                    guard.runs.sort_by_key(|r| r.seq);
+                }
+                guard.runs_epoch = guard.runs_epoch.wrapping_add(1);
+                for (fid, path) in old_entries {
+                    if guard.committed_file_ids.contains(&fid) {
+                        defer_unlink.push(path);
+                    } else {
+                        immediate_unlink.push(path);
+                    }
+                }
+            }
+            if !defer_unlink.is_empty() {
+                self.retired_committed_files
+                    .lock()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?
+                    .extend(defer_unlink);
+            }
+            for p in immediate_unlink {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+
+    /// Iterate all live accounts in a single shard in ascending order (for parallel 16-shard scans).
+    pub fn iter_account_shard_all(&self, shard: usize) -> Result<LiveAccountIter, SyncError> {
+        self.open_account_shard_range(shard, H256::zero(), H256::repeat_byte(0xff))
+    }
+
+    fn open_account_shard_range(
+        &self,
+        shard: usize,
+        lo: H256,
+        hi: H256,
+    ) -> Result<LiveAccountIter, SyncError> {
+        let guard = self
+            .account_shard(shard)?
+            .read()
+            .map_err(|_| SyncError::FlatStatePoisoned)?;
+        let overlay_slice: Vec<(H256, Option<AccountState>)> = guard
+            .overlay
+            .range(lo..=hi)
+            .map(|(k, v)| (*k, *v))
+            .collect();
+        let inner = AccountMergeIter::from_runs(&guard.runs, Some(overlay_slice), lo, hi, false)?;
+        Ok(LiveAccountIter { inner })
+    }
+
+    /// Stream-delete every live account in inclusive `[lo, hi]` except optional `keep`,
+    /// reusing open shard readers from `cache` (zero per-call `File::open` storms!).
+    pub fn delete_account_range_cached(
+        &self,
+        cache: &mut AccountShardReaderCache,
+        lo: H256,
+        hi: H256,
+        keep: Option<H256>,
+        mut on_deleted: impl FnMut(H256) -> Result<(), SyncError>,
+    ) -> Result<u64, SyncError> {
+        if lo > hi {
+            return Ok(0);
+        }
+        let first_shard = shard_for_account(lo);
+        let last_shard = shard_for_account(hi);
+        let mut total_deleted = 0u64;
+        for shard in first_shard..=last_shard {
+            let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+            let iter = CachedAccountMergeIter::new(runs, overlay_slice, lo, hi)?;
+            let mut chunk = Vec::with_capacity(DELETE_STREAM_BATCH_SIZE);
+            for item in iter {
+                let (acct, _) = item?;
+                if keep == Some(acct) {
+                    continue;
+                }
+                chunk.push(acct);
+                if chunk.len() >= DELETE_STREAM_BATCH_SIZE {
+                    let batch = std::mem::take(&mut chunk);
+                    self.tombstone_account_chunk(shard, &batch)?;
+                    for del in batch {
+                        on_deleted(del)?;
+                        total_deleted = total_deleted.saturating_add(1);
+                    }
+                }
+            }
+            if !chunk.is_empty() {
+                self.tombstone_account_chunk(shard, &chunk)?;
+                for del in chunk {
+                    on_deleted(del)?;
+                    total_deleted = total_deleted.saturating_add(1);
+                }
+            }
+        }
+        Ok(total_deleted)
+    }
+
+    /// Stream-delete every live storage slot for `account_hash` in `[slot_lo, slot_hi]`
+    /// except optional `keep`, reusing open shard readers from `cache`.
+    pub fn delete_slot_range_cached(
+        &self,
+        cache: &mut StorageShardReaderCache,
+        account_hash: H256,
+        slot_lo: H256,
+        slot_hi: H256,
+        keep: Option<H256>,
+    ) -> Result<(), SyncError> {
+        if slot_lo > slot_hi {
+            return Ok(());
+        }
+        let shard = shard_for_account(account_hash);
+        let lo = (account_hash, slot_lo);
+        let hi = (account_hash, slot_hi);
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let iter = CachedStorageMergeIter::new(runs, overlay_slice, lo, hi)?;
+        let mut chunk = Vec::with_capacity(DELETE_STREAM_BATCH_SIZE);
+        for item in iter {
+            let (_, slot, _) = item?;
+            if keep == Some(slot) {
+                continue;
+            }
+            chunk.push(slot);
+            if chunk.len() >= DELETE_STREAM_BATCH_SIZE {
+                self.tombstone_storage_chunk(shard, account_hash, std::mem::take(&mut chunk))?;
+            }
+        }
+        if !chunk.is_empty() {
+            self.tombstone_storage_chunk(shard, account_hash, chunk)?;
+        }
+        Ok(())
+    }
+
+    /// Collect tombstones for every live storage slot of `account_hash` in `[slot_lo, slot_hi]`
+    /// except optional `keep` into `batch`, reusing open shard readers from `cache` without
+    /// mutating the shard overlay mid-response (auto-flushing if `batch` exceeds the bounded
+    /// overlay flush limit so giant deletions stay O(1) RAM).
+    pub fn collect_delete_slot_range_cached(
+        &self,
+        cache: &mut StorageShardReaderCache,
+        account_hash: H256,
+        slot_lo: H256,
+        slot_hi: H256,
+        keep: Option<H256>,
+        batch: &mut StorageHealWriteBatch,
+    ) -> Result<(), SyncError> {
+        if slot_lo > slot_hi {
+            return Ok(());
+        }
+        let shard = shard_for_account(account_hash);
+        let lo = (account_hash, slot_lo);
+        let hi = (account_hash, slot_hi);
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let iter = CachedStorageMergeIter::new(runs, overlay_slice, lo, hi)?;
+        for item in iter {
+            let (_, slot, _) = item?;
+            if keep == Some(slot) {
+                continue;
+            }
+            batch.push_tombstone(account_hash, slot);
+            if batch
+                .per_shard
+                .get(shard)
+                .is_some_and(|v| v.len() >= STORAGE_HEAL_BATCH_FLUSH_LIMIT)
+            {
+                self.flush_storage_heal_write_batch_shard(shard, batch)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn for_each_live_slot_in_range_cached(
+        &self,
+        cache: &mut StorageShardReaderCache,
+        shard: usize,
+        account_hash: H256,
+        slot_lo: H256,
+        slot_hi: H256,
+        mut f: impl FnMut(H256, U256) -> Result<(), SyncError>,
+    ) -> Result<(), SyncError> {
+        let lo = (account_hash, slot_lo);
+        let hi = (account_hash, slot_hi);
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let iter = CachedStorageMergeIter::new(runs, overlay_slice, lo, hi)?;
+        for item in iter {
+            let (_, slot, val) = item?;
+            f(slot, val)?;
+        }
+        Ok(())
+    }
+
+    /// Inspect all 16 children of an account `Node::Branch` at `path` (`1 <= path.len() < 64`)
+    /// in ONE SINGLE streaming pass over `[lo(path), hi(path)]` using `cache`, simultaneously:
+    /// - computing exact local MPT hashes for every `BranchChildAction::HashChild` nibble, and
+    /// - streaming tombstones for every `BranchChildAction::DeleteEmpty` nibble in O(1) RAM.
+    pub fn inspect_account_branch_cached(
+        &self,
+        cache: &mut AccountShardReaderCache,
+        path: &Nibbles,
+        actions: &[BranchChildAction; 16],
+        mut on_deleted: impl FnMut(H256) -> Result<(), SyncError>,
+    ) -> Result<[Option<H256>; 16], SyncError> {
+        let depth = path.len();
+        debug_assert!((1..64).contains(&depth));
+        let shard = usize::from(
+            *path
+                .as_ref()
+                .first()
+                .ok_or(SyncError::InvalidRangeReceived)?,
+        );
+        let (lo, hi) = nibble_prefix_range(path);
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let mut iter = CachedAccountMergeIter::new(runs, overlay_slice, lo, hi)?.peekable();
+        let mut child_hashes: [Option<H256>; 16] = [None; 16];
+        let mut buf = Vec::with_capacity(512);
+
+        while let Some(peek_res) = iter.peek() {
+            let nib = match peek_res {
+                Ok((k, _)) => nibble_at(*k, depth),
+                Err(_) => {
+                    if let Some(Err(e)) = iter.next() {
+                        return Err(e);
+                    }
+                    break;
+                }
+            };
+            let nib_idx = usize::from(nib);
+            let Some(&action) = actions.get(nib_idx) else {
+                return Err(SyncError::InvalidRangeReceived);
+            };
+            match action {
+                BranchChildAction::SkipInline => {
+                    while let Some(peek_res) = iter.peek() {
+                        match peek_res {
+                            Ok((k, _)) if nibble_at(*k, depth) == nib => {
+                                let _ = iter.next();
+                            }
+                            Err(_) => {
+                                if let Some(Err(e)) = iter.next() {
+                                    return Err(e);
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                BranchChildAction::DeleteEmpty => {
+                    let mut chunk = Vec::with_capacity(DELETE_STREAM_BATCH_SIZE);
+                    while let Some(peek_res) = iter.peek() {
+                        match peek_res {
+                            Ok((k, _)) if nibble_at(*k, depth) == nib => {
+                                if let Some(Ok((del_key, _))) = iter.next() {
+                                    chunk.push(del_key);
+                                    if chunk.len() >= DELETE_STREAM_BATCH_SIZE {
+                                        let batch = std::mem::take(&mut chunk);
+                                        self.tombstone_account_chunk(shard, &batch)?;
+                                        for del in batch {
+                                            on_deleted(del)?;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                if let Some(Err(e)) = iter.next() {
+                                    return Err(e);
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    if !chunk.is_empty() {
+                        self.tombstone_account_chunk(shard, &chunk)?;
+                        for del in chunk {
+                            on_deleted(del)?;
+                        }
+                    }
+                }
+                BranchChildAction::HashChild => {
+                    let child_path = path.append_new(nib);
+                    let mut child_iter = std::iter::from_fn(|| match iter.peek() {
+                        Some(Ok((k, _))) if nibble_at(*k, depth) == nib => iter.next().map(|res| {
+                            res.map(|(k, acct)| {
+                                (
+                                    Nibbles::from_bytes(&k.0).slice(depth.saturating_add(1), 65),
+                                    acct.encode_to_vec(),
+                                )
+                            })
+                        }),
+                        Some(Err(_)) => iter.next().map(|res| match res {
+                            Err(e) => Err(e),
+                            Ok(_) => unreachable!(),
+                        }),
+                        _ => None,
+                    });
+                    if let Some((node, _)) =
+                        hash_sorted_subtrie_stream(&mut child_iter, &child_path, 0)?
+                        && let Some(slot_out) = child_hashes.get_mut(nib_idx)
+                    {
+                        *slot_out = Some(
+                            node.compute_hash_no_alloc(&mut buf, &NativeCrypto)
+                                .finalize(&NativeCrypto),
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok(child_hashes)
+    }
+
+    /// Inspect all 16 children of a storage `Node::Branch` at `storage_path` (`storage_path.len() < 64`)
+    /// in ONE SINGLE streaming pass over `[lo(storage_path), hi(storage_path)]` using `cache`,
+    /// recording any `DeleteEmpty` tombstones into `write_batch` instead of acquiring write locks per nibble.
+    pub fn inspect_storage_branch_cached(
+        &self,
+        cache: &mut StorageShardReaderCache,
+        account_hash: H256,
+        storage_path: &Nibbles,
+        actions: &[BranchChildAction; 16],
+        write_batch: &mut StorageHealWriteBatch,
+    ) -> Result<[Option<H256>; 16], SyncError> {
+        let depth = storage_path.len();
+        debug_assert!(depth < 64);
+        let shard = shard_for_account(account_hash);
+        let (slot_lo, slot_hi) = nibble_prefix_range(storage_path);
+        let lo = (account_hash, slot_lo);
+        let hi = (account_hash, slot_hi);
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let mut iter = CachedStorageMergeIter::new(runs, overlay_slice, lo, hi)?.peekable();
+        let mut child_hashes: [Option<H256>; 16] = [None; 16];
+        let mut buf = Vec::with_capacity(512);
+
+        while let Some(peek_res) = iter.peek() {
+            let nib = match peek_res {
+                Ok((_, slot, _)) => nibble_at(*slot, depth),
+                Err(_) => {
+                    if let Some(Err(e)) = iter.next() {
+                        return Err(e);
+                    }
+                    break;
+                }
+            };
+            let nib_idx = usize::from(nib);
+            let Some(&action) = actions.get(nib_idx) else {
+                return Err(SyncError::InvalidRangeReceived);
+            };
+            match action {
+                BranchChildAction::SkipInline => {
+                    while let Some(peek_res) = iter.peek() {
+                        match peek_res {
+                            Ok((_, slot, _)) if nibble_at(*slot, depth) == nib => {
+                                let _ = iter.next();
+                            }
+                            Err(_) => {
+                                if let Some(Err(e)) = iter.next() {
+                                    return Err(e);
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                BranchChildAction::DeleteEmpty => {
+                    while let Some(peek_res) = iter.peek() {
+                        match peek_res {
+                            Ok((_, slot, _)) if nibble_at(*slot, depth) == nib => {
+                                if let Some(Ok((_, del_slot, _))) = iter.next() {
+                                    write_batch.push_tombstone(account_hash, del_slot);
+                                    if write_batch
+                                        .per_shard
+                                        .get(shard)
+                                        .is_some_and(|v| v.len() >= STORAGE_HEAL_BATCH_FLUSH_LIMIT)
+                                    {
+                                        self.flush_storage_heal_write_batch_shard(
+                                            shard,
+                                            write_batch,
+                                        )?;
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                if let Some(Err(e)) = iter.next() {
+                                    return Err(e);
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                BranchChildAction::HashChild => {
+                    let child_path = storage_path.append_new(nib);
+                    let mut child_iter = std::iter::from_fn(|| match iter.peek() {
+                        Some(Ok((_, slot, _))) if nibble_at(*slot, depth) == nib => {
+                            iter.next().map(|res| {
+                                res.map(|(_, s, val)| {
+                                    (
+                                        Nibbles::from_bytes(&s.0)
+                                            .slice(depth.saturating_add(1), 65),
+                                        val.encode_to_vec(),
+                                    )
+                                })
+                            })
+                        }
+                        Some(Err(_)) => iter.next().map(|res| match res {
+                            Err(e) => Err(e),
+                            Ok(_) => unreachable!(),
+                        }),
+                        _ => None,
+                    });
+                    if let Some((node, _)) =
+                        hash_sorted_subtrie_stream(&mut child_iter, &child_path, 0)?
+                        && let Some(slot_out) = child_hashes.get_mut(nib_idx)
+                    {
+                        *slot_out = Some(
+                            node.compute_hash_no_alloc(&mut buf, &NativeCrypto)
+                                .finalize(&NativeCrypto),
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok(child_hashes)
+    }
+
+    /// Build a parallel 16-shard streaming MPT hash index over all staged accounts.
+    ///
+    /// Populates exact `SubtrieSummary` buckets at depth `max_cache_depth` (clamped to `<= 5`)
+    /// in a single O(1)-RAM pass per shard and propagates bottom-up `depth -> 0` so subsequent
+    /// healing waves update ONLY dirty leaf buckets in O(dirty) time without rescanning shards.
+    pub fn build_account_hash_index(
+        &self,
+        max_cache_depth: usize,
+    ) -> Result<(H256, FlatAccountHashIndex), SyncError> {
+        let depth = max_cache_depth.min(MAX_FLAT_ACCOUNT_CACHE_DEPTH);
+        let mut index = FlatAccountHashIndex::empty(depth);
+
+        if depth == 0 {
+            let summary = self.compute_account_subtrie_summary_all()?;
+            let mut buf = Vec::with_capacity(512);
+            index.set_slot_summary(0, 0, summary, &mut buf);
+            let root = index.root_hash().unwrap_or(*EMPTY_TRIE_HASH);
+            return Ok((root, index));
+        }
+
+        let mut shard_buckets: Vec<Result<Vec<(usize, SubtrieSummary)>, SyncError>> =
+            Vec::with_capacity(SHARD_COUNT);
+        for wave_start in (0..SHARD_COUNT).step_by(MAX_PARALLEL_ACCOUNT_SCAN_SHARDS) {
+            let wave_end = wave_start
+                .saturating_add(MAX_PARALLEL_ACCOUNT_SCAN_SHARDS)
+                .min(SHARD_COUNT);
+            let wave_res: Vec<Result<Vec<(usize, SubtrieSummary)>, SyncError>> = (wave_start
+                ..wave_end)
+                .into_par_iter()
+                .map(|shard| {
+                    let mut iter = self
+                        .open_account_shard_range(shard, H256::zero(), H256::repeat_byte(0xff))?
+                        .peekable();
+                    let mut out = Vec::new();
+                    let mut buf = Vec::with_capacity(512);
+                    while let Some(peek_res) = iter.peek() {
+                        let first_key = match peek_res {
+                            Ok((k, _)) => *k,
+                            Err(_) => {
+                                if let Some(Err(e)) = iter.next() {
+                                    return Err(e);
+                                }
+                                break;
+                            }
+                        };
+                        let bucket_idx = key_prefix_index(first_key, depth);
+                        let bucket_path = leaf_idx_to_nibbles(bucket_idx, depth);
+                        let mut bucket_iter = std::iter::from_fn(|| match iter.peek() {
+                            Some(Ok((k, _))) if key_prefix_index(*k, depth) == bucket_idx => {
+                                iter.next().map(|res| {
+                                    res.map(|(k, acct)| {
+                                        (
+                                            Nibbles::from_bytes(&k.0).slice(depth, 65),
+                                            acct.encode_to_vec(),
+                                        )
+                                    })
+                                })
+                            }
+                            Some(Err(_)) => iter.next().map(|res| match res {
+                                Err(e) => Err(e),
+                                Ok(_) => unreachable!(),
+                            }),
+                            _ => None,
+                        });
+                        if let Some((node, _)) =
+                            hash_sorted_subtrie_stream(&mut bucket_iter, &bucket_path, 0)?
+                        {
+                            let summary = SubtrieSummary::from_node(node, &mut buf);
+                            out.push((bucket_idx, summary));
+                        }
+                    }
+                    Ok(out)
+                })
+                .collect();
+            shard_buckets.extend(wave_res);
+        }
+
+        let mut buf = Vec::with_capacity(512);
+        let mut active_parents: Vec<usize> = Vec::new();
+        for res in shard_buckets {
+            for (bucket_idx, summary) in res? {
+                index.set_slot_summary(depth, bucket_idx, summary, &mut buf);
+                active_parents.push(bucket_idx >> 4);
+            }
+        }
+
+        index.propagate_up_from(depth, active_parents, &mut buf);
+        let root = index.root_hash().unwrap_or(*EMPTY_TRIE_HASH);
+        Ok((root, index))
+    }
+
+    fn compute_account_subtrie_summary_all(&self) -> Result<SubtrieSummary, SyncError> {
+        let mut rlp_iter = self
+            .iter_all_accounts()
+            .map(|res| res.map(|(k, acct)| (Nibbles::from_bytes(&k.0), acct.encode_to_vec())));
+        let Some((node, _)) = hash_sorted_subtrie_stream(&mut rlp_iter, &Nibbles::default(), 0)?
+        else {
+            return Ok(SubtrieSummary::Empty);
+        };
+        let mut buf = Vec::with_capacity(512);
+        Ok(SubtrieSummary::from_node(node, &mut buf))
+    }
+
+    fn compute_account_bucket_summary_cached(
+        &self,
+        cache: &mut AccountShardReaderCache,
+        path: &Nibbles,
+    ) -> Result<SubtrieSummary, SyncError> {
+        let depth = path.len();
+        debug_assert!(depth >= 1);
+        let shard = usize::from(
+            *path
+                .as_ref()
+                .first()
+                .ok_or(SyncError::InvalidRangeReceived)?,
+        );
+        let (lo, hi) = nibble_prefix_range(path);
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let iter = CachedAccountMergeIter::new(runs, overlay_slice, lo, hi)?;
+        let mut rlp_iter = iter.map(|res| {
+            res.map(|(k, acct)| {
+                let suffix = Nibbles::from_bytes(&k.0).slice(depth, 65);
+                (suffix, acct.encode_to_vec())
+            })
+        });
+        let Some((node, _)) = hash_sorted_subtrie_stream(&mut rlp_iter, path, 0)? else {
+            return Ok(SubtrieSummary::Empty);
+        };
+        let mut buf = Vec::with_capacity(512);
+        Ok(SubtrieSummary::from_node(node, &mut buf))
+    }
+
+    /// Build a per-contract storage MPT hash index in one streaming sequential pass.
+    #[cfg(test)]
+    pub fn build_storage_hash_index(
+        &self,
+        account_hash: H256,
+        max_cache_depth: usize,
+    ) -> Result<(H256, FlatStorageHashIndex), SyncError> {
+        let mut cache = StorageShardReaderCache::new();
+        match self.build_storage_hash_index_until_cached(
+            &mut cache,
+            account_hash,
+            max_cache_depth,
+            u64::MAX,
+            None,
+            None,
+        )? {
+            StorageIndexBuildOutcome::Ready(root, idx) => Ok((root, idx)),
+            _ => Err(io_err("unbounded storage hash index build interrupted")),
+        }
+    }
+
+    /// Build a per-contract storage MPT hash index, checking `staleness_timestamp`,
+    /// optional `(prep_deadline, has_ready)`, and optional `cancel_flag` every 4,096 raw merge
+    /// steps (including tombstones and shadowed duplicates) while reusing open shard file handles
+    /// from `cache` (P1-3 / P1-6 / P1-9). When `has_ready` transitions to `true` from any
+    /// concurrent worker, the deadline activates dynamically so a huge contract on one shard
+    /// never starves ready contracts on other shards.
+    pub fn build_storage_hash_index_until_cached(
+        &self,
+        cache: &mut StorageShardReaderCache,
+        account_hash: H256,
+        max_cache_depth: usize,
+        staleness_timestamp: u64,
+        prep_deadline: Option<(Instant, &AtomicBool)>,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<StorageIndexBuildOutcome, SyncError> {
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(StorageIndexBuildOutcome::PrepBudgetExceeded);
+        }
+        let depth = max_cache_depth.min(STORAGE_HASH_CACHE_DEPTH);
+        let shard = shard_for_account(account_hash);
+        let lo = (account_hash, H256::zero());
+        let hi = (account_hash, H256::repeat_byte(0xff));
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let mut raw_iter = CachedStorageMergeIter::new(runs, overlay_slice, lo, hi)?;
+        let mut ops = 0usize;
+        let hit_stale = Cell::new(false);
+        let hit_prep_budget = Cell::new(false);
+
+        let mut step_iter = std::iter::from_fn(|| {
+            match raw_iter.next_until(staleness_timestamp, prep_deadline, cancel_flag, &mut ops)? {
+                Ok(StorageStep::Item(slot_hash, val)) => Some(Ok((slot_hash, val))),
+                Ok(StorageStep::Stale) => {
+                    hit_stale.set(true);
+                    None
+                }
+                Ok(StorageStep::PrepBudgetExceeded) => {
+                    hit_prep_budget.set(true);
+                    None
+                }
+                Err(e) => Some(Err(e)),
+            }
+        })
+        .peekable();
+
+        let mut idx = FlatStorageHashIndex::empty(depth);
+        let mut buf = Vec::with_capacity(512);
+
+        if depth == 0 {
+            let mut rlp_iter = step_iter.map(|res| {
+                res.map(|(slot_hash, val)| (Nibbles::from_bytes(&slot_hash.0), val.encode_to_vec()))
+            });
+            let built = hash_sorted_subtrie_stream(&mut rlp_iter, &Nibbles::default(), 0)?;
+            if hit_stale.get() {
+                return Ok(StorageIndexBuildOutcome::Stale);
+            }
+            if hit_prep_budget.get() {
+                return Ok(StorageIndexBuildOutcome::PrepBudgetExceeded);
+            }
+            if let Some((node, _)) = built {
+                let summary = SubtrieSummary::from_node(node, &mut buf);
+                idx.set_node(Nibbles::default(), summary, &mut buf);
+            }
+            let root = idx.root_hash().unwrap_or(*EMPTY_TRIE_HASH);
+            return Ok(StorageIndexBuildOutcome::Ready(root, idx));
+        }
+
+        let mut active_parents: HashSet<Nibbles> = HashSet::new();
+        while let Some(peek_res) = step_iter.peek() {
+            let first_slot = match peek_res {
+                Ok((slot, _)) => *slot,
+                Err(_) => {
+                    if let Some(Err(e)) = step_iter.next() {
+                        return Err(e);
+                    }
+                    break;
+                }
+            };
+            let bucket_idx = key_prefix_index(first_slot, depth);
+            let bucket_path = leaf_idx_to_nibbles(bucket_idx, depth);
+            let mut bucket_iter = std::iter::from_fn(|| match step_iter.peek() {
+                Some(Ok((s, _))) if key_prefix_index(*s, depth) == bucket_idx => {
+                    step_iter.next().map(|res| {
+                        res.map(|(s, val)| {
+                            (
+                                Nibbles::from_bytes(&s.0).slice(depth, 65),
+                                val.encode_to_vec(),
+                            )
+                        })
+                    })
+                }
+                Some(Err(_)) => step_iter.next().map(|res| match res {
+                    Err(e) => Err(e),
+                    Ok(_) => unreachable!(),
+                }),
+                _ => None,
+            });
+            let built = hash_sorted_subtrie_stream(&mut bucket_iter, &bucket_path, 0)?;
+            if hit_stale.get() {
+                return Ok(StorageIndexBuildOutcome::Stale);
+            }
+            if hit_prep_budget.get() {
+                return Ok(StorageIndexBuildOutcome::PrepBudgetExceeded);
+            }
+            if let Some((node, _)) = built {
+                let summary = SubtrieSummary::from_node(node, &mut buf);
+                let parent_path = bucket_path.slice(0, depth.saturating_sub(1));
+                idx.set_node(bucket_path, summary, &mut buf);
+                active_parents.insert(parent_path);
+            }
+        }
+        if hit_stale.get() {
+            return Ok(StorageIndexBuildOutcome::Stale);
+        }
+        if hit_prep_budget.get() {
+            return Ok(StorageIndexBuildOutcome::PrepBudgetExceeded);
+        }
+
+        idx.propagate_up(active_parents, &mut buf);
+        let root = idx.root_hash().unwrap_or(*EMPTY_TRIE_HASH);
+        Ok(StorageIndexBuildOutcome::Ready(root, idx))
+    }
+
+    /// Stream-compute the exact MPT hash of the account subtrie rooted at `path` in O(1) RAM
+    /// using cached shard readers (P1-8).
+    pub fn compute_account_subtrie_hash_cached(
+        &self,
+        cache: &mut AccountShardReaderCache,
+        path: &Nibbles,
+    ) -> Result<Option<H256>, SyncError> {
+        if path.is_empty() {
+            let mut rlp_iter = self
+                .iter_all_accounts()
+                .map(|res| res.map(|(k, acct)| (Nibbles::from_bytes(&k.0), acct.encode_to_vec())));
+            let Some((node, _)) = hash_sorted_subtrie_stream(&mut rlp_iter, path, 0)? else {
+                return Ok(None);
+            };
+            let mut buf = Vec::with_capacity(512);
+            return Ok(Some(
+                node.compute_hash_no_alloc(&mut buf, &NativeCrypto)
+                    .finalize(&NativeCrypto),
+            ));
+        }
+        let shard = usize::from(
+            *path
+                .as_ref()
+                .first()
+                .ok_or(SyncError::InvalidRangeReceived)?,
+        );
+        let (lo, hi) = nibble_prefix_range(path);
+        let prefix_len = path.len();
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let iter = CachedAccountMergeIter::new(runs, overlay_slice, lo, hi)?;
+        let mut rlp_iter = iter.map(move |res| {
+            res.map(|(k, acct)| {
+                let suffix = Nibbles::from_bytes(&k.0).slice(prefix_len, 65);
+                (suffix, acct.encode_to_vec())
+            })
+        });
+        let Some((node, _)) = hash_sorted_subtrie_stream(&mut rlp_iter, path, 0)? else {
+            return Ok(None);
+        };
+        let mut buf = Vec::with_capacity(512);
+        Ok(Some(
+            node.compute_hash_no_alloc(&mut buf, &NativeCrypto)
+                .finalize(&NativeCrypto),
+        ))
+    }
+
+    /// Stream-compute the exact MPT hash of `account_hash`'s storage subtrie rooted at
+    /// `storage_path` in O(1) RAM using cached shard readers (P1-8).
+    pub fn compute_storage_subtrie_hash_cached(
+        &self,
+        cache: &mut StorageShardReaderCache,
+        account_hash: H256,
+        storage_path: &Nibbles,
+    ) -> Result<Option<H256>, SyncError> {
+        let (slot_lo, slot_hi) = nibble_prefix_range(storage_path);
+        let shard = shard_for_account(account_hash);
+        let prefix_len = storage_path.len();
+        let lo = (account_hash, slot_lo);
+        let hi = (account_hash, slot_hi);
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let iter = CachedStorageMergeIter::new(runs, overlay_slice, lo, hi)?;
+        let mut rlp_iter = iter.map(move |res| {
+            res.map(|(_, s, val)| {
+                let suffix = Nibbles::from_bytes(&s.0).slice(prefix_len, 65);
+                (suffix, val.encode_to_vec())
+            })
+        });
+        let Some((node, _)) = hash_sorted_subtrie_stream(&mut rlp_iter, storage_path, 0)? else {
+            return Ok(None);
+        };
+        let mut buf = Vec::with_capacity(512);
+        Ok(Some(
+            node.compute_hash_no_alloc(&mut buf, &NativeCrypto)
+                .finalize(&NativeCrypto),
+        ))
+    }
+
+    #[cfg(test)]
+    fn compute_storage_bucket_summary_cached(
+        &self,
+        cache: &mut StorageShardReaderCache,
+        account_hash: H256,
+        storage_path: &Nibbles,
+    ) -> Result<SubtrieSummary, SyncError> {
+        let (slot_lo, slot_hi) = nibble_prefix_range(storage_path);
+        let shard = shard_for_account(account_hash);
+        let prefix_len = storage_path.len();
+        let lo = (account_hash, slot_lo);
+        let hi = (account_hash, slot_hi);
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let iter = CachedStorageMergeIter::new(runs, overlay_slice, lo, hi)?;
+        let mut rlp_iter = iter.map(move |res| {
+            res.map(|(_, s, val)| {
+                let suffix = Nibbles::from_bytes(&s.0).slice(prefix_len, 65);
+                (suffix, val.encode_to_vec())
+            })
+        });
+        let Some((node, _)) = hash_sorted_subtrie_stream(&mut rlp_iter, storage_path, 0)? else {
+            return Ok(SubtrieSummary::Empty);
+        };
+        let mut buf = Vec::with_capacity(512);
+        Ok(SubtrieSummary::from_node(node, &mut buf))
+    }
+
+    /// Iterate all staged live accounts in strictly ascending `H256` order across all 16 shards,
+    /// keeping only one shard's run handles open at a time.
+    pub fn iter_all_accounts(&self) -> AllAccountsIter<'_> {
+        self.iter_accounts_range(H256::zero(), H256::repeat_byte(0xff))
+    }
+
+    /// Iterate staged live accounts in inclusive `[lo, hi]` in strictly ascending order,
+    /// opening one shard at a time (O(1) RAM).
+    pub fn iter_accounts_range(&self, lo: H256, hi: H256) -> AllAccountsIter<'_> {
+        if lo > hi {
+            return AllAccountsIter {
+                staging: self,
+                lo,
+                hi,
+                next_shard: SHARD_COUNT,
+                end_shard: SHARD_COUNT,
+                current: None,
+            };
+        }
+        AllAccountsIter {
+            staging: self,
+            lo,
+            hi,
+            next_shard: shard_for_account(lo),
+            end_shard: shard_for_account(hi).saturating_add(1),
+            current: None,
+        }
+    }
+
+    /// Stream staged flat state across all 16 disjoint shards in parallel directly into an
+    /// off-line verified EthrexDB Format v6 staging file WITHOUT mutating live `ethrexdb.dat`,
+    /// enforcing release-mode bytecode completeness. Activate under `Store::lock_fcu` via
+    /// `target_store.activate_staged_inline_merkle_v2_pivot(staged)`.
+    #[allow(dead_code)]
+    pub fn stage_into_ethrexdb_v6(
+        &self,
+        target_store: &Store,
+        pivot_number: u64,
+        pivot_hash: H256,
+        pivot_state_root: H256,
+    ) -> Result<Box<dyn ethrex_storage::api::StagedInlineMerkleV2Pivot>, SyncError> {
+        self.stage_into_ethrexdb_v6_with_verified_codes(
+            target_store,
+            pivot_number,
+            pivot_hash,
+            pivot_state_root,
+            None,
+        )
+    }
+
+    /// Like [`Self::stage_into_ethrexdb_v6`], reusing a shared [`VerifiedCodeSet`] of code hashes
+    /// already confirmed present and cryptographically verified in `target_store` (e.g. from
+    /// `reconcile_required_flat_bytecodes`) so repeated RocksDB / CodeSlab checks are eliminated
+    /// while every uncached code hash is still directly verified via
+    /// `target_store.verify_account_code_integrity`.
+    pub fn stage_into_ethrexdb_v6_with_verified_codes(
+        &self,
+        target_store: &Store,
+        pivot_number: u64,
+        pivot_hash: H256,
+        pivot_state_root: H256,
+        pre_verified_codes: Option<Arc<VerifiedCodeSet>>,
+    ) -> Result<Box<dyn ethrex_storage::api::StagedInlineMerkleV2Pivot>, SyncError> {
+        self.flush_all_overlays()?;
+        (0..SHARD_COUNT).into_par_iter().try_for_each(|shard| {
+            {
+                let _io = self
+                    .account_io_lock(shard)?
+                    .lock()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                self.compact_account_shard_to_limit_locked(
+                    shard,
+                    false,
+                    MAX_INGEST_RUNS_PER_SHARD,
+                )?;
+                self.flush_excess_unsynced_account_fds_locked(shard)?;
+            }
+            {
+                let _io = self
+                    .storage_io_lock(shard)?
+                    .lock()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                self.compact_storage_shard_to_limit_locked(
+                    shard,
+                    false,
+                    MAX_INGEST_RUNS_PER_SHARD,
+                )?;
+                self.flush_excess_unsynced_storage_fds_locked(shard)?;
+            }
+            Ok::<(), SyncError>(())
+        })?;
+
+        const STAGING_SHARD_RANGES_16: [(u8, u8); SHARD_COUNT] = [
+            (0x00, 0x0f),
+            (0x10, 0x1f),
+            (0x20, 0x2f),
+            (0x30, 0x3f),
+            (0x40, 0x4f),
+            (0x50, 0x5f),
+            (0x60, 0x6f),
+            (0x70, 0x7f),
+            (0x80, 0x8f),
+            (0x90, 0x9f),
+            (0xa0, 0xaf),
+            (0xb0, 0xbf),
+            (0xc0, 0xcf),
+            (0xd0, 0xdf),
+            (0xe0, 0xef),
+            (0xf0, 0xff),
+        ];
+
+        struct SnapStagingShardedSource<'a> {
+            staging: &'a SnapFlatStaging,
+            target_store: &'a Store,
+            verified_codes: Arc<VerifiedCodeSet>,
+        }
+
+        impl ShardedFlatStateSource for SnapStagingShardedSource<'_> {
+            fn shard_ranges(&self) -> &[(u8, u8)] {
+                &STAGING_SHARD_RANGES_16
+            }
+
+            fn open_shard<'a>(
+                &'a self,
+                _shard_idx: usize,
+                bucket_lo: u8,
+                bucket_hi: u8,
+            ) -> Result<
+                (
+                    BulkAccountIter<'a>,
+                    Box<dyn ShardedFlatStateSlotOpener<'a> + 'a>,
+                ),
+                StoreError,
+            > {
+                let mut lo_bytes = [0u8; 32];
+                lo_bytes[0] = bucket_lo;
+                let mut hi_bytes = [0xffu8; 32];
+                hi_bytes[0] = bucket_hi;
+                let lo = H256::from(lo_bytes);
+                let hi = H256::from(hi_bytes);
+                let target_store = self.target_store;
+                let shared_verified = Arc::clone(&self.verified_codes);
+                // Small thread-local L1 cache in front of the 16-bucket shared `VerifiedCodeSet`
+                // avoids even uncontended `RwLock::read` for hot proxy/ERC-20 bytecodes.
+                let mut local_verified: FxHashSet<H256> = FxHashSet::default();
+                let accounts: BulkAccountIter<'a> = Box::new(
+                    self.staging.iter_accounts_range(lo, hi).map(move |res| {
+                        let (acct_hash, account) =
+                            res.map_err(|e| store_io_err(e.to_string()))?;
+                        if account.code_hash != *EMPTY_KECCAK_HASH
+                            && !local_verified.contains(&account.code_hash)
+                        {
+                            if !shared_verified.contains(&account.code_hash) {
+                                if !target_store.verify_account_code_integrity(account.code_hash)? {
+                                    return Err(StoreError::Custom(format!(
+                                        "missing or corrupt bytecode {:x} for account {:x} before pivot activation",
+                                        account.code_hash, acct_hash
+                                    )));
+                                }
+                                shared_verified.insert(account.code_hash);
+                            }
+                            if local_verified.len() < 16_384 {
+                                local_verified.insert(account.code_hash);
+                            }
+                        }
+                        Ok((acct_hash, account))
+                    }),
+                );
+                let opener: Box<dyn ShardedFlatStateSlotOpener<'a> + 'a> =
+                    Box::new(StagingSlotOpener::new_read_only(self.staging));
+                Ok((accounts, opener))
+            }
+        }
+
+        let source = SnapStagingShardedSource {
+            staging: self,
+            target_store,
+            verified_codes: pre_verified_codes.unwrap_or_else(|| Arc::new(VerifiedCodeSet::new())),
+        };
+
+        let staged = match target_store.stage_inline_merkle_v2_sharded_pivot(
+            pivot_number,
+            pivot_hash,
+            Some(pivot_state_root),
+            true,
+            &source,
+        ) {
+            Ok(handle) => handle,
+            Err(StoreError::StateRootMismatch(roots)) => {
+                return Err(SyncError::StateRootMismatch(roots.0, roots.1));
+            }
+            Err(err) => return Err(SyncError::Store(err)),
+        };
+        let computed = staged.computed_root();
+        if computed != pivot_state_root {
+            return Err(SyncError::StateRootMismatch(pivot_state_root, computed));
+        }
+        Ok(staged)
+    }
+
+    /// Stream staged flat state across all 16 disjoint shards in parallel directly into
+    /// `target_store`'s EthrexDB Format v6 bulk builder and immediately activate it.
+    #[cfg(all(test, feature = "ethrexdb"))]
+    pub fn ingest_into_ethrexdb_v6(
+        &self,
+        target_store: &Store,
+        pivot_number: u64,
+        pivot_hash: H256,
+        pivot_state_root: H256,
+    ) -> Result<H256, SyncError> {
+        self.ingest_into_ethrexdb_v6_with_verified_codes(
+            target_store,
+            pivot_number,
+            pivot_hash,
+            pivot_state_root,
+            None,
+        )
+    }
+
+    /// Like [`Self::ingest_into_ethrexdb_v6`], reusing a shared [`VerifiedCodeSet`].
+    #[cfg(all(test, feature = "ethrexdb"))]
+    pub fn ingest_into_ethrexdb_v6_with_verified_codes(
+        &self,
+        target_store: &Store,
+        pivot_number: u64,
+        pivot_hash: H256,
+        pivot_state_root: H256,
+        pre_verified_codes: Option<Arc<VerifiedCodeSet>>,
+    ) -> Result<H256, SyncError> {
+        let staged = self.stage_into_ethrexdb_v6_with_verified_codes(
+            target_store,
+            pivot_number,
+            pivot_hash,
+            pivot_state_root,
+            pre_verified_codes,
+        )?;
+        target_store
+            .activate_staged_inline_merkle_v2_pivot(staged)
+            .map_err(SyncError::Store)
+    }
+
+    /// Remove the entire staging directory from disk under the persistent cycle barrier so
+    /// external future cancellation can never detach directory deletion into the next cycle (P1-1).
+    pub async fn destroy(self) -> Result<(), SyncError> {
+        let dir = self.root_dir.clone();
+        let barrier = crate::sync::snap_cycle_barrier(dir.parent().unwrap_or(&dir));
+        let destroy_guard = barrier.read_owned().await;
+        drop(self);
+        tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
+            let _guard = destroy_guard;
+            if dir.exists() {
+                fs::remove_dir_all(&dir)
+                    .map_err(|e| io_err(format!("remove flat staging dir: {e}")))?;
+            }
+            Ok(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    /// Total number of on-disk bytes currently occupied by the staging directory.
+    pub fn disk_usage_bytes(&self) -> u64 {
+        dir_size_bytes(&self.root_dir)
+    }
+}
+
+/// Per-nibble action for single-scan branch inspection during flat healing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchChildAction {
+    /// Target branch slot is empty: delete any local keys under this nibble.
+    DeleteEmpty,
+    /// Target branch slot is a 32-byte hash: compute exact local subtrie hash.
+    HashChild,
+    /// Target branch slot is an inline node (applied recursively): skip scanning.
+    SkipInline,
+}
+
+#[inline]
+#[allow(clippy::indexing_slicing)] // hot nibble accessor: callers guarantee pos < 64 so pos / 2 < 32
+fn nibble_at(key: H256, pos: usize) -> u8 {
+    let byte = key.0[pos / 2];
+    if pos.is_multiple_of(2) {
+        byte >> 4
+    } else {
+        byte & 0x0f
+    }
+}
+
+#[inline]
+fn key_prefix_index(key: H256, depth: usize) -> usize {
+    let mut idx = 0usize;
+    for pos in 0..depth {
+        idx = (idx << 4) | usize::from(nibble_at(key, pos));
+    }
+    idx
+}
+
+#[inline]
+fn nibbles_prefix_index(path: &Nibbles) -> usize {
+    let mut idx = 0usize;
+    for &n in path.as_ref() {
+        idx = (idx << 4) | usize::from(n & 0x0f);
+    }
+    idx
+}
+
+fn leaf_idx_to_nibbles(leaf_idx: usize, depth: usize) -> Nibbles {
+    let mut nibs = Vec::with_capacity(depth);
+    for shift in (0..depth).rev() {
+        let nibble = u8::try_from((leaf_idx >> shift.saturating_mul(4)) & 0x0f).unwrap_or(0);
+        nibs.push(nibble);
+    }
+    Nibbles::from_hex(nibs)
+}
+
+#[inline]
+fn inc_h256_opt(h: H256) -> Option<H256> {
+    let v = U256::from_big_endian(&h.0);
+    v.checked_add(U256::one())
+        .map(|next| H256::from_uint(&next))
+}
+
+#[inline]
+fn inc_storage_key_opt(a: H256, s: H256) -> Option<(H256, H256)> {
+    if let Some(next_s) = inc_h256_opt(s) {
+        Some((a, next_s))
+    } else {
+        inc_h256_opt(a).map(|next_a| (next_a, H256::zero()))
+    }
+}
+
+/// Exact MPT subtrie homomorphism used by both [`FlatAccountHashIndex`] and
+/// [`FlatStorageHashIndex`] for exact bottom-up O(dirty) incremental recomputation.
+#[derive(Debug, Clone, Default)]
+enum SubtrieSummary {
+    #[default]
+    Empty,
+    Single {
+        rel_path: Nibbles,
+        value: Vec<u8>,
+    },
+    Branch {
+        ext_prefix: Nibbles,
+        child_hash: NodeHash,
+    },
+}
+
+impl SubtrieSummary {
+    fn from_node(node: Node, buf: &mut Vec<u8>) -> Self {
+        match node {
+            Node::Leaf(leaf) => Self::Single {
+                rel_path: leaf.partial,
+                value: leaf.value,
+            },
+            Node::Extension(ext) => Self::Branch {
+                ext_prefix: ext.prefix,
+                child_hash: *ext.child.compute_hash_no_alloc(buf, &NativeCrypto),
+            },
+            Node::Branch(branch) => Self::Branch {
+                ext_prefix: Nibbles::default(),
+                child_hash: branch.compute_hash_no_alloc(buf, &NativeCrypto),
+            },
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn to_node_hash(&self, buf: &mut Vec<u8>) -> Option<NodeHash> {
+        match self {
+            Self::Empty => None,
+            Self::Single { rel_path, value } => Some(
+                LeafNode {
+                    partial: rel_path.clone(),
+                    value: value.clone(),
+                }
+                .compute_hash_no_alloc(buf, &NativeCrypto),
+            ),
+            Self::Branch {
+                ext_prefix,
+                child_hash,
+            } => {
+                if ext_prefix.is_empty() {
+                    Some(*child_hash)
+                } else {
+                    Some(
+                        ExtensionNode {
+                            prefix: ext_prefix.clone(),
+                            child: (*child_hash).into(),
+                        }
+                        .compute_hash_no_alloc(buf, &NativeCrypto),
+                    )
+                }
+            }
+        }
+    }
+}
+
+fn combine_children(children: &[SubtrieSummary; 16], buf: &mut Vec<u8>) -> SubtrieSummary {
+    let mut non_empty_count = 0usize;
+    let mut single_idx = 0usize;
+    for (i, c) in children.iter().enumerate() {
+        if !c.is_empty() {
+            non_empty_count = non_empty_count.saturating_add(1);
+            single_idx = i;
+        }
+    }
+    match non_empty_count {
+        0 => SubtrieSummary::Empty,
+        1 => match children.get(single_idx) {
+            None | Some(SubtrieSummary::Empty) => SubtrieSummary::Empty,
+            Some(SubtrieSummary::Single { rel_path, value }) => {
+                let mut p = rel_path.clone();
+                if let Ok(nibble) = u8::try_from(single_idx) {
+                    p.prepend(nibble);
+                }
+                SubtrieSummary::Single {
+                    rel_path: p,
+                    value: value.clone(),
+                }
+            }
+            Some(SubtrieSummary::Branch {
+                ext_prefix,
+                child_hash,
+            }) => {
+                let mut p = ext_prefix.clone();
+                if let Ok(nibble) = u8::try_from(single_idx) {
+                    p.prepend(nibble);
+                }
+                SubtrieSummary::Branch {
+                    ext_prefix: p,
+                    child_hash: *child_hash,
+                }
+            }
+        },
+        _ => {
+            let mut branch = BranchNode {
+                choices: BranchNode::EMPTY_CHOICES,
+                value: vec![],
+            };
+            for (choice, child) in branch.choices.iter_mut().zip(children.iter()) {
+                if let Some(nh) = child.to_node_hash(buf) {
+                    *choice = nh.into();
+                }
+            }
+            let h = branch.compute_hash_no_alloc(buf, &NativeCrypto);
+            SubtrieSummary::Branch {
+                ext_prefix: Nibbles::default(),
+                child_hash: h,
+            }
+        }
+    }
+}
+
+const MAX_FLAT_ACCOUNT_CACHE_DEPTH: usize = 5;
+
+#[inline]
+const fn flat_level_offset(depth: usize) -> usize {
+    match depth {
+        0 => 0,
+        1 => 1,
+        2 => 17,
+        3 => 273,
+        4 => 4_369,
+        5 => 69_905,
+        _ => 1_118_481,
+    }
+}
+
+const KIND_EMPTY: u8 = 0;
+const KIND_DIRECT_HASHED_BRANCH: u8 = 1;
+const KIND_SPECIAL: u8 = 2;
+
+/// Compact flat-array MPT hash index for account healing (`max_depth <= 5`, ~37 MiB total)
+/// supporting O(1) zero-allocation lookups and exact O(dirty) incremental bottom-up refreshes.
+#[derive(Debug)]
+pub struct FlatAccountHashIndex {
+    max_depth: usize,
+    hashes: Vec<H256>,
+    kinds: Vec<u8>,
+    specials: HashMap<usize, SubtrieSummary>,
+    dirty_bits: Vec<u64>,
+    dirty_leaves: HashSet<usize>,
+}
+
+impl Default for FlatAccountHashIndex {
+    fn default() -> Self {
+        Self::empty(0)
+    }
+}
+
+impl FlatAccountHashIndex {
+    pub fn empty(max_depth: usize) -> Self {
+        let depth = max_depth.min(MAX_FLAT_ACCOUNT_CACHE_DEPTH);
+        let total = flat_level_offset(depth.saturating_add(1));
+        Self {
+            max_depth: depth,
+            hashes: vec![H256::zero(); total],
+            kinds: vec![KIND_EMPTY; total],
+            specials: HashMap::new(),
+            dirty_bits: vec![0u64; total.div_ceil(64)],
+            dirty_leaves: HashSet::new(),
+        }
+    }
+
+    #[inline]
+    pub fn max_depth(&self) -> usize {
+        self.max_depth
+    }
+
+    #[inline]
+    pub fn has_dirty(&self) -> bool {
+        !self.dirty_leaves.is_empty()
+    }
+
+    #[inline]
+    fn slot_at(&self, depth: usize, idx_in_level: usize) -> usize {
+        flat_level_offset(depth).saturating_add(idx_in_level)
+    }
+
+    #[inline]
+    fn slot_for_path(&self, path: &Nibbles) -> usize {
+        self.slot_at(path.len(), nibbles_prefix_index(path))
+    }
+
+    #[inline]
+    #[allow(clippy::indexing_slicing)] // flat index slots are bounded by flat_level_offset(max_depth + 1)
+    fn is_dirty_slot(&self, slot: usize) -> bool {
+        (self.dirty_bits[slot >> 6] & (1u64 << (slot & 63))) != 0
+    }
+
+    #[inline]
+    #[allow(clippy::indexing_slicing)] // flat index slots are bounded by flat_level_offset(max_depth + 1)
+    fn set_dirty_slot(&mut self, slot: usize) {
+        self.dirty_bits[slot >> 6] |= 1u64 << (slot & 63);
+    }
+
+    #[inline]
+    #[allow(clippy::indexing_slicing)] // flat index slots are bounded by flat_level_offset(max_depth + 1)
+    fn clear_dirty_slot(&mut self, slot: usize) {
+        self.dirty_bits[slot >> 6] &= !(1u64 << (slot & 63));
+    }
+
+    #[allow(clippy::indexing_slicing)] // hot hash-index table update; slot bounded by flat_level_offset(max_depth + 1)
+    fn set_slot_summary(
+        &mut self,
+        depth: usize,
+        idx_in_level: usize,
+        summary: SubtrieSummary,
+        buf: &mut Vec<u8>,
+    ) {
+        let slot = self.slot_at(depth, idx_in_level);
+        match summary {
+            SubtrieSummary::Empty => {
+                self.kinds[slot] = KIND_EMPTY;
+                self.hashes[slot] = H256::zero();
+                self.specials.remove(&slot);
+            }
+            SubtrieSummary::Branch {
+                ref ext_prefix,
+                child_hash: NodeHash::Hashed(h),
+            } if ext_prefix.is_empty() => {
+                self.kinds[slot] = KIND_DIRECT_HASHED_BRANCH;
+                self.hashes[slot] = h;
+                self.specials.remove(&slot);
+            }
+            other => {
+                let finalized = other
+                    .to_node_hash(buf)
+                    .map_or(H256::zero(), |nh| nh.finalize(&NativeCrypto));
+                self.kinds[slot] = KIND_SPECIAL;
+                self.hashes[slot] = finalized;
+                self.specials.insert(slot, other);
+            }
+        }
+    }
+
+    #[allow(clippy::indexing_slicing)] // hot hash-index table read; slot bounded by flat_level_offset(max_depth + 1)
+    fn get_slot_summary(&self, depth: usize, idx_in_level: usize) -> SubtrieSummary {
+        let slot = self.slot_at(depth, idx_in_level);
+        match self.kinds[slot] {
+            KIND_EMPTY => SubtrieSummary::Empty,
+            KIND_DIRECT_HASHED_BRANCH => SubtrieSummary::Branch {
+                ext_prefix: Nibbles::default(),
+                child_hash: NodeHash::Hashed(self.hashes[slot]),
+            },
+            _ => self.specials.get(&slot).cloned().unwrap_or_default(),
+        }
+    }
+
+    fn propagate_up_from(
+        &mut self,
+        start_depth: usize,
+        mut parent_indices: Vec<usize>,
+        buf: &mut Vec<u8>,
+    ) {
+        for d in (0..start_depth).rev() {
+            parent_indices.sort_unstable();
+            parent_indices.dedup();
+            let mut next_parents = Vec::with_capacity(parent_indices.len());
+            for p in parent_indices {
+                let children: [SubtrieSummary; 16] = std::array::from_fn(|i| {
+                    self.get_slot_summary(d.saturating_add(1), (p << 4) | i)
+                });
+                let combined = combine_children(&children, buf);
+                self.set_slot_summary(d, p, combined, buf);
+                self.clear_dirty_slot(self.slot_at(d, p));
+                if d > 0 {
+                    next_parents.push(p >> 4);
+                }
+            }
+            parent_indices = next_parents;
+        }
+    }
+
+    /// Return the exact cached root hash if the root is clean (`None` if dirty).
+    pub fn root_hash(&self) -> Option<H256> {
+        if self.is_dirty_slot(0) {
+            return None;
+        }
+        if self.kinds.first().copied() == Some(KIND_EMPTY) {
+            Some(*EMPTY_TRIE_HASH)
+        } else {
+            self.hashes.first().copied()
+        }
+    }
+
+    /// If `path` is within cache depth and clean, returns `Some(is_empty)` in O(1) without disk I/O.
+    pub fn is_empty_clean(&self, path: &Nibbles) -> Option<bool> {
+        if path.len() <= self.max_depth {
+            let slot = self.slot_for_path(path);
+            if !self.is_dirty_slot(slot) {
+                return Some(self.kinds.get(slot).copied() == Some(KIND_EMPTY));
+            }
+        }
+        None
+    }
+
+    pub fn invalidate_key(&mut self, key: H256) {
+        let leaf_idx = key_prefix_index(key, self.max_depth);
+        self.mark_leaf_dirty(leaf_idx);
+    }
+
+    fn mark_leaf_dirty(&mut self, leaf_idx: usize) {
+        if !self.dirty_leaves.insert(leaf_idx) {
+            return;
+        }
+        let mut idx = leaf_idx;
+        for d in (0..=self.max_depth).rev() {
+            let slot = self.slot_at(d, idx);
+            if self.is_dirty_slot(slot) {
+                break;
+            }
+            self.set_dirty_slot(slot);
+            idx >>= 4;
+        }
+    }
+
+    /// Incrementally recompute ONLY dirty leaf buckets in parallel across shards (opening each
+    /// touched shard's runs ONCE) and propagate exact MPT hashes bottom-up to the root in RAM.
+    /// Returns the number of leaf buckets recomputed.
+    pub fn refresh_dirty(&mut self, staging: &SnapFlatStaging) -> Result<usize, SyncError> {
+        if self.dirty_leaves.is_empty() {
+            return Ok(0);
+        }
+        let depth = self.max_depth;
+        if depth == 0 {
+            let summary = staging.compute_account_subtrie_summary_all()?;
+            let mut buf = Vec::with_capacity(512);
+            self.set_slot_summary(0, 0, summary, &mut buf);
+            self.clear_dirty_slot(0);
+            self.dirty_leaves.clear();
+            return Ok(1);
+        }
+
+        let mut per_shard: [Vec<usize>; SHARD_COUNT] = Default::default();
+        let shard_shift = 4usize.saturating_mul(depth.saturating_sub(1));
+        let mut total_dirty = 0usize;
+        for &leaf_idx in &self.dirty_leaves {
+            let shard = leaf_idx >> shard_shift;
+            if let Some(bucket) = per_shard.get_mut(shard) {
+                bucket.push(leaf_idx);
+                total_dirty = total_dirty.saturating_add(1);
+            }
+        }
+
+        let mut active_shards: Vec<Vec<usize>> = per_shard
+            .into_iter()
+            .filter(|buckets| !buckets.is_empty())
+            .collect();
+        let mut shard_updates: Vec<Result<Vec<(usize, SubtrieSummary)>, SyncError>> =
+            Vec::with_capacity(active_shards.len());
+        while !active_shards.is_empty() {
+            let split_at = active_shards.len().min(MAX_PARALLEL_ACCOUNT_SCAN_SHARDS);
+            let wave: Vec<Vec<usize>> = active_shards.drain(..split_at).collect();
+            let wave_res: Vec<Result<Vec<(usize, SubtrieSummary)>, SyncError>> = wave
+                .into_par_iter()
+                .map(|mut buckets| {
+                    buckets.sort_unstable();
+                    let mut cache = AccountShardReaderCache::new();
+                    let mut out = Vec::with_capacity(buckets.len());
+                    for leaf_idx in buckets {
+                        let path = leaf_idx_to_nibbles(leaf_idx, depth);
+                        let summary =
+                            staging.compute_account_bucket_summary_cached(&mut cache, &path)?;
+                        out.push((leaf_idx, summary));
+                    }
+                    Ok(out)
+                })
+                .collect();
+            shard_updates.extend(wave_res);
+        }
+
+        let mut computed: Vec<(usize, SubtrieSummary)> = Vec::with_capacity(total_dirty);
+        for res in shard_updates {
+            computed.extend(res?);
+        }
+        let mut buf = Vec::with_capacity(512);
+        let mut parent_indices = Vec::with_capacity(computed.len());
+        for (leaf_idx, summary) in computed {
+            self.set_slot_summary(depth, leaf_idx, summary, &mut buf);
+            self.clear_dirty_slot(self.slot_at(depth, leaf_idx));
+            parent_indices.push(leaf_idx >> 4);
+        }
+        self.propagate_up_from(depth, parent_indices, &mut buf);
+        self.dirty_leaves.clear();
+        self.dirty_bits.fill(0);
+        Ok(total_dirty)
+    }
+
+    /// Returns `true` iff the local flat account subtrie at `path` hashes to `expected_hash`.
+    #[cfg(test)]
+    pub fn matches_subtree(
+        &self,
+        staging: &SnapFlatStaging,
+        path: &Nibbles,
+        expected_hash: H256,
+    ) -> Result<bool, SyncError> {
+        let mut cache = AccountShardReaderCache::new();
+        self.matches_subtree_cached(staging, &mut cache, path, expected_hash)
+    }
+
+    /// Cached-reader variant of [`Self::matches_subtree`].
+    ///
+    /// Clean paths at depth `<= max_depth` answer in O(1) (~5 ns, zero disk I/O).
+    /// Dirty shallow paths (`len < max_depth`) return `Ok(false)` immediately so healing
+    /// fetches the single authenticated node and descends instead of rescanning huge subtrees.
+    pub fn matches_subtree_cached(
+        &self,
+        staging: &SnapFlatStaging,
+        cache: &mut AccountShardReaderCache,
+        path: &Nibbles,
+        expected_hash: H256,
+    ) -> Result<bool, SyncError> {
+        if path.len() <= self.max_depth {
+            let slot = self.slot_for_path(path);
+            if self.is_dirty_slot(slot) {
+                if path.len() < self.max_depth {
+                    return Ok(false);
+                }
+            } else {
+                if self.kinds.get(slot).copied() == Some(KIND_EMPTY) {
+                    return Ok(path.is_empty() && expected_hash == *EMPTY_TRIE_HASH);
+                }
+                return Ok(self.hashes.get(slot).copied() == Some(expected_hash));
+            }
+        }
+        Ok(staging.compute_account_subtrie_hash_cached(cache, path)? == Some(expected_hash))
+    }
+}
+
+/// Sparse cached upper-depth MPT hash index for a single contract's flat storage healing,
+/// supporting O(1) clean lookups and exact O(dirty) incremental bottom-up refreshes.
+#[derive(Debug, Default)]
+pub struct FlatStorageHashIndex {
+    max_depth: usize,
+    nodes: HashMap<Nibbles, (H256, SubtrieSummary)>,
+    dirty_leaves: HashSet<Nibbles>,
+    dirty_prefixes: HashSet<Nibbles>,
+}
+
+impl FlatStorageHashIndex {
+    pub fn empty(max_depth: usize) -> Self {
+        Self {
+            max_depth,
+            nodes: HashMap::new(),
+            dirty_leaves: HashSet::new(),
+            dirty_prefixes: HashSet::new(),
+        }
+    }
+
+    #[inline]
+    pub fn max_depth(&self) -> usize {
+        self.max_depth
+    }
+
+    fn set_node(&mut self, path: Nibbles, summary: SubtrieSummary, buf: &mut Vec<u8>) {
+        if summary.is_empty() {
+            self.nodes.remove(&path);
+        } else {
+            let h = summary
+                .to_node_hash(buf)
+                .map_or(H256::zero(), |nh| nh.finalize(&NativeCrypto));
+            self.nodes.insert(path, (h, summary));
+        }
+    }
+
+    fn propagate_up(&mut self, mut active_parents: HashSet<Nibbles>, buf: &mut Vec<u8>) {
+        for d in (0..self.max_depth).rev() {
+            let mut next_parents = HashSet::new();
+            for p in active_parents {
+                if p.len() != d {
+                    continue;
+                }
+                let children: [SubtrieSummary; 16] = std::array::from_fn(|i| {
+                    let nibble = u8::try_from(i).unwrap_or(0);
+                    let child_path = p.append_new(nibble);
+                    self.nodes
+                        .get(&child_path)
+                        .map_or_else(SubtrieSummary::default, |(_, s)| s.clone())
+                });
+                let combined = combine_children(&children, buf);
+                if d > 0 {
+                    next_parents.insert(p.slice(0, d.saturating_sub(1)));
+                }
+                self.dirty_prefixes.remove(&p);
+                self.set_node(p, combined, buf);
+            }
+            active_parents = next_parents;
+        }
+    }
+
+    pub fn root_hash(&self) -> Option<H256> {
+        let root = Nibbles::default();
+        if self.dirty_prefixes.contains(&root) {
+            return None;
+        }
+        Some(self.nodes.get(&root).map_or(*EMPTY_TRIE_HASH, |(h, _)| *h))
+    }
+
+    pub fn is_empty_clean(&self, path: &Nibbles) -> Option<bool> {
+        if path.len() <= self.max_depth && !self.dirty_prefixes.contains(path) {
+            return Some(!self.nodes.contains_key(path));
+        }
+        None
+    }
+
+    pub fn invalidate_prefix(&mut self, path: &Nibbles) {
+        let cap = path.len().min(self.max_depth);
+        for d in 0..=cap {
+            self.dirty_prefixes.insert(path.slice(0, d));
+        }
+        if path.len() >= self.max_depth {
+            self.dirty_leaves.insert(path.slice(0, self.max_depth));
+        } else {
+            // Mark any existing cached leaf buckets under `path` as dirty.
+            let prefix_len = path.len();
+            let matching_leaves: Vec<Nibbles> = self
+                .nodes
+                .keys()
+                .filter(|k| k.len() == self.max_depth && k.count_prefix(path) == prefix_len)
+                .cloned()
+                .collect();
+            for leaf in matching_leaves {
+                for d in prefix_len..=self.max_depth {
+                    self.dirty_prefixes.insert(leaf.slice(0, d));
+                }
+                self.dirty_leaves.insert(leaf);
+            }
+        }
+    }
+
+    pub fn invalidate_key(&mut self, slot_hash: H256) {
+        let nib = Nibbles::from_bytes(&slot_hash.0);
+        self.invalidate_prefix(&nib);
+    }
+
+    /// Incrementally recompute ONLY dirty leaf buckets for `account_hash` and propagate
+    /// bottom-up in RAM. Returns the number of leaf buckets recomputed.
+    #[cfg(test)]
+    pub fn refresh_dirty(
+        &mut self,
+        staging: &SnapFlatStaging,
+        cache: &mut StorageShardReaderCache,
+        account_hash: H256,
+    ) -> Result<usize, SyncError> {
+        if self.dirty_leaves.is_empty() && self.dirty_prefixes.is_empty() {
+            return Ok(0);
+        }
+        let depth = self.max_depth;
+        let mut buf = Vec::with_capacity(512);
+        if depth == 0 {
+            let summary = staging.compute_storage_bucket_summary_cached(
+                cache,
+                account_hash,
+                &Nibbles::default(),
+            )?;
+            self.set_node(Nibbles::default(), summary, &mut buf);
+            self.dirty_leaves.clear();
+            self.dirty_prefixes.clear();
+            return Ok(1);
+        }
+
+        let mut leaves: Vec<Nibbles> = self.dirty_leaves.iter().cloned().collect();
+        leaves.sort();
+        let recomputed = leaves.len();
+        let mut computed = Vec::with_capacity(recomputed);
+        for leaf in leaves {
+            let summary =
+                staging.compute_storage_bucket_summary_cached(cache, account_hash, &leaf)?;
+            computed.push((leaf, summary));
+        }
+        let mut active_parents = HashSet::with_capacity(recomputed);
+        for (leaf, summary) in computed {
+            self.dirty_prefixes.remove(&leaf);
+            active_parents.insert(leaf.slice(0, depth - 1));
+            self.set_node(leaf, summary, &mut buf);
+        }
+        self.propagate_up(active_parents, &mut buf);
+        self.dirty_leaves.clear();
+        self.dirty_prefixes.clear();
+        Ok(recomputed)
+    }
+
+    #[allow(dead_code)]
+    pub fn matches_subtree(
+        &self,
+        staging: &SnapFlatStaging,
+        account_hash: H256,
+        storage_path: &Nibbles,
+        expected_hash: H256,
+    ) -> Result<bool, SyncError> {
+        let mut cache = StorageShardReaderCache::new();
+        self.matches_subtree_cached(
+            staging,
+            &mut cache,
+            account_hash,
+            storage_path,
+            expected_hash,
+        )
+    }
+
+    pub fn matches_subtree_cached(
+        &self,
+        staging: &SnapFlatStaging,
+        cache: &mut StorageShardReaderCache,
+        account_hash: H256,
+        storage_path: &Nibbles,
+        expected_hash: H256,
+    ) -> Result<bool, SyncError> {
+        if storage_path.len() <= self.max_depth {
+            if self.dirty_prefixes.contains(storage_path) {
+                if storage_path.len() < self.max_depth {
+                    return Ok(false);
+                }
+            } else {
+                if let Some((h, _)) = self.nodes.get(storage_path) {
+                    return Ok(*h == expected_hash);
+                }
+                return Ok(storage_path.is_empty() && expected_hash == *EMPTY_TRIE_HASH);
+            }
+        }
+        Ok(
+            staging.compute_storage_subtrie_hash_cached(cache, account_hash, storage_path)?
+                == Some(expected_hash),
+        )
+    }
+}
+
+// =============================================================================
+// PER-BATCH REUSABLE SHARD READER CACHES (ZERO PER-CALL File::open STORMS)
+// =============================================================================
+
+struct CachedAccountRun {
+    seq: u64,
+    min_key: H256,
+    max_key: H256,
+    sparse_index: Arc<[(H256, u64)]>,
+    reader: BufReader<File>,
+    pos: u64,
+    data_end: u64,
+    peeked: Option<(H256, Option<AccountState>)>,
+    /// Invariant: `self.peeked` is the exact first record in this run with `key >= valid_from_key`.
+    valid_from_key: Option<H256>,
+}
+
+impl CachedAccountRun {
+    fn open(meta: &AccountRunMeta) -> Result<Self, SyncError> {
+        let file =
+            File::open(&meta.path).map_err(|e| io_err(format!("open cached account run: {e}")))?;
+        let data_end = file
+            .metadata()
+            .map_err(|e| io_err(format!("stat cached account run: {e}")))?
+            .len()
+            .saturating_sub(SEG_FOOTER_LEN);
+        Ok(Self {
+            seq: meta.seq,
+            min_key: meta.min_key,
+            max_key: meta.max_key,
+            sparse_index: Arc::clone(&meta.sparse_index),
+            reader: BufReader::with_capacity(RANGE_READ_BUF_CAPACITY, file),
+            pos: 0,
+            data_end,
+            peeked: None,
+            valid_from_key: None,
+        })
+    }
+
+    fn seek_to_offset(&mut self, offset: u64) -> Result<(), SyncError> {
+        self.valid_from_key = None;
+        self.peeked = None;
+        self.reader
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| io_err(format!("seek cached account run: {e}")))?;
+        self.pos = offset;
+        self.peeked = read_account_record(&mut self.reader, &mut self.pos, self.data_end)?;
+        Ok(())
+    }
+
+    fn position_for_range(&mut self, lo: H256, hi: H256) -> Result<bool, SyncError> {
+        if lo > self.max_key || hi < self.min_key {
+            return Ok(false);
+        }
+        let can_reuse = self.valid_from_key.is_some_and(|v| lo >= v);
+        if can_reuse {
+            match self.peeked {
+                None => return Ok(false),
+                Some((k, _)) if k > hi => return Ok(false),
+                Some((k, _)) if k >= lo => return Ok(true),
+                Some(_) => {
+                    self.valid_from_key = None;
+                    let sparse_off = seek_offset_for_account(&self.sparse_index, lo);
+                    if sparse_off > self.pos {
+                        self.seek_to_offset(sparse_off)?;
+                    }
+                    while let Some((k, _)) = self.peeked {
+                        if k < lo {
+                            self.peeked = read_account_record(
+                                &mut self.reader,
+                                &mut self.pos,
+                                self.data_end,
+                            )?;
+                        } else {
+                            break;
+                        }
+                    }
+                    self.valid_from_key = Some(lo);
+                    return Ok(self.peeked.is_some_and(|(k, _)| k <= hi));
+                }
+            }
+        }
+        let sparse_off = seek_offset_for_account(&self.sparse_index, lo);
+        self.seek_to_offset(sparse_off)?;
+        while let Some((k, _)) = self.peeked {
+            if k < lo {
+                self.peeked = read_account_record(&mut self.reader, &mut self.pos, self.data_end)?;
+            } else {
+                break;
+            }
+        }
+        self.valid_from_key = Some(lo);
+        Ok(self.peeked.is_some_and(|(k, _)| k <= hi))
+    }
+
+    fn advance(&mut self) -> Result<Option<(H256, Option<AccountState>)>, SyncError> {
+        self.valid_from_key = None;
+        let out = self.peeked.take();
+        if let Some((k, _)) = out {
+            self.peeked = read_account_record(&mut self.reader, &mut self.pos, self.data_end)?;
+            self.valid_from_key = inc_h256_opt(k);
+        }
+        Ok(out)
+    }
+}
+
+/// Reusable single-shard open file cache for account healing and incremental index refreshes.
+/// Holds at most one shard's run files open at a time (strictly bounded FDs).
+#[derive(Default)]
+pub struct AccountShardReaderCache {
+    active: Option<(usize, u64, Vec<CachedAccountRun>)>,
+}
+
+type PreparedAccountShard<'a> = (
+    &'a mut [CachedAccountRun],
+    Vec<(H256, Option<AccountState>)>,
+);
+
+impl AccountShardReaderCache {
+    pub fn new() -> Self {
+        Self { active: None }
+    }
+
+    fn prepare_shard(
+        &mut self,
+        staging: &SnapFlatStaging,
+        shard: usize,
+        lo: H256,
+        hi: H256,
+    ) -> Result<PreparedAccountShard<'_>, SyncError> {
+        let (runs_epoch, overlay_slice, metas_opt) = {
+            let guard = staging
+                .account_shard(shard)?
+                .read()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            let overlay_slice: Vec<(H256, Option<AccountState>)> = guard
+                .overlay
+                .range(lo..=hi)
+                .map(|(k, v)| (*k, *v))
+                .collect();
+            let cache_hit = self
+                .active
+                .as_ref()
+                .is_some_and(|(s, ep, _)| *s == shard && *ep == guard.runs_epoch);
+            let metas = if cache_hit {
+                None
+            } else {
+                Some(guard.runs.clone())
+            };
+            (guard.runs_epoch, overlay_slice, metas)
+        };
+        if let Some(metas) = metas_opt {
+            self.active = None;
+            let mut opened = Vec::with_capacity(metas.len());
+            for meta in &metas {
+                opened.push(CachedAccountRun::open(meta)?);
+            }
+            self.active = Some((shard, runs_epoch, opened));
+        }
+        let (_, _, runs) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
+        Ok((runs.as_mut_slice(), overlay_slice))
+    }
+}
+
+struct CachedAccountMergeIter<'a> {
+    runs: &'a mut [CachedAccountRun],
+    overlay: std::vec::IntoIter<(H256, Option<AccountState>)>,
+    heap: BinaryHeap<AccountHeapItem>,
+    hi: H256,
+    failed: bool,
+}
+
+impl<'a> CachedAccountMergeIter<'a> {
+    fn new(
+        runs: &'a mut [CachedAccountRun],
+        overlay_vec: Vec<(H256, Option<AccountState>)>,
+        lo: H256,
+        hi: H256,
+    ) -> Result<Self, SyncError> {
+        let mut heap = BinaryHeap::new();
+        for (idx, run) in runs.iter_mut().enumerate() {
+            if run.position_for_range(lo, hi)?
+                && let Some((k, v)) = run.advance()?
+            {
+                heap.push(AccountHeapItem {
+                    key: k,
+                    seq: run.seq,
+                    source_idx: idx,
+                    value: v,
+                });
+            }
+        }
+        let mut overlay = overlay_vec.into_iter();
+        if let Some((k, v)) = overlay.next()
+            && k <= hi
+        {
+            heap.push(AccountHeapItem {
+                key: k,
+                seq: u64::MAX,
+                source_idx: usize::MAX,
+                value: v,
+            });
+        }
+        Ok(Self {
+            runs,
+            overlay,
+            heap,
+            hi,
+            failed: false,
+        })
+    }
+
+    fn refill(&mut self, source_idx: usize) -> Result<(), SyncError> {
+        if source_idx == usize::MAX {
+            if let Some((k, v)) = self.overlay.next()
+                && k <= self.hi
+            {
+                self.heap.push(AccountHeapItem {
+                    key: k,
+                    seq: u64::MAX,
+                    source_idx: usize::MAX,
+                    value: v,
+                });
+            }
+            return Ok(());
+        }
+        let run = self
+            .runs
+            .get_mut(source_idx)
+            .ok_or(SyncError::FlatStatePoisoned)?;
+        if run.peeked.is_some_and(|(k, _)| k <= self.hi)
+            && let Some((k, v)) = run.advance()?
+        {
+            self.heap.push(AccountHeapItem {
+                key: k,
+                seq: run.seq,
+                source_idx,
+                value: v,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Iterator for CachedAccountMergeIter<'_> {
+    type Item = Result<(H256, AccountState), SyncError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        loop {
+            let winner = self.heap.pop()?;
+            if let Err(e) = self.refill(winner.source_idx) {
+                self.failed = true;
+                return Some(Err(e));
+            }
+            while self.heap.peek().is_some_and(|top| top.key == winner.key) {
+                if let Some(dup) = self.heap.pop()
+                    && let Err(e) = self.refill(dup.source_idx)
+                {
+                    self.failed = true;
+                    return Some(Err(e));
+                }
+            }
+            if let Some(val) = winner.value {
+                return Some(Ok((winner.key, val)));
+            }
+        }
+    }
+}
+
+struct CachedStorageRun {
+    seq: u64,
+    compact_v3: bool,
+    min_account: H256,
+    max_account: H256,
+    sparse_index: Arc<[(H256, H256, u64)]>,
+    reader: BufReader<File>,
+    pos: u64,
+    data_end: u64,
+    prev_account: Option<H256>,
+    peeked: Option<(H256, H256, Option<U256>)>,
+    valid_from_key: Option<(H256, H256)>,
+}
+
+impl CachedStorageRun {
+    fn open(meta: &StorageRunMeta) -> Result<Self, SyncError> {
+        let file =
+            File::open(&meta.path).map_err(|e| io_err(format!("open cached storage run: {e}")))?;
+        let data_end = file
+            .metadata()
+            .map_err(|e| io_err(format!("stat cached storage run: {e}")))?
+            .len()
+            .saturating_sub(SEG_FOOTER_LEN);
+        Ok(Self {
+            seq: meta.seq,
+            compact_v3: meta.compact_v3,
+            min_account: meta.min_account,
+            max_account: meta.max_account,
+            sparse_index: Arc::clone(&meta.sparse_index),
+            reader: BufReader::with_capacity(RANGE_READ_BUF_CAPACITY, file),
+            pos: 0,
+            data_end,
+            prev_account: None,
+            peeked: None,
+            valid_from_key: None,
+        })
+    }
+
+    fn seek_to_offset(&mut self, offset: u64) -> Result<(), SyncError> {
+        self.valid_from_key = None;
+        self.peeked = None;
+        self.prev_account = None;
+        self.reader
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| io_err(format!("seek cached storage run: {e}")))?;
+        self.pos = offset;
+        self.peeked = read_storage_record(
+            &mut self.reader,
+            &mut self.pos,
+            self.data_end,
+            self.compact_v3,
+            &mut self.prev_account,
+        )?;
+        Ok(())
+    }
+
+    fn position_for_range(
+        &mut self,
+        lo: (H256, H256),
+        hi: (H256, H256),
+    ) -> Result<bool, SyncError> {
+        if lo.0 > self.max_account || hi.0 < self.min_account {
+            return Ok(false);
+        }
+        let can_reuse = self.valid_from_key.is_some_and(|v| lo >= v);
+        if can_reuse {
+            match self.peeked {
+                None => return Ok(false),
+                Some((a, s, _)) if (a, s) > hi => return Ok(false),
+                Some((a, s, _)) if (a, s) >= lo => return Ok(true),
+                Some(_) => {
+                    self.valid_from_key = None;
+                    let sparse_off = seek_offset_for_storage(&self.sparse_index, lo);
+                    if sparse_off > self.pos {
+                        self.seek_to_offset(sparse_off)?;
+                    }
+                    while let Some((a, s, _)) = self.peeked {
+                        if (a, s) < lo {
+                            self.peeked = read_storage_record(
+                                &mut self.reader,
+                                &mut self.pos,
+                                self.data_end,
+                                self.compact_v3,
+                                &mut self.prev_account,
+                            )?;
+                        } else {
+                            break;
+                        }
+                    }
+                    self.valid_from_key = Some(lo);
+                    return Ok(self.peeked.is_some_and(|(a, s, _)| (a, s) <= hi));
+                }
+            }
+        }
+        let sparse_off = seek_offset_for_storage(&self.sparse_index, lo);
+        self.seek_to_offset(sparse_off)?;
+        while let Some((a, s, _)) = self.peeked {
+            if (a, s) < lo {
+                self.peeked = read_storage_record(
+                    &mut self.reader,
+                    &mut self.pos,
+                    self.data_end,
+                    self.compact_v3,
+                    &mut self.prev_account,
+                )?;
+            } else {
+                break;
+            }
+        }
+        self.valid_from_key = Some(lo);
+        Ok(self.peeked.is_some_and(|(a, s, _)| (a, s) <= hi))
+    }
+
+    fn advance(&mut self) -> Result<Option<(H256, H256, Option<U256>)>, SyncError> {
+        self.valid_from_key = None;
+        let out = self.peeked.take();
+        if let Some((a, s, _)) = out {
+            self.peeked = read_storage_record(
+                &mut self.reader,
+                &mut self.pos,
+                self.data_end,
+                self.compact_v3,
+                &mut self.prev_account,
+            )?;
+            self.valid_from_key = inc_storage_key_opt(a, s);
+        }
+        Ok(out)
+    }
+}
+
+/// Per-shard batched storage mutations collected across a single `GetTrieNodes` healing
+/// response and flushed ONCE per touched shard via [`SnapFlatStaging::apply_storage_heal_write_batch`].
+#[derive(Default)]
+pub struct StorageHealWriteBatch {
+    per_shard: [Vec<(H256, H256, Option<U256>)>; SHARD_COUNT],
+}
+
+impl StorageHealWriteBatch {
+    /// Buffer a storage slot upsert (zero value becomes a tombstone).
+    #[inline]
+    pub fn push_upsert(&mut self, account_hash: H256, slot_hash: H256, value: U256) {
+        let shard = shard_for_account(account_hash);
+        let entry = if value.is_zero() { None } else { Some(value) };
+        if let Some(bucket) = self.per_shard.get_mut(shard) {
+            bucket.push((account_hash, slot_hash, entry));
+        }
+    }
+
+    /// Buffer a storage slot deletion tombstone.
+    #[inline]
+    pub fn push_tombstone(&mut self, account_hash: H256, slot_hash: H256) {
+        let shard = shard_for_account(account_hash);
+        if let Some(bucket) = self.per_shard.get_mut(shard) {
+            bucket.push((account_hash, slot_hash, None));
+        }
+    }
+}
+
+/// Reusable single-shard open file cache for storage healing and replacement batches.
+#[derive(Default)]
+pub struct StorageShardReaderCache {
+    active: Option<(usize, u64, Vec<CachedStorageRun>)>,
+}
+
+type PreparedStorageShard<'a> = (&'a mut [CachedStorageRun], Vec<(H256, H256, Option<U256>)>);
+
+impl StorageShardReaderCache {
+    pub fn new() -> Self {
+        Self { active: None }
+    }
+
+    fn prepare_shard(
+        &mut self,
+        staging: &SnapFlatStaging,
+        shard: usize,
+        lo: (H256, H256),
+        hi: (H256, H256),
+    ) -> Result<PreparedStorageShard<'_>, SyncError> {
+        let overlay_slice = {
+            let guard = staging
+                .storage_shard(shard)?
+                .read()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            let overlay_slice = merge_storage_overlays(&guard, lo, hi);
+            let cache_hit = self
+                .active
+                .as_ref()
+                .is_some_and(|(s, ep, _)| *s == shard && *ep == guard.runs_epoch);
+            if !cache_hit {
+                // Open replacement run descriptors WHILE holding `storage_shards[shard].read()`
+                // so concurrent compaction on this shard cannot unlink any segment path before
+                // `File::open` succeeds.
+                self.active = None;
+                let mut opened = Vec::with_capacity(guard.runs.len());
+                for meta in &guard.runs {
+                    opened.push(CachedStorageRun::open(meta)?);
+                }
+                self.active = Some((shard, guard.runs_epoch, opened));
+            }
+            overlay_slice
+        };
+        let (_, _, runs) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
+        Ok((runs.as_mut_slice(), overlay_slice))
+    }
+}
+
+struct CachedStorageMergeIter<'a> {
+    runs: &'a mut [CachedStorageRun],
+    overlay: std::vec::IntoIter<(H256, H256, Option<U256>)>,
+    heap: BinaryHeap<StorageHeapItem>,
+    hi: (H256, H256),
+    failed: bool,
+}
+
+impl<'a> CachedStorageMergeIter<'a> {
+    fn new(
+        runs: &'a mut [CachedStorageRun],
+        overlay_vec: Vec<(H256, H256, Option<U256>)>,
+        lo: (H256, H256),
+        hi: (H256, H256),
+    ) -> Result<Self, SyncError> {
+        let mut heap = BinaryHeap::new();
+        for (idx, run) in runs.iter_mut().enumerate() {
+            if run.position_for_range(lo, hi)?
+                && let Some((a, s, v)) = run.advance()?
+            {
+                heap.push(StorageHeapItem {
+                    key: (a, s),
+                    seq: run.seq,
+                    source_idx: idx,
+                    value: v,
+                });
+            }
+        }
+        let mut overlay = overlay_vec.into_iter();
+        if let Some((a, s, v)) = overlay.next()
+            && (a, s) <= hi
+        {
+            heap.push(StorageHeapItem {
+                key: (a, s),
+                seq: u64::MAX,
+                source_idx: usize::MAX,
+                value: v,
+            });
+        }
+        Ok(Self {
+            runs,
+            overlay,
+            heap,
+            hi,
+            failed: false,
+        })
+    }
+
+    fn refill(&mut self, source_idx: usize) -> Result<(), SyncError> {
+        if source_idx == usize::MAX {
+            if let Some((a, s, v)) = self.overlay.next()
+                && (a, s) <= self.hi
+            {
+                self.heap.push(StorageHeapItem {
+                    key: (a, s),
+                    seq: u64::MAX,
+                    source_idx: usize::MAX,
+                    value: v,
+                });
+            }
+            return Ok(());
+        }
+        let run = self
+            .runs
+            .get_mut(source_idx)
+            .ok_or(SyncError::FlatStatePoisoned)?;
+        if run.peeked.is_some_and(|(a, s, _)| (a, s) <= self.hi)
+            && let Some((a, s, v)) = run.advance()?
+        {
+            self.heap.push(StorageHeapItem {
+                key: (a, s),
+                seq: run.seq,
+                source_idx,
+                value: v,
+            });
+        }
+        Ok(())
+    }
+
+    fn next_until(
+        &mut self,
+        staleness_timestamp: u64,
+        prep_deadline: Option<(Instant, &AtomicBool)>,
+        cancel_flag: Option<&AtomicBool>,
+        ops: &mut usize,
+    ) -> Option<Result<StorageStep, SyncError>> {
+        if self.failed {
+            return None;
+        }
+        loop {
+            if (*ops).is_multiple_of(4096) {
+                if staleness_timestamp != u64::MAX
+                    && crate::utils::current_unix_time() > staleness_timestamp
+                {
+                    return Some(Ok(StorageStep::Stale));
+                }
+                if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Some(Ok(StorageStep::PrepBudgetExceeded));
+                }
+                if let Some((dl, has_ready)) = prep_deadline
+                    && has_ready.load(Ordering::Acquire)
+                    && Instant::now() >= dl
+                {
+                    return Some(Ok(StorageStep::PrepBudgetExceeded));
+                }
+            }
+            *ops = ops.wrapping_add(1);
+            let winner = self.heap.pop()?;
+            if let Err(e) = self.refill(winner.source_idx) {
+                self.failed = true;
+                return Some(Err(e));
+            }
+            while self.heap.peek().is_some_and(|top| top.key == winner.key) {
+                if (*ops).is_multiple_of(4096) {
+                    if staleness_timestamp != u64::MAX
+                        && crate::utils::current_unix_time() > staleness_timestamp
+                    {
+                        return Some(Ok(StorageStep::Stale));
+                    }
+                    if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        return Some(Ok(StorageStep::PrepBudgetExceeded));
+                    }
+                    if let Some((dl, has_ready)) = prep_deadline
+                        && has_ready.load(Ordering::Acquire)
+                        && Instant::now() >= dl
+                    {
+                        return Some(Ok(StorageStep::PrepBudgetExceeded));
+                    }
+                }
+                *ops = ops.wrapping_add(1);
+                if let Some(dup) = self.heap.pop()
+                    && let Err(e) = self.refill(dup.source_idx)
+                {
+                    self.failed = true;
+                    return Some(Err(e));
+                }
+            }
+            if let Some(val) = winner.value {
+                return Some(Ok(StorageStep::Item(winner.key.1, val)));
+            }
+        }
+    }
+}
+
+impl Iterator for CachedStorageMergeIter<'_> {
+    type Item = Result<(H256, H256, U256), SyncError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        loop {
+            let winner = self.heap.pop()?;
+            if let Err(e) = self.refill(winner.source_idx) {
+                self.failed = true;
+                return Some(Err(e));
+            }
+            while self.heap.peek().is_some_and(|top| top.key == winner.key) {
+                if let Some(dup) = self.heap.pop()
+                    && let Err(e) = self.refill(dup.source_idx)
+                {
+                    self.failed = true;
+                    return Some(Err(e));
+                }
+            }
+            if let Some(val) = winner.value {
+                return Some(Ok((winner.key.0, winner.key.1, val)));
+            }
+        }
+    }
+}
+
+/// Streaming iterator across staged account shards in strictly ascending `H256` order.
+pub struct AllAccountsIter<'a> {
+    staging: &'a SnapFlatStaging,
+    lo: H256,
+    hi: H256,
+    next_shard: usize,
+    end_shard: usize,
+    current: Option<LiveAccountIter>,
+}
+
+impl Iterator for AllAccountsIter<'_> {
+    type Item = Result<(H256, AccountState), SyncError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(iter) = self.current.as_mut() {
+                if let Some(item) = iter.next() {
+                    return Some(item);
+                }
+                self.current = None;
+            }
+            if self.next_shard >= self.end_shard {
+                return None;
+            }
+            let shard = self.next_shard;
+            self.next_shard = self.next_shard.saturating_add(1);
+            match self
+                .staging
+                .open_account_shard_range(shard, self.lo, self.hi)
+            {
+                Ok(iter) => self.current = Some(iter),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+    }
+}
+
+#[inline]
+fn d3_bucket_key(account_hash: H256) -> u16 {
+    (u16::from(account_hash.0[0]) << 4) | (u16::from(account_hash.0[1]) >> 4)
+}
+
+struct OpenStorageRun {
+    meta: StorageRunMeta,
+    reader: BufReader<File>,
+    /// Start file offset of the currently `peeked` record.
+    peeked_offset: u64,
+    /// File offset immediately after the currently `peeked` record.
+    pos: u64,
+    data_end: u64,
+    prev_account: Option<H256>,
+    /// Currently buffered head record `(account_hash, slot_hash, value_opt)` at or ahead of cursor.
+    peeked: Option<(H256, H256, Option<U256>)>,
+}
+
+impl OpenStorageRun {
+    fn open(meta: StorageRunMeta) -> Result<Self, StoreError> {
+        let mut file = File::open(&meta.path)
+            .map_err(|e| store_io_err(format!("open storage run {}: {e}", meta.path.display())))?;
+        let data_end = file
+            .metadata()
+            .map_err(|e| store_io_err(format!("stat storage run: {e}")))?
+            .len()
+            .saturating_sub(SEG_FOOTER_LEN);
+        file.seek(SeekFrom::Start(SEG_HEADER_LEN))
+            .map_err(|e| store_io_err(format!("seek storage run start: {e}")))?;
+        let mut reader = BufReader::with_capacity(BULK_READ_IO_BUF_CAPACITY, file);
+        let mut pos = SEG_HEADER_LEN;
+        let mut prev_account = None;
+        let peeked = read_storage_record(
+            &mut reader,
+            &mut pos,
+            data_end,
+            meta.compact_v3,
+            &mut prev_account,
+        )
+        .map_err(|e| store_io_err(e.to_string()))?;
+        Ok(Self {
+            meta,
+            reader,
+            peeked_offset: SEG_HEADER_LEN,
+            pos,
+            data_end,
+            prev_account,
+            peeked,
+        })
+    }
+
+    #[inline]
+    fn read_next_into_peeked(&mut self) -> Result<(), StoreError> {
+        self.peeked_offset = self.pos;
+        self.peeked = read_storage_record(
+            &mut self.reader,
+            &mut self.pos,
+            self.data_end,
+            self.meta.compact_v3,
+            &mut self.prev_account,
+        )
+        .map_err(|e| store_io_err(e.to_string()))?;
+        Ok(())
+    }
+
+    #[inline]
+    fn advance(&mut self) -> Result<Option<(H256, H256, Option<U256>)>, StoreError> {
+        let out = self.peeked.take();
+        if out.is_some() {
+            self.read_next_into_peeked()?;
+        }
+        Ok(out)
+    }
+
+    fn seek_to_offset(&mut self, offset: u64) -> Result<(), StoreError> {
+        self.reader
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| store_io_err(format!("seek storage run: {e}")))?;
+        self.pos = offset;
+        self.prev_account = None;
+        self.read_next_into_peeked()
+    }
+
+    /// Seek directly to the exact first-record offset of `target` recorded in `bucket_offsets`
+    /// (zero sparse-index search, zero linear skip of preceding records).
+    fn seek_exact_account(&mut self, offset: u64, target: H256) -> Result<bool, StoreError> {
+        if self.peeked.is_some_and(|(a, _, _)| a == target) && self.peeked_offset == offset {
+            return Ok(true);
+        }
+        self.seek_to_offset(offset)?;
+        Ok(self.peeked.is_some_and(|(acct, _, _)| acct == target))
+    }
+
+    /// Advance monotonically forward to `target` (valid ONLY when `target` is strictly greater than
+    /// every prior high-water target, guaranteeing this run's current position is at or before
+    /// `target`). Uses a forward `sparse_index` jump when resuming after an earlier-bucket rewind.
+    fn position_at_forward(&mut self, target: H256) -> Result<bool, StoreError> {
+        if target < self.meta.min_account || target > self.meta.max_account {
+            return Ok(false);
+        }
+        match self.peeked {
+            None => return Ok(false),
+            Some((acct, _, _)) if acct > target => return Ok(false),
+            Some((acct, _, _)) if acct == target => return Ok(true),
+            Some(_) => {}
+        }
+        let sparse_off = seek_offset_for_storage(&self.meta.sparse_index, (target, H256::zero()));
+        if sparse_off > self.pos {
+            self.seek_to_offset(sparse_off)?;
+        }
+        while let Some((acct, _, _)) = self.peeked {
+            if acct < target {
+                self.read_next_into_peeked()?;
+            } else {
+                break;
+            }
+        }
+        Ok(self.peeked.is_some_and(|(acct, _, _)| acct == target))
+    }
+
+    /// Rewind/reposition via `sparse_index` when `target <= high_water_target` and no exact offset
+    /// was memoized for `target`.
+    fn position_at_rewind(&mut self, target: H256) -> Result<bool, StoreError> {
+        if target < self.meta.min_account || target > self.meta.max_account {
+            return Ok(false);
+        }
+        let offset = seek_offset_for_storage(&self.meta.sparse_index, (target, H256::zero()));
+        self.seek_to_offset(offset)?;
+        while let Some((acct, _, _)) = self.peeked {
+            if acct < target {
+                self.read_next_into_peeked()?;
+            } else {
+                break;
+            }
+        }
+        Ok(self.peeked.is_some_and(|(acct, _, _)| acct == target))
+    }
+}
+
+struct ActiveShardCursor {
+    shard: usize,
+    runs: Vec<OpenStorageRun>,
+    overlay_known_empty: bool,
+    /// Strict maximum `target` ever requested on this cursor. A request is fresh monotonic iff
+    /// `high_water_target.is_none_or(|hw| target > hw)`.
+    high_water_target: Option<H256>,
+    /// Minimum `account_hash` across all `runs[i].peeked` valid on fresh monotonic advances.
+    /// If `target < min_next_account` during Pass 1, NO run has slots for `target` -> O(1) skip!
+    min_next_account: Option<H256>,
+    /// Current D=3 bucket prefix for `bucket_offsets` (cleared automatically on bucket change).
+    current_d3_bucket: Option<u16>,
+    /// Exact `(run_idx, first_record_offset)` for contracts visited in Pass 1 of the current D=3
+    /// bucket, enabling O(1) exact-run seeks on Pass 2a & Pass 2b rewinds.
+    bucket_offsets: FxHashMap<H256, Vec<(usize, u64)>>,
+    /// Single-entry Pass 2a -> Pass 2b merged slot cache for contracts up to `REWIND_SLOT_CACHE_CAP`
+    /// slots (~4 MiB/worker), eliminating disk I/O + heap merge on Pass 2b.
+    last_rewind_cache: Option<(H256, Vec<(H256, U256)>)>,
+}
+
+impl ActiveShardCursor {
+    fn open(
+        staging: &SnapFlatStaging,
+        shard: usize,
+        overlay_known_empty: bool,
+    ) -> Result<Self, StoreError> {
+        let metas = {
+            let guard = staging
+                .storage_shards
+                .get(shard)
+                .ok_or_else(|| store_io_err("invalid storage shard index"))?
+                .read()
+                .map_err(|_| store_io_err("storage shard lock poisoned"))?;
+            guard.runs.clone()
+        };
+        let mut runs = Vec::with_capacity(metas.len());
+        for meta in metas {
+            runs.push(OpenStorageRun::open(meta)?);
+        }
+        let min_next_account = runs
+            .iter()
+            .filter_map(|r| r.peeked.map(|(a, _, _)| a))
+            .min();
+        Ok(Self {
+            shard,
+            runs,
+            overlay_known_empty,
+            high_water_target: None,
+            min_next_account,
+            current_d3_bucket: None,
+            bucket_offsets: FxHashMap::default(),
+            last_rewind_cache: None,
+        })
+    }
+
+    #[inline]
+    fn recompute_min_next_account(&mut self) {
+        self.min_next_account = self
+            .runs
+            .iter()
+            .filter_map(|r| r.peeked.map(|(a, _, _)| a))
+            .min();
+    }
+}
+
+/// Streaming `FlatStateSlotOpener` over `SnapFlatStaging`.
+///
+/// Keeps one shard's `BufReader<File>` handles open across all contracts in that shard
+/// with O(1) EOA skipping (`min_next_account`), zero-heap single-run streaming, per-bucket
+/// exact-offset memoization for 2/3-pass large (>4,096-slot) contracts, and single-entry
+/// Pass 2a -> Pass 2b merged slot caching.
+pub struct StagingSlotOpener<'a> {
+    staging: &'a SnapFlatStaging,
+    overlay_known_empty: bool,
+    active_shard: Rc<RefCell<Option<ActiveShardCursor>>>,
+}
+
+impl<'a> StagingSlotOpener<'a> {
+    #[allow(dead_code)]
+    pub fn new(staging: &'a SnapFlatStaging) -> Self {
+        Self {
+            staging,
+            overlay_known_empty: false,
+            active_shard: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    /// Construct a read-only opener for immutable post-flush bulk ingestion (eliminates per-account
+    /// storage-shard `RwLock::read` acquisitions and enables O(1) EOA fast-skip + Pass 2a->2b cache).
+    pub fn new_read_only(staging: &'a SnapFlatStaging) -> Self {
+        Self {
+            staging,
+            overlay_known_empty: true,
+            active_shard: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    fn open_slots_owned(&self, account_hash: H256) -> Result<BulkSlotIter<'static>, StoreError> {
+        let shard = shard_for_account(account_hash);
+        let mut cursor = {
+            let existing = self.active_shard.borrow_mut().take();
+            match existing {
+                Some(c) if c.shard == shard => c,
+                _ => ActiveShardCursor::open(self.staging, shard, self.overlay_known_empty)?,
+            }
+        };
+
+        let is_fresh_monotonic = cursor.high_water_target.is_none_or(|hw| account_hash > hw);
+
+        // Pass 2b instant RAM hit: if Pass 2a just finished merging this exact contract cleanly
+        // into `last_rewind_cache` (<= 65,536 slots), hand the merged Vec straight over!
+        if !is_fresh_monotonic
+            && cursor.overlay_known_empty
+            && cursor
+                .last_rewind_cache
+                .as_ref()
+                .is_some_and(|(acct, _)| *acct == account_hash)
+            && let Some((_, cached_slots)) = cursor.last_rewind_cache.take()
+        {
+            *self.active_shard.borrow_mut() = Some(cursor);
+            return Ok(Box::new(cached_slots.into_iter().map(Ok)));
+        }
+
+        // Fresh monotonic O(1) EOA fast-skip: when overlays are empty and `target < min_next_account`,
+        // NO run in this shard has any record for `account_hash` -> zero lock, zero loop, zero malloc!
+        if is_fresh_monotonic && cursor.overlay_known_empty {
+            match cursor.min_next_account {
+                None if cursor.high_water_target.is_none() => {
+                    cursor.high_water_target = Some(account_hash);
+                    *self.active_shard.borrow_mut() = Some(cursor);
+                    return Ok(Box::new(std::iter::empty()));
+                }
+                Some(min_acct) if account_hash < min_acct => {
+                    cursor.high_water_target = Some(account_hash);
+                    *self.active_shard.borrow_mut() = Some(cursor);
+                    return Ok(Box::new(std::iter::empty()));
+                }
+                _ => {}
+            }
+        }
+
+        if is_fresh_monotonic {
+            cursor.high_water_target = Some(account_hash);
+            cursor.last_rewind_cache = None;
+            let b = d3_bucket_key(account_hash);
+            if cursor.current_d3_bucket != Some(b) {
+                cursor.current_d3_bucket = Some(b);
+                cursor.bucket_offsets.clear();
+            }
+        } else {
+            // Rewind invalidates monotonic lower bound until the next fresh monotonic advance.
+            cursor.min_next_account = None;
+        }
+
+        let overlay_vec: Vec<(H256, Option<U256>)> = if cursor.overlay_known_empty {
+            Vec::new()
+        } else {
+            let lo = (account_hash, H256::zero());
+            let hi = (account_hash, H256::repeat_byte(0xff));
+            let guard = self
+                .staging
+                .storage_shards
+                .get(shard)
+                .ok_or_else(|| store_io_err("invalid storage shard index"))?
+                .read()
+                .map_err(|_| store_io_err("storage shard lock poisoned"))?;
+            if guard.overlay.is_empty() && guard.flushing_overlay.is_none() {
+                Vec::new()
+            } else {
+                merge_storage_overlays(&guard, lo, hi)
+                    .into_iter()
+                    .map(|(_, s, v)| (s, v))
+                    .collect()
+            }
+        };
+
+        let mut matching_runs: Vec<(usize, u64)> = Vec::new();
+        if is_fresh_monotonic {
+            for (idx, run) in cursor.runs.iter_mut().enumerate() {
+                if run.position_at_forward(account_hash)? {
+                    matching_runs.push((idx, run.peeked_offset));
+                }
+            }
+            if !matching_runs.is_empty() && cursor.bucket_offsets.len() < BUCKET_OFFSET_MEMO_CAP {
+                cursor
+                    .bucket_offsets
+                    .insert(account_hash, matching_runs.clone());
+            }
+        } else if let Some(memo) = cursor.bucket_offsets.get(&account_hash).cloned() {
+            for (idx, off) in memo {
+                if let Some(run) = cursor.runs.get_mut(idx)
+                    && run.seek_exact_account(off, account_hash)?
+                {
+                    matching_runs.push((idx, off));
+                }
+            }
+        } else {
+            for (idx, run) in cursor.runs.iter_mut().enumerate() {
+                if run.position_at_rewind(account_hash)? {
+                    matching_runs.push((idx, run.peeked_offset));
+                }
+            }
+        }
+
+        // Zero-allocation empty return (EOA or account with no staged slots).
+        if matching_runs.is_empty() && overlay_vec.is_empty() {
+            if is_fresh_monotonic {
+                cursor.recompute_min_next_account();
+            }
+            *self.active_shard.borrow_mut() = Some(cursor);
+            return Ok(Box::new(std::iter::empty()));
+        }
+
+        // Record merged slots during Pass 2a rewind so Pass 2b hits RAM when `<= REWIND_SLOT_CACHE_CAP`.
+        let record_rewind_cache = !is_fresh_monotonic && cursor.overlay_known_empty;
+
+        // Zero-heap fast path when exactly 1 run contains `account_hash` and overlay is empty.
+        if overlay_vec.is_empty()
+            && let [(run_idx, _)] = matching_runs.as_slice()
+        {
+            return Ok(Box::new(SingleRunAccountSlotIter {
+                active_shard: Rc::clone(&self.active_shard),
+                cursor: Some(cursor),
+                run_idx: *run_idx,
+                account_hash,
+                is_fresh_monotonic,
+                rewind_cache: record_rewind_cache.then(Vec::new),
+                exhausted: false,
+                failed: false,
+            }));
+        }
+
+        let mut heap = BinaryHeap::with_capacity(matching_runs.len().saturating_add(1));
+        for (idx, _) in matching_runs {
+            let Some(run) = cursor.runs.get_mut(idx) else {
+                continue;
+            };
+            if let Some((_, slot, val)) = run.advance()? {
+                heap.push(SlotMergeEntry {
+                    slot,
+                    seq: run.meta.seq,
+                    source_idx: idx,
+                    value: val,
+                });
+            }
+        }
+        let mut overlay = overlay_vec.into_iter();
+        if let Some((slot, val)) = overlay.next() {
+            heap.push(SlotMergeEntry {
+                slot,
+                seq: u64::MAX,
+                source_idx: usize::MAX,
+                value: val,
+            });
+        }
+
+        Ok(Box::new(ActiveAccountSlotIter {
+            active_shard: Rc::clone(&self.active_shard),
+            cursor: Some(cursor),
+            account_hash,
+            overlay,
+            heap,
+            is_fresh_monotonic,
+            rewind_cache: record_rewind_cache.then(Vec::new),
+            exhausted: false,
+            failed: false,
+        }))
+    }
+}
+
+struct SingleRunAccountSlotIter {
+    active_shard: Rc<RefCell<Option<ActiveShardCursor>>>,
+    cursor: Option<ActiveShardCursor>,
+    run_idx: usize,
+    account_hash: H256,
+    is_fresh_monotonic: bool,
+    rewind_cache: Option<Vec<(H256, U256)>>,
+    exhausted: bool,
+    failed: bool,
+}
+
+impl Drop for SingleRunAccountSlotIter {
+    fn drop(&mut self) {
+        if let Some(mut cursor) = self.cursor.take() {
+            // P2-7: Never return a damaged cursor after an I/O or decode failure.
+            if self.failed {
+                return;
+            }
+            if self.is_fresh_monotonic && self.exhausted {
+                cursor.recompute_min_next_account();
+            } else if !self.exhausted {
+                cursor.min_next_account = None;
+            }
+            if self.exhausted
+                && let Some(cached) = self.rewind_cache.take()
+            {
+                cursor.last_rewind_cache = Some((self.account_hash, cached));
+            }
+            let mut slot = self.active_shard.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(cursor);
+            }
+        }
+    }
+}
+
+impl Iterator for SingleRunAccountSlotIter {
+    type Item = Result<(H256, U256), StoreError>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed || self.exhausted {
+            return None;
+        }
+        let cursor = self.cursor.as_mut()?;
+        let run = cursor.runs.get_mut(self.run_idx)?;
+        loop {
+            match run.peeked {
+                Some((acct, _, _)) if acct == self.account_hash => match run.advance() {
+                    Ok(Some((_, slot, Some(val)))) => {
+                        if let Some(cache) = self.rewind_cache.as_mut() {
+                            if cache.len() < REWIND_SLOT_CACHE_CAP {
+                                cache.push((slot, val));
+                            } else {
+                                self.rewind_cache = None;
+                            }
+                        }
+                        return Some(Ok((slot, val)));
+                    }
+                    Ok(Some((_, _, None))) => continue,
+                    Ok(None) => {
+                        self.exhausted = true;
+                        return None;
+                    }
+                    Err(e) => {
+                        self.failed = true;
+                        return Some(Err(e));
+                    }
+                },
+                _ => {
+                    self.exhausted = true;
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+struct ActiveAccountSlotIter {
+    active_shard: Rc<RefCell<Option<ActiveShardCursor>>>,
+    cursor: Option<ActiveShardCursor>,
+    account_hash: H256,
+    overlay: std::vec::IntoIter<(H256, Option<U256>)>,
+    heap: BinaryHeap<SlotMergeEntry>,
+    is_fresh_monotonic: bool,
+    rewind_cache: Option<Vec<(H256, U256)>>,
+    exhausted: bool,
+    failed: bool,
+}
+
+struct SlotMergeEntry {
+    slot: H256,
+    seq: u64,
+    source_idx: usize,
+    value: Option<U256>,
+}
+
+impl PartialEq for SlotMergeEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.slot == other.slot && self.seq == other.seq
+    }
+}
+
+impl Eq for SlotMergeEntry {}
+
+impl PartialOrd for SlotMergeEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SlotMergeEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .slot
+            .cmp(&self.slot)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+impl Drop for ActiveAccountSlotIter {
+    fn drop(&mut self) {
+        if let Some(mut cursor) = self.cursor.take() {
+            // P2-7: Never return a damaged cursor after an I/O or decode failure.
+            if self.failed {
+                return;
+            }
+            if self.is_fresh_monotonic && self.exhausted {
+                cursor.recompute_min_next_account();
+            } else if !self.exhausted {
+                cursor.min_next_account = None;
+            }
+            if self.exhausted
+                && let Some(cached) = self.rewind_cache.take()
+            {
+                cursor.last_rewind_cache = Some((self.account_hash, cached));
+            }
+            let mut slot = self.active_shard.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(cursor);
+            }
+        }
+    }
+}
+
+impl ActiveAccountSlotIter {
+    fn refill(&mut self, source_idx: usize) -> Result<(), StoreError> {
+        if source_idx == usize::MAX {
+            if let Some((slot, val)) = self.overlay.next() {
+                self.heap.push(SlotMergeEntry {
+                    slot,
+                    seq: u64::MAX,
+                    source_idx: usize::MAX,
+                    value: val,
+                });
+            }
+            return Ok(());
+        }
+        if let Some(cursor) = self.cursor.as_mut()
+            && let Some(run) = cursor.runs.get_mut(source_idx)
+            && run.peeked.is_some_and(|(a, _, _)| a == self.account_hash)
+            && let Some((_, slot, val)) = run.advance()?
+        {
+            self.heap.push(SlotMergeEntry {
+                slot,
+                seq: run.meta.seq,
+                source_idx,
+                value: val,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Iterator for ActiveAccountSlotIter {
+    type Item = Result<(H256, U256), StoreError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed || self.exhausted {
+            return None;
+        }
+        loop {
+            let Some(winner) = self.heap.pop() else {
+                self.exhausted = true;
+                return None;
+            };
+            if let Err(e) = self.refill(winner.source_idx) {
+                self.failed = true;
+                return Some(Err(e));
+            }
+            while self.heap.peek().is_some_and(|top| top.slot == winner.slot) {
+                if let Some(dup) = self.heap.pop()
+                    && let Err(e) = self.refill(dup.source_idx)
+                {
+                    self.failed = true;
+                    return Some(Err(e));
+                }
+            }
+            if let Some(val) = winner.value {
+                if let Some(cache) = self.rewind_cache.as_mut() {
+                    if cache.len() < REWIND_SLOT_CACHE_CAP {
+                        cache.push((winner.slot, val));
+                    } else {
+                        self.rewind_cache = None;
+                    }
+                }
+                return Some(Ok((winner.slot, val)));
+            }
+        }
+    }
+}
+
+impl FlatStateSlotOpener for StagingSlotOpener<'_> {
+    fn open_slots<'a>(&'a self, account_hash: H256) -> Result<BulkSlotIter<'a>, StoreError> {
+        self.open_slots_owned(account_hash)
+    }
+}
+
+impl<'a> ShardedFlatStateSlotOpener<'a> for StagingSlotOpener<'a> {
+    fn open_slots(&mut self, account_hash: H256) -> Result<BulkSlotIter<'a>, StoreError> {
+        self.open_slots_owned(account_hash)
+    }
+}
+
+// =============================================================================
+// SIZE-TIERED COMPACTION WINDOW SELECTION (P1-10)
+// =============================================================================
+
+/// Unbounded logarithmic power-of-8 size tiers starting at 16 MiB (matching `MAX_COMPACT_FAN_IN = 8`):
+/// `0: <16 MiB`, `1: 16..128 MiB`, `2: 128 MiB..1 GiB`, `3: 1..8 GiB`,
+/// `4: 8..64 GiB`, `5: 64..512 GiB`, ... up to `u64::MAX`.
+fn size_tier(size_bytes: u64) -> u8 {
+    let shifted = size_bytes >> 24;
+    if shifted == 0 {
+        0
+    } else {
+        u8::try_from(64u32.saturating_sub(shifted.leading_zeros()))
+            .unwrap_or(64)
+            .div_ceil(3)
+    }
+}
+
+/// Pick a contiguous window `(start, end)` (inclusive) of `2..=MAX_COMPACT_FAN_IN` runs to merge
+/// with strictly `O(log N)` write amplification across arbitrary scale:
+/// - Pass 1 (strict same-tier collapse, `==`): collapses contiguous spans of `>= 4` runs in the
+///   same power-of-8 tier (preferring largest fan-in up to 8, then lowest tier, then min bytes).
+/// - Pass 2 (Universal Compaction minimum amplification ratio): when no same-tier span of `>= 4`
+///   exists, picks the contiguous window of `2..=8` runs that maximizes `other_bytes / total_bytes`
+///   where `other_bytes = total_bytes - max_run_bytes` (so `[8G, 8G]` at ratio `0.50` is always
+///   chosen over `[16G, 2M, 2M, 2M]` at ratio `0.00037`, eliminating quadratic tail rewrites!).
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // sliding-window compaction math bounded by sizes.len()
+fn pick_tiered_compaction_window(sizes: &[u64]) -> (usize, usize) {
+    let n = sizes.len();
+    if n <= 2 {
+        return (0, n.saturating_sub(1));
+    }
+    let max_tier = sizes.iter().map(|&s| size_tier(s)).max().unwrap_or(0);
+    // Pass 1 (strict same-tier collapse, `==`).
+    let mut best_same_tier: Option<(usize, u8, u128, usize, usize)> = None;
+    for target_tier in 0..=max_tier {
+        let mut i = 0;
+        while i < n {
+            if size_tier(sizes[i]) == target_tier {
+                let start = i;
+                while i < n && size_tier(sizes[i]) == target_tier {
+                    i += 1;
+                }
+                let span_len = i - start;
+                if span_len >= TIER_COMPACT_MIN_RUNS {
+                    let win_len = span_len.min(MAX_COMPACT_FAN_IN);
+                    let mut sum: u128 = sizes[start..start + win_len]
+                        .iter()
+                        .map(|&v| u128::from(v))
+                        .sum();
+                    let consider = |best: &mut Option<(usize, u8, u128, usize, usize)>,
+                                    s: usize,
+                                    e: usize,
+                                    wsum: u128| {
+                        let better = match *best {
+                            None => true,
+                            Some((b_len, b_tier, b_sum, _, _)) => {
+                                win_len > b_len
+                                    || (win_len == b_len
+                                        && (target_tier < b_tier
+                                            || (target_tier == b_tier && wsum < b_sum)))
+                            }
+                        };
+                        if better {
+                            *best = Some((win_len, target_tier, wsum, s, e));
+                        }
+                    };
+                    consider(&mut best_same_tier, start, start + win_len - 1, sum);
+                    for s in (start + 1)..=(i - win_len) {
+                        sum = sum - u128::from(sizes[s - 1]) + u128::from(sizes[s + win_len - 1]);
+                        consider(&mut best_same_tier, s, s + win_len - 1, sum);
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    if let Some((_, _, _, s, e)) = best_same_tier {
+        return (s, e);
+    }
+
+    // Pass 2 (Universal Compaction minimum amplification ratio over contiguous windows of len 2..=8):
+    // Maximize `other / wsum` (where `other = wsum - wmax`), tie-breaking by smaller `wsum`.
+    // Scale down by `>> 3` only if `wsum >= 2^63` so cross-multiplication in `u128` never overflows.
+    let mut best: Option<(u128, u128, usize, usize)> = None;
+    for s in 0..n {
+        let mut wsum = u128::from(sizes[s]);
+        let mut wmax = u128::from(sizes[s]);
+        let max_e = (s + MAX_COMPACT_FAN_IN).min(n);
+        for (e, &sz_u64) in sizes.iter().enumerate().take(max_e).skip(s + 1) {
+            let sz = u128::from(sz_u64);
+            wsum += sz;
+            if sz > wmax {
+                wmax = sz;
+            }
+            let other = wsum - wmax;
+            let better = match best {
+                None => true,
+                Some((bo, bt, _, _)) => {
+                    let shift_a = if wsum >= (1u128 << 63) { 3 } else { 0 };
+                    let shift_b = if bt >= (1u128 << 63) { 3 } else { 0 };
+                    let lhs = (other >> shift_a) * (bt >> shift_b);
+                    let rhs = (bo >> shift_b) * (wsum >> shift_a);
+                    lhs > rhs || (lhs == rhs && wsum < bt)
+                }
+            };
+            if better {
+                best = Some((other, wsum, s, e));
+            }
+        }
+    }
+    best.map_or((0, n.saturating_sub(1)), |(_, _, s, e)| (s, e))
+}
+
+/// During healing overlay flushes, only compact contiguous small delta runs (`<= HEALING_SMALL_RUN_MAX_BYTES`)
+/// so tiny healing appends never trigger multi-GiB shard rewrites.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // sliding-window compaction math bounded by sizes.len()
+fn pick_small_healing_compaction_window(sizes: &[u64]) -> Option<(usize, usize)> {
+    let n = sizes.len();
+    let mut best_win: Option<(usize, usize, u64)> = None;
+    let mut i = 0;
+    while i < n {
+        if sizes[i] <= HEALING_SMALL_RUN_MAX_BYTES {
+            let start = i;
+            while i < n && sizes[i] <= HEALING_SMALL_RUN_MAX_BYTES {
+                i += 1;
+            }
+            let span_len = i - start;
+            if span_len >= TIER_COMPACT_MIN_RUNS {
+                let win_len = span_len.min(MAX_COMPACT_FAN_IN);
+                let mut sum: u64 = sizes[start..start + win_len].iter().sum();
+                if best_win.is_none_or(|(_, _, bsum)| sum < bsum) {
+                    best_win = Some((start, start + win_len - 1, sum));
+                }
+                for s in (start + 1)..=(i - win_len) {
+                    sum = sum - sizes[s - 1] + sizes[s + win_len - 1];
+                    if best_win.is_none_or(|(_, _, bsum)| sum < bsum) {
+                        best_win = Some((s, s + win_len - 1, sum));
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    best_win.map(|(s, e, _)| (s, e))
+}
+
+// =============================================================================
+// STREAMING BOTTOM-UP SORTED MPT HASHER (ZERO DISK WRITES)
+// =============================================================================
+
+#[derive(Debug, Default)]
+struct HashStackFrame {
+    path: Nibbles,
+    branch: BranchNode,
+}
+
+type SubtrieHashResult = Result<Option<(Node, HashMap<Nibbles, H256>)>, SyncError>;
+
+#[allow(clippy::large_enum_variant)]
+enum HashCenterElem {
+    Branch(BranchNode),
+    Leaf(Vec<u8>),
+}
+
+struct HashCenter {
+    path: Nibbles,
+    elem: HashCenterElem,
+}
+
+fn hash_is_child(key: &Nibbles, parent: &HashStackFrame) -> bool {
+    key.count_prefix(&parent.path) == parent.path.len()
+}
+
+fn hash_create_parent(current: &HashCenter, next_path: &Nibbles) -> HashStackFrame {
+    let prefix = current.path.slice(0, current.path.count_prefix(next_path));
+    HashStackFrame {
+        path: prefix,
+        branch: BranchNode {
+            choices: BranchNode::EMPTY_CHOICES,
+            value: vec![],
+        },
+    }
+}
+
+fn attach_to_parent(
+    current: HashCenter,
+    parent: &mut HashStackFrame,
+    base_path: &Nibbles,
+    max_cache_depth: usize,
+    cached: &mut HashMap<Nibbles, H256>,
+    buf: &mut Vec<u8>,
+) -> Result<(Nibbles, Node), SyncError> {
+    let mut rel = current.path.clone();
+    rel.skip_prefix(&parent.path);
+    let Some(index) = rel.next() else {
+        return Err(SyncError::FileSystem(
+            "duplicate or unsorted key in flat staging hash builder".into(),
+        ));
+    };
+    let top_rel_path = parent.path.append_new(index);
+    let node: Node = match current.elem {
+        HashCenterElem::Branch(branch) => {
+            if rel.is_empty() {
+                branch.into()
+            } else {
+                let child_hash = branch.compute_hash_no_alloc(buf, &NativeCrypto);
+                let branch_full = base_path.concat(&current.path);
+                if branch_full.len() <= max_cache_depth {
+                    cached.insert(branch_full, child_hash.finalize(&NativeCrypto));
+                }
+                ExtensionNode {
+                    prefix: rel,
+                    child: child_hash.into(),
+                }
+                .into()
+            }
+        }
+        HashCenterElem::Leaf(value) => LeafNode {
+            partial: rel,
+            value,
+        }
+        .into(),
+    };
+    let node_hash = node.compute_hash_no_alloc(buf, &NativeCrypto);
+    let full_top = base_path.concat(&top_rel_path);
+    if full_top.len() <= max_cache_depth {
+        cached.insert(full_top, node_hash.finalize(&NativeCrypto));
+    }
+    let Some(slot) = parent.branch.choices.get_mut(usize::from(index)) else {
+        return Err(SyncError::FileSystem(
+            "nibble index out of range in flat staging hash builder".into(),
+        ));
+    };
+    *slot = node_hash.into();
+    Ok((top_rel_path, node))
+}
+
+fn hash_sorted_subtrie_stream<I>(
+    iter: &mut I,
+    base_path: &Nibbles,
+    max_cache_depth: usize,
+) -> SubtrieHashResult
+where
+    I: Iterator<Item = Result<(Nibbles, Vec<u8>), SyncError>>,
+{
+    let Some(first) = iter.next() else {
+        return Ok(None);
+    };
+    let (first_path, first_val) = first?;
+    let mut cached = HashMap::new();
+    let mut buf = Vec::with_capacity(512);
+
+    if first_path.is_empty() || first_path.as_ref() == [16] {
+        let leaf: Node = LeafNode {
+            partial: first_path,
+            value: first_val,
+        }
+        .into();
+        if base_path.len() <= max_cache_depth {
+            let h = leaf
+                .compute_hash_no_alloc(&mut buf, &NativeCrypto)
+                .finalize(&NativeCrypto);
+            cached.insert(base_path.clone(), h);
+        }
+        return Ok(Some((leaf, cached)));
+    }
+
+    let mut stack: Vec<HashStackFrame> = Vec::with_capacity(64);
+    let mut current_parent = HashStackFrame::default();
+    let mut current_node = HashCenter {
+        path: first_path,
+        elem: HashCenterElem::Leaf(first_val),
+    };
+
+    for next_res in iter {
+        let (next_path, next_val) = next_res?;
+
+        while !hash_is_child(&next_path, &current_parent) {
+            let _ = attach_to_parent(
+                current_node,
+                &mut current_parent,
+                base_path,
+                max_cache_depth,
+                &mut cached,
+                &mut buf,
+            )?;
+            let completed = HashCenter {
+                path: current_parent.path,
+                elem: HashCenterElem::Branch(current_parent.branch),
+            };
+            current_parent = stack.pop().ok_or_else(|| {
+                SyncError::FileSystem("flat staging hash builder stack underflow".into())
+            })?;
+            current_node = completed;
+        }
+
+        if current_node.path.count_prefix(&current_parent.path)
+            == current_node.path.count_prefix(&next_path)
+        {
+            let _ = attach_to_parent(
+                current_node,
+                &mut current_parent,
+                base_path,
+                max_cache_depth,
+                &mut cached,
+                &mut buf,
+            )?;
+        } else {
+            let mut new_parent = hash_create_parent(&current_node, &next_path);
+            let _ = attach_to_parent(
+                current_node,
+                &mut new_parent,
+                base_path,
+                max_cache_depth,
+                &mut cached,
+                &mut buf,
+            )?;
+            stack.push(current_parent);
+            current_parent = new_parent;
+        }
+
+        current_node = HashCenter {
+            path: next_path,
+            elem: HashCenterElem::Leaf(next_val),
+        };
+    }
+
+    let mut last_attached = attach_to_parent(
+        current_node,
+        &mut current_parent,
+        base_path,
+        max_cache_depth,
+        &mut cached,
+        &mut buf,
+    )?;
+    while let Some(mut parent_node) = stack.pop() {
+        last_attached = attach_to_parent(
+            HashCenter {
+                path: current_parent.path,
+                elem: HashCenterElem::Branch(current_parent.branch),
+            },
+            &mut parent_node,
+            base_path,
+            max_cache_depth,
+            &mut cached,
+            &mut buf,
+        )?;
+        current_parent = parent_node;
+    }
+
+    let valid_count = current_parent
+        .branch
+        .choices
+        .iter()
+        .filter(|c| c.is_valid())
+        .count();
+
+    let root_node: Node = if valid_count == 1 {
+        let Some((index, child)) = current_parent
+            .branch
+            .choices
+            .into_iter()
+            .enumerate()
+            .find(|(_, c)| c.is_valid())
+        else {
+            return Err(SyncError::FileSystem(
+                "missing single valid child in hash builder".into(),
+            ));
+        };
+        let nibble = u8::try_from(index).map_err(|_| {
+            SyncError::FileSystem("child index out of range in hash builder".into())
+        })?;
+        let (last_rel_path, mut last_node) = last_attached;
+        let last_full = base_path.concat(&last_rel_path);
+        match &mut last_node {
+            Node::Branch(_) => ExtensionNode {
+                prefix: Nibbles::from_hex(vec![nibble]),
+                child,
+            }
+            .into(),
+            Node::Extension(ext) => {
+                cached.remove(&last_full);
+                ext.prefix.prepend(nibble);
+                last_node
+            }
+            Node::Leaf(leaf) => {
+                cached.remove(&last_full);
+                leaf.partial.prepend(nibble);
+                last_node
+            }
+        }
+    } else {
+        current_parent.branch.into()
+    };
+
+    if base_path.len() <= max_cache_depth {
+        let h = root_node
+            .compute_hash_no_alloc(&mut buf, &NativeCrypto)
+            .finalize(&NativeCrypto);
+        cached.insert(base_path.clone(), h);
+    }
+
+    Ok(Some((root_node, cached)))
+}
+
+// =============================================================================
+// MANIFEST & SEGMENT FILE I/O + K-WAY MERGE ITERATORS
+// =============================================================================
+
+fn account_shard_dir(root: &Path, shard: usize) -> PathBuf {
+    root.join("accounts").join(format!("shard_{shard:02x}"))
+}
+
+fn storage_shard_dir(root: &Path, shard: usize) -> PathBuf {
+    root.join("storage").join(format!("shard_{shard:02x}"))
+}
+
+fn seg_path(dir: &Path, file_id: u64) -> PathBuf {
+    dir.join(format!("run_{file_id:06}.seg"))
+}
+
+fn parse_file_id(path: &Path) -> Option<u64> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name.strip_prefix("run_")?.strip_suffix(".seg")?;
+    stem.parse().ok()
+}
+
+fn cleanup_unreferenced_files(dir: &Path, active: &HashSet<u64>) -> Result<(), SyncError> {
+    let entries = fs::read_dir(dir).map_err(|e| io_err(format!("read shard dir: {e}")))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| io_err(format!("read shard dir entry: {e}")))?;
+        let p = entry.path();
+        if p.extension().is_some_and(|ext| ext == "tmp") {
+            let _ = fs::remove_file(&p);
+            continue;
+        }
+        if let Some(fid) = parse_file_id(&p)
+            && !active.contains(&fid)
+        {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    Ok(())
+}
+
+fn load_manifest(root: &Path) -> Result<ManifestLoadOutcome, SyncError> {
+    let path = root.join("manifest.bin");
+    let file = match File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ManifestLoadOutcome::Missing),
+        Err(e) if is_operational_io_error(&e) => {
+            return Err(io_err(format!("open flat staging manifest: {e}")));
+        }
+        Err(e) => return Ok(ManifestLoadOutcome::Corrupt(e.to_string())),
+    };
+
+    let mut r = BufReader::with_capacity(IO_BUF_CAPACITY, file);
+    let mut read_bytes = |buf: &mut [u8]| -> Result<Option<()>, SyncError> {
+        match r.read_exact(buf) {
+            Ok(()) => Ok(Some(())),
+            Err(e) if is_operational_io_error(&e) => {
+                Err(io_err(format!("read flat staging manifest: {e}")))
+            }
+            Err(_) => Ok(None),
+        }
+    };
+
+    let mut hdr = [0u8; 117];
+    if read_bytes(&mut hdr)?.is_none() {
+        return Ok(ManifestLoadOutcome::Corrupt("truncated header".into()));
+    }
+    if &hdr[..8] != MANIFEST_MAGIC {
+        return Ok(ManifestLoadOutcome::Corrupt("magic mismatch".into()));
+    }
+    let ver = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    if ver != SEG_VERSION {
+        return Ok(ManifestLoadOutcome::Corrupt(format!(
+            "unsupported manifest version {ver}"
+        )));
+    }
+    let genesis_hash = H256::from_slice(&hdr[12..44]);
+    let accounts_complete = hdr[44] != 0;
+    let pivot_number = u64::from_le_bytes([
+        hdr[45], hdr[46], hdr[47], hdr[48], hdr[49], hdr[50], hdr[51], hdr[52],
+    ]);
+    let pivot_hash = H256::from_slice(&hdr[53..85]);
+    let pivot_state_root = H256::from_slice(&hdr[85..117]);
+
+    let mut account_runs: [Vec<(u64, u64)>; SHARD_COUNT] = Default::default();
+    let mut storage_runs: [Vec<(u64, u64)>; SHARD_COUNT] = Default::default();
+    let mut u32_buf = [0u8; 4];
+    let mut pair16 = [0u8; 16];
+
+    for runs in &mut account_runs {
+        if read_bytes(&mut u32_buf)?.is_none() {
+            return Ok(ManifestLoadOutcome::Corrupt("truncated acct count".into()));
+        }
+        let Ok(n) = usize::try_from(u32::from_le_bytes(u32_buf)) else {
+            return Ok(ManifestLoadOutcome::Corrupt("acct count overflow".into()));
+        };
+        if n > 10_000 {
+            return Ok(ManifestLoadOutcome::Corrupt("excessive acct runs".into()));
+        }
+        runs.reserve(n);
+        for _ in 0..n {
+            if read_bytes(&mut pair16)?.is_none() {
+                return Ok(ManifestLoadOutcome::Corrupt("truncated acct entry".into()));
+            }
+            let fid = u64::from_le_bytes(pair16[0..8].try_into().unwrap_or([0; 8]));
+            let seq = u64::from_le_bytes(pair16[8..16].try_into().unwrap_or([0; 8]));
+            runs.push((fid, seq));
+        }
+    }
+    for runs in &mut storage_runs {
+        if read_bytes(&mut u32_buf)?.is_none() {
+            return Ok(ManifestLoadOutcome::Corrupt("truncated stor count".into()));
+        }
+        let Ok(n) = usize::try_from(u32::from_le_bytes(u32_buf)) else {
+            return Ok(ManifestLoadOutcome::Corrupt("stor count overflow".into()));
+        };
+        if n > 10_000 {
+            return Ok(ManifestLoadOutcome::Corrupt("excessive stor runs".into()));
+        }
+        runs.reserve(n);
+        for _ in 0..n {
+            if read_bytes(&mut pair16)?.is_none() {
+                return Ok(ManifestLoadOutcome::Corrupt("truncated stor entry".into()));
+            }
+            let fid = u64::from_le_bytes(pair16[0..8].try_into().unwrap_or([0; 8]));
+            let seq = u64::from_le_bytes(pair16[8..16].try_into().unwrap_or([0; 8]));
+            runs.push((fid, seq));
+        }
+    }
+
+    let mut u64_buf = [0u8; 8];
+    if read_bytes(&mut u64_buf)?.is_none() {
+        return Ok(ManifestLoadOutcome::Corrupt(
+            "truncated verified count".into(),
+        ));
+    }
+    let Ok(verified_count) = usize::try_from(u64::from_le_bytes(u64_buf)) else {
+        return Ok(ManifestLoadOutcome::Corrupt(
+            "verified count overflow".into(),
+        ));
+    };
+    let mut verified_storage_roots = HashMap::with_capacity(verified_count.min(1_048_576));
+    let mut pair64 = [0u8; 64];
+    for _ in 0..verified_count {
+        if read_bytes(&mut pair64)?.is_none() {
+            return Ok(ManifestLoadOutcome::Corrupt(
+                "truncated verified entry".into(),
+            ));
+        }
+        verified_storage_roots.insert(
+            H256::from_slice(&pair64[..32]),
+            H256::from_slice(&pair64[32..64]),
+        );
+    }
+
+    let mut end = [0u8; 8];
+    if read_bytes(&mut end)?.is_none() || &end != SEG_END_MAGIC {
+        return Ok(ManifestLoadOutcome::Corrupt("footer magic mismatch".into()));
+    }
+
+    Ok(ManifestLoadOutcome::Loaded(Box::new(LoadedManifest {
+        progress: StagingProgress {
+            genesis_hash,
+            accounts_complete,
+            pivot_number,
+            pivot_hash,
+            pivot_state_root,
+            verified_storage_roots,
+        },
+        account_runs,
+        storage_runs,
+    })))
+}
+
+fn dedup_keep_last<T>(items: &mut Vec<T>, same_key: impl Fn(&T, &T) -> bool) {
+    let len = items.len();
+    if len <= 1 {
+        return;
+    }
+    let mut write_idx = 0usize;
+    for read_idx in 0..len {
+        if let (Some(cur), Some(next)) =
+            (items.get(read_idx), items.get(read_idx.saturating_add(1)))
+            && same_key(cur, next)
+        {
+            continue;
+        }
+        if write_idx != read_idx {
+            items.swap(write_idx, read_idx);
+        }
+        write_idx = write_idx.saturating_add(1);
+    }
+    items.truncate(write_idx);
+}
+
+fn write_seg_header_with_version(
+    w: &mut BufWriter<File>,
+    magic: &[u8; 8],
+    version: u32,
+) -> Result<(), SyncError> {
+    w.write_all(magic)
+        .map_err(|e| io_err(format!("write segment magic: {e}")))?;
+    w.write_all(&version.to_le_bytes())
+        .map_err(|e| io_err(format!("write segment version: {e}")))?;
+    Ok(())
+}
+
+fn write_seg_header(w: &mut BufWriter<File>, magic: &[u8; 8]) -> Result<(), SyncError> {
+    write_seg_header_with_version(w, magic, SEG_VERSION)
+}
+
+fn write_seg_footer(w: &mut BufWriter<File>, count: u64) -> Result<(), SyncError> {
+    w.write_all(&count.to_le_bytes())
+        .map_err(|e| io_err(format!("write segment count: {e}")))?;
+    w.write_all(SEG_END_MAGIC)
+        .map_err(|e| io_err(format!("write segment end magic: {e}")))?;
+    w.flush()
+        .map_err(|e| io_err(format!("flush segment file: {e}")))?;
+    Ok(())
+}
+
+/// Validates framing of an existing segment. Returns `Ok(None)` if structurally corrupt,
+/// or `Err` on operational I/O failure (P1-4).
+fn validate_seg_framing(
+    file: &mut File,
+    expected_magic: &[u8; 8],
+) -> Result<Option<(u32, u64, u64, u64)>, SyncError> {
+    let file_len = file
+        .metadata()
+        .map_err(|e| io_err(format!("stat segment: {e}")))?
+        .len();
+    if file_len < SEG_HEADER_LEN.saturating_add(SEG_FOOTER_LEN) {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| io_err(format!("seek header: {e}")))?;
+    let mut hdr = [0u8; 12];
+    match file.read_exact(&mut hdr) {
+        Ok(()) => {}
+        Err(e) if is_operational_io_error(&e) => {
+            return Err(io_err(format!("read header: {e}")));
+        }
+        Err(_) => return Ok(None),
+    }
+    if &hdr[..8] != expected_magic {
+        return Ok(None);
+    }
+    let ver = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    let valid_ver = if expected_magic == STORAGE_SEG_MAGIC {
+        ver == STORAGE_SEG_VERSION_V2 || ver == STORAGE_SEG_VERSION_V3
+    } else {
+        ver == SEG_VERSION
+    };
+    if !valid_ver {
+        return Ok(None);
+    }
+    let footer_offset = i64::try_from(SEG_FOOTER_LEN)
+        .ok()
+        .and_then(i64::checked_neg)
+        .ok_or_else(|| io_err("invalid footer length"))?;
+    file.seek(SeekFrom::End(footer_offset))
+        .map_err(|e| io_err(format!("seek footer: {e}")))?;
+    let mut ftr = [0u8; 16];
+    match file.read_exact(&mut ftr) {
+        Ok(()) => {}
+        Err(e) if is_operational_io_error(&e) => {
+            return Err(io_err(format!("read footer: {e}")));
+        }
+        Err(_) => return Ok(None),
+    }
+    if &ftr[8..16] != SEG_END_MAGIC {
+        return Ok(None);
+    }
+    let count = u64::from_le_bytes([
+        ftr[0], ftr[1], ftr[2], ftr[3], ftr[4], ftr[5], ftr[6], ftr[7],
+    ]);
+    let data_end = file_len.saturating_sub(SEG_FOOTER_LEN);
+    Ok(Some((ver, count, data_end, file_len)))
+}
+
+fn write_account_run_file(
+    dir: &Path,
+    file_id: u64,
+    seq: u64,
+    entries: impl Iterator<Item = (H256, Option<AccountState>)>,
+) -> Result<AccountRunMeta, SyncError> {
+    let mut wrapped = entries.map(Ok);
+    write_account_run_file_fallible_opt(dir, file_id, seq, &mut wrapped)?
+        .ok_or_else(|| io_err("attempted to write empty account run"))
+}
+
+fn write_account_run_file_fallible_opt(
+    dir: &Path,
+    file_id: u64,
+    seq: u64,
+    entries: &mut dyn Iterator<Item = Result<(H256, Option<AccountState>), SyncError>>,
+) -> Result<Option<AccountRunMeta>, SyncError> {
+    let tmp_path = dir.join(format!("run_{file_id:06}.seg.tmp"));
+    let final_path = seg_path(dir, file_id);
+    let file = File::create(&tmp_path).map_err(|e| io_err(format!("create account seg: {e}")))?;
+    let mut w = BufWriter::with_capacity(WRITE_IO_BUF_CAPACITY, file);
+    write_seg_header(&mut w, ACCOUNT_SEG_MAGIC)?;
+
+    let mut offset: u64 = SEG_HEADER_LEN;
+    let mut count: u64 = 0;
+    let mut min_key = H256::repeat_byte(0xff);
+    let mut max_key = H256::zero();
+    let mut sparse_index = Vec::new();
+    let mut rec_buf = [0u8; 137];
+
+    for item in entries {
+        let (key, state_opt) = item?;
+        if count == 0 {
+            min_key = key;
+        }
+        max_key = key;
+        if count.is_multiple_of(u64::try_from(ACCOUNT_SPARSE_INDEX_STRIDE).unwrap_or(1)) {
+            sparse_index.push((key, offset));
+        }
+        match state_opt {
+            Some(st) => {
+                rec_buf[0] = 1;
+                rec_buf[1..33].copy_from_slice(&key.0);
+                rec_buf[33..41].copy_from_slice(&st.nonce.to_be_bytes());
+                rec_buf[41..73].copy_from_slice(&st.balance.to_big_endian());
+                rec_buf[73..105].copy_from_slice(&st.storage_root.0);
+                rec_buf[105..137].copy_from_slice(&st.code_hash.0);
+                w.write_all(&rec_buf)
+                    .map_err(|e| io_err(format!("write account rec: {e}")))?;
+                offset = offset.saturating_add(137);
+            }
+            None => {
+                rec_buf[0] = 0;
+                rec_buf[1..33].copy_from_slice(&key.0);
+                w.write_all(&rec_buf[..33])
+                    .map_err(|e| io_err(format!("write account tombstone: {e}")))?;
+                offset = offset.saturating_add(33);
+            }
+        }
+        count = count.saturating_add(1);
+    }
+
+    if count == 0 {
+        drop(w);
+        let _ = fs::remove_file(&tmp_path);
+        return Ok(None);
+    }
+
+    write_seg_footer(&mut w, count)?;
+    let file = w
+        .into_inner()
+        .map_err(|e| io_err(format!("flush account seg: {}", e.error())))?;
+    fs::rename(&tmp_path, &final_path).map_err(|e| io_err(format!("rename account seg: {e}")))?;
+    let size_bytes = offset.saturating_add(SEG_FOOTER_LEN);
+
+    Ok(Some(AccountRunMeta {
+        file_id,
+        seq,
+        path: final_path,
+        size_bytes,
+        min_key,
+        max_key,
+        sparse_index: sparse_index.into(),
+        pending_sync_file: Some(Arc::new(file)),
+    }))
+}
+
+/// Distinguishes structural segment corruption from operational OS I/O errors (P1-3).
+enum SegReadError {
+    Corrupt(String),
+    Io(std::io::Error),
+}
+
+impl From<SegReadError> for SyncError {
+    fn from(err: SegReadError) -> Self {
+        match err {
+            SegReadError::Corrupt(msg) => io_err(msg),
+            SegReadError::Io(e) => io_err(format!("segment I/O error: {e}")),
+        }
+    }
+}
+
+fn read_account_record_checked(
+    reader: &mut BufReader<File>,
+    pos: &mut u64,
+    data_end: u64,
+) -> Result<Option<(H256, Option<AccountState>)>, SegReadError> {
+    if *pos >= data_end {
+        return Ok(None);
+    }
+    if data_end.saturating_sub(*pos) < 33 {
+        return Err(SegReadError::Corrupt(
+            "truncated account record header".into(),
+        ));
+    }
+    let mut head = [0u8; 33];
+    reader.read_exact(&mut head).map_err(|e| {
+        if is_operational_io_error(&e) {
+            SegReadError::Io(e)
+        } else {
+            SegReadError::Corrupt(format!("account header read: {e}"))
+        }
+    })?;
+    *pos = pos.saturating_add(33);
+    let key = H256::from_slice(&head[1..33]);
+    match head[0] {
+        0 => Ok(Some((key, None))),
+        1 => {
+            if data_end.saturating_sub(*pos) < 104 {
+                return Err(SegReadError::Corrupt(
+                    "truncated account record body".into(),
+                ));
+            }
+            let mut body = [0u8; 104];
+            reader.read_exact(&mut body).map_err(|e| {
+                if is_operational_io_error(&e) {
+                    SegReadError::Io(e)
+                } else {
+                    SegReadError::Corrupt(format!("account body read: {e}"))
+                }
+            })?;
+            *pos = pos.saturating_add(104);
+            let nonce = u64::from_be_bytes([
+                body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
+            ]);
+            let balance = U256::from_big_endian(&body[8..40]);
+            let storage_root = H256::from_slice(&body[40..72]);
+            let code_hash = H256::from_slice(&body[72..104]);
+            Ok(Some((
+                key,
+                Some(AccountState {
+                    nonce,
+                    balance,
+                    storage_root,
+                    code_hash,
+                }),
+            )))
+        }
+        tag => Err(SegReadError::Corrupt(format!(
+            "invalid account record tag {tag}"
+        ))),
+    }
+}
+
+fn read_account_record(
+    reader: &mut BufReader<File>,
+    pos: &mut u64,
+    data_end: u64,
+) -> Result<Option<(H256, Option<AccountState>)>, SyncError> {
+    read_account_record_checked(reader, pos, data_end).map_err(SyncError::from)
+}
+
+fn index_account_run_file(
+    path: &Path,
+    file_id: u64,
+    seq: u64,
+) -> Result<Option<AccountRunMeta>, SyncError> {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) if is_operational_io_error(&e) => {
+            return Err(io_err(format!("open account seg: {e}")));
+        }
+        Err(_) => return Ok(None),
+    };
+    let Some((_ver, expected_count, data_end, size_bytes)) =
+        validate_seg_framing(&mut file, ACCOUNT_SEG_MAGIC)?
+    else {
+        return Ok(None);
+    };
+    if expected_count == 0 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(SEG_HEADER_LEN))
+        .map_err(|e| io_err(format!("seek account data: {e}")))?;
+    let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
+    let mut pos = SEG_HEADER_LEN;
+    let mut count = 0u64;
+    let mut min_key = H256::repeat_byte(0xff);
+    let mut max_key = H256::zero();
+    let mut prev_key: Option<H256> = None;
+    let mut sparse_index = Vec::new();
+
+    while pos < data_end {
+        let rec_offset = pos;
+        let rec = match read_account_record_checked(&mut reader, &mut pos, data_end) {
+            Ok(r) => r,
+            Err(SegReadError::Corrupt(_)) => return Ok(None),
+            Err(SegReadError::Io(e)) => return Err(io_err(format!("read account seg: {e}"))),
+        };
+        let Some((key, _)) = rec else {
+            break;
+        };
+        // P2-2: Reject non-strictly-increasing keys so corrupt checkpoints rebuild cleanly.
+        if prev_key.is_some_and(|prev| key <= prev) {
+            return Ok(None);
+        }
+        prev_key = Some(key);
+        if count == 0 {
+            min_key = key;
+        }
+        max_key = key;
+        if count.is_multiple_of(u64::try_from(ACCOUNT_SPARSE_INDEX_STRIDE).unwrap_or(1)) {
+            sparse_index.push((key, rec_offset));
+        }
+        count = count.saturating_add(1);
+    }
+    if count != expected_count || pos != data_end {
+        return Ok(None);
+    }
+    Ok(Some(AccountRunMeta {
+        file_id,
+        seq,
+        path: path.to_path_buf(),
+        size_bytes,
+        min_key,
+        max_key,
+        sparse_index: sparse_index.into(),
+        pending_sync_file: None,
+    }))
+}
+
+fn seek_offset_for_account(index: &[(H256, u64)], target: H256) -> u64 {
+    let idx = index.partition_point(|(k, _)| *k <= target);
+    let slot = idx.saturating_sub(1);
+    index.get(slot).map_or(SEG_HEADER_LEN, |(_, off)| *off)
+}
+
+#[inline]
+#[allow(clippy::indexing_slicing)] // hot 32-byte minimal BE encoder: first_nz <= 32, len = 32 - first_nz
+fn encode_u256_minimal_be(val: U256, out: &mut [u8; 32]) -> usize {
+    if val.is_zero() {
+        return 0;
+    }
+    let full = val.to_big_endian();
+    let first_nz = full.iter().position(|&b| b != 0).unwrap_or(32);
+    let len = 32usize.saturating_sub(first_nz);
+    out[..len].copy_from_slice(&full[first_nz..]);
+    len
+}
+
+fn write_storage_run_file(
+    dir: &Path,
+    file_id: u64,
+    seq: u64,
+    entries: impl Iterator<Item = (H256, H256, Option<U256>)>,
+) -> Result<StorageRunMeta, SyncError> {
+    let mut wrapped = entries.map(Ok);
+    write_storage_run_file_fallible_opt(dir, file_id, seq, &mut wrapped)?
+        .ok_or_else(|| io_err("attempted to write empty storage run"))
+}
+
+#[inline]
+fn decode_u256_minimal_be_checked(bytes: &[u8]) -> Result<U256, SegReadError> {
+    // P2-8: Reject non-canonical minimal big-endian encodings (empty slice or leading zero byte,
+    // which includes `vlen=1, [0x00]` masquerading as live `Some(U256::zero())` instead of a
+    // `vlen=0` tombstone).
+    if bytes.first().is_none_or(|&b| b == 0) {
+        return Err(SegReadError::Corrupt(
+            "non-canonical leading zero in storage value".into(),
+        ));
+    }
+    if bytes.len() <= 8 {
+        let mut buf = [0u8; 8];
+        if let Some(dst) = buf.get_mut(8usize.saturating_sub(bytes.len())..) {
+            dst.copy_from_slice(bytes);
+        }
+        return Ok(U256::from(u64::from_be_bytes(buf)));
+    }
+    Ok(U256::from_big_endian(bytes))
+}
+
+fn write_storage_run_file_fallible_opt(
+    dir: &Path,
+    file_id: u64,
+    seq: u64,
+    entries: &mut dyn Iterator<Item = Result<(H256, H256, Option<U256>), SyncError>>,
+) -> Result<Option<StorageRunMeta>, SyncError> {
+    let tmp_path = dir.join(format!("run_{file_id:06}.seg.tmp"));
+    let final_path = seg_path(dir, file_id);
+    let file = File::create(&tmp_path).map_err(|e| io_err(format!("create storage seg: {e}")))?;
+    let mut w = BufWriter::with_capacity(WRITE_IO_BUF_CAPACITY, file);
+    write_seg_header_with_version(&mut w, STORAGE_SEG_MAGIC, STORAGE_SEG_VERSION_V3)?;
+
+    let mut offset: u64 = SEG_HEADER_LEN;
+    let mut count: u64 = 0;
+    let mut min_account = H256::repeat_byte(0xff);
+    let mut max_account = H256::zero();
+    let mut prev_account: Option<H256> = None;
+    let mut sparse_index = Vec::new();
+    let mut val_buf = [0u8; 32];
+    let mut full_head = [0u8; 65];
+    let mut compact_head = [0u8; 33];
+
+    for item in entries {
+        let (acct, slot, val_opt) = item?;
+        if count == 0 {
+            min_account = acct;
+        }
+        max_account = acct;
+        let is_sparse_boundary =
+            count.is_multiple_of(u64::try_from(STORAGE_SPARSE_INDEX_STRIDE).unwrap_or(1));
+        if is_sparse_boundary {
+            sparse_index.push((acct, slot, offset));
+        }
+        let vlen = match val_opt {
+            Some(v) => encode_u256_minimal_be(v, &mut val_buf),
+            None => 0,
+        };
+        let vlen_u8 = u8::try_from(vlen).unwrap_or(32);
+        let vlen_u64 = u64::from(vlen_u8);
+        // Compact v3 account-prefix elision: omit the 32-byte `account_hash` for consecutive slots
+        // of the same contract, while ALWAYS emitting full 32-byte `account_hash` at every sparse
+        // index boundary and at the first slot of every contract so random seeks are self-contained.
+        let same_account = !is_sparse_boundary && prev_account == Some(acct);
+        if same_account {
+            compact_head[0] = STORAGE_V3_SAME_ACCOUNT_BIT | vlen_u8;
+            compact_head[1..33].copy_from_slice(&slot.0);
+            w.write_all(&compact_head)
+                .map_err(|e| io_err(format!("write storage compact rec head: {e}")))?;
+            if let Some(val_slice) = val_buf.get(..vlen)
+                && !val_slice.is_empty()
+            {
+                w.write_all(val_slice)
+                    .map_err(|e| io_err(format!("write storage rec val: {e}")))?;
+            }
+            offset = offset.saturating_add(33).saturating_add(vlen_u64);
+        } else {
+            full_head[0] = vlen_u8;
+            full_head[1..33].copy_from_slice(&acct.0);
+            full_head[33..65].copy_from_slice(&slot.0);
+            w.write_all(&full_head)
+                .map_err(|e| io_err(format!("write storage full rec head: {e}")))?;
+            if let Some(val_slice) = val_buf.get(..vlen)
+                && !val_slice.is_empty()
+            {
+                w.write_all(val_slice)
+                    .map_err(|e| io_err(format!("write storage rec val: {e}")))?;
+            }
+            offset = offset.saturating_add(65).saturating_add(vlen_u64);
+            prev_account = Some(acct);
+        }
+        count = count.saturating_add(1);
+    }
+
+    if count == 0 {
+        drop(w);
+        let _ = fs::remove_file(&tmp_path);
+        return Ok(None);
+    }
+
+    write_seg_footer(&mut w, count)?;
+    let file = w
+        .into_inner()
+        .map_err(|e| io_err(format!("flush storage seg: {}", e.error())))?;
+    fs::rename(&tmp_path, &final_path).map_err(|e| io_err(format!("rename storage seg: {e}")))?;
+    let size_bytes = offset.saturating_add(SEG_FOOTER_LEN);
+
+    Ok(Some(StorageRunMeta {
+        file_id,
+        seq,
+        path: final_path,
+        size_bytes,
+        compact_v3: true,
+        min_account,
+        max_account,
+        sparse_index: sparse_index.into(),
+        pending_sync_file: Some(Arc::new(file)),
+    }))
+}
+
+fn map_seg_read_err(ctx: &'static str, e: std::io::Error) -> SegReadError {
+    if is_operational_io_error(&e) {
+        SegReadError::Io(e)
+    } else {
+        SegReadError::Corrupt(format!("{ctx}: {e}"))
+    }
+}
+
+fn read_storage_record_checked(
+    reader: &mut BufReader<File>,
+    pos: &mut u64,
+    data_end: u64,
+    compact_v3: bool,
+    prev_account: &mut Option<H256>,
+) -> Result<Option<(H256, H256, Option<U256>)>, SegReadError> {
+    if *pos >= data_end {
+        return Ok(None);
+    }
+    let remaining = data_end.saturating_sub(*pos);
+
+    // Zero-copy fast path directly from `BufReader`'s internal buffer (~99.5%+ of all records).
+    let buf = reader
+        .fill_buf()
+        .map_err(|e| map_seg_read_err("storage fill_buf", e))?;
+    if compact_v3 {
+        if let Some(&tag) = buf.first() {
+            if (tag & STORAGE_V3_RESERVED_BIT) != 0 {
+                return Err(SegReadError::Corrupt(format!(
+                    "invalid storage v3 tag 0x{tag:02x}"
+                )));
+            }
+            let same_acct = (tag & STORAGE_V3_SAME_ACCOUNT_BIT) != 0;
+            let vlen_u8 = tag & STORAGE_V3_VLEN_MASK;
+            let vlen = usize::from(vlen_u8);
+            if vlen > 32 {
+                return Err(SegReadError::Corrupt(format!(
+                    "invalid storage value length {vlen}"
+                )));
+            }
+            let rec_len = if same_acct {
+                33usize.saturating_add(vlen)
+            } else {
+                65usize.saturating_add(vlen)
+            };
+            let rec_len_u64 = u64::try_from(rec_len).unwrap_or(u64::MAX);
+            if remaining < rec_len_u64 {
+                return Err(SegReadError::Corrupt("truncated storage v3 record".into()));
+            }
+            if let Some(rec_slice) = buf.get(..rec_len) {
+                let (acct, slot, val) = if same_acct {
+                    let Some(prev) = *prev_account else {
+                        return Err(SegReadError::Corrupt(
+                            "storage v3 same-account record without prior account".into(),
+                        ));
+                    };
+                    let slot = H256::from_slice(
+                        rec_slice
+                            .get(1..33)
+                            .ok_or_else(|| SegReadError::Corrupt("short v3 slot".into()))?,
+                    );
+                    let val = if vlen == 0 {
+                        None
+                    } else {
+                        let val_slice = rec_slice
+                            .get(33..rec_len)
+                            .ok_or_else(|| SegReadError::Corrupt("short v3 val".into()))?;
+                        Some(decode_u256_minimal_be_checked(val_slice)?)
+                    };
+                    (prev, slot, val)
+                } else {
+                    let acct = H256::from_slice(
+                        rec_slice
+                            .get(1..33)
+                            .ok_or_else(|| SegReadError::Corrupt("short v3 acct".into()))?,
+                    );
+                    let slot = H256::from_slice(
+                        rec_slice
+                            .get(33..65)
+                            .ok_or_else(|| SegReadError::Corrupt("short v3 slot".into()))?,
+                    );
+                    let val = if vlen == 0 {
+                        None
+                    } else {
+                        let val_slice = rec_slice
+                            .get(65..rec_len)
+                            .ok_or_else(|| SegReadError::Corrupt("short v3 val".into()))?;
+                        Some(decode_u256_minimal_be_checked(val_slice)?)
+                    };
+                    *prev_account = Some(acct);
+                    (acct, slot, val)
+                };
+                reader.consume(rec_len);
+                *pos = pos.saturating_add(rec_len_u64);
+                return Ok(Some((acct, slot, val)));
+            }
+        }
+        // Slow path straddling `BufReader` boundary.
+        let mut tag_b = [0u8; 1];
+        reader
+            .read_exact(&mut tag_b)
+            .map_err(|e| map_seg_read_err("storage v3 tag read", e))?;
+        let tag = tag_b[0];
+        if (tag & STORAGE_V3_RESERVED_BIT) != 0 {
+            return Err(SegReadError::Corrupt(format!(
+                "invalid storage v3 tag 0x{tag:02x}"
+            )));
+        }
+        let same_acct = (tag & STORAGE_V3_SAME_ACCOUNT_BIT) != 0;
+        let vlen_u8 = tag & STORAGE_V3_VLEN_MASK;
+        let vlen = usize::from(vlen_u8);
+        if vlen > 32 {
+            return Err(SegReadError::Corrupt(format!(
+                "invalid storage value length {vlen}"
+            )));
+        }
+        let rec_len = if same_acct {
+            33usize.saturating_add(vlen)
+        } else {
+            65usize.saturating_add(vlen)
+        };
+        let rec_len_u64 = u64::try_from(rec_len).unwrap_or(u64::MAX);
+        if remaining < rec_len_u64 {
+            return Err(SegReadError::Corrupt("truncated storage v3 record".into()));
+        }
+        let body_len = rec_len.saturating_sub(1);
+        let mut rest = [0u8; 96];
+        let body_slice = rest
+            .get_mut(..body_len)
+            .ok_or_else(|| SegReadError::Corrupt("invalid storage v3 body length".into()))?;
+        reader
+            .read_exact(body_slice)
+            .map_err(|e| map_seg_read_err("storage v3 body read", e))?;
+        *pos = pos.saturating_add(rec_len_u64);
+        if same_acct {
+            let Some(prev) = *prev_account else {
+                return Err(SegReadError::Corrupt(
+                    "storage v3 same-account record without prior account".into(),
+                ));
+            };
+            let slot = H256::from_slice(
+                body_slice
+                    .get(..32)
+                    .ok_or_else(|| SegReadError::Corrupt("short v3 body slot".into()))?,
+            );
+            let val = if vlen == 0 {
+                None
+            } else {
+                let val_slice = body_slice
+                    .get(32..body_len)
+                    .ok_or_else(|| SegReadError::Corrupt("short v3 body val".into()))?;
+                Some(decode_u256_minimal_be_checked(val_slice)?)
+            };
+            Ok(Some((prev, slot, val)))
+        } else {
+            let acct = H256::from_slice(
+                body_slice
+                    .get(..32)
+                    .ok_or_else(|| SegReadError::Corrupt("short v3 body acct".into()))?,
+            );
+            let slot = H256::from_slice(
+                body_slice
+                    .get(32..64)
+                    .ok_or_else(|| SegReadError::Corrupt("short v3 body slot".into()))?,
+            );
+            let val = if vlen == 0 {
+                None
+            } else {
+                let val_slice = body_slice
+                    .get(64..body_len)
+                    .ok_or_else(|| SegReadError::Corrupt("short v3 body val".into()))?;
+                Some(decode_u256_minimal_be_checked(val_slice)?)
+            };
+            *prev_account = Some(acct);
+            Ok(Some((acct, slot, val)))
+        }
+    } else {
+        // Legacy v2 reader (`[32B acct][32B slot][1B vlen][vlen B val]`).
+        if remaining < 65 {
+            return Err(SegReadError::Corrupt(
+                "truncated storage record header".into(),
+            ));
+        }
+        if let Some(&vlen_u8) = buf.get(64) {
+            let vlen = usize::from(vlen_u8);
+            if vlen > 32 {
+                return Err(SegReadError::Corrupt(format!(
+                    "invalid storage value length {vlen}"
+                )));
+            }
+            let rec_len = 65usize.saturating_add(vlen);
+            let rec_len_u64 = u64::try_from(rec_len).unwrap_or(u64::MAX);
+            if remaining < rec_len_u64 {
+                return Err(SegReadError::Corrupt(
+                    "truncated storage record value".into(),
+                ));
+            }
+            if let Some(rec_slice) = buf.get(..rec_len) {
+                let acct = H256::from_slice(
+                    rec_slice
+                        .get(..32)
+                        .ok_or_else(|| SegReadError::Corrupt("short v2 acct".into()))?,
+                );
+                let slot = H256::from_slice(
+                    rec_slice
+                        .get(32..64)
+                        .ok_or_else(|| SegReadError::Corrupt("short v2 slot".into()))?,
+                );
+                let val = if vlen == 0 {
+                    None
+                } else {
+                    let val_slice = rec_slice
+                        .get(65..rec_len)
+                        .ok_or_else(|| SegReadError::Corrupt("short v2 val".into()))?;
+                    Some(decode_u256_minimal_be_checked(val_slice)?)
+                };
+                reader.consume(rec_len);
+                *pos = pos.saturating_add(rec_len_u64);
+                *prev_account = Some(acct);
+                return Ok(Some((acct, slot, val)));
+            }
+        }
+        let mut head = [0u8; 65];
+        reader
+            .read_exact(&mut head)
+            .map_err(|e| map_seg_read_err("storage rec head read", e))?;
+        *pos = pos.saturating_add(65);
+        let acct = H256::from_slice(&head[..32]);
+        let slot = H256::from_slice(&head[32..64]);
+        let vlen_u8 = head[64];
+        let vlen = usize::from(vlen_u8);
+        if vlen > 32 {
+            return Err(SegReadError::Corrupt(format!(
+                "invalid storage value length {vlen}"
+            )));
+        }
+        *prev_account = Some(acct);
+        if vlen == 0 {
+            return Ok(Some((acct, slot, None)));
+        }
+        let vlen_u64 = u64::from(vlen_u8);
+        if data_end.saturating_sub(*pos) < vlen_u64 {
+            return Err(SegReadError::Corrupt(
+                "truncated storage record value".into(),
+            ));
+        }
+        let mut vbuf = [0u8; 32];
+        let Some(val_slice) = vbuf.get_mut(..vlen) else {
+            return Err(SegReadError::Corrupt(format!(
+                "invalid storage value length {vlen}"
+            )));
+        };
+        reader
+            .read_exact(val_slice)
+            .map_err(|e| map_seg_read_err("storage rec val read", e))?;
+        *pos = pos.saturating_add(vlen_u64);
+        Ok(Some((
+            acct,
+            slot,
+            Some(decode_u256_minimal_be_checked(val_slice)?),
+        )))
+    }
+}
+
+#[inline]
+fn read_storage_record(
+    reader: &mut BufReader<File>,
+    pos: &mut u64,
+    data_end: u64,
+    compact_v3: bool,
+    prev_account: &mut Option<H256>,
+) -> Result<Option<(H256, H256, Option<U256>)>, SyncError> {
+    read_storage_record_checked(reader, pos, data_end, compact_v3, prev_account)
+        .map_err(SyncError::from)
+}
+
+fn index_storage_run_file(
+    path: &Path,
+    file_id: u64,
+    seq: u64,
+) -> Result<Option<StorageRunMeta>, SyncError> {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) if is_operational_io_error(&e) => {
+            return Err(io_err(format!("open storage seg: {e}")));
+        }
+        Err(_) => return Ok(None),
+    };
+    let Some((ver, expected_count, data_end, size_bytes)) =
+        validate_seg_framing(&mut file, STORAGE_SEG_MAGIC)?
+    else {
+        return Ok(None);
+    };
+    let compact_v3 = ver == STORAGE_SEG_VERSION_V3;
+    if expected_count == 0 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(SEG_HEADER_LEN))
+        .map_err(|e| io_err(format!("seek storage data: {e}")))?;
+    let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
+    let mut pos = SEG_HEADER_LEN;
+    let mut count = 0u64;
+    let mut min_account = H256::repeat_byte(0xff);
+    let mut max_account = H256::zero();
+    let mut prev_key: Option<(H256, H256)> = None;
+    let mut prev_account: Option<H256> = None;
+    let mut sparse_index = Vec::new();
+
+    while pos < data_end {
+        let rec_offset = pos;
+        let is_sparse_boundary =
+            count.is_multiple_of(u64::try_from(STORAGE_SPARSE_INDEX_STRIDE).unwrap_or(1));
+        if is_sparse_boundary {
+            // Enforce that every sparse-index boundary in v3 is a self-contained full-account record.
+            prev_account = None;
+        }
+        let rec = match read_storage_record_checked(
+            &mut reader,
+            &mut pos,
+            data_end,
+            compact_v3,
+            &mut prev_account,
+        ) {
+            Ok(r) => r,
+            Err(SegReadError::Corrupt(_)) => return Ok(None),
+            Err(SegReadError::Io(e)) => return Err(io_err(format!("read storage seg: {e}"))),
+        };
+        let Some((acct, slot, _)) = rec else {
+            break;
+        };
+        // P2-2: Reject non-strictly-increasing `(account, slot)` keys so malformed checkpoints
+        // cannot survive resume and repeatedly fail EthrexDB ingestion.
+        if prev_key.is_some_and(|prev| (acct, slot) <= prev) {
+            return Ok(None);
+        }
+        prev_key = Some((acct, slot));
+        if count == 0 {
+            min_account = acct;
+        }
+        max_account = acct;
+        if is_sparse_boundary {
+            sparse_index.push((acct, slot, rec_offset));
+        }
+        count = count.saturating_add(1);
+    }
+    if count != expected_count || pos != data_end {
+        return Ok(None);
+    }
+    Ok(Some(StorageRunMeta {
+        file_id,
+        seq,
+        path: path.to_path_buf(),
+        size_bytes,
+        compact_v3,
+        min_account,
+        max_account,
+        sparse_index: sparse_index.into(),
+        pending_sync_file: None,
+    }))
+}
+
+fn seek_offset_for_storage(index: &[(H256, H256, u64)], target: (H256, H256)) -> u64 {
+    let idx = index.partition_point(|(a, s, _)| (*a, *s) <= target);
+    let slot = idx.saturating_sub(1);
+    index.get(slot).map_or(SEG_HEADER_LEN, |(_, _, off)| *off)
+}
+
+// -----------------------------------------------------------------------------
+// Account K-Way Merge Iterator
+// -----------------------------------------------------------------------------
+
+enum AccountSource {
+    File {
+        reader: BufReader<File>,
+        pos: u64,
+        data_end: u64,
+    },
+    Overlay {
+        iter: std::vec::IntoIter<(H256, Option<AccountState>)>,
+    },
+}
+
+impl AccountSource {
+    fn next_entry(&mut self) -> Result<Option<(H256, Option<AccountState>)>, SyncError> {
+        match self {
+            Self::File {
+                reader,
+                pos,
+                data_end,
+            } => read_account_record(reader, pos, *data_end),
+            Self::Overlay { iter } => Ok(iter.next()),
+        }
+    }
+}
+
+struct AccountHeapItem {
+    key: H256,
+    seq: u64,
+    source_idx: usize,
+    value: Option<AccountState>,
+}
+
+impl PartialEq for AccountHeapItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.seq == other.seq
+    }
+}
+
+impl Eq for AccountHeapItem {}
+
+impl PartialOrd for AccountHeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for AccountHeapItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .key
+            .cmp(&self.key)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+struct AccountMergeIter {
+    sources: Vec<(u64, AccountSource)>,
+    heap: BinaryHeap<AccountHeapItem>,
+    hi: H256,
+    keep_tombstones: bool,
+    failed: bool,
+}
+
+impl AccountMergeIter {
+    fn from_runs(
+        runs: &[AccountRunMeta],
+        overlay: Option<Vec<(H256, Option<AccountState>)>>,
+        lo: H256,
+        hi: H256,
+        keep_tombstones: bool,
+    ) -> Result<Self, SyncError> {
+        let mut sources = Vec::new();
+        let mut heap = BinaryHeap::new();
+
+        for run in runs {
+            if run.max_key < lo || run.min_key > hi {
+                continue;
+            }
+            let mut file = File::open(&run.path)
+                .map_err(|e| io_err(format!("open account merge run: {e}")))?;
+            let data_end = file
+                .metadata()
+                .map_err(|e| io_err(format!("stat account merge run: {e}")))?
+                .len()
+                .saturating_sub(SEG_FOOTER_LEN);
+            let start_offset = seek_offset_for_account(&run.sparse_index, lo);
+            file.seek(SeekFrom::Start(start_offset))
+                .map_err(|e| io_err(format!("seek account merge run: {e}")))?;
+            let mut src = AccountSource::File {
+                reader: BufReader::with_capacity(IO_BUF_CAPACITY, file),
+                pos: start_offset,
+                data_end,
+            };
+            while let Some((k, v)) = src.next_entry()? {
+                if k < lo {
+                    continue;
+                }
+                if k <= hi {
+                    let source_idx = sources.len();
+                    sources.push((run.seq, src));
+                    heap.push(AccountHeapItem {
+                        key: k,
+                        seq: run.seq,
+                        source_idx,
+                        value: v,
+                    });
+                }
+                break;
+            }
+        }
+
+        if let Some(ov) = overlay
+            && !ov.is_empty()
+        {
+            let mut src = AccountSource::Overlay {
+                iter: ov.into_iter(),
+            };
+            if let Some((k, v)) = src.next_entry()?
+                && k <= hi
+            {
+                let source_idx = sources.len();
+                sources.push((u64::MAX, src));
+                heap.push(AccountHeapItem {
+                    key: k,
+                    seq: u64::MAX,
+                    source_idx,
+                    value: v,
+                });
+            }
+        }
+
+        Ok(Self {
+            sources,
+            heap,
+            hi,
+            keep_tombstones,
+            failed: false,
+        })
+    }
+
+    fn refill(&mut self, source_idx: usize) -> Result<(), SyncError> {
+        let (seq, src) = self
+            .sources
+            .get_mut(source_idx)
+            .ok_or(SyncError::FlatStatePoisoned)?;
+        if let Some((k, v)) = src.next_entry()?
+            && k <= self.hi
+        {
+            self.heap.push(AccountHeapItem {
+                key: k,
+                seq: *seq,
+                source_idx,
+                value: v,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Iterator for AccountMergeIter {
+    type Item = Result<(H256, Option<AccountState>), SyncError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        loop {
+            let winner = self.heap.pop()?;
+            if let Err(e) = self.refill(winner.source_idx) {
+                self.failed = true;
+                return Some(Err(e));
+            }
+            while self.heap.peek().is_some_and(|top| top.key == winner.key) {
+                if let Some(dup) = self.heap.pop()
+                    && let Err(e) = self.refill(dup.source_idx)
+                {
+                    self.failed = true;
+                    return Some(Err(e));
+                }
+            }
+            if winner.value.is_some() || self.keep_tombstones {
+                return Some(Ok((winner.key, winner.value)));
+            }
+        }
+    }
+}
+
+pub struct LiveAccountIter {
+    inner: AccountMergeIter,
+}
+
+impl Iterator for LiveAccountIter {
+    type Item = Result<(H256, AccountState), SyncError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            match self.inner.next()? {
+                Ok((k, Some(v))) => return Some(Ok((k, v))),
+                Ok((_, None)) => continue,
+                Err(e) => return Some(Err(e)),
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Storage K-Way Merge Iterator
+// -----------------------------------------------------------------------------
+
+enum StorageSource {
+    File {
+        reader: BufReader<File>,
+        pos: u64,
+        data_end: u64,
+        compact_v3: bool,
+        prev_account: Option<H256>,
+    },
+    Overlay {
+        iter: std::vec::IntoIter<(H256, H256, Option<U256>)>,
+    },
+}
+
+impl StorageSource {
+    fn next_entry(&mut self) -> Result<Option<(H256, H256, Option<U256>)>, SyncError> {
+        match self {
+            Self::File {
+                reader,
+                pos,
+                data_end,
+                compact_v3,
+                prev_account,
+            } => read_storage_record(reader, pos, *data_end, *compact_v3, prev_account),
+            Self::Overlay { iter } => Ok(iter.next()),
+        }
+    }
+}
+
+struct StorageHeapItem {
+    key: (H256, H256),
+    seq: u64,
+    source_idx: usize,
+    value: Option<U256>,
+}
+
+impl PartialEq for StorageHeapItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.seq == other.seq
+    }
+}
+
+impl Eq for StorageHeapItem {}
+
+impl PartialOrd for StorageHeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for StorageHeapItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .key
+            .cmp(&self.key)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+struct StorageMergeIter {
+    sources: Vec<(u64, StorageSource)>,
+    heap: BinaryHeap<StorageHeapItem>,
+    hi: (H256, H256),
+    keep_tombstones: bool,
+    failed: bool,
+}
+
+impl StorageMergeIter {
+    fn from_runs(
+        runs: &[StorageRunMeta],
+        overlay: Option<Vec<(H256, H256, Option<U256>)>>,
+        lo: (H256, H256),
+        hi: (H256, H256),
+        keep_tombstones: bool,
+    ) -> Result<Self, SyncError> {
+        let mut sources = Vec::new();
+        let mut heap = BinaryHeap::new();
+
+        for run in runs {
+            if run.max_account < lo.0 || run.min_account > hi.0 {
+                continue;
+            }
+            let mut file = File::open(&run.path)
+                .map_err(|e| io_err(format!("open storage merge run: {e}")))?;
+            let data_end = file
+                .metadata()
+                .map_err(|e| io_err(format!("stat storage merge run: {e}")))?
+                .len()
+                .saturating_sub(SEG_FOOTER_LEN);
+            let start_offset = seek_offset_for_storage(&run.sparse_index, lo);
+            file.seek(SeekFrom::Start(start_offset))
+                .map_err(|e| io_err(format!("seek storage merge run: {e}")))?;
+            let mut src = StorageSource::File {
+                reader: BufReader::with_capacity(IO_BUF_CAPACITY, file),
+                pos: start_offset,
+                data_end,
+                compact_v3: run.compact_v3,
+                prev_account: None,
+            };
+            while let Some((a, s, v)) = src.next_entry()? {
+                if (a, s) < lo {
+                    continue;
+                }
+                if (a, s) <= hi {
+                    let source_idx = sources.len();
+                    sources.push((run.seq, src));
+                    heap.push(StorageHeapItem {
+                        key: (a, s),
+                        seq: run.seq,
+                        source_idx,
+                        value: v,
+                    });
+                }
+                break;
+            }
+        }
+
+        if let Some(ov) = overlay
+            && !ov.is_empty()
+        {
+            let mut src = StorageSource::Overlay {
+                iter: ov.into_iter(),
+            };
+            if let Some((a, s, v)) = src.next_entry()?
+                && (a, s) <= hi
+            {
+                let source_idx = sources.len();
+                sources.push((u64::MAX, src));
+                heap.push(StorageHeapItem {
+                    key: (a, s),
+                    seq: u64::MAX,
+                    source_idx,
+                    value: v,
+                });
+            }
+        }
+
+        Ok(Self {
+            sources,
+            heap,
+            hi,
+            keep_tombstones,
+            failed: false,
+        })
+    }
+
+    fn refill(&mut self, source_idx: usize) -> Result<(), SyncError> {
+        let (seq, src) = self
+            .sources
+            .get_mut(source_idx)
+            .ok_or(SyncError::FlatStatePoisoned)?;
+        if let Some((a, s, v)) = src.next_entry()?
+            && (a, s) <= self.hi
+        {
+            self.heap.push(StorageHeapItem {
+                key: (a, s),
+                seq: *seq,
+                source_idx,
+                value: v,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Iterator for StorageMergeIter {
+    type Item = Result<(H256, H256, Option<U256>), SyncError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        loop {
+            let winner = self.heap.pop()?;
+            if let Err(e) = self.refill(winner.source_idx) {
+                self.failed = true;
+                return Some(Err(e));
+            }
+            while self.heap.peek().is_some_and(|top| top.key == winner.key) {
+                if let Some(dup) = self.heap.pop()
+                    && let Err(e) = self.refill(dup.source_idx)
+                {
+                    self.failed = true;
+                    return Some(Err(e));
+                }
+            }
+            if winner.value.is_some() || self.keep_tombstones {
+                return Some(Ok((winner.key.0, winner.key.1, winner.value)));
+            }
+        }
+    }
+}
+
+enum StorageStep {
+    Item(H256, U256),
+    Stale,
+    PrepBudgetExceeded,
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            total = total.saturating_add(dir_size_bytes(&p));
+        } else if let Ok(meta) = entry.metadata() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+/// Partition an account batch across all 16 shards in one pass.
+#[cfg(test)]
+pub fn partition_accounts_by_shard(
+    accounts: impl IntoIterator<Item = (H256, AccountState)>,
+) -> [Vec<(H256, AccountState)>; SHARD_COUNT] {
+    let mut buckets: [Vec<(H256, AccountState)>; SHARD_COUNT] = Default::default();
+    for (hash, state) in accounts {
+        buckets[shard_for_account(hash)].push((hash, state));
+    }
+    buckets
+}
+
+#[inline]
+pub fn log_staging_summary(staging: &SnapFlatStaging) {
+    let bytes = staging.disk_usage_bytes();
+    debug!(
+        staging_dir = %staging.root_dir().display(),
+        staging_mib = bytes / (1024 * 1024),
+        "EthrexDB flat staging disk usage"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethrex_common::utils::keccak;
+    use ethrex_trie::Trie;
+
+    fn make_account(nonce: u64, balance: u64) -> AccountState {
+        AccountState {
+            nonce,
+            balance: U256::from(balance),
+            storage_root: *EMPTY_TRIE_HASH,
+            code_hash: *EMPTY_KECCAK_HASH,
+        }
+    }
+
+    #[test]
+    fn nibble_prefix_range_covers_exact_bounds() {
+        assert_eq!(
+            nibble_prefix_range(&Nibbles::default()),
+            (H256::zero(), H256::repeat_byte(0xff))
+        );
+        let (lo, hi) = nibble_prefix_range(&Nibbles::from_hex(vec![0xa, 0x3, 0x5]));
+        assert_eq!(lo.0[0], 0xa3);
+        assert_eq!(lo.0[1], 0x50);
+        assert_eq!(lo.0[2..], [0x00; 30]);
+        assert_eq!(hi.0[0], 0xa3);
+        assert_eq!(hi.0[1], 0x5f);
+        assert_eq!(hi.0[2..], [0xff; 30]);
+    }
+
+    #[test]
+    fn tiered_compaction_leaves_large_runs_untouched() {
+        // 1 huge 512 MiB run followed by 8 small 4 MiB runs -> must compact ONLY [1..=8]!
+        let sizes = vec![
+            512 * 1024 * 1024,
+            4 * 1024 * 1024,
+            4 * 1024 * 1024,
+            4 * 1024 * 1024,
+            4 * 1024 * 1024,
+            4 * 1024 * 1024,
+            4 * 1024 * 1024,
+            4 * 1024 * 1024,
+            4 * 1024 * 1024,
+        ];
+        assert_eq!(pick_tiered_compaction_window(&sizes), (1, 8));
+    }
+
+    #[test]
+    fn account_hash_index_matches_trie_across_edge_cases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Case 0: empty trie
+        let staging = SnapFlatStaging::open_fresh(dir.path().join("empty")).expect("open");
+        let (root, _idx) = staging
+            .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+            .expect("hash");
+        assert_eq!(root, *EMPTY_TRIE_HASH);
+
+        // Case 1: single account
+        let staging = SnapFlatStaging::open_fresh(dir.path().join("single")).expect("open");
+        let k1 = keccak(b"only-account");
+        let a1 = make_account(1, 100);
+        staging
+            .write_account_batch(shard_for_account(k1), vec![(k1, a1)])
+            .expect("write");
+        let mut ref_trie = Trie::empty_in_memory();
+        ref_trie
+            .insert(k1.0.to_vec(), a1.encode_to_vec())
+            .expect("insert");
+        let expected = ref_trie.hash_no_commit(&NativeCrypto);
+        let (root, idx) = staging
+            .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+            .expect("hash");
+        assert_eq!(root, expected);
+        assert!(
+            idx.matches_subtree(&staging, &Nibbles::default(), expected)
+                .expect("match root")
+        );
+
+        // Case 2: two accounts in the SAME shard sharing a 4-nibble prefix
+        let staging = SnapFlatStaging::open_fresh(dir.path().join("same_shard")).expect("open");
+        let mut k2a = H256::zero();
+        k2a.0[0] = 0x5a;
+        k2a.0[1] = 0xbc;
+        k2a.0[2] = 0x10;
+        let mut k2b = H256::zero();
+        k2b.0[0] = 0x5a;
+        k2b.0[1] = 0xbc;
+        k2b.0[2] = 0x20;
+        let a2a = make_account(2, 200);
+        let a2b = make_account(3, 300);
+        staging
+            .write_account_batch(shard_for_account(k2a), vec![(k2b, a2b), (k2a, a2a)])
+            .expect("write");
+        let mut ref_trie = Trie::empty_in_memory();
+        ref_trie
+            .insert(k2a.0.to_vec(), a2a.encode_to_vec())
+            .expect("insert");
+        ref_trie
+            .insert(k2b.0.to_vec(), a2b.encode_to_vec())
+            .expect("insert");
+        let expected = ref_trie.hash_no_commit(&NativeCrypto);
+        let (root, idx) = staging
+            .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+            .expect("hash");
+        assert_eq!(root, expected);
+        assert!(
+            idx.matches_subtree(&staging, &Nibbles::default(), expected)
+                .expect("match root")
+        );
+
+        // Case 3: 500 accounts across all 16 shards + mutations + range deletion
+        let staging = SnapFlatStaging::open_fresh(dir.path().join("many")).expect("open");
+        let mut ref_map: BTreeMap<H256, AccountState> = BTreeMap::new();
+        let mut batch = Vec::new();
+        for i in 0u64..500 {
+            let k = keccak(i.to_be_bytes());
+            let a = make_account(i, i * 10 + 1);
+            ref_map.insert(k, a);
+            batch.push((k, a));
+        }
+        for (shard, entries) in partition_accounts_by_shard(batch).into_iter().enumerate() {
+            staging.write_account_batch(shard, entries).expect("write");
+        }
+        for i in 0u64..10 {
+            let k = keccak(i.to_be_bytes());
+            let updated = make_account(i + 99, i * 777);
+            ref_map.insert(k, updated);
+            staging.upsert_account(k, updated).expect("upsert");
+        }
+        let (lo, hi) = nibble_prefix_range(&Nibbles::from_hex(vec![0x3]));
+        let deleted = staging
+            .delete_account_range(lo, hi, None, |d| {
+                ref_map.remove(&d);
+                Ok(())
+            })
+            .expect("del");
+        assert!(deleted > 0);
+
+        let mut ref_trie = Trie::empty_in_memory();
+        for (k, a) in &ref_map {
+            ref_trie
+                .insert(k.0.to_vec(), a.encode_to_vec())
+                .expect("insert");
+        }
+        let expected = ref_trie.hash_no_commit(&NativeCrypto);
+        let (root, idx) = staging
+            .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+            .expect("hash");
+        assert_eq!(root, expected);
+        assert!(
+            idx.matches_subtree(&staging, &Nibbles::default(), expected)
+                .expect("root match")
+        );
+    }
+
+    #[test]
+    fn storage_staging_preserves_order_overwrites_tombstones_and_resumes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staging_path = dir.path().join("stage");
+        let genesis = H256::repeat_byte(0x11);
+        let acct = keccak(b"contract-1");
+        let shard = shard_for_account(acct);
+
+        {
+            let (staging, resumed) =
+                SnapFlatStaging::open_or_resume(staging_path.clone(), genesis).expect("open");
+            assert!(resumed.is_none());
+
+            let s1 = keccak(1u64.to_be_bytes());
+            let s2 = keccak(2u64.to_be_bytes());
+            let s3 = keccak(3u64.to_be_bytes());
+            staging
+                .write_storage_batch(
+                    shard,
+                    vec![
+                        (acct, s2, U256::from(20)),
+                        (acct, s1, U256::from(10)),
+                        (acct, s1, U256::from(11)),
+                        (acct, s3, U256::from(30)),
+                    ],
+                )
+                .expect("write 1");
+
+            staging.upsert_slot(acct, s2, U256::from(22)).expect("upd");
+            staging.upsert_slot(acct, s3, U256::zero()).expect("del");
+
+            // Stray unreferenced .seg AND .tmp files simulating crashed write / failed unlink (P1-3).
+            fs::write(
+                storage_shard_dir(&staging_path, shard).join("run_999999.seg.tmp"),
+                b"partial garbage",
+            )
+            .expect("write tmp");
+            // Even a valid-looking unreferenced old segment with a resurrection of s3 must be ignored!
+            let _ = write_storage_run_file(
+                &storage_shard_dir(&staging_path, shard),
+                888_888,
+                999_999,
+                std::iter::once((acct, s3, Some(U256::from(999)))),
+            )
+            .expect("write orphan seg");
+
+            let mut verified = HashMap::new();
+            verified.insert(acct, H256::repeat_byte(0x44));
+            staging
+                .commit_manifest(
+                    genesis,
+                    true,
+                    42,
+                    H256::repeat_byte(0x22),
+                    H256::repeat_byte(0x33),
+                    &verified,
+                )
+                .expect("commit manifest");
+        }
+
+        // Reopen and verify unreferenced orphan segment was ignored/GC'd (P1-3) + resume works!
+        let (staging, resumed) =
+            SnapFlatStaging::open_or_resume(staging_path.clone(), genesis).expect("resume");
+        let progress = resumed.expect("progress restored");
+        assert!(progress.accounts_complete);
+        assert_eq!(progress.verified_storage_roots.len(), 1);
+        assert!(
+            !storage_shard_dir(&staging_path, shard)
+                .join("run_888888.seg")
+                .exists(),
+            "orphan segment must be cleaned up on manifest resume"
+        );
+
+        let slots = staging
+            .scan_slots_range(acct, H256::zero(), H256::repeat_byte(0xff))
+            .expect("scan");
+        let mut expected = vec![
+            (keccak(1u64.to_be_bytes()), U256::from(11)),
+            (keccak(2u64.to_be_bytes()), U256::from(22)),
+        ];
+        expected.sort_by_key(|(k, _)| *k);
+        assert_eq!(slots, expected);
+
+        let mut ref_trie = Trie::empty_in_memory();
+        for (k, v) in &expected {
+            ref_trie
+                .insert(k.0.to_vec(), v.encode_to_vec())
+                .expect("insert");
+        }
+        let expected_root = ref_trie.hash_no_commit(&NativeCrypto);
+        let (computed_root, _) = staging
+            .build_storage_hash_index(acct, STORAGE_HASH_CACHE_DEPTH)
+            .expect("storage hash");
+        assert_eq!(computed_root, expected_root);
+
+        // Two consecutive calls + ascending absent-account call (P1-11 monotonic zero-seek).
+        let opener = StagingSlotOpener::new(&staging);
+        let pass1: Vec<_> = opener
+            .open_slots(acct)
+            .expect("open 1")
+            .collect::<Result<_, _>>()
+            .expect("collect 1");
+        let pass2: Vec<_> = opener
+            .open_slots(acct)
+            .expect("open 2")
+            .collect::<Result<_, _>>()
+            .expect("collect 2");
+        assert_eq!(pass1, expected);
+        assert_eq!(pass2, expected);
+
+        // Missing committed segment invalidates resume cleanly (P1-1)!
+        drop(opener);
+        drop(staging);
+        fs::remove_file(storage_shard_dir(&staging_path, shard).join("run_000000.seg"))
+            .expect("remove committed seg");
+        let (_fresh, resumed_after_loss) =
+            SnapFlatStaging::open_or_resume(staging_path, genesis).expect("recover");
+        assert!(
+            resumed_after_loss.is_none(),
+            "missing committed segment must invalidate manifest instead of restoring stale verified roots"
+        );
+    }
+
+    /// P1-1 + P1-3 regression test:
+    /// 1. Commit manifest M0, trigger compaction of M0's segments, and simulate a crash BEFORE
+    ///    manifest M1 is written -> reopening M0 MUST succeed with 100% of M0's committed slots!
+    /// 2. Corrupt an internal record byte (`vlen = 255`) inside a committed segment while keeping
+    ///    valid header/footer framing -> reopening MUST recover cleanly (`None`) instead of crashing!
+    #[test]
+    fn compaction_retains_committed_generation_until_manifest_and_corrupt_record_recovers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staging_path = dir.path().join("stage");
+        let genesis = H256::repeat_byte(0x77);
+        let acct = H256::repeat_byte(0x2a);
+        let shard = shard_for_account(acct);
+
+        // 1. Write 4 runs and commit manifest M0.
+        {
+            let staging = SnapFlatStaging::open_fresh(staging_path.clone()).expect("fresh");
+            for i in 0u64..4 {
+                staging
+                    .write_storage_batch(
+                        shard,
+                        vec![(acct, keccak(i.to_be_bytes()), U256::from(i + 1))],
+                    )
+                    .expect("write m0");
+            }
+            let mut verified = HashMap::new();
+            verified.insert(acct, H256::repeat_byte(0x99));
+            staging
+                .commit_manifest(
+                    genesis,
+                    true,
+                    10,
+                    H256::repeat_byte(0x10),
+                    H256::repeat_byte(0x20),
+                    &verified,
+                )
+                .expect("commit M0");
+
+            // 2. Write enough additional runs past MAX_RUNS_PER_SHARD so compaction ACTUALLY
+            //    compacts M0's committed segments WITHOUT committing M1 (P2-1).
+            for i in 4u64..(MAX_RUNS_PER_SHARD as u64 + 7) {
+                staging
+                    .write_storage_batch(
+                        shard,
+                        vec![(acct, keccak(i.to_be_bytes()), U256::from(i + 1))],
+                    )
+                    .expect("write post-m0");
+            }
+            let retired_count = staging.retired_committed_files.lock().expect("lock").len();
+            assert!(
+                retired_count > 0,
+                "compaction MUST have compacted M0 committed files and retained them in retired_committed_files"
+            );
+            assert!(
+                staging.storage_shards[shard].read().expect("r").runs.len() <= MAX_RUNS_PER_SHARD,
+                "shard must have compacted down to <= MAX_RUNS_PER_SHARD"
+            );
+        }
+
+        // Reopen: M0 MUST still open cleanly with all 4 M0 slots intact!
+        let (resumed_staging, resumed_prog) =
+            SnapFlatStaging::open_or_resume(staging_path.clone(), genesis).expect("resume M0");
+        assert!(
+            resumed_prog.is_some(),
+            "crash between compaction and M1 commit MUST preserve committed M0 generation (P1-1)"
+        );
+        let slots = resumed_staging
+            .scan_slots_range(acct, H256::zero(), H256::repeat_byte(0xff))
+            .expect("scan M0");
+        assert_eq!(slots.len(), 4);
+        drop(resumed_staging);
+
+        // 3. Corrupt the v3 tag/value-length byte inside a committed storage segment (valid
+        //    header/footer, invalid internal record tag = 0xff) -> open_or_resume must recover
+        //    cleanly (P1-3).
+        let seg0 = storage_shard_dir(&staging_path, shard).join("run_000000.seg");
+        let mut raw = fs::read(&seg0).expect("read seg0");
+        raw[SEG_HEADER_LEN as usize] = 0xff;
+        fs::write(&seg0, raw).expect("write corrupt seg0");
+
+        let (_fresh, after_corrupt) = SnapFlatStaging::open_or_resume(staging_path, genesis)
+            .expect("recover from corrupt rec");
+        assert!(
+            after_corrupt.is_none(),
+            "structurally corrupt internal record must invalidate checkpoint cleanly instead of fatal startup error (P1-3)"
+        );
+    }
+
+    /// Regression test: incremental `FlatAccountHashIndex::refresh_dirty` and
+    /// `FlatStorageHashIndex::refresh_dirty` recompute ONLY dirty leaf buckets (zero full-shard
+    /// rescan) and match full `build_*_hash_index` + reference `Trie` bit-for-bit across
+    /// upserts, deletions, single-key collapses, and shared-prefix extensions.
+    #[test]
+    fn incremental_hash_index_refresh_matches_full_recompute_bit_for_bit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staging = SnapFlatStaging::open_fresh(dir.path().join("inc_stage")).expect("open");
+
+        // Populate 2,000 accounts across all 16 shards (plus a deliberate shared-prefix pair).
+        let mut ref_accounts: BTreeMap<H256, AccountState> = BTreeMap::new();
+        let mut batch = Vec::new();
+        for i in 0u64..2_000 {
+            let k = keccak(i.to_be_bytes());
+            let a = make_account(i, i * 13 + 7);
+            ref_accounts.insert(k, a);
+            batch.push((k, a));
+        }
+        let mut ext_a = H256::zero();
+        ext_a.0[0] = 0xf0;
+        ext_a.0[1] = 0x12;
+        ext_a.0[2] = 0x34;
+        ext_a.0[3] = 0x51;
+        let mut ext_b = ext_a;
+        ext_b.0[3] = 0x52;
+        ref_accounts.insert(ext_a, make_account(10, 1000));
+        ref_accounts.insert(ext_b, make_account(20, 2000));
+        batch.push((ext_a, make_account(10, 1000)));
+        batch.push((ext_b, make_account(20, 2000)));
+
+        for (shard, entries) in partition_accounts_by_shard(batch).into_iter().enumerate() {
+            staging.write_account_batch(shard, entries).expect("write");
+        }
+
+        let (initial_root, mut acct_idx) = staging
+            .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+            .expect("build initial");
+        assert_eq!(acct_idx.root_hash(), Some(initial_root));
+
+        // Mutate just 3 accounts and delete 1 (collapsing ext_a/ext_b to a single leaf!).
+        let mut touched_keys = Vec::new();
+        for i in 0u64..3 {
+            let k = keccak(i.to_be_bytes());
+            let upd = make_account(i + 500, i * 999 + 1);
+            staging.upsert_account(k, upd).expect("upsert");
+            acct_idx.invalidate_key(k);
+            ref_accounts.insert(k, upd);
+            touched_keys.push(k);
+        }
+        let (del_lo, del_hi) = (ext_b, ext_b);
+        staging
+            .delete_account_range(del_lo, del_hi, None, |del| {
+                acct_idx.invalidate_key(del);
+                ref_accounts.remove(&del);
+                Ok(())
+            })
+            .expect("delete ext_b");
+        touched_keys.push(ext_b);
+
+        let expected_dirty_buckets: HashSet<usize> = touched_keys
+            .iter()
+            .map(|k| key_prefix_index(*k, acct_idx.max_depth()))
+            .collect();
+        let refreshed = acct_idx.refresh_dirty(&staging).expect("refresh dirty");
+        assert_eq!(
+            refreshed,
+            expected_dirty_buckets.len(),
+            "must recompute ONLY dirty depth-N buckets, never rescan all shards"
+        );
+        assert!(!acct_idx.has_dirty());
+
+        let (full_root, full_idx) = staging
+            .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+            .expect("full rebuild");
+        let mut ref_trie = Trie::empty_in_memory();
+        for (k, a) in &ref_accounts {
+            ref_trie
+                .insert(k.0.to_vec(), a.encode_to_vec())
+                .expect("insert");
+        }
+        let expected_root = ref_trie.hash_no_commit(&NativeCrypto);
+        assert_eq!(acct_idx.root_hash(), Some(expected_root));
+        assert_eq!(full_root, expected_root);
+        // Verify bit-for-bit equality at every cached depth (0..=max_depth)!
+        assert_eq!(acct_idx.hashes, full_idx.hashes);
+        assert_eq!(acct_idx.kinds, full_idx.kinds);
+
+        // Now verify `FlatStorageHashIndex::refresh_dirty` bit-for-bit as well!
+        let contract = keccak(b"incremental-storage-contract");
+        let shard = shard_for_account(contract);
+        let mut ref_slots: BTreeMap<H256, U256> = BTreeMap::new();
+        let mut slot_batch = Vec::new();
+        for i in 0u64..400 {
+            let s = keccak(i.to_be_bytes());
+            let v = U256::from(i + 1);
+            ref_slots.insert(s, v);
+            slot_batch.push((contract, s, v));
+        }
+        staging
+            .write_storage_batch(shard, slot_batch)
+            .expect("write slots");
+
+        let (s_init_root, mut stor_idx) = staging
+            .build_storage_hash_index(contract, STORAGE_HASH_CACHE_DEPTH)
+            .expect("build storage idx");
+        assert_eq!(stor_idx.root_hash(), Some(s_init_root));
+
+        let s_upd = keccak(7u64.to_be_bytes());
+        let s_del = keccak(8u64.to_be_bytes());
+        staging
+            .upsert_slot(contract, s_upd, U256::from(424242))
+            .expect("upd slot");
+        staging
+            .upsert_slot(contract, s_del, U256::zero())
+            .expect("del slot");
+        ref_slots.insert(s_upd, U256::from(424242));
+        ref_slots.remove(&s_del);
+        stor_idx.invalidate_key(s_upd);
+        stor_idx.invalidate_key(s_del);
+
+        let mut stor_cache = StorageShardReaderCache::new();
+        let stor_refreshed = stor_idx
+            .refresh_dirty(&staging, &mut stor_cache, contract)
+            .expect("refresh storage dirty");
+        assert!(stor_refreshed <= 2);
+
+        let (s_full_root, _) = staging
+            .build_storage_hash_index(contract, STORAGE_HASH_CACHE_DEPTH)
+            .expect("full storage rebuild");
+        let mut ref_strie = Trie::empty_in_memory();
+        for (s, v) in &ref_slots {
+            ref_strie
+                .insert(s.0.to_vec(), v.encode_to_vec())
+                .expect("insert slot");
+        }
+        let expected_sroot = ref_strie.hash_no_commit(&NativeCrypto);
+        assert_eq!(stor_idx.root_hash(), Some(expected_sroot));
+        assert_eq!(s_full_root, expected_sroot);
+    }
+
+    /// Regression test: tiny healing overlay flushes must NOT trigger multi-GiB compaction stalls
+    /// when a shard already holds large runs, and `pick_tiered_compaction_window` caps fan-in.
+    #[test]
+    fn healing_overlay_flushes_defer_heavy_compaction_of_large_runs() {
+        // 48 large runs (512 MiB each) + 2 tiny healing runs (64 KiB each):
+        // small-healing window must return None (deferring heavy rewrite!).
+        let mut sizes = vec![512 * 1024 * 1024u64; MAX_RUNS_PER_SHARD];
+        sizes.push(64 * 1024);
+        sizes.push(64 * 1024);
+        assert!(
+            pick_small_healing_compaction_window(&sizes).is_none(),
+            "tiny healing runs (< TIER_COMPACT_MIN_RUNS) must NOT force compaction of 512 MiB runs"
+        );
+
+        // Once 4 tiny healing runs accumulate, ONLY those tiny runs are selected!
+        sizes.push(64 * 1024);
+        sizes.push(64 * 1024);
+        assert_eq!(
+            pick_small_healing_compaction_window(&sizes),
+            Some((MAX_RUNS_PER_SHARD, MAX_RUNS_PER_SHARD + 3))
+        );
+
+        // Tiered compaction fan-in is strictly capped at MAX_COMPACT_FAN_IN even with 20 small runs.
+        let many_small = vec![4 * 1024 * 1024u64; 20];
+        let (s, e) = pick_tiered_compaction_window(&many_small);
+        assert_eq!(e - s + 1, MAX_COMPACT_FAN_IN);
+
+        // End-to-end check on SnapFlatStaging: synthetic large-size_bytes runs in shard 0 are
+        // untouched when flushing tiny healing overlays up to MAX_HEALING_RUNS_PER_SHARD.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staging = SnapFlatStaging::open_fresh(dir.path().join("defer_heal")).expect("open");
+        let shard = 0usize;
+        for i in 0..MAX_RUNS_PER_SHARD {
+            let mut k = H256::zero();
+            k.0[31] = i as u8;
+            staging
+                .write_account_batch(shard, vec![(k, make_account(i as u64, 1))])
+                .expect("seed run");
+        }
+        // Mark seeded runs as large (512 MiB) so healing flush treats them as multi-hundred-MiB runs.
+        let seeded_ids: HashSet<u64> = {
+            let mut guard = staging.account_shards[shard].write().expect("w");
+            for r in &mut guard.runs {
+                r.size_bytes = 512 * 1024 * 1024;
+            }
+            guard.runs.iter().map(|r| r.file_id).collect()
+        };
+
+        // Flush 3 tiny healing overlays (runs = MAX_RUNS_PER_SHARD + 3 <= MAX_HEALING_RUNS_PER_SHARD):
+        // NONE of the 48 large runs may be rewritten!
+        for j in 0..3u8 {
+            let mut k = H256::zero();
+            k.0[30] = 1;
+            k.0[31] = j;
+            staging
+                .upsert_account(k, make_account(100 + j as u64, 2))
+                .expect("upsert");
+            staging.flush_account_overlay(shard).expect("flush heal");
+        }
+        let current_ids: HashSet<u64> = staging.account_shards[shard]
+            .read()
+            .expect("r")
+            .runs
+            .iter()
+            .map(|r| r.file_id)
+            .collect();
+        assert!(
+            seeded_ids.is_subset(&current_ids),
+            "healing overlay flush must NEVER compact large base runs"
+        );
+    }
+
+    /// Regression test: offloading flat hash index build & incremental refresh to `spawn_blocking`
+    /// keeps async Tokio tasks responsive (`< 50 ms` scheduling latency) even on a 2-worker runtime.
+    #[test]
+    fn tokio_async_tasks_stay_responsive_during_flat_index_rebuild() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build 2-worker runtime");
+
+        rt.block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let staging = std::sync::Arc::new(
+                SnapFlatStaging::open_fresh(dir.path().join("rt_stage")).expect("open"),
+            );
+            let mut batch = Vec::with_capacity(8_000);
+            for i in 0u64..8_000 {
+                batch.push((keccak(i.to_be_bytes()), make_account(i, i * 3 + 1)));
+            }
+            for (shard, entries) in partition_accounts_by_shard(batch).into_iter().enumerate() {
+                staging.write_account_batch(shard, entries).expect("write");
+            }
+
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let done_hb = done.clone();
+            let heartbeat = tokio::spawn(async move {
+                let mut max_jitter = std::time::Duration::ZERO;
+                let mut ticks = 0u32;
+                while !done_hb.load(std::sync::atomic::Ordering::Acquire) {
+                    let t0 = Instant::now();
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    let elapsed = t0.elapsed();
+                    let jitter = elapsed.saturating_sub(std::time::Duration::from_millis(5));
+                    if jitter > max_jitter {
+                        max_jitter = jitter;
+                    }
+                    ticks += 1;
+                }
+                (ticks, max_jitter)
+            });
+
+            let st = staging.clone();
+            let (_, mut idx) = tokio::task::spawn_blocking(move || {
+                st.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+            })
+            .await
+            .expect("join")
+            .expect("build");
+
+            for i in 0u64..32 {
+                let k = keccak(i.to_be_bytes());
+                staging
+                    .upsert_account(k, make_account(i + 999, i * 5))
+                    .expect("upsert");
+                idx.invalidate_key(k);
+            }
+            let st2 = staging.clone();
+            let _refreshed = tokio::task::spawn_blocking(move || idx.refresh_dirty(&st2))
+                .await
+                .expect("join refresh")
+                .expect("refresh");
+
+            done.store(true, std::sync::atomic::Ordering::Release);
+            let (ticks, max_jitter) = heartbeat.await.expect("heartbeat join");
+            assert!(ticks > 0, "heartbeat task must have run during rebuild");
+            assert!(
+                max_jitter < std::time::Duration::from_millis(50),
+                "Tokio worker scheduling jitter ({max_jitter:?}) exceeded 50 ms during flat index rebuild"
+            );
+        });
+    }
+
+    #[test]
+    fn compact_v3_storage_segment_size_savings_resume_and_random_seeks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("stage_v3");
+        let genesis = keccak(b"v3-genesis");
+        let staging = SnapFlatStaging::open_fresh(root.clone()).expect("open fresh");
+
+        // Create 4 contracts in shard 0 with 1,500 slots each (> STORAGE_SPARSE_INDEX_STRIDE = 1024
+        // so sparse-index boundary full-account records are exercised on seek and resume!).
+        let mut contracts: Vec<(H256, Vec<(H256, U256)>)> = Vec::new();
+        let mut batch = Vec::new();
+        for c in 0u8..4 {
+            let mut acct = [0u8; 32];
+            acct[0] = 0x05; // shard 0
+            acct[1] = c + 1;
+            let acct_h = H256(acct);
+            let mut slots = Vec::with_capacity(1_500);
+            for s in 0u64..1_500 {
+                let slot_h = keccak((u64::from(c) * 100_000 + s).to_be_bytes());
+                let val = if s % 5 == 0 {
+                    // >8 bytes U256 exercises full big-endian path
+                    U256::from_big_endian(&keccak((s + 7).to_be_bytes()).0)
+                } else {
+                    // <=8 bytes U256 exercises fast 64-bit decode path
+                    U256::from(s + 1)
+                };
+                slots.push((slot_h, val));
+                batch.push((acct_h, slot_h, val));
+            }
+            slots.sort_by_key(|(k, _)| *k);
+            contracts.push((acct_h, slots));
+        }
+
+        staging.write_storage_batch(0, batch).expect("write v3");
+        staging
+            .commit_manifest(
+                genesis,
+                true,
+                1,
+                H256::zero(),
+                H256::zero(),
+                &HashMap::new(),
+            )
+            .expect("commit manifest");
+
+        // Verify v3 segment is significantly smaller than uncompressed v2 (~65B+val/slot).
+        let disk_bytes = staging.disk_usage_bytes();
+        // 6,000 slots in v2 would be >= 6000 * (65 + 4) = ~414 KiB; v3 elides 32B/slot -> < 310 KiB.
+        assert!(
+            disk_bytes < 320 * 1024,
+            "v3 compact storage segment expected < 320 KiB, got {disk_bytes} bytes"
+        );
+
+        drop(staging);
+        let (resumed, prog) =
+            SnapFlatStaging::open_or_resume(root, genesis).expect("resume v3 staging");
+        assert!(prog.is_some(), "v3 manifest must resume cleanly");
+
+        // Verify random seeks via `scan_slots_range` and `CachedStorageRun` (including past stride 1,024!).
+        let mut cache = StorageShardReaderCache::new();
+        for (acct_h, expected_slots) in &contracts {
+            let got = resumed
+                .scan_slots_range(*acct_h, H256::zero(), H256::repeat_byte(0xff))
+                .expect("scan");
+            assert_eq!(&got, expected_slots);
+            // Seek straight to slot #1200 (past stride 1024).
+            let mid_slot = expected_slots[1_200].0;
+            let tail = resumed
+                .scan_slots_range(*acct_h, mid_slot, H256::repeat_byte(0xff))
+                .expect("scan mid");
+            assert_eq!(&tail, &expected_slots[1_200..]);
+            assert!(
+                resumed
+                    .account_has_any_storage_cached(&mut cache, *acct_h)
+                    .expect("has storage cached")
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_v2_storage_segment_readable_alongside_v3() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seg_dir = dir.path().join("segs");
+        fs::create_dir_all(&seg_dir).expect("mkdir");
+
+        // Manually write a valid legacy v2 storage segment file.
+        let v2_path = seg_path(&seg_dir, 1);
+        let acct = H256::from_low_u64_be(0x01);
+        let s1 = H256::from_low_u64_be(10);
+        let s2 = H256::from_low_u64_be(20);
+        {
+            let file = File::create(&v2_path).expect("create v2");
+            let mut w = BufWriter::new(file);
+            write_seg_header_with_version(&mut w, STORAGE_SEG_MAGIC, STORAGE_SEG_VERSION_V2)
+                .expect("hdr");
+            let mut vbuf = [0u8; 32];
+            for (slot, val) in [(s1, U256::from(42)), (s2, U256::from(99))] {
+                let vlen = encode_u256_minimal_be(val, &mut vbuf);
+                w.write_all(&acct.0).unwrap();
+                w.write_all(&slot.0).unwrap();
+                w.write_all(&[vlen as u8]).unwrap();
+                w.write_all(&vbuf[..vlen]).unwrap();
+            }
+            write_seg_footer(&mut w, 2).expect("ftr");
+        }
+
+        let meta = index_storage_run_file(&v2_path, 1, 1)
+            .expect("index v2")
+            .expect("valid v2 meta");
+        assert!(!meta.compact_v3);
+        let mut iter = StorageMergeIter::from_runs(
+            &[meta],
+            None,
+            (acct, H256::zero()),
+            (acct, H256::repeat_byte(0xff)),
+            false,
+        )
+        .expect("merge v2");
+        let got: Vec<(H256, H256, Option<U256>)> = iter.by_ref().map(|r| r.expect("rec")).collect();
+        assert_eq!(
+            got,
+            vec![
+                (acct, s1, Some(U256::from(42))),
+                (acct, s2, Some(U256::from(99))),
+            ]
+        );
+    }
+
+    #[test]
+    fn staging_slot_opener_three_pass_bucket_rewind_and_cache_parity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staging = SnapFlatStaging::open_fresh(dir.path().join("stage_3pass")).expect("open");
+
+        // Build 2 D=3 buckets inside shard 0 (bucket 0x000 and bucket 0x001), mixing:
+        // - EOAs (no storage)
+        // - Single-run small contracts
+        // - Multi-run contracts with overwrites & tombstones (exercising Pass 1 -> Pass 2a -> Pass 2b!)
+        let make_acct = |b1: u8, id: u8| {
+            let mut raw = [0u8; 32];
+            raw[0] = 0x00;
+            raw[1] = b1;
+            raw[31] = id;
+            H256(raw)
+        };
+        let b0_eoa1 = make_acct(0x00, 1);
+        let b0_small = make_acct(0x00, 2);
+        let b0_eoa2 = make_acct(0x00, 3);
+        let b0_multi_a = make_acct(0x00, 4);
+        let b0_multi_b = make_acct(0x00, 5);
+        let b0_eoa3 = make_acct(0x00, 6);
+
+        let b1_eoa1 = make_acct(0x10, 1);
+        let b1_large = make_acct(0x10, 2);
+
+        // Run 1: initial slots for b0_small, b0_multi_a, b0_multi_b, b1_large.
+        let mut run1 = Vec::new();
+        for i in 1u64..=10 {
+            run1.push((b0_small, keccak((100 + i).to_be_bytes()), U256::from(i)));
+        }
+        for i in 1u64..=120 {
+            run1.push((b0_multi_a, keccak((200 + i).to_be_bytes()), U256::from(i)));
+        }
+        for i in 1u64..=80 {
+            run1.push((b0_multi_b, keccak((300 + i).to_be_bytes()), U256::from(i)));
+        }
+        for i in 1u64..=5_000 {
+            run1.push((b1_large, keccak((10_000 + i).to_be_bytes()), U256::from(i)));
+        }
+        staging.write_storage_batch(0, run1).expect("run 1");
+
+        // Run 2: overwrite + add slots on b0_multi_a & b0_multi_b, plus tombstone on b0_multi_a.
+        let mut run2 = Vec::new();
+        for i in 1u64..=20 {
+            run2.push((
+                b0_multi_a,
+                keccak((200 + i).to_be_bytes()),
+                U256::from(9_000 + i),
+            ));
+        }
+        for i in 1u64..=10 {
+            run2.push((
+                b0_multi_b,
+                keccak((400 + i).to_be_bytes()),
+                U256::from(5_000 + i),
+            ));
+        }
+        staging.write_storage_batch(0, run2).expect("run 2");
+        // Write a tombstone into overlay then flush so run 3 has a deletion.
+        staging
+            .upsert_slot(b0_multi_a, keccak(201u64.to_be_bytes()), U256::zero())
+            .expect("tombstone");
+        staging.flush_all_overlays().expect("flush");
+
+        let expected = |acct: H256| -> Vec<(H256, U256)> {
+            staging
+                .scan_slots_range(acct, H256::zero(), H256::repeat_byte(0xff))
+                .expect("scan")
+        };
+
+        let mut opener = StagingSlotOpener::new_read_only(&staging);
+        let read_open = |opener: &mut StagingSlotOpener<'_>, acct: H256| -> Vec<(H256, U256)> {
+            opener
+                .open_slots(acct)
+                .expect("open")
+                .map(|r| r.expect("slot"))
+                .collect()
+        };
+
+        // Bucket 0 Pass 1 (strictly ascending).
+        for acct in [b0_eoa1, b0_small, b0_eoa2, b0_multi_a, b0_multi_b, b0_eoa3] {
+            assert_eq!(read_open(&mut opener, acct), expected(acct));
+        }
+        // Bucket 0 Pass 2a + Pass 2b for b0_multi_a (rewind #1 -> populates last_rewind_cache; rewind #2 -> RAM hit!).
+        assert_eq!(read_open(&mut opener, b0_multi_a), expected(b0_multi_a));
+        assert_eq!(read_open(&mut opener, b0_multi_a), expected(b0_multi_a));
+        // Bucket 0 Pass 2a + Pass 2b for b0_multi_b (`b0_multi_b > b0_multi_a` yet STILL <= high_water!).
+        assert_eq!(read_open(&mut opener, b0_multi_b), expected(b0_multi_b));
+        assert_eq!(read_open(&mut opener, b0_multi_b), expected(b0_multi_b));
+        // Bucket 0 rewind to an EOA (not in bucket_offsets -> sparse fallback -> empty).
+        assert!(read_open(&mut opener, b0_eoa2).is_empty());
+
+        // Bucket 1 Pass 1 (fresh monotonic advance past high_water after earlier-bucket rewinds!).
+        assert!(read_open(&mut opener, b1_eoa1).is_empty());
+        assert_eq!(read_open(&mut opener, b1_large), expected(b1_large));
+        // Bucket 1 Pass 2a + Pass 2b for 5,000-slot single-run contract!
+        assert_eq!(read_open(&mut opener, b1_large), expected(b1_large));
+        assert_eq!(read_open(&mut opener, b1_large), expected(b1_large));
+    }
+
+    #[test]
+    fn verified_code_set_sharded_dedup_and_cap() {
+        let set = VerifiedCodeSet::with_per_bucket_cap(2);
+        let mut h1 = [0u8; 32];
+        h1[0] = 0x31;
+        let mut h2 = [0u8; 32];
+        h2[0] = 0x32;
+        let mut h3 = [0u8; 32];
+        h3[0] = 0x33;
+        let mut other_bucket = [0u8; 32];
+        other_bucket[0] = 0x91;
+
+        assert!(!set.contains(&H256(h1)));
+        set.insert(H256(h1));
+        set.insert(H256(h2));
+        set.insert(H256(h3)); // exceeds cap=2 in bucket 3 -> ignored safely
+        set.insert(H256(other_bucket)); // bucket 9 still has capacity
+
+        assert!(set.contains(&H256(h1)));
+        assert!(set.contains(&H256(h2)));
+        assert!(!set.contains(&H256(h3)));
+        assert!(set.contains(&H256(other_bucket)));
+    }
+
+    #[test]
+    fn compact_v3_rejects_noncanonical_leading_zero_values() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seg_dir = dir.path().join("segs_noncanon");
+        fs::create_dir_all(&seg_dir).expect("mkdir");
+
+        // 1. `vlen = 1` with payload `[0x00]` (masquerading zero as live value instead of tombstone)
+        //    and `vlen = 2` with payload `[0x00, 0x01]` MUST both be rejected as corrupt (P2-8).
+        for (file_id, payload) in [(1u64, &[0x00u8][..]), (2u64, &[0x00u8, 0x01u8][..])] {
+            let p = seg_path(&seg_dir, file_id);
+            let file = File::create(&p).expect("create");
+            let mut w = BufWriter::new(file);
+            write_seg_header_with_version(&mut w, STORAGE_SEG_MAGIC, STORAGE_SEG_VERSION_V3)
+                .expect("hdr");
+            let acct = H256::from_low_u64_be(1);
+            let slot = H256::from_low_u64_be(2);
+            w.write_all(&[payload.len() as u8]).unwrap();
+            w.write_all(&acct.0).unwrap();
+            w.write_all(&slot.0).unwrap();
+            w.write_all(payload).unwrap();
+            write_seg_footer(&mut w, 1).expect("ftr");
+            assert!(
+                index_storage_run_file(&p, file_id, 1)
+                    .expect("index")
+                    .is_none(),
+                "non-canonical storage value {payload:?} must be rejected as corrupt"
+            );
+        }
+    }
+
+    #[test]
+    fn tiered_compaction_avoids_quadratic_write_amp_on_skewed_mega_shard() {
+        // Verify unbounded power-of-8 logarithmic tier boundaries starting at 16 MiB.
+        assert_eq!(size_tier(0), 0);
+        assert_eq!(size_tier(16 * 1024 * 1024 - 1), 0);
+        assert_eq!(size_tier(16 * 1024 * 1024), 1);
+        assert_eq!(size_tier(128 * 1024 * 1024 - 1), 1);
+        assert_eq!(size_tier(128 * 1024 * 1024), 2);
+        assert_eq!(size_tier(1024 * 1024 * 1024), 3);
+        assert_eq!(size_tier(8 * 1024 * 1024 * 1024), 4);
+        assert_eq!(size_tier(64 * 1024 * 1024 * 1024), 5);
+
+        // Simulates a heavily skewed mega-contract shard absorbing 1,000,000 flushes (~2.08 TiB!)
+        // of ~2 MiB each plus intermittent 15 MiB bursts. Same-tier Pass 1 + Universal Compaction
+        // minimum-amplification Pass 2 MUST keep run count <= MAX_RUNS_PER_SHARD AND write
+        // amplification strictly O(log N) (< 8.0x at 200k flushes / 416 GiB and < 9.5x at 1M / 2 TiB!).
+        let mut runs: Vec<u64> = Vec::new();
+        let mut raw_bytes: u128 = 0;
+        let mut compacted_bytes: u128 = 0;
+        for step in 0..1_000_000u64 {
+            let flush_sz = if step % 97 == 0 {
+                15 * 1024 * 1024
+            } else {
+                2 * 1024 * 1024
+            };
+            runs.push(flush_sz);
+            raw_bytes += u128::from(flush_sz);
+            while runs.len() > MAX_RUNS_PER_SHARD {
+                let (s, e) = pick_tiered_compaction_window(&runs);
+                assert!(s < e && e < runs.len());
+                let merged: u64 = runs[s..=e].iter().sum();
+                compacted_bytes += u128::from(merged);
+                runs.splice(s..=e, std::iter::once(merged));
+            }
+            if step + 1 == 200_000 {
+                let wa_200k = compacted_bytes as f64 / raw_bytes as f64;
+                assert!(
+                    wa_200k < 8.0,
+                    "expected < 8.0x write amp at 200k flushes (416 GiB), got {wa_200k:.2}x"
+                );
+            }
+        }
+        let write_amp = compacted_bytes as f64 / raw_bytes as f64;
+        assert!(
+            runs.len() <= MAX_RUNS_PER_SHARD,
+            "run count exceeded MAX_RUNS_PER_SHARD: {}",
+            runs.len()
+        );
+        assert!(
+            write_amp < 9.5,
+            "expected O(log N) write amplification (< 9.5x at 1M flushes / 2.08 TiB), got {write_amp:.2}x (final runs={})",
+            runs.len()
+        );
+    }
+}

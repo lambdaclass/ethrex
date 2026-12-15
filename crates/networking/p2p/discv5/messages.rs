@@ -70,6 +70,7 @@ pub struct Packet {
 }
 
 impl Packet {
+    #[allow(clippy::indexing_slicing)]
     pub fn decode(dest_id: &H256, encoded_packet: &[u8]) -> Result<Packet, PacketCodecError> {
         if encoded_packet.len() < MIN_PACKET_SIZE || encoded_packet.len() > MAX_PACKET_SIZE {
             return Err(PacketCodecError::InvalidSize);
@@ -117,6 +118,7 @@ pub struct PacketHeader {
 }
 
 impl PacketHeader {
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     fn decode<T: StreamCipher>(
         cipher: &mut T,
         encoded_packet: &[u8],
@@ -162,6 +164,7 @@ impl PacketHeader {
         })
     }
 
+    #[allow(clippy::as_conversions)]
     fn encode<T: StreamCipher>(
         &self,
         buf: &mut dyn BufMut,
@@ -189,6 +192,7 @@ pub trait PacketTrait {
     fn encode_authdata(&self, buf: &mut dyn BufMut) -> Result<(), PacketCodecError>;
     fn get_encoded_message(&self) -> Vec<u8>;
 
+    #[allow(clippy::arithmetic_side_effects)]
     fn build_header(&self, nonce: &[u8; 12]) -> Result<PacketHeader, PacketCodecError> {
         let mut authdata = Vec::new();
         self.encode_authdata(&mut authdata)?;
@@ -213,6 +217,7 @@ pub trait PacketTrait {
     }
 
     /// Encodes the packet
+    #[allow(clippy::indexing_slicing)]
     fn encode(
         &self,
         nonce: &[u8; 12],
@@ -292,6 +297,7 @@ impl Ordinary {
 
 /// Decrypts a message using AES-128-GCM.
 /// The message is decrypted in place.
+#[allow(clippy::indexing_slicing)]
 pub fn decrypt_message(
     key: &[u8],
     packet: &Packet,
@@ -349,6 +355,7 @@ impl PacketTrait for WhoAreYou {
 }
 
 impl WhoAreYou {
+    #[allow(clippy::indexing_slicing)]
     pub fn decode(packet: &Packet) -> Result<WhoAreYou, PacketCodecError> {
         // A peer controls the authdata length. WHOAREYOU authdata is exactly a 16-byte
         // id-nonce followed by an 8-byte enr-seq; reject anything else before slicing so a
@@ -378,6 +385,11 @@ impl HandshakeAuthdata {
     /// Decodes the authdata from a handshake packet header.
     /// This can be called before decryption to extract the ephemeral public key
     /// needed for session key derivation.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::indexing_slicing
+    )]
     pub fn decode(authdata: &[u8]) -> Result<Self, PacketCodecError> {
         if authdata.len() < HANDSHAKE_AUTHDATA_HEAD {
             return Err(PacketCodecError::InvalidSize);
@@ -545,6 +557,7 @@ impl Message {
         }
     }
 
+    #[allow(clippy::indexing_slicing)]
     pub fn decode(message: &[u8]) -> Result<Message, RLPDecodeError> {
         let &message_type = message.first().ok_or(RLPDecodeError::InvalidLength)?;
         match message_type {

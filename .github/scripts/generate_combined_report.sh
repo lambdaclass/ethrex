@@ -169,6 +169,11 @@ OFF_B="offset $((PERF_SLOT_OFFSET + 12))s"
 
 slot_delta() { printf '(%s %s - %s %s)' "$1" "$OFF_A" "$1" "$OFF_B"; } # slot_delta SERIES: its increase over the slot
 
+# Heavy slots: the top 10% of the range's slots by block gas. The threshold is pinned to the end of the
+# range (@ end()) so Prometheus computes it once instead of at every subquery step.
+HEAVY_GAS="quantile_over_time(0.9, (${SLOT_GAS})[${RANGE}:12s] @ end())"
+HEAVY_SLOT="(${SLOT_GAS} >= ${HEAVY_GAS})"
+
 # Slot-aligned newPayload duration (s) of one node: Δsum/Δcount over the slot. A slot is kept only if
 # every call in it returned VALID: Lighthouse also times calls that failed (refused at once, or cut
 # at its 8 s timeout) and SYNCING/ACCEPTED/INVALID replies, none of which imported the block.
@@ -193,6 +198,13 @@ for pair in "${nodes[@]}"; do
   bt_parts+=("$(tag "avg_over_time((1000 * ${t})[${RANGE}:12s])" "$name" mean)")
   bt_parts+=("$(tag "quantile_over_time(0.5, (1000 * ${t})[${RANGE}:12s])" "$name" p50)")
   bt_parts+=("$(tag "quantile_over_time(0.99, (1000 * ${t})[${RANGE}:12s])" "$name" p99)")
+  bt_parts+=("$(tag "max_over_time((1000 * ${t})[${RANGE}:12s])" "$name" max)")
+  # Slots the node was timed in: a client that answered SYNCING or failed more often is judged on fewer,
+  # possibly easier, slots, so the report shows how many each one kept.
+  bt_parts+=("$(tag "count_over_time(${t}[${RANGE}:12s])" "$name" slots)")
+  # The same over the heavy slots only.
+  bt_parts+=("$(tag "quantile_over_time(0.5, (1000 * (${t} and on() ${HEAVY_SLOT}))[${RANGE}:12s])" "$name" heavy_p50)")
+  bt_parts+=("$(tag "quantile_over_time(0.99, (1000 * (${t} and on() ${HEAVY_SLOT}))[${RANGE}:12s])" "$name" heavy_p99)")
   # Throughput (Ggas/s) over the slots the node processed that have gas: gas-weighted = Σ block gas /
   # Σ newPayload time; median = median over slots of block gas / newPayload time. g is the slot's gas
   # matched by vector, not scalar(), so a slot without gas is dropped instead of making the sum NaN.
@@ -209,6 +221,10 @@ check_response "$block_time_response" "block time"
 
 perf_response=$(prometheus_query "$PERF_QUERY")
 check_response "$perf_response" "throughput"
+
+# The range's slot count and the heavy-slot gas threshold, for the report's labels.
+range_info_response=$(prometheus_query "label_replace(count_over_time(vector(1)[${RANGE}:12s]), \"stat\", \"total_slots\", \"\", \"\") or label_replace(${HEAVY_GAS} / 1e6, \"stat\", \"heavy_mgas\", \"\", \"\")")
+check_response "$range_info_response" "range info"
 
 # --- Version queries ---
 # ethrex exposes ethrex_info with version/branch/commit labels; every client answers web3_clientVersion.
@@ -243,6 +259,7 @@ parse_rows() {
   ' <<<"$1"
 }
 bt_rows=$(parse_rows "$block_time_response")
+range_rows=$(parse_rows "$range_info_response")
 tput_rows=$(parse_rows "$perf_response")
 
 stat_of() { # stat_of ROWS CLIENT STAT -> value or empty
@@ -269,11 +286,25 @@ while read -r _val pair; do tput_order+=("$pair"); done < <(order_nodes "$tput_r
 fmt_stat() { # fmt_stat WIDTH VALUE: VALUE with two decimals, or n/a when missing
   if [[ -n "$2" ]]; then printf "%${1}.2f" "$2"; else printf "%${1}s" "n/a"; fi
 }
+total_slots=$(stat_of "$range_rows" series total_slots)
+heavy_mgas=$(stat_of "$range_rows" series heavy_mgas)
+fmt_share() { # fmt_share SLOTS: share of the range's slots, or n/a
+  if [[ -n "$1" && -n "$total_slots" && "${total_slots%.*}" -gt 0 ]]; then
+    awk -v a="$1" -v b="$total_slots" 'BEGIN { printf "%5.1f%%", 100 * a / b }'
+  else printf "%6s" "n/a"; fi
+}
 fmt_bt_row() {
-  printf "%${name_width}s: %s ms (mean) | %s ms (p50) | %s ms (p99)\n" "$1" \
+  printf "%${name_width}s: %s ms (mean) | %s ms (p50) | %s ms (p99) | %s ms (max) | %s of slots timed\n" "$1" \
     "$(fmt_stat 7 "$(stat_of "$bt_rows" "$1" mean)")" \
     "$(fmt_stat 7 "$(stat_of "$bt_rows" "$1" p50)")" \
-    "$(fmt_stat 8 "$(stat_of "$bt_rows" "$1" p99)")"
+    "$(fmt_stat 8 "$(stat_of "$bt_rows" "$1" p99)")" \
+    "$(fmt_stat 8 "$(stat_of "$bt_rows" "$1" max)")" \
+    "$(fmt_share "$(stat_of "$bt_rows" "$1" slots)")"
+}
+fmt_heavy_row() {
+  printf "%${name_width}s: %s ms (p50) | %s ms (p99)\n" "$1" \
+    "$(fmt_stat 7 "$(stat_of "$bt_rows" "$1" heavy_p50)")" \
+    "$(fmt_stat 8 "$(stat_of "$bt_rows" "$1" heavy_p99)")"
 }
 fmt_tput_row() {
   printf "%${name_width}s: %s Ggas/s (gas-weighted) | %s Ggas/s (median block)\n" "$1" \
@@ -285,6 +316,17 @@ bt_table=""
 for pair in "${bt_order[@]}"; do bt_table+="$(fmt_bt_row "${pair%%=*}")"$'\n'; done
 tput_table=""
 for pair in "${tput_order[@]}"; do tput_table+="$(fmt_tput_row "${pair%%=*}")"$'\n'; done
+# Heavy blocks, ascending by p50: a client can lead on average and still fall behind on full blocks.
+heavy_table=""
+while read -r _val name; do heavy_table+="$(fmt_heavy_row "$name")"$'\n'; done < <(
+  for pair in "${bt_order[@]}"; do
+    v=$(stat_of "$bt_rows" "${pair%%=*}" heavy_p50)
+    if [[ -n "$v" ]]; then echo "$v ${pair%%=*}"; fi
+  done | LC_ALL=C sort -n
+)
+heavy_title="Heavy blocks (top 10% by gas"
+if [[ -n "$heavy_mgas" ]]; then heavy_title+=", ≥ $(printf '%.1f' "$heavy_mgas") Mgas"; fi
+heavy_title+=")"
 
 # "Comparing ..." line in block time order, with each node's version
 comparing_line=""
@@ -296,7 +338,7 @@ comparing_line="${comparing_line%, }"
 
 header_text="Daily ethrex report"
 perf_title="Comparative performance report (${RANGE})"
-perf_method="Measured by each node's Lighthouse: wall-clock of engine_newPayload per block, the same way for every client. Throughput = block gas / that time."
+perf_method="Measured by each node's Lighthouse: wall-clock of engine_newPayload per block, the same way for every client, over the slots where every call returned VALID. Throughput = block gas / that time."
 
 # --- Generate text report for GitHub ---
 {
@@ -322,6 +364,13 @@ perf_method="Measured by each node's Lighthouse: wall-clock of engine_newPayload
   printf "%s" "$bt_table"
   echo
 
+  if [[ -n "$heavy_table" ]]; then
+    echo "### ${heavy_title}"
+    echo
+    printf "%s" "$heavy_table"
+    echo
+  fi
+
   echo "### Throughput"
   echo
   printf "%s" "$tput_table"
@@ -345,6 +394,13 @@ slack_text+="*Block Time*"$'\n'
 slack_text+='```'$'\n'
 slack_text+="${bt_table}"
 slack_text+='```'$'\n\n'
+
+if [[ -n "$heavy_table" ]]; then
+  slack_text+="*${heavy_title}*"$'\n'
+  slack_text+='```'$'\n'
+  slack_text+="${heavy_table}"
+  slack_text+='```'$'\n\n'
+fi
 
 slack_text+="*Throughput*"$'\n'
 slack_text+='```'$'\n'
@@ -387,6 +443,13 @@ tg_text+="<b>Block Time</b>"$'\n'
 tg_text+="<pre>"$'\n'
 tg_text+="${bt_table}"
 tg_text+="</pre>"$'\n\n'
+
+if [[ -n "$heavy_table" ]]; then
+  tg_text+="<b>$(escape_html "$heavy_title")</b>"$'\n'
+  tg_text+="<pre>"$'\n'
+  tg_text+="${heavy_table}"
+  tg_text+="</pre>"$'\n\n'
+fi
 
 tg_text+="<b>Throughput</b>"$'\n'
 tg_text+="<pre>"$'\n'

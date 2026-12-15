@@ -33,18 +33,51 @@ impl AuthenticationError {
     }
 }
 
+/// Pre-built JWT verifier shared across Auth-RPC requests, avoiding per-request
+/// `DecodingKey` and `Validation` (`HashSet<String>`) heap allocations.
+#[derive(Clone)]
+pub(crate) struct JwtVerifier {
+    decoding_key: std::sync::Arc<DecodingKey>,
+    validation: std::sync::Arc<Validation>,
+}
+
+impl JwtVerifier {
+    pub(crate) fn new(secret: &Bytes) -> Self {
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.validate_exp = false;
+        validation.set_required_spec_claims(&["iat"]);
+        Self {
+            decoding_key: std::sync::Arc::new(DecodingKey::from_secret(secret)),
+            validation: std::sync::Arc::new(validation),
+        }
+    }
+
+    fn validate(&self, token: &str) -> Result<(), AuthenticationError> {
+        match decode::<Claims>(token, &self.decoding_key, &self.validation) {
+            Ok(token_data) => {
+                if invalid_issued_at_claim(token_data)? {
+                    Err(AuthenticationError::InvalidIssuedAtClaim)
+                } else {
+                    Ok(())
+                }
+            }
+            Err(_) => Err(AuthenticationError::TokenDecodingError),
+        }
+    }
+}
+
 /// Auth-RPC router middleware: rejects a request without a valid JWT before its body is
 /// read. Like geth and reth, the rejection is an HTTP 401 with a plain-text reason, not a
 /// JSON-RPC error, since no request has been parsed to take an id from.
 pub(crate) async fn require_jwt(
-    State(secret): State<Bytes>,
+    State(verifier): State<JwtVerifier>,
     auth_header: Result<TypedHeader<Authorization<Bearer>>, TypedHeaderRejection>,
     request: Request,
     next: Next,
 ) -> Response {
     // A malformed `Authorization` header is no better than a missing one.
     let result = match auth_header {
-        Ok(TypedHeader(header)) => validate_jwt_authentication(header.token(), &secret),
+        Ok(TypedHeader(header)) => verifier.validate(header.token()),
         Err(_) => Err(AuthenticationError::MissingAuthentication),
     };
     match result {
@@ -73,24 +106,6 @@ struct Claims {
     iat: usize,
     id: Option<String>,
     clv: Option<String>,
-}
-
-/// Authenticates bearer jwt to check that authrpc calls are sent by the consensus layer
-pub fn validate_jwt_authentication(token: &str, secret: &Bytes) -> Result<(), AuthenticationError> {
-    let decoding_key = DecodingKey::from_secret(secret);
-    let mut validation = Validation::new(Algorithm::HS256);
-    validation.validate_exp = false;
-    validation.set_required_spec_claims(&["iat"]);
-    match decode::<Claims>(token, &decoding_key, &validation) {
-        Ok(token_data) => {
-            if invalid_issued_at_claim(token_data)? {
-                Err(AuthenticationError::InvalidIssuedAtClaim)
-            } else {
-                Ok(())
-            }
-        }
-        Err(_) => Err(AuthenticationError::TokenDecodingError),
-    }
 }
 
 /// Checks that the "iat" timestamp in the claim is less than 60 seconds from now
@@ -130,7 +145,7 @@ mod tests {
         )
         .unwrap();
 
-        let res = validate_jwt_authentication(&token, &secret);
+        let res = JwtVerifier::new(&secret).validate(&token);
         assert_eq!(res.unwrap_err(), AuthenticationError::TokenDecodingError);
     }
 
@@ -148,7 +163,7 @@ mod tests {
             &EncodingKey::from_secret(&secret),
         )
         .unwrap();
-        let res = validate_jwt_authentication(&token, &secret);
+        let res = JwtVerifier::new(&secret).validate(&token);
         assert_eq!(res.unwrap_err(), AuthenticationError::InvalidIssuedAtClaim);
     }
 
@@ -171,7 +186,7 @@ mod tests {
             &EncodingKey::from_secret(&secret),
         )
         .unwrap();
-        let res = validate_jwt_authentication(&token, &secret);
+        let res = JwtVerifier::new(&secret).validate(&token);
         assert_eq!(res.unwrap_err(), AuthenticationError::InvalidIssuedAtClaim);
     }
 
@@ -194,7 +209,7 @@ mod tests {
             &EncodingKey::from_secret(&secret),
         )
         .unwrap();
-        let res = validate_jwt_authentication(&token, &secret);
+        let res = JwtVerifier::new(&secret).validate(&token);
         assert_eq!(res.unwrap_err(), AuthenticationError::InvalidIssuedAtClaim);
     }
 
@@ -220,7 +235,7 @@ mod tests {
             &EncodingKey::from_secret(&secret),
         )
         .unwrap();
-        let res = validate_jwt_authentication(&token, &secret);
+        let res = JwtVerifier::new(&secret).validate(&token);
         assert!(res.is_ok());
 
         // Test with iat 59 seconds in the future
@@ -240,7 +255,7 @@ mod tests {
             &EncodingKey::from_secret(&secret),
         )
         .unwrap();
-        let res_future = validate_jwt_authentication(&token_future, &secret);
+        let res_future = JwtVerifier::new(&secret).validate(&token_future);
         assert!(res_future.is_ok());
     }
 }

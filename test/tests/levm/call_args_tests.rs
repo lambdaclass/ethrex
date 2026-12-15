@@ -382,7 +382,10 @@ fn a_callee_that_fails_with_an_error_does_not_keep_the_pooled_memory_buffer() {
 
     let result = vm.execute();
     assert!(
-        matches!(result, Err(VMError::Internal(InternalError::Database(_)))),
+        matches!(
+            result,
+            Err(VMError::Internal(ref e)) if matches!(e.as_ref(), InternalError::Database(_))
+        ),
         "{result:?}"
     );
     vm.reclaim_into(&mut stack_pool, &mut memory_pool, &mut initcode_pool);

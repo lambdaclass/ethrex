@@ -16,6 +16,7 @@ use crate::{
         connection::server::{ConnectionId, PeerConnection},
         p2p::Capability,
     },
+    snap::peer_scheduler::{HedgeGuard, PeerRequestTuning, SnapInFlightGuard, SnapPeerScheduler},
     types::{Node, NodeRecord},
     utils::distance,
 };
@@ -34,7 +35,9 @@ use spawned_concurrency::{
     tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, Response, send_message_on},
 };
 use std::{
+    collections::VecDeque,
     net::IpAddr,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -46,6 +49,8 @@ pub(crate) const MIN_SCORE_CRITICAL: i64 = MIN_SCORE * 3;
 const SCORE_WEIGHT: i64 = 1;
 /// Weight for amount of requests being handled by the peer for the load balancing function.
 const REQUESTS_WEIGHT: i64 = 1;
+#[cfg(all(test, feature = "rocksdb"))]
+pub(crate) static SELECTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Max amount of ongoing requests per peer.
 const MAX_CONCURRENT_REQUESTS_PER_PEER: i64 = 100;
 /// The target number of RLPx connections to reach.
@@ -67,6 +72,8 @@ const MAX_REPLACEMENTS_PER_BUCKET: usize = 10;
 /// structure allows (256 × 16 = 4,096 vs this larger capacity).
 /// 10K matches what Reth and Nethermind use for their candidate pools.
 const MAX_CONNECTION_POOL_SIZE: usize = 10_000;
+/// Maximum number of snap-capable ENR node IDs prioritized ahead of random contacts.
+const MAX_SNAP_PRIORITY_POOL_SIZE: usize = 2_048;
 
 /// A single k-bucket in the Kademlia routing table.
 /// Each bucket stores contacts at a specific XOR distance range from the local node.
@@ -151,6 +158,7 @@ impl KBucket {
 /// Uses XOR distance: bucket = floor(log2(XOR(local, remote))), i.e. the
 /// position of the highest set bit minus 1.
 /// Returns None for the local node itself (XOR = 0).
+#[allow(clippy::arithmetic_side_effects)]
 fn bucket_index(local_node_id: &H256, node_id: &H256) -> Option<usize> {
     let xor = *local_node_id ^ *node_id;
     let dist = U256::from_big_endian(xor.as_bytes());
@@ -324,6 +332,10 @@ pub struct PeerData {
     /// The connection this entry was registered for. Only that connection's
     /// `remove_peer` removes the entry.
     connection_id: Option<ConnectionId>,
+    /// Strictly monotonic session sequence assigned by [`PeerTableServer`] when this
+    /// connection is registered, used by `TxBroadcaster` to reject stale interleaved
+    /// registrations, marks, and removals across rapid reconnects.
+    broadcaster_session_id: Option<u64>,
     /// This tracks the score of a peer
     score: i64,
     /// Track the amount of concurrent requests this peer is handling
@@ -349,6 +361,7 @@ impl PeerData {
             is_connection_inbound: false,
             connection,
             connection_id: None,
+            broadcaster_session_id: None,
             score: Default::default(),
             requests: Default::default(),
             last_response_time: None,
@@ -394,6 +407,15 @@ pub enum ContactValidation {
 pub struct RequestPermit {
     peer_table: PeerTable,
     peer_id: H256,
+    connection_id: Option<ConnectionId>,
+}
+
+/// Outcome of atomically registering an established peer connection against `target_peers`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegisterPeerOutcome {
+    Registered(u64),
+    AlreadyConnected,
+    TooManyPeers,
 }
 
 /// A peer picked for one request: its node id, a live connection, the permit
@@ -402,11 +424,43 @@ pub struct RequestPermit {
 /// depends on it (receipts differ between eth/69 and eth/70).
 pub type SelectedPeer = (H256, PeerConnection, RequestPermit, Vec<Capability>);
 
+/// A snap peer selected by [`SnapPeerScheduler`] with its adaptive tuning and RAII guards.
+pub type SnapPeerSelection = (
+    H256,
+    PeerConnection,
+    RequestPermit,
+    PeerRequestTuning,
+    SnapInFlightGuard,
+);
+
+/// A strictly higher-ranked snap peer selected for straggler hedging.
+pub type SnapHedgeSelection = (
+    H256,
+    PeerConnection,
+    RequestPermit,
+    PeerRequestTuning,
+    SnapInFlightGuard,
+    HedgeGuard,
+);
+
 impl RequestPermit {
     pub(crate) fn new(peer_table: PeerTable, peer_id: H256) -> Self {
         Self {
             peer_table,
             peer_id,
+            connection_id: None,
+        }
+    }
+
+    pub(crate) fn for_connection(
+        peer_table: PeerTable,
+        peer_id: H256,
+        connection_id: Option<ConnectionId>,
+    ) -> Self {
+        Self {
+            peer_table,
+            peer_id,
+            connection_id,
         }
     }
 }
@@ -423,9 +477,17 @@ impl Drop for RequestPermit {
     fn drop(&mut self) {
         // Fire-and-forget. If the actor mailbox is closed, p2p is already
         // shutting down — the lost decrement is a non-issue.
-        let _ = self.peer_table.dec_requests(self.peer_id);
+        if let Some(connection_id) = self.connection_id {
+            let _ = self
+                .peer_table
+                .dec_requests_for_connection(self.peer_id, connection_id);
+        } else {
+            let _ = self.peer_table.dec_requests(self.peer_id);
+        }
     }
 }
+
+pub type ConnectedPeer = (H256, PeerConnection, Option<Capability>, Option<u64>);
 
 #[protocol]
 pub trait PeerTableServerProtocol: Send + Sync {
@@ -433,11 +495,20 @@ pub trait PeerTableServerProtocol: Send + Sync {
     fn new_contacts(&self, nodes: Vec<Node>, protocol: DiscoveryProtocol)
     -> Result<(), ActorError>;
     fn new_contact_records(&self, node_records: Vec<NodeRecord>) -> Result<(), ActorError>;
+    /// Re-enqueues previously tried, still-disconnected, filter-passing snap-capable contacts
+    /// back into the snap priority dial queue so DNS discovery wraparound can retry peers whose
+    /// slots opened up without waiting for a full random connection-pool cycle.
+    fn requeue_snap_candidates(&self) -> Result<(), ActorError>;
     fn set_session_info(&self, node_id: H256, session: Session) -> Result<(), ActorError>;
     /// Removes `node_id`'s entry if it was registered for `connection_id`, and drops
     /// the node's discv5 session unless another connection still holds the entry.
     fn remove_peer(&self, node_id: H256, connection_id: ConnectionId) -> Result<(), ActorError>;
     fn dec_requests(&self, node_id: H256) -> Result<(), ActorError>;
+    fn dec_requests_for_connection(
+        &self,
+        node_id: H256,
+        connection_id: ConnectionId,
+    ) -> Result<(), ActorError>;
     fn set_unwanted(&self, node_id: H256) -> Result<(), ActorError>;
     fn record_success(&self, node_id: H256) -> Result<(), ActorError>;
     fn record_failure(&self, node_id: H256) -> Result<(), ActorError>;
@@ -454,12 +525,13 @@ pub trait PeerTableServerProtocol: Send + Sync {
     fn set_disposable(&self, node_id: H256) -> Result<(), ActorError>;
     fn mark_knows_us(&self, node_id: H256) -> Result<(), ActorError>;
     fn prune_table(&self) -> Result<(), ActorError>;
+    fn disconnect_non_snap_peers(&self) -> Result<(), ActorError>;
     fn shutdown(&self) -> Result<(), ActorError>;
 
     // Request (call) methods
     /// Registers an established connection to `node`, unless the node already has
-    /// one. Returns whether this connection was registered: a node keeps the
-    /// connection that registered first, and a second one must be closed.
+    /// one. Returns `Some(broadcaster_session_id)` (a strictly monotonic per-server
+    /// sequence) when registered, or `None` if a connection is already listed.
     #[allow(clippy::too_many_arguments)]
     fn new_connected_peer(
         &self,
@@ -470,8 +542,21 @@ pub trait PeerTableServerProtocol: Send + Sync {
         negotiated_capabilities: Vec<Capability>,
         negotiated_eth: Option<Capability>,
         is_inbound: bool,
-    ) -> Response<bool>;
+    ) -> Response<Option<u64>>;
+    /// Atomically checks both duplicate peer ID and `target_peers` capacity before registering.
+    #[allow(clippy::too_many_arguments)]
+    fn try_register_connected_peer(
+        &self,
+        node: Node,
+        connection: PeerConnection,
+        connection_id: ConnectionId,
+        capabilities: Vec<Capability>,
+        negotiated_capabilities: Vec<Capability>,
+        negotiated_eth: Option<Capability>,
+        is_inbound: bool,
+    ) -> Response<RegisterPeerOutcome>;
     fn peer_count(&self) -> Response<usize>;
+    fn remaining_peer_slots(&self) -> Response<usize>;
     fn peer_count_by_capabilities(&self, capabilities: Vec<Capability>) -> Response<usize>;
     fn target_reached(&self) -> Response<bool>;
     fn target_peers_reached(&self) -> Response<bool>;
@@ -499,13 +584,28 @@ pub trait PeerTableServerProtocol: Send + Sync {
         capabilities: Vec<Capability>,
         n: usize,
     ) -> Response<Vec<(H256, PeerConnection, RequestPermit)>>;
+    /// Selects the highest-ranked eligible snap peer using [`SnapPeerScheduler`],
+    /// atomically reserving both the peer table request permit and scheduler slot.
+    fn get_snap_peer(
+        &self,
+        capabilities: Vec<Capability>,
+        scheduler: Arc<SnapPeerScheduler>,
+        excluded: Vec<H256>,
+    ) -> Response<Option<SnapPeerSelection>>;
+    /// Selects a strictly higher-ranked peer than `primary_peer` to hedge a lingering snap request.
+    fn get_snap_hedge_peer(
+        &self,
+        capabilities: Vec<Capability>,
+        scheduler: Arc<SnapPeerScheduler>,
+        primary_peer: H256,
+    ) -> Response<Option<SnapHedgeSelection>>;
     /// Read-only predicate: is there any eligible peer matching `capabilities`?
     /// Does not reserve a slot; use for capacity/rotation probes only.
     fn has_eligible_peer(&self, capabilities: Vec<Capability>) -> Response<bool>;
     fn get_score(&self, node_id: H256) -> Response<i64>;
     fn get_connected_nodes(&self) -> Response<Vec<Node>>;
-    /// Every connected peer with the eth version negotiated for its session.
-    fn get_connected_peers(&self) -> Response<Vec<(H256, PeerConnection, Option<Capability>)>>;
+    /// Every connected peer with the eth version negotiated for its session and its connection id.
+    fn get_connected_peers(&self) -> Response<Vec<ConnectedPeer>>;
     fn insert_if_new(&self, node: Node, protocol: DiscoveryProtocol) -> Response<bool>;
     fn validate_contact(&self, node_id: H256, sender_ip: IpAddr) -> Response<ContactValidation>;
     fn get_closest_nodes(&self, node_id: H256) -> Response<Vec<Node>>;
@@ -536,6 +636,17 @@ pub struct PeerTableServer {
     /// allows (k-buckets: 256 × 16 = 4,096 max; this pool: up to 50,000).
     /// K-buckets are still used for all Kademlia protocol operations.
     connection_pool: IndexMap<H256, Node>,
+    /// FIFO priority queue of fork-valid ENRs advertising the `snap` capability so
+    /// outbound dialing connects to productive snap peers first during bootstrap.
+    snap_priority_pool: VecDeque<H256>,
+    /// O(1) membership index mirroring [`Self::snap_priority_pool`] to avoid duplicate entries.
+    snap_priority_set: FxHashSet<H256>,
+    /// Bounded index of known fork-valid snap-capable node IDs so DNS wraparound can re-queue
+    /// eligible snap candidates retained in [`Self::connection_pool`] even if evicted from a
+    /// full K-bucket.
+    known_snap_candidates: IndexMap<H256, ()>,
+    /// Strictly monotonic sequence assigned on every accepted `new_connected_peer` call.
+    next_broadcaster_session_id: u64,
 }
 
 // Hand-written because `Box<dyn PeerFilter>` is not `Debug`, and requiring that
@@ -587,6 +698,10 @@ impl PeerTableServer {
             filter,
             sessions: Default::default(),
             connection_pool: IndexMap::with_capacity(MAX_CONNECTION_POOL_SIZE),
+            snap_priority_pool: VecDeque::new(),
+            snap_priority_set: FxHashSet::default(),
+            known_snap_candidates: IndexMap::new(),
+            next_broadcaster_session_id: 0,
         }
     }
 
@@ -619,16 +734,27 @@ impl PeerTableServer {
         self.do_new_contact_records(msg.node_records).await;
     }
 
+    #[send_handler]
+    async fn handle_requeue_snap_candidates(
+        &mut self,
+        _msg: peer_table_server_protocol::RequeueSnapCandidates,
+        _ctx: &Context<Self>,
+    ) {
+        self.do_requeue_snap_candidates();
+    }
+
     #[request_handler]
     async fn handle_new_connected_peer(
         &mut self,
         msg: peer_table_server_protocol::NewConnectedPeer,
         _ctx: &Context<Self>,
-    ) -> bool {
+    ) -> Option<u64> {
         let new_peer_id = msg.node.node_id();
         if self.peers.contains_key(&new_peer_id) {
-            return false;
+            return None;
         }
+        self.next_broadcaster_session_id = self.next_broadcaster_session_id.saturating_add(1);
+        let session_id = self.next_broadcaster_session_id;
         let mut new_peer = PeerData::new(
             msg.node,
             None,
@@ -639,8 +765,39 @@ impl PeerTableServer {
         new_peer.negotiated_capabilities = msg.negotiated_capabilities;
         new_peer.is_connection_inbound = msg.is_inbound;
         new_peer.connection_id = Some(msg.connection_id);
+        new_peer.broadcaster_session_id = Some(session_id);
         self.peers.insert(new_peer_id, new_peer);
-        true
+        Some(session_id)
+    }
+
+    #[request_handler]
+    async fn handle_try_register_connected_peer(
+        &mut self,
+        msg: peer_table_server_protocol::TryRegisterConnectedPeer,
+        _ctx: &Context<Self>,
+    ) -> RegisterPeerOutcome {
+        let new_peer_id = msg.node.node_id();
+        if self.peers.contains_key(&new_peer_id) {
+            return RegisterPeerOutcome::AlreadyConnected;
+        }
+        if self.peers.len() >= self.target_peers {
+            return RegisterPeerOutcome::TooManyPeers;
+        }
+        self.next_broadcaster_session_id = self.next_broadcaster_session_id.saturating_add(1);
+        let session_id = self.next_broadcaster_session_id;
+        let mut new_peer = PeerData::new(
+            msg.node,
+            None,
+            Some(msg.connection),
+            msg.capabilities,
+            msg.negotiated_eth,
+        );
+        new_peer.negotiated_capabilities = msg.negotiated_capabilities;
+        new_peer.is_connection_inbound = msg.is_inbound;
+        new_peer.connection_id = Some(msg.connection_id);
+        new_peer.broadcaster_session_id = Some(session_id);
+        self.peers.insert(new_peer_id, new_peer);
+        RegisterPeerOutcome::Registered(session_id)
     }
 
     #[send_handler]
@@ -699,6 +856,19 @@ impl PeerTableServer {
     }
 
     #[send_handler]
+    async fn handle_dec_requests_for_connection(
+        &mut self,
+        msg: peer_table_server_protocol::DecRequestsForConnection,
+        _ctx: &Context<Self>,
+    ) {
+        if let Some(peer_data) = self.peers.get_mut(&msg.node_id)
+            && peer_data.connection_id == Some(msg.connection_id)
+        {
+            peer_data.requests = peer_data.requests.saturating_sub(1).max(0);
+        }
+    }
+
+    #[send_handler]
     async fn handle_set_unwanted(
         &mut self,
         msg: peer_table_server_protocol::SetUnwanted,
@@ -707,9 +877,11 @@ impl PeerTableServer {
         if let Some(contact) = self.get_contact_mut(&msg.node_id) {
             contact.unwanted = true;
         }
+        self.known_snap_candidates.shift_remove(&msg.node_id);
     }
 
     #[send_handler]
+    #[allow(clippy::arithmetic_side_effects)]
     async fn handle_record_success(
         &mut self,
         msg: peer_table_server_protocol::RecordSuccess,
@@ -726,6 +898,7 @@ impl PeerTableServer {
     }
 
     #[send_handler]
+    #[allow(clippy::arithmetic_side_effects)]
     async fn handle_record_failure(
         &mut self,
         msg: peer_table_server_protocol::RecordFailure,
@@ -825,6 +998,35 @@ impl PeerTableServer {
     }
 
     #[send_handler]
+    async fn handle_disconnect_non_snap_peers(
+        &mut self,
+        _msg: peer_table_server_protocol::DisconnectNonSnapPeers,
+        _ctx: &Context<Self>,
+    ) {
+        let to_disconnect: Vec<(H256, PeerConnection)> = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| {
+                !peer
+                    .negotiated_capabilities
+                    .iter()
+                    .any(|cap| cap.protocol() == "snap")
+            })
+            .filter_map(|(node_id, peer)| peer.connection.clone().map(|conn| (*node_id, conn)))
+            .collect();
+        for (node_id, mut conn) in to_disconnect {
+            self.already_tried_peers.remove(&node_id);
+            let _ = conn
+                .outgoing_message(crate::rlpx::message::Message::Disconnect(
+                    crate::rlpx::p2p::DisconnectMessage {
+                        reason: Some(crate::rlpx::p2p::DisconnectReason::DisconnectRequested),
+                    },
+                ))
+                .await;
+        }
+    }
+
+    #[send_handler]
     async fn handle_shutdown(
         &mut self,
         _msg: peer_table_server_protocol::Shutdown,
@@ -842,6 +1044,15 @@ impl PeerTableServer {
         _ctx: &Context<Self>,
     ) -> usize {
         self.peers.len()
+    }
+
+    #[request_handler]
+    async fn handle_remaining_peer_slots(
+        &mut self,
+        _msg: peer_table_server_protocol::RemainingPeerSlots,
+        _ctx: &Context<Self>,
+    ) -> usize {
+        self.target_peers.saturating_sub(self.peers.len())
     }
 
     #[request_handler]
@@ -872,6 +1083,7 @@ impl PeerTableServer {
     }
 
     #[request_handler]
+    #[allow(clippy::as_conversions)]
     async fn handle_target_peers_completion(
         &mut self,
         _msg: peer_table_server_protocol::TargetPeersCompletion,
@@ -926,11 +1138,14 @@ impl PeerTableServer {
     }
 
     #[request_handler]
+    #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
     async fn handle_get_best_peer(
         &mut self,
         msg: peer_table_server_protocol::GetBestPeer,
         ctx: &Context<Self>,
     ) -> Option<(H256, PeerConnection, RequestPermit)> {
+        #[cfg(all(test, feature = "rocksdb"))]
+        SELECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (peer_id, conn) = self.do_get_best_peer(&msg.capabilities)?;
         self.peers
             .get_mut(&peer_id)
@@ -940,6 +1155,7 @@ impl PeerTableServer {
     }
 
     #[request_handler]
+    #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
     async fn handle_get_best_peer_excluding(
         &mut self,
         msg: peer_table_server_protocol::GetBestPeerExcluding,
@@ -954,6 +1170,7 @@ impl PeerTableServer {
     }
 
     #[request_handler]
+    #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
     async fn handle_get_best_n_peers(
         &mut self,
         msg: peer_table_server_protocol::GetBestNPeers,
@@ -969,6 +1186,53 @@ impl PeerTableServer {
             out.push((peer_id, conn, RequestPermit::new(ctx.actor_ref(), peer_id)));
         }
         out
+    }
+
+    #[request_handler]
+    async fn handle_get_snap_peer(
+        &mut self,
+        msg: peer_table_server_protocol::GetSnapPeer,
+        ctx: &Context<Self>,
+    ) -> Option<SnapPeerSelection> {
+        #[cfg(all(test, feature = "rocksdb"))]
+        SELECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidates = self.snap_candidate_ids(&msg.capabilities, &msg.excluded);
+        let (peer_id, tuning, guard) = msg.scheduler.select_peer(&candidates, Instant::now())?;
+        let peer_data = self.peers.get_mut(&peer_id)?;
+        let conn = peer_data.connection.clone()?;
+        let connection_id = peer_data.connection_id;
+        peer_data.requests = peer_data.requests.saturating_add(1);
+        Some((
+            peer_id,
+            conn,
+            RequestPermit::for_connection(ctx.actor_ref(), peer_id, connection_id),
+            tuning,
+            guard,
+        ))
+    }
+
+    #[request_handler]
+    async fn handle_get_snap_hedge_peer(
+        &mut self,
+        msg: peer_table_server_protocol::GetSnapHedgePeer,
+        ctx: &Context<Self>,
+    ) -> Option<SnapHedgeSelection> {
+        let candidates = self.snap_candidate_ids(&msg.capabilities, &[]);
+        let (peer_id, tuning, guard, hedge_guard) =
+            msg.scheduler
+                .select_hedge_peer(&candidates, msg.primary_peer, Instant::now())?;
+        let peer_data = self.peers.get_mut(&peer_id)?;
+        let conn = peer_data.connection.clone()?;
+        let connection_id = peer_data.connection_id;
+        peer_data.requests = peer_data.requests.saturating_add(1);
+        Some((
+            peer_id,
+            conn,
+            RequestPermit::for_connection(ctx.actor_ref(), peer_id, connection_id),
+            tuning,
+            guard,
+            hedge_guard,
+        ))
     }
 
     #[request_handler]
@@ -1016,14 +1280,18 @@ impl PeerTableServer {
         &mut self,
         _msg: peer_table_server_protocol::GetConnectedPeers,
         _ctx: &Context<Self>,
-    ) -> Vec<(H256, PeerConnection, Option<Capability>)> {
+    ) -> Vec<ConnectedPeer> {
         self.peers
             .iter()
             .filter_map(|(peer_id, peer_data)| {
-                peer_data
-                    .connection
-                    .clone()
-                    .map(|connection| (*peer_id, connection, peer_data.negotiated_eth.clone()))
+                peer_data.connection.clone().map(|connection| {
+                    (
+                        *peer_id,
+                        connection,
+                        peer_data.negotiated_eth.clone(),
+                        peer_data.broadcaster_session_id,
+                    )
+                })
             })
             .collect()
     }
@@ -1086,6 +1354,7 @@ impl PeerTableServer {
     }
 
     #[request_handler]
+    #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
     async fn handle_get_random_peer(
         &mut self,
         msg: peer_table_server_protocol::GetRandomPeer,
@@ -1168,18 +1437,21 @@ impl PeerTableServer {
     }
 
     /// Look up a contact by node ID in main or replacement list (O(K) within the bucket).
+    #[allow(clippy::indexing_slicing)]
     fn get_contact(&self, node_id: &H256) -> Option<&Contact> {
         let idx = self.bucket_for(node_id)?;
         self.buckets[idx].get_any(node_id)
     }
 
     /// Look up a mutable reference to a contact by node ID.
+    #[allow(clippy::indexing_slicing)]
     fn get_contact_mut(&mut self, node_id: &H256) -> Option<&mut Contact> {
         let idx = self.bucket_for(node_id)?;
         self.buckets[idx].get_mut(node_id)
     }
 
     /// Check if a contact exists in any bucket (main or replacement list).
+    #[allow(clippy::indexing_slicing)]
     fn contact_exists(&self, node_id: &H256) -> bool {
         let Some(idx) = self.bucket_for(node_id) else {
             return false;
@@ -1190,6 +1462,7 @@ impl PeerTableServer {
     /// Insert a contact into the appropriate k-bucket. Returns true if inserted
     /// into the main list, false if the node went to the replacement list or is
     /// the local node.
+    #[allow(clippy::indexing_slicing)]
     fn insert_contact(&mut self, node_id: H256, contact: Contact) -> bool {
         #[cfg(feature = "metrics")]
         let start = std::time::Instant::now();
@@ -1221,12 +1494,14 @@ impl PeerTableServer {
     }
 
     /// Look up a contact by node ID in either the main or replacement list.
+    #[allow(clippy::indexing_slicing)]
     fn get_contact_or_replacement(&self, node_id: &H256) -> Option<&Contact> {
         let idx = self.bucket_for(node_id)?;
         self.buckets[idx].get_any(node_id)
     }
 
     /// Look up a mutable reference in either the main or replacement list.
+    #[allow(clippy::indexing_slicing)]
     fn get_contact_or_replacement_mut(&mut self, node_id: &H256) -> Option<&mut Contact> {
         let idx = self.bucket_for(node_id)?;
         let bucket = &mut self.buckets[idx];
@@ -1254,14 +1529,121 @@ impl PeerTableServer {
 
     // --- Peer selection ---
 
+    #[allow(clippy::arithmetic_side_effects)]
     fn weight_peer(&self, score: &i64, requests: &i64) -> i64 {
         score * SCORE_WEIGHT - requests * REQUESTS_WEIGHT
     }
 
+    #[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
     fn can_try_more_requests(&self, score: &i64, requests: &i64) -> bool {
         let score_ratio = (score - MIN_SCORE) as f64 / (MAX_SCORE - MIN_SCORE) as f64;
         let max_requests = (MAX_CONCURRENT_REQUESTS_PER_PEER as f64 * score_ratio).max(1.0);
         (*requests as f64) < max_requests
+    }
+
+    fn snap_candidate_ids(&self, capabilities: &[Capability], excluded: &[H256]) -> Vec<H256> {
+        // SnapPeerScheduler owns quarantine/ban expiration windows for snap selection,
+        // so we do not permanently filter peers here on MIN_SCORE_CRITICAL.
+        self.peers
+            .iter()
+            .filter_map(|(id, peer_data)| {
+                if excluded.contains(id)
+                    || peer_data.requests >= MAX_CONCURRENT_REQUESTS_PER_PEER
+                    || peer_data.connection.is_none()
+                    || !capabilities
+                        .iter()
+                        .any(|cap| peer_data.negotiated_capabilities.contains(cap))
+                {
+                    None
+                } else {
+                    Some(*id)
+                }
+            })
+            .collect()
+    }
+
+    fn enqueue_snap_priority(&mut self, node_id: H256) {
+        if self.peers.contains_key(&node_id)
+            || self.already_tried_peers.contains(&node_id)
+            || !self.snap_priority_set.insert(node_id)
+        {
+            return;
+        }
+        if self.snap_priority_pool.len() >= MAX_SNAP_PRIORITY_POOL_SIZE
+            && let Some(evicted) = self.snap_priority_pool.pop_front()
+        {
+            self.snap_priority_set.remove(&evicted);
+        }
+        self.snap_priority_pool.push_back(node_id);
+    }
+
+    fn record_known_snap_candidate(&mut self, node_id: H256) {
+        if self.known_snap_candidates.contains_key(&node_id) {
+            return;
+        }
+        if self.known_snap_candidates.len() >= MAX_SNAP_PRIORITY_POOL_SIZE {
+            self.known_snap_candidates.shift_remove_index(0);
+        }
+        self.known_snap_candidates.insert(node_id, ());
+    }
+
+    fn do_requeue_snap_candidates(&mut self) {
+        let mut eligible_set = FxHashSet::default();
+        for bucket in &self.buckets {
+            for (node_id, contact) in bucket.contacts.iter().chain(bucket.replacements.iter()) {
+                if self.peers.contains_key(node_id)
+                    || !contact.knows_us
+                    || contact.unwanted
+                    || contact.passes_filter != Some(true)
+                    || !self.connection_pool.contains_key(node_id)
+                {
+                    continue;
+                }
+                if contact
+                    .record
+                    .as_ref()
+                    .is_some_and(|r| r.pairs().snap.is_some())
+                {
+                    eligible_set.insert(*node_id);
+                }
+            }
+        }
+        // Also re-queue snap candidates evicted from full K-buckets while still present in
+        // `connection_pool` and not rejected by any retained contact state.
+        let mut stale_known = Vec::new();
+        for &node_id in self.known_snap_candidates.keys() {
+            if !self.connection_pool.contains_key(&node_id) {
+                stale_known.push(node_id);
+                continue;
+            }
+            if self.peers.contains_key(&node_id) {
+                continue;
+            }
+            if let Some(contact) = self.get_contact_or_replacement(&node_id) {
+                let retained_has_snap = contact
+                    .record
+                    .as_ref()
+                    .is_some_and(|r| r.pairs().snap.is_some());
+                if !contact.knows_us
+                    || contact.unwanted
+                    || contact.passes_filter != Some(true)
+                    || !retained_has_snap
+                {
+                    stale_known.push(node_id);
+                    continue;
+                }
+            }
+            eligible_set.insert(node_id);
+        }
+        for id in stale_known {
+            self.known_snap_candidates.shift_remove(&id);
+        }
+        let mut eligible: Vec<H256> = eligible_set.into_iter().collect();
+        eligible.shuffle(&mut rand::thread_rng());
+        for node_id in eligible {
+            self.already_tried_peers.remove(&node_id);
+            self.enqueue_snap_priority(node_id);
+        }
     }
 
     fn do_get_best_peer(&self, capabilities: &[Capability]) -> Option<(H256, PeerConnection)> {
@@ -1269,6 +1651,7 @@ impl PeerTableServer {
     }
 
     /// Like `do_get_best_peer`, but excludes specific peers from selection.
+    /// Rank borrowed handles, then clone only the winning actor reference.
     /// Used by `update_pivot` to rotate through peers on repeated failures.
     fn do_get_best_peer_excluding(
         &self,
@@ -1286,12 +1669,12 @@ impl PeerTableServer {
                 {
                     None
                 } else {
-                    let connection = peer_data.connection.clone()?;
-                    Some((*id, peer_data.score, peer_data.requests, connection))
+                    let connection = peer_data.connection.as_ref()?;
+                    Some((id, peer_data.score, peer_data.requests, connection))
                 }
             })
             .max_by_key(|(_, score, reqs, _)| self.weight_peer(score, reqs))
-            .map(|(k, _, _, v)| (k, v))
+            .map(|(id, _, _, conn)| (*id, conn.clone()))
     }
 
     /// Returns up to `n` best peers with capability overlap, sorted by weight
@@ -1299,12 +1682,13 @@ impl PeerTableServer {
     /// is responsible for incrementing `requests` on each returned peer. The
     /// sort uses a pre-increment snapshot: later picks don't see earlier
     /// picks' bumps, which is fine for small `n`.
+    #[allow(clippy::arithmetic_side_effects)]
     fn do_get_best_n_peers(
         &self,
         capabilities: &[Capability],
         n: usize,
     ) -> Vec<(H256, PeerConnection)> {
-        let mut candidates: Vec<(H256, i64, i64, PeerConnection)> = self
+        let mut candidates: Vec<_> = self
             .peers
             .iter()
             .filter_map(|(id, peer_data)| {
@@ -1315,8 +1699,8 @@ impl PeerTableServer {
                 {
                     None
                 } else {
-                    let connection = peer_data.connection.clone()?;
-                    Some((*id, peer_data.score, peer_data.requests, connection))
+                    let connection = peer_data.connection.as_ref()?;
+                    Some((id, peer_data.score, peer_data.requests, connection))
                 }
             })
             .collect();
@@ -1325,7 +1709,7 @@ impl PeerTableServer {
         candidates
             .into_iter()
             .take(n)
-            .map(|(id, _, _, conn)| (id, conn))
+            .map(|(id, _, _, conn)| (*id, conn.clone()))
             .collect()
     }
 
@@ -1356,7 +1740,32 @@ impl PeerTableServer {
         }
     }
 
+    #[allow(clippy::arithmetic_side_effects)]
     fn do_get_contact_to_initiate(&mut self) -> Option<Contact> {
+        // Prefer fork-validated snap-capable ENRs (from DNS discovery or discv5) before
+        // drawing randomly from the full discovery pool.
+        while let Some(node_id) = self.snap_priority_pool.pop_front() {
+            self.snap_priority_set.remove(&node_id);
+            if self.peers.contains_key(&node_id)
+                || self.already_tried_peers.contains(&node_id)
+                || self
+                    .get_contact_or_replacement(&node_id)
+                    .map(|c| !c.knows_us || c.unwanted || c.passes_filter == Some(false))
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(node) = self.connection_pool.get(&node_id).cloned() else {
+                continue;
+            };
+            self.already_tried_peers.insert(node_id);
+            let contact = self
+                .get_contact_or_replacement(&node_id)
+                .cloned()
+                .unwrap_or_else(|| Contact::new(node, DiscoveryProtocol::Discv5));
+            return Some(contact);
+        }
+
         // Draw from the flat connection pool using O(1) random index probing.
         // Pick a random start index and scan forward (wrapping) until we find
         // an eligible candidate or complete a full loop.
@@ -1399,6 +1808,7 @@ impl PeerTableServer {
     }
 
     /// Get the `count` closest nodes from the connection pool, sorted by XOR distance to `target`.
+    #[allow(clippy::indexing_slicing)]
     fn do_get_closest_from_pool(&self, target: H256, count: usize) -> Vec<(H256, Node)> {
         let mut nodes: Vec<(H256, Node, H256)> = Vec::with_capacity(count);
 
@@ -1414,7 +1824,7 @@ impl PeerTableServer {
             }
         }
 
-        nodes.sort_by(|a, b| a.2.cmp(&b.2));
+        nodes.sort_by_key(|a| a.2);
         nodes.into_iter().map(|(id, node, _)| (id, node)).collect()
     }
 
@@ -1468,6 +1878,7 @@ impl PeerTableServer {
     }
 
     /// Get closest nodes using raw XOR distance for accurate ordering.
+    #[allow(clippy::indexing_slicing)]
     fn do_get_closest_nodes(&self, node_id: H256) -> Vec<Node> {
         #[cfg(feature = "metrics")]
         let scan_start = std::time::Instant::now();
@@ -1499,6 +1910,7 @@ impl PeerTableServer {
     /// Uses the discv5 spec log-distance: `floor(log2(XOR))` for non-zero XOR.
     /// Distance 0 is reserved for the local node itself (handled by the caller),
     /// so contacts start at distance >= 1.
+    #[allow(clippy::as_conversions)]
     fn do_get_nodes_at_distances(&self, distances: &[u32]) -> Vec<NodeRecord> {
         self.iter_contacts()
             .filter_map(|(contact_id, contact)| {
@@ -1587,6 +1999,8 @@ impl PeerTableServer {
                     continue;
                 }
 
+                let has_snap = node_record.pairs().snap.is_some();
+
                 // Always add to the connection pool (regardless of k-bucket capacity)
                 self.insert_to_connection_pool(node_id, node.clone());
 
@@ -1603,6 +2017,7 @@ impl PeerTableServer {
                     // Filtered here, before the mutable borrow, and only when
                     // the record is newer than the one we already hold.
                     let passes_filter = should_update.then(|| self.filter.accepts(&node_record));
+                    let mut updated_node_for_pool = None;
                     if let Some(contact) = self.get_contact_or_replacement_mut(&node_id) {
                         contact.add_protocol(DiscoveryProtocol::Discv5);
                         if should_update {
@@ -1611,10 +2026,32 @@ impl PeerTableServer {
                                 contact.validation_timestamp = None;
                                 contact.ping_id = None;
                             }
+                            updated_node_for_pool = Some(node.clone());
                             contact.node = node;
                             contact.record = Some(node_record);
                             contact.passes_filter = passes_filter;
                         }
+                    }
+                    if let Some(updated_node) = updated_node_for_pool {
+                        // Refresh endpoint in `connection_pool` so evicted snap candidates never
+                        // fall back to stale pre-update IP/port pairs on requeue.
+                        self.connection_pool.insert(node_id, updated_node);
+                    }
+                    let (retained_has_snap, effective_passes, is_unwanted) = self
+                        .get_contact_or_replacement(&node_id)
+                        .map(|c| {
+                            (
+                                c.record.as_ref().is_some_and(|r| r.pairs().snap.is_some()),
+                                c.passes_filter,
+                                c.unwanted,
+                            )
+                        })
+                        .unwrap_or((false, None, false));
+                    if retained_has_snap && effective_passes == Some(true) && !is_unwanted {
+                        self.record_known_snap_candidate(node_id);
+                        self.enqueue_snap_priority(node_id);
+                    } else if should_update {
+                        self.known_snap_candidates.shift_remove(&node_id);
                     }
                 } else {
                     let passes_filter = self.filter.accepts(&node_record);
@@ -1622,6 +2059,10 @@ impl PeerTableServer {
                     contact.passes_filter = Some(passes_filter);
                     contact.record = Some(node_record);
                     self.insert_contact(node_id, contact);
+                    if has_snap && passes_filter {
+                        self.record_known_snap_candidate(node_id);
+                        self.enqueue_snap_priority(node_id);
+                    }
                     METRICS.record_new_discovery().await;
                 }
             }
@@ -1643,6 +2084,11 @@ impl PeerTableServer {
     /// score. Also returns the peer's advertised capabilities so callers can derive
     /// the negotiated protocol version (needed where the wire format differs between
     /// versions, e.g. receipts across eth/69 and eth/70).
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::indexing_slicing
+    )]
     fn do_get_random_peer(
         &self,
         capabilities: Vec<Capability>,
@@ -1709,7 +2155,7 @@ impl PeerTableServer {
 pub type PeerTable = ActorRef<PeerTableServer>;
 
 /// Whether `record` is validly signed and its `secp256k1` key belongs to `node_id`.
-fn is_signed_record_of(record: &NodeRecord, node_id: H256) -> bool {
+pub(crate) fn is_signed_record_of(record: &NodeRecord, node_id: H256) -> bool {
     let Some(key) = record
         .pairs()
         .secp256k1
@@ -1810,6 +2256,102 @@ mod tests {
         PeerTableServer::new(H256::zero(), 10, Box::new(filter))
     }
 
+    #[tokio::test]
+    async fn ranking_respects_negotiated_version_exclusions_and_capacity() {
+        let mut table = table_with(FixedAnswer(true));
+        let caps = [Capability::snap(1)];
+        let mut add = |seed, version, score, requests| {
+            let (id, contact) = dummy_contact(seed);
+            let mut peer = PeerData::new(
+                contact.node,
+                None,
+                Some(PeerConnection::unestablished()),
+                vec![Capability::snap(1), Capability::snap(2)],
+                None,
+            );
+            peer.negotiated_capabilities = vec![Capability::snap(version)];
+            peer.score = score;
+            peer.requests = requests;
+            table.peers.insert(id, peer);
+            id
+        };
+        let first = add(1, 1, 10, 0);
+        let second = add(2, 1, 11, 2);
+        add(3, 1, MAX_SCORE, MAX_CONCURRENT_REQUESTS_PER_PEER);
+        add(4, 2, MAX_SCORE, 0);
+        assert_eq!(table.do_get_best_peer(&caps).map(|p| p.0), Some(first));
+        assert_eq!(
+            table
+                .do_get_best_peer_excluding(&caps, &[first])
+                .map(|p| p.0),
+            Some(second)
+        );
+        assert!(
+            table
+                .do_get_best_peer_excluding(&caps, &[first, second])
+                .is_none()
+        );
+        let ranked = table
+            .do_get_best_n_peers(&caps, 4)
+            .into_iter()
+            .map(|p| p.0)
+            .collect::<Vec<_>>();
+        assert_eq!(ranked, [first, second]);
+    }
+
+    /// Measure the Spawned call, selection and permit return together. The
+    /// table contains 100 eligible peers with no network requests in flight.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "peer selection latency benchmark"]
+    async fn snap_peer_selection() {
+        let table = PeerTableServer::spawn_with_filter(H256::zero(), 100, FixedAnswer(true));
+        let caps = vec![Capability::snap(1)];
+        for i in 0..100 {
+            let (_, contact) = dummy_contact(i);
+            assert!(
+                table
+                    .new_connected_peer(
+                        contact.node,
+                        PeerConnection::unestablished(),
+                        ConnectionId::next(),
+                        caps.clone(),
+                        caps.clone(),
+                        None,
+                        false,
+                    )
+                    .await
+                    .expect("register")
+                    .is_some()
+            );
+        }
+        for workers in [1, 8] {
+            let start = std::time::Instant::now();
+            let mut requests = tokio::task::JoinSet::new();
+            for _ in 0..workers {
+                let table = table.clone();
+                let caps = caps.clone();
+                requests.spawn(async move {
+                    for _ in 0..(20000 / workers) {
+                        let pick = table
+                            .get_best_peer(caps.clone())
+                            .await
+                            .expect("peer table")
+                            .expect("available peer");
+                        drop(pick);
+                    }
+                });
+            }
+            while let Some(result) = requests.join_next().await {
+                result.expect("selection task");
+            }
+            assert_eq!(table.peer_count().await.expect("drain"), 100);
+            eprintln!(
+                "workers={workers} selections=20000 elapsed_us={}",
+                start.elapsed().as_micros()
+            );
+        }
+    }
+
     /// A node keeps the connection that registered first. A second connection to
     /// the same node is refused, so closing it cannot take the live entry away.
     #[tokio::test]
@@ -1830,11 +2372,11 @@ mod tests {
         };
 
         assert!(
-            register(first, false).await.unwrap(),
+            register(first, false).await.unwrap().is_some(),
             "the first connection registers"
         );
         assert!(
-            !register(second, true).await.unwrap(),
+            register(second, true).await.unwrap().is_none(),
             "the second connection is refused"
         );
 
@@ -2255,5 +2797,86 @@ mod tests {
         let mut remote = H256::zero();
         remote.0[0] = 0x80;
         assert_eq!(bucket_index(&local, &remote), Some(255));
+    }
+
+    #[tokio::test]
+    async fn snap_enr_contacts_are_prioritized_for_outbound_dialing() {
+        use crate::types::INITIAL_ENR_SEQ;
+        use secp256k1::SecretKey;
+        use std::net::Ipv4Addr;
+
+        struct AlwaysAccept;
+        impl PeerFilter for AlwaysAccept {
+            fn accepts(&self, _record: &NodeRecord) -> bool {
+                true
+            }
+        }
+
+        let table = PeerTableServer::spawn_with_filter(H256::zero(), 100, AlwaysAccept);
+
+        // Seed 50 plain non-snap discv4 contacts first.
+        let mut plain_nodes = Vec::new();
+        for i in 1u8..=50 {
+            let sk = SecretKey::from_byte_array(&[i; 32]).unwrap();
+            let pk = crate::utils::public_key_from_signing_key(&sk);
+            plain_nodes.push(Node::new(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)),
+                30303,
+                30303,
+                pk,
+            ));
+        }
+        table
+            .new_contacts(plain_nodes, DiscoveryProtocol::Discv4)
+            .unwrap();
+
+        // Now add 3 signed ENRs advertising `snap` capability (like snap DNS bootstrap).
+        let mut snap_ids = Vec::new();
+        let mut snap_records = Vec::new();
+        for i in 101u8..=103 {
+            let sk = SecretKey::from_byte_array(&[i; 32]).unwrap();
+            let pk = crate::utils::public_key_from_signing_key(&sk);
+            let node = Node::new(IpAddr::V4(Ipv4Addr::new(10, 0, 1, i)), 30303, 30303, pk);
+            let mut record = NodeRecord::from_node(&node, INITIAL_ENR_SEQ, &sk).unwrap();
+            record
+                .edit(&sk, |pairs| {
+                    pairs.snap = Some(vec![1]);
+                })
+                .unwrap();
+            snap_ids.push(node.node_id());
+            snap_records.push(record);
+        }
+        table.new_contact_records(snap_records).unwrap();
+
+        // The first 3 contacts drawn for dialing must be the 3 snap-capable ENRs.
+        let mut dialed = Vec::new();
+        for _ in 0..3 {
+            let c = table
+                .get_contact_to_initiate()
+                .await
+                .unwrap()
+                .expect("should return snap contact");
+            dialed.push(c.node.node_id());
+        }
+        assert_eq!(dialed, snap_ids);
+
+        // Re-submitting tried snap candidates after DNS wraparound must re-queue non-unwanted
+        // snap peers ahead of the random non-snap pool without duplicating entries.
+        table.set_unwanted(snap_ids[0]).unwrap();
+        table.requeue_snap_candidates().unwrap();
+
+        let mut redialed = Vec::new();
+        for _ in 0..2 {
+            let c = table
+                .get_contact_to_initiate()
+                .await
+                .unwrap()
+                .expect("should return requeued snap contact");
+            redialed.push(c.node.node_id());
+        }
+        redialed.sort();
+        let mut expected = vec![snap_ids[1], snap_ids[2]];
+        expected.sort();
+        assert_eq!(redialed, expected);
     }
 }

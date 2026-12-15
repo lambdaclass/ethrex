@@ -1,0 +1,21 @@
+Planted bug for the block_headers fuzz target (see .github/workflows/pr-daily_fuzz.yaml).
+Computes a GetBlockHeaders step as `skip + 1` unchecked again, so a peer asking with
+skip = u64::MAX overflows: a panic with overflow checks (as the fuzz build has), a
+step of 0 that serves one header `limit` times in release. The scheduled job applies
+this and requires a short fuzz run to crash here; pull requests only check that it
+still applies.
+
+Expect: crates/networking/p2p/rlpx/eth/blocks.rs
+Expect: attempt to add with overflow
+
+--- a/crates/networking/p2p/rlpx/eth/blocks.rs
++++ b/crates/networking/p2p/rlpx/eth/blocks.rs
+@@ -99,7 +99,7 @@
+     /// (`skip + 1`) nor the next number may overflow: a wrapped step of 0 would repeat
+     /// the same header up to the limit, and debug builds would panic.
+     pub fn next_number(&self, number: BlockNumber) -> Option<BlockNumber> {
+-        let step = self.skip.checked_add(1)?;
++        let step = self.skip + 1;
+         if self.reverse {
+             number.checked_sub(step)
+         } else {
