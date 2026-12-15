@@ -249,7 +249,8 @@ pub async fn process_storage_ranges_request_bounded(
 
             // A range that does not hold the account's whole storage (it starts past the
             // first slot, or stops before the last one) is proven at both edges. The proof
-            // only covers this account, so it ends the reply.
+            // only covers this account, so it ends the reply. A range that starts past the last
+            // slot is an empty list, which its proof tells from a missing state (snap/1).
             if !origin.is_zero() || res_capped {
                 proof = proof_to_encodable(trie_ctx.get_storage_range_proof(
                     *hashed_address,
@@ -257,7 +258,8 @@ pub async fn process_storage_ranges_request_bounded(
                     origin,
                     account_slots.last().map(|acc| acc.hash),
                 )?);
-                if !account_slots.is_empty() {
+                // Without a proof, an empty list would claim the account has no storage.
+                if !account_slots.is_empty() || !proof.is_empty() {
                     slots.push(account_slots);
                 }
                 break;
@@ -1174,7 +1176,7 @@ mod tests {
         )
         .await
         .expect("storage ranges");
-        assert!(res.slots.is_empty());
+        assert!(matches!(res.slots.as_slice(), [slots] if slots.is_empty()));
         assert_eq!(res.proof, expected_single_proof);
 
         // The bounds apply to a single-account request only: with 1,024 duplicate account
@@ -1286,7 +1288,7 @@ mod storage_ranges_tests {
     use ethrex_common::types::{
         AccountInfo, AccountUpdate, Block, BlockHeader, Genesis, GenesisAccount,
     };
-    use ethrex_common::{Address, U256};
+    use ethrex_common::{Address, BigEndianHash, U256};
     use ethrex_crypto::keccak::keccak_hash;
     use ethrex_storage::{EngineType, UpdateBatch};
     use ethrex_trie::verify_range;
@@ -1751,6 +1753,29 @@ mod storage_ranges_tests {
             &cut.slots[0],
             &cut.proof
         ));
+    }
+
+    /// A single-account range that starts past the last slot is one empty list, the requested
+    /// account's, with the proof that no slot is left: an empty reply would say the node
+    /// lacks the state.
+    #[tokio::test]
+    async fn a_range_past_the_last_slot_is_an_empty_list_with_its_proof() {
+        let state = state().await;
+        let (storage_root, four) = state.storage(state.four_slots);
+        let after_last = H256::from_uint(&(U256::from_big_endian(&four[3].0.0) + 1));
+        for origin in [after_last, H256::repeat_byte(0xff)] {
+            let response = state
+                .storage_ranges(
+                    vec![state.four_slots],
+                    origin,
+                    H256::repeat_byte(0xff),
+                    1 << 20,
+                )
+                .await;
+            assert!(matches!(response.slots.as_slice(), [list] if list.is_empty()));
+            assert!(!response.proof.is_empty());
+            assert!(!verify(storage_root, origin, &[], &response.proof));
+        }
     }
 
     /// A single-account range that stops at `limitHash` before the last slot carries the

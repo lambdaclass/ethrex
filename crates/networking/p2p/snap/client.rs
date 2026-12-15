@@ -4640,21 +4640,30 @@ mod storage_range_tail_tests {
         }
     }
 
-    /// An interval that starts past the account's last slot is answered with no slot and the
-    /// proof that none is left. That completes it: the account is done after one request,
-    /// and the peer is credited for its answer.
+    /// An interval that starts past the account's last slot is answered with the account's
+    /// empty slot list and the proof that no slot is left. That completes it: the account is
+    /// done after one request, and the peer is credited for its answer. So it is when the peer
+    /// leaves the empty list out.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_interval_past_the_last_slot_completes_on_its_proof() {
-        let state = state(4).await;
-        let download = download_interval(&state, after(state.slots[3]), |_, reply| {
-            assert!(reply.slots.is_empty());
-            assert!(!reply.proof.is_empty());
-        })
-        .await;
-        assert_eq!(download.requests, 1);
-        assert!(download.roots.accounts_with_storage_root.is_empty());
-        assert!(download.roots.healed_accounts.contains(&state.account));
-        assert_eq!(download.peer_score, 1);
+        for slots in [1, 4] {
+            let state = state(slots).await;
+            let past_the_last = after(*state.slots.last().expect("slot"));
+            for leave_the_list_out in [false, true] {
+                let download = download_interval(&state, past_the_last, move |_, reply| {
+                    assert!(matches!(reply.slots.as_slice(), [list] if list.is_empty()));
+                    assert!(!reply.proof.is_empty());
+                    if leave_the_list_out {
+                        reply.slots.clear();
+                    }
+                })
+                .await;
+                assert_eq!(download.requests, 1);
+                assert!(download.roots.accounts_with_storage_root.is_empty());
+                assert!(download.roots.healed_accounts.contains(&state.account));
+                assert_eq!(download.peer_score, 1);
+            }
+        }
     }
 
     /// An empty reply whose proof holds a slot of the interval does not complete it, though the
