@@ -2100,7 +2100,6 @@ async fn ethrexdb_snap1_zero_rocksdb_trie_and_resumes_flat_staging_checkpoint() 
     use super::storage_ingest::{
         CleanEmptyScope, StorageRangeDeferralMode, stream_storage_ranges_flat,
     };
-    use std::collections::HashMap;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let genesis = load_l1_genesis_clean();
@@ -2160,7 +2159,8 @@ async fn ethrexdb_snap1_zero_rocksdb_trie_and_resumes_flat_staging_checkpoint() 
     // 2. A stale zombie slot `0xdead` on contract #11 (unverified) to prove P1-2 complete-range replacement.
     // 3. An obsolete abandoned-fork contract whose bytecode DOES NOT EXIST on any peer (P0-2).
     let staging_dir = client_dir.join(FLAT_STAGING_DIR_NAME);
-    let mut verified_roots_map: HashMap<H256, H256> = HashMap::new();
+    let mut verified_roots_map = crate::sync::verified_roots::VerifiedStorageRoots::new();
+    let mut verified_pairs: Vec<(H256, H256)> = Vec::new();
     let mut unverified_roots: Vec<(H256, H256)> = Vec::new();
     {
         let staging = SnapFlatStaging::open_fresh(staging_dir.clone()).expect("open stage");
@@ -2182,6 +2182,7 @@ async fn ethrexdb_snap1_zero_rocksdb_trie_and_resumes_flat_staging_checkpoint() 
                     .write_storage_batch(shard_for_account(acct_hash), slots)
                     .expect("write slots");
                 verified_roots_map.insert(acct_hash, st.storage_root);
+                verified_pairs.push((acct_hash, st.storage_root));
             } else {
                 unverified_roots.push((acct_hash, st.storage_root));
                 if idx == 10 {
@@ -2257,7 +2258,7 @@ async fn ethrexdb_snap1_zero_rocksdb_trie_and_resumes_flat_staging_checkpoint() 
         let probe_dir = dir.path().join("reuse_probe");
         let probe_staging = Arc::new(SnapFlatStaging::open_fresh(probe_dir).expect("probe stage"));
         let mut probe_roots = AccountStorageRoots::default();
-        for (&acct, &root) in &verified_roots_map {
+        for &(acct, root) in &verified_pairs {
             probe_roots.record_verified_storage_root(acct, root);
             probe_roots
                 .accounts_with_storage_root
@@ -4093,7 +4094,7 @@ async fn clean_multi_interval_bulk_storage_skips_rescan_while_dirty_partial_stil
         );
         assert_eq!(
             storage_accounts.verified_storage_roots.get(&clean_hash),
-            Some(&clean_acct.storage_root),
+            Some(clean_acct.storage_root),
             "clean multi-interval contract must be promoted directly to verified_storage_roots"
         );
         let (local_root, _) = staging
@@ -4219,7 +4220,7 @@ async fn clean_multi_interval_bulk_storage_skips_rescan_while_dirty_partial_stil
         assert!(storage_accounts.healed_accounts.is_empty());
         assert_eq!(
             storage_accounts.verified_storage_roots.get(&dirty_hash),
-            Some(&dirty_acct.storage_root)
+            Some(dirty_acct.storage_root)
         );
         let (local_root, _) = staging
             .build_storage_hash_index(dirty_hash, 3)
@@ -5747,22 +5748,22 @@ async fn early_flat_storage_pipeline_streams_and_handles_mid_overlap_pivot_refre
 
     assert_eq!(
         early_out.verified_roots.get(&p1_hash_acct(proxy1)),
-        Some(&st_p2(proxy1).storage_root),
+        Some(st_p2(proxy1).storage_root),
         "proxy1 must be verified during early overlap"
     );
     assert_eq!(
         early_out.verified_roots.get(&p1_hash_acct(proxy2)),
-        Some(&st_p2(proxy2).storage_root),
+        Some(st_p2(proxy2).storage_root),
         "shared-root proxy2 must be fanned out and verified during early overlap"
     );
     assert_eq!(
         early_out.verified_roots.get(&p1_hash_acct(changing)),
-        Some(&st_p2(changing).storage_root),
+        Some(st_p2(changing).storage_root),
         "changing contract must be updated to Pivot 2 root after mid-overlap pivot refresh"
     );
-    assert!(early_out.touched_accounts.contains(&p1_hash_acct(proxy1)));
-    assert!(early_out.touched_accounts.contains(&p1_hash_acct(proxy2)));
-    assert!(early_out.touched_accounts.contains(&p1_hash_acct(changing)));
+    assert!(early_out.was_touched(&p1_hash_acct(proxy1)));
+    assert!(early_out.was_touched(&p1_hash_acct(proxy2)));
+    assert!(early_out.was_touched(&p1_hash_acct(changing)));
 
     // Write Pivot 2 accounts to flat staging and ingest directly into EthrexDB v6:
     // MUST reproduce EXACT Pivot 2 `state_root` (proving zero stale Pivot 1 slot resurrection!).
@@ -6626,7 +6627,7 @@ async fn disk_backed_cursor_sliding_window_with_empty_pending_map_converges_exac
     for (acct_hash, expected_root) in expected_bulk_roots {
         assert_eq!(
             roots.verified_storage_roots.get(&acct_hash),
-            Some(&expected_root)
+            Some(expected_root)
         );
         let (computed_root, _) = staging
             .build_storage_hash_index(acct_hash, 2)
@@ -6635,4 +6636,344 @@ async fn disk_backed_cursor_sliding_window_with_empty_pending_map_converges_exac
     }
 
     server_handle.abort();
+}
+
+/// Phase 2.5 P1-1 regression test: three consecutive pivots P0 -> P1 -> P2!
+/// 1. At P0, contract A completes in a single full-range response (entering `verified_storage_roots`
+///    WITHOUT entering `storage_touched_accounts`).
+/// 2. At P1, a storage slot is deleted and state healing invalidates A (`mark_account_storage_changed`),
+///    then P1 reconciliation drains `invalidated_verified_accounts` while A remains in `healed_accounts`.
+/// 3. At P2, A's storage mutates again and is downloaded via multi-interval partial ranges under
+///    `CleanEmptyScope::All`. `persisted_storage_accounts` MUST permanently block clean-empty
+///    promotion so the deleted P0 slot cannot survive as falsely verified; delta healing removes the
+///    deleted slot, converges exact P2 storage root, and survives checkpoint commit + reopen!
+#[tokio::test]
+async fn three_pivot_p0_single_p1_delete_p2_multi_interval_blocks_clean_empty_and_preserves_exact_root()
+ {
+    use super::flat_healing::{FlatHealingTimings, FlatStorageHealOutcome, heal_flat_storage};
+    use super::flat_staging::{SnapFlatStaging, shard_for_account};
+    use super::storage_ingest::{
+        CleanEmptyScope, StorageRangeDeferralMode, stream_storage_ranges_flat,
+    };
+    use crate::sync::AccountStorageRoots;
+    use std::collections::HashSet;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let genesis = load_l1_genesis_clean();
+    let staging_dir = dir.path().join("flat_staging");
+    let staging = Arc::new(SnapFlatStaging::open_fresh(staging_dir.clone()).expect("open staging"));
+
+    let contract_addr = Address::from_low_u64_be(0x4242_0001);
+    let contract_hash = keccak(contract_addr.as_bytes());
+    let deleted_slot_key = U256::from(777);
+    let deleted_slot_hash = keccak(deleted_slot_key.to_big_endian());
+
+    // Pivot P0: 3 slots including `deleted_slot_key`.
+    let mut alloc_p0: BTreeMap<Address, GenesisAccount> = BTreeMap::new();
+    let mut storage_p0: BTreeMap<U256, U256> = BTreeMap::new();
+    storage_p0.insert(U256::from(1), U256::from(11));
+    storage_p0.insert(deleted_slot_key, U256::from(0xdead_beefu64));
+    storage_p0.insert(U256::from(2), U256::from(22));
+    alloc_p0.insert(
+        contract_addr,
+        GenesisAccount {
+            nonce: 1,
+            balance: U256::zero(),
+            code: Bytes::from_static(&[0x60, 0x00]),
+            storage: storage_p0,
+        },
+    );
+    let mut provider_p0 = Store::new("", EngineType::InMemory).expect("p0 store");
+    provider_p0
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("p0 genesis");
+    let mut pivot_p0 = genesis.get_block();
+    pivot_p0.header.parent_hash = pivot_p0.hash();
+    pivot_p0.header.number = 1;
+    pivot_p0.header.timestamp = current_unix_time();
+    pivot_p0.header.state_root = provider_p0
+        .setup_genesis_state_trie(alloc_p0)
+        .await
+        .expect("p0 seed");
+    pivot_p0.header.hash = Default::default();
+    let pivot_p0_hash = pivot_p0.hash();
+    provider_p0
+        .add_block(pivot_p0.clone())
+        .await
+        .expect("add p0");
+    provider_p0
+        .forkchoice_update(vec![(1, pivot_p0_hash)], 1, pivot_p0_hash, None, None)
+        .await
+        .expect("fcu p0");
+
+    let acct_p0 = provider_p0
+        .get_account_state_by_root_and_acc_hash(pivot_p0.header.state_root, contract_hash)
+        .expect("read p0")
+        .expect("p0 present");
+    staging
+        .write_account_batch(
+            shard_for_account(contract_hash),
+            vec![(contract_hash, acct_p0)],
+        )
+        .expect("stage p0 acct");
+    staging.flush_all_overlays().expect("flush p0");
+
+    let server_p0 = p2p_context(92, provider_p0.clone());
+    server_p0.blockchain.set_synced();
+    let server_p0_node = server_p0.local_node.clone();
+    let server_p0_handle = tokio::spawn(serve_p2p_requests(server_p0));
+    let mut client_store_p0 = open_hybrid_store(&dir.path().join("client_p0"));
+    client_store_p0
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("client p0 genesis");
+    let client_p0 = p2p_context(93, client_store_p0);
+    client_p0.blockchain.set_state_sync_needs_trie_nodes(true);
+    let initiator_p0 = RLPxInitiator::spawn(client_p0.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    initiator_p0.initiate(server_p0_node).expect("dial p0");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while client_p0.table.peer_count().await.expect("count") < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("connect p0");
+    let mut peers = PeerHandler::new(client_p0.table.clone(), initiator_p0);
+
+    let mut roots = AccountStorageRoots::default();
+    roots
+        .verified_storage_roots
+        .set_spill_dir(staging.verified_roots_spill_dir());
+    roots
+        .accounts_with_storage_root
+        .insert(contract_hash, (Some(acct_p0.storage_root), Vec::new()));
+
+    // 1. P0 single-response complete bulk download -> enters `verified_storage_roots` cleanly.
+    let stats_p0 = stream_storage_ranges_flat(
+        &mut peers,
+        &mut roots,
+        &pivot_p0.header,
+        &staging,
+        StorageRangeDeferralMode::FreshRootsInitialBulk,
+        false,
+        CleanEmptyScope::All,
+    )
+    .await
+    .expect("p0 bulk storage");
+    assert_eq!(stats_p0.accounts_completed, 1);
+    assert!(
+        stats_p0.touched_accounts.is_empty(),
+        "single-response complete download does not enter stats.touched_accounts"
+    );
+    assert_eq!(
+        roots.verified_storage_roots.get(&contract_hash),
+        Some(acct_p0.storage_root)
+    );
+    server_p0_handle.abort();
+
+    // 2. Pivot P1: `deleted_slot_key` is deleted! Simulate state healing invalidating A and P1
+    //    reconciliation consuming `invalidated_verified_accounts` before P2 arrives.
+    let p1_root = keccak(b"pivot-p1-root");
+    roots.mark_account_storage_changed(contract_hash, p1_root);
+    assert!(roots.invalidated_verified_accounts.contains(&contract_hash));
+    assert!(roots.delta_heal_eligible_accounts.contains(&contract_hash));
+    assert!(roots.persisted_storage_accounts.contains(&contract_hash));
+    assert!(!roots.verified_storage_roots.contains_key(&contract_hash));
+    // P1 reconciliation drains `invalidated_verified_accounts`, leaving `delta_heal_eligible_accounts`
+    // and `persisted_storage_accounts` intact across P1 -> P2!
+    let _ = std::mem::take(&mut roots.invalidated_verified_accounts);
+    assert!(roots.delta_heal_eligible_accounts.contains(&contract_hash));
+    assert!(roots.persisted_storage_accounts.contains(&contract_hash));
+
+    // 3. Pivot P2: `deleted_slot_key` stays deleted, plus slot 3 is added (multi-interval bulk!).
+    let mut alloc_p2: BTreeMap<Address, GenesisAccount> = BTreeMap::new();
+    let mut storage_p2: BTreeMap<U256, U256> = BTreeMap::new();
+    storage_p2.insert(U256::from(1), U256::from(11));
+    storage_p2.insert(U256::from(2), U256::from(222));
+    storage_p2.insert(U256::from(3), U256::from(333));
+    alloc_p2.insert(
+        contract_addr,
+        GenesisAccount {
+            nonce: 2,
+            balance: U256::zero(),
+            code: Bytes::from_static(&[0x60, 0x00]),
+            storage: storage_p2,
+        },
+    );
+    let mut provider_p2 = Store::new("", EngineType::InMemory).expect("p2 store");
+    provider_p2
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("p2 genesis");
+    let mut pivot_p2 = genesis.get_block();
+    pivot_p2.header.parent_hash = pivot_p2.hash();
+    pivot_p2.header.number = 2;
+    pivot_p2.header.timestamp = current_unix_time();
+    pivot_p2.header.state_root = provider_p2
+        .setup_genesis_state_trie(alloc_p2)
+        .await
+        .expect("p2 seed");
+    pivot_p2.header.hash = Default::default();
+    let pivot_p2_hash = pivot_p2.hash();
+    provider_p2
+        .add_block(pivot_p2.clone())
+        .await
+        .expect("add p2");
+    provider_p2
+        .forkchoice_update(vec![(2, pivot_p2_hash)], 2, pivot_p2_hash, None, None)
+        .await
+        .expect("fcu p2");
+
+    let acct_p2 = provider_p2
+        .get_account_state_by_root_and_acc_hash(pivot_p2.header.state_root, contract_hash)
+        .expect("read p2")
+        .expect("p2 present");
+    staging
+        .write_account_batch(
+            shard_for_account(contract_hash),
+            vec![(contract_hash, acct_p2)],
+        )
+        .expect("stage p2 acct");
+    staging.flush_all_overlays().expect("flush p2");
+
+    let server_p2 = p2p_context(94, provider_p2.clone());
+    server_p2.blockchain.set_synced();
+    let server_p2_node = server_p2.local_node.clone();
+    let server_p2_handle = tokio::spawn(serve_p2p_requests(server_p2));
+    let mut client_store_p2 = open_hybrid_store(&dir.path().join("client_p2"));
+    client_store_p2
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("client p2 genesis");
+    let client_p2 = p2p_context(95, client_store_p2);
+    client_p2.blockchain.set_state_sync_needs_trie_nodes(true);
+    let initiator_p2 = RLPxInitiator::spawn(client_p2.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    initiator_p2.initiate(server_p2_node).expect("dial p2");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while client_p2.table.peer_count().await.expect("count") < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("connect p2");
+    let mut peers_p2 = PeerHandler::new(client_p2.table.clone(), initiator_p2);
+
+    // Even if forced into multi-interval bulk download under `CleanEmptyScope::All` (two explicit
+    // intervals covering [0..mid] and [mid+1..MAX], so `replace_existing_slots` is NOT triggered),
+    // `persisted_storage_accounts` MUST block clean-empty promotion and keep A in `healed_accounts`!
+    let mid = {
+        let mut b = [0u8; 32];
+        b[0] = 0x80;
+        H256::from(b)
+    };
+    let mid_minus_1 = {
+        let mut b = [0xffu8; 32];
+        b[0] = 0x7f;
+        H256::from(b)
+    };
+    roots.healed_accounts.remove(&contract_hash);
+    roots.accounts_with_storage_root.insert(
+        contract_hash,
+        (
+            Some(acct_p2.storage_root),
+            vec![(H256::zero(), mid_minus_1), (mid, H256::repeat_byte(0xff))],
+        ),
+    );
+    let _ = stream_storage_ranges_flat(
+        &mut peers_p2,
+        &mut roots,
+        &pivot_p2.header,
+        &staging,
+        StorageRangeDeferralMode::FreshRootsInitialBulk,
+        true,
+        CleanEmptyScope::All,
+    )
+    .await
+    .expect("p2 multi-interval bulk");
+
+    assert!(
+        roots.healed_accounts.contains(&contract_hash),
+        "previously persisted contract MUST stay in healed_accounts after multi-interval download"
+    );
+    assert!(
+        !roots.verified_storage_roots.contains_key(&contract_hash),
+        "previously persisted contract MUST NOT be falsely marked verified while P0 deleted slot remains"
+    );
+    // Confirm the stale deleted slot is indeed still in staging before delta healing runs!
+    let slots_before_heal = staging
+        .scan_slots_range(contract_hash, H256::zero(), H256::repeat_byte(0xff))
+        .expect("scan before heal");
+    assert!(
+        slots_before_heal
+            .iter()
+            .any(|(k, _)| *k == deleted_slot_hash),
+        "stale P0 slot must still be present before delta healing"
+    );
+
+    // Delta healing catches and tombstones the deleted P0 slot, converging exact P2 root!
+    let mut start_group = 0usize;
+    let mut leafs_healed = 0u64;
+    let mut timings = FlatHealingTimings::default();
+    let heal_out = heal_flat_storage(
+        pivot_p2.header.state_root,
+        &staging,
+        &mut roots,
+        &HashSet::new(),
+        &mut start_group,
+        &mut peers_p2,
+        current_unix_time() + 60,
+        &mut leafs_healed,
+        &mut timings,
+    )
+    .await
+    .expect("p2 delta heal");
+    assert_eq!(heal_out, FlatStorageHealOutcome::Complete);
+    assert!(roots.healed_accounts.is_empty());
+    assert_eq!(
+        roots.verified_storage_roots.get(&contract_hash),
+        Some(acct_p2.storage_root)
+    );
+    let (computed_root, _) = staging
+        .build_storage_hash_index(contract_hash, 2)
+        .expect("p2 storage hash index");
+    assert_eq!(computed_root, acct_p2.storage_root);
+
+    // Commit manifest and reopen staging: verify exact storage equivalence & verified_storage_roots!
+    let genesis_hash = genesis.get_block().hash();
+    staging
+        .commit_manifest(
+            genesis_hash,
+            true,
+            pivot_p2.header.number,
+            pivot_p2.header.hash(),
+            pivot_p2.header.state_root,
+            &roots.verified_storage_roots,
+        )
+        .expect("commit p2 manifest");
+    drop(roots);
+    drop(staging);
+
+    let (reopened_staging, resumed_progress) =
+        SnapFlatStaging::open_or_resume(staging_dir, genesis_hash).expect("reopen staging");
+    let progress = resumed_progress.expect("manifest restored");
+    assert_eq!(
+        progress.verified_storage_roots.get(&contract_hash),
+        Some(acct_p2.storage_root)
+    );
+    let (reopened_root, _) = reopened_staging
+        .build_storage_hash_index(contract_hash, 2)
+        .expect("reopened hash index");
+    assert_eq!(reopened_root, acct_p2.storage_root);
+    let slots_after = reopened_staging
+        .scan_slots_range(contract_hash, H256::zero(), H256::repeat_byte(0xff))
+        .expect("scan after reopen");
+    assert!(
+        !slots_after.iter().any(|(k, _)| *k == deleted_slot_hash),
+        "deleted P0 slot MUST NOT resurrect after checkpoint reopen"
+    );
+
+    server_p2_handle.abort();
 }

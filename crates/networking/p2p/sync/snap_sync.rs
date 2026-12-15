@@ -2805,6 +2805,9 @@ async fn snap1_ethrexdb_direct_sync(
     .await??;
 
     let mut storage_accounts = AccountStorageRoots::default();
+    storage_accounts
+        .verified_storage_roots
+        .set_spill_dir(staging.verified_roots_spill_dir());
     let mut history = pending.map(|h| h.hashes);
     let mut account_download_ms = 0u64;
     let mut storage_download_ms = 0u64;
@@ -2830,7 +2833,7 @@ async fn snap1_ethrexdb_direct_sync(
         let staging_scan = staging.clone();
         let store_scan = store.clone();
         let (code_tx, mut code_rx) = tokio::sync::mpsc::channel::<Vec<H256>>(8);
-        type ResumedLists = (HashMap<H256, H256>, u64, u64);
+        type ResumedLists = (crate::sync::verified_roots::VerifiedStorageRoots, u64, u64);
         let resume_guard = snap_cycle_barrier(datadir).read_owned().await;
         let cancel_resume = Arc::new(AtomicBool::new(false));
         struct CancelResumeOnDrop(Arc<AtomicBool>);
@@ -2868,8 +2871,7 @@ async fn snap1_ethrexdb_direct_sync(
                                 }
                                 let (acct_hash, acct) = entry?;
                                 if acct.storage_root != *EMPTY_TRIE_HASH {
-                                    if verified_roots_map.get(&acct_hash)
-                                        == Some(&acct.storage_root)
+                                    if verified_roots_map.get(&acct_hash) == Some(acct.storage_root)
                                     {
                                         shard_reused = shard_reused.saturating_add(1);
                                     } else {
@@ -2926,16 +2928,17 @@ async fn snap1_ethrexdb_direct_sync(
             }
             code_hash_collector.flush_if_needed().await?;
         }
-        let (verified_roots_map, resumed_pending_count, reused_count) = scan_handle.await??;
+        let (verified_roots_map, resumed_pending_count, resumed_verified_estimate) =
+            scan_handle.await??;
 
         storage_accounts.verified_storage_roots = verified_roots_map;
-        storage_accounts.reused_storage_accounts = storage_accounts
-            .reused_storage_accounts
-            .saturating_add(reused_count);
+        storage_accounts
+            .verified_storage_roots
+            .set_spill_dir(staging.verified_roots_spill_dir());
         single_pivot = false;
         info!(
             pending_storage_accounts = resumed_pending_count,
-            reused_verified_storage = storage_accounts.reused_storage_accounts,
+            resumed_verified_estimate,
             "Resumed EthrexDB Snap/1 flat staging from verified account checkpoint (disk-backed cursor)"
         );
     } else if history.is_some()
@@ -3021,11 +3024,10 @@ async fn snap1_ethrexdb_direct_sync(
             disk_write_ms = disk_write_ms.saturating_add(early_out.stats.disk_write_ms);
             let early_verified_accounts = early_out.verified_roots.len();
             let early_slots = early_out.stats.slots_downloaded;
-            storage_touched_accounts.extend(early_out.touched_accounts);
-            for (acct, verified_root) in early_out.verified_roots {
-                storage_touched_accounts.insert(acct);
-                storage_accounts.record_verified_storage_root(acct, verified_root);
-            }
+            storage_accounts
+                .verified_storage_roots
+                .extend_from(early_out.verified_roots)
+                .map_err(|e| SyncError::FileSystem(format!("merge early verified roots: {e}")))?;
             if early_verified_accounts > 0 || early_slots > 0 {
                 info!(
                     early_verified_accounts,
@@ -3223,13 +3225,26 @@ async fn snap1_ethrexdb_direct_sync(
             bg_codes.try_push(code_hash_collector.drain_buffer_hints());
 
             if state_done {
-                let healed_candidates: Vec<H256> =
-                    storage_accounts.healed_accounts.iter().copied().collect();
+                const MAX_RECONCILE_CHUNK: usize = 65_536;
+                let mut pending_healed = std::mem::take(&mut storage_accounts.healed_accounts);
+                let mut keep_healed: HashSet<H256> = HashSet::new();
                 let mut refreshed_roots = 0usize;
                 let mut reused_early = 0usize;
                 let mut deferred_delta_heal = 0usize;
                 let mut pruned_empty = 0usize;
-                if !healed_candidates.is_empty() {
+                while !pending_healed.is_empty() {
+                    let mut chunk: Vec<H256> =
+                        Vec::with_capacity(pending_healed.len().min(MAX_RECONCILE_CHUNK));
+                    let mut drained = 0usize;
+                    pending_healed.retain(|&acct| {
+                        if drained < MAX_RECONCILE_CHUNK {
+                            chunk.push(acct);
+                            drained = drained.saturating_add(1);
+                            false
+                        } else {
+                            true
+                        }
+                    });
                     let staging_lookup = staging.clone();
                     let lookup_guard = snap_cycle_barrier(datadir).read_owned().await;
                     let resolved_res = tokio::task::spawn_blocking(move || {
@@ -3238,7 +3253,7 @@ async fn snap1_ethrexdb_direct_sync(
                             ..crate::sync::flat_staging::SHARD_COUNT)
                             .map(|_| Vec::new())
                             .collect();
-                        for acct in healed_candidates {
+                        for acct in chunk {
                             let s = crate::sync::flat_staging::shard_for_account(acct);
                             if let Some(bucket) = by_shard.get_mut(s) {
                                 bucket.push(acct);
@@ -3266,10 +3281,14 @@ async fn snap1_ethrexdb_direct_sync(
                     let resolved = match resolved_res {
                         Ok(Ok(v)) => v,
                         Ok(Err(err)) => {
+                            storage_accounts.healed_accounts.extend(keep_healed);
+                            storage_accounts.healed_accounts.extend(pending_healed);
                             let _ = bg_codes.cancel_and_drain().await;
                             return Err(err);
                         }
                         Err(join_err) => {
+                            storage_accounts.healed_accounts.extend(keep_healed);
+                            storage_accounts.healed_accounts.extend(pending_healed);
                             let _ = bg_codes.cancel_and_drain().await;
                             return Err(SyncError::from(join_err));
                         }
@@ -3278,32 +3297,58 @@ async fn snap1_ethrexdb_direct_sync(
                         match new_root_opt {
                             None => {
                                 storage_accounts.accounts_with_storage_root.remove(&acct);
-                                storage_accounts.verified_storage_roots.remove(&acct);
+                                if storage_accounts
+                                    .verified_storage_roots
+                                    .remove(&acct)
+                                    .is_some()
+                                {
+                                    storage_accounts.persisted_storage_accounts.insert(acct);
+                                }
+                                storage_accounts.delta_heal_eligible_accounts.remove(&acct);
+                                storage_accounts.post_heal_deferred_accounts.remove(&acct);
                                 if !has_resumed_manifest
                                     && !storage_touched_accounts.contains(&acct)
+                                    && !storage_accounts.persisted_storage_accounts.contains(&acct)
                                     && !disk_cursor.has_passed(acct)
                                 {
-                                    storage_accounts.healed_accounts.remove(&acct);
                                     pruned_empty = pruned_empty.saturating_add(1);
+                                } else {
+                                    keep_healed.insert(acct);
                                 }
                             }
                             Some(new_root) => {
                                 if storage_accounts.verified_storage_roots.get(&acct)
-                                    == Some(&new_root)
+                                    == Some(new_root)
                                 {
                                     storage_accounts.accounts_with_storage_root.remove(&acct);
-                                    storage_accounts.healed_accounts.remove(&acct);
+                                    storage_accounts.delta_heal_eligible_accounts.remove(&acct);
+                                    storage_accounts.post_heal_deferred_accounts.remove(&acct);
                                     reused_early = reused_early.saturating_add(1);
-                                } else if !storage_accounts.incomplete_bulk_accounts.contains(&acct)
-                                    && mutated_previously_verified.contains(&acct)
+                                } else if storage_accounts
+                                    .post_heal_deferred_accounts
+                                    .contains(&acct)
                                 {
-                                    // Contract already has a complete verified storage download on
-                                    // disk from an earlier pivot (`#1c`, resumed checkpoint, or an
-                                    // earlier sliding-window batch) and only mutated across pivots:
-                                    // keep it in `healed_accounts` for fast incremental
-                                    // `GetTrieNodes` delta-healing instead of bulk re-download.
+                                    // P1-2: Explicitly transferred to post-heal recovery (e.g.
+                                    // no-progress fallback or repeated fresh-pivot stale deferral);
+                                    // never re-admit into initial bulk so `disk_cursor` advances.
                                     storage_accounts.accounts_with_storage_root.remove(&acct);
-                                    storage_accounts.healed_accounts.insert(acct);
+                                    keep_healed.insert(acct);
+                                } else if !storage_accounts.incomplete_bulk_accounts.contains(&acct)
+                                    && (mutated_previously_verified.contains(&acct)
+                                        || storage_accounts
+                                            .delta_heal_eligible_accounts
+                                            .contains(&acct))
+                                {
+                                    // P1-1: Contract already has a complete verified storage
+                                    // download on disk from an earlier pivot (P0 -> P1 -> P2 -> ...)
+                                    // and mutated across pivots: keep it in `healed_accounts` and
+                                    // `delta_heal_eligible_accounts` + `persisted_storage_accounts`
+                                    // so it routes to delta-healing and NEVER qualifies as
+                                    // clean-empty across subsequent pivot rotations!
+                                    storage_accounts.accounts_with_storage_root.remove(&acct);
+                                    storage_accounts.persisted_storage_accounts.insert(acct);
+                                    storage_accounts.delta_heal_eligible_accounts.insert(acct);
+                                    keep_healed.insert(acct);
                                     deferred_delta_heal = deferred_delta_heal.saturating_add(1);
                                 } else if !disk_cursor.has_passed(acct)
                                     && !storage_accounts
@@ -3313,9 +3358,8 @@ async fn snap1_ethrexdb_direct_sync(
                                 {
                                     // Contract lies ahead of `disk_cursor` and its fresh
                                     // `storage_root` is already persisted in `SnapFlatStaging`:
-                                    // remove from `healed_accounts` so the disk-backed sliding
+                                    // drop from `healed_accounts` so the disk-backed sliding
                                     // window streams it directly with zero extra memory!
-                                    storage_accounts.healed_accounts.remove(&acct);
                                     refreshed_roots = refreshed_roots.saturating_add(1);
                                 } else {
                                     let keep_existing_ivs = storage_accounts
@@ -3329,13 +3373,13 @@ async fn snap1_ethrexdb_direct_sync(
                                             .accounts_with_storage_root
                                             .insert(acct, (Some(new_root), Vec::new()));
                                     }
-                                    storage_accounts.healed_accounts.remove(&acct);
                                     refreshed_roots = refreshed_roots.saturating_add(1);
                                 }
                             }
                         }
                     }
                 }
+                storage_accounts.healed_accounts.extend(keep_healed);
                 roots_fresh_for_current_pivot = true;
                 info!(
                     pivot = pivot_header.number,
@@ -3379,8 +3423,11 @@ async fn snap1_ethrexdb_direct_sync(
             break;
         }
 
-        let replace_existing =
-            has_resumed_manifest || pivot_refreshed || !storage_touched_accounts.is_empty();
+        let replace_existing = has_resumed_manifest
+            || pivot_refreshed
+            || !storage_touched_accounts.is_empty()
+            || !storage_accounts.persisted_storage_accounts.is_empty()
+            || !storage_accounts.verified_storage_roots.is_empty();
         let deferral_mode = if roots_fresh_for_current_pivot {
             if pivot_refreshed {
                 StorageRangeDeferralMode::FreshRootsInitialBulk
@@ -3399,6 +3446,7 @@ async fn snap1_ethrexdb_direct_sync(
         } else {
             CleanEmptyScope::None
         };
+        let cursor_before = disk_cursor.position();
         match stream_storage_ranges_flat_with_cursor(
             peers,
             &mut storage_accounts,
@@ -3434,10 +3482,13 @@ async fn snap1_ethrexdb_direct_sync(
                     return Err(err);
                 }
                 last_round_pivot_went_stale = round_stats.pivot_went_stale;
+                let cursor_advanced = disk_cursor.position() != cursor_before;
+                // P1-2: Count durable work (slots, completed/reused accounts, or disk cursor
+                // advancement) as progress — NEVER repeated deferrals of the same memory cohort!
                 let made_progress = round_stats.slots_downloaded > 0
                     || round_stats.accounts_completed > 0
                     || round_stats.accounts_reused > 0
-                    || round_stats.accounts_deferred_stale_root > 0;
+                    || cursor_advanced;
                 if made_progress {
                     consecutive_no_progress_rounds = 0;
                 } else {
@@ -3450,13 +3501,16 @@ async fn snap1_ethrexdb_direct_sync(
                                     storage_accounts.accounts_with_storage_root.len(),
                                 disk_cursor_exhausted = disk_cursor.is_exhausted(),
                                 consecutive_no_progress_rounds,
-                                "Flat storage download made zero progress across consecutive rounds; transferring active pending accounts to healing"
+                                "Flat storage download made zero progress across consecutive rounds; transferring active pending accounts permanently to post-heal recovery"
                             );
                             let drained =
                                 std::mem::take(&mut storage_accounts.accounts_with_storage_root);
                             for (acc_hash, _) in drained {
                                 storage_accounts.healed_accounts.insert(acc_hash);
                                 storage_accounts.incomplete_bulk_accounts.insert(acc_hash);
+                                storage_accounts
+                                    .post_heal_deferred_accounts
+                                    .insert(acc_hash);
                             }
                         }
                         if disk_cursor.is_exhausted() {
@@ -3944,9 +3998,14 @@ async fn snap1_ethrexdb_direct_sync(
     wait_peer_ms = wait_peer_ms.saturating_add(heal_timings.wait_peer_ms);
     verify_cpu_ms = verify_cpu_ms.saturating_add(heal_timings.verify_cpu_ms);
     disk_write_ms = disk_write_ms.saturating_add(heal_timings.disk_write_ms);
-    // Reclaim the 29M-entry `verified_storage_roots` map (~2.18 GiB) now that healing is
-    // complete and before bytecode reconciliation + 256-bucket EthrexDB v6 bulk build begin.
-    storage_accounts.verified_storage_roots = HashMap::new();
+    // Reclaim the 16-shard `verified_storage_roots` map (both hot RAM & temporary spill files)
+    // and auxiliary healing sets now that healing is complete and before bytecode reconciliation
+    // + 256-bucket EthrexDB v6 bulk build begin.
+    storage_accounts.verified_storage_roots =
+        crate::sync::verified_roots::VerifiedStorageRoots::new();
+    storage_accounts.delta_heal_eligible_accounts = HashSet::new();
+    storage_accounts.persisted_storage_accounts = HashSet::new();
+    storage_accounts.post_heal_deferred_accounts = HashSet::new();
 
     // Crash-atomic pivot installation ordering (identical guarantees to `b22e5bfc`):
     // 1. P0-3 + P1-7: Cancel any in-flight speculative bytecode fetches, discard speculative spill

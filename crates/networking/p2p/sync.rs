@@ -17,6 +17,7 @@ mod healing;
 pub mod snap2;
 mod snap_sync;
 pub(crate) mod storage_ingest;
+pub(crate) mod verified_roots;
 
 pub use backfill::{
     BackfillConfig, reconcile_history_bounds_at_startup, reconcile_history_bounds_when_synced,
@@ -807,9 +808,9 @@ pub struct AccountStorageRoots {
     /// in a hashset
     pub healed_accounts: HashSet<H256>,
     /// Accounts whose full storage has been cryptographically verified for the recorded
-    /// `storage_root`. Preserved across pivot updates so contracts with unchanged
-    /// `storage_root` skip redundant storage downloads and healing.
-    pub verified_storage_roots: std::collections::HashMap<H256, H256>,
+    /// `storage_root`. Backed by a 16-shard disk-spillable map so 30M+ Mainnet contracts stay
+    /// strictly bounded in RAM (~300 MiB hot ceiling, zero 6 GiB HashMap reallocation cliff).
+    pub verified_storage_roots: verified_roots::VerifiedStorageRoots,
     /// Number of contract storage fetches/heals skipped because their `storage_root`
     /// remained unchanged across a pivot move.
     pub reused_storage_accounts: u64,
@@ -825,13 +826,27 @@ pub struct AccountStorageRoots {
     /// instead of re-downloading all their slots via bulk `GetStorageRanges`, while keeping
     /// `verified_storage_roots` live for `remove_deleted_account` and `is_verified_for_root`.
     pub invalidated_verified_accounts: HashSet<H256>,
+    /// Accounts that previously completed full storage verification on disk and were later
+    /// invalidated across a pivot rotation before delta healing finished. Persists across
+    /// arbitrary subsequent pivot rotations (P0 -> P1 -> P2 -> ...) until storage reconciliation
+    /// completes so mutated contracts stay routed to delta healing instead of re-entering bulk.
+    pub delta_heal_eligible_accounts: HashSet<H256>,
+    /// Accounts known to have had verified storage persisted on disk before being invalidated or
+    /// mismatched across a pivot rotation. Permanently disqualifies these accounts from
+    /// clean-empty multi-interval promotion so stale slots from earlier pivots can never survive.
+    pub persisted_storage_accounts: HashSet<H256>,
+    /// Accounts explicitly transferred out of the initial bulk storage loop to post-heal recovery
+    /// (e.g., via no-progress fallback or repeated fresh-pivot stale-root deferral). Excluded from
+    /// mid-storage re-admission into `accounts_with_storage_root` so a stalled cohort can never
+    /// starve the disk-backed sliding-window cursor.
+    pub post_heal_deferred_accounts: HashSet<H256>,
 }
 
 impl AccountStorageRoots {
     /// Returns `true` if `account_hash` already has verified storage matching `storage_root`.
     #[inline]
     pub fn is_verified_for_root(&self, account_hash: H256, storage_root: H256) -> bool {
-        self.verified_storage_roots.get(&account_hash) == Some(&storage_root)
+        self.verified_storage_roots.get(&account_hash) == Some(storage_root)
     }
 
     /// Record that `account_hash`'s full storage has been verified against `storage_root`.
@@ -839,6 +854,8 @@ impl AccountStorageRoots {
     pub fn record_verified_storage_root(&mut self, account_hash: H256, storage_root: H256) {
         self.incomplete_bulk_accounts.remove(&account_hash);
         self.invalidated_verified_accounts.remove(&account_hash);
+        self.delta_heal_eligible_accounts.remove(&account_hash);
+        self.post_heal_deferred_accounts.remove(&account_hash);
         self.verified_storage_roots
             .insert(account_hash, storage_root);
     }
@@ -854,16 +871,24 @@ impl AccountStorageRoots {
         self.accounts_with_storage_root.remove(&account_hash);
         self.healed_accounts.remove(&account_hash);
         self.incomplete_bulk_accounts.remove(&account_hash);
-        self.verified_storage_roots.remove(&account_hash);
+        if self.verified_storage_roots.remove(&account_hash).is_some() {
+            self.persisted_storage_accounts.insert(account_hash);
+        }
         self.invalidated_verified_accounts.remove(&account_hash);
+        self.delta_heal_eligible_accounts.remove(&account_hash);
+        self.post_heal_deferred_accounts.remove(&account_hash);
     }
 
     /// Mark an account whose healed `storage_root` is now empty.
     pub fn mark_empty_storage(&mut self, account_hash: H256) {
         self.accounts_with_storage_root.remove(&account_hash);
         self.incomplete_bulk_accounts.remove(&account_hash);
-        self.verified_storage_roots.remove(&account_hash);
+        if self.verified_storage_roots.remove(&account_hash).is_some() {
+            self.persisted_storage_accounts.insert(account_hash);
+        }
         self.invalidated_verified_accounts.remove(&account_hash);
+        self.delta_heal_eligible_accounts.remove(&account_hash);
+        self.post_heal_deferred_accounts.remove(&account_hash);
         // P0-1: Keep `account_hash` tracked in `healed_accounts` instead of dropping it: if a
         // later pivot restores an identical prior leaf on disk (which trie state healing skips
         // re-visiting), storage healing still verifies it; while still empty/absent, storage
@@ -874,8 +899,12 @@ impl AccountStorageRoots {
     /// Record that a healed account now has a changed non-empty `storage_root`.
     pub fn mark_account_storage_changed(&mut self, account_hash: H256, new_root: H256) {
         let had_verified_storage = self.verified_storage_roots.remove(&account_hash).is_some();
-        if had_verified_storage && !self.incomplete_bulk_accounts.contains(&account_hash) {
-            self.invalidated_verified_accounts.insert(account_hash);
+        if had_verified_storage {
+            self.persisted_storage_accounts.insert(account_hash);
+            if !self.incomplete_bulk_accounts.contains(&account_hash) {
+                self.invalidated_verified_accounts.insert(account_hash);
+                self.delta_heal_eligible_accounts.insert(account_hash);
+            }
         }
         if let Some((known_root, intervals)) =
             self.accounts_with_storage_root.get_mut(&account_hash)
