@@ -84,8 +84,7 @@ use ethrex_common::types::fee_config::FeeConfig;
 use ethrex_common::types::{
     AccountInfo, AccountState, AccountUpdate, BalSynthesisBatch, Block, BlockHash, BlockHeader,
     BlockNumber, Code, CompactAccountUpdateBatch, CompactBalSynthesisItem,
-    FrozenAccountUpdateBatch, Transaction, WrappedEIP4844Transaction, synthesize_bal_updates_flat,
-    validate_block_body,
+    FrozenAccountUpdateBatch, Transaction, synthesize_bal_updates_flat, validate_block_body,
 };
 #[cfg(test)]
 use ethrex_common::types::{BalSynthesisItem, synthesize_bal_updates};
@@ -10444,54 +10443,20 @@ impl Blockchain {
         self.snap_syncing.load(Ordering::Relaxed)
     }
 
+    /// Look up a broadcast-eligible P2P transaction by hash under a single mempool read lock,
+    /// returning `Ok(None)` when the transaction is absent, private, privileged, or missing its
+    /// blobs bundle.
+    pub fn find_p2p_transaction_by_hash(
+        &self,
+        hash: &H256,
+    ) -> Result<Option<P2PTransaction>, StoreError> {
+        self.mempool.get_p2p_transaction_by_hash(*hash)
+    }
+
     pub fn get_p2p_transaction_by_hash(&self, hash: &H256) -> Result<P2PTransaction, StoreError> {
-        // --mempool.private: never serve private txs over P2P, even if a peer
-        // somehow learned the hash. The spec for `GetPooledTransactions`
-        // explicitly allows skipping unavailable transactions, so we mirror
-        // the "not found" path the caller already handles.
-        if self.mempool.is_private(*hash)? {
-            return Err(StoreError::Custom(format!(
-                "Hash {hash} is private and must not propagate",
-            )));
-        }
-        let Some(tx) = self.mempool.get_transaction_by_hash(*hash)? else {
-            return Err(StoreError::Custom(format!(
-                "Hash {hash} not found in the mempool",
-            )));
-        };
-        let result = match tx {
-            Transaction::LegacyTransaction(itx) => P2PTransaction::LegacyTransaction(itx),
-            Transaction::EIP2930Transaction(itx) => P2PTransaction::EIP2930Transaction(itx),
-            Transaction::EIP1559Transaction(itx) => P2PTransaction::EIP1559Transaction(itx),
-            Transaction::EIP4844Transaction(itx) => {
-                let Some(bundle) = self.mempool.get_blobs_bundle(*hash)? else {
-                    return Err(StoreError::Custom(format!(
-                        "Blob transaction present without its bundle: hash {hash}",
-                    )));
-                };
-
-                P2PTransaction::EIP4844TransactionWithBlobs(WrappedEIP4844Transaction {
-                    tx: itx,
-                    wrapper_version: (bundle.version != 0).then_some(bundle.version),
-                    blobs_bundle: bundle,
-                })
-            }
-            Transaction::EIP7702Transaction(itx) => P2PTransaction::EIP7702Transaction(itx),
-            // Exclude privileged transactions as they are only created
-            // by the lead sequencer. In the future, they might get gossiped
-            // like the rest.
-            Transaction::PrivilegedL2Transaction(_) => {
-                return Err(StoreError::Custom(
-                    "Privileged Transactions are not supported in P2P".to_string(),
-                ));
-            }
-            Transaction::FeeTokenTransaction(itx) => P2PTransaction::FeeTokenTransaction(itx),
-            // Frame transactions (EIP-8141) have no blobs bundle, so no bundle
-            // lookup is needed; they are served on request like other typed txs.
-            Transaction::FrameTransaction(itx) => P2PTransaction::FrameTransaction(itx),
-        };
-
-        Ok(result)
+        self.find_p2p_transaction_by_hash(hash)?.ok_or_else(|| {
+            StoreError::Custom(format!("Hash {hash} not found or not servable over P2P",))
+        })
     }
 
     pub fn new_evm<D: VmDatabase + 'static>(&self, vm_db: D) -> Result<Evm, EvmError> {

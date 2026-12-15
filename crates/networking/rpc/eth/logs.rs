@@ -20,7 +20,10 @@ use ethrex_common::{
 };
 use ethrex_crypto::NativeCrypto;
 use ethrex_storage::{Store, error::StoreError};
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{DeserializeSeed, IgnoredAny, SeqAccess, Visitor, value::StrDeserializer},
+};
 use serde_json::{Value, value::RawValue};
 use std::{
     collections::{HashMap, HashSet},
@@ -70,6 +73,192 @@ pub struct LogsFilter {
     /// an absent `topics` field means.
     pub topics: Vec<TopicFilter>,
 }
+/// Maximum number of topic positions in a log filter (EVM `LOG0`..`LOG4` limit).
+pub const MAX_LOG_FILTER_TOPICS: usize = 4;
+
+/// Maximum number of addresses in a single log filter's `address` array.
+pub const MAX_LOG_FILTER_ADDRESSES: usize = 1024;
+
+/// Maximum number of alternatives in a single topic position of a log filter.
+pub const MAX_LOG_FILTER_TOPICS_PER_POSITION: usize = 1024;
+
+const EXCEED_MAX_ADDRESSES_ERR: &str = "ethrex:exceed_max_addresses";
+const EXCEED_MAX_TOPICS_ERR: &str = "ethrex:exceed_max_topic_positions";
+const EXCEED_MAX_TOPICS_PER_POSITION_ERR: &str = "ethrex:exceed_max_topic_alternatives";
+
+fn parse_address_filter(raw: &str) -> Result<Option<AddressFilter>, RpcErr> {
+    struct BoundedAddressVisitor;
+
+    impl<'de> Visitor<'de> for BoundedAddressVisitor {
+        type Value = Option<AddressFilter>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("null, an address string, or an array of address strings")
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            let addr = H160::deserialize(StrDeserializer::<E>::new(v))?;
+            Ok(Some(AddressFilter::Single(addr)))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut addresses = Vec::new();
+            loop {
+                if addresses.len() == MAX_LOG_FILTER_ADDRESSES {
+                    if seq.next_element::<IgnoredAny>()?.is_some() {
+                        return Err(serde::de::Error::custom(EXCEED_MAX_ADDRESSES_ERR));
+                    }
+                    break;
+                }
+                match seq.next_element::<H160>()? {
+                    Some(addr) => addresses.push(addr),
+                    None => break,
+                }
+            }
+            Ok(Some(AddressFilter::Many(addresses)))
+        }
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let parsed = deserializer
+        .deserialize_any(BoundedAddressVisitor)
+        .and_then(|value| deserializer.end().map(|()| value));
+    match parsed {
+        Ok(filter) => Ok(filter),
+        Err(err) if err.to_string().starts_with(EXCEED_MAX_ADDRESSES_ERR) => Err(
+            RpcErr::BadParams(format!("exceed max addresses ({MAX_LOG_FILTER_ADDRESSES})")),
+        ),
+        Err(_) => Err(RpcErr::WrongParam("address".to_string())),
+    }
+}
+
+fn parse_topics_filter(raw: &str) -> Result<Option<Vec<TopicFilter>>, RpcErr> {
+    struct BoundedTopicPosition;
+
+    impl<'de> DeserializeSeed<'de> for BoundedTopicPosition {
+        type Value = TopicFilter;
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(BoundedTopicPositionVisitor)
+        }
+    }
+
+    struct BoundedTopicPositionVisitor;
+
+    impl<'de> Visitor<'de> for BoundedTopicPositionVisitor {
+        type Value = TopicFilter;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("null, a topic hash, or an array of topic hashes/nulls")
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(TopicFilter::Topic(None))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            let topic = H256::deserialize(StrDeserializer::<E>::new(v))?;
+            Ok(TopicFilter::Topic(Some(topic)))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut alternatives = Vec::new();
+            let mut count = 0usize;
+            let mut has_wildcard = false;
+            loop {
+                if count == MAX_LOG_FILTER_TOPICS_PER_POSITION {
+                    if seq.next_element::<IgnoredAny>()?.is_some() {
+                        return Err(serde::de::Error::custom(EXCEED_MAX_TOPICS_PER_POSITION_ERR));
+                    }
+                    break;
+                }
+                match seq.next_element::<Option<H256>>()? {
+                    Some(Some(hash)) => {
+                        count += 1;
+                        if !has_wildcard {
+                            alternatives.push(Some(hash));
+                        }
+                    }
+                    Some(None) => {
+                        count += 1;
+                        if !has_wildcard {
+                            // Canonicalize any OR-set containing `null` to a single wildcard
+                            // immediately on parse to prevent RAM amplification.
+                            has_wildcard = true;
+                            alternatives = Vec::new();
+                        }
+                    }
+                    None => break,
+                }
+            }
+            if has_wildcard {
+                Ok(TopicFilter::Topic(None))
+            } else {
+                Ok(TopicFilter::Topics(alternatives))
+            }
+        }
+    }
+
+    struct BoundedTopicsVisitor;
+
+    impl<'de> Visitor<'de> for BoundedTopicsVisitor {
+        type Value = Option<Vec<TopicFilter>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("null or an array of topic filters")
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut topics = Vec::with_capacity(MAX_LOG_FILTER_TOPICS);
+            loop {
+                if topics.len() == MAX_LOG_FILTER_TOPICS {
+                    if seq.next_element::<IgnoredAny>()?.is_some() {
+                        return Err(serde::de::Error::custom(EXCEED_MAX_TOPICS_ERR));
+                    }
+                    break;
+                }
+                match seq.next_element_seed(BoundedTopicPosition)? {
+                    Some(topic) => topics.push(topic),
+                    None => break,
+                }
+            }
+            Ok(Some(topics))
+        }
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let parsed = deserializer
+        .deserialize_any(BoundedTopicsVisitor)
+        .and_then(|value| deserializer.end().map(|()| value));
+    match parsed {
+        Ok(topics) => Ok(topics),
+        Err(err) if err.to_string().starts_with(EXCEED_MAX_TOPICS_ERR) => {
+            Err(RpcErr::BadParams("exceed max topics".to_string()))
+        }
+        Err(err)
+            if err
+                .to_string()
+                .starts_with(EXCEED_MAX_TOPICS_PER_POSITION_ERR) =>
+        {
+            Err(RpcErr::BadParams(format!(
+                "exceed max topics per search position ({MAX_LOG_FILTER_TOPICS_PER_POSITION})"
+            )))
+        }
+        Err(_) => Err(RpcErr::WrongParam("topics".to_string())),
+    }
+}
+
 impl RpcHandler for LogsFilter {
     fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<LogsFilter, RpcErr> {
         match params.as_deref() {
@@ -90,12 +279,7 @@ impl RpcHandler for LogsFilter {
                     .unwrap_or(BlockIdentifier::Tag(BlockTag::Latest));
                 let address_filters = param
                     .get("address")
-                    .map(|address| {
-                        match serde_json::from_str::<Option<AddressFilter>>(address.get()) {
-                            Ok(filters) => Ok(filters),
-                            _ => Err(RpcErr::WrongParam("address".to_string())),
-                        }
-                    })
+                    .map(|address| parse_address_filter(address.get()))
                     .transpose()?
                     .flatten();
                 let block_hash = param
@@ -111,12 +295,7 @@ impl RpcHandler for LogsFilter {
                 // absent `topics` means "match any topic" rather than an error.
                 let topics_filters = param
                     .get("topics")
-                    .map(|topics| {
-                        match serde_json::from_str::<Option<Vec<TopicFilter>>>(topics.get()) {
-                            Ok(filters) => Ok(filters),
-                            _ => Err(RpcErr::WrongParam("topics".to_string())),
-                        }
-                    })
+                    .map(|topics| parse_topics_filter(topics.get()))
                     .transpose()?
                     .flatten();
                 // The spec models the filter as one of two shapes: a block range,
@@ -2743,9 +2922,19 @@ mod tests {
         let storage = store_with_one_log_per_block(5).await;
         let mut context = default_context_with_storage(storage).await;
         context.log_query_limits = work_limits(DEFAULT_MAX_LOG_QUERY_WORK, 20_000);
-        // 3,000 addresses over 5 blocks is 15,000 units of work, too heavy to skip the
-        // budget.
-        watch_from_genesis(&context, json!({"address": address_list(1, 3_000)}));
+        // 1,000 addresses x 3 topics over 5 blocks is 15,000 units of work, too heavy to skip the
+        // budget while staying within `MAX_LOG_FILTER_ADDRESSES`.
+        watch_from_genesis(
+            &context,
+            json!({
+                "address": address_list(1, 1_000),
+                "topics": [[
+                    format!("{:#x}", topic(1)),
+                    format!("{:#x}", topic(2)),
+                    format!("{:#x}", topic(3)),
+                ]],
+            }),
+        );
 
         let held = context
             .log_query_limits
@@ -3705,5 +3894,62 @@ mod tests {
                 assert!(accepted > 0, "{filter} accepts no log");
             }
         }
+    }
+
+    #[test]
+    fn logs_filter_parse_canonicalizes_wildcard_topics_and_enforces_caps() {
+        // Wildcard topic arrays containing `null` must canonicalize immediately to Topic(None).
+        let wildcard_only = json!({
+            "topics": [vec![Value::Null; 256], [format!("{:#x}", topic(1)), Value::Null]]
+        });
+        let parsed =
+            LogsFilter::parse(&crate::test_utils::raw_params(&Some(vec![wildcard_only]))).unwrap();
+        assert_eq!(
+            parsed.topics,
+            vec![TopicFilter::Topic(None), TopicFilter::Topic(None)]
+        );
+
+        // Exactly 4 topic positions is allowed; 5 topic positions is rejected.
+        let four_topics = json!({"topics": [null, null, null, null]});
+        assert_eq!(
+            LogsFilter::parse(&crate::test_utils::raw_params(&Some(vec![four_topics])))
+                .unwrap()
+                .topics
+                .len(),
+            MAX_LOG_FILTER_TOPICS
+        );
+        let five_topics = json!({"topics": [null, null, null, null, null]});
+        assert!(matches!(
+            LogsFilter::parse(&crate::test_utils::raw_params(&Some(vec![five_topics]))),
+            Err(RpcErr::BadParams(msg)) if msg == "exceed max topics"
+        ));
+
+        // Oversized address array (> MAX_LOG_FILTER_ADDRESSES) is rejected.
+        let max_addrs = json!({"address": address_list(1, MAX_LOG_FILTER_ADDRESSES as u64)});
+        assert!(LogsFilter::parse(&crate::test_utils::raw_params(&Some(vec![max_addrs]))).is_ok());
+        let too_many_addrs =
+            json!({"address": address_list(1, MAX_LOG_FILTER_ADDRESSES as u64 + 1)});
+        assert!(matches!(
+            LogsFilter::parse(&crate::test_utils::raw_params(&Some(vec![too_many_addrs]))),
+            Err(RpcErr::BadParams(msg)) if msg.contains("exceed max addresses")
+        ));
+
+        // Oversized per-position topic array (> MAX_LOG_FILTER_TOPICS_PER_POSITION) is rejected,
+        // including all-null arrays, with the per-position error message.
+        let too_many_nulls =
+            json!({"topics": [vec![Value::Null; MAX_LOG_FILTER_TOPICS_PER_POSITION + 1]]});
+        assert!(matches!(
+            LogsFilter::parse(&crate::test_utils::raw_params(&Some(vec![too_many_nulls]))),
+            Err(RpcErr::BadParams(msg)) if msg.contains("exceed max topics per search position")
+        ));
+        let too_many_hashes = json!({
+            "topics": [(0..=MAX_LOG_FILTER_TOPICS_PER_POSITION)
+                .map(|i| format!("{:#x}", topic(i as u64)))
+                .collect::<Vec<_>>()]
+        });
+        assert!(matches!(
+            LogsFilter::parse(&crate::test_utils::raw_params(&Some(vec![too_many_hashes]))),
+            Err(RpcErr::BadParams(msg)) if msg.contains("exceed max topics per search position")
+        ));
     }
 }
