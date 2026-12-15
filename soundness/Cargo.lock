@@ -385,7 +385,7 @@ dependencies = [
  "bitflags",
  "cexpr",
  "clang-sys",
- "itertools 0.10.5",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "regex",
@@ -1073,7 +1073,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1293,8 +1293,8 @@ dependencies = [
  "serde",
  "sha2",
  "snap",
- "spawned-concurrency",
- "spawned-rt",
+ "spawned-concurrency 0.8.0",
+ "spawned-rt 0.8.0",
  "thiserror 2.0.18",
  "tokio",
  "tokio-stream",
@@ -1344,8 +1344,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "spawned-concurrency",
- "spawned-rt",
+ "spawned-concurrency 0.8.0",
+ "spawned-rt 0.8.0",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
@@ -1400,6 +1400,27 @@ name = "ethrex-soundness-tla"
 version = "0.1.0"
 dependencies = [
  "rustc-hash",
+]
+
+[[package]]
+name = "ethrex-soundness-vopr"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ethrex-blockchain",
+ "ethrex-common",
+ "ethrex-crypto",
+ "ethrex-guest-program",
+ "ethrex-rlp",
+ "ethrex-soundness-parallel-equiv",
+ "ethrex-storage",
+ "ethrex-trie",
+ "ethrex-vm",
+ "secp256k1",
+ "spawned-concurrency 0.9.2",
+ "spawned-rt 0.9.2",
+ "spawned-test",
+ "tokio",
 ]
 
 [[package]]
@@ -2017,7 +2038,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.5.10",
+ "socket2",
  "system-configuration",
  "tokio",
  "tower-service",
@@ -2248,15 +2269,6 @@ checksum = "25e659a4bb38e810ebc252e53b5814ff908a8c58c2a9ce2fae1bbec24cbf4e20"
 dependencies = [
  "memchr",
  "serde",
-]
-
-[[package]]
-name = "itertools"
-version = "0.10.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0fd2260e829bddf4cb6ea802289de2f86d6a7a690192fbe91b3f46e0f2c8473"
-dependencies = [
- "either",
 ]
 
 [[package]]
@@ -2725,7 +2737,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3632,7 +3644,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4091,16 +4103,6 @@ checksum = "1b6b67fb9a61334225b5b790716f609cd58395f895b3fe8b328786812a40bc3b"
 
 [[package]]
 name = "socket2"
-version = "0.5.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e22376abed350d73dd1cd119b57ffccad95b4e585a7cda43e286245ce23c0678"
-dependencies = [
- "libc",
- "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "socket2"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a766e1110788c36f4fa1c2b71b387a7815aa65f88ce0229841826633d93723e"
@@ -4168,8 +4170,23 @@ dependencies = [
  "futures",
  "parking_lot",
  "pin-project-lite",
- "spawned-macros",
- "spawned-rt",
+ "spawned-macros 0.8.0",
+ "spawned-rt 0.8.0",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
+name = "spawned-concurrency"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ed502f6715316abb9ea76cf1f9047fb16b16beddbae4892de9dd199d51c1a6c"
+dependencies = [
+ "futures",
+ "parking_lot",
+ "pin-project-lite",
+ "spawned-macros 0.9.2",
+ "spawned-rt 0.9.2",
  "thiserror 2.0.18",
  "tracing",
 ]
@@ -4186,6 +4203,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "spawned-macros"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a507df22091c85417f5dfea1c818e2bd3cc9139dcb93670e6dceb9fffc43cf55"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
+]
+
+[[package]]
 name = "spawned-rt"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4194,12 +4222,28 @@ dependencies = [
  "ctrlc",
  "loom",
  "nix 0.30.1",
- "spawned-sim-libc",
+ "spawned-sim-libc 0.8.0",
  "tokio",
  "tokio-stream",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "spawned-rt"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fc51813c6409f5b2dbd6b745c48cfb11a894b352de510bd43b70df921cff526"
+dependencies = [
+ "ctrlc",
+ "loom",
+ "nix 0.30.1",
+ "spawned-sim-libc 0.9.2",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -4209,6 +4253,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1797c45ec3d62c6e25e25c5c8b6f82d3e0ae1c28ecde4ee3a5da2fb9469d3186"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "spawned-sim-libc"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "365cf05c4569d4c26ff7186624910cc652f506e5dc738918a5b658adcef28ec5"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "spawned-test"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebca1d4c682353c723fc64c36def01c61a48c39ef3afd7572bbf8b9b88051d27"
+dependencies = [
+ "spawned-concurrency 0.9.2",
+ "spawned-rt 0.9.2",
+ "tracing",
 ]
 
 [[package]]
@@ -4362,7 +4426,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4500,7 +4564,7 @@ dependencies = [
  "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
- "socket2 0.6.3",
+ "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
 ]

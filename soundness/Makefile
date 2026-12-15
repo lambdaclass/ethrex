@@ -1,5 +1,5 @@
 SHELL := /usr/bin/env bash
-.PHONY: help fmt-check drift-guard tla parallel-equiv planted unsafe-inventory miri fuzz-diff clippy check-all
+.PHONY: help fmt-check drift-guard tla parallel-equiv vopr vopr-sim vopr-soak planted unsafe-inventory miri fuzz-diff clippy check-all
 
 ROOT_DIR := $(abspath $(CURDIR)/..)
 MANIFEST := $(CURDIR)/Cargo.toml
@@ -37,6 +37,9 @@ help:
 	@echo "  drift-guard       Run compile-time enum/constant locks, syn protocol-ordering anchors, TLA+ registry lock, and unsafe-inventory check"
 	@echo "  tla               Run Rust BFS & trace validation tests + real TLA+ TLC model checker (set REQUIRE_TLC=1 to fail closed)"
 	@echo "  parallel-equiv    Run Optimized (pipeline / FlatStateCache / BAL) == Naive Serial equivalence & live reorg suite (incl. RocksDB)"
+	@echo "  vopr              Run TigerBeetle-style multi-node deterministic VOPR integration tests & 5/5 planted-bug gate"
+	@echo "  vopr-sim          Run spawned 0.9.2 --cfg spawned_sim deterministic L2<->L1 actor simulation tests"
+	@echo "  vopr-soak         Run 200-seed release ethrex-vopr soak + planted-bug + determinism verification"
 	@echo "  planted           Run isolated planted-bug mutation checks proving tests kill 21 injected regressions (incl. 3 TLC mutants; set REQUIRE_TLC=1)"
 	@echo "  clippy            Run clippy -D warnings across all soundness targets"
 	@echo "  unsafe-inventory  Verify .github/unsafe-inventory.txt matches crates/"
@@ -45,7 +48,7 @@ help:
 	@echo "  check-all         Run fmt-check, drift-guard, tla, parallel-equiv, planted, and clippy"
 
 fmt-check:
-	@$(TOOLCHAIN_ENV); cargo fmt --manifest-path "$(MANIFEST)" -p ethrex-soundness-drift-guard -p ethrex-soundness-tla -p ethrex-soundness-parallel-equiv --check
+	@$(TOOLCHAIN_ENV); cargo fmt --manifest-path "$(MANIFEST)" -p ethrex-soundness-drift-guard -p ethrex-soundness-tla -p ethrex-soundness-parallel-equiv -p ethrex-soundness-vopr --check
 
 drift-guard:
 	@set -euo pipefail; $(TOOLCHAIN_ENV); \
@@ -83,6 +86,63 @@ parallel-equiv:
 		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required parallel_equiv test did not pass: $$t" >&2; exit 1; }; \
 	done
 
+# NOTE: Every new soundness integration test (including VOPR and future Block-STM
+# adversarial suites) MUST be explicitly listed by exact test identity in its gate
+# target below so no test can ever sit unrun or be silently skipped by env overrides.
+SIM_ENV_SANITIZE := env -u SPAWNED_SIM_SEED -u SPAWNED_SIM_SEEDS -u SPAWNED_SIM_STRATEGY -u SPAWNED_SIM_ITERATIONS -u SPAWNED_SIM_TAPE -u SPAWNED_SIM_FAIR_AFTER -u SPAWNED_SIM_MAX_STEPS -u SPAWNED_SIM_SPIN -u SPAWNED_SIM_POLL_TIMEOUT -u SPAWNED_SIM_TURN_BUDGET -u SPAWNED_SIM_TURN_BUDGET_CONFIRM -u SPAWNED_SIM_STRICT -u SPAWNED_SIM_SHRINK -u SPAWNED_SIM_TAPE_DIR -u CARGO_ENCODED_RUSTFLAGS
+
+vopr:
+	@set -euo pipefail; $(TOOLCHAIN_ENV); \
+	log=$$(mktemp "$${TMPDIR:-/tmp}/ethrex-vopr.XXXXXX"); \
+	trap 'rm -f "$$log"' EXIT; \
+	$(SIM_ENV_SANITIZE) cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-vopr --test vopr_integration | tee "$$log"; \
+	grep -Fq "test result: ok. 17 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: vopr did not run all 17 expected tests!" >&2; exit 1; }; \
+	for t in \
+		vopr_single_seed_and_repeated_reboots_are_bit_for_bit_deterministic \
+		vopr_multi_seed_coupled_chaos_sweep_converges \
+		vopr_explicit_deep_reorg_and_power_cut_recovery \
+		vopr_competing_build_payload_and_stateless_witness_parity \
+		vopr_stale_pivot_before_reorg_seed44_is_caught \
+		vopr_partitioned_stale_pivot_seed2993_clean_and_mutant \
+		vopr_stale_pivot_seed2269_and_higher_side_branch_non_switch \
+		vopr_stale_pivot_disconnected_ancestry_seed9471 \
+		vopr_fault_storage_transient_write_error_is_atomic_and_retryable \
+		vopr_planted_bug_mutation_gate_kills_all_five_bugs \
+		vopr_failure_minimizer_shrinks_failing_tape \
+		vopr_l2_linearizability_model_rejects_illegal_histories \
+		spawned_sim_l2_pct_chaos_linearizable_and_live \
+		spawned_sim_l2_bounded_dfs_linearizable \
+		spawned_sim_l2_planted_double_commit_is_caught \
+		spawned_sim_l2_stalled_actor_is_caught_by_watchdog \
+		spawned_sim_l2_beyond_confirmation_reorg_is_detected; do \
+		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required vopr test did not pass: $$t" >&2; exit 1; }; \
+	done
+
+vopr-sim:
+	@set -euo pipefail; $(TOOLCHAIN_ENV); \
+	sim_target="$${CARGO_TARGET_DIR:-$(CURDIR)/target}/sim"; \
+	log=$$(mktemp "$${TMPDIR:-/tmp}/ethrex-vopr-sim.XXXXXX"); \
+	trap 'rm -f "$$log"' EXIT; \
+	$(SIM_ENV_SANITIZE) RUSTFLAGS="--cfg spawned_sim --cfg tokio_unstable" cargo test --locked --target-dir "$$sim_target" --manifest-path "$(MANIFEST)" -p ethrex-soundness-vopr --test vopr_integration spawned_sim_ | tee "$$log"; \
+	grep -Fq "test result: ok. 6 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: vopr-sim did not run all 6 expected spawned_sim tests!" >&2; exit 1; }; \
+	for t in \
+		spawned_sim_l2_pct_chaos_linearizable_and_live \
+		spawned_sim_l2_bounded_dfs_linearizable \
+		spawned_sim_l2_planted_double_commit_is_caught \
+		spawned_sim_l2_stalled_actor_is_caught_by_watchdog \
+		spawned_sim_l2_beyond_confirmation_reorg_is_detected \
+		spawned_sim_explicit_pct_and_dfs_schedule_count_gate; do \
+		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required vopr-sim test did not pass: $$t" >&2; exit 1; }; \
+	done
+
+vopr-soak:
+	@set -euo pipefail; $(TOOLCHAIN_ENV); \
+	$(SIM_ENV_SANITIZE) cargo build --locked --release --manifest-path "$(MANIFEST)" -p ethrex-soundness-vopr --bin ethrex-vopr; \
+	bin="$${CARGO_TARGET_DIR:-$(CURDIR)/target}/release/ethrex-vopr"; \
+	$(SIM_ENV_SANITIZE) "$$bin" --verify-planted; \
+	$(SIM_ENV_SANITIZE) "$$bin" --verify-determinism --seed 0xdead_beef_cafe_2026 --steps 32; \
+	$(SIM_ENV_SANITIZE) "$$bin" --sweep 1 --count 200 --steps 24
+
 planted:
 	@REQUIRE_TLC=$(REQUIRE_TLC) bash "$(CURDIR)/planted/check_planted.sh"
 
@@ -106,4 +166,4 @@ fuzz-diff:
 		echo "fuzz-diff planted check script not found"; exit 1; \
 	fi
 
-check-all: fmt-check drift-guard tla parallel-equiv planted clippy
+check-all: fmt-check drift-guard tla parallel-equiv vopr vopr-sim planted clippy
