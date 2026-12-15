@@ -482,6 +482,36 @@ fn deserialize_present<'de, D: serde::Deserializer<'de>>(
     <&RawValue>::deserialize(deserializer).map(Some)
 }
 
+/// The `transactions` member of a payload object, each borrowed from the raw param text
+/// unless it has JSON escapes. Every other member is skipped without being decoded.
+#[derive(Deserialize)]
+struct PayloadTransactionsField<'a> {
+    #[serde(
+        borrow,
+        default,
+        deserialize_with = "crate::types::payload::deserialize_borrowed_str_vec"
+    )]
+    transactions: Vec<std::borrow::Cow<'a, str>>,
+}
+
+/// Whether `text` is Engine API `DATA`: exactly one `0x`, then an even number of hex
+/// digits and nothing else (execution-apis common.md, Encoding).
+fn is_well_formed_data(text: &str) -> bool {
+    text.strip_prefix("0x").is_some_and(|digits| {
+        digits.len() % 2 == 0 && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+/// Whether a transaction of an `engine_newPayloadV5` payload is not `DATA`. The byte decoder
+/// the payload shares with the other versions also reads a transaction without its `0x` or
+/// with the prefix repeated, so V5 checks the text itself, on the raw-body path and in the
+/// standard handler alike.
+fn has_malformed_transaction_data(transactions: &[std::borrow::Cow<'_, str>]) -> bool {
+    transactions
+        .iter()
+        .any(|transaction| !is_well_formed_data(transaction))
+}
+
 /// The `blockHash` member of a payload object. Every other member is skipped without
 /// being decoded.
 #[derive(Deserialize)]
@@ -581,6 +611,15 @@ impl RpcHandler for NewPayloadV5Request {
             })
             .transpose()?;
         let raw_bal_hash = raw_bal.as_deref().map(ethrex_common::utils::keccak);
+
+        // Each transaction must be `DATA`, which the byte decoder of the deserialization
+        // below does not hold it to. A probe failure means the member is malformed, which
+        // that deserialization rejects.
+        if serde_json::from_str::<PayloadTransactionsField>(payload_value.get())
+            .is_ok_and(|field| has_malformed_transaction_data(&field.transactions))
+        {
+            return Err(RpcErr::WrongParam("payload".to_string()));
+        }
 
         // Deserialize straight from the raw param text. The payload is the bulk of the
         // request — tens of kilobytes of transactions on a busy chain — and this runs
@@ -806,10 +845,10 @@ struct NewPayloadV5Parts<'a> {
 
 /// The parts of the `engine_newPayloadV5` parameters at `ranges` of `body`, when the
 /// request is one the fast path answers exactly as [`NewPayloadV5Request`] would: four
-/// parameters that all parse, a block access list given as non-empty `0x`-prefixed hex
-/// text whose bytes decode, the payload fields Amsterdam requires, and well-ordered
-/// execution requests. `None` for anything else, all of which the standard handler
-/// answers.
+/// parameters that all parse, transactions given as `DATA`, a block access list given as
+/// non-empty `0x`-prefixed hex text whose bytes decode, the payload fields Amsterdam
+/// requires, and well-ordered execution requests. `None` for anything else, all of which
+/// the standard handler answers.
 ///
 /// `Some(Err(_))` is the [`NewPayloadV5Request`] answer to a payload for a fork V5 does not
 /// serve, given before its block access list, which may then be missing or undecodable, or
@@ -847,19 +886,22 @@ fn well_formed_new_payload_v5<'a>(
         return None;
     }
     validate_execution_requests(&execution_requests).ok()?;
+    // The standard handler refuses a transaction that is not `DATA` when it parses the
+    // request, before the fork, so such a request is left to it. `decode_hex_into`, which
+    // decodes the transactions below, would read one without its `0x` or with it repeated.
+    if has_malformed_transaction_data(&payload.transactions) {
+        return None;
+    }
     if let Err(unsupported_fork) = check_new_payload_v5_fork(payload.timestamp, chain_config) {
-        // The standard handler refuses a list that is `null` or not hex, or a transaction that
-        // is not hex, when it parses the request, before the fork, so such a request is left
-        // to it. `null` was read as a missing list above.
+        // The standard handler also refuses a list that is `null` or not `DATA` when it parses
+        // the request, so such a request is left to it too. `null` was read as a missing list
+        // above.
         let well_formed_list = match block_access_list_text {
-            Some(text) => text.strip_prefix("0x").is_some_and(|hex_body| {
-                hex_body.len() % 2 == 0 && hex_body.bytes().all(|byte| byte.is_ascii_hexdigit())
-            }),
+            Some(text) => is_well_formed_data(text),
             None => serde_json::from_str::<PayloadBlockAccessListField>(payload_text)
                 .is_ok_and(|field| field.block_access_list.is_none()),
         };
-        return (well_formed_list && !has_invalid_tx_hex(&payload.transactions))
-            .then_some(Err(unsupported_fork));
+        return well_formed_list.then_some(Err(unsupported_fork));
     }
     // The header commits to the bytes `hex::decode` reads after exactly one `0x`.
     // `decode_hex_into` would strip any further `0x` that decoder rejects, so such a
@@ -4575,7 +4617,7 @@ mod tests {
 
         let mut transactions = valid["transactions"].clone();
         transactions[0] = "0xzz".into();
-        let response = v5_parity(&with("transactions", transactions), &requests, true, true).await;
+        let response = v5_parity(&with("transactions", transactions), &requests, true, false).await;
         assert_eq!(response["error"]["code"], -32602, "{response}");
 
         let mut transactions = valid["transactions"].clone();
@@ -7621,6 +7663,54 @@ mod tests {
         ));
         drop(duplicate);
         assert!(!in_flight.is_receiving(block_hash));
+    }
+
+    /// Engine API `DATA` is exactly one `0x` and then an even number of hex digits
+    /// (execution-apis common.md, Encoding).
+    #[test]
+    fn data_is_one_0x_prefix_and_pairs_of_hex_digits() {
+        for data in ["0x", "0x02", "0xAbcD", "0x0123456789abcdefABCDEF"] {
+            assert!(is_well_formed_data(data), "{data}");
+        }
+        for not_data in [
+            "", "02", "0x0x02", "0x0x", "0x2", "0X02", "0xzz", " 0x02", "0x02 ", "0x 02",
+        ] {
+            assert!(!is_well_formed_data(not_data), "{not_data:?}");
+        }
+    }
+
+    /// Each transaction of a V5 payload is `DATA`. One without its `0x` or with the prefix
+    /// repeated is a malformed parameter, answered -32602 through both Auth-RPC entry points:
+    /// before Amsterdam too, where a payload that parses is answered that the fork is wrong,
+    /// and on Amsterdam, where the hex after the prefixes would otherwise be decoded. The
+    /// raw-body path leaves such a request to the standard handler.
+    #[tokio::test]
+    async fn new_payload_v5_answers_a_transaction_that_is_not_data_as_invalid_params() {
+        // "02" is a typed-transaction byte with nothing after it: hex, but no transaction.
+        for transaction in ["02", "0x0x02", "0x0x"] {
+            for amsterdam in [false, true] {
+                let mut payload = serde_json::json!(ExecutionPayload {
+                    timestamp: 12,
+                    ..v5_payload()
+                });
+                payload["transactions"] = serde_json::json!([transaction]);
+                let (body, ranges) = new_payload_v5_body(&payload, &[]);
+                let chain_config = amsterdam_store(amsterdam).await.get_chain_config();
+                assert!(
+                    well_formed_new_payload_v5(&body, &ranges, &Arc::default(), &chain_config)
+                        .is_none(),
+                    "{transaction}, Amsterdam {amsterdam}"
+                );
+                let (standard, _) = auth_response(&body, amsterdam, false).await;
+                let (fast, _) = auth_response(&body, amsterdam, true).await;
+                assert_eq!(standard, fast, "{transaction}, Amsterdam {amsterdam}");
+                let response: Value = serde_json::from_slice(&fast).unwrap();
+                assert_eq!(
+                    response["error"]["code"], -32602,
+                    "{transaction}, Amsterdam {amsterdam}: {response}"
+                );
+            }
+        }
     }
 
     /// newPayload V3 and V4 check the payload fields (-32602) before the fork (-38005), so

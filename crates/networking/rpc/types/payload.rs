@@ -365,7 +365,9 @@ pub(crate) enum TxDecodeError {
 /// default `Deserialize` impl for `Cow<'de, str>` uses `deserialize_string`, which copies
 /// into an owned `String`. Using a per-element `visit_borrowed_str` visitor avoids every
 /// per-transaction heap allocation on the `engine_newPayloadV3/V4` hot path.
-fn deserialize_borrowed_str_vec<'de, D>(deserializer: D) -> Result<Vec<Cow<'de, str>>, D::Error>
+pub(crate) fn deserialize_borrowed_str_vec<'de, D>(
+    deserializer: D,
+) -> Result<Vec<Cow<'de, str>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
