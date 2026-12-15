@@ -1723,7 +1723,8 @@ pub async fn stream_storage_ranges_flat_with_cursor(
     let mut tasks_queue_not_started = VecDeque::<FlatStorageTask>::new();
     let writers = ParallelFlatStorageWriters::spawn(staging.clone()).await;
 
-    let mut worker_set: JoinSet<(FlatStorageTaskResult, OwnedSemaphorePermit)> = JoinSet::new();
+    let mut worker_set: JoinSet<(FlatStorageTaskResult, Arc<OwnedSemaphorePermit>)> =
+        JoinSet::new();
     let mut inflight_tasks: FxHashMap<tokio::task::Id, FlatStorageTask> = FxHashMap::default();
     let response_budget = Arc::new(Semaphore::new(STORAGE_RESPONSE_BUDGET_PERMITS));
     let mut outstanding = 0usize;
@@ -2176,7 +2177,21 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                 || budget_busy;
             let waiting_on_peers = wait_for_resp || peers_busy;
             let wait_start = waiting_on_peers.then(Instant::now);
-            let joined = if wait_for_resp && outstanding > 0 {
+            let joined = if budget_busy && outstanding > 0 {
+                let res =
+                    tokio::time::timeout(Duration::from_millis(50), worker_set.join_next_with_id())
+                        .await
+                        .ok()
+                        .flatten();
+                if res.is_none() {
+                    budget_busy = false;
+                }
+                res
+            } else if budget_busy {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                budget_busy = false;
+                None
+            } else if wait_for_resp && outstanding > 0 {
                 tokio::time::timeout(Duration::from_secs(1), worker_set.join_next_with_id())
                     .await
                     .ok()
@@ -2939,6 +2954,7 @@ pub async fn stream_storage_ranges_flat_with_cursor(
             outstanding += 1;
             let worker_peers = peers.clone();
             let task_backup = task.clone();
+            let budget_hold = Arc::new(budget_permit);
             let abort_handle = worker_set.spawn(request_flat_storage_worker(
                 worker_peers,
                 task,
@@ -2952,7 +2968,7 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                 pivot_header.state_root,
                 chunk_account_hashes,
                 chunk_storage_roots,
-                budget_permit,
+                budget_hold,
             ));
             inflight_tasks.insert(abort_handle.id(), task_backup);
         }
@@ -3113,8 +3129,8 @@ async fn request_flat_storage_worker(
     state_root: H256,
     chunk_account_hashes: Vec<H256>,
     chunk_storage_roots: Vec<H256>,
-    budget_permit: OwnedSemaphorePermit,
-) -> (FlatStorageTaskResult, OwnedSemaphorePermit) {
+    budget_permit: Arc<OwnedSemaphorePermit>,
+) -> (FlatStorageTaskResult, Arc<OwnedSemaphorePermit>) {
     let slot_count = task.slot_ids.len();
     let start_hash = task.start_hash;
     let limit_hash = task.end_hash.unwrap_or(HASH_MAX);
@@ -3135,6 +3151,7 @@ async fn request_flat_storage_worker(
         permit,
         sched_guard,
         tuning,
+        Some(Arc::clone(&budget_permit)),
         |request_id, response_bytes| {
             RLPxMessage::GetStorageRanges(GetStorageRanges {
                 id: request_id,
@@ -3480,6 +3497,10 @@ impl EarlyFlatStoragePipeline {
             let mut current_epoch: u64 = 0;
             let mut worker_set: tokio::task::JoinSet<EarlyStorageBatchMsg> =
                 tokio::task::JoinSet::new();
+            // P1-2: Explicit 24-slot early response budget (`24 × 8 MiB <= 192 MiB`) held across
+            // both the worker AND any mid-decode frame in `RLPxCodec` / actor mailbox so a timed-out
+            // early worker cannot spawn a 25th worker until its late decoded frame is freed.
+            let early_response_budget = Arc::new(tokio::sync::Semaphore::new(24));
             let mut cached_snap_peers = peers
                 .peer_table
                 .peer_count_by_capabilities(SUPPORTED_SNAP_CAPABILITIES.to_vec())
@@ -3723,6 +3744,8 @@ impl EarlyFlatStoragePipeline {
                                 .is_some_and(|t| t.elapsed() >= Duration::from_millis(50));
                         if worker_set.len() < inflight_cap
                             && ready_to_dispatch
+                            && let Ok(early_budget_permit) =
+                                Arc::clone(&early_response_budget).try_acquire_owned()
                             && let Ok(Some((peer_id, connection, permit, tuning, sched_guard))) =
                                 peers.select_snap_peer(&SUPPORTED_SNAP_CAPABILITIES).await
                         {
@@ -3745,6 +3768,7 @@ impl EarlyFlatStoragePipeline {
                                 }
                                 let state_root = current_pivot.state_root;
                                 let dispatch_epoch = current_epoch;
+                                let early_budget_hold = Arc::new(early_budget_permit);
                                 let abort_handle = worker_set.spawn(async move {
                                     run_early_storage_batch(
                                         peer_id,
@@ -3755,6 +3779,7 @@ impl EarlyFlatStoragePipeline {
                                         state_root,
                                         dispatch_epoch,
                                         batch,
+                                        early_budget_hold,
                                     )
                                     .await
                                 });
@@ -4075,6 +4100,7 @@ async fn run_early_storage_batch(
     state_root: H256,
     pivot_epoch: u64,
     batch: Vec<(H256, Vec<H256>)>,
+    response_budget: Arc<OwnedSemaphorePermit>,
 ) -> EarlyStorageBatchMsg {
     let dispatched_accts: Vec<H256> = batch
         .iter()
@@ -4094,7 +4120,9 @@ async fn run_early_storage_batch(
     });
 
     let peer_t0 = Instant::now();
-    let response = connection.outgoing_request(request, tuning.timeout).await;
+    let response = connection
+        .outgoing_request_with_budget(request, tuning.timeout, Some(Arc::clone(&response_budget)))
+        .await;
     drop(permit);
     drop(sched_guard);
     let rtt = peer_t0.elapsed();

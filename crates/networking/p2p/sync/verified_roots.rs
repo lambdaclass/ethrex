@@ -678,11 +678,48 @@ impl VerifiedStorageRoots {
         let Some(&first_acct) = sorted_keys.first() else {
             return Ok(results);
         };
+        // P2-3: O(1) upper-bound skip when the entire sorted batch sits strictly above the spilled
+        // run's max key — avoids even opening the shard file!
+        if first_acct > spilled.max_key {
+            for acct in sorted_keys {
+                results.push(shard.hot.get(acct).copied().flatten());
+            }
+            return Ok(results);
+        }
+
+        let (start_rec, seek_off) = spilled.seek_block_for(first_acct);
+        let last_acct = sorted_keys
+            .last()
+            .copied()
+            .unwrap_or(first_acct)
+            .min(spilled.max_key);
+        let (end_rec, _) = spilled.seek_block_for(last_acct);
+        let start_block = start_rec / SPARSE_INDEX_STRIDE;
+        let end_block = end_rec / SPARSE_INDEX_STRIDE;
+        let block_span = end_block.saturating_sub(start_block).saturating_add(1);
+        // P2-3: Sparse batches across widely separated keys jump directly to each key's 16 KiB
+        // sparse-index block instead of linearly streaming up to 114 MiB of intervening records!
+        if sorted_keys.len() <= 64 || block_span > sorted_keys.len().saturating_mul(4) {
+            for &acct in sorted_keys {
+                if let Some(hot_val) = shard.hot.get(&acct) {
+                    results.push(*hot_val);
+                    continue;
+                }
+                if acct > spilled.max_key {
+                    results.push(None);
+                    continue;
+                }
+                let val = spilled.get(&acct).inspect_err(|err| {
+                    self.latch_io_error("verified roots sparse batch lookup", err);
+                })?;
+                results.push(val);
+            }
+            return Ok(results);
+        }
 
         let mut file = File::open(&spilled.path).inspect_err(|err| {
             self.latch_io_error("verified roots batch open", err);
         })?;
-        let (start_rec, seek_off) = spilled.seek_block_for(first_acct);
         file.seek(SeekFrom::Start(seek_off)).inspect_err(|err| {
             self.latch_io_error("verified roots batch seek", err);
         })?;
@@ -1100,5 +1137,59 @@ mod tests {
                 assert_eq!(map.try_get(&make_key(shard, i)).ok(), Some(Some(expected)));
             }
         }
+    }
+
+    #[test]
+    fn sorted_shard_batch_lookup_handles_above_max_sparse_and_dense_queries() {
+        let Some(tmp) = tempfile::tempdir().ok() else {
+            return;
+        };
+        let spill_dir = tmp.path().join("spill_sparse_dense");
+        let mut map = VerifiedStorageRoots::with_spill_dir(spill_dir);
+        // Populate 4 full sparse blocks (4 × 256 = 1024 records) in shard 0.
+        for i in 1u32..=1024 {
+            assert!(map.try_insert(make_key(0, i), make_root(i)).is_ok());
+        }
+        assert!(map.spill_shard(0).is_ok());
+        // Add a hot override inside spilled range AND a hot entry strictly above `max_key`.
+        let hot_override_key = make_key(0, 500);
+        let hot_override_val = make_root(99_500);
+        let above_max_hot_key = make_key(0, 2000);
+        let above_max_hot_val = make_root(99_200);
+        let above_max_miss_key = make_key(0, 3000);
+        assert!(map.try_insert(hot_override_key, hot_override_val).is_ok());
+        assert!(map.try_insert(above_max_hot_key, above_max_hot_val).is_ok());
+
+        // 1. Strictly above `max_key` fast-path (0 disk I/O):
+        let above_res = map
+            .try_lookup_sorted_shard_keys(0, &[above_max_hot_key, above_max_miss_key])
+            .ok();
+        assert_eq!(above_res, Some(vec![Some(above_max_hot_val), None]));
+
+        // 2. Sparse query spanning all 4 blocks (uses sparse-index block jumps):
+        let sparse_keys = vec![
+            make_key(0, 1),
+            hot_override_key,
+            make_key(0, 1024),
+            above_max_hot_key,
+            above_max_miss_key,
+        ];
+        let sparse_res = map.try_lookup_sorted_shard_keys(0, &sparse_keys).ok();
+        assert_eq!(
+            sparse_res,
+            Some(vec![
+                Some(make_root(1)),
+                Some(hot_override_val),
+                Some(make_root(1024)),
+                Some(above_max_hot_val),
+                None,
+            ])
+        );
+
+        // 3. Dense query (> 64 keys across adjacent blocks — uses sequential merge scan):
+        let dense_keys: Vec<H256> = (1u32..=200).map(|i| make_key(0, i)).collect();
+        let dense_res = map.try_lookup_sorted_shard_keys(0, &dense_keys).ok();
+        let expected_dense: Vec<Option<H256>> = (1u32..=200).map(|i| Some(make_root(i))).collect();
+        assert_eq!(dense_res, Some(expected_dense));
     }
 }

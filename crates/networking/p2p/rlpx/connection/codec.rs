@@ -21,7 +21,7 @@ use ethrex_common::{
 };
 use ethrex_crypto::keccak::{Keccak256, keccak_hash};
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode as _};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::{Decoder, Encoder, Framed};
 
@@ -44,10 +44,11 @@ type Aes256Ctr64BE = ctr::Ctr64BE<aes::Aes256>;
 const MAX_AWAITED_RESPONSES: usize = 1024;
 
 /// Resolution of a routed response ID checked BEFORE decompressing/decoding the payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum AwaitedStatus {
-    /// Request is still live and awaited by a caller holding a response budget reservation.
-    Active,
+    /// Request is still live and awaited by a caller holding an optional shared response-budget
+    /// reservation transferred into the decoder + `IncomingMessage` (P1-2).
+    Active(Option<Arc<tokio::sync::OwnedSemaphorePermit>>),
     /// Request timed out or was cancelled (e.g. hedge winner); drop response unread without
     /// decompressing, decoding, or disconnecting the peer (P1-2).
     Cancelled,
@@ -57,25 +58,35 @@ enum AwaitedStatus {
 
 /// Ids of the requests sent on this connection whose responses are matched by id
 /// ([`rlpx::Message::routed_request_id`]) and have not arrived yet. Shared with `PeerConnection`
-/// and `Established` so cancellation/timeout removes an id synchronously BEFORE the worker drops
-/// its response memory reservation, preventing late/cancelled responses from decompressing or
-/// decoding outside the budget (P1-2).
+/// and `Established` so:
+/// 1. Cancellation/timeout removes an id synchronously BEFORE the worker drops its response
+///    memory reservation, preventing late/cancelled responses from decompressing or decoding.
+/// 2. If decoding already claimed an active id concurrently with cancellation, the decoder and
+///    `IncomingMessage` retain a shared `Arc<OwnedSemaphorePermit>` until the decoded message is
+///    consumed or dropped (P1-2).
 #[derive(Debug, Default)]
 pub(crate) struct AwaitedResponses {
-    ids: FxHashSet<u64>,
+    ids: FxHashMap<u64, Option<Arc<tokio::sync::OwnedSemaphorePermit>>>,
     order: VecDeque<u64>,
     cancelled_ids: FxHashSet<u64>,
     cancelled_order: VecDeque<u64>,
+    decoded_budgets: FxHashMap<u64, Arc<tokio::sync::OwnedSemaphorePermit>>,
 }
 
 impl AwaitedResponses {
-    pub(crate) fn insert(&mut self, id: u64) {
-        // If the caller already cancelled/timed out before the outbound writer encoded this
-        // request, keep it in `cancelled_ids` so the late reply is still dropped unread.
+    /// Register an active request id together with its shared response-budget reservation BEFORE
+    /// sending the request (P1-2).
+    pub(crate) fn register_budget(
+        &mut self,
+        id: u64,
+        budget: Arc<tokio::sync::OwnedSemaphorePermit>,
+    ) {
         if self.cancelled_ids.contains(&id) {
             return;
         }
-        if self.ids.insert(id) {
+        let is_new = !self.ids.contains_key(&id);
+        self.ids.insert(id, Some(budget));
+        if is_new {
             self.order.push_back(id);
             if self.order.len() > MAX_AWAITED_RESPONSES
                 && let Some(oldest) = self.order.pop_front()
@@ -85,8 +96,25 @@ impl AwaitedResponses {
         }
     }
 
-    /// Synchronously mark `id` as cancelled/timed out so any late response is dropped at the
-    /// codec boundary BEFORE decompression or RLP decoding.
+    pub(crate) fn insert(&mut self, id: u64) {
+        // If the caller already cancelled/timed out before the outbound writer encoded this
+        // request, keep it in `cancelled_ids` so the late reply is still dropped unread.
+        if self.cancelled_ids.contains(&id) {
+            return;
+        }
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.ids.entry(id) {
+            entry.insert(None);
+            self.order.push_back(id);
+            if self.order.len() > MAX_AWAITED_RESPONSES
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.ids.remove(&oldest);
+            }
+        }
+    }
+
+    /// Synchronously mark `id` as cancelled/timed out (releasing any unclaimed budget hold) so any
+    /// late response is dropped at the codec boundary BEFORE decompression or RLP decoding.
     pub(crate) fn cancel(&mut self, id: u64) {
         self.ids.remove(&id);
         if self.cancelled_ids.insert(id) {
@@ -99,14 +127,34 @@ impl AwaitedResponses {
         }
     }
 
-    /// Consumes `id`, reporting whether it is active, cancelled, or unknown.
+    /// Consumes `id`, returning its shared budget reservation if active, or Cancelled/Unknown.
     fn take(&mut self, id: u64) -> AwaitedStatus {
-        if self.ids.remove(&id) {
-            AwaitedStatus::Active
+        if let Some(budget) = self.ids.remove(&id) {
+            AwaitedStatus::Active(budget)
         } else if self.cancelled_ids.remove(&id) {
             AwaitedStatus::Cancelled
         } else {
             AwaitedStatus::Unknown
+        }
+    }
+
+    fn push_decoded_budget(&mut self, id: u64, budget: Arc<tokio::sync::OwnedSemaphorePermit>) {
+        self.decoded_budgets.insert(id, budget);
+    }
+
+    pub(crate) fn take_decoded_budget(
+        &mut self,
+        id: u64,
+    ) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
+        self.decoded_budgets.remove(&id)
+    }
+
+    /// Releases all retained response-budget permits on connection teardown so a closed
+    /// `PeerConnection` handle can never strand permits even if it outlives the socket.
+    pub(crate) fn clear_budgets(&mut self) {
+        self.decoded_budgets.clear();
+        for budget in self.ids.values_mut() {
+            *budget = None;
         }
     }
 }
@@ -349,6 +397,8 @@ impl Decoder for RLPxCodec {
             // key becomes a 32-byte `U256`). Unrequested responses fail the connection, while
             // responses to already-cancelled/timed-out requests are dropped unread BEFORE
             // decompression/decoding so they never escape caller response budgets (P1-2).
+            let mut active_budget_hold: Option<(u64, Arc<tokio::sync::OwnedSemaphorePermit>)> =
+                None;
             if let Some(id) =
                 rlpx::Message::routed_response_id(msg_id, msg_data, eth_ver, snap_ver)?
             {
@@ -358,7 +408,11 @@ impl Decoder for RLPxCodec {
                     .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?
                     .take(id);
                 match status {
-                    AwaitedStatus::Active => {}
+                    AwaitedStatus::Active(budget_opt) => {
+                        if let Some(budget) = budget_opt {
+                            active_budget_hold = Some((id, budget));
+                        }
+                    }
                     AwaitedStatus::Cancelled => continue,
                     AwaitedStatus::Unknown => {
                         return Err(PeerConnectionError::ExpectedRequestId(format!(
@@ -367,9 +421,19 @@ impl Decoder for RLPxCodec {
                     }
                 }
             }
-            return Ok(Some(rlpx::Message::decode(
-                msg_id, msg_data, eth_ver, snap_ver,
-            )?));
+            // Hold `active_budget_hold` on the stack across `Message::decode` so concurrent
+            // caller cancellation cannot release the semaphore permits while decoding is live,
+            // then transfer ownership to `IncomingMessage` via `push_decoded_budget` (P1-2)!
+            let decoded = rlpx::Message::decode(msg_id, msg_data, eth_ver, snap_ver)?;
+            if let Some((id, budget)) = active_budget_hold
+                && decoded.request_id() == Some(id)
+            {
+                self.awaited_responses
+                    .lock()
+                    .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?
+                    .push_decoded_budget(id, budget);
+            }
+            return Ok(Some(decoded));
         }
     }
 
@@ -693,12 +757,12 @@ mod tests {
         for id in 0..=MAX_AWAITED_RESPONSES as u64 {
             awaited.insert(id);
         }
-        assert_eq!(awaited.take(0), AwaitedStatus::Unknown);
-        assert_eq!(
+        assert!(matches!(awaited.take(0), AwaitedStatus::Unknown));
+        assert!(matches!(
             awaited.take(MAX_AWAITED_RESPONSES as u64),
-            AwaitedStatus::Active
-        );
-        assert_eq!(awaited.take(1), AwaitedStatus::Active);
+            AwaitedStatus::Active(None)
+        ));
+        assert!(matches!(awaited.take(1), AwaitedStatus::Active(None)));
     }
 
     #[test]
@@ -874,5 +938,86 @@ mod tests {
             local.decode(&mut bad_wire),
             Err(PeerConnectionError::ExpectedRequestId(_))
         ));
+    }
+
+    #[test]
+    fn active_decode_budget_hold_survives_caller_cancellation_until_message_consumed() {
+        let (mut peer, mut local) = codec_pair();
+        *peer.snap_version.write().expect("lock snap") = Some(SnapCapVersion::V1);
+        *local.snap_version.write().expect("lock snap") = Some(SnapCapVersion::V1);
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(16));
+        let caller_budget = Arc::new(Arc::clone(&sem).try_acquire_many_owned(8).expect("acquire"));
+        assert_eq!(sem.available_permits(), 8);
+
+        // Register request id=300 with its shared budget hold BEFORE encoding/sending.
+        local
+            .awaited_responses
+            .lock()
+            .expect("lock awaited")
+            .register_budget(300, Arc::clone(&caller_budget));
+        let mut req_wire = BytesMut::new();
+        local
+            .encode(
+                Message::GetStorageRanges(crate::rlpx::snap::GetStorageRanges {
+                    id: 300,
+                    root_hash: H256::zero(),
+                    account_hashes: vec![H256::repeat_byte(3)],
+                    starting_hash: H256::zero(),
+                    limit_hash: H256::repeat_byte(0xff),
+                    response_bytes: 512 * 1024,
+                }),
+                &mut req_wire,
+            )
+            .expect("encode req 300");
+
+        let mut resp_wire = BytesMut::new();
+        peer.encode(
+            Message::StorageRanges(crate::rlpx::snap::StorageRanges {
+                id: 300,
+                slots: Vec::new(),
+                proof: Vec::new(),
+            }),
+            &mut resp_wire,
+        )
+        .expect("encode resp 300");
+
+        // Codec claims Active(Some(budget)) and decodes the response, transferring the hold to
+        // `decoded_budgets`.
+        let decoded = local
+            .decode(&mut resp_wire)
+            .expect("decode resp 300")
+            .expect("expected decoded StorageRanges");
+        assert_eq!(decoded.request_id(), Some(300));
+
+        // Even if the caller cancels and drops its own budget Arc now (raced with decode), the
+        // semaphore permits MUST stay reserved until the decoded message's budget is taken and
+        // dropped!
+        local
+            .awaited_responses
+            .lock()
+            .expect("lock awaited")
+            .cancel(300);
+        drop(caller_budget);
+        assert_eq!(
+            sem.available_permits(),
+            8,
+            "permits must remain reserved while decoded message holds its budget"
+        );
+
+        let handed_off = local
+            .awaited_responses
+            .lock()
+            .expect("lock awaited")
+            .take_decoded_budget(300)
+            .expect("decoded budget must be present for handoff");
+        assert_eq!(sem.available_permits(), 8);
+        drop(decoded);
+        drop(handed_off);
+        assert_eq!(
+            sem.available_permits(),
+            16,
+            "permits must be freed once decoded message and handed-off budget drop"
+        );
     }
 }

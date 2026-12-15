@@ -1514,7 +1514,11 @@ pub async fn clear_escalated_storage_accounts(
 
 enum StoragePrepAction {
     RemoveMissingOrEmpty(H256),
-    VerifiedMatch(H256, H256),
+    /// Already matched an existing verified storage root during shard-batched pre-check (no extra
+    /// point lookup required on the main thread, P2-2).
+    VerifiedReuse(H256),
+    /// Local flat storage trie was freshly hashed and matched `storage_root`.
+    VerifiedComputed(H256, H256),
     NeedsHeal {
         account_hash: H256,
         storage_root: H256,
@@ -1682,7 +1686,7 @@ fn run_storage_prep_batch_blocking(
                         }
                         StorageIndexBuildOutcome::Ready(local_root, idx) => {
                             if local_root == storage_root {
-                                actions.push(StoragePrepAction::VerifiedMatch(
+                                actions.push(StoragePrepAction::VerifiedComputed(
                                     account_hash,
                                     storage_root,
                                 ));
@@ -1780,14 +1784,13 @@ fn apply_storage_prep_output(
                     .verified_storage_roots
                     .remove(&account_hash);
             }
-            StoragePrepAction::VerifiedMatch(account_hash, storage_root) => {
-                if storage_accounts.is_verified_for_root(account_hash, storage_root) {
-                    storage_accounts.record_reused_storage();
-                    timings.storage_accounts_reused =
-                        timings.storage_accounts_reused.saturating_add(1);
-                } else {
-                    storage_accounts.record_verified_storage_root(account_hash, storage_root);
-                }
+            StoragePrepAction::VerifiedReuse(account_hash) => {
+                storage_accounts.record_reused_storage();
+                timings.storage_accounts_reused = timings.storage_accounts_reused.saturating_add(1);
+                storage_accounts.healed_accounts.remove(&account_hash);
+            }
+            StoragePrepAction::VerifiedComputed(account_hash, storage_root) => {
+                storage_accounts.record_verified_storage_root(account_hash, storage_root);
                 storage_accounts.healed_accounts.remove(&account_hash);
             }
             StoragePrepAction::NeedsHeal {
@@ -2077,9 +2080,8 @@ pub async fn heal_flat_storage(
                                                     }
                                                     if verified_root == Some(account.storage_root) {
                                                         actions.push(
-                                                            StoragePrepAction::VerifiedMatch(
+                                                            StoragePrepAction::VerifiedReuse(
                                                                 account_hash,
-                                                                account.storage_root,
                                                             ),
                                                         );
                                                         continue;
@@ -2158,16 +2160,15 @@ pub async fn heal_flat_storage(
                                     .verified_storage_roots
                                     .remove(&account_hash);
                             }
-                            StoragePrepAction::VerifiedMatch(account_hash, storage_root) => {
-                                if storage_accounts.is_verified_for_root(account_hash, storage_root)
-                                {
-                                    storage_accounts.record_reused_storage();
-                                    timings.storage_accounts_reused =
-                                        timings.storage_accounts_reused.saturating_add(1);
-                                } else {
-                                    storage_accounts
-                                        .record_verified_storage_root(account_hash, storage_root);
-                                }
+                            StoragePrepAction::VerifiedReuse(account_hash) => {
+                                storage_accounts.record_reused_storage();
+                                timings.storage_accounts_reused =
+                                    timings.storage_accounts_reused.saturating_add(1);
+                                storage_accounts.healed_accounts.remove(&account_hash);
+                            }
+                            StoragePrepAction::VerifiedComputed(account_hash, storage_root) => {
+                                storage_accounts
+                                    .record_verified_storage_root(account_hash, storage_root);
                                 storage_accounts.healed_accounts.remove(&account_hash);
                             }
                             StoragePrepAction::NeedsHeal { .. } => {}

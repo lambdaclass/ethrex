@@ -250,6 +250,7 @@ pub(crate) async fn send_hedged_snap_request<T, F, V>(
     primary_permit: RequestPermit,
     primary_guard: SnapInFlightGuard,
     primary_tuning: PeerRequestTuning,
+    response_budget: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
     build_request: F,
     verify_response: V,
 ) -> VerifiedHedgeOutcome<T>
@@ -259,7 +260,11 @@ where
 {
     let primary_start = Instant::now();
     let primary_req = build_request(rand::random(), primary_tuning.response_bytes);
-    let primary_fut = primary_conn.outgoing_request(primary_req, primary_tuning.timeout);
+    let primary_fut = primary_conn.outgoing_request_with_budget(
+        primary_req,
+        primary_tuning.timeout,
+        response_budget.clone(),
+    );
     tokio::pin!(primary_fut);
 
     // Fast path: most healthy requests finish before the P95-based hedge threshold.
@@ -347,7 +352,8 @@ where
         .response_bytes
         .min(primary_tuning.response_bytes);
     let hedge_req = build_request(rand::random(), hedge_response_bytes);
-    let hedge_fut = hedge_conn.outgoing_request(hedge_req, hedge_tuning.timeout);
+    let hedge_fut =
+        hedge_conn.outgoing_request_with_budget(hedge_req, hedge_tuning.timeout, response_budget);
     tokio::pin!(hedge_fut);
 
     enum FirstFinished {
@@ -1101,7 +1107,7 @@ async fn download_account_ranges_inner(
         outcome: WorkerOutcome,
         chunk_left: Option<(H256, H256)>,
         pivot_epoch: u64,
-        _budget_permit: tokio::sync::OwnedSemaphorePermit,
+        _budget_permit: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
     }
     // P1-2: Every `AccountRange::decode` pre-counts elements and calls `reserve_exact` once (zero
     // reallocations!). Peak memory INCLUDING the live `1.5 MiB` decompressed buffer during decode
@@ -1246,7 +1252,18 @@ async fn download_account_ranges_inner(
         let joined = if blocked_on_dispatch {
             if worker_set.is_empty() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
+                budget_busy = false;
                 None
+            } else if budget_busy {
+                let res =
+                    tokio::time::timeout(Duration::from_millis(50), worker_set.join_next_with_id())
+                        .await
+                        .ok()
+                        .flatten();
+                if res.is_none() {
+                    budget_busy = false;
+                }
+                res
             } else {
                 worker_set.join_next_with_id().await
             }
@@ -1446,6 +1463,8 @@ async fn download_account_ranges_inner(
             .and_then(|(_, early)| early)
             .map_or(0, |early| early.current_epoch());
 
+        let budget_hold = std::sync::Arc::new(budget_permit);
+        let worker_budget = std::sync::Arc::clone(&budget_hold);
         let abort_handle = worker_set.spawn(async move {
             let (accounts, final_peer_id, outcome, chunk_left) = request_account_range_worker(
                 worker_peers,
@@ -1457,6 +1476,7 @@ async fn download_account_ranges_inner(
                 chunk_start,
                 chunk_end,
                 state_root,
+                worker_budget,
             )
             .await;
             AccountTaskResult {
@@ -1465,7 +1485,7 @@ async fn download_account_ranges_inner(
                 outcome,
                 chunk_left,
                 pivot_epoch: dispatch_epoch,
-                _budget_permit: budget_permit,
+                _budget_permit: budget_hold,
             }
         });
         inflight_ranges.insert(abort_handle.id(), (chunk_start, chunk_end));
@@ -1621,6 +1641,7 @@ pub async fn request_bytecodes(
                 permit,
                 sched_guard,
                 tuning,
+                None,
                 |request_id, response_bytes| {
                     RLPxMessage::GetByteCodes(GetByteCodes {
                         id: request_id,
@@ -2255,6 +2276,7 @@ async fn request_bytecodes_streaming_with_limits(
                     permit,
                     sched_guard,
                     tuning,
+                    None,
                     |request_id, response_bytes| {
                         RLPxMessage::GetByteCodes(GetByteCodes {
                             id: request_id,
@@ -3561,6 +3583,7 @@ async fn request_account_range_worker(
     chunk_start: H256,
     chunk_end: H256,
     state_root: H256,
+    response_budget: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
 ) -> (
     Vec<AccountRangeUnit>,
     H256,
@@ -3576,6 +3599,7 @@ async fn request_account_range_worker(
         permit,
         sched_guard,
         tuning,
+        Some(response_budget),
         |request_id, response_bytes| {
             RLPxMessage::GetAccountRange(GetAccountRange {
                 id: request_id,
@@ -3731,6 +3755,7 @@ async fn request_storage_ranges_worker(
         permit,
         sched_guard,
         tuning,
+        None,
         |request_id, response_bytes| {
             RLPxMessage::GetStorageRanges(GetStorageRanges {
                 id: request_id,

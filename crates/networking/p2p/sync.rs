@@ -975,6 +975,7 @@ impl HealedAccountsOverflow {
         // entries + any already-in-RAM healed entries) so duplicate records in the overflow file
         // can never grow temporary staging memory beyond `ram_cap`.
         let mut staged: rustc_hash::FxHashMap<H256, u8> = rustc_hash::FxHashMap::default();
+        let mut deferred_on_disk: rustc_hash::FxHashSet<H256> = rustc_hash::FxHashSet::default();
         let mut new_staged_count = 0usize;
         let mut staged_deferred_count = 0usize;
         let mut remaining = 0usize;
@@ -992,6 +993,27 @@ impl HealedAccountsOverflow {
             let (hash_bytes, flag_slice) = rec.split_at(32);
             let acct = H256::from_slice(hash_bytes);
             let flags = flag_slice.first().copied().unwrap_or(0);
+            // P2-1: Once any record for `acct` is held back on disk due to `deferred_cap`, route
+            // ALL subsequent records for `acct` to `tmp_writer` too so per-account provenance
+            // never splits across disk and RAM regardless of record order!
+            if deferred_on_disk.contains(&acct) {
+                let w = if let Some(existing_w) = tmp_writer.as_mut() {
+                    existing_w
+                } else {
+                    let f = std::fs::File::create(&tmp_path).inspect_err(|err| {
+                        self.io_error = Some(format!("create healed overflow tmp: {err}"));
+                    })?;
+                    tmp_writer.insert(std::io::BufWriter::with_capacity(64 * 1024, f))
+                };
+                if let Err(err) = w.write_all(&rec) {
+                    drop(tmp_writer);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    self.io_error = Some(format!("write healed overflow tmp: {err}"));
+                    return Err(err);
+                }
+                remaining = remaining.saturating_add(1);
+                continue;
+            }
             let is_deferred_rec = (flags & FLAG_POST_HEAL_DEFERRED) != 0;
             let ram_has_deferred = account_flags
                 .get(&acct)
@@ -1004,10 +1026,11 @@ impl HealedAccountsOverflow {
                     && post_heal_deferred_count.saturating_add(staged_deferred_count)
                         >= deferred_cap
                 {
-                    // P2-2: Preserve atomic per-account flag aggregation across the deferred-cap
-                    // boundary! Unstage the earlier partial record and emit ONE merged 33-byte
-                    // record to `tmp_writer` so complete provenance stays together on disk.
+                    // P2-2 + P2-1: Preserve atomic per-account flag aggregation across the
+                    // deferred-cap boundary! Unstage the earlier partial record, mark `acct` in
+                    // `deferred_on_disk`, and emit ONE merged 33-byte record to `tmp_writer`.
                     staged.remove(&acct);
+                    deferred_on_disk.insert(acct);
                     if !healed_accounts.contains(&acct) {
                         new_staged_count = new_staged_count.saturating_sub(1);
                     }
@@ -1053,6 +1076,7 @@ impl HealedAccountsOverflow {
                     }
                     staged.insert(acct, flags);
                 } else if flags != 0 {
+                    deferred_on_disk.insert(acct);
                     let w = if let Some(existing_w) = tmp_writer.as_mut() {
                         existing_w
                     } else {
@@ -1078,6 +1102,9 @@ impl HealedAccountsOverflow {
                 staged.insert(acct, flags);
                 new_staged_count = new_staged_count.saturating_add(1);
             } else {
+                if !deferred_fits {
+                    deferred_on_disk.insert(acct);
+                }
                 let w = if let Some(existing) = tmp_writer.as_mut() {
                     existing
                 } else {
@@ -2173,5 +2200,73 @@ mod healed_overflow_tests {
         assert_eq!((merged & FLAG_RETRY_MASK) >> FLAG_RETRY_SHIFT, 2);
         assert_ne!(merged & FLAG_DELTA_HEAL_ELIGIBLE, 0);
         assert_ne!(merged & FLAG_PERSISTED_STORAGE, 0);
+
+        // P2-1: Verify order-independent atomic per-account provenance under saturated
+        // `deferred_cap` (both `(deferred, non-deferred)` and `(non-deferred, deferred, non-deferred)`).
+        let tmp4 = tempfile::tempdir().expect("tempdir");
+        let mut ov4 = HealedAccountsOverflow::default();
+        ov4.set_dir(&tmp4.path().join("ov4"));
+        let x = H256::from_low_u64_be(501);
+        let y = H256::from_low_u64_be(502);
+        // Case A: deferred arrives FIRST, then non-deferred arrives SECOND.
+        assert!(ov4.push(x, FLAG_POST_HEAL_DEFERRED));
+        assert!(ov4.push(x, FLAG_DELTA_HEAL_ELIGIBLE | FLAG_OVERFLOW_INCOMPLETE_BULK));
+        // Case B: non-deferred FIRST, deferred SECOND, another non-deferred THIRD.
+        assert!(ov4.push(y, FLAG_PERSISTED_STORAGE));
+        assert!(ov4.push(y, FLAG_POST_HEAL_DEFERRED));
+        assert!(ov4.push(y, FLAG_DELTA_HEAL_ELIGIBLE));
+
+        let mut healed4 = HashSet::new();
+        let mut incomplete4 = HashSet::new();
+        let mut flags4 = rustc_hash::FxHashMap::default();
+        let mut persisted4 = 0usize;
+        let mut deferred4 = 1usize; // saturated against deferred_cap = 1!
+        let verified4 = verified_roots::VerifiedStorageRoots::new();
+
+        // Pass 1 (saturated deferred_cap=1): NEITHER x nor y may split into RAM!
+        let moved1 = ov4
+            .refill_into(
+                &mut healed4,
+                &mut incomplete4,
+                &mut flags4,
+                &mut persisted4,
+                &mut deferred4,
+                &verified4,
+                16,
+                1,
+            )
+            .expect("saturated refill");
+        assert_eq!(moved1, 0);
+        assert!(healed4.is_empty());
+        assert!(incomplete4.is_empty());
+        assert!(flags4.is_empty());
+        assert!(ov4.count >= 2);
+
+        // Pass 2 (deferred_cap=10): BOTH x and y refill atomically with ALL flags intact!
+        let moved2 = ov4
+            .refill_into(
+                &mut healed4,
+                &mut incomplete4,
+                &mut flags4,
+                &mut persisted4,
+                &mut deferred4,
+                &verified4,
+                16,
+                10,
+            )
+            .expect("unsaturated refill");
+        assert_eq!(moved2, 2);
+        assert_eq!(ov4.count, 0);
+        assert!(healed4.contains(&x));
+        assert!(healed4.contains(&y));
+        assert!(incomplete4.contains(&x));
+        let fx = flags4.get(&x).copied().unwrap_or(0);
+        let fy = flags4.get(&y).copied().unwrap_or(0);
+        assert_ne!(fx & FLAG_POST_HEAL_DEFERRED, 0);
+        assert_ne!(fx & FLAG_DELTA_HEAL_ELIGIBLE, 0);
+        assert_ne!(fy & FLAG_POST_HEAL_DEFERRED, 0);
+        assert_ne!(fy & FLAG_PERSISTED_STORAGE, 0);
+        assert_ne!(fy & FLAG_DELTA_HEAL_ELIGIBLE, 0);
+        assert_eq!(deferred4, 3);
     }
 }
