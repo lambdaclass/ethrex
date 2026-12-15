@@ -3664,6 +3664,30 @@ extern "rust-preserve-none" fn op_dup<const DEPTH: usize, const CANCEL_MODE: u8>
                         }
                     }
                 }
+                // DUP1 + MLOAD (in-bounds fast path; peak +1 already guarded above).
+                if next_op == 0x51 {
+                    let offset_u256 = *slot_ptr(stack_end, sp_bytes);
+                    let mem = &*addr_of!((*vm).current_call_frame.memory);
+                    let off = offset_u256.0[0];
+                    if ((off >> 32) | offset_u256.0[1] | offset_u256.0[2] | offset_u256.0[3]) == 0
+                        && (off as usize)
+                            .checked_add(32)
+                            .is_some_and(|end| end <= mem.len())
+                    {
+                        (*slot_ptr(stack_end, new_sp)
+                            .cast::<core::mem::MaybeUninit<AlignedWord>>())
+                        .write(AlignedWord(mem.load_word_cached(off as usize)));
+                        dispatch_next!(
+                            vm,
+                            code_ptr,
+                            ip.add(1),
+                            gas_rem - 6,
+                            new_sp,
+                            stack_end,
+                            table
+                        )
+                    }
+                }
                 let val = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
                 (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
                     .write(val);
@@ -3680,22 +3704,86 @@ extern "rust-preserve-none" fn op_dup<const DEPTH: usize, const CANCEL_MODE: u8>
             }
             if DEPTH == 1 {
                 let next_op = *ip;
-                // DUP2 + SWAP1 fusion
-                if next_op == 0x90 {
-                    let top = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
-                    let second = *slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>();
-                    (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                match next_op {
+                    // DUP2 + SWAP1 fusion
+                    0x90 => {
+                        let top = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                        let second =
+                            *slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>();
+                        (*slot_ptr(stack_end, new_sp)
+                            .cast::<core::mem::MaybeUninit<AlignedWord>>())
                         .write(top);
-                    *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>() = second;
-                    dispatch_next!(
-                        vm,
-                        code_ptr,
-                        ip.add(1),
-                        gas_rem - 6,
-                        new_sp,
-                        stack_end,
-                        table
-                    )
+                        *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>() = second;
+                        dispatch_next!(
+                            vm,
+                            code_ptr,
+                            ip.add(1),
+                            gas_rem - 6,
+                            new_sp,
+                            stack_end,
+                            table
+                        )
+                    }
+                    // DUP2 + MSTORE (in-bounds fast path: [val, off, ...] -> mem[off]=val; [off, ...])
+                    0x52 => {
+                        let offset_u256 = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
+                        let mem = &mut *addr_of_mut!((*vm).current_call_frame.memory);
+                        let off = offset_u256.0[0];
+                        if ((off >> 32) | offset_u256.0[1] | offset_u256.0[2] | offset_u256.0[3])
+                            == 0
+                            && (off as usize)
+                                .checked_add(32)
+                                .is_some_and(|end| end <= mem.len())
+                        {
+                            let new_gas = gas_rem - 6;
+                            if new_gas >= 0 {
+                                let val = *slot_ptr(stack_end, sp_bytes);
+                                mem.store_word_cached(off as usize, val);
+                                dispatch_next!(
+                                    vm,
+                                    code_ptr,
+                                    ip.add(1),
+                                    new_gas,
+                                    sp_bytes + WORD_BYTES,
+                                    stack_end,
+                                    table
+                                )
+                            }
+                        }
+                    }
+                    // DUP2 + AND ([a, b, ...] -> [b & a, b, ...]; peak +1 guarded above)
+                    0x16 => {
+                        let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                        let second =
+                            (&*slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>()).0;
+                        *top = AlignedWord(second & top.0);
+                        dispatch_next!(
+                            vm,
+                            code_ptr,
+                            ip.add(1),
+                            gas_rem - 6,
+                            sp_bytes,
+                            stack_end,
+                            table
+                        )
+                    }
+                    // DUP2 + ADD ([a, b, ...] -> [b + a, b, ...]; peak +1 guarded above)
+                    0x01 => {
+                        let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                        let second =
+                            (&*slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>()).0;
+                        top.0 = add_u256(second, top.0);
+                        dispatch_next!(
+                            vm,
+                            code_ptr,
+                            ip.add(1),
+                            gas_rem - 6,
+                            sp_bytes,
+                            stack_end,
+                            table
+                        )
+                    }
+                    _ => {}
                 }
                 let val = *slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>();
                 (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
@@ -3824,6 +3912,43 @@ extern "rust-preserve-none" fn op_swap1<const CANCEL_MODE: u8>(
                         table
                     )
                 }
+                // SWAP1 + SWAP2: 3-way rotate [a, b, c, ...] -> [c, a, b, ...]
+                0x91 if sp_bytes < -(2 * WORD_BYTES) => {
+                    let a = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                    let b = *slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>();
+                    let c = *slot_ptr(stack_end, sp_bytes + 2 * WORD_BYTES).cast::<AlignedWord>();
+                    *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>() = c;
+                    *slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>() = a;
+                    *slot_ptr(stack_end, sp_bytes + 2 * WORD_BYTES).cast::<AlignedWord>() = b;
+                    dispatch_next!(
+                        vm,
+                        code_ptr,
+                        ip.add(1),
+                        gas_rem - 6,
+                        sp_bytes,
+                        stack_end,
+                        table
+                    )
+                }
+                // SWAP1 + DUP2: [a, b, ...] -> [a, b, a, ...]
+                0x81 if sp_bytes > -STACK_BYTES => {
+                    let new_sp = sp_bytes - WORD_BYTES;
+                    let a = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                    let b = *slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>();
+                    (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                        .write(a);
+                    *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>() = b;
+                    *slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>() = a;
+                    dispatch_next!(
+                        vm,
+                        code_ptr,
+                        ip.add(1),
+                        gas_rem - 6,
+                        new_sp,
+                        stack_end,
+                        table
+                    )
+                }
                 _ => {}
             }
             swap_aligned_slots!(
@@ -3912,6 +4037,37 @@ extern "rust-preserve-none" fn op_swap<const DEPTH: usize>(
                 swap_aligned_slots!(
                     slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>(),
                     slot_ptr(stack_end, sp_bytes + 2 * WORD_BYTES).cast::<AlignedWord>()
+                );
+                let next_handler = *table.add(usize::from(next_op));
+                become (next_handler.0)(
+                    vm,
+                    code_ptr,
+                    ip.add(1),
+                    gas_rem - 3,
+                    sp_bytes,
+                    stack_end,
+                    table,
+                )
+            }
+            if DEPTH == 3 {
+                let next_op = *ip;
+                // SWAP3 + POP: [a, b, c, d, ...] -> [b, c, a, ...]
+                if next_op == 0x50 {
+                    let a = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                    *slot_ptr(stack_end, sp_bytes + 3 * WORD_BYTES).cast::<AlignedWord>() = a;
+                    dispatch_next!(
+                        vm,
+                        code_ptr,
+                        ip.add(1),
+                        gas_rem - 5,
+                        sp_bytes + WORD_BYTES,
+                        stack_end,
+                        table
+                    )
+                }
+                swap_aligned_slots!(
+                    slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>(),
+                    slot_ptr(stack_end, sp_bytes + 3 * WORD_BYTES).cast::<AlignedWord>()
                 );
                 let next_handler = *table.add(usize::from(next_op));
                 become (next_handler.0)(
