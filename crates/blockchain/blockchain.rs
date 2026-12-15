@@ -5592,9 +5592,15 @@ impl Blockchain {
             && !collect_witness
             && let Some(bal_ref) = bal.as_ref()
         {
-            let slots = LEVM::bal_storage_slots(bal_ref);
-            if !slots.is_empty() {
-                let _ = caching_store.prefetch_storage(&slots);
+            let ira_covered = caching_store.ira_arena_recommended()
+                && caching_store
+                    .prepare_ira_from_bal(bal_ref, &signals.cancelled)
+                    .unwrap_or(false);
+            if !ira_covered {
+                let slots = LEVM::bal_storage_slots(bal_ref);
+                if !slots.is_empty() {
+                    let _ = caching_store.prefetch_storage(&slots);
+                }
             }
         }
 
@@ -5794,10 +5800,12 @@ impl Blockchain {
             struct WarmCancelGuard<'a> {
                 cancelled: &'a AtomicBool,
                 warmed: Option<&'a ethrex_vm::backends::levm::WarmedTxs>,
+                caching_store: &'a Arc<dyn ethrex_vm::backends::LevmDatabase>,
             }
             impl Drop for WarmCancelGuard<'_> {
                 fn drop(&mut self) {
                     self.cancelled.store(true, Ordering::Release);
+                    self.caching_store.cancel_ira_arena();
                     if let Some(warmed) = self.warmed {
                         warmed.finish();
                     }
@@ -5806,6 +5814,7 @@ impl Blockchain {
             let _warm_cancel_guard = WarmCancelGuard {
                 cancelled: &signals.cancelled,
                 warmed,
+                caching_store: &caching_store,
             };
 
             // Warm the merkleizer's trie-node reads concurrently on the existing background
@@ -5929,6 +5938,7 @@ impl Blockchain {
                     let _exec_cancel_guard = WarmCancelGuard {
                         cancelled: &signals.cancelled,
                         warmed,
+                        caching_store: &caching_store,
                     };
                     // Cheap Arc pointer bump: `execute_block_pipeline` takes
                     // ownership, but the header-commitment check below still needs

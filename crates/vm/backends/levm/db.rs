@@ -393,4 +393,74 @@ impl LevmDatabase for DynVmDatabase {
         store_read(|| <dyn VmDatabase>::get_code_metadata(self.as_ref(), code_hash))
             .map_err(|e| DatabaseError::Custom(e.to_string()))
     }
+
+    fn supports_ira_read_arena(&self) -> bool {
+        <dyn VmDatabase>::supports_ira_read_arena(self.as_ref())
+    }
+
+    fn ira_arena_recommended(&self) -> bool {
+        <dyn VmDatabase>::ira_arena_recommended(self.as_ref())
+    }
+
+    fn prepare_ira_primary(
+        &self,
+        accounts: &[CoreAddress],
+        slots: &[(CoreAddress, CoreH256)],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, DatabaseError> {
+        <dyn VmDatabase>::prepare_ira_primary(self.as_ref(), accounts, slots, cancel)
+            .map_err(|e| DatabaseError::Custom(e.to_string()))
+    }
+
+    fn prepare_ira_from_bal(
+        &self,
+        bal: &ethrex_common::types::block_access_list::BlockAccessList,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, DatabaseError> {
+        <dyn VmDatabase>::prepare_ira_from_bal(self.as_ref(), bal, cancel)
+            .map_err(|e| DatabaseError::Custom(e.to_string()))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn get_mixed_state_batch_counted_with_root_hints(
+        &self,
+        accounts: &[CoreAddress],
+        slots: &[(CoreAddress, CoreH256)],
+        measure_io: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<
+        Option<(
+            Vec<(AccountState, Option<ethrex_levm::db::StorageRootHint>)>,
+            Vec<CoreU256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        )>,
+        DatabaseError,
+    > {
+        let Some((accts, slts, counts)) =
+            <dyn VmDatabase>::get_mixed_state_batch_counted_with_root_hints(
+                self.as_ref(),
+                accounts,
+                slots,
+                measure_io,
+                cancel,
+            )
+            .map_err(|e| DatabaseError::Custom(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let out_accts = accts
+            .into_iter()
+            .map(|(st_opt, hint)| (st_opt.unwrap_or_default(), hint))
+            .collect();
+        let out_slots = slts.into_iter().map(|v| v.unwrap_or_default()).collect();
+        Ok(Some((out_accts, out_slots, counts)))
+    }
+
+    fn cancel_ira_arena(&self) {
+        <dyn VmDatabase>::cancel_ira_arena(self.as_ref());
+    }
+
+    fn is_ira_arena_cancelled(&self) -> bool {
+        <dyn VmDatabase>::is_ira_arena_cancelled(self.as_ref())
+    }
 }

@@ -588,6 +588,22 @@ pub trait StorageBackend: Debug + Send + Sync {
         (0, true)
     }
 
+    /// Returns `(active_prepared, active_snapshots)` RAII pin counts for the Ira Shared Read Arena.
+    fn ira_pin_counts(&self) -> (usize, usize) {
+        (0, 0)
+    }
+
+    fn ira_activity_counts(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
+    fn ira_detailed_activity_counts(&self) -> (u64, u64, u64, u64) {
+        (0, 0, 0, 0)
+    }
+
+    #[doc(hidden)]
+    fn set_ira_arena_override(&self, _enabled: Option<bool>, _recommended: Option<bool>) {}
+
     /// Opens a read view pinned to the database as it is now: writes committed
     /// after it opens are not visible through it. For reads that must not see a
     /// commit land partway through, such as checking that a state root is held
@@ -800,6 +816,66 @@ pub trait StorageReadView: Send + Sync {
         _code_hashes: &[[u8; 32]],
     ) -> Option<Vec<Result<Option<bytes::Bytes>, StoreError>>> {
         None
+    }
+
+    /// Returns `true` iff this read view supports the Ira Shared Physical Read Arena.
+    fn supports_ira_read_arena(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` iff adaptive admission recommends activating the Ira Shared Read Arena
+    /// for pre-BAL speculative block warming (false on warm DRAM caches to ensure zero overhead).
+    fn ira_arena_recommended(&self) -> bool {
+        false
+    }
+
+    /// Prepares the primary immutable wave of the Ira Shared Read Arena (via
+    /// `EthrexStateView::prepare_reads`) for the given pre-hashed accounts and storage slots.
+    fn prepare_ira_primary(
+        &self,
+        _hashed_accounts: &[[u8; 32]],
+        _hashed_slots: &[([u8; 32], [u8; 32])],
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Prepares the primary immutable wave of the Ira Shared Read Arena directly from an
+    /// EIP-7928 `BlockAccessList`.
+    fn prepare_ira_from_bal(
+        &self,
+        _bal: &ethrex_common::types::block_access_list::BlockAccessList,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Coalesced mixed account + storage batch lookup through the Ira Shared Read Arena
+    /// (`multi_get_mixed_direct_with_stats`). Returns `None` if unsupported or cancelled.
+    #[allow(clippy::type_complexity)]
+    fn multi_get_flat_mixed_typed(
+        &self,
+        _hashed_addresses: &[[u8; 32]],
+        _storage_pairs: &[([u8; 32], [u8; 32])],
+        _cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<
+        Result<
+            (
+                Vec<Option<ethrex_common::types::AccountState>>,
+                Vec<Option<ethrex_common::U256>>,
+            ),
+            StoreError,
+        >,
+    > {
+        None
+    }
+
+    /// Cancels in-flight Ira Read Arena preparation and releases prepared pins immediately.
+    fn cancel_ira_arena(&self) {}
+
+    /// Returns `true` iff this read view's Ira Read Arena has been terminally cancelled.
+    fn is_ira_arena_cancelled(&self) -> bool {
+        false
     }
 
     /// Batched lookup delivering callback-scoped slices: invokes `f(idx, res)` exactly once
