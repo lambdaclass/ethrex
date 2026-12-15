@@ -2466,6 +2466,16 @@ async fn import_blocks_bench_with_store_config_and_backend_and_lock(
         info!(count = exported_bals.len(), "Exported BALs to file");
     }
 
+    if std::env::var("ETHREX_IRA_TELEMETRY")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
+    {
+        let (active_prepared, active_snapshots) = store.ira_pin_counts();
+        eprintln!(
+            "[IRA_PINS_FINAL] active_prepared={active_prepared} active_snapshots={active_snapshots}"
+        );
+    }
+
     let total_duration = start_time.elapsed();
     info!(
         blocks = total_blocks_imported,

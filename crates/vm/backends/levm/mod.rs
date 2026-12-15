@@ -7116,6 +7116,62 @@ impl Database for WarmingStore {
         self.check()?;
         self.inner.prefetch_storage_batched(keys, measure_io)
     }
+
+    fn supports_ira_read_arena(&self) -> bool {
+        self.inner.supports_ira_read_arena()
+    }
+
+    fn ira_arena_recommended(&self) -> bool {
+        self.inner.ira_arena_recommended()
+    }
+
+    fn prepare_ira_primary(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<
+        ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check()?;
+        self.inner.prepare_ira_primary(accounts, slots, cancel)
+    }
+
+    fn prefetch_mixed_batched(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        measure_io: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<
+        (
+            Vec<H256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check()?;
+        self.inner
+            .prefetch_mixed_batched(accounts, slots, measure_io, cancel)
+    }
+
+    fn prepare_ira_from_bal(
+        &self,
+        bal: &ethrex_common::types::block_access_list::BlockAccessList,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, ethrex_levm::errors::DatabaseError> {
+        self.check()?;
+        self.inner.prepare_ira_from_bal(bal, cancel)
+    }
+
+    fn cancel_ira_arena(&self) {
+        self.inner.cancel_ira_arena();
+    }
+
+    fn is_ira_arena_cancelled(&self) -> bool {
+        self.inner.is_ira_arena_cancelled()
+    }
 }
 
 /// The coinbase's balance, read without recording it as the transaction's read.
@@ -10431,6 +10487,62 @@ impl Database for AbortableStore {
         }
         self.inner.peek_account_code(code_hash)
     }
+
+    fn supports_ira_read_arena(&self) -> bool {
+        self.inner.supports_ira_read_arena()
+    }
+
+    fn ira_arena_recommended(&self) -> bool {
+        self.inner.ira_arena_recommended()
+    }
+
+    fn prepare_ira_primary(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<
+        ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check_aborted()?;
+        self.inner.prepare_ira_primary(accounts, slots, cancel)
+    }
+
+    fn prefetch_mixed_batched(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        measure_io: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<
+        (
+            Vec<H256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check_aborted()?;
+        self.inner
+            .prefetch_mixed_batched(accounts, slots, measure_io, cancel)
+    }
+
+    fn prepare_ira_from_bal(
+        &self,
+        bal: &ethrex_common::types::block_access_list::BlockAccessList,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, ethrex_levm::errors::DatabaseError> {
+        self.check_aborted()?;
+        self.inner.prepare_ira_from_bal(bal, cancel)
+    }
+
+    fn cancel_ira_arena(&self) {
+        self.inner.cancel_ira_arena();
+    }
+
+    fn is_ira_arena_cancelled(&self) -> bool {
+        self.inner.is_ira_arena_cancelled()
+    }
 }
 
 /// Panic-safe guard over a dequeued prelaunch batch so a mid-batch panic, early return, or
@@ -12653,6 +12765,77 @@ fn fetch_misses(
             sampler.record_batch_counts(counts);
         }
     };
+
+    if store.ira_arena_recommended() && accounts.len().saturating_add(slots.len()) >= 8 {
+        if stopped() {
+            return FetchUnattempted {
+                slots: total_slots,
+                accounts: total_accounts,
+                keys: total_charged_keys,
+            };
+        }
+        let mut discovered_codes = codes;
+        let mut a_chunks = accounts.chunks(FETCH_CHUNK_KEYS);
+        let mut s_chunks = slots.chunks(FETCH_CHUNK_KEYS);
+        while a_chunks.len() > 0 || s_chunks.len() > 0 {
+            if stopped() {
+                break;
+            }
+            let ac = a_chunks.next().unwrap_or_default();
+            let sc = s_chunks.next().unwrap_or_default();
+            attempted_accounts.fetch_add(ac.len(), Ordering::Relaxed);
+            attempted_slots.fetch_add(sc.len(), Ordering::Relaxed);
+            attempted_keys.fetch_add(ac.len().saturating_add(sc.len()), Ordering::Relaxed);
+            match store.prefetch_mixed_batched(ac, sc, measure_io, None) {
+                Ok((new_hashes, counts)) => {
+                    sample_counts(counts);
+                    discovered_codes.extend(new_hashes);
+                }
+                Err(_) => break,
+            }
+        }
+        if !discovered_codes.is_empty() && !stopped() {
+            for chunk in discovered_codes.chunks(FETCH_CODE_CHUNK_KEYS) {
+                if stopped() {
+                    break;
+                }
+                attempted_keys.fetch_add(chunk.len(), Ordering::Relaxed);
+                match store.prefetch_codes_batched(chunk, measure_io) {
+                    Ok((_, counts)) => sample_counts(counts),
+                    Err(_) => break,
+                }
+            }
+        }
+        if !code_lengths.is_empty() && !stopped() {
+            for hash in code_lengths {
+                if stopped() {
+                    break;
+                }
+                attempted_keys.fetch_add(1, Ordering::Relaxed);
+                if store.cached_code_metadata(hash).is_some() {
+                    continue;
+                }
+                let scope =
+                    measure_io.then(ethrex_common::utils::backend_read_metrics::Scope::enter);
+                if store.get_code_metadata(hash).is_err() {
+                    break;
+                }
+                if let Some(scope) = scope {
+                    let (disk, total) = scope.take();
+                    sample_counts(
+                        ethrex_common::utils::backend_read_metrics::BatchReadCounts::from_point_reads(
+                            disk, total,
+                        ),
+                    );
+                }
+            }
+        }
+        return FetchUnattempted {
+            slots: total_slots.saturating_sub(attempted_slots.load(Ordering::Relaxed)),
+            accounts: total_accounts.saturating_sub(attempted_accounts.load(Ordering::Relaxed)),
+            keys: total_charged_keys.saturating_sub(attempted_keys.load(Ordering::Relaxed)),
+        };
+    }
 
     let fetch_slots = |store: &Arc<dyn Database>, slots: Vec<(Address, H256)>| {
         for chunk in slots.chunks(FETCH_CHUNK_KEYS) {
@@ -16315,6 +16498,369 @@ impl LEVM {
     /// The `store` parameter should be a `CachingDatabase`-wrapped store so that
     /// parallel workers can benefit from shared caching. The same cache should
     /// be used by the sequential execution phase.
+    /// Ira Shared Physical Read Arena — 1-thread concurrent coalesced feeder.
+    ///
+    /// Runs ONLY when adaptive admission reports cold NVMe I/O (`ira_arena_recommended`),
+    /// adding zero overhead on warm DRAM profiles. Executes 100% concurrently with baseline's
+    /// Head Prelaunch, Tail Monster Prelaunch, Wave-1, Core-0, and Merkle without delaying any
+    /// lane or splitting sender groups.
+    #[cfg(feature = "rayon")]
+    #[allow(clippy::too_many_arguments)]
+    fn run_ira_feeder(
+        block: &Block,
+        store: Arc<dyn Database>,
+        vm_type: VMType,
+        crypto: &dyn Crypto,
+        cancelled: &AtomicBool,
+        ira_feeder_cancel: &AtomicBool,
+        writes: Option<&dyn WarmWritesSink>,
+        results: Option<&WarmedTxs>,
+        block_chain_config: ethrex_common::types::ChainConfig,
+        discovery_gas: &DiscoveryGas,
+    ) {
+        let should_stop = || {
+            cancelled.load(Ordering::Acquire)
+                || results.is_some_and(|r| r.overlay.done.load(Ordering::Acquire))
+        };
+        let sync_cancel = || ira_feeder_cancel.load(Ordering::Acquire) || should_stop();
+        let block_chain_id = block_chain_config.chain_id;
+        let txs = &block.body.transactions;
+        const MAX_IRA_FEEDER_STATIC_ACCOUNTS: usize = 2048;
+        const MAX_IRA_FEEDER_STATIC_SLOTS: usize = 4096;
+        const MAX_IRA_FEEDER_DISC_KEYS: usize = 8192;
+        const MAX_IRA_FEEDER_CODES: usize = 512;
+        const MAX_IRA_FEEDER_CODE_BYTES: u64 = 4 * 1024 * 1024;
+        const IRA_FEEDER_CODE_CHUNK: usize = 16;
+        const MAX_IRA_FEEDER_PASSES: usize = 3;
+        const IRA_FEEDER_HEAD_TXS: usize = 48;
+        const IRA_FEEDER_HEAVY_GAS: u64 = 500_000;
+
+        let _worker_pin = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
+        let feeder_store = WarmingStore::wrap(store.clone(), results);
+        let mut fetched_codes_total = 0usize;
+        let mut fetched_code_bytes = 0u64;
+        let mut prefetch_codes_bounded = |hashes: &[H256]| {
+            if hashes.is_empty()
+                || fetched_codes_total >= MAX_IRA_FEEDER_CODES
+                || fetched_code_bytes >= MAX_IRA_FEEDER_CODE_BYTES
+            {
+                return;
+            }
+            let remaining = MAX_IRA_FEEDER_CODES - fetched_codes_total;
+            let slice = &hashes[..hashes.len().min(remaining)];
+            for chunk in slice.chunks(IRA_FEEDER_CODE_CHUNK) {
+                if sync_cancel() || fetched_code_bytes >= MAX_IRA_FEEDER_CODE_BYTES {
+                    return;
+                }
+                match feeder_store.prefetch_codes_batched(chunk, false) {
+                    Ok((bytes_warmed, _)) => {
+                        fetched_codes_total = fetched_codes_total.saturating_add(chunk.len());
+                        fetched_code_bytes = fetched_code_bytes.saturating_add(bytes_warmed);
+                    }
+                    Err(_) => return,
+                }
+            }
+        };
+
+        // Wave 0A (t = 0.00 ms): static accounts (coinbase, system contracts, withdrawals,
+        // tx.to(), access_list, EIP-7702 targets, plus head/heavy senders) & access-list slots
+        // resolved in ONE coalesced `EthrexStateView::prepare_reads` `io_uring` wave.
+        let mut seen_a: SeededHashSet<Address> = Default::default();
+        let mut seen_s: SeededHashSet<(Address, H256)> = Default::default();
+        let mut static_accts: Vec<Address> = Vec::with_capacity(txs.len().min(512) + 32);
+        let mut static_slots: Vec<(Address, H256)> = Vec::new();
+        let mut guaranteed_dirty_accts: Vec<Address> = Vec::with_capacity(txs.len().min(512) + 8);
+        let mut seen_dirty: SeededHashSet<Address> = Default::default();
+        let mut push_a = |addr: Address| {
+            if static_accts.len() < MAX_IRA_FEEDER_STATIC_ACCOUNTS
+                && seen_a.insert(addr)
+                && feeder_store.cached_account_state(addr).is_none()
+            {
+                static_accts.push(addr);
+            }
+        };
+        push_a(block.header.coinbase);
+        if seen_dirty.insert(block.header.coinbase) {
+            guaranteed_dirty_accts.push(block.header.coinbase);
+        }
+        for sys_addr in [
+            BEACON_ROOTS_ADDRESS.address,
+            HISTORY_STORAGE_ADDRESS.address,
+            WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS.address,
+            CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS.address,
+        ] {
+            push_a(sys_addr);
+        }
+        for w in block.body.withdrawals.iter().flatten() {
+            push_a(w.address);
+            if seen_dirty.insert(w.address) {
+                guaranteed_dirty_accts.push(w.address);
+            }
+        }
+        for (idx, tx) in txs.iter().enumerate().take(4096) {
+            if sync_cancel() {
+                return;
+            }
+            if (idx < IRA_FEEDER_HEAD_TXS || tx.gas_limit() >= IRA_FEEDER_HEAVY_GAS)
+                && let Ok(sender) = tx.sender(crypto)
+            {
+                push_a(sender);
+                if seen_dirty.insert(sender) {
+                    guaranteed_dirty_accts.push(sender);
+                }
+            }
+            if let TxKind::Call(to) = tx.to() {
+                push_a(to);
+            }
+            for (addr, keys) in tx.access_list() {
+                push_a(*addr);
+                for &k in keys {
+                    if static_slots.len() >= MAX_IRA_FEEDER_STATIC_SLOTS {
+                        break;
+                    }
+                    if seen_s.insert((*addr, k))
+                        && feeder_store.cached_storage_value(*addr, k).is_none()
+                    {
+                        static_slots.push((*addr, k));
+                    }
+                }
+            }
+            if let Some(auths) = tx.authorization_list() {
+                for auth in auths {
+                    push_a(auth.address);
+                }
+            }
+        }
+        if sync_cancel() {
+            return;
+        }
+        if !static_accts.is_empty() || !static_slots.is_empty() {
+            let _ = feeder_store.prepare_ira_primary(&static_accts, &static_slots, cancelled);
+            if !sync_cancel()
+                && let Ok((code_hashes, _)) = feeder_store.prefetch_mixed_batched(
+                    &static_accts,
+                    &static_slots,
+                    false,
+                    Some(cancelled),
+                )
+            {
+                let uncached_codes: Vec<H256> = code_hashes
+                    .into_iter()
+                    .filter(|&h| !feeder_store.has_resident_code(h))
+                    .collect();
+                prefetch_codes_bounded(&uncached_codes);
+            }
+        }
+        if sync_cancel() {
+            return;
+        }
+
+        let evm_config = EVMConfig::new_from_chain_config(&block_chain_config, &block.header);
+        let Ok(base_blob_fee_per_gas) =
+            get_base_fee_per_blob_gas(block.header.excess_blob_gas, &evm_config)
+        else {
+            return;
+        };
+        let mut scratch_guard = BlockExecScratchGuard::take_worker();
+        let scratch = scratch_guard.get_mut();
+        let atomic_cancel = AtomicCancel {
+            primary: results.map_or(cancelled, |r| &r.overlay.done),
+            extra: [results.map(|_| cancelled), Some(ira_feeder_cancel), None],
+            cutoff: None,
+            progress: None,
+        };
+
+        let mut run_window = |initial_txs: Vec<usize>, max_passes: usize| {
+            let mut active_txs = initial_txs;
+            for _pass in 0..max_passes {
+                if active_txs.is_empty() || sync_cancel() {
+                    break;
+                }
+                let exec_pos = results.map_or(0, |r| r.executed.load(Ordering::Relaxed));
+                let lead_pos = exec_pos.saturating_add(2);
+
+                let mut next_active = Vec::with_capacity(active_txs.len());
+                let mut merged_accts: SeededHashSet<Address> = Default::default();
+                let mut merged_slots: SeededHashSet<(Address, H256)> = Default::default();
+                let mut merged_codes: SeededHashSet<H256> = Default::default();
+                let mut total_keys = 0usize;
+
+                for &pos in &active_txs {
+                    if sync_cancel() {
+                        return;
+                    }
+                    if pos < lead_pos {
+                        continue;
+                    }
+                    if results.is_some_and(|r| r.has_warmed(pos)) {
+                        continue;
+                    }
+                    let tx = &txs[pos];
+                    // Skip plain EOA ETH transfers (no bytecode, zero storage slots).
+                    if tx.data().is_empty()
+                        && let TxKind::Call(to) = tx.to()
+                        && feeder_store
+                            .cached_account_state(to)
+                            .is_some_and(|a| a.code_hash == *EMPTY_KECCAK_HASH)
+                    {
+                        continue;
+                    }
+                    let Ok(sender) = tx.sender(crypto) else {
+                        continue;
+                    };
+                    let disc_view = Arc::new(
+                        DiscoveryDb::new(feeder_store.clone()).with_callable_stubs(sender),
+                    );
+                    let mut db = GeneralizedDatabase::new(disc_view.clone());
+                    let tx_gas_limit = tx.gas_limit();
+                    if !discovery_gas.claim(tx_gas_limit) {
+                        break;
+                    }
+                    let report = Self::run_tx_in_block_with_atomic_cancel(
+                        tx,
+                        sender,
+                        &block.header,
+                        &mut db,
+                        vm_type,
+                        base_blob_fee_per_gas,
+                        scratch,
+                        true,
+                        true,
+                        crypto,
+                        evm_config,
+                        block_chain_id,
+                        None,
+                        atomic_cancel,
+                    );
+                    let gas_used = rerun_gas_used(&report, tx_gas_limit);
+                    discovery_gas.settle(tx_gas_limit, gas_used);
+                    let misses = disc_view.take_misses();
+                    if !misses.is_empty() {
+                        next_active.push(pos);
+                        for a in misses.accounts {
+                            if total_keys >= MAX_IRA_FEEDER_DISC_KEYS {
+                                break;
+                            }
+                            if merged_accts.insert(a) {
+                                total_keys += 1;
+                            }
+                        }
+                        for sl in misses.slots {
+                            if total_keys >= MAX_IRA_FEEDER_DISC_KEYS {
+                                break;
+                            }
+                            if merged_slots.insert(sl) {
+                                total_keys += 1;
+                            }
+                        }
+                        for c in misses.codes.into_iter().chain(misses.code_lengths) {
+                            if !feeder_store.has_resident_code(c) {
+                                merged_codes.insert(c);
+                            }
+                        }
+                    }
+                }
+                if sync_cancel() {
+                    return;
+                }
+                if merged_accts.is_empty() && merged_slots.is_empty() && merged_codes.is_empty() {
+                    break;
+                }
+                let accts_vec: Vec<Address> = merged_accts.into_iter().collect();
+                let slots_vec: Vec<(Address, H256)> = merged_slots.into_iter().collect();
+                let mut codes_vec: Vec<H256> = merged_codes.into_iter().collect();
+                if (!accts_vec.is_empty() || !slots_vec.is_empty())
+                    && let Ok((new_codes, _)) = feeder_store.prefetch_mixed_batched(
+                        &accts_vec,
+                        &slots_vec,
+                        false,
+                        Some(cancelled),
+                    )
+                {
+                    for h in new_codes {
+                        if !feeder_store.has_resident_code(h) {
+                            codes_vec.push(h);
+                        }
+                    }
+                }
+                prefetch_codes_bounded(&codes_vec);
+                active_txs = next_active;
+            }
+        };
+
+        // Window 0 (~t = 1.0 ms): Head-48 txs PLUS ALL heavy monster txs (>= 500k gas)
+        // anywhere in the block — all of their senders & recipients are ALREADY in Wave 0A!
+        let start_pos = results
+            .map_or(0, |r| r.executed.load(Ordering::Relaxed))
+            .saturating_add(2);
+        let head_end = start_pos.saturating_add(IRA_FEEDER_HEAD_TXS).min(txs.len());
+        let mut in_w0 = vec![false; txs.len()];
+        let mut w0_txs = Vec::with_capacity(IRA_FEEDER_HEAD_TXS + 16);
+        for (pos, flag) in in_w0.iter_mut().enumerate().take(head_end).skip(start_pos) {
+            *flag = true;
+            w0_txs.push(pos);
+        }
+        for (pos, tx) in txs.iter().enumerate().skip(head_end) {
+            if tx.gas_limit() >= IRA_FEEDER_HEAVY_GAS {
+                in_w0[pos] = true;
+                w0_txs.push(pos);
+            }
+        }
+        if !w0_txs.is_empty() {
+            run_window(w0_txs, 2);
+        }
+        if sync_cancel() {
+            return;
+        }
+
+        // Wave 0B: batch-fetch remaining tail senders + submit guaranteed-dirty accounts
+        // (coinbase, withdrawals, senders) to Merkle prefetch so state-trie buckets warm early!
+        {
+            let exec_pos = results.map_or(0, |r| r.executed.load(Ordering::Relaxed));
+            let mut seen_senders: SeededHashSet<Address> = Default::default();
+            let mut sender_accts: Vec<Address> = Vec::with_capacity(txs.len().min(512));
+            for (pos, tx) in txs.iter().enumerate().skip(exec_pos) {
+                if sync_cancel() {
+                    return;
+                }
+                if let Ok(sender) = tx.sender(crypto) {
+                    if seen_dirty.insert(sender) {
+                        guaranteed_dirty_accts.push(sender);
+                    }
+                    if sender_accts.len() < MAX_IRA_FEEDER_STATIC_ACCOUNTS
+                        && !results.is_some_and(|r| r.has_warmed(pos))
+                        && seen_senders.insert(sender)
+                        && feeder_store.cached_account_state(sender).is_none()
+                    {
+                        sender_accts.push(sender);
+                    }
+                }
+            }
+            if let Some(writes) = writes
+                && !guaranteed_dirty_accts.is_empty()
+                && !sync_cancel()
+            {
+                writes.on_event(WarmWritesEvent::Batch {
+                    slots: Vec::new(),
+                    accounts: guaranteed_dirty_accts,
+                });
+            }
+            if !sender_accts.is_empty() && !sync_cancel() {
+                let _ =
+                    feeder_store.prefetch_mixed_batched(&sender_accts, &[], false, Some(cancelled));
+            }
+        }
+        if sync_cancel() {
+            return;
+        }
+
+        // Window 1: all remaining tail txs in 2-3 coalesced `io_uring` waves!
+        let tail_txs: Vec<usize> = (head_end..txs.len()).filter(|&p| !in_w0[p]).collect();
+        if !tail_txs.is_empty() {
+            run_window(tail_txs, MAX_IRA_FEEDER_PASSES);
+        }
+    }
+
     #[cfg(feature = "rayon")]
     #[allow(clippy::too_many_arguments)]
     pub fn warm_block(
@@ -16333,6 +16879,111 @@ impl LEVM {
         // Optional caller-owned classifier sampler shared with sequential execution when `results`
         // is `None` (committed by the caller only after both warming and execution finish).
         external_sampler: Option<&ColdBlockSampler>,
+    ) -> Result<(), EvmError> {
+        // Protect against Rayon pool starvation / dependency cycles at ANY thread count:
+        // production callers invoke `warm_block` from a dedicated non-Rayon coordinator thread.
+        // Never spawn a scoped OS feeder thread from inside a Rayon worker whose bytecode decode
+        // path could wait on the same pool.
+        let safe_to_spawn_feeder = rayon::current_thread_index().is_none();
+        let ira_feeder_enabled = discovery
+            && safe_to_spawn_feeder
+            && !block.body.transactions.is_empty()
+            && store.ira_arena_recommended()
+            && !cancelled.load(Ordering::Acquire)
+            && !results.is_some_and(|r| r.overlay.done.load(Ordering::Acquire));
+        let discovery_gas = DiscoveryGas::new(block.header.gas_limit);
+        if !ira_feeder_enabled {
+            return Self::warm_block_inner(
+                block,
+                store,
+                vm_type,
+                crypto,
+                cancelled,
+                writes,
+                results,
+                discovery,
+                wave1_done,
+                external_sampler,
+                &discovery_gas,
+            );
+        }
+        let block_chain_config = store.get_chain_config()?;
+        let cold = store_reads_are_cold();
+        let fast_cpus = ethrex_common::utils::effective_fast_cpus();
+        let feeder_writes = writes.filter(|w| {
+            w.always_active() || (discovery && cold) || warm_store_trie_prefetch_enabled(fast_cpus)
+        });
+        let feeder_results = results.filter(|_| crypto.is_native_crypto());
+        let ira_feeder_cancel = AtomicBool::new(false);
+        let inherited_baseline = ethrex_common::utils::pending_thread_baseline_affinity();
+        let feeder_store = store.clone();
+        struct FeederCancelGuard<'a>(&'a AtomicBool);
+        impl Drop for FeederCancelGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        std::thread::scope(|scope| {
+            let _feeder = std::thread::Builder::new()
+                .name("ira-feeder".to_string())
+                .spawn_scoped(scope, || {
+                    ethrex_common::utils::seed_inherited_baseline_affinity(inherited_baseline);
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            Self::run_ira_feeder(
+                                block,
+                                feeder_store,
+                                vm_type,
+                                crypto,
+                                cancelled,
+                                &ira_feeder_cancel,
+                                feeder_writes,
+                                feeder_results,
+                                block_chain_config,
+                                &discovery_gas,
+                            );
+                        }))
+                    {
+                        dispose_panic_payload(payload);
+                    }
+                });
+            // Unwind-safe drop guard guarantees `ira_feeder_cancel` fires even if `warm_block_inner` panics.
+            let _cancel_guard = FeederCancelGuard(&ira_feeder_cancel);
+            Self::warm_block_inner(
+                block,
+                store,
+                vm_type,
+                crypto,
+                cancelled,
+                writes,
+                results,
+                discovery,
+                wave1_done,
+                external_sampler,
+                &discovery_gas,
+            )
+        })
+    }
+
+    #[cfg(feature = "rayon")]
+    #[allow(clippy::too_many_arguments)]
+    fn warm_block_inner(
+        block: &Block,
+        store: Arc<dyn Database>,
+        vm_type: VMType,
+        crypto: &dyn Crypto,
+        cancelled: &AtomicBool,
+        writes: Option<&dyn WarmWritesSink>,
+        results: Option<&WarmedTxs>,
+        // Whether units may run discovery passes while the store reads from the disk.
+        discovery: bool,
+        // Signaled as soon as Wave-1 warming completes so concurrent merkleizers can start
+        // flushing storage tries immediately while spare cores run Wave-2 conflict re-warming.
+        wave1_done: Option<&dyn Wave1DoneSignal>,
+        // Optional caller-owned classifier sampler shared with sequential execution when `results`
+        // is `None` (committed by the caller only after both warming and execution finish).
+        external_sampler: Option<&ColdBlockSampler>,
+        discovery_gas: &DiscoveryGas,
     ) -> Result<(), EvmError> {
         const HEAD_PRE_RECOVER_TXS: usize = 32;
         const HEAD_HEAVY_GAS: u64 = 1_000_000;
@@ -16385,7 +17036,6 @@ impl LEVM {
                 unreachable!("owned_sampler is constructed when external_sampler is None")
             }
         };
-        let discovery_gas = DiscoveryGas::new(block.header.gas_limit);
         let txs = &block.body.transactions;
 
         // Warm-store fast path: recover the first 32 senders fine-grained (~50 µs across all
@@ -16583,7 +17233,7 @@ impl LEVM {
                                 unit,
                                 rounds,
                                 store_ref,
-                                &discovery_gas,
+                                discovery_gas,
                                 &|| aborted() || results.passed(unit),
                                 &mut |view: Arc<DiscoveryDb>,
                                       stopped: &(dyn Fn() -> bool + Sync)| {
@@ -17598,7 +18248,7 @@ impl LEVM {
                             discovery,
                             false,
                             sampler,
-                            &discovery_gas,
+                            discovery_gas,
                             wave1_done,
                             None,
                             Some(Eip7702WarmHelper {
@@ -17924,7 +18574,7 @@ impl LEVM {
                                 discovery,
                                 cold,
                                 sampler,
-                                &discovery_gas,
+                                discovery_gas,
                                 wave1_done,
                                 Some(&cold_wave1_done),
                                 None,
@@ -17959,7 +18609,7 @@ impl LEVM {
                     discovery,
                     cold,
                     sampler,
-                    &discovery_gas,
+                    discovery_gas,
                     wave1_done,
                     None,
                     Some(Eip7702WarmHelper {

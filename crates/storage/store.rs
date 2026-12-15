@@ -9173,6 +9173,21 @@ impl Store {
             .prewarm_merkle_working_set(accounts, slots, cancel)
     }
 
+    /// Returns `(active_prepared, active_snapshots)` RAII pin counts for the Ira Shared Read Arena.
+    pub fn ira_pin_counts(&self) -> (usize, usize) {
+        self.backend.ira_pin_counts()
+    }
+
+    /// Returns `(total_waves_prepared, total_arena_hits)` observed by this store's Ira Read Arena.
+    pub fn ira_activity_counts(&self) -> (u64, u64) {
+        self.backend.ira_activity_counts()
+    }
+
+    #[doc(hidden)]
+    pub fn set_ira_arena_override(&self, enabled: Option<bool>, recommended: Option<bool>) {
+        self.backend.set_ira_arena_override(enabled, recommended);
+    }
+
     /// Compute `(parent_state_root, last_state_root, last_block_number,
     /// last_block_hash)` for a batch's trie update: the state root of the first
     /// block's parent, the last block's own state root, and the last block's
@@ -20371,6 +20386,137 @@ impl StateView {
             &pinned.cache,
             &pinned.read_view,
         )
+    }
+
+    /// Returns `true` iff this pinned view's backend supports the Ira Shared Physical Read Arena.
+    #[inline]
+    pub fn supports_ira_read_arena(&self) -> bool {
+        self.store.is_inline_merkle_v2()
+            && self.pinned.flat_bound
+            && self.pinned.storage_flat_trusted
+            && self.pinned.read_view.supports_ira_read_arena()
+    }
+
+    /// Returns `true` iff adaptive admission recommends activating the Ira Shared Read Arena
+    /// for speculative pre-BAL block warming (e.g. cold `O_DIRECT` NVMe with active misses).
+    #[inline]
+    pub fn ira_arena_recommended(&self) -> bool {
+        self.supports_ira_read_arena() && self.pinned.read_view.ira_arena_recommended()
+    }
+
+    /// Prepares the primary immutable wave of the Ira Shared Read Arena (single coalesced
+    /// `EthrexStateView::prepare_reads` wave) for the given raw addresses and storage slots.
+    pub fn prepare_ira_primary(
+        &self,
+        addresses: &[Address],
+        slots: &[(Address, H256)],
+        cancel: &AtomicBool,
+    ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, StoreError> {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+        if !self.supports_ira_read_arena()
+            || self.pinned.state_root == EMPTY_TRIE_HASH
+            || (addresses.is_empty() && slots.is_empty())
+        {
+            return Ok(BatchReadCounts::ZERO);
+        }
+        let mut hashed_accounts = Vec::with_capacity(addresses.len());
+        for addr in addresses {
+            hashed_accounts.push(hash_address_fixed(addr).0);
+        }
+        let mut hashed_slots = Vec::with_capacity(slots.len());
+        for &(addr, key) in slots {
+            hashed_slots.push((hash_address_fixed(&addr).0, hash_key_fixed(&key)));
+        }
+        let total = hashed_accounts.len().saturating_add(hashed_slots.len());
+        let start = std::time::Instant::now();
+        let installed =
+            self.pinned
+                .read_view
+                .prepare_ira_primary(&hashed_accounts, &hashed_slots, cancel)?;
+        if installed {
+            Ok(BatchReadCounts::from_batch(start.elapsed(), total))
+        } else {
+            Ok(BatchReadCounts::ZERO)
+        }
+    }
+
+    /// Prepares the primary immutable wave of the Ira Shared Read Arena directly from an EIP-7928
+    /// `BlockAccessList`.
+    pub fn prepare_ira_from_bal(
+        &self,
+        bal: &ethrex_common::types::block_access_list::BlockAccessList,
+        cancel: &AtomicBool,
+    ) -> Result<bool, StoreError> {
+        if !self.supports_ira_read_arena() || self.pinned.state_root == EMPTY_TRIE_HASH {
+            return Ok(false);
+        }
+        self.pinned.read_view.prepare_ira_from_bal(bal, cancel)
+    }
+
+    /// Coalesced mixed account + storage batch read through the Ira Shared Read Arena
+    /// (`multi_get_mixed_direct_with_stats`). Returns `Ok(None)` if unsupported or cancelled.
+    #[allow(clippy::type_complexity)]
+    pub fn mixed_state_batch(
+        &self,
+        addresses: &[Address],
+        slots: &[(Address, H256)],
+        measure_io: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<
+        Option<(
+            Vec<Option<AccountState>>,
+            Vec<Option<U256>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        )>,
+        StoreError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+        if !self.supports_ira_read_arena() {
+            return Ok(None);
+        }
+        if self.pinned.state_root == EMPTY_TRIE_HASH {
+            return Ok(Some((
+                vec![None; addresses.len()],
+                vec![None; slots.len()],
+                BatchReadCounts::ZERO,
+            )));
+        }
+        if addresses.is_empty() && slots.is_empty() {
+            return Ok(Some((Vec::new(), Vec::new(), BatchReadCounts::ZERO)));
+        }
+        let mut hashed_accounts = Vec::with_capacity(addresses.len());
+        for addr in addresses {
+            hashed_accounts.push(hash_address_fixed(addr).0);
+        }
+        let mut hashed_slots = Vec::with_capacity(slots.len());
+        for &(addr, key) in slots {
+            hashed_slots.push((hash_address_fixed(&addr).0, hash_key_fixed(&key)));
+        }
+        let total = hashed_accounts.len().saturating_add(hashed_slots.len());
+        let io_start = measure_io.then(std::time::Instant::now);
+        let Some(res) = self.pinned.read_view.multi_get_flat_mixed_typed(
+            &hashed_accounts,
+            &hashed_slots,
+            cancel,
+        ) else {
+            return Ok(None);
+        };
+        let (accts, slts) = res?;
+        let counts = io_start.map_or(BatchReadCounts::ZERO, |start| {
+            BatchReadCounts::from_batch(start.elapsed(), total)
+        });
+        Ok(Some((accts, slts, counts)))
+    }
+
+    /// Cancels in-flight Ira Read Arena preparation and drops prepared pins immediately.
+    pub fn cancel_ira_arena(&self) {
+        self.pinned.read_view.cancel_ira_arena();
+    }
+
+    /// Returns `true` iff this pinned view's Ira Read Arena has been terminally cancelled.
+    #[inline]
+    pub fn is_ira_arena_cancelled(&self) -> bool {
+        self.pinned.read_view.is_ira_arena_cancelled()
     }
 
     /// Speculative single-account lookup against this pinned state view using serial point reads

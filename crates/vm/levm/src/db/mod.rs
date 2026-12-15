@@ -661,6 +661,94 @@ pub trait Database: Send + Sync {
             },
         ))
     }
+
+    /// Returns `true` iff the underlying store supports the Ira Shared Physical Read Arena.
+    fn supports_ira_read_arena(&self) -> bool {
+        false
+    }
+
+    fn ira_arena_recommended(&self) -> bool {
+        false
+    }
+
+    /// Prepares the primary immutable wave of the Ira Shared Read Arena (via
+    /// `EthrexStateView::prepare_reads`) for block-entry static keys.
+    fn prepare_ira_primary(
+        &self,
+        _accounts: &[Address],
+        _slots: &[(Address, H256)],
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, DatabaseError> {
+        Ok(ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO)
+    }
+
+    /// Prepares the primary immutable wave of the Ira Shared Read Arena directly from an
+    /// EIP-7928 `BlockAccessList`.
+    fn prepare_ira_from_bal(
+        &self,
+        _bal: &ethrex_common::types::block_access_list::BlockAccessList,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, DatabaseError> {
+        Ok(false)
+    }
+
+    /// Coalesced mixed account + storage batch lookup returning `(accounts_with_hints, slots, counts)`
+    /// or `Ok(None)` if unsupported or cancelled.
+    #[allow(clippy::type_complexity)]
+    fn get_mixed_state_batch_counted_with_root_hints(
+        &self,
+        _accounts: &[Address],
+        _slots: &[(Address, H256)],
+        _measure_io: bool,
+        _cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<
+        Option<(
+            Vec<(AccountState, Option<StorageRootHint>)>,
+            Vec<U256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        )>,
+        DatabaseError,
+    > {
+        Ok(None)
+    }
+
+    /// Coalesced mixed account + storage prefetch into both the Ira Shared Read Arena and
+    /// `CachingDatabase`, returning `(code_hashes, read_counts)`.
+    fn prefetch_mixed_batched(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        measure_io: bool,
+        _cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<
+        (
+            Vec<H256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        let (hashes, c1) = if !accounts.is_empty() {
+            self.prefetch_accounts_batched(accounts, measure_io)?
+        } else {
+            (
+                Vec::new(),
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            )
+        };
+        let c2 = if !slots.is_empty() {
+            self.prefetch_storage_batched(slots, measure_io)?
+        } else {
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO
+        };
+        Ok((hashes, c1.merge(c2)))
+    }
+
+    /// Cancels in-flight Ira Read Arena preparation and releases prepared pins immediately.
+    fn cancel_ira_arena(&self) {}
+
+    fn is_ira_arena_cancelled(&self) -> bool {
+        false
+    }
 }
 
 /// A database wrapper that caches state lookups for parallel pre-warming.
@@ -2107,6 +2195,93 @@ impl CachingDatabase {
         self.publish_storage_from_below(&missing, &values)?;
         Ok(read_counts)
     }
+
+    fn prefetch_mixed_batched_impl<const DIRECT_FLAT: bool>(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        measure_io: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<
+        (
+            Vec<H256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        let mut code_hashes = Vec::new();
+        let mut seen_a: SeededHashSet<Address> = Default::default();
+        let mut miss_a = Vec::new();
+        for &addr in accounts {
+            if !seen_a.insert(addr) {
+                continue;
+            }
+            if let Some(state) = self.cached_account_state_impl::<DIRECT_FLAT>(addr) {
+                if state.code_hash != *EMPTY_KECCAK_HASH {
+                    code_hashes.push(state.code_hash);
+                }
+            } else {
+                miss_a.push(addr);
+            }
+        }
+        let mut seen_s: SeededHashSet<(Address, H256)> = Default::default();
+        let miss_s: Vec<(Address, H256)> = slots
+            .iter()
+            .copied()
+            .filter(|&(addr, key)| {
+                seen_s.insert((addr, key))
+                    && self
+                        .cached_storage_value_impl::<DIRECT_FLAT>(addr, key)
+                        .is_none()
+            })
+            .collect();
+        if miss_a.is_empty() && miss_s.is_empty() {
+            return Ok((
+                code_hashes,
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            ));
+        }
+        if let Some((mut acct_states, slot_vals, counts)) = self
+            .inner
+            .get_mixed_state_batch_counted_with_root_hints(&miss_a, &miss_s, measure_io, cancel)?
+        {
+            for (state, _) in &acct_states {
+                if state.code_hash != *EMPTY_KECCAK_HASH {
+                    code_hashes.push(state.code_hash);
+                }
+            }
+            if !miss_a.is_empty() {
+                self.publish_accounts_from_below(&miss_a, &mut acct_states)?;
+            }
+            if !miss_s.is_empty() {
+                self.publish_storage_from_below(&miss_s, &slot_vals)?;
+            }
+            return Ok((code_hashes, counts));
+        }
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+            || self.inner.is_ira_arena_cancelled()
+        {
+            return Ok((
+                code_hashes,
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            ));
+        }
+        let (h2, c1) = if !miss_a.is_empty() {
+            self.prefetch_accounts_batched_impl::<DIRECT_FLAT>(&miss_a, measure_io)?
+        } else {
+            (
+                Vec::new(),
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            )
+        };
+        code_hashes.extend(h2);
+        let c2 = if !miss_s.is_empty() {
+            self.prefetch_storage_batched_impl::<DIRECT_FLAT>(&miss_s, measure_io)?
+        } else {
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO
+        };
+        Ok((code_hashes, c1.merge(c2)))
+    }
 }
 
 fn poison_error_to_db_error<T>(err: PoisonError<T>) -> DatabaseError {
@@ -2406,6 +2581,55 @@ impl Database for CachingDatabase {
     ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, DatabaseError> {
         self.prefetch_storage_batched_impl::<false>(keys, measure_io)
     }
+
+    fn supports_ira_read_arena(&self) -> bool {
+        self.inner.supports_ira_read_arena()
+    }
+
+    fn ira_arena_recommended(&self) -> bool {
+        self.inner.ira_arena_recommended()
+    }
+
+    fn prepare_ira_primary(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, DatabaseError> {
+        self.inner.prepare_ira_primary(accounts, slots, cancel)
+    }
+
+    fn prepare_ira_from_bal(
+        &self,
+        bal: &ethrex_common::types::block_access_list::BlockAccessList,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, DatabaseError> {
+        self.inner.prepare_ira_from_bal(bal, cancel)
+    }
+
+    fn prefetch_mixed_batched(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        measure_io: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<
+        (
+            Vec<H256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        self.prefetch_mixed_batched_impl::<false>(accounts, slots, measure_io, cancel)
+    }
+
+    fn cancel_ira_arena(&self) {
+        self.inner.cancel_ira_arena();
+    }
+
+    fn is_ira_arena_cancelled(&self) -> bool {
+        self.inner.is_ira_arena_cancelled()
+    }
 }
 
 impl Database for DirectFlatView {
@@ -2603,6 +2827,56 @@ impl Database for DirectFlatView {
     ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, DatabaseError> {
         self.cache
             .prefetch_storage_batched_impl::<true>(keys, measure_io)
+    }
+
+    fn supports_ira_read_arena(&self) -> bool {
+        self.cache.supports_ira_read_arena()
+    }
+
+    fn ira_arena_recommended(&self) -> bool {
+        self.cache.ira_arena_recommended()
+    }
+
+    fn prepare_ira_primary(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, DatabaseError> {
+        self.cache.prepare_ira_primary(accounts, slots, cancel)
+    }
+
+    fn prepare_ira_from_bal(
+        &self,
+        bal: &ethrex_common::types::block_access_list::BlockAccessList,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, DatabaseError> {
+        self.cache.prepare_ira_from_bal(bal, cancel)
+    }
+
+    fn prefetch_mixed_batched(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        measure_io: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<
+        (
+            Vec<H256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        self.cache
+            .prefetch_mixed_batched_impl::<true>(accounts, slots, measure_io, cancel)
+    }
+
+    fn cancel_ira_arena(&self) {
+        self.cache.cancel_ira_arena();
+    }
+
+    fn is_ira_arena_cancelled(&self) -> bool {
+        self.cache.is_ira_arena_cancelled()
     }
 }
 

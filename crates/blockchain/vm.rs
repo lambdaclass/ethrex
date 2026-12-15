@@ -1402,6 +1402,101 @@ impl VmDatabase for StoreVmDatabase {
         self.get_storage_slots_batch_inner(keys, true)
     }
 
+    fn supports_ira_read_arena(&self) -> bool {
+        self.state_view
+            .as_ref()
+            .is_some_and(|v| v.supports_ira_read_arena())
+    }
+
+    fn ira_arena_recommended(&self) -> bool {
+        self.state_view
+            .as_ref()
+            .is_some_and(|v| v.ira_arena_recommended())
+    }
+
+    fn prepare_ira_primary(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, EvmError> {
+        let Some(view) = &self.state_view else {
+            return Ok(ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO);
+        };
+        view.prepare_ira_primary(accounts, slots, cancel)
+            .map_err(|e| EvmError::DB(e.to_string()))
+    }
+
+    fn prepare_ira_from_bal(
+        &self,
+        bal: &ethrex_common::types::block_access_list::BlockAccessList,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, EvmError> {
+        let Some(view) = &self.state_view else {
+            return Ok(false);
+        };
+        view.prepare_ira_from_bal(bal, cancel)
+            .map_err(|e| EvmError::DB(e.to_string()))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn get_mixed_state_batch_counted_with_root_hints(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        measure_io: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<
+        Option<(
+            Vec<ethrex_vm::VmAccountStateWithRootHint>,
+            Vec<Option<U256>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        )>,
+        EvmError,
+    > {
+        let Some(view) = &self.state_view else {
+            return Ok(None);
+        };
+        let Some((fetched_accts, fetched_slots, counts)) = view
+            .mixed_state_batch(accounts, slots, measure_io, cancel)
+            .map_err(|e| EvmError::DB(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let mut out_accts = Vec::with_capacity(accounts.len());
+        if !accounts.is_empty() {
+            let mut cache = self
+                .account_state_cache
+                .write()
+                .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+            for (&addr, state_opt) in accounts.iter().zip(fetched_accts) {
+                let cached = state_opt.map(|state| AccountStateCacheEntry {
+                    state,
+                    hashed_address: H256::from(keccak_hash(addr.to_fixed_bytes())),
+                });
+                cache.insert(addr, cached);
+                let hint = match cached {
+                    Some(e) => Some((e.state.storage_root, Some(e.hashed_address))),
+                    None => Some((*EMPTY_TRIE_HASH, None)),
+                };
+                out_accts.push((cached.map(|e| e.state), hint));
+            }
+        }
+        Ok(Some((out_accts, fetched_slots, counts)))
+    }
+
+    fn cancel_ira_arena(&self) {
+        if let Some(view) = &self.state_view {
+            view.cancel_ira_arena();
+        }
+    }
+
+    fn is_ira_arena_cancelled(&self) -> bool {
+        self.state_view
+            .as_ref()
+            .is_some_and(|v| v.is_ira_arena_cancelled())
+    }
+
     #[instrument(
         level = "trace",
         name = "Block hash read",

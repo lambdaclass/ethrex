@@ -7980,5 +7980,345 @@ mod payload_lifecycle_tests {
             store.inline_merkle_v2_head_block(),
             Some((2, block_b1_hash, block_b1_root))
         );
+        assert_eq!(
+            store.ira_pin_counts(),
+            (0, 0),
+            "no IraReadArena pin leaks after EthrexDb v6 block execution"
+        );
+    }
+
+    /// Verifies genuine end-to-end forced-OFF vs forced-ON EthrexDb v6 block execution on an
+    /// identical transaction-bearing block (stateful SSTORE/SLOAD contract calls + EOA transfers +
+    /// access lists) via `add_block_pipeline_bounded_verified`, plus single-worker Rayon pool
+    /// deadlock safety (`warm_block`) and `(0, 0)` RAII pin accounting.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn ethrexdb_v6_ira_arena_on_off_block_equivalence_and_zero_pin_leaks() {
+        use ethrex_common::types::{
+            Block, BlockBody, EIP1559Transaction, Genesis, GenesisAccount, Transaction, TxKind,
+            Withdrawal,
+        };
+        use ethrex_crypto::NativeCrypto;
+        use ethrex_storage::StoreConfig;
+        use ethrex_vm::VmDatabase;
+        use std::collections::BTreeMap;
+        use std::path::Path;
+        use std::sync::atomic::AtomicBool;
+
+        let genesis_path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        ));
+        let mut genesis =
+            Genesis::try_from(genesis_path).expect("load execution-api genesis fixture");
+        let chain_id = genesis.config.chain_id;
+
+        // Stateful contract: reads slot 0, adds 1, writes back to slot 0 and slot 1.
+        // PUSH1 0x00 SLOAD PUSH1 0x01 ADD DUP1 PUSH1 0x00 SSTORE PUSH1 0x01 SSTORE STOP
+        let contract_addr = Address::from_low_u64_be(0xCAFE_BABE);
+        let contract_code = Bytes::from_static(&[
+            0x60, 0x00, 0x54, 0x60, 0x01, 0x01, 0x80, 0x60, 0x00, 0x55, 0x60, 0x01, 0x55, 0x00,
+        ]);
+        let mut initial_storage = BTreeMap::new();
+        initial_storage.insert(U256::zero(), U256::from(10u64));
+        genesis.alloc.insert(
+            contract_addr,
+            GenesisAccount {
+                code: contract_code,
+                storage: initial_storage,
+                balance: U256::from(1_000_000u64),
+                nonce: 1,
+            },
+        );
+
+        let mut txs = Vec::with_capacity(12);
+        for i in 0u64..12 {
+            let is_contract = i % 2 == 0;
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id,
+                nonce: 0,
+                max_priority_fee_per_gas: 1_000_000_000,
+                max_fee_per_gas: 100_000_000_000,
+                gas_limit: 100_000,
+                to: TxKind::Call(if is_contract {
+                    contract_addr
+                } else {
+                    Address::from_low_u64_be(0x5000 + i)
+                }),
+                value: U256::from(100 + i),
+                data: if is_contract {
+                    Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef])
+                } else {
+                    Bytes::new()
+                },
+                access_list: if is_contract {
+                    vec![(contract_addr, vec![H256::zero(), H256::from_low_u64_be(1)])]
+                } else {
+                    Vec::new()
+                },
+                signature_y_parity: U256::zero(),
+                signature_r: U256::from(1u64),
+                signature_s: U256::from(1 + i),
+                ..Default::default()
+            });
+            let sender = tx
+                .sender(&NativeCrypto)
+                .expect("synthetic ECDSA sender recovery");
+            genesis.alloc.insert(
+                sender,
+                GenesisAccount {
+                    code: Bytes::new(),
+                    storage: BTreeMap::new(),
+                    balance: U256::from(10_000_000_000_000_000_000u128),
+                    nonce: 0,
+                },
+            );
+            txs.push(tx);
+        }
+
+        let dir_off = tempfile::tempdir().expect("tempdir off");
+        let dir_on = tempfile::tempdir().expect("tempdir on");
+        let cfg = StoreConfig {
+            rocksdb_block_cache_size: 32 * 1024 * 1024,
+            ..Default::default()
+        };
+        let mut store_off = Store::new_with_config(dir_off.path(), EngineType::EthrexDbHybrid, cfg)
+            .expect("open store_off");
+        let mut store_on = Store::new_with_config(dir_on.path(), EngineType::EthrexDbHybrid, cfg)
+            .expect("open store_on");
+        store_off
+            .add_initial_state(genesis.clone())
+            .await
+            .expect("init store_off");
+        store_on
+            .add_initial_state(genesis)
+            .await
+            .expect("init store_on");
+
+        // Force Ira OFF on store_off and forced ON + recommended on store_on.
+        store_off.set_ira_arena_override(Some(false), Some(false));
+        store_on.set_ira_arena_override(Some(true), Some(true));
+
+        let bc_off = Blockchain::default_with_store(store_off.clone());
+        let bc_on = Blockchain::default_with_store(store_on.clone());
+
+        let genesis_header = store_off
+            .get_block_header(0)
+            .expect("header")
+            .expect("genesis");
+        let parent_hash = genesis_header.hash();
+
+        for tx in &txs {
+            bc_off
+                .add_transaction_to_pool(tx.clone())
+                .await
+                .expect("add tx");
+        }
+        let fee_recipient = Address::from_slice(&[0x44; 20]);
+        let withdrawal_addr = Address::from_slice(&[0x55; 20]);
+        let args = BuildPayloadArgs {
+            parent: parent_hash,
+            timestamp: genesis_header.timestamp + 12,
+            fee_recipient,
+            random: H256::from([0x09; 32]),
+            withdrawals: Some(vec![Withdrawal {
+                index: 0,
+                validator_index: 7,
+                address: withdrawal_addr,
+                amount: 4_200_000,
+            }]),
+            beacon_root: Some(H256::from([0xDD; 32])),
+            slot_number: None,
+            version: 1,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+        };
+        let tpl = create_payload(&args, &store_off, Bytes::new()).expect("tpl");
+        let built = bc_off.build_payload(tpl).expect("build block").payload;
+        assert_eq!(built.body.transactions.len(), 12, "all 12 txs included");
+
+        // Verify direct IraReadArena view lifecycle & pin invariants on store_on.
+        {
+            let vm_db_off = crate::vm::StoreVmDatabase::new_with_unshared_state_view(
+                store_off.clone(),
+                genesis_header.clone(),
+            )
+            .expect("vm_db_off");
+            let vm_db_on = crate::vm::StoreVmDatabase::new_with_unshared_state_view(
+                store_on.clone(),
+                genesis_header.clone(),
+            )
+            .expect("vm_db_on");
+            assert!(!vm_db_off.supports_ira_read_arena());
+            assert!(vm_db_on.supports_ira_read_arena());
+            assert!(vm_db_on.ira_arena_recommended());
+
+            let cancel = AtomicBool::new(false);
+            vm_db_on
+                .prepare_ira_primary(
+                    &[contract_addr, fee_recipient],
+                    &[(contract_addr, H256::zero())],
+                    &cancel,
+                )
+                .expect("prepare_ira_primary");
+            assert_eq!(store_on.ira_pin_counts(), (1, 1));
+            let mixed = vm_db_on
+                .get_mixed_state_batch_counted_with_root_hints(
+                    &[contract_addr, fee_recipient],
+                    &[(contract_addr, H256::zero())],
+                    false,
+                    Some(&cancel),
+                )
+                .expect("mixed");
+            assert!(mixed.is_some());
+            assert_eq!(
+                vm_db_on.get_account_state(contract_addr).expect("on"),
+                vm_db_off.get_account_state(contract_addr).expect("off")
+            );
+            vm_db_on.cancel_ira_arena();
+            assert!(vm_db_on.is_ira_arena_cancelled());
+            assert_eq!(store_on.ira_pin_counts(), (0, 1));
+        }
+        assert_eq!(store_on.ira_pin_counts(), (0, 0));
+
+        // Verify single-worker Rayon pool calling `LEVM::warm_block` with Ira forced ON never deadlocks.
+        {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("1-thread rayon pool");
+            let vm_db = crate::vm::StoreVmDatabase::new_with_unshared_state_view(
+                store_on.clone(),
+                genesis_header.clone(),
+            )
+            .expect("vm_db 1t");
+            let caching = std::sync::Arc::new(ethrex_levm::db::CachingDatabase::new(
+                std::sync::Arc::new(Box::new(vm_db) as ethrex_vm::DynVmDatabase),
+                false,
+            ));
+            let cancel = AtomicBool::new(false);
+            let blk_ref = Block {
+                header: built.header.clone(),
+                body: BlockBody {
+                    transactions: built.body.transactions.clone(),
+                    ommers: built.body.ommers.clone(),
+                    withdrawals: built.body.withdrawals.clone(),
+                },
+            };
+            pool.install(|| {
+                ethrex_vm::backends::levm::LEVM::warm_block(
+                    &blk_ref,
+                    caching,
+                    ethrex_vm::backends::VMType::L1,
+                    &NativeCrypto,
+                    &cancel,
+                    None,
+                    None,
+                    true,
+                    None,
+                    None,
+                )
+                .expect("1-thread rayon warm_block must not deadlock");
+            });
+            assert_eq!(store_on.ira_pin_counts(), (0, 0));
+        }
+
+        let (off_waves_before, off_hits_before) = store_off.ira_activity_counts();
+        let (on_waves_before, _on_hits_before) = store_on.ira_activity_counts();
+        assert_eq!((off_waves_before, off_hits_before), (0, 0));
+
+        // Execute the EXACT same 12-tx block through the full production pipeline on both stores!
+        bc_off
+            .add_block_pipeline_bounded_verified(built.clone(), None, 64)
+            .expect("pipeline off");
+        bc_on
+            .add_block_pipeline_bounded_verified(built.clone(), None, 64)
+            .expect("pipeline on");
+        let blk_hash_fcu = built.hash();
+        store_off
+            .wait_for_persistence_idle()
+            .await
+            .expect("idle off");
+        store_on.wait_for_persistence_idle().await.expect("idle on");
+        store_off
+            .forkchoice_update(vec![], 1, blk_hash_fcu, None, None)
+            .await
+            .expect("fcu off");
+        store_on
+            .forkchoice_update(vec![], 1, blk_hash_fcu, None, None)
+            .await
+            .expect("fcu on");
+
+        let (off_waves_after, off_hits_after) = store_off.ira_activity_counts();
+        let (on_waves_after, _on_hits_after) = store_on.ira_activity_counts();
+        assert_eq!(
+            (off_waves_after, off_hits_after),
+            (0, 0),
+            "forced-OFF store must perform zero Ira arena activity"
+        );
+        assert!(
+            on_waves_after > on_waves_before,
+            "forced-ON pipeline must actively prepare Ira arena waves (before={on_waves_before}, after={on_waves_after})"
+        );
+
+        // Compare canonical post-state: state_root, receipts, and contract storage slots!
+        assert_eq!(
+            store_off.inline_merkle_v2_head_block(),
+            store_on.inline_merkle_v2_head_block(),
+            "forced-ON and forced-OFF EthrexDb v6 pipeline must produce bit-identical state roots"
+        );
+        let blk_hash = built.hash();
+        let post_off = crate::vm::StoreVmDatabase::new_with_unshared_state_view(
+            store_off.clone(),
+            built.header.clone(),
+        )
+        .expect("post_off");
+        let post_on = crate::vm::StoreVmDatabase::new_with_unshared_state_view(
+            store_on.clone(),
+            built.header.clone(),
+        )
+        .expect("post_on");
+        assert_eq!(
+            post_off
+                .get_storage_slot(contract_addr, H256::zero())
+                .expect("s0 off"),
+            Some(U256::from(16u64)),
+            "6 stateful contract txs increment slot 0 from 10 -> 16"
+        );
+        assert_eq!(
+            post_on
+                .get_storage_slot(contract_addr, H256::zero())
+                .expect("s0 on"),
+            post_off
+                .get_storage_slot(contract_addr, H256::zero())
+                .expect("s0 off")
+        );
+        assert_eq!(
+            post_on
+                .get_storage_slot(contract_addr, H256::from_low_u64_be(1))
+                .expect("s1 on"),
+            post_off
+                .get_storage_slot(contract_addr, H256::from_low_u64_be(1))
+                .expect("s1 off")
+        );
+        for tx_idx in 0u64..12 {
+            let r_on = store_on.get_receipt(1, tx_idx).await.expect("r on");
+            let r_off = store_off.get_receipt(1, tx_idx).await.expect("r off");
+            assert!(r_on.is_some(), "receipt {tx_idx} must exist");
+            assert_eq!(r_on, r_off, "receipt {tx_idx} must match bit-identically");
+        }
+        assert_eq!(
+            built.header.state_root,
+            store_on
+                .get_block_header_by_hash(blk_hash)
+                .expect("h")
+                .expect("h")
+                .state_root
+        );
+        drop(post_off);
+        drop(post_on);
+
+        assert_eq!(store_off.ira_pin_counts(), (0, 0));
+        assert_eq!(store_on.ira_pin_counts(), (0, 0));
     }
 }

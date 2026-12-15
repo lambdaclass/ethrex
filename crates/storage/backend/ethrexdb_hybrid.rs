@@ -29,6 +29,9 @@ use crate::api::{
     SstFilterProbe, StagedInlineMerkleV2Pivot, StorageBackend, StorageLockedView, StorageReadView,
     StorageWriteBatch, V2CommitOutput,
 };
+use crate::backend::ira_arena::{
+    IraArenaConfig, IraPinMetrics, IraReadArena, ira_arena_enabled, ira_telemetry_enabled,
+};
 use crate::backend::rocksdb::RocksDBBackend;
 use crate::error::StoreError;
 use crate::store::{FLUSHED_UPTO_KEY, chain_data_key, decode_block_number};
@@ -1394,6 +1397,12 @@ pub struct EthrexDbHybridBackend {
     /// staged pivot installation is pending RocksDB canonical publication.
     /// Leaf lock: never acquire any other lock while holding `pending_prev_store`.
     pending_prev_store: Mutex<Option<PendingPrevStore>>,
+    ira_pins: Arc<IraPinMetrics>,
+    ira_cold_recommended: Arc<std::sync::atomic::AtomicBool>,
+    ira_prev_cache_misses: Arc<AtomicU64>,
+    /// Test-only runtime overrides (0 = default, 1 = force off, 2 = force on).
+    ira_enabled_override: std::sync::atomic::AtomicU8,
+    ira_recommended_override: std::sync::atomic::AtomicU8,
 }
 
 impl fmt::Debug for EthrexDbHybridBackend {
@@ -1782,6 +1791,14 @@ impl EthrexDbHybridBackend {
             sealed_rollback_floor: AtomicU64::new(0),
             in_flight_ckpt_target: Mutex::new(None),
             pending_prev_store: Mutex::new(None),
+            ira_pins: Arc::new(IraPinMetrics::default()),
+            ira_cold_recommended: Arc::new(std::sync::atomic::AtomicBool::new(matches!(
+                io_mode,
+                EthrexDbIoMode::UringDirect
+            ))),
+            ira_prev_cache_misses: Arc::new(AtomicU64::new(0)),
+            ira_enabled_override: std::sync::atomic::AtomicU8::new(0),
+            ira_recommended_override: std::sync::atomic::AtomicU8::new(0),
         })
     }
 
@@ -2789,6 +2806,84 @@ struct EthrexDbHybridReadView {
     rocks_view: Arc<dyn StorageReadView>,
     state_snap: ReadSnapshot,
     code_slab: Option<Arc<CodeSlab>>,
+    ira_enabled: bool,
+    ira_recommended: bool,
+    ira_pins: Arc<IraPinMetrics>,
+    arena_active: std::sync::atomic::AtomicBool,
+    view_cancelled: std::sync::atomic::AtomicBool,
+    view_lifecycle: Mutex<bool>,
+    ira_arena: std::sync::OnceLock<Arc<IraReadArena>>,
+}
+
+impl EthrexDbHybridReadView {
+    #[inline]
+    fn active_arena(&self) -> Option<&Arc<IraReadArena>> {
+        if self.arena_active.load(Ordering::Acquire) {
+            self.ira_arena.get()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn get_or_init_arena(&self) -> Option<&Arc<IraReadArena>> {
+        if !self.ira_enabled || self.view_cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(arena) = self.ira_arena.get() {
+            return if self.view_cancelled.load(Ordering::Acquire) {
+                None
+            } else {
+                Some(arena)
+            };
+        }
+        let guard = self
+            .view_lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard || self.view_cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let arena = self.ira_arena.get_or_init(|| {
+            Arc::new(IraReadArena::new(
+                self.state_snap.clone(),
+                self.code_slab.clone(),
+                IraArenaConfig::default(),
+                Arc::clone(&self.ira_pins),
+            ))
+        });
+        self.arena_active.store(true, Ordering::Release);
+        drop(guard);
+        Some(arena)
+    }
+}
+
+impl Drop for EthrexDbHybridReadView {
+    fn drop(&mut self) {
+        if ira_telemetry_enabled()
+            && let Some(arena) = self.ira_arena.get()
+        {
+            let st = arena.stats().snapshot();
+            if st.waves_prepared > 0 {
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!(
+                        "[IRA_TELEM] waves={} accts={} slots={} codes={} dedup={} capped={} cancel={} phits={} dhits={} prep_us={}\n",
+                        st.waves_prepared,
+                        st.accounts_prepared,
+                        st.slots_prepared,
+                        st.codes_prepared,
+                        st.keys_deduped,
+                        st.budget_capped_keys,
+                        st.cancelled_waves,
+                        st.primary_hits,
+                        st.dynamic_hits,
+                        st.prep_us,
+                    ),
+                );
+            }
+        }
+    }
 }
 
 impl StorageReadView for EthrexDbHybridReadView {
@@ -2864,6 +2959,9 @@ impl StorageReadView for EthrexDbHybridReadView {
         &self,
         hashed_address: &[u8; 32],
     ) -> Option<Result<Option<ethrex_common::types::AccountState>, StoreError>> {
+        if let Some(arena) = self.active_arena() {
+            return Some(arena.get_account(hashed_address));
+        }
         Some(
             self.state_snap
                 .get_account_direct(AccountHash(H256(*hashed_address)))
@@ -2878,6 +2976,9 @@ impl StorageReadView for EthrexDbHybridReadView {
         hashed_address: &[u8; 32],
         hashed_slot: &[u8; 32],
     ) -> Option<Result<Option<ethrex_common::U256>, StoreError>> {
+        if let Some(arena) = self.active_arena() {
+            return Some(arena.get_storage(hashed_address, hashed_slot));
+        }
         Some(
             self.state_snap
                 .get_storage_direct(
@@ -2895,6 +2996,25 @@ impl StorageReadView for EthrexDbHybridReadView {
     ) -> Option<Vec<Result<Option<ethrex_common::types::AccountState>, StoreError>>> {
         if hashed_addresses.is_empty() {
             return Some(Vec::new());
+        }
+        if let Some(arena) = self.active_arena()
+            && arena.stats().waves_prepared.load(Ordering::Relaxed) > 0
+        {
+            return Some(
+                match arena.prepare_mixed_batch(hashed_addresses, &[], None) {
+                    Ok(Some((accts, _))) => accts.into_iter().map(Ok).collect(),
+                    Ok(None) => hashed_addresses
+                        .iter()
+                        .map(|h| arena.get_account(h))
+                        .collect(),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        (0..hashed_addresses.len())
+                            .map(|_| Err(StoreError::Custom(msg.clone())))
+                            .collect()
+                    }
+                },
+            );
         }
         if hashed_addresses.len() == 1 {
             return Some(vec![
@@ -2926,6 +3046,20 @@ impl StorageReadView for EthrexDbHybridReadView {
     ) -> Option<Vec<Result<Option<ethrex_common::U256>, StoreError>>> {
         if pairs.is_empty() {
             return Some(Vec::new());
+        }
+        if let Some(arena) = self.active_arena()
+            && arena.stats().waves_prepared.load(Ordering::Relaxed) > 0
+        {
+            return Some(match arena.prepare_mixed_batch(&[], pairs, None) {
+                Ok(Some((_, slots))) => slots.into_iter().map(Ok).collect(),
+                Ok(None) => pairs.iter().map(|(a, k)| arena.get_storage(a, k)).collect(),
+                Err(e) => {
+                    let msg = e.to_string();
+                    (0..pairs.len())
+                        .map(|_| Err(StoreError::Custom(msg.clone())))
+                        .collect()
+                }
+            });
         }
         if pairs.len() == 1 {
             return Some(vec![
@@ -2961,8 +3095,13 @@ impl StorageReadView for EthrexDbHybridReadView {
         &self,
         code_hash: &[u8; 32],
     ) -> Option<Result<Option<Bytes>, StoreError>> {
-        let slab = self.code_slab.as_ref()?;
-        match slab.get(H256(*code_hash)) {
+        let slab_res = if let Some(arena) = self.active_arena() {
+            arena.get_code(code_hash)?
+        } else {
+            let slab = self.code_slab.as_ref()?;
+            slab.get(H256(*code_hash)).map_err(map_db_err)
+        };
+        match slab_res {
             Ok(Some(raw)) => Some(Ok(Some(raw))),
             Ok(None) => match self.rocks_view.get(ACCOUNT_CODES, code_hash) {
                 Ok(Some(encoded)) => match ethrex_rlp::decode::decode_bytes(&encoded) {
@@ -2972,7 +3111,7 @@ impl StorageReadView for EthrexDbHybridReadView {
                 Ok(None) => Some(Ok(None)),
                 Err(e) => Some(Err(e)),
             },
-            Err(e) => Some(Err(map_db_err(e))),
+            Err(e) => Some(Err(e)),
         }
     }
 
@@ -2980,13 +3119,17 @@ impl StorageReadView for EthrexDbHybridReadView {
         &self,
         code_hashes: &[[u8; 32]],
     ) -> Option<Vec<Result<Option<Bytes>, StoreError>>> {
-        let slab = self.code_slab.as_ref()?;
-        let hs: Vec<H256> = code_hashes.iter().map(|h| H256(*h)).collect();
-        let mut results: Vec<Result<Option<Bytes>, StoreError>> = slab
-            .get_batch(&hs)
-            .into_iter()
-            .map(|res| res.map_err(map_db_err))
-            .collect();
+        let mut results: Vec<Result<Option<Bytes>, StoreError>> =
+            if let Some(arena) = self.active_arena() {
+                arena.get_codes_batch(code_hashes)?
+            } else {
+                let slab = self.code_slab.as_ref()?;
+                let hs: Vec<H256> = code_hashes.iter().map(|h| H256(*h)).collect();
+                slab.get_batch(&hs)
+                    .into_iter()
+                    .map(|res| res.map_err(map_db_err))
+                    .collect()
+            };
         let missing_indices: Vec<usize> = results
             .iter()
             .enumerate()
@@ -3009,6 +3152,84 @@ impl StorageReadView for EthrexDbHybridReadView {
             }
         }
         Some(results)
+    }
+
+    #[inline]
+    fn supports_ira_read_arena(&self) -> bool {
+        self.ira_enabled
+    }
+
+    #[inline]
+    fn ira_arena_recommended(&self) -> bool {
+        self.ira_enabled && self.ira_recommended
+    }
+
+    fn prepare_ira_primary(
+        &self,
+        hashed_accounts: &[[u8; 32]],
+        hashed_slots: &[([u8; 32], [u8; 32])],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, StoreError> {
+        let Some(arena) = self.get_or_init_arena() else {
+            return Ok(false);
+        };
+        arena.prepare_primary(hashed_accounts, hashed_slots, &[], cancel)
+    }
+
+    fn prepare_ira_from_bal(
+        &self,
+        bal: &ethrex_common::types::block_access_list::BlockAccessList,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, StoreError> {
+        let Some(arena) = self.get_or_init_arena() else {
+            return Ok(false);
+        };
+        arena.prepare_from_bal(bal, cancel)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn multi_get_flat_mixed_typed(
+        &self,
+        hashed_addresses: &[[u8; 32]],
+        storage_pairs: &[([u8; 32], [u8; 32])],
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<
+        Result<
+            (
+                Vec<Option<ethrex_common::types::AccountState>>,
+                Vec<Option<ethrex_common::U256>>,
+            ),
+            StoreError,
+        >,
+    > {
+        let arena = self.get_or_init_arena()?;
+        match arena.prepare_mixed_batch(hashed_addresses, storage_pairs, cancel) {
+            Ok(Some(res)) => Some(Ok(res)),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    fn cancel_ira_arena(&self) {
+        self.view_cancelled.store(true, Ordering::Release);
+        let mut guard = self
+            .view_lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = true;
+        self.arena_active.store(false, Ordering::Release);
+        if let Some(arena) = self.ira_arena.get() {
+            arena.cancel_and_release();
+        }
+    }
+
+    #[inline]
+    fn is_ira_arena_cancelled(&self) -> bool {
+        self.view_cancelled.load(Ordering::Acquire)
+            || self
+                .ira_arena
+                .get()
+                .is_some_and(|arena| arena.is_cancelled_flag())
     }
 
     fn multi_get(
@@ -3618,6 +3839,13 @@ impl StorageBackend for EthrexDbHybridBackend {
             rocks_view,
             state_snap,
             code_slab: store.code_slab(),
+            ira_enabled: false,
+            ira_recommended: false,
+            ira_pins: Arc::clone(&self.ira_pins),
+            arena_active: std::sync::atomic::AtomicBool::new(false),
+            view_cancelled: std::sync::atomic::AtomicBool::new(false),
+            view_lifecycle: Mutex::new(false),
+            ira_arena: std::sync::OnceLock::new(),
         }))
     }
 
@@ -4573,7 +4801,30 @@ impl StorageBackend for EthrexDbHybridBackend {
             batch_prefetch_slots: Vec::with_capacity(64),
             batch_sflt_leaves: Vec::with_capacity(64),
             batch_spec_jobs: Vec::with_capacity(16),
+            io_is_direct: matches!(self.io_mode, EthrexDbIoMode::UringDirect),
+            ira_cold_recommended: Arc::clone(&self.ira_cold_recommended),
+            ira_prev_cache_misses: Arc::clone(&self.ira_prev_cache_misses),
         }))
+    }
+
+    fn ira_pin_counts(&self) -> (usize, usize) {
+        self.ira_pins.counts()
+    }
+
+    fn ira_activity_counts(&self) -> (u64, u64) {
+        self.ira_pins.activity_counts()
+    }
+
+    fn set_ira_arena_override(&self, enabled: Option<bool>, recommended: Option<bool>) {
+        let enc = |v: Option<bool>| match v {
+            None => 0u8,
+            Some(false) => 1u8,
+            Some(true) => 2u8,
+        };
+        self.ira_enabled_override
+            .store(enc(enabled), Ordering::Relaxed);
+        self.ira_recommended_override
+            .store(enc(recommended), Ordering::Relaxed);
     }
 
     fn prewarm_merkle_working_set(
@@ -4623,6 +4874,13 @@ impl StorageBackend for EthrexDbHybridBackend {
             rocks_view,
             state_snap,
             code_slab: store.code_slab(),
+            ira_enabled: false,
+            ira_recommended: false,
+            ira_pins: Arc::clone(&self.ira_pins),
+            arena_active: std::sync::atomic::AtomicBool::new(false),
+            view_cancelled: std::sync::atomic::AtomicBool::new(false),
+            view_lifecycle: Mutex::new(false),
+            ira_arena: std::sync::OnceLock::new(),
         }))
     }
 
@@ -4636,10 +4894,30 @@ impl StorageBackend for EthrexDbHybridBackend {
             .database()
             .begin_read(At::StateRoot(H256(state_root.0)))
             .map_err(map_db_err)?;
+        let code_slab = store.code_slab();
+        let ira_enabled = store.database().is_format_v2()
+            && match self.ira_enabled_override.load(Ordering::Relaxed) {
+                1 => false,
+                2 => true,
+                _ => ira_arena_enabled(),
+            };
+        let ira_recommended = ira_enabled
+            && match self.ira_recommended_override.load(Ordering::Relaxed) {
+                1 => false,
+                2 => true,
+                _ => self.ira_cold_recommended.load(Ordering::Relaxed),
+            };
         Ok(Arc::new(EthrexDbHybridReadView {
             rocks_view,
             state_snap,
-            code_slab: store.code_slab(),
+            code_slab,
+            ira_enabled,
+            ira_recommended,
+            ira_pins: Arc::clone(&self.ira_pins),
+            arena_active: std::sync::atomic::AtomicBool::new(false),
+            view_cancelled: std::sync::atomic::AtomicBool::new(false),
+            view_lifecycle: Mutex::new(false),
+            ira_arena: std::sync::OnceLock::new(),
         }))
     }
 
@@ -4877,6 +5155,9 @@ struct EthrexDbV2Session<'a> {
     batch_prefetch_slots: Vec<(AccountHash, SlotHash)>,
     batch_sflt_leaves: Vec<(AccountHash, SlotHash)>,
     batch_spec_jobs: Vec<V2ContractSpecJob>,
+    io_is_direct: bool,
+    ira_cold_recommended: Arc<std::sync::atomic::AtomicBool>,
+    ira_prev_cache_misses: Arc<AtomicU64>,
 }
 
 impl EthrexDbV2Session<'_> {
@@ -5134,6 +5415,15 @@ impl InlineMerkleV2Session for EthrexDbV2Session<'_> {
             }
         }
 
+        if self.io_is_direct {
+            let cur_misses = self.state_store.database().cache_stats().misses;
+            let prev = self
+                .ira_prev_cache_misses
+                .swap(cur_misses, Ordering::Relaxed);
+            let delta = cur_misses.saturating_sub(prev);
+            self.ira_cold_recommended
+                .store(delta >= 128, Ordering::Relaxed);
+        }
         let receipt = self
             .session
             .finish(FlatBlockUpdate {
