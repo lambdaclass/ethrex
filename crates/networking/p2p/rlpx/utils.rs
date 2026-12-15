@@ -139,7 +139,11 @@ pub fn snappy_decompress_bounded(
 ///
 /// Raw snappy is a varint of the decompressed length followed by elements, each a literal run
 /// or a copy of earlier output. Elements are decoded in order until `len` bytes are out.
-#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 pub fn snappy_decompress_prefix(data: &[u8], len: usize) -> Result<Vec<u8>, RLPDecodeError> {
     fn malformed(what: &str) -> RLPDecodeError {
         RLPDecodeError::InvalidCompression(format!("snappy block: {what}"))
