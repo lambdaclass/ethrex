@@ -613,11 +613,15 @@ impl RpcHandler for NewPayloadV5Request {
         let raw_bal_hash = raw_bal.as_deref().map(ethrex_common::utils::keccak);
 
         // Each transaction must be `DATA`, which the byte decoder of the deserialization
-        // below does not hold it to. A probe failure means the member is malformed, which
-        // that deserialization rejects.
-        if serde_json::from_str::<PayloadTransactionsField>(payload_value.get())
-            .is_ok_and(|field| has_malformed_transaction_data(&field.transactions))
-        {
+        // below does not hold it to. A payload whose transactions can't be read here, such
+        // as one with the `transactions` member twice, is malformed as well. Letting it
+        // through would leave it to the recovery below for an undecodable BAL, which reads
+        // the payload as a `Value`: that keeps the last of the two members and decodes its
+        // transactions with no `DATA` check.
+        let transactions_field =
+            serde_json::from_str::<PayloadTransactionsField>(payload_value.get())
+                .map_err(|_| RpcErr::WrongParam("payload".to_string()))?;
+        if has_malformed_transaction_data(&transactions_field.transactions) {
             return Err(RpcErr::WrongParam("payload".to_string()));
         }
 
@@ -4415,8 +4419,17 @@ mod tests {
         payload: &Value,
         requests: &[EncodedRequests],
     ) -> (String, Vec<Range<usize>>) {
+        new_payload_v5_body_from_text(&serde_json::to_string(payload).unwrap(), requests)
+    }
+
+    /// [`new_payload_v5_body`] with the payload given as JSON text and written as is, so a
+    /// member the text has twice is sent twice, which a `Value` can't hold.
+    fn new_payload_v5_body_from_text(
+        payload: &str,
+        requests: &[EncodedRequests],
+    ) -> (String, Vec<Range<usize>>) {
         let params = [
-            serde_json::to_string(payload).unwrap(),
+            payload.to_string(),
             serde_json::to_string(&Vec::<H256>::new()).unwrap(),
             serde_json::to_string(&H256::zero()).unwrap(),
             serde_json::to_string(requests).unwrap(),
@@ -7740,6 +7753,47 @@ mod tests {
                     response["error"]["code"], -32602,
                     "{transaction}, Amsterdam {amsterdam}: {response}"
                 );
+            }
+        }
+    }
+
+    /// A payload with the `transactions` member twice is malformed: -32602 through both
+    /// Auth-RPC entry points, before Amsterdam and on it. Its block access list does not
+    /// decode, so the standard handler reads the payload a second time, which keeps only the
+    /// last of the two members. Each order is sent: the last member holds a transaction that
+    /// is not `DATA`, or no transaction at all.
+    #[tokio::test]
+    async fn new_payload_v5_answers_a_repeated_transactions_member_as_invalid_params() {
+        let mut payload = serde_json::json!(ExecutionPayload {
+            timestamp: 12,
+            ..v5_payload()
+        });
+        payload["blockAccessList"] = "0x01".into();
+        payload.as_object_mut().unwrap().remove("transactions");
+        let payload = serde_json::to_string(&payload).unwrap();
+        let other_members = payload.strip_prefix('{').unwrap();
+        for not_data in ["02", "0x0x02"] {
+            let malformed = format!(r#""transactions":["{not_data}"]"#);
+            let empty = r#""transactions":[]"#.to_string();
+            for (first, last) in [(&empty, &malformed), (&malformed, &empty)] {
+                let text = format!("{{{first},{last},{other_members}");
+                let (body, ranges) = new_payload_v5_body_from_text(&text, &[]);
+                for amsterdam in [false, true] {
+                    let chain_config = amsterdam_store(amsterdam).await.get_chain_config();
+                    assert!(
+                        well_formed_new_payload_v5(&body, &ranges, &Arc::default(), &chain_config)
+                            .is_none(),
+                        "{text}, Amsterdam {amsterdam}"
+                    );
+                    let (standard, _) = auth_response(&body, amsterdam, false).await;
+                    let (fast, _) = auth_response(&body, amsterdam, true).await;
+                    assert_eq!(standard, fast, "{text}, Amsterdam {amsterdam}");
+                    let response: Value = serde_json::from_slice(&fast).unwrap();
+                    assert_eq!(
+                        response["error"]["code"], -32602,
+                        "{text}, Amsterdam {amsterdam}: {response}"
+                    );
+                }
             }
         }
     }
