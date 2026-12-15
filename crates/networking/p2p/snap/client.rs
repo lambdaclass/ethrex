@@ -155,7 +155,7 @@ pub(crate) const MAX_ACCEPTED_PROOF_ELEMENTS: usize = 4_096;
 /// Soft byte cap for outgoing `GetAccountRange` requests (`1 MiB`), ensuring even compact slim
 /// EOA ranges (~41 B/acct) yield <= ~26,000 accounts (well below `MAX_ACCEPTED_ACCOUNTS_PER_RESP`
 /// and `CODEC_MAX_ACCOUNTS_PER_RESP`, P1-4).
-const MAX_ACCOUNT_RANGE_REQUEST_BYTES: u64 = 1_048_576;
+pub(crate) const MAX_ACCOUNT_RANGE_REQUEST_BYTES: u64 = 1_048_576;
 
 /// Validate decoded response size bounds and compute weighted `SNAP_VERIFY_MEM_BUDGET` permits
 /// (in 64 KiB units) from conservative worst-case trie-verification allocation bounds.

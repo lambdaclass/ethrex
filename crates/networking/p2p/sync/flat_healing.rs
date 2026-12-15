@@ -191,10 +191,9 @@ pub async fn heal_flat_state_wrap(
             })
             .await?;
         *hash_index = returned_idx;
-        storage_accounts.accounts_with_storage_root.clear();
-        storage_accounts.healed_accounts.clear();
-        storage_accounts.incomplete_bulk_accounts.clear();
-        storage_accounts.verified_storage_roots.clear();
+        storage_accounts
+            .clear_all_for_empty_state()
+            .map_err(|e| SyncError::FileSystem(format!("clear empty state tracking: {e}")))?;
         timings.healing_ms = timings
             .healing_ms
             .saturating_add(duration_ms(pass_start.elapsed()));
@@ -1200,21 +1199,37 @@ pub async fn partition_healed_storage_for_bulk_redownload(
     let mut processed = 0usize;
 
     if storage_accounts.healed_accounts.len() <= MAX_HEALED_BULK_WAVE {
-        // Normal fast path (`<= 128k` candidates, `<= ~40 MiB` collections): partition all 16
-        // shards in parallel chunks bounded by `compute_storage_prep_concurrency`.
-        let mut per_shard: Vec<Vec<PartitionCandidateMeta>> = vec![Vec::new(); SHARD_COUNT];
+        // Normal fast path (`<= 128k` candidates, `<= ~40 MiB` collections): bucket by shard and
+        // run ONE sorted shard-batched merge-lookup per shard (zero random 16 KiB point reads, P2-4).
+        let mut per_shard_keys: Vec<Vec<H256>> = vec![Vec::new(); SHARD_COUNT];
         for (idx, &acct) in storage_accounts.healed_accounts.iter().enumerate() {
             if idx > 0 && idx.is_multiple_of(ASYNC_YIELD_CADENCE) {
                 tokio::task::yield_now().await;
             }
-            let verified_root = storage_accounts
+            if let Some(bucket) = per_shard_keys.get_mut(shard_for_account(acct)) {
+                bucket.push(acct);
+            }
+        }
+        let mut per_shard: Vec<Vec<PartitionCandidateMeta>> = vec![Vec::new(); SHARD_COUNT];
+        for (s, mut keys) in per_shard_keys.into_iter().enumerate() {
+            if keys.is_empty() {
+                continue;
+            }
+            keys.sort_unstable();
+            let verified_roots = storage_accounts
                 .verified_storage_roots
-                .try_get(&acct)
-                .map_err(|e| SyncError::FileSystem(format!("verified roots lookup: {e}")))?;
-            let is_incomplete_bulk = storage_accounts.incomplete_bulk_accounts.contains(&acct);
-            let is_exhausted = bulk_exhausted.contains(&acct);
-            if let Some(bucket) = per_shard.get_mut(shard_for_account(acct)) {
-                bucket.push((acct, verified_root, is_incomplete_bulk, is_exhausted));
+                .try_lookup_sorted_shard_keys(s, &keys)
+                .map_err(|e| {
+                    SyncError::FileSystem(format!("verified roots shard {s} lookup: {e}"))
+                })?;
+            if let Some(bucket) = per_shard.get_mut(s) {
+                bucket.reserve(keys.len());
+                for (acct, verified_root) in keys.into_iter().zip(verified_roots) {
+                    let is_incomplete_bulk =
+                        storage_accounts.incomplete_bulk_accounts.contains(&acct);
+                    let is_exhausted = bulk_exhausted.contains(&acct);
+                    bucket.push((acct, verified_root, is_incomplete_bulk, is_exhausted));
+                }
             }
         }
 
@@ -1333,7 +1348,7 @@ pub async fn partition_healed_storage_for_bulk_redownload(
             }
             let target_byte =
                 u8::try_from(start_sub.saturating_add(sub_offset) % SUB_BUCKETS).unwrap_or(0);
-            let mut sub_candidates: Vec<PartitionCandidateMeta> = Vec::new();
+            let mut sub_keys: Vec<H256> = Vec::new();
             let mut sub_truncated = false;
             for (idx, &acct) in storage_accounts.healed_accounts.iter().enumerate() {
                 if idx > 0 && idx.is_multiple_of(ASYNC_YIELD_CADENCE) {
@@ -1342,14 +1357,25 @@ pub async fn partition_healed_storage_for_bulk_redownload(
                 if acct.as_bytes().first().copied() != Some(target_byte) {
                     continue;
                 }
-                if sub_candidates.len() >= MAX_SUBBUCKET_CANDIDATES {
+                if sub_keys.len() >= MAX_SUBBUCKET_CANDIDATES {
                     sub_truncated = true;
                     break;
                 }
-                let verified_root = storage_accounts
-                    .verified_storage_roots
-                    .try_get(&acct)
-                    .map_err(|e| SyncError::FileSystem(format!("verified roots lookup: {e}")))?;
+                sub_keys.push(acct);
+            }
+            sub_keys.sort_unstable();
+            let target_shard = usize::from(target_byte >> 4);
+            let verified_roots = storage_accounts
+                .verified_storage_roots
+                .try_lookup_sorted_shard_keys(target_shard, &sub_keys)
+                .map_err(|e| {
+                    SyncError::FileSystem(format!(
+                        "verified roots shard {target_shard} lookup: {e}"
+                    ))
+                })?;
+            let mut sub_candidates: Vec<PartitionCandidateMeta> =
+                Vec::with_capacity(sub_keys.len());
+            for (acct, verified_root) in sub_keys.into_iter().zip(verified_roots) {
                 let is_incomplete_bulk = storage_accounts.incomplete_bulk_accounts.contains(&acct);
                 let is_exhausted = bulk_exhausted.contains(&acct);
                 sub_candidates.push((acct, verified_root, is_incomplete_bulk, is_exhausted));
@@ -1962,10 +1988,11 @@ pub async fn heal_flat_storage(
                             raw_group.push(Vec::new());
                             continue;
                         };
-                        // Drain up to `RESOLVE_BATCH_PER_SHARD` in ascending order (pop from descending vec).
+                        // Drain up to `RESOLVE_BATCH_PER_SHARD` in strictly ascending order (pop
+                        // from descending vec) and batch-lookup verified roots once per shard (P2-4).
                         let cap = shard_vec.len().min(RESOLVE_BATCH_PER_SHARD);
-                        let mut cands = Vec::with_capacity(cap);
-                        while cands.len() < RESOLVE_BATCH_PER_SHARD {
+                        let mut cand_keys = Vec::with_capacity(cap);
+                        while cand_keys.len() < RESOLVE_BATCH_PER_SHARD {
                             let Some(account_hash) = shard_vec.pop() else {
                                 break;
                             };
@@ -1975,14 +2002,21 @@ pub async fn heal_flat_storage(
                             {
                                 continue;
                             }
-                            let verified_root = storage_accounts
-                                .verified_storage_roots
-                                .try_get(&account_hash)
-                                .map_err(|e| {
-                                    SyncError::FileSystem(format!("verified roots lookup: {e}"))
-                                })?;
-                            cands.push((account_hash, verified_root));
+                            cand_keys.push(account_hash);
                         }
+                        let cands = if cand_keys.is_empty() {
+                            Vec::new()
+                        } else {
+                            let verified_roots = storage_accounts
+                                .verified_storage_roots
+                                .try_lookup_sorted_shard_keys(shard, &cand_keys)
+                                .map_err(|e| {
+                                    SyncError::FileSystem(format!(
+                                        "verified roots shard {shard} lookup: {e}"
+                                    ))
+                                })?;
+                            cand_keys.into_iter().zip(verified_roots).collect()
+                        };
                         raw_group.push(cands);
                     }
 

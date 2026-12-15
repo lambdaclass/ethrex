@@ -3531,26 +3531,29 @@ async fn snap1_ethrexdb_direct_sync(
                                 bucket.push(acct);
                             }
                         }
-                        let mut out: Vec<(H256, Option<H256>)> = Vec::new();
-                        for mut accts in by_shard {
+                        type ShardResolved = (usize, Vec<(H256, Option<H256>)>);
+                        let mut out: Vec<ShardResolved> = Vec::new();
+                        for (shard_idx, mut accts) in by_shard.into_iter().enumerate() {
                             if accts.is_empty() {
                                 continue;
                             }
                             accts.sort_unstable();
                             let mut cache =
                                 crate::sync::flat_staging::AccountShardReaderCache::new();
+                            let mut shard_out = Vec::with_capacity(accts.len());
                             for acct in accts {
                                 let root = staging_lookup
                                     .get_account_cached(&mut cache, acct)?
                                     .map(|st| st.storage_root)
                                     .filter(|r| *r != *EMPTY_TRIE_HASH);
-                                out.push((acct, root));
+                                shard_out.push((acct, root));
                             }
+                            out.push((shard_idx, shard_out));
                         }
                         Ok::<_, SyncError>(out)
                     })
                     .await;
-                    let resolved = match resolved_res {
+                    let resolved_by_shard = match resolved_res {
                         Ok(Ok(v)) => v,
                         Ok(Err(err)) => {
                             for acct in pending_healed {
@@ -3567,114 +3570,136 @@ async fn snap1_ethrexdb_direct_sync(
                             return Err(SyncError::from(join_err));
                         }
                     };
-                    for (acct, new_root_opt) in resolved {
-                        match new_root_opt {
-                            None => {
-                                storage_accounts.accounts_with_storage_root.remove(&acct);
-                                match storage_accounts.verified_storage_roots.try_remove(&acct) {
-                                    Ok(Some(_)) => {
-                                        storage_accounts.mark_persisted_storage(acct);
+                    // P2-4: Batch verified-root lookups per sorted shard (one sequential 64 KiB
+                    // merge-scan per shard instead of per-account random 16 KiB point reads!).
+                    for (shard_idx, resolved_shard) in resolved_by_shard {
+                        let non_empty_keys: Vec<H256> = resolved_shard
+                            .iter()
+                            .filter_map(|&(acct, root)| root.map(|_| acct))
+                            .collect();
+                        let verified_roots_batch = if non_empty_keys.is_empty() {
+                            Vec::new()
+                        } else {
+                            match storage_accounts
+                                .verified_storage_roots
+                                .try_lookup_sorted_shard_keys(shard_idx, &non_empty_keys)
+                            {
+                                Ok(v) => v,
+                                Err(err) => {
+                                    for h in pending_healed {
+                                        storage_accounts.insert_healed_account(h);
                                     }
-                                    Ok(None) => {}
-                                    Err(err) => {
-                                        for h in pending_healed {
-                                            storage_accounts.insert_healed_account(h);
-                                        }
-                                        let _ = bg_codes.cancel_and_drain().await;
-                                        return Err(SyncError::FileSystem(format!(
-                                            "verified storage roots remove during reconcile: {err}"
-                                        )));
-                                    }
-                                }
-                                storage_accounts.clear_delta_heal_eligible(&acct);
-                                storage_accounts.clear_post_heal_deferred(&acct);
-                                storage_accounts.clear_cross_pivot_retry(&acct);
-                                if !has_resumed_manifest
-                                    && !storage_accounts.is_persisted_storage(&acct)
-                                    && !disk_cursor.has_passed(acct)
-                                {
-                                    pruned_empty = pruned_empty.saturating_add(1);
-                                } else {
-                                    storage_accounts.insert_healed_account(acct);
+                                    let _ = bg_codes.cancel_and_drain().await;
+                                    return Err(SyncError::FileSystem(format!(
+                                        "verified storage roots shard {shard_idx} read during reconcile: {err}"
+                                    )));
                                 }
                             }
-                            Some(new_root) => {
-                                let verified_match = match storage_accounts
-                                    .verified_storage_roots
-                                    .try_get(&acct)
-                                {
-                                    Ok(v) => v == Some(new_root),
-                                    Err(err) => {
-                                        for h in pending_healed {
-                                            storage_accounts.insert_healed_account(h);
-                                        }
-                                        let _ = bg_codes.cancel_and_drain().await;
-                                        return Err(SyncError::FileSystem(format!(
-                                            "verified storage roots read during reconcile: {err}"
-                                        )));
-                                    }
-                                };
-                                if verified_match {
+                        };
+                        let mut verified_iter = verified_roots_batch.into_iter();
+                        for (acct, new_root_opt) in resolved_shard {
+                            match new_root_opt {
+                                None => {
                                     storage_accounts.accounts_with_storage_root.remove(&acct);
+                                    match storage_accounts.verified_storage_roots.try_remove(&acct)
+                                    {
+                                        Ok(Some(_)) => {
+                                            storage_accounts.mark_persisted_storage(acct);
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            for h in pending_healed {
+                                                storage_accounts.insert_healed_account(h);
+                                            }
+                                            let _ = bg_codes.cancel_and_drain().await;
+                                            return Err(SyncError::FileSystem(format!(
+                                                "verified storage roots remove during reconcile: {err}"
+                                            )));
+                                        }
+                                    }
                                     storage_accounts.clear_delta_heal_eligible(&acct);
                                     storage_accounts.clear_post_heal_deferred(&acct);
                                     storage_accounts.clear_cross_pivot_retry(&acct);
-                                    reused_early = reused_early.saturating_add(1);
-                                } else if storage_accounts.is_post_heal_deferred(&acct) {
-                                    // P1-2: Explicitly transferred to post-heal recovery (e.g.
-                                    // no-progress fallback or repeated fresh-pivot stale deferral);
-                                    // never re-admit into initial bulk so `disk_cursor` advances.
-                                    storage_accounts.accounts_with_storage_root.remove(&acct);
-                                    storage_accounts.insert_healed_account(acct);
-                                } else if !storage_accounts.incomplete_bulk_accounts.contains(&acct)
-                                    && storage_accounts.is_delta_heal_eligible(&acct)
-                                {
-                                    // P1-1 + P1-5: Contract already has a complete storage base on
-                                    // disk (previously verified at P0 -> P1 -> P2 or completed
-                                    // dirty multi-interval): keep it in `healed_accounts` with
-                                    // `delta_heal_eligible` + `persisted_storage` flags so it
-                                    // routes to delta healing and NEVER qualifies as clean-empty!
-                                    storage_accounts.accounts_with_storage_root.remove(&acct);
-                                    storage_accounts.mark_persisted_storage(acct);
-                                    storage_accounts.mark_delta_heal_eligible(acct);
-                                    storage_accounts.insert_healed_account(acct);
-                                    deferred_delta_heal = deferred_delta_heal.saturating_add(1);
-                                } else if !disk_cursor.has_passed(acct)
-                                    && !storage_accounts
-                                        .accounts_with_storage_root
-                                        .contains_key(&acct)
-                                    && !storage_accounts.incomplete_bulk_accounts.contains(&acct)
-                                {
-                                    // Contract lies ahead of `disk_cursor` and its fresh
-                                    // `storage_root` is already persisted in `SnapFlatStaging`:
-                                    // drop from `healed_accounts` so the disk-backed sliding
-                                    // window streams it directly with zero extra memory!
-                                    refreshed_roots = refreshed_roots.saturating_add(1);
-                                } else {
-                                    let already_pending = storage_accounts
-                                        .accounts_with_storage_root
-                                        .contains_key(&acct);
-                                    if !already_pending
-                                        && storage_accounts.accounts_with_storage_root.len()
-                                            >= crate::sync::storage_ingest::SLIDING_WINDOW_MAX_ACCOUNTS
+                                    storage_accounts.clear_exhaustion_flags(&acct);
+                                    if !has_resumed_manifest
+                                        && !storage_accounts.is_persisted_storage(&acct)
+                                        && !disk_cursor.has_passed(acct)
                                     {
-                                        // P1-2: Enforce the 500k pending-map ceiling during
-                                        // reconciliation too; keep overflow in `healed_accounts`
-                                        // for bounded post-heal / recovery-flush processing.
-                                        storage_accounts.insert_healed_account(acct);
+                                        pruned_empty = pruned_empty.saturating_add(1);
                                     } else {
-                                        let keep_existing_ivs = storage_accounts
+                                        storage_accounts.insert_healed_account(acct);
+                                    }
+                                }
+                                Some(new_root) => {
+                                    let verified_match =
+                                        verified_iter.next().flatten() == Some(new_root);
+                                    if verified_match {
+                                        storage_accounts.accounts_with_storage_root.remove(&acct);
+                                        storage_accounts.clear_delta_heal_eligible(&acct);
+                                        storage_accounts.clear_post_heal_deferred(&acct);
+                                        storage_accounts.clear_cross_pivot_retry(&acct);
+                                        storage_accounts.clear_exhaustion_flags(&acct);
+                                        reused_early = reused_early.saturating_add(1);
+                                    } else if storage_accounts.is_post_heal_deferred(&acct) {
+                                        // P1-2: Explicitly transferred to post-heal recovery (e.g.
+                                        // no-progress fallback or repeated fresh-pivot stale deferral);
+                                        // never re-admit into initial bulk so `disk_cursor` advances.
+                                        storage_accounts.accounts_with_storage_root.remove(&acct);
+                                        storage_accounts.insert_healed_account(acct);
+                                    } else if !storage_accounts
+                                        .incomplete_bulk_accounts
+                                        .contains(&acct)
+                                        && storage_accounts.is_delta_heal_eligible(&acct)
+                                    {
+                                        // P1-1 + P1-5: Contract already has a complete storage base on
+                                        // disk (previously verified at P0 -> P1 -> P2 or completed
+                                        // dirty multi-interval): keep it in `healed_accounts` with
+                                        // `delta_heal_eligible` + `persisted_storage` flags so it
+                                        // routes to delta healing and NEVER qualifies as clean-empty!
+                                        storage_accounts.accounts_with_storage_root.remove(&acct);
+                                        storage_accounts.mark_persisted_storage(acct);
+                                        storage_accounts.mark_delta_heal_eligible(acct);
+                                        storage_accounts.insert_healed_account(acct);
+                                        deferred_delta_heal = deferred_delta_heal.saturating_add(1);
+                                    } else if !disk_cursor.has_passed(acct)
+                                        && !storage_accounts
                                             .accounts_with_storage_root
-                                            .get(&acct)
-                                            .is_some_and(|(old_root, ivs)| {
-                                                *old_root == Some(new_root) && !ivs.is_empty()
-                                            });
-                                        if !keep_existing_ivs {
-                                            storage_accounts
-                                                .accounts_with_storage_root
-                                                .insert(acct, (Some(new_root), Vec::new()));
-                                        }
+                                            .contains_key(&acct)
+                                        && !storage_accounts
+                                            .incomplete_bulk_accounts
+                                            .contains(&acct)
+                                    {
+                                        // Contract lies ahead of `disk_cursor` and its fresh
+                                        // `storage_root` is already persisted in `SnapFlatStaging`:
+                                        // drop from `healed_accounts` so the disk-backed sliding
+                                        // window streams it directly with zero extra memory!
                                         refreshed_roots = refreshed_roots.saturating_add(1);
+                                    } else {
+                                        let already_pending = storage_accounts
+                                            .accounts_with_storage_root
+                                            .contains_key(&acct);
+                                        if !already_pending
+                                            && storage_accounts.accounts_with_storage_root.len()
+                                                >= crate::sync::storage_ingest::SLIDING_WINDOW_MAX_ACCOUNTS
+                                        {
+                                            // P1-2: Enforce the 500k pending-map ceiling during
+                                            // reconciliation too; keep overflow in `healed_accounts`
+                                            // for bounded post-heal / recovery-flush processing.
+                                            storage_accounts.insert_healed_account(acct);
+                                        } else {
+                                            let keep_existing_ivs = storage_accounts
+                                                .accounts_with_storage_root
+                                                .get(&acct)
+                                                .is_some_and(|(old_root, ivs)| {
+                                                    *old_root == Some(new_root) && !ivs.is_empty()
+                                                });
+                                            if !keep_existing_ivs {
+                                                storage_accounts
+                                                    .accounts_with_storage_root
+                                                    .insert(acct, (Some(new_root), Vec::new()));
+                                            }
+                                            refreshed_roots = refreshed_roots.saturating_add(1);
+                                        }
                                     }
                                 }
                             }
@@ -4138,11 +4163,8 @@ async fn snap1_ethrexdb_direct_sync(
                 )));
             }
 
-            if !state_done {
-                continue;
-            }
-            // P1-3: Prune retired/deleted accounts from recovery bookkeeping right after state
-            // healing (before any early `continue` in bulk partition/retry!).
+            // P1-3 + P2-1: Prune retired/deleted accounts from recovery bookkeeping right after
+            // state healing (EVEN if state healing was interrupted and `!state_done`!).
             prune_recovery_bookkeeping(
                 &storage_accounts,
                 &mut bulk_redownload_attempts,
@@ -4150,6 +4172,9 @@ async fn snap1_ethrexdb_direct_sync(
                 &mut heavy_escalation_count,
                 &mut escalated_on_current_pivot,
             );
+            if !state_done {
+                continue;
+            }
             if storage_accounts.has_healed_overflow()
                 && storage_accounts.healed_accounts.len() < crate::sync::MAX_HEALED_ACCOUNTS_RAM / 2
                 && let Err(err) = storage_accounts.refill_healed_accounts_from_overflow()

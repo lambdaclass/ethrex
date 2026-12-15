@@ -13,7 +13,7 @@ use crate::{
     peer_table::{PeerTable, PeerTableServerProtocol as _},
     rlpx::{
         Message,
-        connection::handshake,
+        connection::{codec::AwaitedResponses, handshake},
         error::PeerConnectionError,
         eth::{
             block_access_lists::{BlockAccessLists, GetBlockAccessLists},
@@ -198,6 +198,7 @@ impl spawned_concurrency::message::Message for L2Message {
 #[derive(Clone, Debug)]
 pub struct PeerConnection {
     handle: ActorRef<PeerConnectionServer>,
+    awaited_responses: Arc<std::sync::Mutex<AwaitedResponses>>,
 }
 
 /// Identifies one RLPx connection. A node can have more than one connection at a time
@@ -225,6 +226,7 @@ impl PeerConnection {
         stream: TcpStream,
         admission_permit: tokio::sync::OwnedSemaphorePermit,
     ) -> PeerConnection {
+        let awaited_responses = Arc::new(std::sync::Mutex::new(AwaitedResponses::default()));
         let state = ConnectionState::Receiver(Receiver {
             context,
             peer_addr,
@@ -232,10 +234,12 @@ impl PeerConnection {
         });
         let connection = PeerConnectionServer {
             state,
+            awaited_responses: Arc::clone(&awaited_responses),
             _admission_permit: Some(admission_permit),
         };
         Self {
             handle: connection.start(),
+            awaited_responses,
         }
     }
 
@@ -248,16 +252,19 @@ impl PeerConnection {
         node: &Node,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> PeerConnection {
+        let awaited_responses = Arc::new(std::sync::Mutex::new(AwaitedResponses::default()));
         let state = ConnectionState::Initiator(Initiator {
             context,
             node: node.clone(),
         });
         let connection = PeerConnectionServer {
             state,
+            awaited_responses: Arc::clone(&awaited_responses),
             _admission_permit: permit,
         };
         Self {
             handle: connection.start(),
+            awaited_responses,
         }
     }
 
@@ -288,12 +295,19 @@ impl PeerConnection {
     ) -> Result<Message, PeerConnectionError> {
         struct CancelGuard {
             handle: ActorRef<PeerConnectionServer>,
+            awaited_responses: Arc<std::sync::Mutex<AwaitedResponses>>,
             id: u64,
             armed: bool,
         }
         impl Drop for CancelGuard {
             fn drop(&mut self) {
                 if self.armed {
+                    // P1-2: Synchronously mark `id` cancelled in the shared codec state BEFORE
+                    // this guard drops (and BEFORE the caller releases its response budget permit)
+                    // so any late/cancelled response is dropped unread before decompression!
+                    if let Ok(mut awaited) = self.awaited_responses.lock() {
+                        awaited.cancel(self.id);
+                    }
                     let _ = self.handle.request_timeout(self.id);
                 }
             }
@@ -310,6 +324,7 @@ impl PeerConnection {
 
         let mut cancel_guard = CancelGuard {
             handle: self.handle.clone(),
+            awaited_responses: Arc::clone(&self.awaited_responses),
             id,
             armed: true,
         };
@@ -342,12 +357,15 @@ impl PeerConnection {
     /// A handle whose actor never completes a handshake. Enough for the peer
     /// table to register and rank the peer, never for sending it anything.
     pub(crate) fn unestablished() -> PeerConnection {
+        let awaited_responses = Arc::new(std::sync::Mutex::new(AwaitedResponses::default()));
         let connection = PeerConnectionServer {
             state: ConnectionState::HandshakeFailed,
+            awaited_responses: Arc::clone(&awaited_responses),
             _admission_permit: None,
         };
         Self {
             handle: connection.start(),
+            awaited_responses,
         }
     }
 
@@ -355,12 +373,15 @@ impl PeerConnection {
     /// TCP handshake) so tests can exercise actor handlers, on-demand flush timers, and
     /// disconnect teardown directly.
     pub(crate) fn start_established_for_test(state: Established) -> PeerConnection {
+        let awaited_responses = Arc::clone(&state.awaited_responses);
         let connection = PeerConnectionServer {
             state: ConnectionState::Established(Box::new(state)),
+            awaited_responses: Arc::clone(&awaited_responses),
             _admission_permit: None,
         };
         Self {
             handle: connection.start(),
+            awaited_responses,
         }
     }
 
@@ -466,6 +487,9 @@ pub struct Established {
     /// Set by the writer task when it exits because a single send exceeded `OUTBOUND_SEND_TIMEOUT`
     /// (a wedged peer), so `send` can surface `OutboundSendTimeout` once the bounded queue closes.
     pub(crate) outbound_writer_timed_out: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Shared with `RLPxCodec` and `PeerConnection` so cancelled/timed-out request IDs are
+    /// dropped unread at the codec boundary before decompression (P1-2).
+    pub(crate) awaited_responses: Arc<std::sync::Mutex<AwaitedResponses>>,
     /// Shared node-wide FIFO limiter and shutdown drainer bounding concurrent snap serving
     /// blocking jobs across all inbound and outbound connections.
     pub(crate) snap_serving_limiter: SnapServingLimiter,
@@ -699,6 +723,7 @@ pub enum ConnectionState {
 #[derive(Debug)]
 pub struct PeerConnectionServer {
     state: ConnectionState,
+    awaited_responses: Arc<std::sync::Mutex<AwaitedResponses>>,
     /// Inbound connections hold a permit for the actor's lifetime. During snap
     /// bootstrap an outbound dial holds a separate permit only through startup.
     _admission_permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -735,7 +760,12 @@ impl PeerConnectionServer {
         // target). On timeout the handshake future is dropped, closing the socket.
         let handshake_result = match tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
-            handshake::perform(state, eth_version.clone(), snap_version.clone()),
+            handshake::perform(
+                state,
+                eth_version.clone(),
+                snap_version.clone(),
+                Arc::clone(&self.awaited_responses),
+            ),
         )
         .await
         {
@@ -945,6 +975,9 @@ impl PeerConnectionServer {
         _ctx: &Context<Self>,
     ) {
         if let ConnectionState::Established(ref mut established_state) = self.state {
+            if let Ok(mut awaited) = established_state.awaited_responses.lock() {
+                awaited.cancel(msg.id);
+            }
             // Discard the request from current requests
             if let Some((msg_type, _)) = established_state.current_requests.remove(&msg.id) {
                 debug!(
@@ -1296,6 +1329,7 @@ where
 
     let mut connection = PeerConnection {
         handle: ctx.actor_ref(),
+        awaited_responses: Arc::clone(&state.awaited_responses),
     };
 
     let negotiated_capabilities: Vec<Capability> = state
@@ -4403,6 +4437,7 @@ mod tx_announcement_tests {
             signer,
             outbound_tx,
             outbound_writer_timed_out: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            awaited_responses: Arc::new(std::sync::Mutex::new(AwaitedResponses::default())),
             snap_serving_limiter: SnapServingLimiter::new(2),
             eth_serving_limiter: BlockingServingLimiter::new(2),
             cells_serving_limiter: BlockingServingLimiter::new(1),

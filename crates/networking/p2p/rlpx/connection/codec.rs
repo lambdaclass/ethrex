@@ -43,17 +43,38 @@ type Aes256Ctr64BE = ctr::Ctr64BE<aes::Aes256>;
 /// or time out long before that many more go out on one connection.
 const MAX_AWAITED_RESPONSES: usize = 1024;
 
+/// Resolution of a routed response ID checked BEFORE decompressing/decoding the payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AwaitedStatus {
+    /// Request is still live and awaited by a caller holding a response budget reservation.
+    Active,
+    /// Request timed out or was cancelled (e.g. hedge winner); drop response unread without
+    /// decompressing, decoding, or disconnecting the peer (P1-2).
+    Cancelled,
+    /// Response ID was never requested by this connection (unsolicited protocol violation).
+    Unknown,
+}
+
 /// Ids of the requests sent on this connection whose responses are matched by id
-/// ([`rlpx::Message::routed_request_id`]) and have not arrived yet. The encoder records an id
-/// when it sends the request and the decoder consumes it when the response arrives.
-#[derive(Default)]
-struct AwaitedResponses {
+/// ([`rlpx::Message::routed_request_id`]) and have not arrived yet. Shared with `PeerConnection`
+/// and `Established` so cancellation/timeout removes an id synchronously BEFORE the worker drops
+/// its response memory reservation, preventing late/cancelled responses from decompressing or
+/// decoding outside the budget (P1-2).
+#[derive(Debug, Default)]
+pub(crate) struct AwaitedResponses {
     ids: FxHashSet<u64>,
     order: VecDeque<u64>,
+    cancelled_ids: FxHashSet<u64>,
+    cancelled_order: VecDeque<u64>,
 }
 
 impl AwaitedResponses {
-    fn insert(&mut self, id: u64) {
+    pub(crate) fn insert(&mut self, id: u64) {
+        // If the caller already cancelled/timed out before the outbound writer encoded this
+        // request, keep it in `cancelled_ids` so the late reply is still dropped unread.
+        if self.cancelled_ids.contains(&id) {
+            return;
+        }
         if self.ids.insert(id) {
             self.order.push_back(id);
             if self.order.len() > MAX_AWAITED_RESPONSES
@@ -64,9 +85,29 @@ impl AwaitedResponses {
         }
     }
 
-    /// Consumes `id`, returning whether a response with it was awaited.
-    fn take(&mut self, id: u64) -> bool {
-        self.ids.remove(&id)
+    /// Synchronously mark `id` as cancelled/timed out so any late response is dropped at the
+    /// codec boundary BEFORE decompression or RLP decoding.
+    pub(crate) fn cancel(&mut self, id: u64) {
+        self.ids.remove(&id);
+        if self.cancelled_ids.insert(id) {
+            self.cancelled_order.push_back(id);
+            if self.cancelled_order.len() > MAX_AWAITED_RESPONSES
+                && let Some(oldest) = self.cancelled_order.pop_front()
+            {
+                self.cancelled_ids.remove(&oldest);
+            }
+        }
+    }
+
+    /// Consumes `id`, reporting whether it is active, cancelled, or unknown.
+    fn take(&mut self, id: u64) -> AwaitedStatus {
+        if self.ids.remove(&id) {
+            AwaitedStatus::Active
+        } else if self.cancelled_ids.remove(&id) {
+            AwaitedStatus::Cancelled
+        } else {
+            AwaitedStatus::Unknown
+        }
     }
 }
 
@@ -78,7 +119,7 @@ pub struct RLPxCodec {
     pub(crate) egress_aes: Aes256Ctr64BE,
     pub(crate) eth_version: Arc<RwLock<EthCapVersion>>,
     pub(crate) snap_version: Arc<RwLock<Option<SnapCapVersion>>>,
-    awaited_responses: AwaitedResponses,
+    awaited_responses: Arc<std::sync::Mutex<AwaitedResponses>>,
 }
 
 impl RLPxCodec {
@@ -125,8 +166,16 @@ impl RLPxCodec {
             egress_aes,
             eth_version,
             snap_version,
-            awaited_responses: AwaitedResponses::default(),
+            awaited_responses: Arc::new(std::sync::Mutex::new(AwaitedResponses::default())),
         })
+    }
+
+    pub(crate) fn with_awaited_responses(
+        mut self,
+        awaited_responses: Arc<std::sync::Mutex<AwaitedResponses>>,
+    ) -> Self {
+        self.awaited_responses = awaited_responses;
+        self
     }
 }
 
@@ -158,155 +207,170 @@ impl Decoder for RLPxCodec {
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
         let mac_aes_cipher = Aes256Enc::new_from_slice(&self.mac_key.0)?;
 
-        // Receive the message's frame header
-        if src.len() < 32 {
-            // Not enough data to read the frame header.
-            return Ok(None);
+        loop {
+            // Receive the message's frame header
+            if src.len() < 32 {
+                // Not enough data to read the frame header.
+                return Ok(None);
+            }
+            let mut frame_header = [0; 32];
+            frame_header.copy_from_slice(&src[..32]);
+
+            // Both are padded to the block's size (16 bytes)
+            let (header_ciphertext, header_mac) =
+                frame_header.split_at_mut_checked(16).ok_or_else(|| {
+                    PeerConnectionError::CryptographyError("Invalid frame header length".to_owned())
+                })?;
+
+            // Validate MAC header
+            // header-mac-seed = aes(mac-secret, keccak256.digest(egress-mac)[:16]) ^ header-ciphertext
+            let header_mac_seed = {
+                let mac_digest: [u8; 16] = truncate_array(self.ingress_mac.clone().finalize());
+                let mut seed = mac_digest.into();
+                mac_aes_cipher.encrypt_block(&mut seed);
+                (H128(seed.into())
+                    ^ H128(header_ciphertext.try_into().map_err(|_| {
+                        PeerConnectionError::CryptographyError(
+                            "Invalid header ciphertext length".to_owned(),
+                        )
+                    })?))
+                .0
+            };
+
+            // ingress-mac = keccak256.update(ingress-mac, header-mac-seed)
+            // Use temporary value as it can be discarded if the buffer does not contain yet the full message
+            let mut temp_ingress_mac = self.ingress_mac.clone();
+            temp_ingress_mac.update(header_mac_seed);
+
+            // header-mac = keccak256.digest(egress-mac)[:16]
+            let expected_header_mac = H128(truncate_array(temp_ingress_mac.clone().finalize()));
+
+            if header_mac != expected_header_mac.0 {
+                return Err(PeerConnectionError::InvalidMessageFrame(
+                    "Mismatched header mac".to_string(),
+                ));
+            }
+
+            let header_text = header_ciphertext;
+            // Use temporary value as it can be discarded if the buffer does not contain yet the full message
+            let mut temp_ingress_aes = self.ingress_aes.clone();
+            temp_ingress_aes.try_apply_keystream(header_text)?;
+
+            if header_text.len() < 3 {
+                return Err(PeerConnectionError::CryptographyError(
+                    "Invalid header text length".to_owned(),
+                ));
+            }
+
+            let frame_size =
+                u32::from_be_bytes([0, header_text[0], header_text[1], header_text[2]]);
+
+            let padded_size = frame_size.next_multiple_of(16);
+
+            // Check that the size is not too large to avoid a denial of
+            // service attack where the server runs out of memory.
+            if padded_size > MAX_MESSAGE_SIZE {
+                return Err(PeerConnectionError::InvalidMessageLength);
+            }
+
+            let total_message_size = (32 + padded_size + 16) as usize;
+
+            if src.len() < total_message_size {
+                // The full frame has not yet arrived. Reserve at most one bounded chunk so a
+                // 32-byte header declaring a 16 MiB frame cannot force an eager 16 MiB
+                // allocation before payload bytes actually arrive over the socket.
+                src.reserve((total_message_size - src.len()).min(MAX_DECODE_RESERVE_STEP));
+
+                // We inform the Framed that we need more bytes to form the next
+                // frame.
+                return Ok(None);
+            }
+
+            // Use advance to modify src such that it no longer contains
+            // this frame.
+            let mut frame_data = src
+                .get(32..total_message_size)
+                .ok_or_else(|| {
+                    PeerConnectionError::CryptographyError("Invalid frame data length".to_owned())
+                })?
+                .to_vec();
+            src.advance(total_message_size);
+            if src.is_empty() && src.capacity() > MAX_IDLE_BUFFER_CAPACITY {
+                *src = BytesMut::new();
+            }
+
+            // The buffer contains the full message and will be consumed; update the ingress_mac and aes values
+            self.ingress_mac = temp_ingress_mac.clone();
+            self.ingress_aes = temp_ingress_aes;
+
+            let (frame_ciphertext, frame_mac) = frame_data
+                .split_at_mut_checked(padded_size as usize)
+                .ok_or_else(|| {
+                    PeerConnectionError::CryptographyError("Invalid frame data length".to_owned())
+                })?;
+
+            // check MAC
+            self.ingress_mac.update(&frame_ciphertext);
+            let frame_mac_seed = {
+                let mac_digest: [u8; 16] = truncate_array(self.ingress_mac.clone().finalize());
+                let mut seed = mac_digest.into();
+                mac_aes_cipher.encrypt_block(&mut seed);
+                (H128(seed.into()) ^ H128(mac_digest)).0
+            };
+            self.ingress_mac.update(frame_mac_seed);
+            let expected_frame_mac: [u8; 16] = truncate_array(self.ingress_mac.clone().finalize());
+
+            if frame_mac != expected_frame_mac {
+                return Err(PeerConnectionError::InvalidMessageFrame(
+                    "Mismatched frame mac".to_string(),
+                ));
+            }
+
+            // decrypt frame
+            self.ingress_aes.try_apply_keystream(frame_ciphertext)?;
+
+            let (frame_data, _padding) = frame_ciphertext
+                .split_at_checked(frame_size as usize)
+                .ok_or_else(|| {
+                    PeerConnectionError::CryptographyError("Invalid frame size".to_owned())
+                })?;
+
+            let (msg_id, msg_data): (u8, _) = RLPDecode::decode_unfinished(frame_data)?;
+            let eth_ver = *self
+                .eth_version
+                .read()
+                .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?;
+            let snap_ver = *self
+                .snap_version
+                .read()
+                .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?;
+            // The connection matches a response to its request only after decoding it, and
+            // decoding can take tens of times the message's size in memory (a one-byte storage
+            // key becomes a 32-byte `U256`). Unrequested responses fail the connection, while
+            // responses to already-cancelled/timed-out requests are dropped unread BEFORE
+            // decompression/decoding so they never escape caller response budgets (P1-2).
+            if let Some(id) =
+                rlpx::Message::routed_response_id(msg_id, msg_data, eth_ver, snap_ver)?
+            {
+                let status = self
+                    .awaited_responses
+                    .lock()
+                    .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?
+                    .take(id);
+                match status {
+                    AwaitedStatus::Active => {}
+                    AwaitedStatus::Cancelled => continue,
+                    AwaitedStatus::Unknown => {
+                        return Err(PeerConnectionError::ExpectedRequestId(format!(
+                            "unrequested response with message id {msg_id} and request id {id}"
+                        )));
+                    }
+                }
+            }
+            return Ok(Some(rlpx::Message::decode(
+                msg_id, msg_data, eth_ver, snap_ver,
+            )?));
         }
-        let mut frame_header = [0; 32];
-        frame_header.copy_from_slice(&src[..32]);
-
-        // Both are padded to the block's size (16 bytes)
-        let (header_ciphertext, header_mac) =
-            frame_header.split_at_mut_checked(16).ok_or_else(|| {
-                PeerConnectionError::CryptographyError("Invalid frame header length".to_owned())
-            })?;
-
-        // Validate MAC header
-        // header-mac-seed = aes(mac-secret, keccak256.digest(egress-mac)[:16]) ^ header-ciphertext
-        let header_mac_seed = {
-            let mac_digest: [u8; 16] = truncate_array(self.ingress_mac.clone().finalize());
-            let mut seed = mac_digest.into();
-            mac_aes_cipher.encrypt_block(&mut seed);
-            (H128(seed.into())
-                ^ H128(header_ciphertext.try_into().map_err(|_| {
-                    PeerConnectionError::CryptographyError(
-                        "Invalid header ciphertext length".to_owned(),
-                    )
-                })?))
-            .0
-        };
-
-        // ingress-mac = keccak256.update(ingress-mac, header-mac-seed)
-        // Use temporary value as it can be discarded if the buffer does not contain yet the full message
-        let mut temp_ingress_mac = self.ingress_mac.clone();
-        temp_ingress_mac.update(header_mac_seed);
-
-        // header-mac = keccak256.digest(egress-mac)[:16]
-        let expected_header_mac = H128(truncate_array(temp_ingress_mac.clone().finalize()));
-
-        if header_mac != expected_header_mac.0 {
-            return Err(PeerConnectionError::InvalidMessageFrame(
-                "Mismatched header mac".to_string(),
-            ));
-        }
-
-        let header_text = header_ciphertext;
-        // Use temporary value as it can be discarded if the buffer does not contain yet the full message
-        let mut temp_ingress_aes = self.ingress_aes.clone();
-        temp_ingress_aes.try_apply_keystream(header_text)?;
-
-        if header_text.len() < 3 {
-            return Err(PeerConnectionError::CryptographyError(
-                "Invalid header text length".to_owned(),
-            ));
-        }
-
-        let frame_size = u32::from_be_bytes([0, header_text[0], header_text[1], header_text[2]]);
-
-        let padded_size = frame_size.next_multiple_of(16);
-
-        // Check that the size is not too large to avoid a denial of
-        // service attack where the server runs out of memory.
-        if padded_size > MAX_MESSAGE_SIZE {
-            return Err(PeerConnectionError::InvalidMessageLength);
-        }
-
-        let total_message_size = (32 + padded_size + 16) as usize;
-
-        if src.len() < total_message_size {
-            // The full frame has not yet arrived. Reserve at most one bounded chunk so a
-            // 32-byte header declaring a 16 MiB frame cannot force an eager 16 MiB
-            // allocation before payload bytes actually arrive over the socket.
-            src.reserve((total_message_size - src.len()).min(MAX_DECODE_RESERVE_STEP));
-
-            // We inform the Framed that we need more bytes to form the next
-            // frame.
-            return Ok(None);
-        }
-
-        // Use advance to modify src such that it no longer contains
-        // this frame.
-        let mut frame_data = src
-            .get(32..total_message_size)
-            .ok_or_else(|| {
-                PeerConnectionError::CryptographyError("Invalid frame data length".to_owned())
-            })?
-            .to_vec();
-        src.advance(total_message_size);
-        if src.is_empty() && src.capacity() > MAX_IDLE_BUFFER_CAPACITY {
-            *src = BytesMut::new();
-        }
-
-        // The buffer contains the full message and will be consumed; update the ingress_mac and aes values
-        self.ingress_mac = temp_ingress_mac.clone();
-        self.ingress_aes = temp_ingress_aes;
-
-        let (frame_ciphertext, frame_mac) = frame_data
-            .split_at_mut_checked(padded_size as usize)
-            .ok_or_else(|| {
-            PeerConnectionError::CryptographyError("Invalid frame data length".to_owned())
-        })?;
-
-        // check MAC
-        self.ingress_mac.update(&frame_ciphertext);
-        let frame_mac_seed = {
-            let mac_digest: [u8; 16] = truncate_array(self.ingress_mac.clone().finalize());
-            let mut seed = mac_digest.into();
-            mac_aes_cipher.encrypt_block(&mut seed);
-            (H128(seed.into()) ^ H128(mac_digest)).0
-        };
-        self.ingress_mac.update(frame_mac_seed);
-        let expected_frame_mac: [u8; 16] = truncate_array(self.ingress_mac.clone().finalize());
-
-        if frame_mac != expected_frame_mac {
-            return Err(PeerConnectionError::InvalidMessageFrame(
-                "Mismatched frame mac".to_string(),
-            ));
-        }
-
-        // decrypt frame
-        self.ingress_aes.try_apply_keystream(frame_ciphertext)?;
-
-        let (frame_data, _padding) = frame_ciphertext
-            .split_at_checked(frame_size as usize)
-            .ok_or_else(|| {
-                PeerConnectionError::CryptographyError("Invalid frame size".to_owned())
-            })?;
-
-        let (msg_id, msg_data): (u8, _) = RLPDecode::decode_unfinished(frame_data)?;
-        let eth_ver = *self
-            .eth_version
-            .read()
-            .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?;
-        let snap_ver = *self
-            .snap_version
-            .read()
-            .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?;
-        // The connection matches a response to its request only after decoding it, and
-        // decoding can take tens of times the message's size in memory (a one-byte storage
-        // key becomes a 32-byte `U256`). A response to nothing this connection asked for is
-        // dropped after reading its id.
-        if let Some(id) = rlpx::Message::routed_response_id(msg_id, msg_data, eth_ver, snap_ver)?
-            && !self.awaited_responses.take(id)
-        {
-            return Err(PeerConnectionError::ExpectedRequestId(format!(
-                "unrequested response with message id {msg_id} and request id {id}"
-            )));
-        }
-        Ok(Some(rlpx::Message::decode(
-            msg_id, msg_data, eth_ver, snap_ver,
-        )?))
     }
 
     fn framed<S: AsyncRead + AsyncWrite + Sized>(self, io: S) -> Framed<S, Self>
@@ -323,7 +387,10 @@ impl Encoder<rlpx::Message> for RLPxCodec {
     #[allow(clippy::as_conversions)]
     fn encode(&mut self, message: rlpx::Message, buffer: &mut BytesMut) -> Result<(), Self::Error> {
         if let Some(id) = message.routed_request_id() {
-            self.awaited_responses.insert(id);
+            self.awaited_responses
+                .lock()
+                .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?
+                .insert(id);
         }
         let mut frame_data = vec![];
         message.encode(
@@ -361,7 +428,9 @@ impl RLPxCodec {
     /// instead of dropping it unread.
     #[cfg(feature = "fuzzing")]
     pub(crate) fn expect_response(&mut self, id: u64) {
-        self.awaited_responses.insert(id);
+        if let Ok(mut awaited) = self.awaited_responses.lock() {
+            awaited.insert(id);
+        }
     }
 
     /// Encrypts and MACs one frame, `header` (16 plaintext bytes, frame-size first) followed by
@@ -624,9 +693,12 @@ mod tests {
         for id in 0..=MAX_AWAITED_RESPONSES as u64 {
             awaited.insert(id);
         }
-        assert!(!awaited.take(0));
-        assert!(awaited.take(MAX_AWAITED_RESPONSES as u64));
-        assert!(awaited.take(1));
+        assert_eq!(awaited.take(0), AwaitedStatus::Unknown);
+        assert_eq!(
+            awaited.take(MAX_AWAITED_RESPONSES as u64),
+            AwaitedStatus::Active
+        );
+        assert_eq!(awaited.take(1), AwaitedStatus::Active);
     }
 
     #[test]
@@ -710,5 +782,97 @@ mod tests {
             "idle buffer capacity must be reclaimed after large frame (capacity was {})",
             src.capacity()
         );
+    }
+
+    #[test]
+    fn cancelled_request_drops_late_response_unread_and_keeps_connection_alive() {
+        let (mut peer, mut local) = codec_pair();
+        *peer.snap_version.write().expect("lock snap") = Some(SnapCapVersion::V1);
+        *local.snap_version.write().expect("lock snap") = Some(SnapCapVersion::V1);
+
+        // 1. Local sends request id=100, then cancels it BEFORE peer's reply arrives.
+        let mut req_wire = BytesMut::new();
+        local
+            .encode(
+                Message::GetStorageRanges(crate::rlpx::snap::GetStorageRanges {
+                    id: 100,
+                    root_hash: H256::zero(),
+                    account_hashes: vec![H256::repeat_byte(1)],
+                    starting_hash: H256::zero(),
+                    limit_hash: H256::repeat_byte(0xff),
+                    response_bytes: 512 * 1024,
+                }),
+                &mut req_wire,
+            )
+            .expect("encode req 100");
+        local
+            .awaited_responses
+            .lock()
+            .expect("lock awaited")
+            .cancel(100);
+
+        // 2. Local also sends active request id=200.
+        local
+            .encode(
+                Message::GetStorageRanges(crate::rlpx::snap::GetStorageRanges {
+                    id: 200,
+                    root_hash: H256::zero(),
+                    account_hashes: vec![H256::repeat_byte(2)],
+                    starting_hash: H256::zero(),
+                    limit_hash: H256::repeat_byte(0xff),
+                    response_bytes: 512 * 1024,
+                }),
+                &mut req_wire,
+            )
+            .expect("encode req 200");
+
+        // 3. Peer replies to BOTH 100 (cancelled) and 200 (active) back-to-back in the buffer.
+        let mut resp_wire = BytesMut::new();
+        peer.encode(
+            Message::StorageRanges(crate::rlpx::snap::StorageRanges {
+                id: 100,
+                slots: Vec::new(),
+                proof: Vec::new(),
+            }),
+            &mut resp_wire,
+        )
+        .expect("encode resp 100");
+        peer.encode(
+            Message::StorageRanges(crate::rlpx::snap::StorageRanges {
+                id: 200,
+                slots: Vec::new(),
+                proof: Vec::new(),
+            }),
+            &mut resp_wire,
+        )
+        .expect("encode resp 200");
+
+        // Local's decoder MUST drop cancelled id=100 unread (no error, no disconnect) and return
+        // active id=200 directly!
+        let decoded = local
+            .decode(&mut resp_wire)
+            .expect("cancelled frame must not disconnect")
+            .expect("active response 200 must decode");
+        match decoded {
+            Message::StorageRanges(sr) => assert_eq!(sr.id, 200),
+            other => panic!("expected StorageRanges(200), got {other:?}"),
+        }
+        assert!(resp_wire.is_empty());
+
+        // 4. An unsolicited unknown response id=999 still fails with ExpectedRequestId.
+        let mut bad_wire = BytesMut::new();
+        peer.encode(
+            Message::StorageRanges(crate::rlpx::snap::StorageRanges {
+                id: 999,
+                slots: Vec::new(),
+                proof: Vec::new(),
+            }),
+            &mut bad_wire,
+        )
+        .expect("encode bad resp 999");
+        assert!(matches!(
+            local.decode(&mut bad_wire),
+            Err(PeerConnectionError::ExpectedRequestId(_))
+        ));
     }
 }

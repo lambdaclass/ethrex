@@ -848,6 +848,25 @@ impl HealedAccountsOverflow {
         self.count = 0;
     }
 
+    fn clear(&mut self) -> std::io::Result<()> {
+        self.writer = None;
+        if let Some(path) = &self.path {
+            let tmp_path = path.with_extension("bin.tmp");
+            for stale in [path, &tmp_path] {
+                if let Err(err) = std::fs::remove_file(stale)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    self.io_error =
+                        Some(format!("clear healed overflow {}: {err}", stale.display()));
+                    return Err(err);
+                }
+            }
+        }
+        self.count = 0;
+        self.io_error = None;
+        Ok(())
+    }
+
     fn push(&mut self, account_hash: H256, flags: u8) -> bool {
         let Some(path) = self.path.clone() else {
             return false;
@@ -977,14 +996,28 @@ impl HealedAccountsOverflow {
             let ram_has_deferred = account_flags
                 .get(&acct)
                 .is_some_and(|&f| (f & FLAG_POST_HEAL_DEFERRED) != 0);
-            if let Some(existing) = staged.get_mut(&acct) {
+            if let Some(&prev_flags) = staged.get(&acct) {
                 let adds_deferred = is_deferred_rec
                     && !ram_has_deferred
-                    && (*existing & FLAG_POST_HEAL_DEFERRED) == 0;
+                    && (prev_flags & FLAG_POST_HEAL_DEFERRED) == 0;
                 if adds_deferred
                     && post_heal_deferred_count.saturating_add(staged_deferred_count)
                         >= deferred_cap
                 {
+                    // P2-2: Preserve atomic per-account flag aggregation across the deferred-cap
+                    // boundary! Unstage the earlier partial record and emit ONE merged 33-byte
+                    // record to `tmp_writer` so complete provenance stays together on disk.
+                    staged.remove(&acct);
+                    if !healed_accounts.contains(&acct) {
+                        new_staged_count = new_staged_count.saturating_sub(1);
+                    }
+                    let merged_flags = merge_account_flags(prev_flags, flags);
+                    let mut merged_rec = [0u8; HEALED_OVERFLOW_RECORD_BYTES];
+                    let (hash_dst, flag_dst) = merged_rec.split_at_mut(32);
+                    hash_dst.copy_from_slice(acct.as_bytes());
+                    if let Some(slot) = flag_dst.first_mut() {
+                        *slot = merged_flags;
+                    }
                     let w = if let Some(existing_w) = tmp_writer.as_mut() {
                         existing_w
                     } else {
@@ -993,7 +1026,7 @@ impl HealedAccountsOverflow {
                         })?;
                         tmp_writer.insert(std::io::BufWriter::with_capacity(64 * 1024, f))
                     };
-                    if let Err(err) = w.write_all(&rec) {
+                    if let Err(err) = w.write_all(&merged_rec) {
                         drop(tmp_writer);
                         let _ = std::fs::remove_file(&tmp_path);
                         self.io_error = Some(format!("write healed overflow tmp: {err}"));
@@ -1005,7 +1038,9 @@ impl HealedAccountsOverflow {
                 if adds_deferred {
                     staged_deferred_count = staged_deferred_count.saturating_add(1);
                 }
-                *existing = merge_account_flags(*existing, flags);
+                if let Some(existing) = staged.get_mut(&acct) {
+                    *existing = merge_account_flags(*existing, flags);
+                }
                 continue;
             }
             let adds_deferred = is_deferred_rec && !ram_has_deferred;
@@ -1368,6 +1403,17 @@ impl AccountStorageRoots {
         self.post_heal_deferred_count = 0;
         self.persisted_storage_count = 0;
         self.persisted_storage_overflowed = false;
+    }
+
+    /// Reset ALL tracking collections, auxiliary flags, deferred counters, and overflow spill
+    /// files when state healing clears the entire account state to `EMPTY_TRIE_HASH` (P2-3).
+    pub fn clear_all_for_empty_state(&mut self) -> std::io::Result<()> {
+        self.accounts_with_storage_root.clear();
+        self.healed_accounts.clear();
+        self.incomplete_bulk_accounts.clear();
+        self.verified_storage_roots.clear();
+        self.clear_auxiliary_flags();
+        self.healed_overflow.clear()
     }
 
     /// Returns `true` if `account_hash` already has verified storage matching `storage_root`.
