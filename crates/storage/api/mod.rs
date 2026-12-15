@@ -162,6 +162,15 @@ pub trait InlineMerkleV2Session: Send {
     /// dirty `D=4`/`D=3` page prefetching, and speculative per-contract `storage_root` hashing.
     fn push_updates(&mut self, updates: &[ethrex_common::types::AccountUpdate]);
 
+    /// Zero-copy streaming ingestion of a [`ethrex_common::types::CompactAccountUpdateBatch`],
+    /// avoiding intermediate `Vec<AccountUpdate>` + per-account `SeededHashMap` allocations.
+    fn push_compact_batch(&mut self, batch: &ethrex_common::types::CompactAccountUpdateBatch) {
+        if !batch.is_empty() {
+            let updates = batch.to_account_updates();
+            self.push_updates(&updates);
+        }
+    }
+
     /// Finalize the block post-exec and publish atomically, returning
     /// `(new_state_root, updated_storage_roots, dirty_state_buckets)`.
     fn finish(self: Box<Self>) -> Result<V2CommitOutput, StoreError>;

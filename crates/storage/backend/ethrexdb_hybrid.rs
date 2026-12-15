@@ -5438,6 +5438,71 @@ impl InlineMerkleV2Session for EthrexDbV2Session<'_> {
         }
     }
 
+    fn push_compact_batch(&mut self, batch: &ethrex_common::types::CompactAccountUpdateBatch) {
+        if batch.is_empty() {
+            return;
+        }
+
+        for upd in &batch.accounts {
+            let acct_hash = hash_address(&upd.address.0);
+            let delta = self.per_acct.entry(acct_hash).or_insert_with(|| {
+                self.order.push(acct_hash);
+                V2SessionDelta::default()
+            });
+            if !delta.in_wave {
+                delta.in_wave = true;
+                self.wave_dirty.push(acct_hash);
+            }
+
+            if upd.removed {
+                delta.removed = true;
+                delta.was_removed_earlier = true;
+                delta.wiped = true;
+                delta.info = None;
+                delta.resolved_parent_info = None;
+                delta.slots.clear();
+                delta.pending_wiped = false;
+                delta.pending_slots.clear();
+                continue;
+            }
+
+            if delta.removed {
+                delta.removed = false;
+            }
+
+            if upd.removed_storage {
+                delta.wiped = true;
+                delta.slots.clear();
+                delta.pending_wiped = true;
+                delta.pending_slots.clear();
+            }
+
+            if let Some(ref info) = upd.info {
+                delta.info = Some(convert_info_to_db(info));
+            } else if delta.was_removed_earlier && delta.info.is_none() {
+                // Match `collapse_account_updates_to_flat` and `store.rs`: any non-removed update
+                // following an earlier removal in the same block starts from default AccountState.
+                delta.info = Some(AccountState::default());
+            }
+
+            for (raw_slot, val) in batch.storage_slice(upd) {
+                let slot_hash = hash_slot(&raw_slot.0);
+                let opt = if val.is_zero() {
+                    None
+                } else {
+                    Some(convert_u256_to_db(*val))
+                };
+                delta.slots.insert(slot_hash, opt);
+                delta.pending_slots.push((slot_hash, opt));
+            }
+        }
+
+        self.tx_in_wave += 1;
+        if self.tx_in_wave >= self.wave_txs {
+            self.flush_wave();
+        }
+    }
+
     fn finish(mut self: Box<Self>) -> Result<V2CommitOutput, StoreError> {
         self.fence_guard.verify_current()?;
         let mut accounts: Vec<(AccountHash, Option<AccountState>)> =
@@ -6212,5 +6277,146 @@ mod tests {
         }
         assert_eq!(compute_bulk_io_workers(16), 16);
         assert_eq!(compute_bulk_io_workers(32), 16);
+    }
+
+    #[test]
+    fn push_compact_batch_matches_push_updates_across_clears_and_recreates() {
+        use ethrex_common::types::{
+            AccountInfo, AccountUpdate, CompactAccountUpdate, CompactAccountUpdateBatch,
+        };
+        use ethrex_common::{Address, H256, U256};
+
+        let dir_a = tempfile::TempDir::new().unwrap();
+        let dir_b = tempfile::TempDir::new().unwrap();
+        let backend_a = EthrexDbHybridBackend::open(dir_a.path(), 16 * 1024 * 1024).unwrap();
+        let backend_b = EthrexDbHybridBackend::open(dir_b.path(), 16 * 1024 * 1024).unwrap();
+
+        let acct_normal = Address::from_low_u64_be(0x10);
+        let acct_clear = Address::from_low_u64_be(0x20);
+        let acct_remove = Address::from_low_u64_be(0x30);
+        let acct_recreate = Address::from_low_u64_be(0x40);
+        let slot1 = H256::from_low_u64_be(1);
+        let slot2 = H256::from_low_u64_be(2);
+
+        // Seed block 1 identically on both backends.
+        let mut seed_updates = Vec::new();
+        for (addr, bal) in [
+            (acct_normal, 100u64),
+            (acct_clear, 200u64),
+            (acct_remove, 300u64),
+            (acct_recreate, 400u64),
+        ] {
+            let mut added_storage = ethrex_common::seeded_hash::SeededHashMap::default();
+            added_storage.insert(slot1, U256::from(bal));
+            added_storage.insert(slot2, U256::from(bal + 1));
+            seed_updates.push(AccountUpdate {
+                address: addr,
+                removed: false,
+                info: Some(AccountInfo {
+                    nonce: 1,
+                    balance: U256::from(bal),
+                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                }),
+                code: None,
+                added_storage,
+                removed_storage: false,
+            });
+        }
+        let p_root_a = backend_a.inline_merkle_v2_head_root().unwrap();
+        let p_root_b = backend_b.inline_merkle_v2_head_root().unwrap();
+        let b1_hash = H256::from_low_u64_be(101);
+        let (r1_a, _, _) = backend_a
+            .commit_flat_v2_block(0, H256::zero(), p_root_a, 1, b1_hash, None, &seed_updates)
+            .unwrap();
+        let (r1_b, _, _) = backend_b
+            .commit_flat_v2_block(0, H256::zero(), p_root_b, 1, b1_hash, None, &seed_updates)
+            .unwrap();
+        assert_eq!(r1_a, r1_b);
+
+        // Build multi-batch updates covering normal writes, zeroing, storage clear + rewrite,
+        // removal, destroy-then-recreate with info=None, and an empty batch.
+        let batch0 = CompactAccountUpdateBatch::default();
+        let batch1 = CompactAccountUpdateBatch {
+            accounts: vec![
+                CompactAccountUpdate {
+                    address: acct_normal,
+                    removed: false,
+                    removed_storage: false,
+                    info: Some(AccountInfo {
+                        nonce: 2,
+                        balance: U256::from(999u64),
+                        code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                    }),
+                    code: None,
+                    storage_start: 0,
+                    storage_len: 2,
+                },
+                CompactAccountUpdate {
+                    address: acct_clear,
+                    removed: false,
+                    removed_storage: true,
+                    info: None,
+                    code: None,
+                    storage_start: 2,
+                    storage_len: 1,
+                },
+                CompactAccountUpdate {
+                    address: acct_remove,
+                    removed: true,
+                    removed_storage: false,
+                    info: None,
+                    code: None,
+                    storage_start: 3,
+                    storage_len: 0,
+                },
+                CompactAccountUpdate {
+                    address: acct_recreate,
+                    removed: true,
+                    removed_storage: false,
+                    info: None,
+                    code: None,
+                    storage_start: 3,
+                    storage_len: 0,
+                },
+            ],
+            storage_slots: vec![
+                (slot1, U256::zero()),
+                (slot2, U256::from(777u64)),
+                (slot2, U256::from(555u64)),
+            ],
+        };
+        let batch2 = CompactAccountUpdateBatch {
+            accounts: vec![CompactAccountUpdate {
+                address: acct_recreate,
+                removed: false,
+                removed_storage: false,
+                info: None,
+                code: None,
+                storage_start: 0,
+                storage_len: 1,
+            }],
+            storage_slots: vec![(slot1, U256::from(888u64))],
+        };
+
+        let b2_hash = H256::from_low_u64_be(102);
+        let mut sess_a = backend_a
+            .begin_inline_merkle_v2_session(1, b1_hash, r1_a, 2, b2_hash, None)
+            .unwrap();
+        let mut sess_b = backend_b
+            .begin_inline_merkle_v2_session(1, b1_hash, r1_b, 2, b2_hash, None)
+            .unwrap();
+
+        for batch in [&batch0, &batch1, &batch2] {
+            let legacy = batch.to_account_updates();
+            sess_a.push_updates(&legacy);
+            sess_b.push_compact_batch(batch);
+        }
+
+        let (root_a, mut sroots_a, _) = sess_a.finish().unwrap();
+        let (root_b, mut sroots_b, _) = sess_b.finish().unwrap();
+        sroots_a.sort_by_key(|(h, _)| *h);
+        sroots_b.sort_by_key(|(h, _)| *h);
+        assert_eq!(root_a, root_b);
+        assert_eq!(sroots_a, sroots_b);
     }
 }

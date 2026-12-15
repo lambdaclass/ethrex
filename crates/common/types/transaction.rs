@@ -1740,35 +1740,41 @@ impl Transaction {
         }
         #[cfg(not(target_os = "zkvm"))]
         {
-            if !crypto.uses_global_recovery_cache() {
-                return sender_cache
-                    .get_or_try_init(|| self.compute_sender(crypto))
-                    .copied();
+            if let Some(&addr) = sender_cache.get() {
+                return Ok(addr);
             }
-            sender_cache
-                .get_or_try_init(|| {
-                    // Reuse the crate-sealed verified decoded digest when all canonical fields
-                    // still match its snapshot (O(1) on payload misses), falling back to fresh
-                    // canonical encoding + hashing if unseeded or mutated — never trusting
-                    // caller-writable `inner_hash` or `cached_canonical` cells.
-                    let tx_hash = self.verified_hash(crypto);
-                    let shard = signer_cache_shard(&tx_hash);
-                    // Fast path: check process-level sharded signer cache
-                    let mut cache = shard.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(addr) = cache.get(&tx_hash) {
-                        return Ok(addr);
-                    }
-                    drop(cache);
-                    // Slow path: actual secp256k1 recovery
-                    let sender = self.compute_sender(crypto)?;
-                    // Store in global cache probationary tier for future lookups
-                    shard
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert_probationary(tx_hash, sender);
-                    Ok(sender)
-                })
-                .copied()
+            // Compute outside `OnceCell::get_or_try_init` so a preempted background warmer or
+            // early-recovery worker can never block Core 0 on a futex across secp256k1 recovery.
+            if !crypto.uses_global_recovery_cache() {
+                let sender = self.compute_sender(crypto)?;
+                let _ = sender_cache.set(sender);
+                return Ok(sender);
+            }
+            // Reuse the crate-sealed verified decoded digest when all canonical fields
+            // still match its snapshot (O(1) on payload misses), falling back to fresh
+            // canonical encoding + hashing if unseeded or mutated — never trusting
+            // caller-writable `inner_hash` or `cached_canonical` cells.
+            let tx_hash = self.verified_hash(crypto);
+            let shard = signer_cache_shard(&tx_hash);
+            // Fast path: check process-level sharded signer cache
+            let cached = shard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&tx_hash);
+            let sender = if let Some(addr) = cached {
+                addr
+            } else {
+                // Slow path: actual secp256k1 recovery
+                let sender = self.compute_sender(crypto)?;
+                // Store in global cache probationary tier for future lookups
+                shard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert_probationary(tx_hash, sender);
+                sender
+            };
+            let _ = sender_cache.set(sender);
+            Ok(sender)
         }
     }
 
@@ -2538,7 +2544,19 @@ impl Transaction {
             Transaction::FrameTransaction(tx) => &tx.inner_hash,
         };
 
-        *inner_hash.get_or_init(|| self.compute_hash(crypto))
+        #[cfg(target_os = "zkvm")]
+        {
+            *inner_hash.get_or_init(|| self.compute_hash(crypto))
+        }
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            if let Some(&hash) = inner_hash.get() {
+                return hash;
+            }
+            let hash = self.compute_hash(crypto);
+            let _ = inner_hash.set(hash);
+            hash
+        }
     }
 
     /// Decodes a canonical transaction from `raw` and, when `crypto` opts into transaction
@@ -7268,5 +7286,57 @@ mod tests {
                 "batch refresh must restore every verified record into its shard's protected tier"
             );
         }
+    }
+
+    #[cfg(all(not(target_os = "zkvm"), feature = "secp256k1"))]
+    #[test]
+    fn test_sender_and_hash_concurrent_lock_free_recovery_parity() {
+        let secret = secp256k1::SecretKey::from_byte_array(&[0x37; 32]).unwrap();
+        let mut legacy = LegacyTransaction {
+            nonce: 42,
+            gas_price: U256::from(2_000_000_000u64),
+            gas: 21_000,
+            to: TxKind::Call(Address::repeat_byte(0xab)),
+            value: U256::from(1234u64),
+            v: U256::from(37u64), // chain_id = 1
+            ..Default::default()
+        };
+        let (payload, _) = Transaction::LegacyTransaction(legacy.clone())
+            .signing_payload()
+            .unwrap()
+            .unwrap();
+        let msg = secp256k1::Message::from_digest(NativeCrypto.keccak256(&payload));
+        let (recovery_id, signature) = secp256k1::SECP256K1
+            .sign_ecdsa_recoverable(&msg, &secret)
+            .serialize_compact();
+        legacy.r = U256::from_big_endian(&signature[..32]);
+        legacy.s = U256::from_big_endian(&signature[32..]);
+        legacy.v += U256::from(i32::from(recovery_id));
+        let tx = std::sync::Arc::new(Transaction::LegacyTransaction(legacy));
+
+        assert!(tx.cached_sender().is_none());
+        let expected_sender = tx.compute_sender(&NativeCrypto).unwrap();
+        let expected_hash = tx.compute_hash(&NativeCrypto);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let tx = std::sync::Arc::clone(&tx);
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let sender = tx.sender(&NativeCrypto).unwrap();
+                    let hash = tx.hash(&NativeCrypto);
+                    (sender, hash)
+                })
+            })
+            .collect();
+
+        for h in handles {
+            let (sender, hash) = h.join().unwrap();
+            assert_eq!(sender, expected_sender);
+            assert_eq!(hash, expected_hash);
+        }
+        assert_eq!(tx.cached_sender(), Some(expected_sender));
     }
 }
