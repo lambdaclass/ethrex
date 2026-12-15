@@ -134,10 +134,9 @@ impl StorageRangeDeferralMode {
 pub enum CleanEmptyScope<'a> {
     /// No accounts are guaranteed empty (e.g., resumed staging or retry rounds).
     None,
-    /// Fresh empty staging where every account starts with zero staged storage.
+    /// Fresh empty staging where every account starts with zero staged storage (subject to
+    /// `AccountStorageRoots` persisted-storage and verified-root provenance guards).
     All,
-    /// Fresh staging where every account except those in the given set starts empty.
-    AllExcept(&'a HashSet<H256>),
     /// Only the explicitly listed accounts were proven empty (via `!account_has_any_storage_cached`
     /// or `clear_escalated_storage_accounts` in this sync generation with zero subsequent writes).
     Only(&'a HashSet<H256>),
@@ -149,7 +148,6 @@ impl CleanEmptyScope<'_> {
         match self {
             Self::None => false,
             Self::All => true,
-            Self::AllExcept(touched) => !touched.contains(&account),
             Self::Only(empty) => empty.contains(&account),
         }
     }
@@ -1060,14 +1058,15 @@ pub(crate) const MAX_BULK_HEALED_CAP: usize = 1_000_000;
 /// verified contracts never degenerates into repeated single-account shard seeks.
 const MIN_CURSOR_RAW_SCAN_CHUNK: usize = 16_384;
 
-/// Decoupled in-flight network worker cap + combined primary+hedge+decoded+verification budget:
-/// each worker reserves `6×` its primary `response_bytes` (1× primary wire + 1× capped hedge
-/// wire + 4× decoded slots / RLP values / `verify_range` stateless trie reconstruction) against
-/// `8_192 × 64 KiB = 512 MiB` total budget (up to 170 concurrent workers at `512 KiB` soft limit,
-/// 85 at `1 MiB`, 42 at `2 MiB`).
+/// Decoupled in-flight network worker cap + wire/hedge response budget:
+/// each worker reserves `2×` its primary `response_bytes` (1× primary wire / verified `Arc`
+/// slots + 1× capped hedge wire `<= primary_tuning.response_bytes`) against `4,096 × 64 KiB =
+/// 256 MiB` total budget (256 concurrent workers at `512 KiB`, 128 at `1 MiB`, 64 at `2 MiB`).
+/// Simultaneous `verify_range` stateless trie reconstructions are independently capped at `16`
+/// process-wide via `SNAP_VERIFY_CONCURRENCY` (`<= ~72 MiB` peak verification scratch, P1-5).
 const MAX_INFLIGHT_STORAGE_WORKERS: usize = 256;
 const STORAGE_RESPONSE_BUDGET_CHUNK_BYTES: usize = 64 * 1024;
-const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 8_192; // 8192 * 64 KiB = 512 MiB (6x primary wire)
+const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 4_096; // 4096 * 64 KiB = 256 MiB (2x primary wire)
 
 /// Bounded cross-window cache of cryptographically verified small shared proxy storage tries.
 /// Pre-allocates a fixed `16_384`-entry table (~1.53 MiB buckets + control bytes) and caps
@@ -1918,8 +1917,9 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                     .saturating_add(account_storage_roots.accounts_with_storage_root.len());
                 let combined_disk_headroom =
                     SLIDING_WINDOW_MAX_ACCOUNTS.saturating_sub(in_mem_before_refill);
-                // P1-3: Reserve active slab accounts against `MAX_BULK_HEALED_CAP` so active
-                // multi-interval splits cannot overshoot the healing cap.
+                // P1-3: Reserve active slab accounts against `MAX_BULK_HEALED_CAP` for BOTH
+                // memory retries and disk admission so active multi-interval splits cannot
+                // overshoot the 1M healing ceiling.
                 let heal_headroom = MAX_BULK_HEALED_CAP.saturating_sub(
                     account_storage_roots
                         .healed_accounts
@@ -1933,12 +1933,12 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                 // have headroom, split the refill batch (50/50) so interrupted memory contracts
                 // can never starve `disk_cursor`!
                 let mem_cap = if has_mem && can_admit_disk {
-                    SLIDING_WINDOW_REFILL_BATCH / 2
+                    (SLIDING_WINDOW_REFILL_BATCH / 2).min(heal_headroom)
                 } else {
-                    SLIDING_WINDOW_REFILL_BATCH
+                    SLIDING_WINDOW_REFILL_BATCH.min(heal_headroom)
                 };
                 let mut admitted_from_mem = 0usize;
-                if has_mem {
+                if has_mem && mem_cap > 0 {
                     let (groups, ivs, reused) = pop_and_group_memory_accounts(
                         account_storage_roots,
                         staging,
@@ -2024,16 +2024,16 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                 if !more_pending {
                     break;
                 }
-                // P1-1: If no work is queued or in flight AND the disk cursor is paused by
-                // recovery-set pressure (`healed_accounts` saturated), exit cleanly with
-                // `needs_healing_flush = true` so the caller drains a bounded healing pass
-                // instead of spinning until pivot expiry!
+                // P1-1 + P1-2: If no work is queued or in flight AND admission is blocked by
+                // recovery-set saturation (whether or not pending memory retries remain!), exit
+                // cleanly with `needs_healing_flush = true` so the caller drains a bounded
+                // healing pass while preserving `accounts_with_storage_root`!
                 let heal_saturated = account_storage_roots
                     .healed_accounts
                     .len()
                     .saturating_add(slab.active_account_count())
                     >= MAX_BULK_HEALED_CAP;
-                if heal_saturated && account_storage_roots.accounts_with_storage_root.is_empty() {
+                if heal_saturated {
                     stats.needs_healing_flush = true;
                     break;
                 }
@@ -2184,7 +2184,7 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                                 &owners,
                                 fallback_root,
                                 mark_deferred_post_heal,
-                                false,
+                                track_dispatched_failures,
                                 &mut stats,
                             );
                             if slot.active_tasks == 0 {
@@ -2808,13 +2808,13 @@ pub async fn stream_storage_ranges_flat_with_cursor(
             };
             peers_busy = false;
 
-            // Enforce the combined 512 MiB primary+hedge+decoded+verification budget BEFORE
-            // spawning (6x primary wire bytes: 1x primary + 1x capped hedge + 4x decoded slots,
-            // RLP values, and `verify_range` stateless trie reconstruction, P1-5).
+            // Enforce the 256 MiB primary+hedge wire/Arc response budget BEFORE spawning (2x
+            // primary wire bytes: 1x primary + 1x capped hedge; `verify_range` trie scratch is
+            // independently bounded process-wide by `SNAP_VERIFY_CONCURRENCY = 16`, P1-5).
             let chunk_bytes = u64::try_from(STORAGE_RESPONSE_BUDGET_CHUNK_BYTES).unwrap_or(65_536);
             let primary_permits =
                 u32::try_from(tuning.response_bytes.div_ceil(chunk_bytes)).unwrap_or(32);
-            let needed_permits = primary_permits.saturating_mul(6).clamp(6, 192);
+            let needed_permits = primary_permits.saturating_mul(2).clamp(2, 64);
             let Ok(budget_permit) =
                 Arc::clone(&response_budget).try_acquire_many_owned(needed_permits)
             else {
@@ -3000,6 +3000,13 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                 }
             }
         }
+    }
+
+    // P1-6: Promote any remaining unverified partial-write touched accounts into
+    // `FLAG_PERSISTED_STORAGE` (retired automatically once verified!) so callers never need to
+    // accumulate a cumulative 30M-entry `storage_touched_accounts` HashSet across rounds.
+    for &acct in &stats.touched_accounts {
+        account_storage_roots.mark_persisted_storage(acct);
     }
 
     if mass_stale_triggered {

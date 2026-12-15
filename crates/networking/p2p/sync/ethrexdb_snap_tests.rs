@@ -6960,6 +6960,10 @@ async fn three_pivot_p0_single_p1_delete_p2_multi_interval_blocks_clean_empty_an
         roots.verified_storage_roots.get(&contract_hash),
         Some(acct_p2.storage_root)
     );
+    // P1-6: Durable verification retires `FLAG_PERSISTED_STORAGE` so auxiliary flags never grow
+    // with the cumulative 30M verified population!
+    assert!(!roots.is_persisted_storage(&contract_hash));
+    assert_eq!(roots.persisted_storage_count, 0);
     let (computed_root, _) = staging
         .build_storage_hash_index(contract_hash, 2)
         .expect("p2 storage hash index");

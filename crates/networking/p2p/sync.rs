@@ -894,6 +894,19 @@ impl AccountStorageRoots {
     }
 
     #[inline]
+    pub fn clear_persisted_storage(&mut self, account_hash: &H256) {
+        if let Some(flags) = self.account_flags.get_mut(account_hash) {
+            if (*flags & FLAG_PERSISTED_STORAGE) != 0 {
+                *flags &= !FLAG_PERSISTED_STORAGE;
+                self.persisted_storage_count = self.persisted_storage_count.saturating_sub(1);
+            }
+            if *flags == 0 {
+                self.account_flags.remove(account_hash);
+            }
+        }
+    }
+
+    #[inline]
     pub fn is_post_heal_deferred(&self, account_hash: &H256) -> bool {
         self.account_flags
             .get(account_hash)
@@ -955,11 +968,16 @@ impl AccountStorageRoots {
     }
 
     /// Record that `account_hash`'s full storage has been verified against `storage_root`.
+    /// Retires `FLAG_PERSISTED_STORAGE` once durable verification supersedes it so auxiliary
+    /// provenance never grows with the cumulative 30M verified contract population (P1-6):
+    /// any subsequent invalidation/deletion/mismatch automatically restores `FLAG_PERSISTED_STORAGE`
+    /// upon removing the entry from `verified_storage_roots`.
     #[inline]
     pub fn record_verified_storage_root(&mut self, account_hash: H256, storage_root: H256) {
         self.incomplete_bulk_accounts.remove(&account_hash);
         self.invalidated_verified_accounts.remove(&account_hash);
         self.clear_delta_heal_eligible(&account_hash);
+        self.clear_persisted_storage(&account_hash);
         self.clear_post_heal_deferred(&account_hash);
         self.clear_cross_pivot_retry(&account_hash);
         self.verified_storage_roots

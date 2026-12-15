@@ -2815,7 +2815,6 @@ async fn snap1_ethrexdb_direct_sync(
     let mut verify_cpu_ms = 0u64;
     let mut disk_write_ms = 0u64;
     let mut single_pivot = true;
-    let mut storage_touched_accounts: HashSet<H256> = HashSet::new();
 
     let has_resumed_manifest = resumed_progress.is_some();
     let resumed_accounts = resumed_progress
@@ -3122,6 +3121,11 @@ async fn snap1_ethrexdb_direct_sync(
 
     let mut disk_cursor = StagingPendingStorageCursor::new();
     let mut mid_bulk_heal_start_group = 0usize;
+    let mut bulk_redownload_attempts: HashMap<H256, (u8, u8)> = HashMap::new();
+    let mut bulk_exhausted: HashSet<H256> = HashSet::new();
+    let mut heavy_escalation_count: HashMap<H256, u8> = HashMap::new();
+    let mut escalated_on_current_pivot: HashSet<H256> = HashSet::new();
+    let mut cleared_empty_accounts: HashSet<H256> = HashSet::new();
     let mut storage_attempts = 0u64;
     let mut consecutive_no_progress_rounds = 0u32;
     let mut downloaded_storage_accounts = 0u64;
@@ -3156,6 +3160,9 @@ async fn snap1_ethrexdb_direct_sync(
             .await
             {
                 Ok(new_pivot) => {
+                    if new_pivot.state_root != pivot_header.state_root {
+                        escalated_on_current_pivot.clear();
+                    }
                     *pivot_header = new_pivot;
                     pivot_refreshed = true;
                     roots_fresh_for_current_pivot = false;
@@ -3177,6 +3184,7 @@ async fn snap1_ethrexdb_direct_sync(
             .await
             {
                 Ok(true) => {
+                    escalated_on_current_pivot.clear();
                     pivot_refreshed = true;
                     roots_fresh_for_current_pivot = false;
                 }
@@ -3357,7 +3365,6 @@ async fn snap1_ethrexdb_direct_sync(
                                 storage_accounts.clear_post_heal_deferred(&acct);
                                 storage_accounts.clear_cross_pivot_retry(&acct);
                                 if !has_resumed_manifest
-                                    && !storage_touched_accounts.contains(&acct)
                                     && !storage_accounts.is_persisted_storage(&acct)
                                     && !disk_cursor.has_passed(acct)
                                 {
@@ -3514,7 +3521,6 @@ async fn snap1_ethrexdb_direct_sync(
 
         let replace_existing = has_resumed_manifest
             || pivot_refreshed
-            || !storage_touched_accounts.is_empty()
             || storage_accounts.has_any_persisted_storage()
             || !storage_accounts.verified_storage_roots.is_empty();
         let deferral_mode = if roots_fresh_for_current_pivot {
@@ -3527,11 +3533,7 @@ async fn snap1_ethrexdb_direct_sync(
             StorageRangeDeferralMode::StalePivotRoots
         };
         let initial_clean_empty = if !has_resumed_manifest {
-            if storage_touched_accounts.is_empty() {
-                CleanEmptyScope::All
-            } else {
-                CleanEmptyScope::AllExcept(&storage_touched_accounts)
-            }
+            CleanEmptyScope::All
         } else {
             CleanEmptyScope::None
         };
@@ -3556,7 +3558,6 @@ async fn snap1_ethrexdb_direct_sync(
                     downloaded_storage_accounts.saturating_add(round_stats.accounts_completed);
                 downloaded_storage_slots =
                     downloaded_storage_slots.saturating_add(round_stats.slots_downloaded);
-                storage_touched_accounts.extend(round_stats.touched_accounts);
                 if let Err(err) = save_flat_staging_progress(
                     &staging,
                     datadir,
@@ -3572,22 +3573,33 @@ async fn snap1_ethrexdb_direct_sync(
                 }
                 last_round_pivot_went_stale = round_stats.pivot_went_stale;
                 let mut flush_drained_healed = false;
-                // P1-1: If `healed_accounts` reached `MAX_BULK_HEALED_CAP` while unscanned
-                // contracts remain on disk, run a bounded `heal_flat_storage` drain right now so
-                // recovery pressure never stalls `disk_cursor`!
+                // P1-1 + P1-2 + P1-4: If `healed_accounts` reached `MAX_BULK_HEALED_CAP`, run a
+                // bounded `heal_flat_storage` drain sharing the exact same per-pivot/global heavy
+                // escalation caps (`no_escalate`) as final healing!
                 if round_stats.needs_healing_flush && !storage_accounts.healed_accounts.is_empty() {
                     let before_healed = storage_accounts.healed_accounts.len();
+                    let mut no_escalate: HashSet<H256> = HashSet::with_capacity(
+                        bulk_exhausted
+                            .len()
+                            .saturating_add(escalated_on_current_pivot.len()),
+                    );
+                    no_escalate.extend(bulk_exhausted.iter().copied());
+                    no_escalate.extend(escalated_on_current_pivot.iter().copied());
+                    for (&acct, &count) in &heavy_escalation_count {
+                        if count >= 2 {
+                            no_escalate.insert(acct);
+                        }
+                    }
                     info!(
                         healed_accounts = before_healed,
                         pivot = pivot_header.number,
                         "Recovery set saturated during sliding-window bulk storage; running bounded mid-bulk healing drain"
                     );
-                    let empty_exhausted: HashSet<H256> = HashSet::new();
                     let heal_res = heal_flat_storage(
                         pivot_header.state_root,
                         &staging,
                         &mut storage_accounts,
-                        &empty_exhausted,
+                        &no_escalate,
                         &mut mid_bulk_heal_start_group,
                         peers,
                         calculate_staleness_timestamp(pivot_header.timestamp),
@@ -3601,10 +3613,21 @@ async fn snap1_ethrexdb_direct_sync(
                                 storage_accounts.healed_accounts.len() < before_healed;
                         }
                         Ok(FlatStorageHealOutcome::Stale { escalated }) => {
-                            if !escalated.is_empty()
+                            let escalated_to_clear: Vec<H256> = escalated
+                                .into_iter()
+                                .filter(|a| !bulk_exhausted.contains(a))
+                                .collect();
+                            for &acct in &escalated_to_clear {
+                                escalated_on_current_pivot.insert(acct);
+                                heavy_escalation_count
+                                    .entry(acct)
+                                    .and_modify(|c| *c = c.saturating_add(1))
+                                    .or_insert(1);
+                            }
+                            if !escalated_to_clear.is_empty()
                                 && let Err(err) = clear_escalated_storage_accounts(
                                     &staging,
-                                    escalated,
+                                    escalated_to_clear,
                                     &mut heal_timings,
                                 )
                                 .await
@@ -3617,10 +3640,21 @@ async fn snap1_ethrexdb_direct_sync(
                             last_round_pivot_went_stale = true;
                         }
                         Ok(FlatStorageHealOutcome::EscalatedHeavy(escalated)) => {
-                            if !escalated.is_empty()
+                            let escalated_to_clear: Vec<H256> = escalated
+                                .into_iter()
+                                .filter(|a| !bulk_exhausted.contains(a))
+                                .collect();
+                            for &acct in &escalated_to_clear {
+                                escalated_on_current_pivot.insert(acct);
+                                heavy_escalation_count
+                                    .entry(acct)
+                                    .and_modify(|c| *c = c.saturating_add(1))
+                                    .or_insert(1);
+                            }
+                            if !escalated_to_clear.is_empty()
                                 && let Err(err) = clear_escalated_storage_accounts(
                                     &staging,
-                                    escalated.clone(),
+                                    escalated_to_clear.clone(),
                                     &mut heal_timings,
                                 )
                                 .await
@@ -3630,14 +3664,21 @@ async fn snap1_ethrexdb_direct_sync(
                             }
                             let headroom = crate::sync::storage_ingest::SLIDING_WINDOW_MAX_ACCOUNTS
                                 .saturating_sub(storage_accounts.accounts_with_storage_root.len());
-                            for acct in escalated.into_iter().take(headroom) {
+                            let mut escalated_moved = 0usize;
+                            for acct in escalated_to_clear.into_iter().take(headroom) {
                                 storage_accounts.healed_accounts.remove(&acct);
                                 storage_accounts
                                     .accounts_with_storage_root
                                     .insert(acct, (None, Vec::new()));
+                                escalated_moved = escalated_moved.saturating_add(1);
                             }
-                            flush_drained_healed =
-                                storage_accounts.healed_accounts.len() < before_healed;
+                            // P1-4: Count ONLY genuine healing completions/prunes as progress,
+                            // NOT shuffling escalated accounts back into the pending map!
+                            flush_drained_healed = storage_accounts
+                                .healed_accounts
+                                .len()
+                                .saturating_add(escalated_moved)
+                                < before_healed;
                         }
                         Err(err) => {
                             let _ = bg_codes.cancel_and_drain().await;
@@ -3724,7 +3765,6 @@ async fn snap1_ethrexdb_direct_sync(
     storage_download_ms = storage_download_ms
         .saturating_add(u64::try_from(stor_t0.elapsed().as_millis()).unwrap_or(u64::MAX));
     *METRICS.storage_tries_download_end_time.lock().await = Some(SystemTime::now());
-    drop(storage_touched_accounts);
 
     // Flat State & Storage Healing (ZERO RocksDB trie!).
     diagnostics.write().await.current_phase = "healing".to_string();
@@ -3756,11 +3796,6 @@ async fn snap1_ethrexdb_direct_sync(
 
     if !fast_path_clean {
         let mut healing_done = false;
-        let mut bulk_redownload_attempts: HashMap<H256, (u8, u8)> = HashMap::new();
-        let mut bulk_exhausted: HashSet<H256> = HashSet::new();
-        let mut heavy_escalation_count: HashMap<H256, u8> = HashMap::new();
-        let mut escalated_on_current_pivot: HashSet<H256> = HashSet::new();
-        let mut cleared_empty_accounts: HashSet<H256> = HashSet::new();
         let mut partition_start_shard: usize = 0;
         let mut skip_partition_once = false;
         let mut consecutive_zero_progress_bulk_rounds: u8 = 0;

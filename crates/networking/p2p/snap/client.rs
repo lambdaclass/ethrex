@@ -119,6 +119,23 @@ fn record_immediate_failure(
     }
 }
 
+/// Process-wide verification concurrency cap across all snap range workers (accounts, bulk
+/// storage, and early storage). Bounding simultaneous `verify_range` stateless trie
+/// reconstructions to `16` caps transient trie-verification memory to `<= ~72 MiB` even under
+/// 8,191-slot responses while delivering >50M slots/s CPU verification capacity (P1-5).
+static SNAP_VERIFY_CONCURRENCY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+
+async fn run_bounded_verify<T, V>(
+    msg: RLPxMessage,
+    verify_response: &V,
+) -> Result<(T, u64), VerifyFailure>
+where
+    V: Fn(RLPxMessage) -> Result<(T, u64), VerifyFailure>,
+{
+    let _permit = SNAP_VERIFY_CONCURRENCY.acquire().await;
+    verify_response(msg)
+}
+
 /// Sends a snap wire request to the selected primary peer with its adaptive timeout and
 /// byte budget. If the request lingers past `primary_tuning.hedge_after`, speculatively
 /// dispatches a duplicate request to a strictly higher-ranked peer (bounded globally by
@@ -155,7 +172,7 @@ where
         drop(primary_guard);
         let rtt = primary_start.elapsed();
         return match response {
-            Ok(msg) => match verify_response(msg) {
+            Ok(msg) => match run_bounded_verify(msg, &verify_response).await {
                 Ok((val, verified_bytes)) => VerifiedHedgeOutcome {
                     peer_id: primary_peer_id,
                     result: Ok(val),
@@ -199,7 +216,7 @@ where
         drop(primary_guard);
         let rtt = primary_start.elapsed();
         return match response {
-            Ok(msg) => match verify_response(msg) {
+            Ok(msg) => match run_bounded_verify(msg, &verify_response).await {
                 Ok((val, verified_bytes)) => VerifiedHedgeOutcome {
                     peer_id: primary_peer_id,
                     result: Ok(val),
@@ -249,7 +266,7 @@ where
             drop(primary_permit);
             drop(primary_guard);
             let primary_verified = match primary_res {
-                Ok(msg) => verify_response(msg),
+                Ok(msg) => run_bounded_verify(msg, &verify_response).await,
                 Err(_) => Err(VerifyFailure::TimeoutOrEmpty),
             };
             match primary_verified {
@@ -271,7 +288,7 @@ where
                     drop(hedge_permit);
                     drop(hedge_guard);
                     let hedge_outcome = match hedge_res {
-                        Ok(msg) => verify_response(msg),
+                        Ok(msg) => run_bounded_verify(msg, &verify_response).await,
                         Err(_) => Err(VerifyFailure::TimeoutOrEmpty),
                     };
                     match hedge_outcome {
@@ -321,7 +338,7 @@ where
             drop(hedge_permit);
             drop(hedge_guard);
             let hedge_verified = match hedge_res {
-                Ok(msg) => verify_response(msg),
+                Ok(msg) => run_bounded_verify(msg, &verify_response).await,
                 Err(_) => Err(VerifyFailure::TimeoutOrEmpty),
             };
             match hedge_verified {
@@ -350,7 +367,7 @@ where
                     drop(primary_permit);
                     drop(primary_guard);
                     let primary_outcome = match primary_res {
-                        Ok(msg) => verify_response(msg),
+                        Ok(msg) => run_bounded_verify(msg, &verify_response).await,
                         Err(_) => Err(VerifyFailure::TimeoutOrEmpty),
                     };
                     match primary_outcome {

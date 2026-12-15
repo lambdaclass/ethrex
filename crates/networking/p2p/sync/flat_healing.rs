@@ -2804,6 +2804,12 @@ async fn heal_flat_storage_wave(
                 }
 
                 for (acct, node_leafs) in out.applied_per_account {
+                    if node_leafs > 0 {
+                        // P1-1: Any partial healing write persisted to staging must mark
+                        // `FLAG_PERSISTED_STORAGE` so an interrupted mid-bulk heal can never
+                        // falsely qualify for clean-empty promotion on a subsequent pivot.
+                        storage_accounts.mark_persisted_storage(acct);
+                    }
                     if !evicted_accounts.contains(&acct) {
                         let entry = leafs_per_account.entry(acct).or_insert(0);
                         *entry = entry.saturating_add(node_leafs);
