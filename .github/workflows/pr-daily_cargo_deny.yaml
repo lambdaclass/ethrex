@@ -1,0 +1,95 @@
+name: Cargo Deny
+
+# Dependency advisories (RustSec), duplicate crates and dependency sources,
+# checked with cargo-deny for every lockfile that ships in a binary.
+#
+# It runs on PRs that touch a manifest, a lockfile or a cargo-deny config, and
+# daily on main: advisories are published against code that has not changed,
+# so a scheduled run is the only way to hear about them. A scheduled failure is
+# reported through common_failure_alerts.yaml.
+#
+# Run the same checks locally with `make deny`. How to fix or ignore an
+# advisory is documented in docs/developers/ci/cargo_deny.md.
+on:
+  pull_request:
+    branches: ["**"]
+    paths:
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
+      - "**/deny.toml"
+      # Cargo config and toolchain files can change what cargo resolves.
+      - "**/.cargo/**"
+      - "**/rust-toolchain.toml"
+      - "**/rust-toolchain"
+      - ".github/workflows/pr-daily_cargo_deny.yaml"
+  schedule:
+    # Every day at 07:00 UTC.
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Keyed by PR number: branch names collide across forks (two `patch-1` PRs
+# would cancel each other). Scheduled and manual runs fall back to the run id,
+# so they never cancel anything.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  cargo-deny:
+    name: cargo-deny (${{ matrix.name }})
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      # Keep in sync with the `deny` target in the Makefile. Dev-only
+      # workspaces (tooling, tooling/zkevm_bench, levm's revm_comparison) are
+      # not listed: nothing they build ships. The risc0 guest is skipped, as
+      # in `make check-cargo-lock`, because its lockfile does not resolve.
+      matrix:
+        include:
+          - name: ethrex
+            manifest: Cargo.toml
+            config: deny.toml
+          - name: quote-gen
+            manifest: crates/l2/tee/quote-gen/Cargo.toml
+            config: deny.toml
+          # Guest locks decide the ELF bytes and so the verification keys;
+          # their advisories are triaged in a separate config.
+          - name: guest-sp1
+            manifest: crates/guest-program/bin/sp1/Cargo.toml
+            config: crates/guest-program/deny.toml
+          - name: guest-zisk
+            manifest: crates/guest-program/bin/zisk/Cargo.toml
+            config: crates/guest-program/deny.toml
+          - name: guest-openvm
+            manifest: crates/guest-program/bin/openvm/Cargo.toml
+            config: crates/guest-program/deny.toml
+          - name: stateless-sp1
+            manifest: crates/guest-program/stateless-validator/bin/sp1/Cargo.toml
+            config: crates/guest-program/deny.toml
+          - name: stateless-zisk
+            manifest: crates/guest-program/stateless-validator/bin/zisk/Cargo.toml
+            config: crates/guest-program/deny.toml
+          - name: stateless-openvm
+            manifest: crates/guest-program/stateless-validator/bin/openvm/Cargo.toml
+            config: crates/guest-program/deny.toml
+          - name: guest-v2-zisk
+            manifest: crates/guest-program-v2/bin/zisk/Cargo.toml
+            config: crates/guest-program/deny.toml
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      # Vulnerabilities fail the job. Unmaintained and unsound advisories,
+      # yanked crates and duplicate versions are reported as warnings.
+      # Licenses are not checked here; see the CI docs.
+      - name: Run cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2.1.5
+        with:
+          manifest-path: ${{ matrix.manifest }}
+          arguments: --locked --config ${{ matrix.config }}
+          command-arguments: -W unmaintained -W unsound advisories bans sources

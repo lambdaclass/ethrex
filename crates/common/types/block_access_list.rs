@@ -434,6 +434,11 @@ impl BlockAccessList {
         &self.inner
     }
 
+    /// How many account changes the list has room for without reallocating.
+    pub fn accounts_capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
     /// Computes the number of BAL items per EIP-7928 size cap.
     /// bal_items = addresses + storage_slots (unique slots, not individual operations)
     pub fn item_count(&self) -> u64 {
@@ -1831,15 +1836,100 @@ pub struct BalSynthesisItem {
     pub added_storage: SeededHashMap<H256, U256>,
 }
 
-/// Converts a [`BlockAccessList`] into a per-account map of field-level deltas.
+/// Compact per-field delta for a single account, synthesized from a [`BlockAccessList`].
 ///
-/// Accounts that appear only via `storage_reads` (no balance/nonce/code/storage
-/// changes) are omitted: Stage B weight is 0, Stage C field writes all no-op,
-/// and the witness builder captures them from `logger.state_accessed`.
-pub fn synthesize_bal_updates(bal: &BlockAccessList) -> SeededHashMap<Address, BalSynthesisItem> {
-    let mut result = SeededHashMap::default();
+/// Storage slot updates live in [`BalSynthesisBatch::storage_slots`] at
+/// `storage_start..storage_start + storage_len`, avoiding both an outer
+/// `SeededHashMap<Address, BalSynthesisItem>` and per-account `SeededHashMap<H256, U256>`
+/// allocations on the BAL merkleization, trie-prefetch, and flat-state-cache paths.
+#[derive(Debug, Clone, Default)]
+pub struct CompactBalSynthesisItem {
+    pub address: Address,
+    pub balance: Option<U256>,
+    pub nonce: Option<u64>,
+    pub code_hash: Option<H256>,
+    pub code: Option<Code>,
+    pub storage_start: usize,
+    pub storage_len: usize,
+}
 
-    for account in bal.accounts() {
+impl CompactBalSynthesisItem {
+    #[inline]
+    pub fn has_storage(&self) -> bool {
+        self.storage_len > 0
+    }
+}
+
+/// Flat-arena representation of BAL synthesis deltas sharing a single contiguous
+/// `(H256, U256)` storage-slot vector.
+#[derive(Debug, Clone, Default)]
+pub struct BalSynthesisBatch {
+    pub items: Vec<CompactBalSynthesisItem>,
+    pub storage_slots: Vec<(H256, U256)>,
+}
+
+impl BalSynthesisBatch {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[inline]
+    pub fn storage_slice(&self, item: &CompactBalSynthesisItem) -> &[(H256, U256)] {
+        let end = item
+            .storage_start
+            .saturating_add(item.storage_len)
+            .min(self.storage_slots.len());
+        let start = item.storage_start.min(end);
+        debug_assert_eq!(
+            item.storage_start.checked_add(item.storage_len),
+            Some(end),
+            "CompactBalSynthesisItem storage range out of bounds"
+        );
+        &self.storage_slots[start..end]
+    }
+
+    /// Converts a legacy `SeededHashMap<Address, BalSynthesisItem>` into a flat batch.
+    pub fn from_map(map: SeededHashMap<Address, BalSynthesisItem>) -> Self {
+        let total_slots: usize = map.values().map(|item| item.added_storage.len()).sum();
+        let mut items = Vec::with_capacity(map.len());
+        let mut storage_slots = Vec::with_capacity(total_slots);
+        for (address, item) in map {
+            let storage_start = storage_slots.len();
+            storage_slots.extend(item.added_storage);
+            let storage_len = storage_slots.len() - storage_start;
+            items.push(CompactBalSynthesisItem {
+                address,
+                balance: item.balance,
+                nonce: item.nonce,
+                code_hash: item.code_hash,
+                code: item.code,
+                storage_start,
+                storage_len,
+            });
+        }
+        Self {
+            items,
+            storage_slots,
+        }
+    }
+}
+
+fn synthesize_bal_updates_flat_inner<const INCLUDE_CODE: bool>(
+    bal: &BlockAccessList,
+) -> BalSynthesisBatch {
+    let bal_accounts = bal.accounts();
+    let total_slots: usize = bal_accounts
+        .iter()
+        .map(|account| account.storage_changes.len())
+        .sum();
+    let mut items = Vec::with_capacity(bal_accounts.len());
+    let mut storage_slots = Vec::with_capacity(total_slots);
+
+    let mut prev_addr: Option<Address> = None;
+    let mut addrs_strictly_increasing = true;
+
+    for account in bal_accounts {
         // Skip accounts with no actual changes (storage_reads only).
         if account.balance_changes.is_empty()
             && account.nonce_changes.is_empty()
@@ -1849,15 +1939,30 @@ pub fn synthesize_bal_updates(bal: &BlockAccessList) -> SeededHashMap<Address, B
             continue;
         }
 
+        if let Some(prev) = prev_addr
+            && account.address <= prev
+        {
+            addrs_strictly_increasing = false;
+        }
+        prev_addr = Some(account.address);
+
         let balance = account.balance_changes.last().map(|c| c.post_balance);
         let nonce = account.nonce_changes.last().map(|c| c.post_nonce);
-        let code = account.code_changes.last().map(|c| {
-            let hash = keccak(&c.new_code);
-            Code::from_bytecode_unchecked(c.new_code.clone(), hash)
-        });
-        let code_hash = code.as_ref().map(|c| c.hash);
+        let (code_hash, code) = if INCLUDE_CODE {
+            let code = account.code_changes.last().map(|c| {
+                let hash = keccak(&c.new_code);
+                Code::from_bytecode_unchecked(c.new_code.clone(), hash)
+            });
+            let code_hash = code.as_ref().map(|c| c.hash);
+            (code_hash, code)
+        } else {
+            let code_hash = account.code_changes.last().map(|c| keccak(&c.new_code));
+            (code_hash, None)
+        };
 
-        let mut added_storage: SeededHashMap<H256, U256> = SeededHashMap::default();
+        let storage_start = storage_slots.len();
+        let mut prev_key: Option<H256> = None;
+        let mut slots_strictly_increasing = true;
         for sc in &account.storage_changes {
             // Canonical BAL ordering requires `slot_changes` to be non-empty, but
             // wire-format decoding is permissive. Defensively skip empty entries
@@ -1866,21 +1971,115 @@ pub fn synthesize_bal_updates(bal: &BlockAccessList) -> SeededHashMap<Address, B
                 continue;
             };
             let key = H256::from_uint(&sc.slot);
-            added_storage.insert(key, last.post_value);
+            if let Some(prev) = prev_key
+                && key <= prev
+            {
+                slots_strictly_increasing = false;
+            }
+            prev_key = Some(key);
+            storage_slots.push((key, last.post_value));
         }
 
+        if !slots_strictly_increasing {
+            let unique_len =
+                crate::types::dedup_slots_last_wins(&mut storage_slots[storage_start..]);
+            storage_slots.truncate(storage_start + unique_len);
+        }
+        let storage_len = storage_slots.len() - storage_start;
+
+        items.push(CompactBalSynthesisItem {
+            address: account.address,
+            balance,
+            nonce,
+            code_hash,
+            code,
+            storage_start,
+            storage_len,
+        });
+    }
+
+    // Canonical EIP-7928 BALs have strictly ascending unique addresses, so the common path
+    // skips this completely. For permissive wire-format BALs with duplicate/unsorted
+    // addresses, stable-sort, keep the last entry per address to match `HashMap::insert`,
+    // and repack surviving storage ranges so discarded duplicates retain no dead arena slots.
+    if !addrs_strictly_increasing && items.len() > 1 {
+        items.sort_by_key(|item| item.address);
+        let mut compacted = Vec::with_capacity(items.len());
+        let mut iter = items.into_iter().peekable();
+        while let Some(item) = iter.next() {
+            if iter.peek().is_none_or(|next| next.address != item.address) {
+                compacted.push(item);
+            }
+        }
+        let total_live_slots: usize = compacted.iter().map(|item| item.storage_len).sum();
+        let mut repacked_slots = Vec::with_capacity(total_live_slots);
+        for item in &mut compacted {
+            let end = item
+                .storage_start
+                .saturating_add(item.storage_len)
+                .min(storage_slots.len());
+            let start = item.storage_start.min(end);
+            let new_start = repacked_slots.len();
+            repacked_slots.extend_from_slice(&storage_slots[start..end]);
+            item.storage_start = new_start;
+            item.storage_len = repacked_slots.len().saturating_sub(new_start);
+        }
+        items = compacted;
+        storage_slots = repacked_slots;
+    }
+
+    BalSynthesisBatch {
+        items,
+        storage_slots,
+    }
+}
+
+/// Converts a [`BlockAccessList`] into a contiguous flat-arena [`BalSynthesisBatch`] without
+/// allocating intermediate per-account or outer `SeededHashMap`s.
+pub fn synthesize_bal_updates_flat(bal: &BlockAccessList) -> BalSynthesisBatch {
+    synthesize_bal_updates_flat_inner::<true>(bal)
+}
+
+/// Like [`synthesize_bal_updates_flat`], but computes only `code_hash` without constructing
+/// [`Code`] objects (for consumers such as `FlatStateCache` that never inspect bytecode).
+pub fn synthesize_bal_updates_flat_without_code(bal: &BlockAccessList) -> BalSynthesisBatch {
+    synthesize_bal_updates_flat_inner::<false>(bal)
+}
+
+/// Converts a [`BlockAccessList`] into a per-account map of field-level deltas.
+///
+/// Accounts that appear only via `storage_reads` (no balance/nonce/code/storage
+/// changes) are omitted: Stage B weight is 0, Stage C field writes all no-op,
+/// and the witness builder captures them from `logger.state_accessed`.
+pub fn synthesize_bal_updates(bal: &BlockAccessList) -> SeededHashMap<Address, BalSynthesisItem> {
+    let flat = synthesize_bal_updates_flat(bal);
+    let mut result = SeededHashMap::with_capacity_and_hasher(flat.items.len(), Default::default());
+    for item in flat.items {
+        let end = item
+            .storage_start
+            .saturating_add(item.storage_len)
+            .min(flat.storage_slots.len());
+        let start = item.storage_start.min(end);
+        let slots = &flat.storage_slots[start..end];
+        let mut added_storage = if slots.is_empty() {
+            SeededHashMap::default()
+        } else {
+            SeededHashMap::with_capacity_and_hasher(slots.len(), Default::default())
+        };
+        for &(key, value) in slots {
+            added_storage.insert(key, value);
+        }
         result.insert(
-            account.address,
+            item.address,
             BalSynthesisItem {
-                balance,
-                nonce,
-                code_hash,
-                code,
+                balance: item.balance,
+                nonce: item.nonce,
+                code_hash: item.code_hash,
+                code: item.code,
                 added_storage,
             },
         );
     }
-
     result
 }
 
@@ -2260,6 +2459,104 @@ mod synthesize_tests {
         assert!(item.code_hash.is_none());
         assert!(item.code.is_none());
         assert!(item.added_storage.is_empty());
+    }
+
+    #[test]
+    fn synthesize_flat_matches_map_on_duplicates_clears_and_without_code() {
+        let bytecode = Bytes::from_static(b"\x60\x01\x60\x00\x55");
+
+        // Permissive wire-format BAL with out-of-order + duplicate slots and duplicate address
+        // (plus a trailing read-only entry for the same address, which must be skipped).
+        let mut first = AccountChanges::new(addr(20));
+        first.balance_changes = vec![BalanceChange::new(1, U256::from(100))];
+        first.storage_changes = vec![
+            SlotChange::with_changes(U256::from(9), vec![StorageChange::new(1, U256::from(90))]),
+            SlotChange::with_changes(U256::from(2), vec![StorageChange::new(1, U256::from(20))]),
+            SlotChange::with_changes(U256::from(9), vec![StorageChange::new(2, U256::zero())]),
+        ];
+
+        let mut second = AccountChanges::new(addr(10));
+        second.code_changes = vec![CodeChange::new(1, bytecode)];
+        second.storage_changes = vec![
+            SlotChange::with_changes(U256::from(5), vec![StorageChange::new(1, U256::from(55))]),
+            SlotChange::with_changes(U256::from(5), vec![StorageChange::new(3, U256::from(66))]),
+            SlotChange::with_changes(U256::from(1), vec![]), // empty wire entry skipped
+        ];
+
+        // Duplicate address 20 overwrites first entry (matching HashMap::insert).
+        let mut overwrite_20 = AccountChanges::new(addr(20));
+        overwrite_20.nonce_changes = vec![NonceChange::new(4, 9)];
+        overwrite_20.storage_changes = vec![
+            SlotChange::with_changes(U256::from(7), vec![StorageChange::new(4, U256::from(77))]),
+            SlotChange::with_changes(U256::from(7), vec![StorageChange::new(5, U256::zero())]),
+        ];
+
+        // Trailing read-only duplicate for address 20 must be skipped, preserving overwrite_20.
+        let mut read_only_20 = AccountChanges::new(addr(20));
+        read_only_20.storage_reads = vec![U256::from(7)];
+
+        let bal = BlockAccessList::from_accounts(vec![first, second, overwrite_20, read_only_20]);
+        let map_result = synthesize_bal_updates(&bal);
+        let flat_result = synthesize_bal_updates_flat(&bal);
+        let no_code_result = synthesize_bal_updates_flat_without_code(&bal);
+
+        assert_eq!(flat_result.items.len(), map_result.len());
+        assert_eq!(no_code_result.items.len(), map_result.len());
+        let expected_live_slots: usize = map_result.values().map(|v| v.added_storage.len()).sum();
+        assert_eq!(
+            flat_result.storage_slots.len(),
+            expected_live_slots,
+            "duplicate-address fallback must repack surviving storage without dead slots"
+        );
+        assert_eq!(no_code_result.storage_slots.len(), expected_live_slots);
+
+        for (item, no_code) in flat_result.items.iter().zip(&no_code_result.items) {
+            assert_eq!(item.address, no_code.address);
+            assert_eq!(item.balance, no_code.balance);
+            assert_eq!(item.nonce, no_code.nonce);
+            assert_eq!(item.code_hash, no_code.code_hash);
+            assert!(no_code.code.is_none());
+            assert_eq!(
+                flat_result.storage_slice(item),
+                no_code_result.storage_slice(no_code)
+            );
+
+            let expected = map_result
+                .get(&item.address)
+                .expect("every flat item must exist in map synthesis");
+            assert_eq!(item.balance, expected.balance);
+            assert_eq!(item.nonce, expected.nonce);
+            assert_eq!(item.code_hash, expected.code_hash);
+            assert_eq!(item.code, expected.code);
+
+            let slice = flat_result.storage_slice(item);
+            assert_eq!(slice.len(), expected.added_storage.len());
+            for &(k, v) in slice {
+                assert_eq!(expected.added_storage.get(&k), Some(&v));
+            }
+        }
+
+        // Verify duplicate slot 5 kept last value (66) and duplicate slot 7 kept zero deletion.
+        let item10 = flat_result
+            .items
+            .iter()
+            .find(|i| i.address == addr(10))
+            .unwrap();
+        assert_eq!(
+            flat_result.storage_slice(item10),
+            &[(H256::from_uint(&U256::from(5)), U256::from(66))]
+        );
+        let item20 = flat_result
+            .items
+            .iter()
+            .find(|i| i.address == addr(20))
+            .unwrap();
+        assert_eq!(item20.nonce, Some(9));
+        assert_eq!(item20.balance, None);
+        assert_eq!(
+            flat_result.storage_slice(item20),
+            &[(H256::from_uint(&U256::from(7)), U256::zero())]
+        );
     }
 }
 

@@ -14,7 +14,7 @@
 use crate::{
     errors::{ExceptionalHalt, InternalError, OpcodeResult, VMError},
     gas_cost,
-    memory::calculate_memory_size,
+    memory::{ReturnData, calculate_memory_size},
     opcode_handlers::OpcodeHandler,
     utils::size_offset_to_usize,
     vm::VM,
@@ -100,7 +100,7 @@ pub fn apply_approve(
             match vm.decrease_account_balance(frame_target, tx_cost) {
                 Ok(()) => {}
                 Err(InternalError::Underflow) => return Err(VMError::RevertOpcode),
-                Err(e) => return Err(VMError::Internal(e)),
+                Err(e) => return Err(VMError::from(e)),
             }
 
             let ctx = vm
@@ -147,7 +147,7 @@ pub fn apply_approve(
             match vm.decrease_account_balance(frame_target, tx_cost) {
                 Ok(()) => {}
                 Err(InternalError::Underflow) => return Err(VMError::RevertOpcode),
-                Err(e) => return Err(VMError::Internal(e)),
+                Err(e) => return Err(VMError::from(e)),
             }
 
             let ctx = vm
@@ -231,7 +231,9 @@ impl OpcodeHandler for OpApproveHandler {
         // Copy memory to output (like RETURN)
         if length != 0 {
             vm.current_call_frame.output =
-                vm.current_call_frame.memory.load_range(offset, length)?;
+                vm.current_call_frame
+                    .memory
+                    .with_range(offset, length, ReturnData::from_slice)?;
         }
 
         Ok(OpcodeResult::Halt)

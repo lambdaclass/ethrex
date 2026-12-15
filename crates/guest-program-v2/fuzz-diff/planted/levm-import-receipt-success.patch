@@ -1,0 +1,17 @@
+Expect: the receipt's success bit
+
+The sequential import (LEVM::execute_block) writes a receipt that says succeeded for a transaction that halted.
+
+diff --git a/crates/vm/backends/levm/mod.rs b/crates/vm/backends/levm/mod.rs
+index a0a7fb7..5deefd0 100644
+--- a/crates/vm/backends/levm/mod.rs
++++ b/crates/vm/backends/levm/mod.rs
+@@ -5969,7 +5969,7 @@ impl LEVM {
+ 
+             let mut receipt = Receipt::new(
+                 tx.tx_type(),
+-                matches!(report.result, TxResult::Success),
++                matches!(report.result, TxResult::Success | TxResult::Revert(ethrex_levm::errors::VMError::ExceptionalHalt(_))),
+                 cumulative_gas_used,
+                 report.logs,
+             );

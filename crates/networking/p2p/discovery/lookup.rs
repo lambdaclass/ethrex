@@ -53,7 +53,7 @@ impl IterativeLookup {
         }
 
         // Sort by distance (ascending) and truncate to bucket size
-        result.sort_by(|a, b| a.distance.cmp(&b.distance));
+        result.sort_by_key(|a| a.distance);
         result.truncate(LOOKUP_BUCKET_SIZE);
 
         Self {
@@ -67,6 +67,7 @@ impl IterativeLookup {
 
     /// Returns up to `count` closest unqueried entries, marks them as queried,
     /// and increments the in-flight counter.
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn next_to_query(&mut self, count: usize) -> Vec<(H256, Node)> {
         let mut out = Vec::with_capacity(count);
         for entry in &mut self.result {
@@ -85,6 +86,7 @@ impl IterativeLookup {
     /// Feed response nodes into the lookup. Inserts new nodes if they are
     /// closer than the farthest entry (or the result set is not full yet).
     /// Deduplicates via the `seen` set.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn feed_results(&mut self, nodes: Vec<(H256, Node)>) {
         for (node_id, node) in nodes {
             if !self.seen.insert(node_id) {
@@ -115,7 +117,7 @@ impl IterativeLookup {
             }
 
             // Re-sort after insertion
-            self.result.sort_by(|a, b| a.distance.cmp(&b.distance));
+            self.result.sort_by_key(|a| a.distance);
         }
     }
 

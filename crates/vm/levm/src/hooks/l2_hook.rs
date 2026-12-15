@@ -88,12 +88,20 @@ impl Hook for L2Hook {
         ctx_result: &mut ContextResult,
     ) -> Result<(), crate::errors::VMError> {
         if vm.env.is_privileged {
+            let pre_floor = if vm.env.config.fork >= ethrex_common::types::Fork::Amsterdam {
+                ctx_result.gas_used.saturating_sub(vm.state_gas_reservoir)
+            } else {
+                ctx_result.gas_used
+            };
+            vm.pre_floor_gas_used = Some(pre_floor);
             if !ctx_result.is_success() && vm.env.origin != COMMON_BRIDGE_L2_ADDRESS {
                 default_hook::undo_value_transfer(vm)?;
             }
             // Even if privileged transactions themselves can't create
             // They can call contracts that use CREATE/CREATE2
-            default_hook::delete_self_destruct_accounts(vm)?;
+            if vm.substate.has_selfdestruct() {
+                default_hook::delete_self_destruct_accounts(vm)?;
+            }
         } else {
             finalize_non_privileged_execution(
                 vm,
@@ -130,6 +138,12 @@ fn finalize_non_privileged_execution(
         .gas_used
         .checked_sub(l1_gas)
         .ok_or(InternalError::Underflow)?;
+    let discovery_pre_floor = if vm.env.config.fork >= ethrex_common::types::Fork::Amsterdam {
+        execution_gas_pre_refund.saturating_sub(vm.state_gas_reservoir)
+    } else {
+        execution_gas_pre_refund
+    };
+    vm.pre_floor_gas_used = Some(discovery_pre_floor);
 
     // Refund cap based on execution gas only (EIP-3529)
     let gas_refunded: u64 = vm
@@ -146,10 +160,6 @@ fn finalize_non_privileged_execution(
     // EIP-7778: pre-refund gas for block accounting
     let total_gas_pre_refund = ctx_result.gas_used;
 
-    // Save the execution backup (contains storage slot backups from SSTORE, etc.)
-    // before clearing, so BackupHook can include it in the tx-level undo snapshot.
-    let execution_backup = std::mem::take(&mut vm.current_call_frame.call_frame_backup);
-
     // === Phase 1: Fallible computations (no state mutations) ===
     // Perform contract calls and conversions that can fail BEFORE any
     // mutations, so an error here leaves the DB state unchanged.
@@ -159,13 +169,13 @@ fn finalize_non_privileged_execution(
             // Re-fetching here would read post-execution state, which the tx
             // may have modified — leading to lock/settlement mismatches.
             cached.try_into().map_err(|_| {
-                VMError::Internal(InternalError::Custom(
+                VMError::from(InternalError::Custom(
                     "Failed to convert fee token ratio".to_owned(),
                 ))
             })?
         }
         (None, true) => {
-            return Err(VMError::Internal(InternalError::Custom(
+            return Err(VMError::from(InternalError::Custom(
                 "use_fee_token is true but fee_token_ratio was not cached".to_owned(),
             )));
         }
@@ -173,10 +183,9 @@ fn finalize_non_privileged_execution(
     };
 
     // === Phase 2: State mutations (with rollback on error) ===
-    // Mutations record original values in call_frame_backup via
-    // backup_account_info / backup_storage_slot. If any step fails,
-    // we restore the cache to undo all partial mutations.
-    // The call_frame_backup is empty here so rollback only undoes Phase 2.
+    // Take a checkpoint before Phase 2 mutations so on error we undo only Phase 2 while
+    // preserving earlier execution-time journal entries for BackupHook on success.
+    let phase2_cp = vm.state_journal.checkpoint(None);
     let result = apply_finalize_mutations(
         vm,
         ctx_result,
@@ -196,15 +205,9 @@ fn finalize_non_privileged_execution(
         // the substate parent was already consumed by handle_state_backup()
         // during run_execution(). This is safe because the Err propagates to
         // the caller, which discards the entire VM context.
-        vm.restore_cache_state()?;
+        vm.state_journal.rollback(phase2_cp, vm.db)?;
         return Err(e);
     }
-
-    // Merge the saved execution backup back so BackupHook can capture
-    // both execution-time and finalize-time state for tx-level undo.
-    vm.current_call_frame
-        .call_frame_backup
-        .extend(execution_backup);
 
     Ok(())
 }
@@ -224,7 +227,9 @@ fn apply_finalize_mutations(
     actual_gas_used: u64,
     total_gas_pre_refund: u64,
 ) -> Result<(), crate::errors::VMError> {
-    default_hook::delete_self_destruct_accounts(vm)?;
+    if vm.substate.has_selfdestruct() {
+        default_hook::delete_self_destruct_accounts(vm)?;
+    }
 
     if let Some(l1_fee_config) = fee_config.l1_fee_config {
         pay_to_l1_fee_vault(
@@ -543,8 +548,10 @@ fn prepare_execution_privileged(vm: &mut VM<'_>) -> Result<(), crate::errors::VM
     if sender_address != COMMON_BRIDGE_L2_ADDRESS {
         let value = vm.current_call_frame.msg_value;
         vm.decrease_account_balance(sender_address, value)
-            .map_err(|_| {
-                InternalError::Custom("Insufficient funds in privileged transaction".to_string())
+            .map_err(|e| {
+                e.unless_database(InternalError::Custom(
+                    "Insufficient funds in privileged transaction".to_string(),
+                ))
             })?;
     }
 
@@ -557,12 +564,11 @@ fn prepare_execution_privileged(vm: &mut VM<'_>) -> Result<(), crate::errors::VM
 /// Similar to default_hook preparation but allows paying fees with ERC20 tokens.
 /// Maintains separation between L1 and L2 functionality.
 fn prepare_execution_fee_token(vm: &mut VM<'_>) -> Result<U256, crate::errors::VMError> {
-    let fee_token = vm
-        .env
-        .fee_token
-        .ok_or(VMError::Internal(InternalError::Custom(
+    let fee_token = vm.env.fee_token.ok_or_else(|| {
+        VMError::from(InternalError::Custom(
             "Fee token address not provided".to_owned(),
-        )))?;
+        ))
+    })?;
 
     let (execution_result, _) = simulate_common_bridge_call(
         vm,
@@ -571,9 +577,7 @@ fn prepare_execution_fee_token(vm: &mut VM<'_>) -> Result<U256, crate::errors::V
     )?;
 
     if !execution_result.is_success() {
-        return Err(VMError::TxValidation(
-            TxValidationError::InsufficientAccountFunds,
-        ));
+        return Err(VMError::from(TxValidationError::InsufficientAccountFunds));
     }
     // Here we want to check if the token is actually registered as valid.
     // To do this we see if the last byte is 1 or 0.
@@ -581,9 +585,7 @@ fn prepare_execution_fee_token(vm: &mut VM<'_>) -> Result<U256, crate::errors::V
     if execution_result.output.len() != 32
         || execution_result.output.get(31).is_none_or(|&b| b == 0)
     {
-        return Err(VMError::TxValidation(
-            TxValidationError::InsufficientAccountFunds,
-        ));
+        return Err(VMError::from(TxValidationError::InsufficientAccountFunds));
     }
     let fee_token_ratio = get_fee_token_ratio(vm, fee_token)?;
 
@@ -602,24 +604,20 @@ fn prepare_execution_fee_token(vm: &mut VM<'_>) -> Result<U256, crate::errors::V
             && vm.env.config.fork < Fork::Amsterdam
             && vm.tx.gas_limit() > TX_MAX_GAS_LIMIT_AMSTERDAM
         {
-            return Err(VMError::TxValidation(
-                TxValidationError::TxMaxGasLimitExceeded {
-                    tx_hash: vm.tx.hash(vm.crypto),
-                    tx_gas_limit: vm.tx.gas_limit(),
-                },
-            ));
+            return Err(VMError::from(TxValidationError::TxMaxGasLimitExceeded {
+                tx_hash: vm.tx.hash(vm.crypto),
+                tx_gas_limit: vm.tx.gas_limit(),
+            }));
         }
         if !vm.env.disable_gas_allowance_check
             && vm.env.config.fork >= Fork::Osaka
             && vm.env.config.fork < Fork::Amsterdam
             && vm.tx.gas_limit() > POST_OSAKA_GAS_LIMIT_CAP
         {
-            return Err(VMError::TxValidation(
-                TxValidationError::TxMaxGasLimitExceeded {
-                    tx_hash: vm.tx.hash(vm.crypto),
-                    tx_gas_limit: vm.tx.gas_limit(),
-                },
-            ));
+            return Err(VMError::from(TxValidationError::TxMaxGasLimitExceeded {
+                tx_hash: vm.tx.hash(vm.crypto),
+                tx_gas_limit: vm.tx.gas_limit(),
+            }));
         }
     }
 
@@ -649,7 +647,7 @@ fn prepare_execution_fee_token(vm: &mut VM<'_>) -> Result<U256, crate::errors::V
 
     // (7) NONCE_IS_MAX
     vm.increment_account_nonce(sender_address)
-        .map_err(|_| TxValidationError::NonceIsMax)?;
+        .map_err(|e| e.unless_database(TxValidationError::NonceIsMax))?;
 
     // check for nonce mismatch
     if !vm.env.disable_nonce_check && sender_info.nonce != vm.env.tx_nonce {
@@ -707,7 +705,7 @@ pub fn deduct_caller_fee_token(
 
     // First, try to deduct the value sent
     vm.decrease_account_balance(sender_address, value)
-        .map_err(|_| TxValidationError::InsufficientAccountFunds)?;
+        .map_err(|e| e.unless_database(TxValidationError::InsufficientAccountFunds))?;
 
     // Then, deduct the gas cost in the fee token by locking it in the l2 bridge
     lock_fee_token(vm, sender_address, gas_limit_price_product)?;
@@ -766,52 +764,75 @@ fn pay_fee_token(vm: &mut VM<'_>, receiver: Address, amount: U256) -> Result<(),
 /// - Creates a new VM with cloned database; only fee token storage is synced back.
 /// - Uses the same contract address as the one set in the transaction.
 fn transfer_fee_token(vm: &mut VM<'_>, data: Bytes) -> Result<(), VMError> {
-    let fee_token = vm
-        .env
-        .fee_token
-        .ok_or(VMError::Internal(InternalError::Custom(
+    let fee_token = vm.env.fee_token.ok_or_else(|| {
+        VMError::from(InternalError::Custom(
             "No fee token address provided, this is a bug".to_owned(),
-        )))?;
+        ))
+    })?;
 
     let (execution_result, mut db_clone) = simulate_common_bridge_call(vm, fee_token, data)?;
 
     if !execution_result.is_success() {
-        return Err(VMError::TxValidation(
-            TxValidationError::InsufficientAccountFunds,
-        ));
+        return Err(VMError::from(TxValidationError::InsufficientAccountFunds));
     }
     let new_storage = db_clone.get_account(fee_token)?.storage.clone();
-    let current_storage = vm.db.get_account(fee_token)?.storage.clone();
+    let (current_storage, fee_token_destroyed) = {
+        let acc = vm.db.get_account(fee_token)?;
+        (
+            acc.storage.clone(),
+            matches!(
+                acc.status,
+                crate::account::AccountStatus::Destroyed
+                    | crate::account::AccountStatus::DestroyedModified
+            ),
+        )
+    };
+    let sim_initial_storage = db_clone
+        .initial_accounts_state
+        .get(&fee_token)
+        .map(|acc| &acc.storage);
 
-    // Back up original values for changed slots so restore_cache_state can revert them
+    // Back up original values for changed slots so restore_cache_state can revert them,
+    // and collect `(key, old_value, new_value)` updates so `write_slot` tracks pre-flush baselines.
+    let mut changed_slots: Vec<(ethrex_common::H256, U256, U256)> = Vec::new();
     for (key, new_value) in &new_storage {
-        let old_value = current_storage.get(key).copied().unwrap_or_default();
+        let old_value = if let Some(&v) = current_storage.get(key) {
+            v
+        } else if fee_token_destroyed {
+            U256::zero()
+        } else if let Some(&v) = sim_initial_storage.and_then(|s| s.get(key)) {
+            v
+        } else {
+            vm.db.storage_value(fee_token, *key)?
+        };
         if old_value != *new_value {
             vm.backup_storage_slot(fee_token, *key, old_value)?;
+            changed_slots.push((*key, old_value, *new_value));
         }
     }
-    // Back up slots that will be removed by the bulk replacement
+    // Back up slots that were present before but absent in `new_storage`.
     for (key, &old_value) in &current_storage {
         if !new_storage.contains_key(key) {
             vm.backup_storage_slot(fee_token, *key, old_value)?;
+            changed_slots.push((*key, old_value, U256::zero()));
         }
     }
 
-    // Apply new storage
-    vm.db.get_account_mut(fee_token)?.storage = new_storage;
+    // Apply changed slots via `write_storage_slot` so dirty baselines stay exact.
+    for (key, old_value, new_value) in changed_slots {
+        vm.db
+            .write_storage_slot(fee_token, key, new_value, old_value)?;
+    }
 
-    // update the initial state account
-    let initial_state_fee_token = db_clone
-        .initial_accounts_state
-        .get(&fee_token)
-        .cloned()
-        .ok_or(VMError::Internal(InternalError::Custom(
-            "No initial state found for fee token".to_owned(),
-        )))?;
-    // We have to merge, not insert
-    vm.db
-        .initial_accounts_state
-        .insert(fee_token, initial_state_fee_token);
+    // Ensure `initial_accounts_state` has the fee token account header if missing.
+    if !vm.db.initial_accounts_state.contains_key(&fee_token)
+        && let Some(initial_state_fee_token) = db_clone.initial_accounts_state.get(&fee_token)
+    {
+        vm.db.mark_current_accounts_evicted();
+        vm.db
+            .initial_accounts_state
+            .insert(fee_token, initial_state_fee_token.clone());
+    }
 
     Ok(())
 }
@@ -829,7 +850,7 @@ fn simulate_common_bridge_call(
     let simulation_tx = EIP1559Transaction {
         // we are simulating the transaction
         chain_id: u64::try_from(vm.env.chain_id).map_err(|_| {
-            VMError::Internal(InternalError::Custom("chain_id overflows u64".to_string()))
+            VMError::from(InternalError::Custom("chain_id overflows u64".to_string()))
         })?,
         nonce,
         max_priority_fee_per_gas: SIMULATION_MAX_FEE,
@@ -859,7 +880,8 @@ fn simulate_common_bridge_call(
         vm.crypto,
         None,
     )?;
-    new_vm.hooks = vec![];
+    new_vm.hooks = crate::hooks::hook::VmHooks::Empty;
+    new_vm.preserve_top_level_backup = false;
     default_hook::set_bytecode_and_code_address(&mut new_vm)?;
     let execution_result = new_vm.execute()?;
 
@@ -980,7 +1002,7 @@ fn pay_to_l1_fee_vault(
         pay_fee_token(vm, l1_fee_config.l1_fee_vault, l1_fee)?;
     } else {
         vm.increase_account_balance(l1_fee_config.l1_fee_vault, l1_fee)
-            .map_err(|_| TxValidationError::InsufficientAccountFunds)?;
+            .map_err(|e| e.unless_database(TxValidationError::InsufficientAccountFunds))?;
     }
     Ok(())
 }
@@ -993,7 +1015,7 @@ fn get_fee_token_ratio(vm: &mut VM<'_>, fee_token: H160) -> Result<U256, VMError
     )?
     .0;
     if !fee_token_ratio.is_success() || fee_token_ratio.output.len() != 32 {
-        return Err(VMError::Internal(InternalError::Custom(
+        return Err(VMError::from(InternalError::Custom(
             "Failed to get fee token ratio".to_owned(),
         )));
     }

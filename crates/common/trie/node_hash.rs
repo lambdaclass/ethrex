@@ -32,6 +32,7 @@ pub enum NodeHash {
 }
 
 impl AsRef<[u8]> for NodeHash {
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     fn as_ref(&self) -> &[u8] {
         match self {
             NodeHash::Inline((slice, len)) => &slice[0..(*len as usize)],
@@ -64,6 +65,7 @@ impl NodeHash {
     /// Converts a slice of an already hashed data (in case it's not inlineable) to a NodeHash.
     /// Panics if the slice is over 32 bytes
     /// If you need to hash it in case its len >= 32 see `from_encoded`
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     pub(crate) fn from_slice(slice: &[u8]) -> NodeHash {
         match slice.len() {
             0..32 => {
@@ -104,6 +106,7 @@ impl NodeHash {
         encoder
     }
 
+    #[allow(clippy::as_conversions)]
     pub fn len(&self) -> usize {
         match self {
             NodeHash::Hashed(h256) => h256.as_bytes().len(),
@@ -149,6 +152,7 @@ impl RLPEncode for NodeHash {
         RLPEncode::encode(&Into::<Vec<u8>>::into(self), buf)
     }
 
+    #[allow(clippy::as_conversions)]
     fn length(&self) -> usize {
         match self {
             NodeHash::Hashed(_) => 33,                   // 1 byte prefix + 32 bytes

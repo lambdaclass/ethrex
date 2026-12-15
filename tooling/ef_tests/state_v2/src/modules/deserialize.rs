@@ -176,8 +176,29 @@ where
                 )));
             }
         };
-        post_parsed.insert(fork, values);
+        // Two names of one fork (`Paris` and `Merge`, ...) would otherwise overwrite each
+        // other's cases in hash-map order; geth runs both lists, so refuse rather than drop one.
+        if post_parsed.insert(fork, values).is_some() {
+            return Err(serde::de::Error::custom(format!(
+                "post lists {fork:?} under two names; split the fixture",
+            )));
+        }
     }
 
     Ok(post_parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_with_two_names_of_one_fork_is_refused() {
+        let parse = |json: &str| {
+            deserialize_post(&mut serde_json::Deserializer::from_str(json)).map(|post| post.len())
+        };
+        assert_eq!(parse(r#"{"Paris": [], "Shanghai": []}"#).unwrap(), 2);
+        let err = parse(r#"{"Paris": [], "Merge": []}"#).unwrap_err();
+        assert!(err.to_string().contains("under two names"), "{err}");
+    }
 }

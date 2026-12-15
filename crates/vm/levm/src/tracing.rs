@@ -11,6 +11,17 @@ use ethrex_common::{
     types::Log,
 };
 
+/// Snapshot of [`LevmCallTracer`] stack depth and parent frame entry counts so an aborted or
+/// unwinding frame can roll back both open contexts and child calls/logs already appended to the
+/// enclosing frame.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallTracerCheckpoint {
+    depth: usize,
+    parent_calls_len: usize,
+    parent_logs_len: usize,
+    next_log_index: u64,
+}
+
 /// Geth's callTracer (https://geth.ethereum.org/docs/developers/evm-tracing/built-in-tracers)
 /// Use `LevmCallTracer::disabled()` when tracing is not wanted.
 #[derive(Debug, Default)]
@@ -53,6 +64,7 @@ impl LevmCallTracer {
     }
 
     /// Starts trace call.
+    #[inline(always)]
     pub fn enter(
         &mut self,
         call_type: CallType,
@@ -65,7 +77,20 @@ impl LevmCallTracer {
         if !self.active {
             return Ok(());
         }
+        self.enter_slow(call_type, from, to, value, gas, input)
+    }
 
+    #[cold]
+    #[inline(never)]
+    fn enter_slow(
+        &mut self,
+        call_type: CallType,
+        from: Address,
+        to: Address,
+        value: U256,
+        gas: u64,
+        input: &CallData,
+    ) -> Result<(), VMError> {
         // geth traces STATICCALL with a nil value; every other call type carries one.
         let value = if matches!(call_type, CallType::STATICCALL) {
             None
@@ -96,20 +121,21 @@ impl LevmCallTracer {
         error: Option<String>,
         revert_reason: Option<String>,
     ) -> Result<(), InternalError> {
-        let mut callframe = self.callframes.pop().ok_or(InternalError::CallFrame)?;
+        let callframe = self.callframes.last_mut().ok_or(InternalError::CallFrame)?;
+        process_output(callframe, gas_used, output, error, revert_reason);
 
-        process_output(&mut callframe, gas_used, output, error, revert_reason);
-
-        // Append executed callframe to parent callframe if appropriate.
-        if let Some(parent_callframe) = self.callframes.last_mut() {
-            parent_callframe.calls.push(callframe);
-        } else {
-            self.callframes.push(callframe);
-        };
+        // Append executed child callframe to its parent; top-level frame stays in place.
+        if self.callframes.len() > 1
+            && let Some(finished) = self.callframes.pop()
+            && let Some(parent_callframe) = self.callframes.last_mut()
+        {
+            parent_callframe.calls.push(finished);
+        }
         Ok(())
     }
 
     /// Exits trace call using the ContextResult.
+    #[inline(always)]
     pub fn exit_context(
         &mut self,
         ctx_result: &ContextResult,
@@ -118,6 +144,16 @@ impl LevmCallTracer {
         if !self.active {
             return Ok(());
         }
+        self.exit_context_slow(ctx_result, is_top_call)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exit_context_slow(
+        &mut self,
+        ctx_result: &ContextResult,
+        is_top_call: bool,
+    ) -> Result<(), InternalError> {
         if is_top_call {
             // After finishing transaction execution clear all logs of callframes that reverted,
             // then assign block-absolute indices to the survivors in emission order.
@@ -157,7 +193,7 @@ impl LevmCallTracer {
         // geth's `processOutput`: a successful frame carries the return data; a REVERT
         // with data exposes the data and decodes any `Error(string)` revert reason; any
         // other failure (exceptional halt / empty revert) carries neither.
-        let output = ctx_result.output.clone();
+        let output = ctx_result.output.clone().into_bytes();
         let (output, error, revert_reason) = match ctx_result.result {
             TxResult::Revert(ref err) => {
                 let error = Some(geth_error_string(err));
@@ -174,6 +210,7 @@ impl LevmCallTracer {
     }
 
     /// Exits trace call when CALL or CREATE opcodes return early or in case SELFDESTRUCT is called.
+    #[inline(always)]
     pub fn exit_early(
         &mut self,
         gas_used: u64,
@@ -182,6 +219,16 @@ impl LevmCallTracer {
         if !self.active {
             return Ok(());
         }
+        self.exit_early_slow(gas_used, error)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exit_early_slow(
+        &mut self,
+        gas_used: u64,
+        error: Option<String>,
+    ) -> Result<(), InternalError> {
         // Early-out reasons are internal tokens (e.g. "OutOfFund"); normalize to the
         // geth-compatible error string the callTracer reports.
         let error = error.map(|token| geth_error_from_token(&token));
@@ -190,10 +237,17 @@ impl LevmCallTracer {
 
     /// Registers log when opcode log is executed.
     /// Note: Logs of callframes that reverted will be removed at end of execution.
+    #[inline(always)]
     pub fn log(&mut self, log: &Log) -> Result<(), InternalError> {
         if !self.active || !self.with_log {
             return Ok(());
         }
+        self.log_slow(log)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn log_slow(&mut self, log: &Log) -> Result<(), InternalError> {
         let callframe = self.current_callframe_mut()?;
 
         let log = CallLog {
@@ -211,6 +265,40 @@ impl LevmCallTracer {
 
         callframe.logs.push(log);
         Ok(())
+    }
+
+    /// Current call-frame nesting depth recorded by the tracer.
+    #[inline]
+    pub(crate) fn depth(&self) -> usize {
+        self.callframes.len()
+    }
+
+    /// Captures the current tracer stack depth and parent frame entry counts so an aborted or
+    /// unwinding frame can roll back both open contexts and already-appended child traces.
+    #[inline]
+    pub(crate) fn checkpoint(&self) -> CallTracerCheckpoint {
+        let (parent_calls_len, parent_logs_len) = self
+            .callframes
+            .last()
+            .map_or((0, 0), |frame| (frame.calls.len(), frame.logs.len()));
+        CallTracerCheckpoint {
+            depth: self.callframes.len(),
+            parent_calls_len,
+            parent_logs_len,
+            next_log_index: self.next_log_index,
+        }
+    }
+
+    /// Rolls the tracer stack back to `checkpoint`, removing both abandoned nested contexts and
+    /// any calls/logs appended to the enclosing frame since the checkpoint was taken.
+    #[inline]
+    pub(crate) fn rollback(&mut self, checkpoint: CallTracerCheckpoint) {
+        self.callframes.truncate(checkpoint.depth);
+        if let Some(parent) = self.callframes.last_mut() {
+            parent.calls.truncate(checkpoint.parent_calls_len);
+            parent.logs.truncate(checkpoint.parent_logs_len);
+        }
+        self.next_log_index = checkpoint.next_log_index;
     }
 
     fn current_callframe_mut(&mut self) -> Result<&mut CallTraceFrame, InternalError> {

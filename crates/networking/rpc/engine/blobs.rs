@@ -1,10 +1,11 @@
 use std::time::Duration;
 
 use bytes::Bytes;
+use ethrex_blockchain::mempool::BlobProofKind;
 use ethrex_common::{
     H256,
     serde_utils::{self},
-    types::{BYTES_PER_CELL, Blob, BlobsBundle, CELLS_PER_EXT_BLOB, Proof},
+    types::{BYTES_PER_BLOB, BYTES_PER_CELL, Blob, BlobsBundle, CELLS_PER_EXT_BLOB, Proof},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
@@ -12,7 +13,7 @@ use tracing::debug;
 
 use crate::{
     rpc::{RpcApiContext, RpcHandler},
-    utils::RpcErr,
+    utils::{RpcErr, RpcRequest},
 };
 
 // -> https://github.com/ethereum/execution-apis/blob/d41fdf10fabbb73c4d126fb41809785d830acace/src/engine/cancun.md?plain=1#L186
@@ -89,7 +90,10 @@ impl RpcHandler for BlobsV1Request {
         let blob_tuples = context
             .blockchain
             .mempool
-            .get_blobs_data_by_versioned_hashes(&self.blob_versioned_hashes)?;
+            .get_blobs_data_by_versioned_hashes_and_proofs(
+                &self.blob_versioned_hashes,
+                BlobProofKind::Blob,
+            )?;
 
         debug_assert_eq!(self.blob_versioned_hashes.len(), blob_tuples.len());
 
@@ -192,7 +196,10 @@ fn get_blobs_and_proof(
     let blob_tuples = context
         .blockchain
         .mempool
-        .get_blobs_data_by_versioned_hashes(blob_versioned_hashes)?;
+        .get_blobs_data_by_versioned_hashes_and_proofs(
+            blob_versioned_hashes,
+            BlobProofKind::Cell,
+        )?;
 
     debug_assert_eq!(blob_versioned_hashes.len(), blob_tuples.len());
 
@@ -207,6 +214,237 @@ fn get_blobs_and_proof(
         .collect();
 
     Ok(res)
+}
+
+fn head_is_osaka(context: &RpcApiContext) -> Result<bool, RpcErr> {
+    Ok(
+        match context
+            .storage
+            .get_block_header(context.storage.get_latest_block_number()?)?
+        {
+            Some(current_block_header) => context
+                .storage
+                .get_chain_config()
+                .is_osaka_activated(current_block_header.timestamp),
+            None => false,
+        },
+    )
+}
+
+fn estimate_v1_json_bytes(
+    entries: &[Option<(&Blob, &ethrex_common::types::Commitment, &[Proof])>],
+) -> usize {
+    let mut total = 2 + entries.len();
+    for entry in entries {
+        match entry {
+            Some((_, _, proofs)) if proofs.len() == 1 => {
+                // `{"blob":"0x` (11) + blob hex + `","proof":"0x` (13) + proof hex + `"}` (2) = 26
+                total += 26 + BYTES_PER_BLOB * 2 + 48 * 2;
+            }
+            _ => total += 4,
+        }
+    }
+    total
+}
+
+fn estimate_v2_json_bytes(
+    entries: &[Option<(&Blob, &ethrex_common::types::Commitment, &[Proof])>],
+) -> usize {
+    let mut total = 2 + entries.len();
+    for entry in entries {
+        match entry {
+            Some((_, _, proofs)) => {
+                // `{"blob":"0x` (11) + blob hex + `","proofs":[` (12) + proofs + `]}` (2) = 25
+                // Each proof: `"0x` (3) + 96 + `",` (2) = 101 bytes.
+                total += 26 + BYTES_PER_BLOB * 2 + proofs.len() * (48 * 2 + 5);
+            }
+            None => total += 4,
+        }
+    }
+    total
+}
+
+fn write_blobs_v1_json(
+    out: &mut Vec<u8>,
+    entries: &[Option<(&Blob, &ethrex_common::types::Commitment, &[Proof])>],
+) {
+    out.push(b'[');
+    for (idx, entry) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
+        }
+        match entry {
+            Some((blob, _, proofs)) if proofs.len() == 1 => {
+                out.extend_from_slice(br#"{"blob":""#);
+                serde_utils::push_hex_prefixed(out, *blob);
+                out.extend_from_slice(br#"","proof":""#);
+                serde_utils::push_hex_prefixed(out, &proofs[0]);
+                out.extend_from_slice(br#""}"#);
+            }
+            _ => out.extend_from_slice(b"null"),
+        }
+    }
+    out.push(b']');
+}
+
+fn write_blobs_v2_or_v3_json(
+    out: &mut Vec<u8>,
+    entries: &[Option<(&Blob, &ethrex_common::types::Commitment, &[Proof])>],
+    all_or_null: bool,
+) {
+    if all_or_null && entries.iter().any(Option::is_none) {
+        out.extend_from_slice(b"null");
+        return;
+    }
+    out.push(b'[');
+    for (idx, entry) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
+        }
+        match entry {
+            Some((blob, _, proofs)) => {
+                out.extend_from_slice(br#"{"blob":""#);
+                serde_utils::push_hex_prefixed(out, *blob);
+                out.extend_from_slice(br#"","proofs":["#);
+                for (p_idx, proof) in proofs.iter().enumerate() {
+                    if p_idx > 0 {
+                        out.push(b',');
+                    }
+                    out.push(b'"');
+                    serde_utils::push_hex_prefixed(out, proof);
+                    out.push(b'"');
+                }
+                out.extend_from_slice(br#"]}"#);
+            }
+            None => out.extend_from_slice(b"null"),
+        }
+    }
+    out.push(b']');
+}
+
+fn write_nulls_json(out: &mut Vec<u8>, count: usize, all_or_null: bool) {
+    if all_or_null && count > 0 {
+        out.extend_from_slice(b"null");
+        return;
+    }
+    out.push(b'[');
+    for idx in 0..count {
+        if idx > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(b"null");
+    }
+    out.push(b']');
+}
+
+fn wrap_jsonrpc_success(
+    id_json: &[u8],
+    estimated_result_bytes: usize,
+    write_result: impl FnOnce(&mut Vec<u8>),
+) -> Vec<u8> {
+    // `{"id":` (6) + id_json + `,"jsonrpc":"2.0","result":` (26) + result + `}` (1)
+    let mut out = Vec::with_capacity(estimated_result_bytes + id_json.len() + 34);
+    out.extend_from_slice(br#"{"id":"#);
+    out.extend_from_slice(id_json);
+    out.extend_from_slice(br#","jsonrpc":"2.0","result":"#);
+    write_result(&mut out);
+    out.push(b'}');
+    out
+}
+
+/// Fast path for single `engine_getBlobsV1/V2/V3` HTTP requests on Auth-RPC.
+///
+/// Serializes blobs and KZG proofs directly from the mempool under a single read lock into
+/// the final JSON-RPC response buffer using SIMD hex encoding — avoiding per-blob 128 KiB
+/// copies, `serde_json::Value` DOM construction, and Axum's second JSON serialization pass.
+///
+/// Returns `None` if `req.method` is not one of `engine_getBlobsV1/V2/V3`.
+pub(crate) fn try_handle_get_blobs_raw_json(
+    req: &RpcRequest,
+    context: &RpcApiContext,
+) -> Option<Result<Vec<u8>, RpcErr>> {
+    match req.method.as_str() {
+        "engine_getBlobsV1" => Some(handle_blobs_v1_raw_json(req, context)),
+        "engine_getBlobsV2" => Some(handle_blobs_v2_or_v3_raw_json(req, context, true)),
+        "engine_getBlobsV3" => Some(handle_blobs_v2_or_v3_raw_json(req, context, false)),
+        _ => None,
+    }
+}
+
+fn handle_blobs_v1_raw_json(req: &RpcRequest, context: &RpcApiContext) -> Result<Vec<u8>, RpcErr> {
+    let parsed = BlobsV1Request::parse(&req.params)?;
+    debug!("Received new engine request: Requested Blobs");
+
+    if head_is_osaka(context)? {
+        return Err(RpcErr::UnsupportedFork(
+            "getBlobsV1 engine only supported before Osaka".to_string(),
+        ));
+    }
+    if parsed.blob_versioned_hashes.len() > GET_BLOBS_V1_REQUEST_MAX_SIZE {
+        return Err(RpcErr::TooLargeRequest);
+    }
+    // Pre-serialize the request ID outside the mempool read lock so an arbitrarily large
+    // JSON-RPC string ID cannot delay mempool writers.
+    let id_json = serde_json::to_vec(&req.id).map_err(|e| RpcErr::Internal(e.to_string()))?;
+
+    Ok(context
+        .blockchain
+        .mempool
+        .with_blobs_data_by_versioned_hashes_and_proofs(
+            &parsed.blob_versioned_hashes,
+            BlobProofKind::Blob,
+            |entries| {
+                let est = estimate_v1_json_bytes(entries);
+                wrap_jsonrpc_success(&id_json, est, |out| write_blobs_v1_json(out, entries))
+            },
+        )?)
+}
+
+fn handle_blobs_v2_or_v3_raw_json(
+    req: &RpcRequest,
+    context: &RpcApiContext,
+    all_or_null: bool,
+) -> Result<Vec<u8>, RpcErr> {
+    let parsed = BlobsV2Request::parse(&req.params)?;
+    if all_or_null {
+        debug!("Received new engine request: Requested Blobs V2");
+    } else {
+        debug!("Received new engine request: Requested Blobs V3");
+    }
+
+    if parsed.blob_versioned_hashes.len() > GET_BLOBS_V1_REQUEST_MAX_SIZE {
+        return Err(RpcErr::TooLargeRequest);
+    }
+    let id_json = serde_json::to_vec(&req.id).map_err(|e| RpcErr::Internal(e.to_string()))?;
+    if !head_is_osaka(context)? {
+        let count = parsed.blob_versioned_hashes.len();
+        let est = if all_or_null && count > 0 {
+            4
+        } else {
+            2 + count * 5
+        };
+        return Ok(wrap_jsonrpc_success(&id_json, est, |out| {
+            write_nulls_json(out, count, all_or_null)
+        }));
+    }
+
+    Ok(context
+        .blockchain
+        .mempool
+        .with_blobs_data_by_versioned_hashes_and_proofs(
+            &parsed.blob_versioned_hashes,
+            BlobProofKind::Cell,
+            |entries| {
+                let est = if all_or_null && entries.iter().any(Option::is_none) {
+                    4
+                } else {
+                    estimate_v2_json_bytes(entries)
+                };
+                wrap_jsonrpc_success(&id_json, est, |out| {
+                    write_blobs_v2_or_v3_json(out, entries, all_or_null)
+                })
+            },
+        )?)
 }
 
 // ── engine_getBlobsV4 ────────────────────────────────────────────────────────
@@ -242,6 +480,7 @@ pub struct BlobCellsAndProofsV1 {
 /// Serde helper: serialize `Vec<Option<Bytes>>` as an array of hex strings or null.
 mod opt_bytes_vec {
     use bytes::Bytes;
+    use ethrex_common::serde_utils::push_hex_prefixed;
     use serde::Serializer;
 
     pub fn serialize<S>(value: &Vec<Option<Bytes>>, serializer: S) -> Result<S::Ok, S::Error>
@@ -250,9 +489,15 @@ mod opt_bytes_vec {
     {
         use serde::ser::SerializeSeq;
         let mut seq = serializer.serialize_seq(Some(value.len()))?;
+        let mut buf = Vec::new();
         for item in value {
             match item {
-                Some(b) => seq.serialize_element(&format!("0x{b:x}"))?,
+                Some(b) => {
+                    buf.clear();
+                    push_hex_prefixed(&mut buf, b);
+                    let hex = std::str::from_utf8(&buf).expect("hex_simd emits valid ASCII");
+                    seq.serialize_element(hex)?;
+                }
                 None => seq.serialize_element(&serde_json::Value::Null)?,
             }
         }
@@ -262,7 +507,7 @@ mod opt_bytes_vec {
 
 /// Serde helper: serialize `Vec<Option<Proof>>` as an array of hex strings or null.
 mod opt_proofs_vec {
-    use ethrex_common::types::Proof;
+    use ethrex_common::{serde_utils::push_hex_prefixed, types::Proof};
     use serde::Serializer;
 
     pub fn serialize<S>(value: &Vec<Option<Proof>>, serializer: S) -> Result<S::Ok, S::Error>
@@ -271,9 +516,15 @@ mod opt_proofs_vec {
     {
         use serde::ser::SerializeSeq;
         let mut seq = serializer.serialize_seq(Some(value.len()))?;
+        let mut buf = Vec::with_capacity(2 + 48 * 2);
         for item in value {
             match item {
-                Some(p) => seq.serialize_element(&format!("0x{}", hex::encode(p)))?,
+                Some(p) => {
+                    buf.clear();
+                    push_hex_prefixed(&mut buf, p);
+                    let hex = std::str::from_utf8(&buf).expect("hex_simd emits valid ASCII");
+                    seq.serialize_element(hex)?;
+                }
                 None => seq.serialize_element(&serde_json::Value::Null)?,
             }
         }
@@ -1081,6 +1332,64 @@ mod tests {
                 "cell at {position}"
             );
             assert!(proofs[position].is_some(), "proof at {position}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_blobs_raw_json_matches_value_handlers() {
+        let context = context_with_chain_config(true).await;
+        let (bundle, hashes) = sample_bundle_tagged(2);
+        context
+            .blockchain
+            .mempool
+            .add_blobs_bundle(H256::from_low_u64_be(99), bundle)
+            .unwrap();
+        let missing = H256::from_low_u64_be(0xdead);
+
+        let cases = [
+            ("engine_getBlobsV2", vec![hashes[0], hashes[1]]),
+            ("engine_getBlobsV2", vec![hashes[0], missing]),
+            ("engine_getBlobsV2", vec![]),
+            ("engine_getBlobsV3", vec![hashes[0], missing, hashes[1]]),
+            ("engine_getBlobsV3", vec![]),
+        ];
+
+        for (method, req_hashes) in cases {
+            let raw_param = RawValue::from_string(serde_json::to_string(&req_hashes).unwrap())
+                .expect("raw param");
+            let req = RpcRequest {
+                id: crate::utils::RpcRequestId::Number(7),
+                jsonrpc: "2.0".to_string(),
+                method: method.to_string(),
+                params: Some(vec![raw_param]),
+            };
+
+            let raw_bytes = try_handle_get_blobs_raw_json(&req, &context)
+                .expect("handled by fast path")
+                .expect("raw json ok");
+            let parsed_raw: Value = serde_json::from_slice(&raw_bytes).expect("valid json");
+
+            let expected_result = match method {
+                "engine_getBlobsV2" => BlobsV2Request {
+                    blob_versioned_hashes: req_hashes.clone(),
+                }
+                .handle(context.clone())
+                .await
+                .unwrap(),
+                "engine_getBlobsV3" => BlobsV3Request {
+                    blob_versioned_hashes: req_hashes.clone(),
+                }
+                .handle(context.clone())
+                .await
+                .unwrap(),
+                _ => unreachable!(),
+            };
+            let expected_envelope = serde_json::json!({
+                "id": 7,
+                "jsonrpc": "2.0",
+                "result": expected_result,
+            });
+            assert_eq!(parsed_raw, expected_envelope, "mismatch for {method}");
         }
     }
 }

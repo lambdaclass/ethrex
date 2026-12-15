@@ -583,7 +583,7 @@ mod tests {
                 assert!(inverse(&bases[0], &other, &m).is_none());
             }
             assert!(inverse(&[vec![1u8], bases[0].clone()].concat(), &exp, &m).is_none());
-            let mut not_prime = m.clone();
+            let mut not_prime = m;
             *not_prime.last_mut().unwrap() ^= 2;
             assert!(inverse(&bases[0], &exp, &not_prime).is_none());
         }

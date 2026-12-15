@@ -18,7 +18,12 @@
 //!   - `JUMPI`
 
 use crate::{
+    account::{
+        AccountStatus, LevmAccount, SLOT_FLAG_DIRTY, SLOT_FLAG_HAS_ORIGINAL,
+        SLOT_FLAG_READ_RECORDED, SLOT_FLAG_WARM,
+    },
     constants::WORD_SIZE_IN_BYTES_USIZE,
+    db::gen_db::AccountSnapshot,
     errors::{ExceptionalHalt, InternalError, OpcodeResult, VMError},
     gas_cost::{self, SSTORE_DEFAULT_DYNAMIC, SSTORE_STIPEND, STORAGE_CLEAR_REFUND_AMSTERDAM},
     memory::calculate_memory_size,
@@ -27,8 +32,8 @@ use crate::{
     utils::{size_offset_to_usize, u256_to_usize},
     vm::VM,
 };
-use ethrex_common::{H256, U256, types::Fork};
-use std::{mem, slice};
+use ethrex_common::{types::Fork, utils::u256_to_h256};
+use std::slice;
 
 /// Implementation for the `POP` opcode.
 pub struct OpPopHandler;
@@ -82,17 +87,25 @@ impl OpcodeHandler for OpMLoadHandler {
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
         // Stack-neutral: replace the top (the offset) with the loaded word in place.
         let offset = u256_to_usize(*vm.current_call_frame.stack.top_mut()?)?;
-        let new_size = calculate_memory_size(offset, WORD_SIZE_IN_BYTES_USIZE)?;
-        vm.current_call_frame
-            .increase_consumed_gas(gas_cost::mload(
-                new_size,
-                vm.current_call_frame.memory.len(),
-            )?)?;
-
-        let word = vm
-            .current_call_frame
-            .memory
-            .load_word_prerounded(offset, new_size)?;
+        let current_len = vm.current_call_frame.memory.len();
+        let word = if offset
+            .checked_add(WORD_SIZE_IN_BYTES_USIZE)
+            .is_some_and(|end| end <= current_len)
+        {
+            vm.current_call_frame
+                .increase_consumed_gas(gas_cost::MLOAD_STATIC)?;
+            #[expect(unsafe_code, reason = "offset + 32 <= current_len checked above")]
+            unsafe {
+                vm.current_call_frame.memory.load_word_in_bounds(offset)
+            }
+        } else {
+            let new_size = calculate_memory_size(offset, WORD_SIZE_IN_BYTES_USIZE)?;
+            vm.current_call_frame
+                .increase_consumed_gas(gas_cost::mload(new_size, current_len)?)?;
+            vm.current_call_frame
+                .memory
+                .load_word_prerounded(offset, new_size)?
+        };
         // MLOAD is stack-neutral: the top was validated by the `top_mut()?` read
         // above and the depth is unchanged, so skip the redundant bounds check.
         #[expect(unsafe_code, reason = "top validated above; MLOAD is stack-neutral")]
@@ -112,23 +125,35 @@ impl OpcodeHandler for OpMStoreHandler {
         let [offset, value] = *vm.current_call_frame.stack.pop()?;
 
         // Handle debug text printing for solidity contracts that enable it.
+        #[cfg(feature = "debug")]
         if vm.debug_mode.enabled && vm.debug_mode.handle_debug(offset, value)? {
             return Ok(OpcodeResult::Continue);
         }
 
         let offset = u256_to_usize(offset)?;
-        // Round the new memory size up to a word once, then reuse it for both the
-        // gas charge and the store (store_word would otherwise re-round it).
-        let new_size = calculate_memory_size(offset, WORD_SIZE_IN_BYTES_USIZE)?;
-        vm.current_call_frame
-            .increase_consumed_gas(gas_cost::mstore(
-                new_size,
-                vm.current_call_frame.memory.len(),
-            )?)?;
-
-        vm.current_call_frame
-            .memory
-            .store_word_prerounded(offset, value, new_size)?;
+        let current_len = vm.current_call_frame.memory.len();
+        if offset
+            .checked_add(WORD_SIZE_IN_BYTES_USIZE)
+            .is_some_and(|end| end <= current_len)
+        {
+            vm.current_call_frame
+                .increase_consumed_gas(gas_cost::MSTORE_STATIC)?;
+            #[expect(unsafe_code, reason = "offset + 32 <= current_len checked above")]
+            unsafe {
+                vm.current_call_frame
+                    .memory
+                    .store_word_in_bounds(offset, value);
+            }
+        } else {
+            // Round the new memory size up to a word once, then reuse it for both the
+            // gas charge and the store (store_word would otherwise re-round it).
+            let new_size = calculate_memory_size(offset, WORD_SIZE_IN_BYTES_USIZE)?;
+            vm.current_call_frame
+                .increase_consumed_gas(gas_cost::mstore(new_size, current_len)?)?;
+            vm.current_call_frame
+                .memory
+                .store_word_prerounded(offset, value, new_size)?;
+        }
 
         Ok(OpcodeResult::Continue)
     }
@@ -239,22 +264,61 @@ pub struct OpSLoadHandler;
 impl OpcodeHandler for OpSLoadHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
-        let storage_slot_key = vm.current_call_frame.stack.pop1()?;
+        let storage_slot_key = *vm.current_call_frame.stack.top_mut()?;
         let address = vm.current_call_frame.to;
-        let key = {
-            #[expect(unsafe_code)]
-            unsafe {
-                let mut hash = mem::transmute::<U256, H256>(storage_slot_key);
-                hash.0.reverse();
-                hash
+        let key = u256_to_h256(storage_slot_key);
+        let tx_epoch = vm.tx_epoch;
+        let fork = vm.env.config.fork;
+
+        // Single-lookup fast path for slots already resident in `account.storage.entries`.
+        if let Some(account) = vm.db.current_accounts_state.get_mut(&address)
+            && let Some(entry) = account.storage.entries.get_mut(&key)
+        {
+            let was_warm_entry = entry.is_warm(tx_epoch);
+            let pre_warmed = !was_warm_entry
+                && vm.substate.has_access_list_slots
+                && vm.substate.is_slot_accessed(&address, &key);
+            let was_cold = !was_warm_entry && !pre_warmed;
+
+            vm.current_call_frame
+                .increase_consumed_gas(gas_cost::sload(was_cold, fork)?)?;
+
+            entry.sync_epoch(tx_epoch);
+            entry.flags |= SLOT_FLAG_WARM;
+            if was_cold && !vm.substate.checkpoints.is_empty() {
+                vm.substate
+                    .journal
+                    .push(crate::vm::SubstateJournalEntry::AccessedSlot(address, key));
             }
-        };
+            let value = entry.current;
+            if (entry.flags & SLOT_FLAG_READ_RECORDED) == 0
+                && !vm.db.reads_paused
+                && let Some(reads) = vm.db.tx_reads.as_mut()
+            {
+                reads.slots.entry((address, key)).or_insert(value);
+                entry.flags |= SLOT_FLAG_READ_RECORDED;
+            }
+
+            // Record to BAL AFTER gas check passes per EIP-7928
+            vm.record_storage_slot_to_bal(address, storage_slot_key);
+
+            // EIP-8141 mempool validation-trace: SLOAD restricted to the sender's storage.
+            if vm.validation_observer.active {
+                vm.validation_check_sload(address, key);
+            }
+
+            *vm.current_call_frame.stack.top_mut()? = value;
+            return Ok(OpcodeResult::Continue);
+        }
+
+        // Cold-in-block DB miss: check access list for pre-warming, charge gas BEFORE
+        // hitting the backing store or recording BAL/tx_reads, then populate a warm `SlotEntry`.
+        let pre_warmed =
+            vm.substate.has_access_list_slots && vm.substate.is_slot_accessed(&address, &key);
+        let was_cold = !pre_warmed;
 
         vm.current_call_frame
-            .increase_consumed_gas(gas_cost::sload(
-                vm.substate.add_accessed_slot(address, key),
-                vm.env.config.fork,
-            )?)?;
+            .increase_consumed_gas(gas_cost::sload(was_cold, fork)?)?;
 
         // Record to BAL AFTER gas check passes per EIP-7928
         vm.record_storage_slot_to_bal(address, storage_slot_key);
@@ -264,8 +328,15 @@ impl OpcodeHandler for OpSLoadHandler {
             vm.validation_check_sload(address, key);
         }
 
-        let value = vm.get_storage_value(address, key)?;
-        vm.current_call_frame.stack.push(value)?;
+        let value = vm
+            .db
+            .fetch_and_insert_warm_slot(address, key, tx_epoch, None)?;
+        if was_cold && !vm.substate.checkpoints.is_empty() {
+            vm.substate
+                .journal
+                .push(crate::vm::SubstateJournalEntry::AccessedSlot(address, key));
+        }
+        *vm.current_call_frame.stack.top_mut()? = value;
 
         Ok(OpcodeResult::Continue)
     }
@@ -290,12 +361,8 @@ impl OpcodeHandler for OpSStoreHandler {
 
         let [storage_slot_key, value] = *vm.current_call_frame.stack.pop()?;
         let to = vm.current_call_frame.to;
-        #[expect(unsafe_code)]
-        let key = unsafe {
-            let mut hash = mem::transmute::<U256, H256>(storage_slot_key);
-            hash.0.reverse();
-            hash
-        };
+        let key = u256_to_h256(storage_slot_key);
+        let tx_epoch = vm.tx_epoch;
 
         if fork >= Fork::Amsterdam {
             // EIP-8038 prices the cold storage access independently of the 2300
@@ -305,7 +372,7 @@ impl OpcodeHandler for OpSStoreHandler {
             // `max(access_cost, SSTORE_STIPEND + 1)` per EELS `check_gas`
             // (amsterdam/vm/instructions/storage.py::sstore), and only mark the
             // slot accessed / record the BAL read once this gate passes.
-            let is_cold = !vm.substate.is_slot_accessed(&to, &key);
+            let is_cold = !vm.is_storage_slot_accessed(&to, &key);
             let access_cost = if is_cold {
                 gas_cost::cold_storage_access_cost(fork)
             } else {
@@ -317,6 +384,242 @@ impl OpcodeHandler for OpSStoreHandler {
                 .ok_or(InternalError::Overflow)?;
             vm.current_call_frame
                 .check_gas(access_cost.max(sstore_stipend_floor))?;
+        }
+
+        // Single-lookup fast path for resident storage slots: keep the account and unified
+        // `SlotEntry` borrowed via safe field splitting through gas & refund computation, then
+        // update `*entry` in place without repeating any account, storage, or access-set lookups.
+        if !vm.validation_observer.active
+            && let Some(account) = vm.db.current_accounts_state.get_mut(&to)
+        {
+            let LevmAccount {
+                info,
+                storage,
+                has_storage,
+                status,
+                exists,
+            } = account;
+            if let Some(entry) = storage.entries.get_mut(&key) {
+                let current_value = entry.current;
+                let was_warm_entry = entry.is_warm(tx_epoch);
+                let pre_warmed = !was_warm_entry
+                    && vm.substate.has_access_list_slots
+                    && vm.substate.is_slot_accessed(&to, &key);
+                let storage_slot_was_cold = !was_warm_entry && !pre_warmed;
+
+                entry.sync_epoch(tx_epoch);
+                if (entry.flags & SLOT_FLAG_WARM) == 0 {
+                    entry.flags |= SLOT_FLAG_WARM;
+                    if storage_slot_was_cold && !vm.substate.checkpoints.is_empty() {
+                        vm.substate
+                            .journal
+                            .push(crate::vm::SubstateJournalEntry::AccessedSlot(to, key));
+                    }
+                }
+                let original_value = if (entry.flags & SLOT_FLAG_HAS_ORIGINAL) != 0 {
+                    vm.substate
+                        .tx_originals
+                        .get(
+                            usize::try_from(entry.original_idx)
+                                .map_err(|_| InternalError::Slicing)?,
+                        )
+                        .copied()
+                        .ok_or(InternalError::Slicing)?
+                } else {
+                    entry.original_idx = vm.substate.record_tx_original(current_value)?;
+                    entry.flags |= SLOT_FLAG_HAS_ORIGINAL;
+                    if !vm.substate.checkpoints.is_empty() {
+                        vm.substate
+                            .journal
+                            .push(crate::vm::SubstateJournalEntry::SlotOriginal(to, key));
+                    }
+                    current_value
+                };
+                if (entry.flags & SLOT_FLAG_READ_RECORDED) == 0
+                    && !vm.db.reads_paused
+                    && let Some(reads) = vm.db.tx_reads.as_mut()
+                {
+                    reads.slots.entry((to, key)).or_insert(current_value);
+                    entry.flags |= SLOT_FLAG_READ_RECORDED;
+                }
+
+                if let Some(recorder) = vm.db.bal_recorder.as_mut() {
+                    recorder.record_storage_read(to, storage_slot_key);
+                }
+
+                let needs_state_gas = fork >= Fork::Amsterdam
+                    && value != current_value
+                    && current_value == original_value
+                    && original_value.is_zero()
+                    && !value.is_zero();
+
+                vm.current_call_frame
+                    .increase_consumed_gas(gas_cost::sstore(
+                        original_value,
+                        current_value,
+                        value,
+                        storage_slot_was_cold,
+                        fork,
+                    )?)?;
+
+                let is_zero_to_n_to_zero_amsterdam = fork >= Fork::Amsterdam
+                    && value != current_value
+                    && current_value != original_value
+                    && value == original_value
+                    && original_value.is_zero();
+
+                if !needs_state_gas && !is_zero_to_n_to_zero_amsterdam {
+                    if value != current_value {
+                        let (remove_slot_cost, restore_empty_slot_cost, restore_slot_cost): (
+                            i64,
+                            i64,
+                            i64,
+                        ) = if fork >= Fork::Amsterdam {
+                            (STORAGE_CLEAR_REFUND_AMSTERDAM, 10000, 10000)
+                        } else {
+                            (4800, 19900, 2800)
+                        };
+
+                        let mut delta = 0i64;
+                        #[expect(
+                            clippy::arithmetic_side_effects,
+                            reason = "delta additions are bounded by known constants"
+                        )]
+                        if current_value == original_value {
+                            if !original_value.is_zero() && value.is_zero() {
+                                delta += remove_slot_cost;
+                            }
+                        } else {
+                            if !original_value.is_zero() {
+                                if current_value.is_zero() {
+                                    delta -= remove_slot_cost;
+                                } else if value.is_zero() {
+                                    delta += remove_slot_cost;
+                                }
+                            }
+
+                            if value == original_value {
+                                if original_value.is_zero() {
+                                    delta += restore_empty_slot_cost;
+                                } else {
+                                    delta += restore_slot_cost;
+                                }
+                            }
+                        }
+
+                        match vm.substate.refunded_gas.checked_add_signed(delta) {
+                            Some(refunded_gas) => vm.substate.refunded_gas = refunded_gas,
+                            None if delta < 0 => return Err(InternalError::Underflow.into()),
+                            None => return Err(InternalError::Overflow.into()),
+                        }
+
+                        vm.state_journal.record_slot_with_entry(
+                            to,
+                            key,
+                            current_value,
+                            &mut entry.journal_epoch,
+                        );
+                        if let Some(recorder) = vm.db.bal_recorder.as_mut() {
+                            recorder.capture_pre_storage(to, storage_slot_key, current_value);
+                            recorder.record_storage_write(to, storage_slot_key, value);
+                        }
+                        if let Some(touched) = vm.db.tx_touched.as_mut() {
+                            if touched.slots.last() != Some(&(to, key)) {
+                                touched.slots.push((to, key));
+                            }
+                            if touched.accounts.last() != Some(&to) {
+                                touched.accounts.push(to);
+                            }
+                        }
+                        if let Some(tracker) = &mut vm.db.accessed_accounts {
+                            tracker.insert(to);
+                        }
+                        if !vm.db.reads_paused
+                            && let Some(reads) = vm.db.tx_reads.as_mut()
+                        {
+                            reads.accounts.entry(to).or_insert_with(|| AccountSnapshot {
+                                info: info.clone(),
+                                status: status.clone(),
+                                has_storage: *has_storage,
+                                exists: *exists,
+                            });
+                        }
+                        if *status == AccountStatus::Unmodified {
+                            vm.db.dirty_accounts.push(to);
+                        }
+                        vm.state_journal.record_account_parts(
+                            to,
+                            info,
+                            status,
+                            *has_storage,
+                            *exists,
+                        );
+                        if *status == AccountStatus::Unmodified {
+                            *status = AccountStatus::Modified;
+                        } else if *status == AccountStatus::Destroyed {
+                            *status = AccountStatus::DestroyedModified;
+                        }
+                        *exists = true;
+                        if (entry.flags & SLOT_FLAG_DIRTY) == 0 {
+                            entry.flags |= SLOT_FLAG_DIRTY;
+                            storage.dirty_slots.push((key, current_value));
+                            vm.db.pending_dirty_slots = vm.db.pending_dirty_slots.saturating_add(1);
+                        }
+                        entry.current = value;
+                    }
+                    return Ok(OpcodeResult::Continue);
+                }
+
+                // Amsterdam state-gas creation or 0->N->0 refund: release the account borrow and
+                // run the state-gas / refund / storage update steps (gas & BAL read already done).
+                if needs_state_gas {
+                    vm.increase_state_gas(vm.state_gas_storage_set)?;
+                }
+                if value != current_value {
+                    let (remove_slot_cost, restore_empty_slot_cost, restore_slot_cost): (
+                        i64,
+                        i64,
+                        i64,
+                    ) = (STORAGE_CLEAR_REFUND_AMSTERDAM, 10000, 10000);
+                    let mut delta = 0i64;
+                    #[expect(
+                        clippy::arithmetic_side_effects,
+                        reason = "delta additions are bounded by known constants"
+                    )]
+                    if current_value == original_value {
+                        if !original_value.is_zero() && value.is_zero() {
+                            delta += remove_slot_cost;
+                        }
+                    } else {
+                        if !original_value.is_zero() {
+                            if current_value.is_zero() {
+                                delta -= remove_slot_cost;
+                            } else if value.is_zero() {
+                                delta += remove_slot_cost;
+                            }
+                        }
+                        if value == original_value {
+                            if original_value.is_zero() {
+                                delta += restore_empty_slot_cost;
+                            } else {
+                                delta += restore_slot_cost;
+                            }
+                        }
+                    }
+                    match vm.substate.refunded_gas.checked_add_signed(delta) {
+                        Some(refunded_gas) => vm.substate.refunded_gas = refunded_gas,
+                        None if delta < 0 => return Err(InternalError::Underflow.into()),
+                        None => return Err(InternalError::Overflow.into()),
+                    }
+                }
+                if is_zero_to_n_to_zero_amsterdam {
+                    vm.credit_state_gas_refund(vm.state_gas_storage_set)?;
+                }
+                if value != current_value {
+                    vm.update_account_storage(to, key, storage_slot_key, value, current_value)?;
+                }
+                return Ok(OpcodeResult::Continue);
+            }
         }
 
         let (current_value, original_value, storage_slot_was_cold) =
@@ -440,11 +743,79 @@ impl OpcodeHandler for OpJumpDestHandler {
     }
 }
 
+/// Polls `vm.cancel_atomic` / `vm.cancel_check` before charging gas or popping jump operands,
+/// rewinding `pc` to the `JUMP`/`JUMPI` opcode on both cancellation and panic unwind and
+/// refreshing `Memory::cached_base` on the general callback path so resuming or inspecting the VM
+/// sees an exact pre-jump checkpoint matching `run_dispatch_fast` and `run_dispatch_tco`.
+#[cold]
+#[inline(never)]
+fn poll_jump_cancel(vm: &mut VM<'_>) -> Result<(), VMError> {
+    if vm.cancel_check.is_none()
+        && let Some(atomic) = vm.cancel_atomic
+    {
+        if atomic.poll_with_progress() {
+            vm.current_call_frame.pc = vm.current_call_frame.pc.saturating_sub(1);
+            vm.opcode_tracer.rollback_last_step();
+            return Err(VMError::from(crate::errors::InternalError::Custom(
+                "execution cancelled".to_string(),
+            )));
+        }
+        return Ok(());
+    }
+
+    struct JumpCancelGuard<'a> {
+        call_frame: &'a mut crate::call_frame::CallFrame,
+        opcode_tracer: &'a mut crate::opcode_tracer::LevmOpcodeTracer,
+        completed: bool,
+    }
+    impl Drop for JumpCancelGuard<'_> {
+        #[inline]
+        fn drop(&mut self) {
+            self.call_frame.memory.refresh_cached_base_no_alloc();
+            if !self.completed {
+                self.call_frame.pc = self.call_frame.pc.saturating_sub(1);
+                self.opcode_tracer.rollback_last_step();
+            }
+        }
+    }
+    let cancel_atomic = vm.cancel_atomic;
+    let cancel_check = vm.cancel_check;
+    let mut guard = JumpCancelGuard {
+        call_frame: &mut vm.current_call_frame,
+        opcode_tracer: &mut vm.opcode_tracer,
+        completed: false,
+    };
+    let cancelled = cancel_atomic.is_some_and(|a| a.poll_with_progress())
+        || cancel_check.is_some_and(|check| check());
+    if cancelled {
+        let _ = guard.call_frame.memory.refresh_cached_base();
+        return Err(VMError::from(crate::errors::InternalError::Custom(
+            "execution cancelled".to_string(),
+        )));
+    }
+    guard.call_frame.memory.refresh_cached_base()?;
+    guard.completed = true;
+    Ok(())
+}
+
 /// Implementation for the `JUMP` opcode.
 pub struct OpJumpHandler;
 impl OpcodeHandler for OpJumpHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
+        if vm.cancel_check.is_some() || vm.cancel_atomic.is_some() {
+            if vm.current_call_frame.check_gas(gas_cost::JUMP).is_err() {
+                vm.current_call_frame
+                    .increase_consumed_gas(gas_cost::JUMP)?;
+            }
+            if vm.current_call_frame.stack.peek::<1>().is_err() {
+                vm.current_call_frame
+                    .increase_consumed_gas(gas_cost::JUMP)?;
+                return Err(ExceptionalHalt::StackUnderflow.into());
+            }
+            poll_jump_cancel(vm)?;
+        }
+
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::JUMP)?;
 
@@ -460,6 +831,21 @@ pub struct OpJumpIHandler;
 impl OpcodeHandler for OpJumpIHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
+        if vm.cancel_check.is_some() || vm.cancel_atomic.is_some() {
+            if vm.current_call_frame.check_gas(gas_cost::JUMPI).is_err() {
+                vm.current_call_frame
+                    .increase_consumed_gas(gas_cost::JUMPI)?;
+            }
+            let Ok(&[_target, condition]) = vm.current_call_frame.stack.peek::<2>() else {
+                vm.current_call_frame
+                    .increase_consumed_gas(gas_cost::JUMPI)?;
+                return Err(ExceptionalHalt::StackUnderflow.into());
+            };
+            if !condition.is_zero() {
+                poll_jump_cancel(vm)?;
+            }
+        }
+
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::JUMPI)?;
 
@@ -482,6 +868,7 @@ impl OpcodeHandler for OpJumpIHandler {
 /// `synthesize_step` after the gas is charged — including when that charge is
 /// what runs the frame out of gas, so the trace keeps the step an unfused
 /// dispatch would have logged.
+#[inline(always)]
 fn jump(vm: &mut VM<'_>, target: usize, parent_gas_cost: u64) -> Result<(), VMError> {
     // Check target address validity: the target has to be a JUMPDEST that is not part
     // of a literal (aka. a PUSH immediate). Both are answered by the bitmap, which only
@@ -561,7 +948,7 @@ fn build_jumpdest_step(vm: &VM<'_>, target: usize) -> ethrex_common::tracing::Op
         Vec::new()
     };
     let return_data = if cfg.enable_return_data {
-        vm.current_call_frame.sub_return_data.clone()
+        vm.current_call_frame.sub_return_data.clone().into_bytes()
     } else {
         Bytes::new()
     };

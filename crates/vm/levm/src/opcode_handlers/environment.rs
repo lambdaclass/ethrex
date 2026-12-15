@@ -23,11 +23,10 @@ use crate::{
     gas_cost::{self},
     memory::calculate_memory_size,
     opcode_handlers::OpcodeHandler,
-    utils::{size_offset_to_usize, u256_to_usize, word_to_address},
+    utils::{address_to_word, size_offset_to_usize, u256_to_usize, word_to_address},
     vm::VM,
 };
-use ethrex_common::U256;
-use std::mem;
+use ethrex_common::{U256, utils::u256_from_big_endian_const};
 
 /// Implementation for the `ADDRESS` opcode.
 pub struct OpAddressHandler;
@@ -37,13 +36,9 @@ impl OpcodeHandler for OpAddressHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::ADDRESS)?;
 
-        #[expect(unsafe_code, reason = "safe")]
-        vm.current_call_frame.stack.push(U256(unsafe {
-            let mut bytes: [u8; 32] = [0; 32];
-            bytes[12..].copy_from_slice(&vm.current_call_frame.to.0);
-            bytes.reverse();
-            mem::transmute_copy::<[u8; 32], [u64; 4]>(&bytes)
-        }))?;
+        vm.current_call_frame
+            .stack
+            .push(address_to_word(vm.current_call_frame.to))?;
 
         Ok(OpcodeResult::Continue)
     }
@@ -55,11 +50,16 @@ impl OpcodeHandler for OpBalanceHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
         let address = word_to_address(vm.current_call_frame.stack.pop1()?);
-        vm.current_call_frame
-            .increase_consumed_gas(gas_cost::balance(
-                vm.substate.add_accessed_address(address),
-                vm.env.config.fork,
-            )?)?;
+        let is_cold = vm.substate.add_accessed_address(address);
+        if let Err(err) = vm
+            .current_call_frame
+            .increase_consumed_gas(gas_cost::balance(is_cold, vm.env.config.fork)?)
+        {
+            if is_cold {
+                vm.db.observe_cold_check(address);
+            }
+            return Err(err.into());
+        }
 
         // State access AFTER gas check passes
         vm.db.observe_balance(address);
@@ -84,13 +84,9 @@ impl OpcodeHandler for OpOriginHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::ORIGIN)?;
 
-        #[expect(unsafe_code, reason = "safe")]
-        vm.current_call_frame.stack.push(U256(unsafe {
-            let mut bytes: [u8; 32] = [0; 32];
-            bytes[12..].copy_from_slice(&vm.env.origin.0);
-            bytes.reverse();
-            mem::transmute_copy::<[u8; 32], [u64; 4]>(&bytes)
-        }))?;
+        vm.current_call_frame
+            .stack
+            .push(address_to_word(vm.env.origin))?;
 
         Ok(OpcodeResult::Continue)
     }
@@ -118,13 +114,9 @@ impl OpcodeHandler for OpCallerHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::CALLER)?;
 
-        #[expect(unsafe_code, reason = "safe")]
-        vm.current_call_frame.stack.push(U256(unsafe {
-            let mut bytes: [u8; 32] = [0; 32];
-            bytes[12..].copy_from_slice(&vm.current_call_frame.msg_sender.0);
-            bytes.reverse();
-            mem::transmute_copy::<[u8; 32], [u64; 4]>(&bytes)
-        }))?;
+        vm.current_call_frame
+            .stack
+            .push(address_to_word(vm.current_call_frame.msg_sender))?;
 
         Ok(OpcodeResult::Continue)
     }
@@ -154,11 +146,12 @@ impl OpcodeHandler for OpCallDataLoadHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::CALLDATALOAD)?;
 
-        let value = match usize::try_from(vm.current_call_frame.stack.pop1()?) {
+        let slot = vm.current_call_frame.stack.top_mut()?;
+        let value = match usize::try_from(*slot) {
             Ok(offset) => vm.current_call_frame.calldata.load_word(offset)?,
             Err(_) => U256::zero(),
         };
-        vm.current_call_frame.stack.push(value)?;
+        *slot = value;
 
         Ok(OpcodeResult::Continue)
     }
@@ -268,11 +261,16 @@ impl OpcodeHandler for OpExtCodeSizeHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
         let address = word_to_address(vm.current_call_frame.stack.pop1()?);
-        vm.current_call_frame
-            .increase_consumed_gas(gas_cost::extcodesize(
-                vm.substate.add_accessed_address(address),
-                vm.env.config.fork,
-            )?)?;
+        let is_cold = vm.substate.add_accessed_address(address);
+        if let Err(err) = vm
+            .current_call_frame
+            .increase_consumed_gas(gas_cost::extcodesize(is_cold, vm.env.config.fork)?)
+        {
+            if is_cold {
+                vm.db.observe_cold_check(address);
+            }
+            return Err(err.into());
+        }
 
         // EIP-8141 mempool validation-trace: EXTCODESIZE target must exist and
         // not be EIP-7702-delegated (sender exempt).
@@ -304,14 +302,22 @@ impl OpcodeHandler for OpExtCodeCopyHandler {
         let (len, dst_offset) = size_offset_to_usize(len, dst_offset)?;
         let src_offset = u256_to_usize(src_offset).unwrap_or(usize::MAX);
 
-        vm.current_call_frame
+        let is_cold = vm.substate.add_accessed_address(address);
+        if let Err(err) = vm
+            .current_call_frame
             .increase_consumed_gas(gas_cost::extcodecopy(
                 len,
                 calculate_memory_size(dst_offset, len)?,
                 vm.current_call_frame.memory.len(),
-                vm.substate.add_accessed_address(address),
+                is_cold,
                 vm.env.config.fork,
-            )?)?;
+            )?)
+        {
+            if is_cold {
+                vm.db.observe_cold_check(address);
+            }
+            return Err(err.into());
+        }
 
         // Record address touch for BAL (after gas check passes)
         if let Some(recorder) = vm.db.bal_recorder.as_mut() {
@@ -355,11 +361,16 @@ impl OpcodeHandler for OpExtCodeHashHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
         let address = word_to_address(vm.current_call_frame.stack.pop1()?);
-        vm.current_call_frame
-            .increase_consumed_gas(gas_cost::extcodehash(
-                vm.substate.add_accessed_address(address),
-                vm.env.config.fork,
-            )?)?;
+        let is_cold = vm.substate.add_accessed_address(address);
+        if let Err(err) = vm
+            .current_call_frame
+            .increase_consumed_gas(gas_cost::extcodehash(is_cold, vm.env.config.fork)?)
+        {
+            if is_cold {
+                vm.db.observe_cold_check(address);
+            }
+            return Err(err.into());
+        }
 
         // EIP-8141 mempool validation-trace: EXTCODEHASH target must exist and
         // not be EIP-7702-delegated (sender exempt).
@@ -379,12 +390,9 @@ impl OpcodeHandler for OpExtCodeHashHandler {
         if account_is_empty {
             vm.current_call_frame.stack.push_zero()?;
         } else {
-            #[expect(unsafe_code, reason = "safe")]
-            vm.current_call_frame.stack.push(U256(unsafe {
-                let mut bytes = account_code_hash;
-                bytes.reverse();
-                mem::transmute_copy::<[u8; 32], [u64; 4]>(&bytes)
-            }))?;
+            vm.current_call_frame
+                .stack
+                .push(u256_from_big_endian_const(account_code_hash))?;
         }
 
         Ok(OpcodeResult::Continue)
@@ -423,11 +431,10 @@ impl OpcodeHandler for OpReturnDataCopyHandler {
                 len,
             )?)?;
 
-        #[expect(
-            clippy::arithmetic_side_effects,
-            reason = "src_offset and len are validated by memory expansion"
-        )]
-        if src_offset + len > vm.current_call_frame.sub_return_data.len() {
+        if src_offset
+            .checked_add(len)
+            .is_none_or(|end| end > vm.current_call_frame.sub_return_data.len())
+        {
             return Err(ExceptionalHalt::OutOfBounds.into());
         }
 

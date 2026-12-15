@@ -94,10 +94,16 @@ fn sender_address() -> Address {
 /// rich-account alloc plus a predeployed SSTORE contract) into a fresh
 /// in-memory store. Returns the store and its chain id.
 async fn setup_store() -> (Store, u64) {
+    store_from_genesis(load_genesis()).await
+}
+
+fn load_genesis() -> Genesis {
     let file = File::open(workspace_root().join("fixtures/genesis/l1-bal-content.json"))
         .expect("open l1-bal-content genesis");
-    let genesis: Genesis =
-        serde_json::from_reader(BufReader::new(file)).expect("parse l1-bal-content genesis");
+    serde_json::from_reader(BufReader::new(file)).expect("parse l1-bal-content genesis")
+}
+
+async fn store_from_genesis(genesis: Genesis) -> (Store, u64) {
     let chain_id = genesis.config.chain_id;
     let mut store = Store::new("store.db", EngineType::InMemory).expect("build in-memory store");
     store
@@ -241,6 +247,84 @@ fn eip1559_tx(chain_id: u64, nonce: u64, to: TxKind, value: U256, data: Bytes) -
         data,
         ..Default::default()
     })
+}
+
+#[tokio::test]
+async fn amsterdam_replay_matches_state_and_receipts_across_executors() {
+    let mut genesis = load_genesis();
+    // Store calldata word 0 in slot 0. Revert on value 2, otherwise emit LOG0.
+    genesis
+        .alloc
+        .get_mut(&SSTORE_CONTRACT_ADDRESS)
+        .unwrap()
+        .code = Bytes::from_static(&[
+        0x5f, 0x35, 0x80, 0x5f, 0x55, 0x60, 0x02, 0x14, 0x60, 0x0f, 0x57, 0x5f, 0x5f, 0xa0, 0x00,
+        0x5b, 0x5f, 0x5f, 0xfd,
+    ]);
+    let (build_store, chain_id) = store_from_genesis(genesis.clone()).await;
+    let producer = parallel_blockchain(build_store.clone());
+    let parent = build_store.get_block_header(0).unwrap().unwrap();
+    let signer: Signer = LocalSigner::new(test_secret_key()).into();
+    for (nonce, word) in [(0, 1_u8), (1, 2), (2, 3)] {
+        let mut calldata = [0; 32];
+        calldata[31] = word;
+        let tx = eip1559_tx(
+            chain_id,
+            nonce,
+            TxKind::Call(SSTORE_CONTRACT_ADDRESS),
+            U256::zero(),
+            Bytes::copy_from_slice(&calldata),
+        );
+        producer
+            .add_transaction_to_pool(sign(tx, &signer).await)
+            .await
+            .expect("admit replay transaction");
+    }
+    let (block, bal, expected_receipts) =
+        build_block_with_txs(&build_store, &producer, &parent).await;
+    assert_eq!(block.body.transactions.len(), 3);
+    assert_eq!(
+        expected_receipts
+            .iter()
+            .map(|receipt| (receipt.succeeded, receipt.logs.len()))
+            .collect::<Vec<_>>(),
+        [(true, 1), (false, 0), (true, 1)],
+    );
+
+    let bal = Arc::new(bal);
+    let hash = block.hash();
+    for parallel in [false, true] {
+        let (store, _) = store_from_genesis(genesis.clone()).await;
+        let importer = Blockchain::new(
+            store.clone(),
+            BlockchainOptions {
+                bal_parallel_exec_enabled: parallel,
+                ..Default::default()
+            },
+        );
+        let rebuilt_bal = importer
+            .add_block_pipeline_bal(block.clone(), Some(bal.clone()))
+            .unwrap_or_else(|err| panic!("replay with parallel={parallel}: {err}"));
+        // The parallel executor uses the supplied BAL. The sequential executor records it.
+        assert_eq!(rebuilt_bal.as_ref(), (!parallel).then_some(bal.as_ref()));
+        let stored = store.get_block_header_by_hash(hash).unwrap().unwrap();
+        assert_eq!(stored.state_root, block.header.state_root);
+        assert_eq!(stored.receipts_root, block.header.receipts_root);
+        assert_eq!(stored.gas_used, block.header.gas_used);
+        assert_eq!(stored.logs_bloom, block.header.logs_bloom);
+        assert_eq!(
+            store.get_receipts_for_block(&hash).await.unwrap(),
+            expected_receipts,
+            "stored receipts with parallel={parallel}",
+        );
+        assert_eq!(
+            store
+                .get_storage_at_root(stored.state_root, SSTORE_CONTRACT_ADDRESS, H256::zero())
+                .unwrap(),
+            Some(U256::from(3)),
+            "post-state with parallel={parallel}",
+        );
+    }
 }
 
 // --- 4.4: no-op balance entry (Phase 1, finding #3/#4) ---
@@ -1132,4 +1216,76 @@ async fn parallel_path_names_the_lowest_unaccessed_account() {
         message.contains(&format!("account {lowest:?} has no mutations")),
         "got: {message}"
     );
+}
+
+// --- forged BAL balance that overflows a later credit ---
+//
+// The parallel path seeds each transaction's state from the supplied BAL. A BAL
+// that declares an absurd intermediate balance (U256::MAX) for an account a later
+// transaction credits makes that credit overflow inside LEVM before any BAL
+// comparison runs. The overflow follows from the block's own BAL, so the block must
+// be rejected as invalid (and with the BAL error text the EEST exception mappers
+// expect), never reported as a local failure the engine API would retry.
+#[tokio::test]
+async fn parallel_path_rejects_forged_bal_balance_that_overflows_a_credit() {
+    let signer: Signer = LocalSigner::new(test_secret_key()).into();
+    let (build_store, chain_id) = setup_store().await;
+    let build_blockchain = parallel_blockchain(build_store.clone());
+    let genesis_header = build_store.get_block_header(0).unwrap().unwrap();
+    for nonce in 0..2 {
+        let tx = sign(
+            eip1559_tx(
+                chain_id,
+                nonce,
+                TxKind::Call(RECIPIENT_ADDRESS),
+                U256::one(),
+                Bytes::new(),
+            ),
+            &signer,
+        )
+        .await;
+        build_blockchain
+            .add_transaction_to_pool(tx)
+            .await
+            .expect("tx should enter pool");
+    }
+    let (block, bal, receipts) =
+        build_block_with_txs(&build_store, &build_blockchain, &genesis_header).await;
+    assert_eq!(
+        block.body.transactions.len(),
+        2,
+        "both transfers must be included"
+    );
+    assert!(receipts.iter().all(|r| r.succeeded), "{receipts:?}");
+
+    // Forge the recipient's balance after tx 0 (index 1) to U256::MAX: tx 1 is
+    // seeded with it and its 1-wei credit overflows.
+    let mut accounts = bal.accounts().to_vec();
+    let recipient = accounts
+        .iter_mut()
+        .find(|a| a.address == RECIPIENT_ADDRESS)
+        .expect("the recipient's balance changes are in the BAL");
+    let mut changes = recipient.balance_changes.clone();
+    let after_tx0 = changes
+        .iter_mut()
+        .find(|c| c.block_access_index == 1)
+        .expect("tx 0 credits the recipient");
+    after_tx0.post_balance = U256::MAX;
+    recipient.balance_changes = changes;
+    let forged_bal = BlockAccessList::from_accounts(accounts);
+
+    let mut forged_block = block.clone();
+    forged_block.header.block_access_list_hash = Some(forged_bal.compute_hash(&NativeCrypto));
+    forged_block.header.state_root = forge_state_root(&build_store, &genesis_header, &forged_bal);
+    forged_block.header.hash = Default::default();
+
+    let (store, _) = setup_store().await;
+    let result =
+        parallel_blockchain(store).add_block_pipeline_bal(forged_block, Some(Arc::new(forged_bal)));
+    let error = result.as_ref().expect_err("a forged BAL must be rejected");
+    assert!(
+        error.is_invalid_block(),
+        "the overflow follows from the BAL, so it must reject the block, got: {error:?}"
+    );
+    assert_content_rejected(&result, "BAL validation failed for tx 1");
 }

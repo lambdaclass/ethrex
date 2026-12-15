@@ -1,0 +1,17 @@
+Expect: first gas divergence: MULMOD (0x09)
+
+LEVM charges MULMOD 9 gas instead of 8 (gas_cost::MULMOD).
+
+diff --git a/crates/vm/levm/src/gas_cost.rs b/crates/vm/levm/src/gas_cost.rs
+index 7f06a12..9d0dc2c 100644
+--- a/crates/vm/levm/src/gas_cost.rs
++++ b/crates/vm/levm/src/gas_cost.rs
+@@ -23,7 +23,7 @@ pub const SDIV: u64 = 5;
+ pub const MOD: u64 = 5;
+ pub const SMOD: u64 = 5;
+ pub const ADDMOD: u64 = 8;
+-pub const MULMOD: u64 = 8;
++pub const MULMOD: u64 = 9;
+ pub const EXP_STATIC: u64 = 10;
+ pub const EXP_DYNAMIC_BASE: u64 = 50;
+ pub const SIGNEXTEND: u64 = 5;

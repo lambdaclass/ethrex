@@ -13,8 +13,7 @@
 
 use primitives::Address;
 
-use crate::bal::AccountBal;
-use crate::case::{Case, CaseFork, hex};
+use crate::case::{Case, CaseFork};
 use crate::outcome::{Difference, HaltKind, Outcome, Status};
 
 pub struct Exclusion {
@@ -106,28 +105,6 @@ const UNDERFLOW_BEFORE_GAS_EVIDENCE: &str = "Most instructions pop their operand
     handlers call increase_consumed_gas before popping. dup_n, swap_n, dupn, swapn, exchange \
     and the pushes charge first in the spec too, and there the spec, not this exclusion, \
     decides. Gas, state and output agree.";
-
-/// LEVM leaves the coinbase out of the block access list of a transaction priced at zero, and
-/// nothing else: the coinbase's entry is in the guest's list alone and records no change.
-fn zero_price_coinbase(
-    case: &Case,
-    ours: &Outcome,
-    _: &Outcome,
-    differences: &[Difference],
-) -> bool {
-    let coinbase = case.env.coinbase;
-    let empty_entry = ours.bal.as_ref().is_some_and(|bal| {
-        bal.accounts
-            .iter()
-            .any(|(address, entry)| *address == coinbase && *entry == AccountBal::default())
-    });
-    case.tx.effective_gas_price(case.env.base_fee) == Some(0)
-        && empty_entry
-        && differences.len() == 1
-        && differences[0].field == format!("bal:{}", hex(&coinbase.0))
-        && differences[0].left == "present"
-        && differences[0].right == "absent"
-}
 
 fn returndatacopy_out_of_bounds(
     _: &Case,
@@ -320,18 +297,6 @@ pub const EXCLUSIONS: &[Exclusion] = &[
             halt that consumes the gas, and gas, state and output agree.",
         applies: not_activated,
     },
-    Exclusion {
-        oracle: "levm",
-        name: "zero-price-coinbase-bal",
-        evidence: "fork.py disburse_gas_fees credits the coinbase its fee through create_ether, \
-            which reads it with get_account (state_tracker.py modify_state) whatever the fee, so \
-            the coinbase of every transaction is an account of the block access list. \
-            LEVM's pay_coinbase (crates/vm/levm/src/hooks/default_hook.rs:527 at c292ba9b) \
-            records it only for a nonzero gas price, the way it tells a system call from a \
-            transaction, so a transaction priced at zero lists no coinbase; every other entry \
-            agrees.",
-        applies: zero_price_coinbase,
-    },
 ];
 
 /// The exclusions that cover `oracle`'s disagreement with the guest's EVM on `case`, an exclusion
@@ -466,43 +431,33 @@ mod tests {
         }
     }
 
-    /// A call priced at zero (no base fee, no tip): LEVM leaves the coinbase out of its block
-    /// access list, the guest's EVM and revm keep it, and the exclusion covers that entry and no
-    /// other difference. At a nonzero price LEVM lists it.
+    /// A call priced at zero (no base fee, no tip): the coinbase is an account of its block
+    /// access list (fork.py disburse_gas_fees reads it whatever the fee). LEVM v29 left it out,
+    /// which an exclusion covered; today's LEVM lists it like the guest's EVM and revm, so a
+    /// return of that mistake is a disagreement again.
     #[test]
-    fn levm_leaves_the_coinbase_of_a_zero_price_transaction_out_of_its_list() {
+    fn levm_lists_the_coinbase_of_a_zero_price_transaction() {
         let mut case = call_case(&[0x00], 0);
         case.env.base_fee = 0;
         case.tx.gas_price = 0;
         case.tx.priority_fee = 0;
         assert_eq!(case.tx.effective_gas_price(case.env.base_fee), Some(0));
         let coinbase = case.env.coinbase;
-        let listed = |outcome: &Outcome| {
-            outcome
-                .bal
+        let ours = Ours.run(&case).unwrap();
+        let levm = Levm.run(&case).unwrap();
+        assert!(
+            levm.bal
                 .as_ref()
                 .unwrap()
                 .accounts
                 .iter()
                 .any(|(address, _)| *address == coinbase)
-        };
-        let ours = Ours.run(&case).unwrap();
-        let levm = Levm.run(&case).unwrap();
-        assert!(listed(&ours) && !listed(&levm));
+        );
+        assert!(compare(&ours, &levm).is_empty());
         assert!(compare(&ours, &Revm.run(&case).unwrap()).is_empty());
-        let differences = compare(&ours, &levm);
-        let found = find("levm", &case, &ours, &levm, &differences);
-        assert_eq!(names(found), Some(vec!["zero-price-coinbase-bal"]));
-        assert!(find("revm", &case, &ours, &levm, &differences).is_none());
 
-        // A transaction that also differs elsewhere is not covered.
-        let mut other = levm.clone();
-        other.bal.as_mut().unwrap().accounts.clear();
-        let differences = compare(&ours, &other);
-        assert!(find("levm", &case, &ours, &other, &differences).is_none());
-
-        // With LEVM's other known mistake on the same case, each difference has its exclusion:
-        // PUSH8 2^64 - 1, MLOAD halts on gas, which LEVM names VeryLargeNumber.
+        // LEVM's other known deviation on the same case is still covered: PUSH8 2^64 - 1,
+        // MLOAD halts on gas, which LEVM names VeryLargeNumber.
         let huge_mload = [0x67, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x51];
         let mut both = call_case(&huge_mload, 100_000);
         both.env.base_fee = 0;
@@ -511,18 +466,10 @@ mod tests {
         let ours = Ours.run(&both).unwrap();
         let levm = Levm.run(&both).unwrap();
         let differences = compare(&ours, &levm);
-        assert_eq!(differences.len(), 2);
         assert_eq!(
             names(find("levm", &both, &ours, &levm, &differences)),
-            Some(vec![
-                "memory-offset-past-64-bits-kind",
-                "zero-price-coinbase-bal"
-            ])
+            Some(vec!["memory-offset-past-64-bits-kind"])
         );
-
-        case.env.base_fee = 7;
-        case.tx.gas_price = 10;
-        assert!(listed(&Levm.run(&case).unwrap()));
     }
 
     /// Transactions straight to BLS12 G1ADD and MAP_FP_TO_G1 with no input and to MODEXP with

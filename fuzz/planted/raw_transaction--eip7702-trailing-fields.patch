@@ -1,0 +1,35 @@
+Planted bug for the raw_transaction fuzz target (see .github/workflows/pr-daily_fuzz.yaml).
+Stops rejecting fields after the last one of an EIP-7702 transaction, so
+eth_sendRawTransaction accepts an encoding that is not the canonical one: the
+transaction's hash is no longer the hash of the bytes the client sent. The scheduled
+job applies this and requires a short fuzz run to crash here; pull requests only check
+that it still applies.
+
+Expect: src/rpc.rs
+Expect: eth_sendRawTransaction accepted a non-canonical encoding
+
+--- a/crates/common/types/transaction.rs
++++ b/crates/common/types/transaction.rs
+@@ -1578,21 +1578,21 @@ impl RLPDecode for EIP7702Transaction {
+             access_list,
+             authorization_list,
+             signature_y_parity,
+             signature_r,
+             signature_s,
+             inner_hash,
+             sender_cache,
+             cached_canonical,
+             verified_digest: VerifiedTxDigest::default(),
+         };
+-        Ok((tx, decoder.finish()?))
++        Ok((tx, decoder.finish_unchecked()))
+     }
+ }
+ 
+ impl RLPDecode for PrivilegedL2Transaction {
+     fn decode_unfinished(rlp: &[u8]) -> Result<(PrivilegedL2Transaction, &[u8]), RLPDecodeError> {
+         let decoder = Decoder::new(rlp)?;
+         let (chain_id, decoder) = decoder.decode_field("chain_id")?;
+         let (nonce, decoder) = decode_nonce_field(decoder)?;
+         let (max_priority_fee_per_gas, decoder) =
+             decoder.decode_field("max_priority_fee_per_gas")?;

@@ -83,6 +83,18 @@ pub enum SnapError {
     #[error("Task panicked: {0}")]
     TaskPanic(String),
 
+    /// Serving request was cancelled (e.g. peer disconnected or node shutting down)
+    #[error("Snap serving request cancelled")]
+    Cancelled,
+
+    /// Active sync target was superseded or rejected by reorg policy during pivot refresh
+    #[error("Snap sync target superseded or rejected")]
+    TargetSuperseded,
+
+    /// Pivot refresh failed during snap download, preserving the original `SyncError` classification
+    #[error("Pivot update failed: {0}")]
+    PivotUpdate(Box<crate::sync::SyncError>),
+
     /// Invalid data received from peer
     #[error("Invalid data received")]
     InvalidData,

@@ -1,3 +1,5 @@
+#![allow(unknown_lints, clippy::large_unopt_stack_frames)]
+
 use std::{
     fmt::Display,
     fs::{File, metadata, read_dir},
@@ -25,19 +27,35 @@ use ethrex_p2p::{
 };
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::{DB_COMMIT_THRESHOLD, Store, error::StoreError, has_valid_db};
-use ethrex_vm::EvmError;
 use tokio_util::sync::CancellationToken;
 use tracing::{Level, error, info, warn};
 
 use crate::{
     initializers::{
-        get_network, init_blockchain, init_store, init_tracing, load_store, regenerate_head_state,
+        get_network, init_blockchain, init_store_with_config_and_backend, init_tracing,
+        load_store_with_config_and_backend, regenerate_head_state,
     },
     utils::{
         self, default_datadir, get_client_version, get_client_version_string,
         get_minimal_client_version, init_datadir, is_memory_datadir,
     },
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum StorageBackendArg {
+    #[default]
+    Rocksdb,
+    Ethrexdb,
+}
+
+impl StorageBackendArg {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rocksdb => "rocksdb",
+            Self::Ethrexdb => "ethrexdb",
+        }
+    }
+}
 
 pub const DB_ETHREX_DEV_L1: &str = "dev_ethrex_l1";
 
@@ -104,13 +122,27 @@ pub struct Options {
     )]
     pub force: bool,
     #[arg(
+        long = "storage-backend",
+        value_name = "BACKEND",
+        value_enum,
+        default_value_t = StorageBackendArg::Rocksdb,
+        help = "Storage backend engine (`rocksdb` or `ethrexdb`). Selecting `ethrexdb` requires \
+                building with `--features ethrexdb` and is currently supported for L1 nodes only.",
+        help_heading = "Storage options",
+        env = "ETHREX_STORAGE_BACKEND"
+    )]
+    pub storage_backend: StorageBackendArg,
+    #[arg(
         long = "rocksdb.block-cache-size",
         value_name = "BYTES",
         help = "RocksDB shared block cache size in bytes, the effective ceiling on RocksDB's \
                 resident memory. Defaults to 40% of the memory available to the process \
-                (physical or cgroup limit, whichever is lower), clamped to 512 MiB..=12 GiB; \
-                where no limit can be detected (no readable /proc, e.g. outside Linux) it \
-                defaults to the 12 GiB ceiling.",
+                (physical or cgroup limit, whichever is lower), clamped to 512 MiB..=12 GiB \
+                (..=8.5 GiB when that memory is 8 to 32 GiB; separately, the flat state cache \
+                defaults to 2 GiB on 8..<28 GiB hosts, 3 GiB on 28..=32 GiB hosts, and 4 GiB \
+                on >32 GiB hosts); where no \
+                limit can be detected (no readable /proc, e.g. outside Linux) it defaults to \
+                the 12 GiB ceiling.",
         help_heading = "Storage options",
         env = "ETHREX_ROCKSDB_BLOCK_CACHE_SIZE"
     )]
@@ -119,8 +151,8 @@ pub struct Options {
         long = "code-cache-size",
         value_name = "BYTES",
         help = "Byte budget of the in-memory bytecode cache. Defaults to 2 GiB, which holds \
-                ~29k max-size contracts; the cache only grows with code that blocks actually \
-                load. Lower it on memory-constrained hosts, or raise it for workloads that \
+                ~29k max-size contracts, or 1.25 GiB when the memory available to the process \
+                is 8 to 32 GiB; the cache only grows with code that blocks actually load. Lower it on memory-constrained hosts, or raise it for workloads that \
                 keep reusing more distinct contracts than that.",
         help_heading = "Storage options",
         env = "ETHREX_CODE_CACHE_SIZE"
@@ -182,6 +214,15 @@ pub struct Options {
         env = "ETHREX_METRICS"
     )]
     pub metrics_enabled: bool,
+    #[arg(
+        long = "metrics.profiling",
+        action = ArgAction::SetTrue,
+        requires = "metrics_enabled",
+        help = "Also time every state read during block execution (`function_duration_seconds` for Account read, Storage read, ...). Adds work to each read, so it is off by default; block-level timings come with --metrics alone.",
+        help_heading = "Node options",
+        env = "ETHREX_METRICS_PROFILING"
+    )]
+    pub metrics_profiling: bool,
     #[arg(
         long = "dev",
         action = ArgAction::SetTrue,
@@ -398,6 +439,15 @@ pub struct Options {
         env = "ETHREX_WS_PORT"
     )]
     pub ws_port: Option<String>,
+    #[arg(
+        long = "ipcpath",
+        value_name = "PATH",
+        help = "Also serve the JSON-RPC API on a Unix domain socket at this path. Off unless set.",
+        long_help = "Also serve the JSON-RPC API, `eth_subscribe` included, on a Unix domain socket at this path, readable and writable only by the node's user. It serves the namespaces `--http.api` enables. A stale socket file left at the path is replaced; the file is removed on shutdown. Off unless set.",
+        help_heading = "RPC options",
+        env = "ETHREX_IPCPATH"
+    )]
+    pub ipc_path: Option<PathBuf>,
     #[arg(
         long = "rpc.max-blocks-per-filter",
         default_value_t = ethrex_rpc::DEFAULT_MAX_BLOCKS_PER_FILTER,
@@ -678,6 +728,7 @@ impl Default for Options {
             ws_enabled: false,
             ws_addr: Default::default(),
             ws_port: Default::default(),
+            ipc_path: None,
             rpc_max_blocks_per_filter: ethrex_rpc::DEFAULT_MAX_BLOCKS_PER_FILTER,
             rpc_max_logs_per_response: ethrex_rpc::DEFAULT_MAX_LOGS_PER_RESPONSE,
             rpc_max_log_query_work: ethrex_rpc::DEFAULT_MAX_LOG_QUERY_WORK,
@@ -700,6 +751,7 @@ impl Default for Options {
             network: Default::default(),
             bootnodes: Default::default(),
             datadir: Default::default(),
+            storage_backend: StorageBackendArg::Rocksdb,
             rocksdb_block_cache_size: None,
             code_cache_size: None,
             syncmode: Default::default(),
@@ -708,6 +760,7 @@ impl Default for Options {
             metrics_addr: "0.0.0.0".to_owned(),
             metrics_port: Default::default(),
             metrics_enabled: Default::default(),
+            metrics_profiling: false,
             dev: Default::default(),
             force: false,
             mempool_max_size: Default::default(),
@@ -790,6 +843,29 @@ pub enum Subcommand {
         with_bal: Option<String>,
     },
     #[command(
+        name = "pgo-train",
+        hide = true,
+        about = "Run deterministic self-contained SST + Engine API PGO training workload"
+    )]
+    PgoTrain {
+        #[arg(
+            long = "dir",
+            required = true,
+            value_name = "TRAINING_DIRECTORY",
+            help = "Dedicated directory for PGO training database and corpus (must be empty or non-existent for --phase seed/all)"
+        )]
+        dir: PathBuf,
+        #[arg(
+            long = "chain",
+            required = true,
+            value_name = "CHAIN_RLP_PATH",
+            help = "Path to the mainnet-mix RLP chain fixture (e.g. fixtures/pgo/chain.rlp)"
+        )]
+        chain: PathBuf,
+        #[arg(long = "phase", required = true, value_enum)]
+        phase: crate::pgo_train::PgoTrainPhase,
+    },
+    #[command(
         name = "export",
         about = "Export blocks in the current chain into a file in rlp encoding"
     )]
@@ -825,6 +901,68 @@ pub enum Subcommand {
             help = "Path to the genesis json file"
         )]
         genesis_path: PathBuf,
+    },
+    #[command(
+        name = "check-db",
+        about = "Check the database for consistency (run it on a stopped node)",
+        long_about = "Check the database for consistency: walk the state tries from the state \
+                      root, rebuild the roots from the flat tables and check the canonical chain. \
+                      The database is opened read-only and never written to. Run it on a stopped \
+                      node or on a checkpoint copy of its datadir: on a running node it sees the \
+                      database as of the moment it opened it, without the state the node holds \
+                      in memory, and may report problems that are not there. Exits non-zero \
+                      when a problem is found."
+    )]
+    CheckDb {
+        #[arg(
+            long = "accounts-only",
+            action = ArgAction::SetTrue,
+            help = "Check the account trie only: skip storage tries and flat storage entries"
+        )]
+        accounts_only: bool,
+        #[arg(long = "skip-trie", action = ArgAction::SetTrue, help = "Skip the trie walk")]
+        skip_trie: bool,
+        #[arg(
+            long = "skip-flat",
+            action = ArgAction::SetTrue,
+            help = "Skip the flat key-value checks (leaf matching and root rebuild)"
+        )]
+        skip_flat: bool,
+        #[arg(
+            long = "skip-chain",
+            action = ArgAction::SetTrue,
+            help = "Skip the canonical chain scan (head pointers and head state are still checked)"
+        )]
+        skip_chain: bool,
+        #[arg(
+            long = "chain-from",
+            value_name = "NUMBER",
+            help = "First block of the canonical chain scan (default: earliest stored block)"
+        )]
+        chain_from: Option<u64>,
+        #[arg(
+            long = "account-start",
+            value_name = "HASH",
+            requires = "account_end",
+            help = "Walk only accounts whose hashed address is in [account-start, account-end]; \
+                    disables the flat root rebuild"
+        )]
+        account_start: Option<ethrex_common::H256>,
+        #[arg(long = "account-end", value_name = "HASH", requires = "account_start")]
+        account_end: Option<ethrex_common::H256>,
+        #[arg(
+            long = "max-problems",
+            value_name = "N",
+            default_value_t = 50,
+            help = "Problems to print (all are counted)"
+        )]
+        max_problems: usize,
+        #[arg(
+            long = "workers",
+            value_name = "N",
+            help = "Worker threads (default: available cores, at most 16)"
+        )]
+        workers: Option<usize>,
     },
     #[command(name = "repl", about = "Interactive REPL for Ethereum JSON-RPC")]
     Repl {
@@ -878,12 +1016,17 @@ impl Subcommand {
         let network = get_network(opts);
         let effective_datadir = compute_effective_datadir(&opts.datadir, &network, opts.dev);
 
-        // For subcommands that use the store, migrate from the old
-        // unsuffixed datadir layout if applicable.
+        // For subcommands that use the store, serialize any migration from the old unsuffixed
+        // datadir layout under an exclusive lock on `opts.datadir`.
         match &self {
             Subcommand::Import { .. }
             | Subcommand::ImportBench { .. }
-            | Subcommand::Export { .. } => {
+            | Subcommand::Export { .. }
+                if !is_memory_datadir(&effective_datadir)
+                    && opts.datadir != effective_datadir
+                    && opts.datadir.exists() =>
+            {
+                let _base_lock = crate::labs_self_heal::DatadirLock::try_acquire(&opts.datadir)?;
                 crate::initializers::migrate_datadir_if_needed(
                     &opts.datadir,
                     &effective_datadir,
@@ -897,18 +1040,41 @@ impl Subcommand {
         match self {
             Subcommand::RemoveDB { datadir, force } => {
                 let effective = compute_effective_datadir(&datadir, &network, opts.dev);
+                // Coordinate standalone removal with migration using the same base -> effective
+                // lock ordering, and never create an empty target subdir if absent (which would
+                // suppress subsequent automatic migration).
+                let _base_lock =
+                    if !is_memory_datadir(&effective) && effective != datadir && datadir.exists() {
+                        Some(crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?)
+                    } else {
+                        None
+                    };
                 if effective != datadir && has_valid_db(&datadir) && !has_valid_db(&effective) {
                     warn!(
                         "Database found at old location {datadir:?} but removedb targets {effective:?}. \
                          Run with --datadir {datadir:?} or migrate first.",
                     );
                 }
-                remove_db(&effective, force);
+                let _ = remove_db_locked_if_exists(&effective, force)?;
             }
             Subcommand::Import { path, removedb, l2 } => {
-                if removedb {
-                    remove_db(&effective_datadir, opts.force);
+                if l2 && opts.storage_backend == StorageBackendArg::Ethrexdb {
+                    return Err(eyre::eyre!(
+                        "EthrexDB hybrid backend (`--storage-backend ethrexdb`) is currently supported for L1 nodes only"
+                    ));
                 }
+                if opts.storage_backend == StorageBackendArg::Ethrexdb
+                    && !cfg!(feature = "ethrexdb")
+                {
+                    return Err(eyre::eyre!(
+                        "storage backend 'ethrexdb' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
+                    ));
+                }
+                let held_lock = if removedb {
+                    remove_db_locked(&effective_datadir, opts.force)?
+                } else {
+                    None
+                };
 
                 let genesis = network.get_genesis()?;
                 let blockchain_type = if l2 {
@@ -916,7 +1082,7 @@ impl Subcommand {
                 } else {
                     BlockchainType::L1
                 };
-                import_blocks(
+                import_blocks_with_backend_and_lock(
                     &path,
                     &effective_datadir,
                     genesis,
@@ -925,6 +1091,8 @@ impl Subcommand {
                         r#type: blockchain_type,
                         ..Default::default()
                     },
+                    Some(opts.storage_backend.as_str()),
+                    held_lock,
                 )
                 .await?;
             }
@@ -935,9 +1103,23 @@ impl Subcommand {
                 export_bal,
                 with_bal,
             } => {
-                if removedb {
-                    remove_db(&effective_datadir, opts.force);
+                if l2 && opts.storage_backend == StorageBackendArg::Ethrexdb {
+                    return Err(eyre::eyre!(
+                        "EthrexDB hybrid backend (`--storage-backend ethrexdb`) is currently supported for L1 nodes only"
+                    ));
                 }
+                if opts.storage_backend == StorageBackendArg::Ethrexdb
+                    && !cfg!(feature = "ethrexdb")
+                {
+                    return Err(eyre::eyre!(
+                        "storage backend 'ethrexdb' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
+                    ));
+                }
+                let held_lock = if removedb {
+                    remove_db_locked(&effective_datadir, opts.force)?
+                } else {
+                    None
+                };
                 info!("ethrex version: {}", get_client_version());
 
                 let genesis = network.get_genesis()?;
@@ -946,10 +1128,18 @@ impl Subcommand {
                 } else {
                     BlockchainType::L1
                 };
-                import_blocks_bench(
+                let store_config = ethrex_storage::StoreConfig {
+                    code_cache_size: opts.code_cache_size,
+                    ..opts
+                        .rocksdb_block_cache_size
+                        .map(ethrex_storage::StoreConfig::with_rocksdb_block_cache_size)
+                        .unwrap_or_default()
+                };
+                import_blocks_bench_with_store_config_and_backend_and_lock(
                     &path,
                     &effective_datadir,
                     genesis,
+                    store_config,
                     BlockchainOptions {
                         r#type: blockchain_type,
                         perf_logs_enabled: true,
@@ -961,11 +1151,49 @@ impl Subcommand {
                     },
                     export_bal.as_deref(),
                     with_bal.as_deref(),
+                    Some(opts.storage_backend.as_str()),
+                    held_lock,
                 )
                 .await?;
             }
+            Subcommand::PgoTrain { dir, chain, phase } => {
+                let genesis = network.get_genesis()?;
+                crate::pgo_train::run_pgo_train(&dir, &chain, genesis, phase).await?;
+            }
             Subcommand::Export { path, first, last } => {
-                export_blocks(&path, &effective_datadir, first, last).await
+                export_blocks_with_backend(
+                    &path,
+                    &effective_datadir,
+                    first,
+                    last,
+                    Some(opts.storage_backend.as_str()),
+                )
+                .await?;
+            }
+            Subcommand::CheckDb {
+                accounts_only,
+                skip_trie,
+                skip_flat,
+                skip_chain,
+                chain_from,
+                account_start,
+                account_end,
+                max_problems,
+                workers,
+            } => {
+                let defaults = ethrex_storage::integrity::IntegrityOptions::default();
+                let check_opts = ethrex_storage::integrity::IntegrityOptions {
+                    trie: !skip_trie,
+                    flat: !skip_flat,
+                    chain: !skip_chain,
+                    chain_from,
+                    accounts_only,
+                    account_range: account_start.zip(account_end),
+                    max_problems,
+                    workers: workers.unwrap_or(defaults.workers),
+                    ..defaults
+                };
+                check_db(&effective_datadir, check_opts).await?;
             }
             Subcommand::ComputeStateRoot { genesis_path } => {
                 let genesis = Network::from(genesis_path).get_genesis()?;
@@ -1032,29 +1260,107 @@ impl FromStr for LogColor {
     }
 }
 
-pub fn remove_db(datadir: &Path, force: bool) {
-    init_datadir(datadir);
-
-    if datadir.exists() {
-        if force {
-            std::fs::remove_dir_all(datadir).expect("Failed to remove data directory");
-            info!("Database removed successfully.");
-        } else {
-            print!("Are you sure you want to remove the database? (y/n): ");
-            io::stdout().flush().unwrap();
-
-            let mut input = String::new();
-            io::stdin().read_line(&mut input).unwrap();
-
-            if input.trim().eq_ignore_ascii_case("y") {
-                std::fs::remove_dir_all(datadir).expect("Failed to remove data directory");
-                println!("Database removed successfully.");
-            } else {
-                println!("Operation canceled.");
-            }
+/// Acquires exclusive datadir ownership unconditionally before wiping database state,
+/// preserving interactive confirmation when `force == false` and returning the held
+/// [`crate::labs_self_heal::DatadirLock`] so callers can continue straight into store open
+/// with zero lock-release gap.
+fn remove_db_locked(
+    datadir: &Path,
+    force: bool,
+) -> eyre::Result<Option<crate::labs_self_heal::DatadirLock>> {
+    if is_memory_datadir(datadir) {
+        return Ok(None);
+    }
+    let lock = crate::labs_self_heal::DatadirLock::try_acquire(datadir)
+        .map_err(|e| eyre::eyre!("Failed to acquire datadir lock before removing DB: {e}"))?;
+    if !force {
+        print!("Are you sure you want to remove the database? (y/n): ");
+        io::stdout().flush()?;
+        let mut input = String::new();
+        io::stdin().read_line(&mut input)?;
+        if !input.trim().eq_ignore_ascii_case("y") {
+            println!("Operation canceled.");
+            return Ok(Some(lock));
         }
-    } else {
+    }
+    crate::labs_self_heal::wipe_db_state_preserving_identity(&lock).map_err(|e| {
+        eyre::eyre!(
+            "Failed to remove database state at {}: {e}",
+            datadir.display()
+        )
+    })?;
+    info!("Database removed successfully.");
+    Ok(Some(lock))
+}
+
+/// Acquires exclusive datadir ownership only if `datadir` already exists (never creating an
+/// empty network directory that could suppress subsequent automatic migration), preserving
+/// interactive confirmation when `force == false`.
+fn remove_db_locked_if_exists(
+    datadir: &Path,
+    force: bool,
+) -> eyre::Result<Option<crate::labs_self_heal::DatadirLock>> {
+    if is_memory_datadir(datadir) {
+        return Ok(None);
+    }
+    if !datadir.exists() {
         warn!("Data directory does not exist: {datadir:?}");
+        return Ok(None);
+    }
+    remove_db_locked(datadir, force)
+}
+
+/// Removes database state inside `datadir` strictly under an exclusive [`DatadirLock`],
+/// preserving interactive confirmation when `force == false`.
+pub fn remove_db(datadir: &Path, force: bool) -> eyre::Result<()> {
+    let _ = remove_db_locked_if_exists(datadir, force)?;
+    Ok(())
+}
+
+/// Runs the offline integrity checker on the database at `datadir`, prints the
+/// report and fails when it found a problem.
+///
+/// The database is opened read-only, so nothing is written to it: no WAL flush, no
+/// column family created or dropped, no migration. A database of another schema
+/// version is refused, since this binary may not read it correctly.
+pub async fn check_db(
+    datadir: &Path,
+    opts: ethrex_storage::integrity::IntegrityOptions,
+) -> eyre::Result<()> {
+    if is_memory_datadir(datadir) || !has_valid_db(datadir) {
+        return Err(eyre::eyre!("no ethrex database found at {datadir:?}"));
+    }
+    match ethrex_storage::store::read_store_schema_version(datadir)? {
+        Some(version) if version == ethrex_storage::STORE_SCHEMA_VERSION => {}
+        other => {
+            return Err(eyre::eyre!(
+                "database schema version {other:?} differs from this binary's {}; run the \
+                 matching ethrex version",
+                ethrex_storage::STORE_SCHEMA_VERSION
+            ));
+        }
+    }
+    #[cfg(not(feature = "rocksdb"))]
+    return Err(eyre::eyre!(
+        "check-db needs a binary built with the rocksdb feature ({opts:?})"
+    ));
+    #[cfg(feature = "rocksdb")]
+    {
+        info!("Checking database at {datadir:?} (read-only)");
+        let path = datadir.to_path_buf();
+        let report = tokio::task::spawn_blocking(move || {
+            ethrex_storage::integrity::check_rocksdb_read_only(&path, &opts)
+        })
+        .await??;
+        println!("{report}");
+        if report.is_consistent() {
+            Ok(())
+        } else {
+            Err(eyre::eyre!(
+                "database integrity check failed: {} problem(s)",
+                report.total_problems
+            ))
+        }
     }
 }
 
@@ -1073,10 +1379,74 @@ pub async fn import_blocks(
     genesis: Genesis,
     blockchain_opts: BlockchainOptions,
 ) -> Result<(), ChainError> {
+    import_blocks_with_backend(path, datadir, genesis, blockchain_opts, None).await
+}
+
+pub async fn import_blocks_with_backend(
+    path: &str,
+    datadir: &Path,
+    genesis: Genesis,
+    blockchain_opts: BlockchainOptions,
+    backend_override: Option<&str>,
+) -> Result<(), ChainError> {
+    import_blocks_with_backend_and_lock(
+        path,
+        datadir,
+        genesis,
+        blockchain_opts,
+        backend_override,
+        None,
+    )
+    .await
+}
+
+async fn import_blocks_with_backend_and_lock(
+    path: &str,
+    datadir: &Path,
+    genesis: Genesis,
+    blockchain_opts: BlockchainOptions,
+    backend_override: Option<&str>,
+    held_lock: Option<crate::labs_self_heal::DatadirLock>,
+) -> Result<(), ChainError> {
     let start_time = Instant::now();
     init_datadir(datadir);
-    let store = init_store(datadir, genesis).await?;
+    let _datadir_lock = if held_lock.is_some() {
+        held_lock
+    } else if !is_memory_datadir(datadir) {
+        Some(crate::labs_self_heal::DatadirLock::try_acquire(datadir)?)
+    } else {
+        None
+    };
+    let env_backend = std::env::var("ETHREX_STORAGE_BACKEND").ok();
+    let effective_backend = crate::labs_self_heal::normalize_storage_backend_name(
+        backend_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                env_backend
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            }),
+    )?;
+    if let Some(ref lock) = _datadir_lock {
+        let requested_epoch = crate::labs_self_heal::requested_data_epoch_from_env();
+        crate::labs_self_heal::prepare_datadir_for_backend_and_epoch(
+            lock,
+            effective_backend,
+            requested_epoch.as_deref(),
+            false,
+        )?;
+    }
+    let store = init_store_with_config_and_backend(
+        datadir,
+        genesis,
+        ethrex_storage::StoreConfig::default(),
+        Some(effective_backend),
+    )
+    .await?;
     let blockchain = init_blockchain(store.clone(), blockchain_opts);
+    blockchain.warm_up_for_execution();
     // Re-execute any blocks above the last committed state root so the in-memory diff
     // layers are populated before this import appends. They are dropped whenever an
     // earlier import or node run exits, and the next block's parent state would
@@ -1084,6 +1454,7 @@ pub async fn import_blocks(
     crate::initializers::regenerate_head_state(&store, &blockchain)
         .await
         .map_err(|e| ChainError::Custom(format!("regenerate_head_state failed: {e}")))?;
+    blockchain.warm_up_head_storage();
 
     let path_metadata = metadata(path)
         .map_err(|e| ChainError::Custom(format!("failed to read path {path}: {e}")))?;
@@ -1187,7 +1558,8 @@ fn chain_file_sort_key(path: &Path) -> (bool, Option<u64>, PathBuf) {
 /// Whether an import error comes from the database rather than from the blocks being
 /// imported. Such a failure would recur for every remaining file, so a directory
 /// import stops instead of skipping the file. The store errors raised while a block
-/// executes, the missing state of its parent among them, arrive as EVM errors.
+/// executes, the missing state of its parent among them, arrive as EVM errors that
+/// [`ethrex_vm::EvmError::is_local_failure`] classifies as the node's own.
 ///
 /// A missing parent state stops the import on purpose, although it can also be the
 /// state of one old block that is no longer held: the error does not tell the two
@@ -1199,11 +1571,37 @@ fn chain_file_sort_key(path: &Path) -> (bool, Option<u64>, PathBuf) {
 fn is_store_failure(err: &ChainError) -> bool {
     matches!(
         err,
-        ChainError::StoreError(_)
-            | ChainError::TrieError(_)
-            | ChainError::ParentStateNotFound
-            | ChainError::EvmError(EvmError::DB(_))
-    )
+        ChainError::StoreError(_) | ChainError::TrieError(_) | ChainError::ParentStateNotFound
+    ) || matches!(err, ChainError::EvmError(error) if error.is_local_failure())
+}
+
+/// Walks the actual `parent_hash` ancestry of `head_hash` down to the first already-canonical
+/// ancestor, returning `(head_number, ancestors_below_head)` in ascending height order.
+///
+/// Always derives canonical mappings from `head_hash`'s true ancestry rather than raw input order
+/// so mixed-branch RLP files (e.g. `[A1, B1, A2]`) can never publish a disconnected canonical chain.
+async fn collect_ancestry_canonical_entries(
+    store: &Store,
+    head_hash: ethrex_common::types::BlockHash,
+) -> Result<(u64, Vec<(u64, ethrex_common::types::BlockHash)>), ChainError> {
+    let head_header = store
+        .get_block_header_by_hash(head_hash)?
+        .ok_or(ChainError::ParentNotFound)?;
+    let head_number = head_header.number;
+    let mut entries = Vec::new();
+    let mut cursor_parent = (head_number > 0).then_some(head_header.parent_hash);
+    while let Some(hash) = cursor_parent {
+        let Some(header) = store.get_block_header_by_hash(hash)? else {
+            return Err(ChainError::ParentNotFound);
+        };
+        if store.get_canonical_block_hash(header.number).await? == Some(hash) {
+            break;
+        }
+        entries.push((header.number, hash));
+        cursor_parent = (header.number > 0).then_some(header.parent_hash);
+    }
+    entries.reverse();
+    Ok((head_number, entries))
 }
 
 /// Adds one chain of blocks and makes its last block the canonical head. Returns the
@@ -1219,32 +1617,17 @@ async fn import_chain(
     blocks: Vec<Block>,
 ) -> Result<usize, ChainError> {
     let size = blocks.len();
-    let mut numbers_and_hashes = blocks
-        .iter()
-        .map(|b| (b.header.number, b.hash()))
-        .collect::<Vec<_>>();
-    let first_parent = blocks.first().map(|b| b.header.parent_hash);
+    if store.is_inline_merkle_v2() && !blocks.is_empty() {
+        return import_chain_v2_bounded(store, blockchain, blocks).await;
+    }
+    let last_hash = blocks.last().map(Block::hash);
     add_chain_blocks(store, blockchain, blocks).await?;
 
-    let Some((head_number, head_hash)) = numbers_and_hashes.pop() else {
+    let Some(head_hash) = last_hash else {
         return Ok(size);
     };
-
-    // The blocks below this chain that are in the store but not canonical. A chain
-    // that failed leaves the ones ahead of its failed block that way, and the
-    // forkchoice update only marks the blocks it is given, so without them the
-    // canonical chain would have a gap. It is one header read for each of them.
-    let mut ancestor = first_parent;
-    while let Some(hash) = ancestor {
-        let Some(header) = store.get_block_header_by_hash(hash)? else {
-            break;
-        };
-        if store.get_canonical_block_hash(header.number).await? == Some(hash) {
-            break;
-        }
-        numbers_and_hashes.push((header.number, hash));
-        ancestor = (header.number > 0).then_some(header.parent_hash);
-    }
+    let (head_number, numbers_and_hashes) =
+        collect_ancestry_canonical_entries(store, head_hash).await?;
 
     // Make head canonical and label all special blocks correctly.
     store
@@ -1256,6 +1639,351 @@ async fn import_chain(
             Some(head_number),
         )
         .await?;
+
+    Ok(size)
+}
+
+/// Format v2 inline-Merkle chain import that respects EthrexDB's unsealed rollback window.
+///
+/// - Skips any already-canonical contiguous prefix (verified by canonical hash + stored header +
+///   stored body) so re-importing an already-imported or interrupted file is idempotent and never
+///   attempts to reconcile below EthrexDB's durable floor.
+/// - For files whose remaining non-canonical tail fits within the atomic rollback window
+///   (`<= window - 1` blocks), executes the entire file before publishing FCU once (preserving
+///   strict file-level head immutability on failure) and derives canonical mappings strictly from
+///   the final head's actual ancestry.
+/// - For files exceeding the atomic rollback window, refuses partial canonical publication by
+///   default unless `ETHREX_IMPORT_ALLOW_PARTIAL=1` is explicitly set to opt into resumable
+///   chunked import (which requires strictly contiguous linear ancestry and commits canonical/safe/
+///   finalized + durable checkpoints at each chunk boundary).
+async fn import_chain_v2_bounded(
+    store: &Store,
+    blockchain: &Blockchain,
+    blocks: Vec<Block>,
+) -> Result<usize, ChainError> {
+    let size = blocks.len();
+    let max_unsealed = store
+        .inline_merkle_v2_rollback_window()
+        .saturating_sub(1)
+        .max(1);
+
+    // Skip any already-canonical contiguous prefix (bounded by `current_latest` and verifying
+    // contiguous parent linkage across the prefix and across the skipped-prefix -> remaining
+    // boundary) so re-importing a chain file is idempotent and never skips rolled-back stale rows.
+    let current_latest = store.get_latest_block_number()?;
+    let mut prefix_len = 0usize;
+    let mut prev_prefix_hdr: Option<(
+        u64,
+        ethrex_common::types::BlockHash,
+        ethrex_common::types::BlockHash,
+    )> = None;
+    for block in &blocks {
+        let hash = block.hash();
+        let contiguous_with_prev = prev_prefix_hdr.is_none_or(|(prev_num, prev_hash, _)| {
+            block.header.number == prev_num.saturating_add(1)
+                && block.header.parent_hash == prev_hash
+        });
+        let is_canonical_executed = contiguous_with_prev
+            && block.header.number <= current_latest
+            && store.get_canonical_block_hash(block.header.number).await? == Some(hash)
+            && store.get_block_header_by_hash(hash)?.is_some()
+            && store.get_block_body_by_hash(hash).await?.is_some();
+        if is_canonical_executed {
+            prev_prefix_hdr = Some((block.header.number, hash, block.header.parent_hash));
+            prefix_len += 1;
+        } else {
+            break;
+        }
+    }
+    let mut remaining: Vec<Block> = blocks.into_iter().skip(prefix_len).collect();
+    if remaining.is_empty() {
+        return Ok(size);
+    }
+
+    // Enforce contiguous parent linkage across the skipped already-canonical prefix boundary
+    // UNCONDITIONALLY (both short and multi-chunk files) so gapped (`[A1, A3]`), duplicate
+    // (`[A1, A1]`), or descending (`[A2, A1]`) inputs can never skip intermediate blocks or
+    // rewind an ahead canonical head. Only a strict extension OR an intentional non-canonical
+    // competing sibling of the last prefix block is permitted across the boundary.
+    if let Some((prev_num, prev_hash, prev_parent)) = prev_prefix_hdr {
+        let first = &remaining[0];
+        let first_hash = first.hash();
+        let extends_prefix = first.header.number == prev_num.saturating_add(1)
+            && first.header.parent_hash == prev_hash;
+        let is_competing_sibling = first.header.number == prev_num
+            && first_hash != prev_hash
+            && first.header.parent_hash == prev_parent
+            && store.get_canonical_block_hash(first.header.number).await? != Some(first_hash);
+        if !extends_prefix && !is_competing_sibling {
+            return Err(ChainError::Custom(format!(
+                "non-contiguous EthrexDB import across already-canonical prefix boundary: block {} ({first_hash:#x}, parent {:#x}) does not extend canonical block {prev_num} ({prev_hash:#x})",
+                first.header.number, first.header.parent_hash
+            )));
+        }
+    }
+
+    let allow_partial = std::env::var("ETHREX_IMPORT_ALLOW_PARTIAL")
+        .ok()
+        .is_some_and(|v| v.trim() == "1");
+
+    if remaining.len() > max_unsealed {
+        if !allow_partial {
+            return Err(ChainError::Custom(format!(
+                "chain file has {} non-canonical blocks which exceeds EthrexDB's atomic rollback window ({} blocks); refusing partial canonical advance on failure (raise ETHREXDB_RING_CAPACITY or set ETHREX_IMPORT_ALLOW_PARTIAL=1 for resumable chunked import)",
+                remaining.len(),
+                max_unsealed
+            )));
+        }
+        // Resumable chunked mode requires a strictly linear, contiguous chain (including across
+        // any skipped-prefix boundary) before mutating any canonical state so mixed-branch or
+        // corrupt/wrong-network files are rejected up front.
+        for (idx, block) in remaining.iter().enumerate() {
+            if idx == 0
+                && let Some((prev_num, prev_hash, _)) = prev_prefix_hdr
+                && (block.header.number != prev_num.saturating_add(1)
+                    || block.header.parent_hash != prev_hash)
+            {
+                return Err(ChainError::Custom(format!(
+                    "chunked EthrexDB import requires strictly contiguous parent linkage across already-canonical prefix boundary: block {} (parent {:#x}) does not extend canonical block {prev_num} ({prev_hash:#x})",
+                    block.header.number, block.header.parent_hash
+                )));
+            }
+            if idx > 0 {
+                let prev = &remaining[idx - 1];
+                if block.header.number != prev.header.number.saturating_add(1)
+                    || block.header.parent_hash != prev.hash()
+                {
+                    return Err(ChainError::Custom(format!(
+                        "chunked EthrexDB import requires strictly contiguous parent linkage at index {idx}: block {} (parent {:#x}) does not extend block {} ({:#x})",
+                        block.header.number,
+                        block.header.parent_hash,
+                        prev.header.number,
+                        prev.hash()
+                    )));
+                }
+            }
+            check_before_adding(store, block, &remaining[..idx]).await?;
+        }
+        warn!(
+            blocks = remaining.len(),
+            chunk_limit = max_unsealed,
+            "ETHREX_IMPORT_ALLOW_PARTIAL=1: running resumable chunked EthrexDB import (each committed chunk advances canonical/safe/finalized and checkpoints durably)"
+        );
+    } else {
+        // Validate short imports up front BEFORE any capacity-preparation checkpoint so an
+        // invalid body or unknown parent can never advance the durable checkpoint before failing.
+        for (idx, block) in remaining.iter().enumerate() {
+            check_before_adding(store, block, &remaining[..idx]).await?;
+        }
+    }
+
+    // Free any unsealed headroom above the durable checkpoint ONLY AFTER upfront validation
+    // succeeds, and ONLY when every incoming block proves its actual canonical common ancestor
+    // so an incomplete side-chain walk can never seal away a required fork point.
+    if store.inline_merkle_v2_unsealed_depth() + remaining.len() > max_unsealed {
+        let canon_num = store.get_latest_block_number()?;
+        let durable_num = store
+            .inline_merkle_v2_durable_head_block()
+            .map(|(n, _, _)| n)
+            .unwrap_or(0);
+        let mut fork_point = canon_num;
+        let mut all_ancestors_proven = true;
+        // Memoize in-batch blocks and proven canonical-ancestor heights so ancestry proof is O(N).
+        let mut in_batch_parents: std::collections::HashMap<
+            ethrex_common::types::BlockHash,
+            (u64, ethrex_common::types::BlockHash),
+        > = std::collections::HashMap::with_capacity(remaining.len());
+        let mut proven_canon_height: std::collections::HashMap<
+            ethrex_common::types::BlockHash,
+            u64,
+        > = std::collections::HashMap::with_capacity(remaining.len());
+        for block in &remaining {
+            let mut ancestor_num = block.header.number.saturating_sub(1);
+            let mut ancestor_hash = block.header.parent_hash;
+            let mut visited: Vec<ethrex_common::types::BlockHash> = Vec::new();
+            let mut resolved_height: Option<u64> = None;
+            loop {
+                if let Some(&cached_h) = proven_canon_height.get(&ancestor_hash) {
+                    resolved_height = Some(cached_h);
+                    break;
+                }
+                if ancestor_num <= canon_num
+                    && store.get_canonical_block_hash_sync(ancestor_num)? == Some(ancestor_hash)
+                {
+                    resolved_height = Some(ancestor_num);
+                    break;
+                }
+                if ancestor_num == 0 {
+                    break;
+                }
+                visited.push(ancestor_hash);
+                if let Some(&(num, parent_hash)) = in_batch_parents.get(&ancestor_hash)
+                    && num == ancestor_num
+                {
+                    ancestor_num = num.saturating_sub(1);
+                    ancestor_hash = parent_hash;
+                    continue;
+                }
+                let Some(hdr) = store.get_block_header_by_hash(ancestor_hash)? else {
+                    break;
+                };
+                if hdr.number != ancestor_num {
+                    break;
+                }
+                ancestor_num = hdr.number.saturating_sub(1);
+                ancestor_hash = hdr.parent_hash;
+            }
+            let Some(h) = resolved_height else {
+                all_ancestors_proven = false;
+                break;
+            };
+            for v in visited {
+                proven_canon_height.insert(v, h);
+            }
+            let block_hash = block.hash();
+            in_batch_parents.insert(block_hash, (block.header.number, block.header.parent_hash));
+            proven_canon_height.insert(block_hash, h);
+            fork_point = fork_point.min(h);
+        }
+        if all_ancestors_proven
+            && fork_point > durable_num
+            && let Some(ckpt_hash) = store.get_canonical_block_hash(fork_point).await?
+        {
+            store.checkpoint_inline_merkle_v2_through(ckpt_hash)?;
+        }
+    }
+
+    let restore_canonical_on_err =
+        |orig_canon_hdr: &Option<ethrex_common::types::BlockHeader>| -> Result<(), ChainError> {
+            if let Some(canon_hdr) = orig_canon_hdr {
+                let _v2_guard = store.lock_v2_branch_mutation()?;
+                if store.inline_merkle_v2_head_block()
+                    != Some((canon_hdr.number, canon_hdr.hash(), canon_hdr.state_root))
+                {
+                    blockchain
+                    .reconcile_v2_state_to_block(canon_hdr)
+                    .map_err(|restore_err| {
+                        error!(
+                            canon_num = canon_hdr.number,
+                            canon_hash = %canon_hdr.hash(),
+                            error = %restore_err,
+                            "Failed to restore EthrexDB v2 canonical head after failed import chunk"
+                        );
+                        ChainError::StoreError(StoreError::Custom(format!(
+                            "failed to restore EthrexDB v2 canonical head {} ({:#x}) after failed import chunk: {restore_err}",
+                            canon_hdr.number,
+                            canon_hdr.hash()
+                        )))
+                    })?;
+                }
+            }
+            Ok(())
+        };
+
+    while !remaining.is_empty() {
+        let take = remaining.len().min(max_unsealed);
+        let chunk: Vec<Block> = remaining.drain(..take).collect();
+        let is_last_chunk = remaining.is_empty();
+        let chunk_last_header = chunk.last().map(|b| b.header.clone());
+        let orig_canon_num = store.get_latest_block_number()?;
+        let orig_canon_hdr = match store.get_canonical_block_hash_sync(orig_canon_num)? {
+            Some(h) => store.get_block_header_by_hash(h)?,
+            None => None,
+        };
+
+        type PreparedImportFcu = (
+            u64,
+            ethrex_common::types::BlockHash,
+            Vec<(u64, ethrex_common::types::BlockHash)>,
+        );
+        let pre_fcu_res: Result<PreparedImportFcu, ChainError> = async {
+            add_chain_blocks(store, blockchain, chunk).await?;
+
+            let Some(last_hdr) = chunk_last_header else {
+                return Err(ChainError::ParentNotFound);
+            };
+            let head_hash = last_hdr.hash();
+            let (head_number, numbers_and_hashes) =
+                collect_ancestry_canonical_entries(store, head_hash).await?;
+
+            // Never allow a mixed/re-imported tail ending on an already-canonical ancestor (e.g.
+            // `[A1, B1, A1]` when canonical head is already `A3`) to rewind an ahead canonical
+            // chain.
+            let current_latest = store.get_latest_block_number()?;
+            if head_number < current_latest
+                && store.get_canonical_block_hash(head_number).await? == Some(head_hash)
+            {
+                return Err(ChainError::Custom(format!(
+                    "refusing to rewind canonical head {current_latest} to already-canonical ancestor {head_number} ({head_hash:#x})"
+                )));
+            }
+
+            {
+                let _v2_guard = store.lock_v2_branch_mutation()?;
+                if !store.inline_merkle_v2_can_extend_block(
+                    head_number,
+                    head_hash,
+                    last_hdr.state_root,
+                ) {
+                    blockchain.reconcile_v2_state_to_block(&last_hdr)?;
+                }
+            }
+            Ok((head_number, head_hash, numbers_and_hashes))
+        }
+        .await;
+
+        let (head_number, head_hash, numbers_and_hashes) = match pre_fcu_res {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                // Pre-FCU failure (execution, ancestry, rewind guard, or reconciliation): FCU was
+                // never attempted, so always restore EthrexDB back to `orig_canon_hdr`.
+                restore_canonical_on_err(&orig_canon_hdr)?;
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = store
+            .forkchoice_update(
+                numbers_and_hashes,
+                head_number,
+                head_hash,
+                Some(head_number),
+                Some(head_number),
+            )
+            .await
+        {
+            // FCU was attempted: require positive evidence from RocksDB's durable head before
+            // rolling EthrexDB back so we never undo an already-committed canonical FCU or
+            // silently act on an ambiguous durability read.
+            match store.durable_canonical_head_hash().await {
+                Ok(Some(committed)) if committed == head_hash => {
+                    return Err(err.into());
+                }
+                Ok(Some(committed))
+                    if orig_canon_hdr
+                        .as_ref()
+                        .is_some_and(|c| c.hash() == committed) =>
+                {
+                    restore_canonical_on_err(&orig_canon_hdr)?;
+                    return Err(err.into());
+                }
+                Ok(other) => {
+                    return Err(ChainError::StoreError(StoreError::Custom(format!(
+                        "ambiguous durable canonical head ({other:?}) after failed import FCU to {head_number} ({head_hash:#x}): {err}"
+                    ))));
+                }
+                Err(read_err) => {
+                    return Err(ChainError::StoreError(StoreError::Custom(format!(
+                        "failed to verify durable canonical head after failed import FCU to {head_number} ({head_hash:#x}): fcu_err={err}; read_err={read_err}"
+                    ))));
+                }
+            }
+        }
+
+        if !is_last_chunk {
+            store.checkpoint_inline_merkle_v2_through(head_hash)?;
+        }
+    }
 
     Ok(size)
 }
@@ -1291,8 +2019,16 @@ async fn add_chain_blocks(
             last_progress_log = Instant::now();
         }
 
-        // Check if the block is already in the blockchain, if it is do nothing, if not add it
-        if store.get_block_number(hash).await?.is_some() {
+        // Check if the block is already executed and stored (header + body present; on EthrexDB
+        // also require canonical membership or live validation so noncanonical blocks left over
+        // from an earlier failed import before a process restart are cleanly re-executed and
+        // re-validated).
+        let already_stored = store.get_block_number(hash).await?.is_some()
+            && store.get_block_body_by_hash(hash).await?.is_some();
+        let already_valid_for_v2 = !store.is_inline_merkle_v2()
+            || store.get_canonical_block_hash(number).await? == Some(hash)
+            || store.is_block_validated(number, hash, block.header.state_root)?;
+        if already_stored && already_valid_for_v2 {
             info!("Block {hash:#x} is already in the blockchain");
             continue;
         }
@@ -1311,7 +2047,7 @@ async fn add_chain_blocks(
             // We need to have the state of the latest 128 blocks
             add_queued_blocks(blockchain, &mut block_batch).await?;
             blockchain
-                .add_block_pipeline_bounded(block, None, DB_COMMIT_THRESHOLD)
+                .add_block_pipeline_bounded_verified(block, None, DB_COMMIT_THRESHOLD)
                 .inspect_err(|_| warn!("Failed to add block {number} with hash {hash:#x}"))?;
         }
     }
@@ -1362,7 +2098,7 @@ async fn add_queued_blocks(
         return Ok(());
     }
     blockchain
-        .add_blocks_in_batch(mem::take(queued), &[], CancellationToken::new())
+        .add_blocks_in_batch_verified(mem::take(queued), &[], CancellationToken::new())
         .await
         .map_err(|(err, _)| err)
 }
@@ -1375,11 +2111,114 @@ pub async fn import_blocks_bench(
     export_bal_path: Option<&str>,
     with_bal_path: Option<&str>,
 ) -> Result<(), ChainError> {
+    import_blocks_bench_with_store_config(
+        path,
+        datadir,
+        genesis,
+        ethrex_storage::StoreConfig::default(),
+        blockchain_opts,
+        export_bal_path,
+        with_bal_path,
+    )
+    .await
+}
+
+pub async fn import_blocks_bench_with_store_config(
+    path: &str,
+    datadir: &Path,
+    genesis: Genesis,
+    store_config: ethrex_storage::StoreConfig,
+    blockchain_opts: BlockchainOptions,
+    export_bal_path: Option<&str>,
+    with_bal_path: Option<&str>,
+) -> Result<(), ChainError> {
+    import_blocks_bench_with_store_config_and_backend(
+        path,
+        datadir,
+        genesis,
+        store_config,
+        blockchain_opts,
+        export_bal_path,
+        with_bal_path,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn import_blocks_bench_with_store_config_and_backend(
+    path: &str,
+    datadir: &Path,
+    genesis: Genesis,
+    store_config: ethrex_storage::StoreConfig,
+    blockchain_opts: BlockchainOptions,
+    export_bal_path: Option<&str>,
+    with_bal_path: Option<&str>,
+    backend_override: Option<&str>,
+) -> Result<(), ChainError> {
+    import_blocks_bench_with_store_config_and_backend_and_lock(
+        path,
+        datadir,
+        genesis,
+        store_config,
+        blockchain_opts,
+        export_bal_path,
+        with_bal_path,
+        backend_override,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_blocks_bench_with_store_config_and_backend_and_lock(
+    path: &str,
+    datadir: &Path,
+    genesis: Genesis,
+    store_config: ethrex_storage::StoreConfig,
+    blockchain_opts: BlockchainOptions,
+    export_bal_path: Option<&str>,
+    with_bal_path: Option<&str>,
+    backend_override: Option<&str>,
+    held_lock: Option<crate::labs_self_heal::DatadirLock>,
+) -> Result<(), ChainError> {
     let start_time = Instant::now();
     init_datadir(datadir);
-    let store = init_store(datadir, genesis).await?;
+    let _datadir_lock = if held_lock.is_some() {
+        held_lock
+    } else if !is_memory_datadir(datadir) {
+        Some(crate::labs_self_heal::DatadirLock::try_acquire(datadir)?)
+    } else {
+        None
+    };
+    let env_backend = std::env::var("ETHREX_STORAGE_BACKEND").ok();
+    let effective_backend = crate::labs_self_heal::normalize_storage_backend_name(
+        backend_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                env_backend
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            }),
+    )?;
+    if let Some(ref lock) = _datadir_lock {
+        let requested_epoch = crate::labs_self_heal::requested_data_epoch_from_env();
+        crate::labs_self_heal::prepare_datadir_for_backend_and_epoch(
+            lock,
+            effective_backend,
+            requested_epoch.as_deref(),
+            false,
+        )?;
+    }
+    let store =
+        init_store_with_config_and_backend(datadir, genesis, store_config, Some(effective_backend))
+            .await?;
     let blockchain = init_blockchain(store.clone(), blockchain_opts);
+    blockchain.warm_up_for_execution();
     regenerate_head_state(&store, &blockchain).await.unwrap();
+    blockchain.warm_up_head_storage();
     let path_metadata =
         metadata(path).unwrap_or_else(|e| panic!("failed to stat path {path:?}: {e}"));
 
@@ -1451,17 +2290,23 @@ pub async fn import_blocks_bench(
     // sequentially and the preloaded BAL list spans all Amsterdam+ blocks across
     // all chains, so the cursor must persist between chains.
     let mut bal_index = 0usize;
+    let v2_max_unsealed = if store.is_inline_merkle_v2() {
+        store
+            .inline_merkle_v2_rollback_window()
+            .saturating_sub(1)
+            .max(1)
+    } else {
+        usize::MAX
+    };
     for blocks in chains {
         let size = blocks.len();
-        let mut numbers_and_hashes = blocks
-            .iter()
-            .map(|b| (b.header.number, b.hash()))
-            .collect::<Vec<_>>();
+        let mut numbers_and_hashes = Vec::new();
         // Execute block by block
         let mut last_progress_log = Instant::now();
         for (index, block) in blocks.into_iter().enumerate() {
             let hash = block.hash();
             let number = block.header.number;
+            let header_clone = block.header.clone();
 
             // Log progress every 10 seconds
             if last_progress_log.elapsed() >= Duration::from_secs(10) {
@@ -1471,15 +2316,26 @@ pub async fn import_blocks_bench(
                 last_progress_log = Instant::now();
             }
 
-            // Check if the block is already in the blockchain, if it is do nothing, if not add it
-            let block_number = store.get_block_number(hash).await.map_err(|_e| {
-                ChainError::Custom(String::from(
-                    "Couldn't check if block is already in the blockchain",
-                ))
-            })?;
+            // Check if the block is already in the blockchain (on EthrexDB also require canonical
+            // membership or live validation so noncanonical blocks left over across a restart are
+            // re-executed and validated cleanly).
+            let already_stored = store
+                .get_block_number(hash)
+                .await
+                .map_err(|_e| {
+                    ChainError::Custom(String::from(
+                        "Couldn't check if block is already in the blockchain",
+                    ))
+                })?
+                .is_some()
+                && store.get_block_body_by_hash(hash).await?.is_some();
+            let already_valid_for_v2 = !store.is_inline_merkle_v2()
+                || store.get_canonical_block_hash(number).await? == Some(hash)
+                || store.is_block_validated(number, hash, block.header.state_root)?;
 
-            if block_number.is_some() {
+            if already_stored && already_valid_for_v2 {
                 info!("Block {} is already in the blockchain", block.hash());
+                numbers_and_hashes.push((number, hash));
                 continue;
             }
 
@@ -1503,7 +2359,7 @@ pub async fn import_blocks_bench(
             if export_bal_path.is_some() {
                 // Sequential path: execute and capture the produced BAL
                 let produced_bal = blockchain
-                    .add_block_pipeline_bounded(block, None, DB_COMMIT_THRESHOLD)
+                    .add_block_pipeline_bounded_verified(block, None, DB_COMMIT_THRESHOLD)
                     .inspect_err(|err| match err {
                         ChainError::ParentNotFound if number == 1 => warn!("The chain file is not compatible with the genesis file. Are you sure you selected the correct network?"),
                         _ => warn!("Failed to add block {number} with hash {hash:#x}"),
@@ -1515,7 +2371,7 @@ pub async fn import_blocks_bench(
             } else {
                 // Normal path (or parallel if BAL was loaded)
                 blockchain
-                    .add_block_pipeline_bounded(block, bal, DB_COMMIT_THRESHOLD)
+                    .add_block_pipeline_bounded_verified(block, bal, DB_COMMIT_THRESHOLD)
                     .inspect_err(|err| match err {
                         ChainError::ParentNotFound if number == 1 => warn!("The chain file is not compatible with the genesis file. Are you sure you selected the correct network?"),
                         _ => warn!("Failed to add block {number} with hash {hash:#x}"),
@@ -1527,10 +2383,68 @@ pub async fn import_blocks_bench(
             // Keeps the next block's per-block timer from absorbing the previous
             // block's background persistence cost.
             store.wait_for_persistence_idle().await?;
+            numbers_and_hashes.push((number, hash));
+
+            // On Format v2 inline-Merkle storage, publish verified canonical FCU + checkpoint
+            // before exceeding the rollback window so long benchmark chains never stall.
+            if store.is_inline_merkle_v2()
+                && store.inline_merkle_v2_unsealed_depth() >= v2_max_unsealed
+                && let Some((head_number, head_hash)) = numbers_and_hashes.pop()
+            {
+                if let Ok(current_latest) = store.get_latest_block_number()
+                    && head_number < current_latest
+                    && store.get_canonical_block_hash(head_number).await? == Some(head_hash)
+                {
+                    return Err(ChainError::Custom(format!(
+                        "refusing to rewind canonical head {current_latest} to already-canonical ancestor {head_number} ({head_hash:#x})"
+                    )));
+                }
+                let _v2_guard = store.lock_v2_branch_mutation()?;
+                if !store.inline_merkle_v2_can_extend_block(
+                    head_number,
+                    head_hash,
+                    header_clone.state_root,
+                ) {
+                    blockchain.reconcile_v2_state_to_block(&header_clone)?;
+                }
+                drop(_v2_guard);
+                let chunk_entries = std::mem::take(&mut numbers_and_hashes);
+                store
+                    .forkchoice_update(
+                        chunk_entries,
+                        head_number,
+                        head_hash,
+                        Some(head_number),
+                        Some(head_number),
+                    )
+                    .await?;
+                store.checkpoint_inline_merkle_v2_through(head_hash)?;
+            }
         }
 
         // Make head canonical and label all special blocks correctly.
         if let Some((head_number, head_hash)) = numbers_and_hashes.pop() {
+            if store.is_inline_merkle_v2()
+                && let Ok(current_latest) = store.get_latest_block_number()
+                && head_number < current_latest
+                && store.get_canonical_block_hash(head_number).await? == Some(head_hash)
+            {
+                return Err(ChainError::Custom(format!(
+                    "refusing to rewind canonical head {current_latest} to already-canonical ancestor {head_number} ({head_hash:#x})"
+                )));
+            }
+            if store.is_inline_merkle_v2()
+                && let Some(head_hdr) = store.get_block_header_by_hash(head_hash)?
+            {
+                let _v2_guard = store.lock_v2_branch_mutation()?;
+                if !store.inline_merkle_v2_can_extend_block(
+                    head_number,
+                    head_hash,
+                    head_hdr.state_root,
+                ) {
+                    blockchain.reconcile_v2_state_to_block(&head_hdr)?;
+                }
+            }
             store
                 .forkchoice_update(
                     numbers_and_hashes,
@@ -1556,6 +2470,16 @@ pub async fn import_blocks_bench(
         info!(count = exported_bals.len(), "Exported BALs to file");
     }
 
+    if std::env::var("ETHREX_IRA_TELEMETRY")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
+    {
+        let (active_prepared, active_snapshots) = store.ira_pin_counts();
+        eprintln!(
+            "[IRA_PINS_FINAL] active_prepared={active_prepared} active_snapshots={active_snapshots}"
+        );
+    }
+
     let total_duration = start_time.elapsed();
     info!(
         blocks = total_blocks_imported,
@@ -1570,15 +2494,33 @@ pub async fn export_blocks(
     datadir: &Path,
     first_number: Option<u64>,
     last_number: Option<u64>,
-) {
+) -> eyre::Result<()> {
+    export_blocks_with_backend(path, datadir, first_number, last_number, None).await
+}
+
+pub async fn export_blocks_with_backend(
+    path: &str,
+    datadir: &Path,
+    first_number: Option<u64>,
+    last_number: Option<u64>,
+    backend_override: Option<&str>,
+) -> eyre::Result<()> {
     init_datadir(datadir);
-    let store = match load_store(datadir).await {
-        Err(err) => {
-            error!("Failed to load Store due to: {err}");
-            return;
-        }
-        Ok(store) => store,
+    let _datadir_lock = if !is_memory_datadir(datadir) {
+        Some(
+            crate::labs_self_heal::DatadirLock::try_acquire(datadir)
+                .map_err(|err| eyre::eyre!("Failed to acquire datadir lock: {err}"))?,
+        )
+    } else {
+        None
     };
+    let store = load_store_with_config_and_backend(
+        datadir,
+        ethrex_storage::StoreConfig::default(),
+        backend_override,
+    )
+    .await
+    .map_err(|err| eyre::eyre!("Failed to load Store due to: {err}"))?;
     let start = first_number.unwrap_or_default();
 
     // If we have no latest block then we don't have any blocks to export
@@ -1586,9 +2528,9 @@ pub async fn export_blocks(
         Ok(number) => number,
         Err(StoreError::MissingLatestBlockNumber) => {
             warn!("No blocks in the current chain, nothing to export!");
-            return;
+            return Ok(());
         }
-        Err(_) => panic!("Internal DB Error"),
+        Err(err) => return Err(eyre::eyre!("Internal DB Error: {err}")),
     };
 
     // Get the earliest available block number to detect pruned blocks
@@ -1599,8 +2541,7 @@ pub async fn export_blocks(
             0
         }
         Err(err) => {
-            error!("Failed to get earliest block number: {err}");
-            return;
+            return Err(eyre::eyre!("Failed to get earliest block number: {err}"));
         }
     };
 
@@ -1609,7 +2550,7 @@ pub async fn export_blocks(
         warn!(
             "The requested block range exceeds the current amount of blocks in the chain {latest_number}"
         );
-        return;
+        return Ok(());
     }
     let end = last_number.unwrap_or(latest_number);
 
@@ -1628,7 +2569,7 @@ pub async fn export_blocks(
     // Check that the requested range makes sense
     if adjusted_start > end {
         warn!("Cannot export block range [{adjusted_start}..{end}], please input a valid range");
-        return;
+        return Ok(());
     }
 
     // Fetch blocks from the store and export them to the file
@@ -1649,11 +2590,13 @@ pub async fn export_blocks(
                     latest_available = latest_number,
                     "Block is missing within the available range - this indicates database corruption or unexpected state"
                 );
-                return;
+                return Err(eyre::eyre!(
+                    "block {n} is missing within available range [{earliest_number}..={latest_number}]"
+                ));
             }
             Err(err) => {
                 error!(block_number = n, error = %err, "Failed to read block from DB");
-                return;
+                return Err(eyre::eyre!("failed to read block {n} from DB: {err}"));
             }
         };
         block.encode(&mut buffer);
@@ -1681,6 +2624,7 @@ pub async fn export_blocks(
         path = %path,
         "Exported blocks to file"
     );
+    Ok(())
 }
 
 #[cfg(test)]

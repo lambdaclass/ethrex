@@ -1,0 +1,233 @@
+{
+  "kind": "bench",
+  "tool_version": "0.1.0",
+  "mode": "sweep",
+  "transport": "http1",
+  "target_url": "http://127.0.0.1:8545",
+  "connections": 2,
+  "workers": 2,
+  "arrival": "constant",
+  "step_duration_s": 0.5,
+  "timeout_s": 30.0,
+  "seed": 7,
+  "verify_parity": false,
+  "started_at_unix": 1796347777,
+  "finished_at_unix": 1796347779,
+  "workload": {
+    "dir": "workload",
+    "chain_id": 1,
+    "harvest_head": 16,
+    "created_at_unix": 1764790000,
+    "seed": 42
+  },
+  "idle_engine": null,
+  "engine_total": null,
+  "steps": [
+    {
+      "target": "eth_getBlockByNumber",
+      "class": "medium",
+      "target_rps": 30.0,
+      "started_at_unix": 1796347778,
+      "head_at_start": 16,
+      "head_age_s_at_start": 0.3840000629425049,
+      "pinned_blocks": null,
+      "skipped": null,
+      "elapsed_s": 0.5,
+      "scheduler_lag_us": {
+        "count": 15,
+        "mean": 3536.733333333333,
+        "p50": 4751,
+        "p90": 5015,
+        "p95": 5019,
+        "p99": 5019,
+        "p999": 5019,
+        "max": 5019
+      },
+      "total": {
+        "name": "eth_getBlockByNumber",
+        "counters": {
+          "scheduled": 15,
+          "sent": 15,
+          "http_ok": 15,
+          "http_err": 0,
+          "jsonrpc_ok": 15,
+          "jsonrpc_null": 0,
+          "jsonrpc_err": 0,
+          "malformed": 0,
+          "timeout_err": 0,
+          "transport_err": 0,
+          "unfinished": 0,
+          "parity_mismatch": 0
+        },
+        "achieved_rps": 30.0,
+        "ok_rps": 30.0,
+        "bytes": 1350,
+        "bytes_per_sec": 2700.0,
+        "error_rate": 0.0,
+        "service_us": {
+          "count": 15,
+          "mean": 201.86666666666665,
+          "p50": 192,
+          "p90": 249,
+          "p95": 395,
+          "p99": 395,
+          "p999": 395,
+          "max": 395
+        },
+        "corrected_us": {
+          "count": 15,
+          "mean": 3774.3333333333335,
+          "p50": 5075,
+          "p90": 5263,
+          "p95": 5267,
+          "p99": 5267,
+          "p999": 5267,
+          "max": 5267
+        },
+        "corrected_is_lower_bound": false,
+        "error_samples": [],
+        "parity_samples": []
+      },
+      "targets": [],
+      "variants": [
+        {
+          "name": "eth_getBlockByNumber:hashes",
+          "counters": {
+            "scheduled": 3,
+            "sent": 3,
+            "http_ok": 3,
+            "http_err": 0,
+            "jsonrpc_ok": 3,
+            "jsonrpc_null": 0,
+            "jsonrpc_err": 0,
+            "malformed": 0,
+            "timeout_err": 0,
+            "transport_err": 0,
+            "unfinished": 0,
+            "parity_mismatch": 0
+          },
+          "achieved_rps": 6.0,
+          "ok_rps": 6.0,
+          "bytes": 270,
+          "bytes_per_sec": 540.0,
+          "error_rate": 0.0,
+          "service_us": {
+            "count": 3,
+            "mean": 175.0,
+            "p50": 162,
+            "p90": 206,
+            "p95": 206,
+            "p99": 206,
+            "p999": 206,
+            "max": 206
+          },
+          "corrected_us": {
+            "count": 3,
+            "mean": 4130.333333333333,
+            "p50": 5199,
+            "p90": 5267,
+            "p95": 5267,
+            "p99": 5267,
+            "p999": 5267,
+            "max": 5267
+          },
+          "corrected_is_lower_bound": false,
+          "error_samples": [],
+          "parity_samples": []
+        },
+        {
+          "name": "eth_getBlockByNumber:full",
+          "counters": {
+            "scheduled": 6,
+            "sent": 6,
+            "http_ok": 6,
+            "http_err": 0,
+            "jsonrpc_ok": 6,
+            "jsonrpc_null": 0,
+            "jsonrpc_err": 0,
+            "malformed": 0,
+            "timeout_err": 0,
+            "transport_err": 0,
+            "unfinished": 0,
+            "parity_mismatch": 0
+          },
+          "achieved_rps": 12.0,
+          "ok_rps": 12.0,
+          "bytes": 540,
+          "bytes_per_sec": 1080.0,
+          "error_rate": 0.0,
+          "service_us": {
+            "count": 6,
+            "mean": 176.16666666666669,
+            "p50": 167,
+            "p90": 198,
+            "p95": 198,
+            "p99": 198,
+            "p999": 198,
+            "max": 198
+          },
+          "corrected_us": {
+            "count": 6,
+            "mean": 4256.0,
+            "p50": 4387,
+            "p90": 5243,
+            "p95": 5243,
+            "p99": 5243,
+            "p999": 5243,
+            "max": 5243
+          },
+          "corrected_is_lower_bound": false,
+          "error_samples": [],
+          "parity_samples": []
+        },
+        {
+          "name": "eth_getBlockByNumber:latest",
+          "counters": {
+            "scheduled": 6,
+            "sent": 6,
+            "http_ok": 6,
+            "http_err": 0,
+            "jsonrpc_ok": 6,
+            "jsonrpc_null": 0,
+            "jsonrpc_err": 0,
+            "malformed": 0,
+            "timeout_err": 0,
+            "transport_err": 0,
+            "unfinished": 0,
+            "parity_mismatch": 0
+          },
+          "achieved_rps": 12.0,
+          "ok_rps": 12.0,
+          "bytes": 540,
+          "bytes_per_sec": 1080.0,
+          "error_rate": 0.0,
+          "service_us": {
+            "count": 6,
+            "mean": 241.0,
+            "p50": 211,
+            "p90": 395,
+            "p95": 395,
+            "p99": 395,
+            "p999": 395,
+            "max": 395
+          },
+          "corrected_us": {
+            "count": 6,
+            "mean": 3114.6666666666665,
+            "p50": 1868,
+            "p90": 5263,
+            "p95": 5263,
+            "p99": 5263,
+            "p999": 5263,
+            "max": 5263
+          },
+          "corrected_is_lower_bound": false,
+          "error_samples": [],
+          "parity_samples": []
+        }
+      ],
+      "engine": null
+    }
+  ],
+  "notes": []
+}

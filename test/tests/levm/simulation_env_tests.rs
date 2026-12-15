@@ -397,7 +397,7 @@ fn simulation_rejects_a_blob_fee_cap_without_blob_hashes() {
         assert!(
             matches!(
                 err,
-                VMError::TxValidation(TxValidationError::Type3TxZeroBlobs)
+                VMError::TxValidation(ref e) if matches!(e.as_ref(), TxValidationError::Type3TxZeroBlobs)
             ),
             "expected a zero-blobs error, got {err:?}"
         );
@@ -575,7 +575,7 @@ fn create_access_list_rejects_a_block_before_berlin() {
     assert!(
         matches!(
             err,
-            VMError::TxValidation(TxValidationError::Type1TxPreFork)
+            VMError::TxValidation(ref e) if matches!(e.as_ref(), TxValidationError::Type1TxPreFork)
         ),
         "expected Type1TxPreFork, got {err:?}"
     );

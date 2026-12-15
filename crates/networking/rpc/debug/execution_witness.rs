@@ -94,11 +94,24 @@ impl RpcHandler for ExecutionWitnessRequest {
             }
         }
 
-        let execution_witness = context
-            .blockchain
-            .generate_witness_for_blocks(&blocks)
-            .await
-            .map_err(|e| RpcErr::Internal(format!("Failed to build execution witness {e}")))?;
+        // Building the witness executes the blocks and writes their state, which must not
+        // cross a deep reorg's layer-cache swap or the journal edge it reads: hold deep
+        // reorgs off (refusing while one is applied) for as long as that runs, in a task of
+        // its own so a dropped request does not release the hold while the work goes on.
+        let blockchain = context.blockchain.clone();
+        let execution_witness = tokio::spawn(async move {
+            let Some(_deep_reorgs_held_off) = blockchain.try_hold_off_deep_reorgs() else {
+                return Err(RpcErr::Internal(
+                    "A reorg is being applied; retry the request".to_string(),
+                ));
+            };
+            blockchain
+                .generate_witness_for_blocks(&blocks)
+                .await
+                .map_err(|e| RpcErr::Internal(format!("Failed to build execution witness {e}")))
+        })
+        .await
+        .map_err(|e| RpcErr::Internal(format!("Execution witness task failed: {e}")))??;
 
         let rpc_execution_witness = RpcExecutionWitness::try_from(execution_witness)
             .map_err(|e| RpcErr::Internal(format!("Failed to create rpc execution witness {e}")))?;

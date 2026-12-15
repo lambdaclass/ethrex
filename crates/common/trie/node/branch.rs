@@ -3,6 +3,7 @@ use alloc::{boxed::Box, string::ToString, vec::Vec};
 use core::mem;
 
 use ethrex_crypto::{Crypto, NativeCrypto};
+use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
 
 use crate::{
@@ -54,7 +55,119 @@ impl BranchNode {
         self.value = new_value;
     }
 
+    /// Zero-allocation slice-cursor variant of [`get`](Self::get).
+    #[inline]
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub(crate) fn get_slice(
+        &self,
+        db: &dyn TrieDB,
+        full_path: &[u8],
+        pos: usize,
+    ) -> Result<Option<ValueRLP>, TrieError> {
+        if pos < full_path.len() && full_path[pos] < 16 {
+            let choice = usize::from(full_path[pos]);
+            let next_pos = pos + 1;
+            let child_ref = &self.choices[choice];
+            if !child_ref.is_valid() {
+                return Ok(None);
+            }
+            match child_ref {
+                NodeRef::Node(node, _) => node.get_slice(db, full_path, next_pos),
+                NodeRef::Hash(hash @ NodeHash::Inline(_)) => {
+                    Node::decode(hash.as_ref())?.get_slice(db, full_path, next_pos)
+                }
+                NodeRef::Hash(_) => {
+                    let Some(child) = db.get_decoded(&full_path[..next_pos])? else {
+                        let cur = Nibbles::from_slice(&full_path[..next_pos]);
+                        return Err(TrieError::InconsistentTree(Box::new(
+                            InconsistentTreeError::NodeNotFoundOnBranchNode(
+                                child_ref
+                                    .compute_hash(&NativeCrypto)
+                                    .finalize(&NativeCrypto),
+                                self.compute_hash(&NativeCrypto).finalize(&NativeCrypto),
+                                cur,
+                            ),
+                        )));
+                    };
+                    child.get_slice(db, full_path, next_pos)
+                }
+            }
+        } else {
+            Ok((!self.value.is_empty()).then_some(self.value.clone()))
+        }
+    }
+
+    /// Zero-allocation slice-cursor variant of [`insert`](Self::insert).
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub(crate) fn insert_slice(
+        &mut self,
+        db: &dyn TrieDB,
+        full_path: &[u8],
+        pos: usize,
+        value: ValueOrHash,
+    ) -> Result<(), TrieError> {
+        if pos < full_path.len() && full_path[pos] < 16 {
+            let choice = usize::from(full_path[pos]);
+            let next_pos = pos + 1;
+            match (&mut self.choices[choice], value) {
+                (choice_ref, ValueOrHash::Value(value)) if !choice_ref.is_valid() => {
+                    let new_leaf =
+                        LeafNode::new(Nibbles::from_slice(&full_path[next_pos..]), value);
+                    *choice_ref = Node::from(new_leaf).into()
+                }
+                (choice_ref, ValueOrHash::Value(value)) => {
+                    let Some(choice_node) =
+                        choice_ref.get_node_mut_slice(db, &full_path[..next_pos])?
+                    else {
+                        return Err(TrieError::InconsistentTree(Box::new(
+                            InconsistentTreeError::NodeNotFoundOnBranchNode(
+                                choice_ref
+                                    .compute_hash(&NativeCrypto)
+                                    .finalize(&NativeCrypto),
+                                self.compute_hash(&NativeCrypto).finalize(&NativeCrypto),
+                                Nibbles::from_slice(&full_path[..next_pos]),
+                            ),
+                        )));
+                    };
+                    choice_node.insert_slice(db, full_path, next_pos, ValueOrHash::Value(value))?;
+                    choice_ref.clear_hash();
+                }
+                (choice_ref, value @ ValueOrHash::Hash(hash)) => {
+                    if !choice_ref.is_valid() {
+                        *choice_ref = hash.into();
+                    } else if next_pos >= full_path.len() {
+                        return Err(TrieError::Verify(
+                            "attempt to override proof node with external hash".to_string(),
+                        ));
+                    } else {
+                        let Some(choice_node) =
+                            choice_ref.get_node_mut_slice(db, &full_path[..next_pos])?
+                        else {
+                            return Err(TrieError::InconsistentTree(Box::new(
+                                InconsistentTreeError::NodeNotFoundOnBranchNode(
+                                    choice_ref
+                                        .compute_hash(&NativeCrypto)
+                                        .finalize(&NativeCrypto),
+                                    self.compute_hash(&NativeCrypto).finalize(&NativeCrypto),
+                                    Nibbles::from_slice(&full_path[..next_pos]),
+                                ),
+                            )));
+                        };
+                        choice_node.insert_slice(db, full_path, next_pos, value)?;
+                        choice_ref.clear_hash();
+                    }
+                }
+            }
+        } else if let ValueOrHash::Value(value) = value {
+            self.update(value);
+        } else {
+            todo!("handle override case (error?)")
+        }
+        Ok(())
+    }
+
     /// Retrieves a value from the subtrie originating from this node given its path
+    #[allow(clippy::indexing_slicing)]
     pub fn get(&self, db: &dyn TrieDB, mut path: Nibbles) -> Result<Option<ValueRLP>, TrieError> {
         // If path is at the end, return to its own value if present.
         // Otherwise, check the corresponding choice and delegate accordingly if present.
@@ -84,6 +197,7 @@ impl BranchNode {
     }
 
     /// Inserts a value into the subtrie originating from this node
+    #[allow(clippy::indexing_slicing)]
     pub fn insert(
         &mut self,
         db: &dyn TrieDB,
@@ -155,6 +269,11 @@ impl BranchNode {
     /// Removes a value from the subtrie originating from this node given its path
     /// Returns the new root of the subtrie (or a `Mutated` variant if the new root is `self`)
     /// and the removed value if it existed in the subtrie.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::indexing_slicing
+    )]
     pub fn remove(
         &mut self,
         db: &dyn TrieDB,
@@ -177,10 +296,12 @@ impl BranchNode {
                 [+1 children]
                 Branch { [childA, childB, ... ], None } ->   Branch { [childA, childB, ... ], None }
         */
-        let base_path = path.clone();
-
         // Step 1: Remove value
-        // Check if the value is located in a child subtrie
+        // Check if the value is located in a child subtrie.
+        // Capture whether `path.next_choice()` will consume a nibble (including the leaf
+        // terminator `16`), because `next_choice()` pushes the consumed nibble onto
+        // `already_consumed` even when returning `None`.
+        let consumed_nibble = !path.is_empty();
         let value = if let Some(choice_index) = path.next_choice() {
             if self.choices[choice_index].is_valid() {
                 let Some(child_node) =
@@ -217,23 +338,34 @@ impl BranchNode {
             }
         };
 
-        // Step 2: Restructure self
-        let mut children = self
-            .choices
-            .iter_mut()
-            .enumerate()
-            .filter(|(_, child)| child.is_valid())
-            .collect::<Vec<_>>();
-        let new_node = match (children.len(), !self.value.is_empty()) {
+        // Step 2: Restructure self without heap-allocating a Vec of valid children
+        let mut valid_count = 0usize;
+        let mut single_choice = 0usize;
+        for (idx, child) in self.choices.iter().enumerate() {
+            if child.is_valid() {
+                valid_count += 1;
+                single_choice = idx;
+                if valid_count > 1 {
+                    break;
+                }
+            }
+        }
+        let new_node = match (valid_count, !self.value.is_empty()) {
             // If this node still has a value but no longer has children, convert it into a leaf node
             (0, true) => NodeRemoveResult::New(
                 LeafNode::new(Nibbles::from_hex(vec![16]), mem::take(&mut self.value)).into(),
             ),
             // If this node doesn't have a value and has only one child, replace it with its child node
             (1, false) => {
-                let (choice_index, child_ref) = children.get_mut(0).unwrap();
-                let Some(child) = child_ref
-                    .get_node_mut(db, base_path.current().append_new(*choice_index as u8))?
+                let mut base_current = path.current();
+                if consumed_nibble {
+                    // Pop the single nibble consumed by `path.next_choice()` (choice or terminator 16)
+                    // to recover base_path.current().
+                    base_current.pop();
+                }
+                let child_ref = &mut self.choices[single_choice];
+                let Some(child) =
+                    child_ref.get_node_mut(db, base_current.append_new(single_choice as u8))?
                 else {
                     return Err(TrieError::InconsistentTree(Box::new(
                         InconsistentTreeError::NodeNotFoundOnBranchNode(
@@ -241,7 +373,7 @@ impl BranchNode {
                                 .compute_hash(&NativeCrypto)
                                 .finalize(&NativeCrypto),
                             self.compute_hash(&NativeCrypto).finalize(&NativeCrypto),
-                            base_path.current(),
+                            base_current,
                         ),
                     )));
                 };
@@ -249,19 +381,19 @@ impl BranchNode {
                 let node = match child {
                     // Replace self with an extension node leading to the child
                     Node::Branch(_) => ExtensionNode::new(
-                        Nibbles::from_hex(vec![*choice_index as u8]),
+                        Nibbles::from_hex(vec![single_choice as u8]),
                         child_ref.clone(),
                     )
                     .into(),
                     // Replace self with the child extension node, updating its path in the process
                     Node::Extension(extension_node) => {
                         let mut extension_node = extension_node.take();
-                        extension_node.prefix.prepend(*choice_index as u8);
+                        extension_node.prefix.prepend(single_choice as u8);
                         extension_node.into()
                     }
                     Node::Leaf(leaf) => {
                         let mut leaf = leaf.take();
-                        leaf.partial.prepend(*choice_index as u8);
+                        leaf.partial.prepend(single_choice as u8);
                         leaf.into()
                     }
                 };
@@ -294,6 +426,7 @@ impl BranchNode {
     /// Traverses own subtrie until reaching the node containing `path`
     /// Appends all encoded nodes traversed to `node_path` (including self)
     /// Only nodes with encoded len over or equal to 32 bytes are included
+    #[allow(clippy::indexing_slicing)]
     pub fn get_path(
         &self,
         db: &dyn TrieDB,

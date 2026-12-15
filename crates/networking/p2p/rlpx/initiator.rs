@@ -1,7 +1,11 @@
 use crate::discovery::{LOOKUP_INTERVAL_MS, lookup_interval_function};
+use crate::metrics::{CurrentStepValue, METRICS};
+use crate::network::P2PContext;
 use crate::peer_table::PeerTableServerProtocol as _;
+use crate::rlpx::connection::server::PeerConnection;
 use crate::types::Node;
-use crate::{metrics::METRICS, network::P2PContext, rlpx::connection::server::PeerConnection};
+use ethrex_common::H256;
+use rustc_hash::FxHashMap;
 use spawned_concurrency::{
     actor,
     error::ActorError,
@@ -10,7 +14,11 @@ use spawned_concurrency::{
         Actor, ActorRef, ActorStart as _, Backend, Context, Handler, send_after, send_message_on,
     },
 };
-use std::time::Duration;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::Semaphore;
 use tracing::{debug, error};
 
 #[derive(Debug, thiserror::Error)]
@@ -29,12 +37,102 @@ pub trait RlpxInitiatorProtocol: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct RLPxInitiator {
     context: P2PContext,
+    ramp: Option<DialRamp>,
+}
+
+/// Maximum concurrent outbound RLPx handshakes allowed during active snap sync ramp.
+/// Bounded to avoid CPU or file-descriptor starvation while rapidly reaching 50–100 healthy
+/// snap peers under Mainnet dial failure / timeout rates.
+const MAX_CONCURRENT_RAMP_DIALS: usize = 96;
+/// Cooldown before re-dialing the same endpoint during ramp (matches handshake timeout window),
+/// preventing duplicate concurrent dials when a small candidate pool resets.
+const ENDPOINT_DIAL_DEDUP_WINDOW: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone)]
+struct DialRamp {
+    permits: Arc<Semaphore>,
+    recent_dials: FxHashMap<H256, Instant>,
+}
+
+impl DialRamp {
+    fn new() -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_RAMP_DIALS)),
+            recent_dials: FxHashMap::default(),
+        }
+    }
+
+    /// Outbound dial batch size per initiator tick during active snap sync, bounded by
+    /// remaining peer capacity so small configured targets are not overshot.
+    fn budget(&self, progress: f64, remaining_slots: usize) -> usize {
+        if remaining_slots == 0 {
+            return 0;
+        }
+        let raw = if progress < 0.65 {
+            12
+        } else if progress < 0.85 {
+            4
+        } else {
+            1
+        };
+        raw.min(remaining_slots.max(1))
+    }
+
+    /// Caps tick delay during active snap sync so peer discovery converges to 60–100+ snap peers
+    /// quickly instead of plateauing under Mainnet dial failure rates.
+    fn lookup_interval(&self, progress: f64, normal: Duration) -> Duration {
+        if progress < 0.65 {
+            normal.min(Duration::from_millis(100))
+        } else if progress < 0.85 {
+            normal.min(Duration::from_millis(200))
+        } else {
+            normal
+        }
+    }
+
+    /// Returns false if `node_id` was dialed within [`ENDPOINT_DIAL_DEDUP_WINDOW`].
+    fn mark_dial_attempt(&mut self, node_id: H256, now: Instant) -> bool {
+        if self.recent_dials.len() >= 1_024 {
+            self.recent_dials
+                .retain(|_, ts| now.saturating_duration_since(*ts) < ENDPOINT_DIAL_DEDUP_WINDOW);
+        }
+        if let Some(&last) = self.recent_dials.get(&node_id)
+            && now.saturating_duration_since(last) < ENDPOINT_DIAL_DEDUP_WINDOW
+        {
+            return false;
+        }
+        self.recent_dials.insert(node_id, now);
+        true
+    }
+}
+
+fn is_snap_sync_ramp_active(context: &P2PContext) -> bool {
+    if context.blockchain.is_synced() {
+        return false;
+    }
+    if context.blockchain.state_sync_needs_trie_nodes() {
+        return true;
+    }
+    if matches!(
+        METRICS.current_step.get(),
+        CurrentStepValue::RequestingAccountRanges
+            | CurrentStepValue::RequestingStorageRanges
+            | CurrentStepValue::RequestingBytecodes
+            | CurrentStepValue::HealingState
+            | CurrentStepValue::HealingStorage
+    ) {
+        return true;
+    }
+    // Fresh genesis-only node starting initial snap sync before the first FCU arrives.
+    context.storage.get_latest_block_number().unwrap_or(1) == 0
 }
 
 #[actor(protocol = RlpxInitiatorProtocol)]
 impl RLPxInitiator {
     pub fn new(context: P2PContext) -> Self {
-        Self { context }
+        let ramp_disabled = std::env::var("ETHREXDB_SNAP_RAMP").is_ok_and(|v| v == "0");
+        let ramp = (!ramp_disabled && is_snap_sync_ramp_active(&context)).then(DialRamp::new);
+        Self { context, ramp }
     }
 
     pub fn spawn(context: P2PContext) -> ActorRef<RLPxInitiator> {
@@ -106,13 +204,48 @@ impl RLPxInitiator {
     }
 
     async fn do_look_for_peer(&mut self) -> Result<(), RLPxInitiatorError> {
-        if !self.context.table.target_peers_reached().await? {
-            if let Some(contact) = self.context.table.get_contact_to_initiate().await? {
-                PeerConnection::spawn_as_initiator(self.context.clone(), &contact.node);
-                METRICS.record_new_rlpx_conn_attempt().await;
-            };
-        } else {
+        let remaining_slots = self.context.table.remaining_peer_slots().await?;
+        if remaining_slots == 0 {
             debug!("Target peer connections reached, no need to initiate new connections.");
+            return Ok(());
+        }
+        if self.ramp.is_some() && !is_snap_sync_ramp_active(&self.context) {
+            self.ramp = None;
+        }
+        let budget = if let Some(ramp) = &self.ramp {
+            ramp.budget(
+                self.context.table.target_peers_completion().await?,
+                remaining_slots,
+            )
+        } else {
+            1
+        };
+        let now = Instant::now();
+        let max_probes = budget.saturating_mul(2);
+        let mut initiated = 0usize;
+        for _ in 0..max_probes {
+            if initiated >= budget {
+                break;
+            }
+            let permit = if let Some(ramp) = &self.ramp {
+                let Ok(permit) = ramp.permits.clone().try_acquire_owned() else {
+                    break;
+                };
+                Some(permit)
+            } else {
+                None
+            };
+            let Some(contact) = self.context.table.get_contact_to_initiate().await? else {
+                break;
+            };
+            if let Some(ramp) = &mut self.ramp
+                && !ramp.mark_dial_attempt(contact.node.node_id(), now)
+            {
+                continue;
+            }
+            PeerConnection::spawn_outbound(self.context.clone(), &contact.node, permit);
+            METRICS.record_new_rlpx_conn_attempt().await;
+            initiated = initiated.saturating_add(1);
         }
         Ok(())
     }
@@ -125,10 +258,55 @@ impl RLPxInitiator {
             .target_peers_completion()
             .await
             .unwrap_or_default();
-        lookup_interval_function(
+        let normal = lookup_interval_function(
             peer_completion,
             self.context.initial_lookup_interval,
             LOOKUP_INTERVAL_MS,
-        )
+        );
+        if let Some(ramp) = &self.ramp {
+            ramp.lookup_interval(peer_completion, normal)
+        } else {
+            normal
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dial_ramp_caps_concurrency_and_reverts_to_normal_cadence() {
+        let mut ramp = DialRamp::new();
+        assert_eq!(ramp.budget(0.1, 80), 12);
+        assert_eq!(ramp.budget(0.1, 2), 2);
+        assert_eq!(ramp.budget(0.1, 0), 0);
+        assert_eq!(ramp.budget(0.64, 50), 12);
+        assert_eq!(ramp.budget(0.70, 30), 4);
+        assert_eq!(ramp.budget(0.85, 15), 1);
+        assert_eq!(
+            ramp.lookup_interval(0.2, Duration::from_millis(500)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            ramp.lookup_interval(0.75, Duration::from_millis(500)),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            ramp.lookup_interval(0.90, Duration::from_millis(500)),
+            Duration::from_millis(500)
+        );
+        let now = Instant::now();
+        let node_id = H256::from_low_u64_be(9);
+        assert!(ramp.mark_dial_attempt(node_id, now));
+        assert!(!ramp.mark_dial_attempt(node_id, now + Duration::from_secs(5)));
+        assert!(ramp.mark_dial_attempt(node_id, now + ENDPOINT_DIAL_DEDUP_WINDOW));
+        let busy = ramp
+            .permits
+            .clone()
+            .try_acquire_many_owned(MAX_CONCURRENT_RAMP_DIALS as u32)
+            .unwrap();
+        assert!(ramp.permits.clone().try_acquire_owned().is_err());
+        drop(busy);
+        assert_eq!(ramp.permits.available_permits(), MAX_CONCURRENT_RAMP_DIALS);
     }
 }

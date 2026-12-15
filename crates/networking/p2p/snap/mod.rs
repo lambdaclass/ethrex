@@ -16,14 +16,19 @@ pub mod async_fs;
 pub mod client;
 pub mod constants;
 pub mod error;
+pub mod peer_scheduler;
 mod server;
+pub mod telemetry;
 
 use bytes::Bytes;
 
 // Re-export public server functions
 pub use server::{
-    MAX_SERVE_LOOKUPS, process_account_range_request, process_byte_codes_request,
-    process_storage_ranges_request, process_trie_nodes_request,
+    MAX_SERVE_LOOKUPS, SnapServingLimiter, process_account_range_request,
+    process_account_range_request_bounded, process_byte_codes_request,
+    process_byte_codes_request_bounded, process_storage_ranges_request,
+    process_storage_ranges_request_bounded, process_trie_nodes_request,
+    process_trie_nodes_request_bounded, run_snap_blocking,
 };
 
 // Re-export error types
@@ -34,6 +39,7 @@ pub use client::{
     RequestMetadata, RequestStorageTrieNodesError, request_account_range, request_bytecodes,
     request_state_trienodes, request_storage_ranges, request_storage_trienodes,
 };
+pub(crate) use client::{request_bytecodes_speculative, request_bytecodes_streaming};
 
 // Helper to convert proof to RLP-encodable format
 #[inline]

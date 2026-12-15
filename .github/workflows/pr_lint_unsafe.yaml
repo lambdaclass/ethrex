@@ -1,0 +1,35 @@
+name: Unsafe inventory
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: ["**"]
+    paths:
+      - "crates/**.rs"
+      - ".github/unsafe-inventory.txt"
+      - ".github/scripts/check_unsafe_inventory.py"
+      - ".github/scripts/miri.sh"
+      - ".github/workflows/pr_lint_unsafe.yaml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  unsafe-inventory:
+    # Every `unsafe` under crates/ is listed in .github/unsafe-inventory.txt, either
+    # covered by the Miri job or exempt with a reason. New `unsafe` code fails here
+    # until it is added there, so Miri coverage cannot silently fall behind.
+    name: Check unsafe inventory
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Compare unsafe code with the inventory
+        run: python3 .github/scripts/check_unsafe_inventory.py

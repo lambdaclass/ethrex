@@ -1,4 +1,5 @@
 use crate::authentication::require_jwt;
+use crate::connection::{MessageTransport, run_connection};
 use crate::debug::bad_blocks::GetBadBlocksRequest;
 use crate::debug::chain_config::ChainConfigRequest;
 use crate::debug::execution_witness::ExecutionWitnessRequest;
@@ -58,15 +59,23 @@ use crate::eth::{
         GetTransactionReceiptRequest,
     },
 };
-use crate::subscription_manager::{SubscriptionManager, SubscriptionManagerProtocol};
+use crate::ipc::IpcListener;
+use crate::response::{
+    ResponseBytes, RpcOutput, json_http_response, json_http_response_bytes, null_id_error_bytes,
+    response_parts, write_batch, write_batch_vectored, write_response,
+};
+use crate::server::{self, HttpServerConfig};
+use crate::subscription_manager::{
+    NotificationSinks, SubscriptionManager, SubscriptionManagerProtocol,
+};
 use crate::testing::BuildBlockV1Request;
 use crate::tracing::{
     TraceBlockByHashRequest, TraceBlockByNumberRequest, TraceCallRequest, TraceTransactionRequest,
 };
 use crate::types::transaction::SendRawTransactionRequest;
 use crate::utils::{
-    CappedSeqVisitor, RpcErr, RpcErrorMetadata, RpcErrorResponse, RpcNamespace, RpcRequest,
-    RpcRequestId, RpcSuccessResponse,
+    BorrowedRpcRequest, CappedSeqVisitor, RpcErr, RpcErrorMetadata, RpcErrorResponse, RpcNamespace,
+    RpcRequest, RpcRequestId, RpcSuccessResponse, deserialize_borrowed_params,
 };
 use crate::{admin, net};
 use crate::{eth, mempool};
@@ -80,9 +89,9 @@ use axum::{Json, Router, http::StatusCode, routing::post};
 use bytes::Bytes;
 use ethrex_blockchain::Blockchain;
 use ethrex_blockchain::error::ChainError;
+use ethrex_common::types::BlockHeader;
 use ethrex_common::types::block_access_list::BlockAccessList;
 use ethrex_common::types::block_execution_witness::ExecutionWitness;
-use ethrex_common::types::{Block, BlockHeader};
 use ethrex_metrics::rpc::{RpcOutcome, record_async_duration, record_rpc_outcome};
 use ethrex_p2p::peer_handler::PeerHandler;
 use ethrex_p2p::sync_manager::SyncManager;
@@ -90,15 +99,16 @@ use ethrex_p2p::types::SharedLocalNode;
 use ethrex_storage::Store;
 use futures::StreamExt;
 use serde::{
-    Deserialize, Deserializer,
-    de::{IgnoredAny, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer},
+    Deserialize, Deserializer, Serialize,
+    de::{
+        DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer,
+    },
 };
 use serde_json::{Value, value::RawValue};
 use spawned_concurrency::tasks::ActorRef;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
-    future::IntoFuture,
     marker::PhantomData,
     net::SocketAddr,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -112,8 +122,10 @@ use tokio::sync::{
 };
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 use tower_http::cors::CorsLayer;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::{EnvFilter, Registry, reload};
 
 // only works on linux
@@ -234,33 +246,594 @@ impl<'de> Deserialize<'de> for RpcRequestWrapper {
     }
 }
 
+/// Borrowing counterpart of [`RpcRequestWrapper`] for Auth-RPC so single requests can
+/// avoid copying large parameter payloads (such as `engine_newPayloadV3/V4`) into
+/// intermediate `Box<RawValue>` buffers, and can stream-deserialize `engine_newPayloadV3`
+/// and `engine_newPayloadV4` parameters in a single JSON pass when `"method"` precedes
+/// `"params"`.
+pub(crate) enum BorrowedRpcRequestWrapper<'a> {
+    Single(BorrowedRpcRequest<'a>),
+    PreparsedNewPayload {
+        id: RpcRequestId,
+        method: &'static str,
+        payload: Box<crate::engine::payload::PreparsedNewPayload<'a>>,
+    },
+    Multiple(Vec<RpcRequest>),
+}
+
+/// Deserializes a JSON string as `Cow::Borrowed` when unescaped, falling back to
+/// `Cow::Owned` only when the string contains JSON escape sequences.
+struct BorrowedCowStr<'a>(std::borrow::Cow<'a, str>);
+
+impl<'de> Deserialize<'de> for BorrowedCowStr<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CowStrVisitor;
+
+        impl<'de> Visitor<'de> for CowStrVisitor {
+            type Value = BorrowedCowStr<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a string")
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(BorrowedCowStr(std::borrow::Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BorrowedCowStr(std::borrow::Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BorrowedCowStr(std::borrow::Cow::Owned(v)))
+            }
+        }
+
+        deserializer.deserialize_str(CowStrVisitor)
+    }
+}
+
+struct RawBorrowedParams<'a>(Option<Vec<&'a RawValue>>);
+
+impl<'de> Deserialize<'de> for RawBorrowedParams<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_borrowed_params(deserializer).map(Self)
+    }
+}
+
+/// `T` read from a JSON object only. A derived `Deserialize` for a struct also reads a
+/// positional array, which the engine API's payload parameter must not be (cancun.md,
+/// `engine_newPayloadV3` specification 1: `-32602` for parameters that do not match the
+/// expected structure). The object is read in the same single pass, its strings still
+/// borrowed from the body.
+struct ObjectOnly<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjectOnly<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = ObjectOnly<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(ObjectOnly)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
+}
+
+struct PreparsedNewPayloadParamsSeed<'a> {
+    is_v4: bool,
+    params_parse_failed: &'a mut bool,
+}
+
+impl<'de> DeserializeSeed<'de> for PreparsedNewPayloadParamsSeed<'_> {
+    type Value = Option<Box<crate::engine::payload::PreparsedNewPayload<'de>>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct OptVisitor {
+            is_v4: bool,
+        }
+
+        impl<'de> Visitor<'de> for OptVisitor {
+            type Value = Option<Box<crate::engine::payload::PreparsedNewPayload<'de>>>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("null or an engine_newPayloadV3/V4 params array")
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_some<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                struct SeqPayloadVisitor {
+                    is_v4: bool,
+                }
+
+                impl<'de> Visitor<'de> for SeqPayloadVisitor {
+                    type Value = Box<crate::engine::payload::PreparsedNewPayload<'de>>;
+
+                    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                        if self.is_v4 {
+                            formatter.write_str("a 4-element engine_newPayloadV4 params array")
+                        } else {
+                            formatter.write_str("a 3-element engine_newPayloadV3 params array")
+                        }
+                    }
+
+                    fn visit_seq<A: SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let expected = if self.is_v4 { 4 } else { 3 };
+                        let ObjectOnly(payload): ObjectOnly<
+                            crate::types::payload::BorrowedExecutionPayload<'de>,
+                        > = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                        let expected_blob_versioned_hashes: Vec<ethrex_common::H256> = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                        let parent_beacon_block_root: ethrex_common::H256 = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                        let execution_requests = if self.is_v4 {
+                            let reqs: Vec<ethrex_common::types::requests::EncodedRequests> = seq
+                                .next_element()?
+                                .ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
+                            Some(reqs)
+                        } else {
+                            None
+                        };
+                        if seq.next_element::<IgnoredAny>()?.is_some() {
+                            return Err(serde::de::Error::invalid_length(expected + 1, &self));
+                        }
+                        Ok(Box::new(crate::engine::payload::PreparsedNewPayload {
+                            is_v4: self.is_v4,
+                            payload,
+                            expected_blob_versioned_hashes,
+                            parent_beacon_block_root,
+                            execution_requests,
+                        }))
+                    }
+                }
+
+                deserializer
+                    .deserialize_seq(SeqPayloadVisitor { is_v4: self.is_v4 })
+                    .map(Some)
+            }
+        }
+
+        deserializer
+            .deserialize_option(OptVisitor { is_v4: self.is_v4 })
+            .inspect_err(|_| {
+                *self.params_parse_failed = true;
+            })
+    }
+}
+
+/// Maximum Auth-RPC request body size eligible for single-pass streaming
+/// `engine_newPayloadV3/V4` parameter parsing before the JSON-RPC envelope and
+/// parameter arity have been validated.
+///
+/// Covers all normal L1 execution payloads (150 KB–2 MB) while routing oversized
+/// bodies through the capped raw `&RawValue` path so a malformed envelope or wrong-arity
+/// oversized request cannot allocate large typed vectors before rejection.
+pub(crate) const MAX_STREAMING_NEW_PAYLOAD_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) struct AuthRpcRequestWrapperSeed<'a> {
+    pub(crate) stream_new_payload: bool,
+    pub(crate) params_parse_failed: &'a mut bool,
+}
+
+impl<'de> DeserializeSeed<'de> for AuthRpcRequestWrapperSeed<'_> {
+    type Value = BorrowedRpcRequestWrapper<'de>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct BorrowedWrapperVisitor<'a> {
+            stream_new_payload: bool,
+            params_parse_failed: &'a mut bool,
+        }
+
+        impl<'de> Visitor<'de> for BorrowedWrapperVisitor<'_> {
+            type Value = BorrowedRpcRequestWrapper<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a JSON-RPC request object or an array of them")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut id: Option<RpcRequestId> = None;
+                let mut jsonrpc: Option<std::borrow::Cow<'de, str>> = None;
+                let mut method: Option<std::borrow::Cow<'de, str>> = None;
+                let mut raw_params: Option<Option<Vec<&'de RawValue>>> = None;
+                let mut preparsed_params: Option<
+                    Option<Box<crate::engine::payload::PreparsedNewPayload<'de>>>,
+                > = None;
+
+                while let Some(BorrowedCowStr(key)) = map.next_key::<BorrowedCowStr<'de>>()? {
+                    match key.as_ref() {
+                        "id" => {
+                            if id.is_some() {
+                                return Err(serde::de::Error::duplicate_field("id"));
+                            }
+                            id = Some(map.next_value()?);
+                        }
+                        "jsonrpc" => {
+                            if jsonrpc.is_some() {
+                                return Err(serde::de::Error::duplicate_field("jsonrpc"));
+                            }
+                            jsonrpc = Some(map.next_value::<BorrowedCowStr<'de>>()?.0);
+                        }
+                        "method" => {
+                            if method.is_some() {
+                                return Err(serde::de::Error::duplicate_field("method"));
+                            }
+                            method = Some(map.next_value::<BorrowedCowStr<'de>>()?.0);
+                        }
+                        "params" => {
+                            if raw_params.is_some() || preparsed_params.is_some() {
+                                return Err(serde::de::Error::duplicate_field("params"));
+                            }
+                            if self.stream_new_payload {
+                                match method.as_deref() {
+                                    Some("engine_newPayloadV3") => {
+                                        preparsed_params = Some(map.next_value_seed(
+                                            PreparsedNewPayloadParamsSeed {
+                                                is_v4: false,
+                                                params_parse_failed: self.params_parse_failed,
+                                            },
+                                        )?);
+                                    }
+                                    Some("engine_newPayloadV4") => {
+                                        preparsed_params = Some(map.next_value_seed(
+                                            PreparsedNewPayloadParamsSeed {
+                                                is_v4: true,
+                                                params_parse_failed: self.params_parse_failed,
+                                            },
+                                        )?);
+                                    }
+                                    _ => {
+                                        raw_params =
+                                            Some(map.next_value::<RawBorrowedParams<'de>>()?.0);
+                                    }
+                                }
+                            } else {
+                                raw_params = Some(map.next_value::<RawBorrowedParams<'de>>()?.0);
+                            }
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let id = id.ok_or_else(|| serde::de::Error::missing_field("id"))?;
+                let jsonrpc = jsonrpc.ok_or_else(|| serde::de::Error::missing_field("jsonrpc"))?;
+                let method = method.ok_or_else(|| serde::de::Error::missing_field("method"))?;
+
+                if let Some(Some(payload)) = preparsed_params {
+                    let method_static = if payload.is_v4 {
+                        "engine_newPayloadV4"
+                    } else {
+                        "engine_newPayloadV3"
+                    };
+                    return Ok(BorrowedRpcRequestWrapper::PreparsedNewPayload {
+                        id,
+                        method: method_static,
+                        payload,
+                    });
+                }
+
+                Ok(BorrowedRpcRequestWrapper::Single(BorrowedRpcRequest {
+                    id,
+                    jsonrpc,
+                    method,
+                    params: raw_params.flatten(),
+                }))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                CappedSeqVisitor {
+                    max: MAX_BATCH_SIZE,
+                    marker: PhantomData,
+                }
+                .visit_seq(seq)
+                .map(BorrowedRpcRequestWrapper::Multiple)
+            }
+        }
+
+        deserializer.deserialize_any(BorrowedWrapperVisitor {
+            stream_new_payload: self.stream_new_payload,
+            params_parse_failed: self.params_parse_failed,
+        })
+    }
+}
+
+pub(crate) fn parse_authrpc_request_wrapper<'a>(
+    body: &'a str,
+    stream_new_payload: bool,
+    params_parse_failed: &mut bool,
+) -> Result<BorrowedRpcRequestWrapper<'a>, serde_json::Error> {
+    let mut de = serde_json::Deserializer::from_str(body);
+    let wrapper = DeserializeSeed::deserialize(
+        AuthRpcRequestWrapperSeed {
+            stream_new_payload,
+            params_parse_failed,
+        },
+        &mut de,
+    )?;
+    de.end()?;
+    Ok(wrapper)
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct StreamingParseCounters {
+    pub(crate) single_pass_hits: std::sync::atomic::AtomicU64,
+    pub(crate) fallback_retries: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static STREAMING_PARSE_COUNTERS: Arc<StreamingParseCounters>;
+}
+
+#[cfg(test)]
+fn record_single_pass_hit() {
+    let _ = STREAMING_PARSE_COUNTERS.try_with(|counters| {
+        counters
+            .single_pass_hits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+#[cfg(test)]
+fn record_streaming_fallback_retry() {
+    let _ = STREAMING_PARSE_COUNTERS.try_with(|counters| {
+        counters
+            .fallback_retries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+fn slice_range_in_body(body: &str, slice: &str) -> Option<std::ops::Range<usize>> {
+    let base = body.as_ptr() as usize;
+    let start = (slice.as_ptr() as usize).checked_sub(base)?;
+    let end = start.checked_add(slice.len())?;
+    (end <= body.len() && body.is_char_boundary(start) && body.is_char_boundary(end))
+        .then_some(start..end)
+}
+
 /// Channel message type for the block executor worker thread.
 type BlockWorkerMessage = (
     oneshot::Sender<Result<Option<ExecutionWitness>, ChainError>>,
-    Block,
+    ethrex_common::SizedBlock,
     Option<BlockAccessList>,
     bool,
     // The block's parent header when the caller already has it.
     Option<BlockHeader>,
+    // RAII cancellation guard for early parallel ECDSA sender recovery on `payload_pool`.
+    Option<crate::engine::payload::EarlySenderRecoveryGuard>,
+    // When the block was handed to the channel, to measure executor queue wait (only set
+    // when telemetry is active).
+    Option<std::time::Instant>,
+    // When the Auth-RPC HTTP request entered, to correlate pre-enqueue time and restart window.
+    Option<std::time::Instant>,
+    // Thread-local `PendingTrieRoots` wait incurred during pre-enqueue parent-state checks.
+    Duration,
 );
+
+/// Coordinates detached `engine_newPayload` classifier task admission and shutdown drain.
+///
+/// Once [`Self::close_and_drain`] sets `closed = true`, no late connection handler (even
+/// one still alive after the HTTP drain deadline) can reserve a new token and enqueue a
+/// block or write to the store. If any classifier task is still pending when
+/// the drain deadline expires (e.g. on the shared-runtime fallback), `force_cancel` aborts
+/// it. A task that holds an admitted store write (the ACCEPTED payload stash, or a
+/// classifier already past its cancellation check) ignores `force_cancel`, so the drain
+/// keeps waiting for it, bounded, before returning: the node flushes and closes the store
+/// once Auth-RPC reports it is done.
+#[derive(Clone, Default)]
+pub(crate) struct AuthRpcClassifierGate {
+    closed: Arc<Mutex<bool>>,
+    tasks: TaskTracker,
+    force_cancel: CancellationToken,
+    /// Fired when the drain starts waiting for admitted writes, so a test can hold a write
+    /// across every earlier deadline and observe which way shutdown goes.
+    #[cfg(test)]
+    admitted_write_wait_hook: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+}
+
+/// Deadlines for [`AuthRpcClassifierGate::close_and_drain`].
+#[derive(Clone, Copy, Debug)]
+struct ClassifierDrainTimeouts {
+    /// How long classifier tasks get to finish before they are cancelled.
+    drain: Duration,
+    /// How long cancelled tasks get to observe the cancellation and exit.
+    cancel_grace: Duration,
+    /// How much longer to wait, after the grace period, for tasks holding an admitted
+    /// store write, which run to completion regardless of cancellation.
+    admitted_writes: Duration,
+}
+
+impl ClassifierDrainTimeouts {
+    const DEFAULT: Self = Self {
+        drain: AUTHRPC_CLASSIFIER_DRAIN_TIMEOUT,
+        cancel_grace: AUTHRPC_HANDLER_CANCEL_GRACE,
+        admitted_writes: AUTHRPC_ADMITTED_WRITE_DRAIN_TIMEOUT,
+    };
+
+    #[cfg(test)]
+    fn with_drain(drain: Duration) -> Self {
+        Self {
+            drain,
+            ..Self::DEFAULT
+        }
+    }
+}
+
+impl AuthRpcClassifierGate {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn try_reserve(&self) -> Option<(TaskTrackerToken, CancellationToken)> {
+        let closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+        if *closed {
+            return None;
+        }
+        Some((self.tasks.token(), self.force_cancel.clone()))
+    }
+
+    async fn close_and_drain(&self, timeouts: ClassifierDrainTimeouts) {
+        {
+            let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+            *closed = true;
+            self.tasks.close();
+        }
+        if timeout(timeouts.drain, self.tasks.wait()).await.is_ok() {
+            return;
+        }
+        warn!(
+            remaining = self.tasks.len(),
+            timeout_secs = timeouts.drain.as_secs(),
+            "Auth-RPC classifier tasks did not finish before deadline; cancelling remaining tasks"
+        );
+        self.force_cancel.cancel();
+        if timeout(timeouts.cancel_grace, self.tasks.wait())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        // What is left holds an admitted store write that ignores cancellation. Returning
+        // now would let the node run its final store flush while that write is still in
+        // flight, and lose it if the process exits first. Keep waiting, bounded.
+        error!(
+            remaining = self.tasks.len(),
+            timeout_secs = timeouts.admitted_writes.as_secs(),
+            "Auth-RPC shutdown is waiting for admitted store writes before the final database flush"
+        );
+        #[cfg(test)]
+        if let Some(hook) = self
+            .admitted_write_wait_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = hook.send(());
+        }
+        if timeout(timeouts.admitted_writes, self.tasks.wait())
+            .await
+            .is_err()
+        {
+            error!(
+                remaining = self.tasks.len(),
+                timeout_secs = timeouts.admitted_writes.as_secs(),
+                "Auth-RPC admitted store writes did not finish before deadline; the final database flush will race them and they may be lost"
+            );
+        }
+    }
+}
 
 /// Hands blocks to the block executor thread, and tracks the ones being executed so a
 /// re-sent `engine_newPayload` waits for the running execution instead of queueing its
-/// block again.
+/// block again, and an `engine_forkchoiceUpdated` naming the block waits for it instead
+/// of missing it.
 #[derive(Clone)]
 pub struct BlockWorkerChannel {
     sender: UnboundedSender<BlockWorkerMessage>,
     in_flight: Arc<InFlightPayloads>,
+    classifier_gate: AuthRpcClassifierGate,
+    /// Drain handle for the off-executor block log worker so production Auth-RPC shutdown
+    /// drains accepted logs and any pending activation banner up to a bounded deadline.
+    log_drain: ethrex_blockchain::DeferredLogDrainHandle,
+    /// Held by each `engine_forkchoiceUpdated` until it has applied and registered the
+    /// payload build it starts, so updates are applied one at a time, in the order they
+    /// arrive.
+    fcu_lock: Arc<TokioMutex<()>>,
+    /// Coordinates admitted payload enqueue with `block_executor`'s idle prewarm trigger so
+    /// ingress cancellation and trigger admission share one synchronization boundary (eliminating
+    /// enqueue-vs-trigger races without delaying `block_executor`).
+    prewarm_gate: Arc<std::sync::Mutex<usize>>,
+    /// Lightweight cancellation handle for the background inter-slot mempool prewarmer,
+    /// fired under `prewarm_gate` on admitted payload enqueue.
+    prewarm_cancel: Option<ethrex_blockchain::prewarm::PrewarmCancelHandle>,
 }
 
 impl BlockWorkerChannel {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn closed_for_test() -> Self {
+        let (sender, rx) = unbounded_channel::<BlockWorkerMessage>();
+        drop(rx);
+        Self {
+            sender,
+            in_flight: Arc::default(),
+            classifier_gate: AuthRpcClassifierGate::new(),
+            log_drain: ethrex_blockchain::DeferredLogDrainHandle::noop(),
+            fcu_lock: Arc::default(),
+            prewarm_gate: Arc::new(std::sync::Mutex::new(0)),
+            prewarm_cancel: None,
+        }
+    }
+
+    pub(crate) fn log_drain(&self) -> &ethrex_blockchain::DeferredLogDrainHandle {
+        &self.log_drain
+    }
+
     /// Fails only once the block executor has stopped. The unsent message is dropped.
     pub(crate) fn send(&self, message: BlockWorkerMessage) -> Result<(), SendError<()>> {
-        self.sender.send(message).map_err(|_| SendError(()))
+        // Coordinate enqueue, pending count, and ingress prewarm cancellation under `prewarm_gate`
+        // so `block_executor` can never observe an empty queue and trigger a new prewarm pass
+        // between cancellation and enqueue, nor can this cancel a pass triggered after `message`
+        // finishes executing.
+        let mut pending = self.prewarm_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cancel) = &self.prewarm_cancel {
+            cancel.cancel_current();
+        }
+        match self.sender.send(message) {
+            Ok(()) => {
+                *pending = pending.saturating_add(1);
+                Ok(())
+            }
+            Err(_) => Err(SendError(())),
+        }
     }
 
     pub(crate) fn in_flight(&self) -> &Arc<InFlightPayloads> {
         &self.in_flight
+    }
+
+    /// Reserves a tracked classifier/write slot before enqueuing a block or writing to
+    /// storage. Returns `None` once Auth-RPC has closed admission for shutdown.
+    pub(crate) fn try_reserve_classifier(&self) -> Option<(TaskTrackerToken, CancellationToken)> {
+        self.classifier_gate.try_reserve()
+    }
+
+    pub(crate) fn classifier_gate(&self) -> &AuthRpcClassifierGate {
+        &self.classifier_gate
+    }
+
+    pub(crate) fn fcu_lock(&self) -> &Arc<TokioMutex<()>> {
+        &self.fcu_lock
     }
 }
 
@@ -286,7 +859,9 @@ pub struct RpcApiContext {
     pub peer_handler: Option<PeerHandler>,
     /// Node identity and configuration data.
     pub node_data: NodeData,
-    /// Gas tip estimator for `eth_gasPrice` and `eth_maxPriorityFeePerGas`.
+    /// Gas tip estimator for `eth_gasPrice` and `eth_maxPriorityFeePerGas`. The RPC
+    /// handlers hold the lock only to take a handle to the estimator's shared state (see
+    /// [`GasTipEstimator`]), never while it reads the store.
     pub gas_tip_estimator: Arc<TokioMutex<GasTipEstimator>>,
     /// Handler for dynamically changing log filter levels via `admin_setLogLevel`.
     pub log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
@@ -310,6 +885,8 @@ pub struct RpcApiContext {
     pub allowed_namespaces: Arc<HashSet<RpcNamespace>>,
     /// What `eth_getLogs` and log-filter polls may cost, and the work budget they share.
     pub log_query_limits: LogQueryLimits,
+    /// Block and receipt results kept serialized for the requests that ask for them again.
+    pub result_cache: Arc<crate::RpcResultCache>,
 }
 
 /// Configuration for the WebSocket RPC server.
@@ -336,11 +913,17 @@ impl std::fmt::Debug for RpcApiContext {
 /// Client version information used for identification in the Engine API and P2P.
 ///
 /// This struct contains the individual components of the client version, which are
-/// used by `engine_getClientVersionV1` and other identification endpoints.
+/// used by `engine_getClientVersionV1` and other identification endpoints. They are read
+/// through [`ClientVersionParts`], and shared: cloning a `ClientVersion` (as cloning the
+/// context for each request does) copies no string.
 ///
 /// Implements `Display` to return the pre-formatted version string.
 #[derive(Debug, Clone)]
-pub struct ClientVersion {
+pub struct ClientVersion(Arc<ClientVersionParts>);
+
+/// The components of a [`ClientVersion`].
+#[derive(Debug)]
+pub struct ClientVersionParts {
     /// Client name (e.g., "ethrex").
     pub name: String,
     /// Semantic version (e.g., "0.1.0").
@@ -371,7 +954,7 @@ impl ClientVersion {
             "{}/v{}-{}-{}/{}/rustc-v{}",
             name, version, branch, commit, os_arch, rustc_version
         );
-        Self {
+        Self(Arc::new(ClientVersionParts {
             name,
             version,
             branch,
@@ -379,13 +962,21 @@ impl ClientVersion {
             os_arch,
             rustc_version,
             formatted,
-        }
+        }))
+    }
+}
+
+impl std::ops::Deref for ClientVersion {
+    type Target = ClientVersionParts;
+
+    fn deref(&self) -> &ClientVersionParts {
+        &self.0
     }
 }
 
 impl std::fmt::Display for ClientVersion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.formatted)
+        f.write_str(&self.0.formatted)
     }
 }
 
@@ -484,6 +1075,93 @@ pub trait RpcHandler: Sized {
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr>;
 }
 
+/// A method whose result this crate's endpoints serialize straight into the response,
+/// with no `Value` tree in between. Its [`RpcHandler::handle`] is [`Self::handle_typed`]
+/// turned into a `Value`, for callers that want one.
+#[allow(async_fn_in_trait)]
+pub(crate) trait TypedRpcHandler: RpcHandler {
+    /// The method's result.
+    type Output: Serialize;
+
+    /// Computes the method's result.
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<Self::Output, RpcErr>;
+
+    /// [`RpcHandler::call`] with the result serialized directly. The handler future is
+    /// boxed for the same reason as there.
+    async fn call_direct(req: &RpcRequest, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        let request = Self::parse(&req.params)?;
+        record_rpc_call(
+            req,
+            Box::pin(async move { RpcOutput::serialize(&request.handle_typed(context).await?) }),
+        )
+        .await
+    }
+
+    /// [`Self::call_direct`] without boxing, for handlers whose future is a few words: the
+    /// polling methods answered from memory.
+    async fn call_direct_unboxed(
+        req: &RpcRequest,
+        context: RpcApiContext,
+    ) -> Result<RpcOutput, RpcErr> {
+        let request = Self::parse(&req.params)?;
+        record_rpc_call(req, async move {
+            RpcOutput::serialize(&request.handle_typed(context).await?)
+        })
+        .await
+    }
+}
+
+/// An [`RpcHandler`] that produces its result already serialized, for methods whose results
+/// are kept serialized in [`crate::RpcResultCache`]. Its [`RpcHandler::handle`] must answer
+/// with the same result.
+pub(crate) trait RawRpcHandler: RpcHandler {
+    /// Computes the method's result, serialized.
+    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr>;
+
+    /// [`RpcHandler::call`] with the serialized result. Boxed like [`TypedRpcHandler::call_direct`].
+    async fn call_raw(req: &RpcRequest, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        let request = Self::parse(&req.params)?;
+        record_rpc_call(
+            req,
+            Box::pin(async move { request.handle_raw(context).await }),
+        )
+        .await
+    }
+
+    /// [`Self::call_raw`] without boxing, as [`TypedRpcHandler::call_direct_unboxed`], for
+    /// handlers that answer a kept result from memory before any await and box every
+    /// longer path themselves: a kept result is answered without allocating the handler's
+    /// future. The future stays smaller than the dispatcher's fallback arm, so the
+    /// dispatcher's own future does not grow.
+    async fn call_raw_unboxed(
+        req: &RpcRequest,
+        context: RpcApiContext,
+    ) -> Result<RpcOutput, RpcErr> {
+        let request = Self::parse(&req.params)?;
+        record_rpc_call(req, async move { request.handle_raw(context).await }).await
+    }
+}
+
+/// Records the duration and outcome of `call` in the RPC metrics, as
+/// [`RpcHandler::call`] does.
+pub(crate) async fn record_rpc_call<F>(req: &RpcRequest, call: F) -> Result<RpcOutput, RpcErr>
+where
+    F: std::future::Future<Output = Result<RpcOutput, RpcErr>>,
+{
+    let namespace = match req.namespace() {
+        Ok(RpcNamespace::Engine) => "engine",
+        _ => "rpc",
+    };
+    let method = req.method.as_str();
+    let result = record_async_duration(namespace, method, call).await;
+    let outcome = match &result {
+        Ok(_) => RpcOutcome::Success,
+        Err(err) => RpcOutcome::Error(get_error_kind(err)),
+    };
+    record_rpc_outcome(namespace, method, outcome);
+    result
+}
+
 fn get_error_kind(err: &RpcErr) -> &'static str {
     match err {
         RpcErr::MethodNotFound(_) => "MethodNotFound",
@@ -559,47 +1237,189 @@ pub const FILTER_DURATION: Duration = {
 pub fn start_block_executor(
     blockchain: Arc<Blockchain>,
 ) -> (BlockWorkerChannel, std::thread::JoinHandle<()>) {
+    start_block_executor_inner(
+        blockchain,
+        #[cfg(any(test, feature = "test-utils"))]
+        None,
+    )
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) struct ExecutorDequeueGateState {
+    /// `(paused_before_recv, entered_pause, arm_pause_after_block)`.
+    pub(crate) paused: std::sync::Mutex<(bool, bool, bool)>,
+    pub(crate) condvar: std::sync::Condvar,
+    pub(crate) entered_notify: tokio::sync::Notify,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) fn start_block_executor_with_gate(
+    blockchain: Arc<Blockchain>,
+    gate: Arc<ExecutorDequeueGateState>,
+) -> (BlockWorkerChannel, std::thread::JoinHandle<()>) {
+    start_block_executor_inner(blockchain, Some(gate))
+}
+
+fn start_block_executor_inner(
+    blockchain: Arc<Blockchain>,
+    #[cfg(any(test, feature = "test-utils"))] dequeue_gate: Option<Arc<ExecutorDequeueGateState>>,
+) -> (BlockWorkerChannel, std::thread::JoinHandle<()>) {
+    let _ = ethrex_metrics::init_boot_instant();
+    if ethrex_blockchain::BLOCK_METRICS_ENABLED {
+        let _ = &*ethrex_metrics::blocks::METRICS_BLOCKS;
+    }
     let (block_worker_channel, mut block_receiver) = unbounded_channel::<BlockWorkerMessage>();
     let prewarmer = ethrex_blockchain::prewarm::MempoolPrewarmer::spawn(blockchain.clone());
+    let prewarm_cancel = prewarmer.as_ref().map(|h| h.cancel_handle());
+    let prewarm_gate = Arc::new(std::sync::Mutex::new(0usize));
+    let prewarm_gate_exec = Arc::clone(&prewarm_gate);
+    // Spawn the bounded off-executor log worker *before* spawning `block_executor` so
+    // thread-spawn failure surfaces at startup and both performance/correlation logs and
+    // the one-time Amsterdam activation banner always route off-executor.
+    let log_worker = ethrex_blockchain::DeferredLogWorker::spawn(
+        ethrex_blockchain::DeferredLogWorker::DEFAULT_CAPACITY,
+    )
+    .expect("Failed to spawn block_telemetry_logger thread");
+    let log_drain = log_worker.drain_handle();
     let executor = std::thread::Builder::new()
         .name("block_executor".to_string())
         .spawn(move || {
-            while let Some((notify, block, bal, make_witness, parent_header)) =
-                block_receiver.blocking_recv()
-            {
+            let log_worker = log_worker;
+            loop {
+                #[cfg(any(test, feature = "test-utils"))]
+                if let Some(gate) = &dequeue_gate {
+                    let mut state = gate.paused.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.0 {
+                        state.1 = true;
+                        gate.entered_notify.notify_waiters();
+                        while state.0 {
+                            state = gate.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                        }
+                        state.1 = false;
+                    }
+                }
+                let Some((
+                    notify,
+                    sized_block,
+                    bal,
+                    make_witness,
+                    parent_header,
+                    cancel_recovery,
+                    enqueued_at,
+                    ingress_at,
+                    pre_enqueue_trie_wait,
+                )) = block_receiver.blocking_recv()
+                else {
+                    break;
+                };
+                let telemetry = if blockchain.telemetry_active() {
+                    let dequeued_at = std::time::Instant::now();
+                    // Take a dequeue-time persist snapshot immediately adjacent to
+                    // `dequeued_at` (before queue-wait histogram publication and prewarmer
+                    // cancellation). Bounded retry returns `None` if a persist completion
+                    // stays in flight across all retries.
+                    let persist_start = blockchain.try_persist_stats_snapshot();
+                    let queue_wait =
+                        enqueued_at.map(|at| dequeued_at.saturating_duration_since(at));
+                    if ethrex_blockchain::BLOCK_METRICS_ENABLED
+                        && let Some(wait) = queue_wait
+                    {
+                        ethrex_metrics::blocks::METRICS_BLOCKS
+                            .observe_newpayload_queue_wait_ms(wait.as_secs_f64() * 1000.0);
+                    }
+                    ethrex_blockchain::PayloadTelemetry {
+                        is_payload: true,
+                        ingress_at,
+                        pre_enqueue: ingress_at
+                            .zip(enqueued_at)
+                            .map(|(ing, enq)| enq.saturating_duration_since(ing)),
+                        queue_wait,
+                        dequeued_at: Some(dequeued_at),
+                        persist_start,
+                        pre_enqueue_trie_wait,
+                    }
+                } else {
+                    ethrex_blockchain::PayloadTelemetry {
+                        is_payload: true,
+                        ..Default::default()
+                    }
+                };
                 // Kill any in-flight warming before touching the executor's
                 // resources.
                 if let Some(handle) = &prewarmer {
                     handle.cancel_current();
                 }
-                let imported_header = prewarmer.as_ref().map(|_| block.header.clone());
+                let imported_header = prewarmer.as_ref().map(|_| sized_block.header.clone());
                 // Every block on this channel was assembled from an engine payload
                 // (`engine::payload::enqueue_block` is the only sender), which is what
-                // `add_block_pipeline_from_payload` requires.
-                let result = blockchain.add_block_pipeline_from_payload(
-                    block,
-                    bal.map(Arc::new),
-                    parent_header,
-                    make_witness,
-                );
-                // One pass per cleanly imported block, only when synced and
-                // idle (no queued blocks): warm the child of the new head.
-                if let (Some(handle), Some(header), true) =
-                    (&prewarmer, imported_header, result.is_ok())
-                    && blockchain.is_synced()
-                    && block_receiver.is_empty()
-                {
-                    handle.trigger(header);
+                // `add_block_pipeline_from_payload_with_deferred_cleanup` requires.
+                let (result, deferred_logs, post_valid_cleanup) = blockchain
+                    .add_block_pipeline_from_payload_with_deferred_cleanup(
+                        sized_block,
+                        bal.map(Arc::new),
+                        parent_header,
+                        make_witness,
+                        telemetry,
+                    );
+                // Cancel any remaining early ECDSA recovery immediately once block execution
+                // finishes (never blocking on it) so stale recovery never burns CPU on later
+                // blocks.
+                drop(cancel_recovery);
+                // Hand deferred performance/correlation logs and any one-time Amsterdam
+                // banner off to the non-blocking logger *before* `notify.send(result)` so
+                // every completed payload's accepted logs are guaranteed visible to
+                // `BoundRpc::serve`'s shutdown drain (`try_enqueue` is zero-alloc,
+                // zero-spin, and never touches stdout).
+                if let Some(logs) = deferred_logs {
+                    log_worker.try_enqueue(logs);
                 }
+                // Deliver `VALID`/`INVALID` to the Auth-RPC handler BEFORE running non-consensus
+                // post-VALID cleanup (`warm_handle.join`, `teardown_pipeline_caches`,
+                // `flat_state.enqueue_internal`) and BEFORE waking the background mempool
+                // prewarmer.
+                let is_ok = result.is_ok();
                 let _ = notify
                     .send(result)
                     .inspect_err(|_| tracing::error!("failed to notify caller"));
+                // Run deferred post-VALID cleanup strictly AFTER `notify.send` and strictly
+                // BEFORE `prewarmer.trigger` and BEFORE dequeuing block `N+1`.
+                if let Some(cleanup) = post_valid_cleanup {
+                    cleanup.finish();
+                }
+                // One pass per cleanly imported block, only when synced and
+                // idle (no queued blocks): warm the child of the new head.
+                // Coordinated under `prewarm_gate_exec` with `BlockWorkerChannel::send` so
+                // an incoming payload can never race past the idle check.
+                {
+                    let mut pending = prewarm_gate_exec.lock().unwrap_or_else(|e| e.into_inner());
+                    *pending = pending.saturating_sub(1);
+                    if let (Some(handle), Some(header), true) = (&prewarmer, imported_header, is_ok)
+                        && *pending == 0
+                        && blockchain.is_synced()
+                        && block_receiver.is_empty()
+                    {
+                        handle.trigger(header);
+                    }
+                }
+                #[cfg(any(test, feature = "test-utils"))]
+                if let Some(gate) = &dequeue_gate {
+                    let mut state = gate.paused.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.2 {
+                        state.2 = false;
+                        state.0 = true;
+                    }
+                }
             }
         })
         .expect("Falied to spawn block_executor thread");
     let block_worker_channel = BlockWorkerChannel {
         sender: block_worker_channel,
         in_flight: Arc::default(),
+        classifier_gate: AuthRpcClassifierGate::new(),
+        log_drain,
+        fcu_lock: Arc::default(),
+        prewarm_gate,
+        prewarm_cancel,
     };
     (block_worker_channel, executor)
 }
@@ -649,6 +1469,8 @@ pub fn start_block_executor(
 /// * `allowed_namespaces` - Namespaces served on the public HTTP/WS endpoints
 /// * `authrpc_max_inflight_body_size` - Request body bytes the Auth-RPC listener may hold
 ///   at once across all connections
+/// * `ipc` - An IPC socket, already bound, to serve the public API on as well. It serves
+///   `eth_subscribe` too, so the subscription feeds run even without a WebSocket server.
 ///
 /// # Errors
 ///
@@ -676,13 +1498,27 @@ pub async fn bind_api(
     allowed_namespaces: HashSet<RpcNamespace>,
     log_query_limits: LogQueryLimits,
     authrpc_max_inflight_body_size: usize,
+    ipc: Option<IpcListener>,
 ) -> Result<BoundRpc, RpcStartupError> {
+    // Subscriptions are served on WebSocket and IPC connections alike. Without a
+    // WebSocket server, IPC alone gets a manager of its own; the address it is filed
+    // under is never bound.
+    let subscriptions = match (&ws, &ipc) {
+        (Some(ws), _) => Some(ws.clone()),
+        (None, Some(_)) => Some(WebSocketConfig {
+            addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+            subscription_manager: SubscriptionManager::spawn(storage.clone()),
+        }),
+        (None, None) => None,
+    };
     // TODO: Refactor how filters are handled,
     // filters are used by the filters endpoints (eth_newFilter, eth_getFilterChanges, ...etc)
     let active_filters = Arc::new(Mutex::new(HashMap::new()));
     // The node runs for the lifetime of the process, so the executor thread is
     // left detached; only test harnesses join it (see `test_utils::TestContext`).
     let (block_worker_channel, _executor) = start_block_executor(blockchain.clone());
+    let authrpc_classifier_gate = block_worker_channel.classifier_gate().clone();
+    let authrpc_log_drain = block_worker_channel.log_drain().clone();
     let service_context = RpcApiContext {
         storage,
         blockchain,
@@ -700,9 +1536,10 @@ pub async fn bind_api(
         gas_ceil,
         rpc_gas_cap,
         block_worker_channel,
-        ws: ws.clone(),
+        ws: subscriptions,
         allowed_namespaces: Arc::new(allowed_namespaces),
         log_query_limits,
+        result_cache: Default::default(),
     };
 
     // Periodically clean up the active filters for the filters endpoints.
@@ -723,7 +1560,7 @@ pub async fn bind_api(
     });
 
     // Feed `eth_subscribe("newPendingTransactions")` from the mempool.
-    if let Some(ws) = &ws {
+    if let Some(ws) = &service_context.ws {
         crate::subscription_manager::spawn_pending_transactions_feed(
             service_context
                 .blockchain
@@ -797,7 +1634,7 @@ pub async fn bind_api(
             let ws_router = Router::new()
                 .route("/", axum::routing::any(ws_upgrade_handler))
                 .layer(cors)
-                .with_state(service_context);
+                .with_state(service_context.clone());
             let ws_listener = bind_listener(RpcRole::Ws, ws_config.addr).await?;
             info!("WebSocket server listening on {}", ws_config.addr);
             Some((ws_listener, ws_router))
@@ -805,12 +1642,18 @@ pub async fn bind_api(
         _ => None,
     };
 
+    let bound_blockchain = Arc::clone(&service_context.blockchain);
     Ok(BoundRpc {
         http: (http_listener, http_router),
         authrpc: (authrpc_listener, authrpc_router),
         ws: ws_bound,
+        ipc: ipc.map(|ipc| (ipc, service_context)),
+        authrpc_classifier_gate,
+        authrpc_log_drain,
+        authrpc_done: CancellationToken::new(),
         consensus_receiver: timer_receiver,
         cancel_token,
+        blockchain: bound_blockchain,
     })
 }
 
@@ -849,10 +1692,66 @@ pub(crate) fn authrpc_router(
     budget_wait_timeout: Duration,
     body_read_timeout: Duration,
 ) -> Router {
-    let jwt_secret = service_context.node_data.jwt_secret.clone();
-    let budget = BodyBudget::new(max_inflight_body_size, budget_wait_timeout);
+    authrpc_router_inner(
+        service_context,
+        consensus_liveness,
+        max_inflight_body_size,
+        budget_wait_timeout,
+        body_read_timeout,
+        #[cfg(any(test, feature = "test-utils"))]
+        None,
+    )
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) fn authrpc_router_with_ingress_notify(
+    service_context: RpcApiContext,
+    consensus_liveness: tokio::sync::watch::Sender<()>,
+    max_inflight_body_size: usize,
+    budget_wait_timeout: Duration,
+    body_read_timeout: Duration,
+    on_ingress: Arc<tokio::sync::Notify>,
+) -> Router {
+    authrpc_router_inner(
+        service_context,
+        consensus_liveness,
+        max_inflight_body_size,
+        budget_wait_timeout,
+        body_read_timeout,
+        Some(on_ingress),
+    )
+}
+
+fn authrpc_router_inner(
+    service_context: RpcApiContext,
+    consensus_liveness: tokio::sync::watch::Sender<()>,
+    max_inflight_body_size: usize,
+    budget_wait_timeout: Duration,
+    body_read_timeout: Duration,
+    #[cfg(any(test, feature = "test-utils"))] on_ingress: Option<Arc<tokio::sync::Notify>>,
+) -> Router {
+    let _ = ethrex_metrics::init_boot_instant();
+    if ethrex_blockchain::BLOCK_METRICS_ENABLED {
+        let _ = &*ethrex_metrics::blocks::METRICS_BLOCKS;
+    }
+    let jwt_verifier =
+        crate::authentication::JwtVerifier::new(&service_context.node_data.jwt_secret);
+    let capture_ingress = service_context.blockchain.telemetry_active();
+    let budget = BodyBudget::new(
+        max_inflight_body_size,
+        budget_wait_timeout,
+        capture_ingress,
+        #[cfg(any(test, feature = "test-utils"))]
+        on_ingress,
+    );
     let max_body_size = budget.max_body_size;
-    let handler = move |ctx, request: Request| async move {
+    let handler = move |ctx, mut request: Request| async move {
+        let body_permit = request.extensions_mut().remove::<BodyBudgetPermit>();
+        let ingress_at = if capture_ingress {
+            AUTHRPC_INGRESS_AT.try_with(|at| *at).ok().flatten()
+        } else {
+            None
+        };
         let body = match timeout(body_read_timeout, String::from_request(request, &())).await {
             Ok(Ok(body)) => body,
             Ok(Err(rejection)) => {
@@ -869,8 +1768,11 @@ pub(crate) fn authrpc_router(
             }
         };
         let _ = consensus_liveness.send(());
-        handle_authrpc_request(ctx, body).await.into_response()
+        handle_authrpc_request(ctx, body, body_permit, ingress_at)
+            .await
+            .into_response()
     };
+    let fg_blockchain = Arc::clone(&service_context.blockchain);
     Router::new()
         .route("/", post(handler))
         .with_state(service_context)
@@ -878,7 +1780,65 @@ pub(crate) fn authrpc_router(
         // by the budget layer before any byte is read.
         .layer(DefaultBodyLimit::max(max_body_size))
         .layer(middleware::from_fn_with_state(budget, reserve_body_budget))
-        .layer(middleware::from_fn_with_state(jwt_secret, require_jwt))
+        // Immediately cancel and pause speculative warm-start right after JWT authentication
+        // succeeds — before any request body bytes are buffered, UTF-8 decoded, or parsed.
+        .layer(middleware::from_fn_with_state(
+            fg_blockchain,
+            guard_authrpc_foreground,
+        ))
+        .layer(middleware::from_fn_with_state(jwt_verifier, require_jwt))
+}
+
+tokio::task_local! {
+    /// Stack-allocated task-local slot carrying the unified [`reserve_body_budget`] ingress
+    /// timestamp into the Auth-RPC handler across both fixed-length and chunked bodies with
+    /// zero heap allocation.
+    static AUTHRPC_INGRESS_AT: Option<std::time::Instant>;
+}
+
+async fn guard_authrpc_foreground(
+    State(blockchain): State<Arc<Blockchain>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let _fg_guard = blockchain
+        .has_warm_start_worker()
+        .then(|| blockchain.enter_foreground_activity());
+    next.run(request).await
+}
+
+/// Shared slot carrying the body-budget semaphore permit from [`reserve_body_budget`] into
+/// [`handle_authrpc_request`]. If a detached `engine_newPayload` task keeps ownership of the
+/// raw HTTP `body: String` as its cold-path backup, it takes the permit out of this slot so
+/// the body remains charged against `--authrpc.max-inflight-body-size` even if the client
+/// disconnects before execution finishes.
+#[derive(Clone)]
+pub(crate) struct BodyBudgetPermit(Arc<Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>);
+
+impl BodyBudgetPermit {
+    fn take(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.0.lock().ok().and_then(|mut slot| slot.take())
+    }
+
+    /// A slot holding `permit`, as [`reserve_body_budget`] fills it.
+    #[cfg(test)]
+    pub(crate) fn holding(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        Self(Arc::new(Mutex::new(Some(permit))))
+    }
+
+    /// Two handles to one slot holding `permit`: one to hand to the request, and one to
+    /// see afterwards, with [`Self::is_taken`], whether the request took the permit.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn holding_shared(permit: tokio::sync::OwnedSemaphorePermit) -> (Self, Self) {
+        let slot = Arc::new(Mutex::new(Some(permit)));
+        (Self(slot.clone()), Self(slot))
+    }
+
+    /// Whether the permit was taken out of the slot.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn is_taken(&self) -> bool {
+        self.0.lock().is_ok_and(|slot| slot.is_none())
+    }
 }
 
 /// Request body bytes the Auth-RPC listener may hold at once, across all connections.
@@ -890,16 +1850,31 @@ struct BodyBudget {
     max_body_size: usize,
     /// How long a request may wait for others to release enough of the budget.
     wait_timeout: Duration,
+    /// Whether to capture an ingress timestamp at [`reserve_body_budget`] entry (enabled
+    /// only when Prometheus metrics or performance logs are active).
+    capture_ingress: bool,
+    /// Test-only signal notified immediately after `ingress_at` is captured so HTTP tests
+    /// can synchronize pauses deterministically after server-side ingress admission.
+    #[cfg(any(test, feature = "test-utils"))]
+    on_ingress: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl BodyBudget {
-    fn new(max_inflight_body_size: usize, wait_timeout: Duration) -> Self {
+    fn new(
+        max_inflight_body_size: usize,
+        wait_timeout: Duration,
+        capture_ingress: bool,
+        #[cfg(any(test, feature = "test-utils"))] on_ingress: Option<Arc<tokio::sync::Notify>>,
+    ) -> Self {
         Self {
             available: Arc::new(Semaphore::new(
                 max_inflight_body_size.min(Semaphore::MAX_PERMITS),
             )),
             max_body_size: AUTHRPC_MAX_BODY_SIZE.min(max_inflight_body_size),
             wait_timeout,
+            capture_ingress,
+            #[cfg(any(test, feature = "test-utils"))]
+            on_ingress,
         }
     }
 
@@ -970,6 +1945,20 @@ async fn reserve_body_budget(
     request: Request,
     next: Next,
 ) -> Response {
+    if !budget.capture_ingress {
+        return reserve_body_budget_inner(budget, request, next).await;
+    }
+    let ingress_at = Some(std::time::Instant::now());
+    #[cfg(any(test, feature = "test-utils"))]
+    if let Some(notify) = &budget.on_ingress {
+        notify.notify_one();
+    }
+    AUTHRPC_INGRESS_AT
+        .scope(ingress_at, reserve_body_budget_inner(budget, request, next))
+        .await
+}
+
+async fn reserve_body_budget_inner(budget: BodyBudget, request: Request, next: Next) -> Response {
     // The size hint follows hyper's framing rather than the raw header: exact for a body
     // delimited by `Content-Length`, absent for a chunked one.
     let Some(size) = request.body().size_hint().exact() else {
@@ -989,22 +1978,32 @@ async fn reserve_body_budget(
             return (StatusCode::PAYLOAD_TOO_LARGE, Json(null_id_error(error))).into_response();
         }
     };
-    // A request that does not fit yet waits for others to finish instead of failing at
-    // once. Waiting holds no body bytes, since the body is read only after the reservation.
-    // The semaphore is never closed, so an acquire error is handled like a timeout.
-    let reservation = timeout(
-        budget.wait_timeout,
-        budget.available.clone().acquire_many_owned(permits),
-    )
-    .await;
-    let Ok(Ok(_reservation)) = reservation else {
-        warn!(
-            "Rejected Auth-RPC request: no room for {permits} body bytes in the in-flight budget after waiting {} seconds. Raise --authrpc.max-inflight-body-size if this repeats",
-            budget.wait_timeout.as_secs_f64()
-        );
-        return no_room_in_budget();
+    let mut request = request;
+    // Fast path: acquire immediately without registering a Tokio timer-wheel entry when
+    // permits are already available (99.99% of Auth-RPC calls).
+    let reservation = match budget.available.clone().try_acquire_many_owned(permits) {
+        Ok(permit) => permit,
+        Err(_) => {
+            let reservation = timeout(
+                budget.wait_timeout,
+                budget.available.clone().acquire_many_owned(permits),
+            )
+            .await;
+            let Ok(Ok(permit)) = reservation else {
+                warn!(
+                    "Rejected Auth-RPC request: no room for {permits} body bytes in the in-flight budget after waiting {} seconds. Raise --authrpc.max-inflight-body-size if this repeats",
+                    budget.wait_timeout.as_secs_f64()
+                );
+                return no_room_in_budget();
+            };
+            permit
+        }
     };
-    next.run(request).await
+    let permit_slot = BodyBudgetPermit(Arc::new(Mutex::new(Some(reservation))));
+    request.extensions_mut().insert(permit_slot.clone());
+    let response = next.run(request).await;
+    drop(permit_slot);
+    response
 }
 
 /// Runs a request whose body has no declared length (chunked). Reserving the per-request
@@ -1041,15 +2040,36 @@ pub struct BoundRpc {
     authrpc: (TcpListener, Router),
     /// Present only when WebSocket runs on its own listener (i.e. not merged onto HTTP).
     ws: Option<(TcpListener, Router)>,
+    /// The IPC socket, when one was asked for.
+    ipc: Option<(IpcListener, RpcApiContext)>,
+    /// Gates and tracks detached `engine_newPayload` classification tasks so Auth-RPC
+    /// shutdown drains them instead of cancelling bad-block/sync side effects.
+    authrpc_classifier_gate: AuthRpcClassifierGate,
+    /// Bounded drain handle for the off-executor block log worker so graceful node
+    /// shutdown flushes accepted telemetry/performance logs and any pending activation
+    /// banner before `authrpc_done` completes.
+    authrpc_log_drain: ethrex_blockchain::DeferredLogDrainHandle,
+    /// Cancelled as soon as Auth-RPC has finished draining connections, handlers,
+    /// classifiers, and runtime teardown — independent of public HTTP/WS server shutdown.
+    authrpc_done: CancellationToken,
     /// Receiver for the consensus-liveness monitor; its sender lives in the Auth-RPC
     /// handler state and drops when the servers stop.
     consensus_receiver: tokio::sync::watch::Receiver<()>,
     /// Observed by graceful shutdown and the background tasks so a node-wide cancellation
     /// (Ctrl+C or a fatal subsystem) tears the RPC servers down cleanly.
     cancel_token: CancellationToken,
+    /// Notified once Auth-RPC is bound and actively serving so startup warm-start can begin.
+    blockchain: Arc<Blockchain>,
 }
 
 impl BoundRpc {
+    /// Returns a token cancelled once the Auth-RPC server has finished draining
+    /// connections, handlers, detached payload classifiers, and dedicated runtime
+    /// teardown — independent of public HTTP/WS connections.
+    pub fn authrpc_done(&self) -> CancellationToken {
+        self.authrpc_done.clone()
+    }
+
     /// Serves every bound listener until graceful shutdown, returning the first serve
     /// error so the caller can treat a runtime serve failure as fatal.
     pub async fn serve(self) -> Result<(), RpcErr> {
@@ -1077,27 +2097,526 @@ impl BoundRpc {
             }
         });
 
+        let config = HttpServerConfig::default();
         let (http_listener, http_router) = self.http;
-        let http_server = axum::serve(http_listener, http_router)
-            .with_graceful_shutdown(shutdown_signal(cancel_token.clone()))
-            .into_future();
+        let http_server = server::serve(
+            http_listener,
+            http_router,
+            config,
+            shutdown_signal(cancel_token.clone()),
+        );
 
+        // The Engine API gets a runtime of its own, so no public RPC load can delay it.
         let (authrpc_listener, authrpc_router) = self.authrpc;
-        let authrpc_server = axum::serve(authrpc_listener, authrpc_router)
-            .with_graceful_shutdown(shutdown_signal(cancel_token.clone()))
-            .into_future();
+        let authrpc_done = self.authrpc_done;
+        let authrpc_classifier_gate = self.authrpc_classifier_gate;
+        let authrpc_log_drain = self.authrpc_log_drain;
+        let authrpc_cancel = cancel_token.clone();
+        let authrpc_blockchain = self.blockchain;
+        let authrpc_server = async move {
+            let _done_guard = authrpc_done.drop_guard();
+            let res = serve_authrpc_isolated_with_ready(
+                authrpc_listener,
+                authrpc_router,
+                authrpc_cancel,
+                authrpc_classifier_gate,
+                Some(authrpc_blockchain),
+            )
+            .await;
+            let drain_deadline = std::time::Instant::now() + AUTHRPC_LOG_DRAIN_TIMEOUT;
+            let _ = authrpc_log_drain.drain_until(drain_deadline).await;
+            res
+        };
 
-        if let Some((ws_listener, ws_router)) = self.ws {
-            let ws_server = axum::serve(ws_listener, ws_router)
-                .with_graceful_shutdown(shutdown_signal(cancel_token.clone()))
-                .into_future();
-            tokio::try_join!(authrpc_server, http_server, ws_server)
-                .map_err(|e| RpcErr::Internal(e.to_string()))?;
-        } else {
-            tokio::try_join!(authrpc_server, http_server)
-                .map_err(|e| RpcErr::Internal(e.to_string()))?;
-        }
+        let ws_shutdown = shutdown_signal(cancel_token.clone());
+        let ws_server = async move {
+            match self.ws {
+                Some((ws_listener, ws_router)) => {
+                    server::serve(ws_listener, ws_router, config, ws_shutdown).await
+                }
+                None => Ok(()),
+            }
+        };
+
+        let ipc_shutdown = shutdown_signal(cancel_token.clone());
+        let ipc_server = async move {
+            match self.ipc {
+                Some((ipc_listener, context)) => ipc_listener.serve(context, ipc_shutdown).await,
+                None => Ok(()),
+            }
+        };
+
+        tokio::try_join!(authrpc_server, http_server, ws_server, ipc_server)
+            .map_err(|e| RpcErr::Internal(e.to_string()))?;
         Ok(())
+    }
+}
+
+/// Worker count for the dedicated Auth-RPC Tokio runtime. Engine API traffic is low-QPS
+/// (`engine_getBlobs`, `engine_newPayload`, `engine_forkchoiceUpdated`) and mostly waits on
+/// `block_executor`; more than one worker keeps an initial payload build, which runs on the
+/// runtime, from holding up the next call.
+const AUTHRPC_RUNTIME_WORKERS: usize = 4;
+
+/// Maximum time the Auth-RPC server may spend draining open HTTP connections after
+/// shutdown is signalled before cancelling remaining handlers and forcing teardown.
+const AUTHRPC_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Grace period after cancelling in-flight Auth-RPC handlers on drain timeout to confirm
+/// handler futures have dropped before closing the classifier gate.
+const AUTHRPC_HANDLER_CANCEL_GRACE: Duration = Duration::from_secs(1);
+
+/// Maximum time Auth-RPC waits for detached `engine_newPayload` classification tasks to
+/// finish after HTTP connections have drained.
+const AUTHRPC_CLASSIFIER_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum extra time Auth-RPC shutdown waits, after cancelling classifier tasks, for the
+/// ones holding an admitted store write (which ignore cancellation) to land before the
+/// node runs its final database flush.
+const AUTHRPC_ADMITTED_WRITE_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum time the dedicated Auth-RPC runtime waits for in-flight blocking tasks during
+/// shutdown after the server and classifier tasks finish draining.
+const AUTHRPC_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum time Auth-RPC shutdown waits for accepted off-executor block performance and
+/// correlation logs to finish emitting before completing `authrpc_done`.
+const AUTHRPC_LOG_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Upper bound on total Auth-RPC shutdown time (connection drain + handler cancel grace +
+/// classifier drain + classifier cancel grace + admitted write drain + runtime blocking
+/// shutdown + deferred log drain + margin). Used
+/// by node shutdown so the database is not flushed/closed while Auth-RPC classifiers or
+/// handlers are still running.
+pub const AUTHRPC_MAX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(
+    AUTHRPC_DRAIN_TIMEOUT.as_secs()
+        + AUTHRPC_HANDLER_CANCEL_GRACE.as_secs()
+        + AUTHRPC_CLASSIFIER_DRAIN_TIMEOUT.as_secs()
+        + AUTHRPC_HANDLER_CANCEL_GRACE.as_secs()
+        + AUTHRPC_ADMITTED_WRITE_DRAIN_TIMEOUT.as_secs()
+        + AUTHRPC_RUNTIME_SHUTDOWN_TIMEOUT.as_secs()
+        + AUTHRPC_LOG_DRAIN_TIMEOUT.as_secs()
+        + 1,
+);
+
+/// Startup handshake result from the dedicated Auth-RPC runtime OS thread.
+enum AuthRpcStartup {
+    /// Dedicated runtime started and registered the TCP listener cleanly.
+    Ready,
+    /// Runtime build failed or panicked while `(std_listener, authrpc_router)` is still
+    /// available in the shared payload slot for fallback onto the shared Tokio runtime.
+    Fallback(String),
+    /// Listener registration failed after taking ownership of `std_listener`; surface the
+    /// underlying `io::Error` directly.
+    Fatal(std::io::Error),
+}
+
+/// Aborts a spawned helper task when dropped so early returns or future cancellation never
+/// leave detached tasks behind.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn serve_axum_with_bounded_drain(
+    listener: TcpListener,
+    router: Router,
+    shutdown: CancellationToken,
+    drain_timeout: Duration,
+    label: &str,
+) -> Result<(), std::io::Error> {
+    let force_cancel = CancellationToken::new();
+    let active_requests = TaskTracker::new();
+    let layer_cancel = force_cancel.clone();
+    let layer_requests = active_requests.clone();
+    // Wrap the router so that if graceful draining hits `drain_timeout`, cancelling
+    // `force_cancel` immediately aborts every active request handler (including on the
+    // shared-runtime fallback) and prevents any late keep-alive request from reaching
+    // `next.run(req)` or writing to the store after shutdown returns.
+    let router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
+        let cancel = layer_cancel.clone();
+        let requests = layer_requests.clone();
+        async move {
+            // Acquire the request token *before* checking `cancel` so shutdown's
+            // `cancel() -> close() -> wait()` ordering guarantees no handler can enter
+            // `next.run(req)` after `active_requests.wait()` returns.
+            let _req_token = requests.token();
+            if cancel.is_cancelled() {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                resp = next.run(req) => resp,
+            }
+        }
+    }));
+
+    let drain_shutdown = shutdown.clone();
+    // `server::serve` gives the Engine API what every RPC listener gets: `TCP_NODELAY`,
+    // HTTP/1.1 or cleartext HTTP/2 per connection, and the header read timeout.
+    let serve_fut = server::serve(
+        listener,
+        router,
+        HttpServerConfig::default(),
+        shutdown.cancelled_owned(),
+    );
+    let drain_deadline = async move {
+        drain_shutdown.cancelled().await;
+        tokio::time::sleep(drain_timeout).await;
+    };
+    let serve_res = tokio::select! {
+        res = serve_fut => res,
+        () = drain_deadline => {
+            warn!(
+                timeout_secs = drain_timeout.as_secs(),
+                "{label} did not finish draining connections before deadline; cancelling remaining handlers"
+            );
+            Ok(())
+        }
+    };
+    force_cancel.cancel();
+    active_requests.close();
+    if timeout(AUTHRPC_HANDLER_CANCEL_GRACE, active_requests.wait())
+        .await
+        .is_err()
+    {
+        warn!(
+            remaining = active_requests.len(),
+            "{label} still had active request handlers after cancel grace period"
+        );
+    }
+    serve_res
+}
+
+#[cfg(test)]
+async fn serve_authrpc_fallback(
+    std_listener: std::net::TcpListener,
+    authrpc_router: Router,
+    cancel_token: CancellationToken,
+    classifier_gate: AuthRpcClassifierGate,
+    drain_timeout: Duration,
+    classifier_drain_timeouts: ClassifierDrainTimeouts,
+) -> Result<(), std::io::Error> {
+    serve_authrpc_fallback_with_ready(
+        std_listener,
+        authrpc_router,
+        cancel_token,
+        classifier_gate,
+        drain_timeout,
+        classifier_drain_timeouts,
+        None,
+    )
+    .await
+}
+
+async fn serve_authrpc_fallback_with_ready(
+    std_listener: std::net::TcpListener,
+    authrpc_router: Router,
+    cancel_token: CancellationToken,
+    classifier_gate: AuthRpcClassifierGate,
+    drain_timeout: Duration,
+    classifier_drain_timeouts: ClassifierDrainTimeouts,
+    on_ready: Option<Arc<Blockchain>>,
+) -> Result<(), std::io::Error> {
+    let listener = TcpListener::from_std(std_listener)?;
+    if let Some(blockchain) = on_ready {
+        blockchain.notify_rpc_ready();
+    }
+    let fallback_shutdown = CancellationToken::new();
+    let _shutdown_guard = fallback_shutdown.clone().drop_guard();
+    let signal_shutdown = fallback_shutdown.clone();
+    let _signal_forwarder = AbortOnDrop(tokio::spawn(async move {
+        shutdown_signal(cancel_token).await;
+        signal_shutdown.cancel();
+    }));
+    let res = serve_axum_with_bounded_drain(
+        listener,
+        authrpc_router,
+        fallback_shutdown,
+        drain_timeout,
+        "Auth-RPC fallback server",
+    )
+    .await;
+    classifier_gate
+        .close_and_drain(classifier_drain_timeouts)
+        .await;
+    res
+}
+
+/// Serves Auth-RPC on its own dedicated Tokio runtime and OS epoll IO driver so P2P gossip,
+/// public HTTP/WS RPC, or Tokio LIFO-slot scheduling on the main runtime can never stall
+/// `engine_newPayload` or `engine_getBlobs`.
+///
+/// Falls back cleanly to serving on the current Tokio runtime if spawning the dedicated
+/// runtime thread or building its Tokio runtime fails or panics.
+#[cfg(test)]
+async fn serve_authrpc_isolated(
+    authrpc_listener: TcpListener,
+    authrpc_router: Router,
+    cancel_token: CancellationToken,
+    classifier_gate: AuthRpcClassifierGate,
+) -> Result<(), std::io::Error> {
+    serve_authrpc_isolated_with_ready(
+        authrpc_listener,
+        authrpc_router,
+        cancel_token,
+        classifier_gate,
+        None,
+    )
+    .await
+}
+
+async fn serve_authrpc_isolated_with_ready(
+    authrpc_listener: TcpListener,
+    authrpc_router: Router,
+    cancel_token: CancellationToken,
+    classifier_gate: AuthRpcClassifierGate,
+    on_ready: Option<Arc<Blockchain>>,
+) -> Result<(), std::io::Error> {
+    serve_authrpc_isolated_with_timeouts_and_ready(
+        authrpc_listener,
+        authrpc_router,
+        cancel_token,
+        classifier_gate,
+        AUTHRPC_DRAIN_TIMEOUT,
+        ClassifierDrainTimeouts::DEFAULT,
+        AUTHRPC_RUNTIME_SHUTDOWN_TIMEOUT,
+        on_ready,
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn serve_authrpc_isolated_with_timeouts(
+    authrpc_listener: TcpListener,
+    authrpc_router: Router,
+    cancel_token: CancellationToken,
+    classifier_gate: AuthRpcClassifierGate,
+    drain_timeout: Duration,
+    classifier_drain_timeouts: ClassifierDrainTimeouts,
+    runtime_shutdown_timeout: Duration,
+) -> Result<(), std::io::Error> {
+    serve_authrpc_isolated_with_timeouts_and_ready(
+        authrpc_listener,
+        authrpc_router,
+        cancel_token,
+        classifier_gate,
+        drain_timeout,
+        classifier_drain_timeouts,
+        runtime_shutdown_timeout,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_authrpc_isolated_with_timeouts_and_ready(
+    authrpc_listener: TcpListener,
+    authrpc_router: Router,
+    cancel_token: CancellationToken,
+    classifier_gate: AuthRpcClassifierGate,
+    drain_timeout: Duration,
+    classifier_drain_timeouts: ClassifierDrainTimeouts,
+    runtime_shutdown_timeout: Duration,
+    on_ready: Option<Arc<Blockchain>>,
+) -> Result<(), std::io::Error> {
+    let std_listener = authrpc_listener.into_std()?;
+    std_listener.set_nonblocking(true)?;
+
+    let authrpc_shutdown = CancellationToken::new();
+    let _shutdown_guard = authrpc_shutdown.clone().drop_guard();
+
+    let payload = Arc::new(Mutex::new(Some((std_listener, authrpc_router))));
+    let thread_payload = Arc::clone(&payload);
+    let thread_shutdown = authrpc_shutdown.clone();
+    let thread_classifiers = classifier_gate.clone();
+    let (startup_tx, startup_rx) = tokio::sync::oneshot::channel::<AuthRpcStartup>();
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel::<Result<(), std::io::Error>>();
+
+    let spawn_res = std::thread::Builder::new()
+        .name("authrpc-runtime".to_string())
+        .spawn(move || {
+            // Tokio's multi-thread Builder::build() can panic if the OS refuses worker
+            // thread creation; catch that so the caller can recover `payload` and fall
+            // back to the shared Tokio runtime.
+            let rt = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(AUTHRPC_RUNTIME_WORKERS)
+                    .thread_name("authrpc-worker")
+                    .enable_all()
+                    .build()
+            })) {
+                Ok(Ok(rt)) => rt,
+                Ok(Err(err)) => {
+                    let _ = startup_tx.send(AuthRpcStartup::Fallback(err.to_string()));
+                    return;
+                }
+                Err(panic_payload) => {
+                    let reason = panic_payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| panic_payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("runtime builder panicked");
+                    let _ = startup_tx.send(AuthRpcStartup::Fallback(reason.to_string()));
+                    return;
+                }
+            };
+
+            let taken = thread_payload
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let Some((std_listener, authrpc_router)) = taken else {
+                let _ = startup_tx.send(AuthRpcStartup::Fatal(std::io::Error::other(
+                    "Auth-RPC listener missing during runtime startup",
+                )));
+                rt.shutdown_timeout(runtime_shutdown_timeout);
+                return;
+            };
+
+            let serve_result = rt.block_on(async move {
+                let listener = match TcpListener::from_std(std_listener) {
+                    Ok(listener) => listener,
+                    Err(err) => {
+                        let _ = startup_tx.send(AuthRpcStartup::Fatal(err));
+                        return Ok(());
+                    }
+                };
+                let _ = startup_tx.send(AuthRpcStartup::Ready);
+
+                // Bound connection draining inside the dedicated runtime so a stalled
+                // client (or a dropped outer serving future) cannot keep this OS thread
+                // alive indefinitely.
+                let serve_res = serve_axum_with_bounded_drain(
+                    listener,
+                    authrpc_router,
+                    thread_shutdown,
+                    drain_timeout,
+                    "Dedicated Auth-RPC server",
+                )
+                .await;
+                // Atomically close new classifier admission and drain all in-flight
+                // `engine_newPayload` classifier tasks before tearing down the runtime so
+                // bad-block recording and sync triggers complete cleanly.
+                thread_classifiers
+                    .close_and_drain(classifier_drain_timeouts)
+                    .await;
+                serve_res
+            });
+            // Shut down the dedicated runtime on this non-Tokio OS thread *before*
+            // signalling completion (dropping a Tokio runtime on another runtime's worker
+            // thread panics, and signalling after shutdown avoids needing `spawn_blocking`
+            // to join the OS thread under thread exhaustion).
+            rt.shutdown_timeout(runtime_shutdown_timeout);
+            let _ = result_tx.send(serve_result);
+        });
+
+    match spawn_res {
+        Ok(handle) => match startup_rx.await {
+            Ok(AuthRpcStartup::Ready) => {
+                if let Some(blockchain) = on_ready {
+                    blockchain.notify_rpc_ready();
+                }
+                // Keep the handle alive until completion; dropping it after `result_rx`
+                // resolves avoids spawning a blocking join thread under OS thread limits
+                // while `rt.shutdown_timeout` has already completed before `result_tx.send`.
+                let _thread_handle = handle;
+                // Forward main-runtime shutdown (Ctrl+C or cancel_token) into the
+                // dedicated Auth-RPC runtime so only the main runtime registers
+                // process-wide Ctrl+C handlers.
+                let signal_shutdown = authrpc_shutdown.clone();
+                let _signal_forwarder = AbortOnDrop(tokio::spawn(async move {
+                    shutdown_signal(cancel_token).await;
+                    signal_shutdown.cancel();
+                }));
+
+                match result_rx.await {
+                    Ok(res) => res,
+                    Err(_) => Err(std::io::Error::other(
+                        "Auth-RPC runtime thread exited unexpectedly",
+                    )),
+                }
+            }
+            Ok(AuthRpcStartup::Fatal(err)) => {
+                drop(handle);
+                Err(err)
+            }
+            Ok(AuthRpcStartup::Fallback(reason)) => {
+                // Do not call `spawn_blocking(handle.join)` here: if the OS refused thread
+                // creation during runtime build, spawning a blocking join thread on the
+                // main runtime could itself panic under thread exhaustion. The startup
+                // thread returns immediately after sending `Fallback`.
+                drop(handle);
+                warn!(
+                    "Failed to build dedicated Auth-RPC runtime ({reason}); falling back to shared Tokio runtime"
+                );
+                let (std_listener, authrpc_router) = payload
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .ok_or_else(|| {
+                        std::io::Error::other("Auth-RPC listener unavailable for fallback")
+                    })?;
+                serve_authrpc_fallback_with_ready(
+                    std_listener,
+                    authrpc_router,
+                    cancel_token,
+                    classifier_gate,
+                    drain_timeout,
+                    classifier_drain_timeouts,
+                    on_ready,
+                )
+                .await
+            }
+            Err(_) => {
+                drop(handle);
+                let fallback = payload.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some((std_listener, authrpc_router)) = fallback {
+                    warn!(
+                        "Dedicated Auth-RPC runtime thread exited before taking listener; falling back to shared Tokio runtime"
+                    );
+                    return serve_authrpc_fallback_with_ready(
+                        std_listener,
+                        authrpc_router,
+                        cancel_token,
+                        classifier_gate,
+                        drain_timeout,
+                        classifier_drain_timeouts,
+                        on_ready,
+                    )
+                    .await;
+                }
+                Err(std::io::Error::other(
+                    "Auth-RPC runtime thread exited before startup completed",
+                ))
+            }
+        },
+        Err(err) => {
+            warn!(
+                "Failed to spawn dedicated Auth-RPC runtime thread ({err}); falling back to shared Tokio runtime"
+            );
+            let (std_listener, authrpc_router) = payload
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .ok_or_else(|| {
+                    std::io::Error::other("Auth-RPC listener unavailable for fallback")
+                })?;
+            serve_authrpc_fallback_with_ready(
+                std_listener,
+                authrpc_router,
+                cancel_token,
+                classifier_gate,
+                drain_timeout,
+                classifier_drain_timeouts,
+                on_ready,
+            )
+            .await
+        }
     }
 }
 
@@ -1148,6 +2667,7 @@ pub async fn start_api(
         allowed_namespaces,
         LogQueryLimits::default(),
         authrpc_max_inflight_body_size,
+        None,
     )
     .await?
     .serve()
@@ -1227,10 +2747,11 @@ async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
     State(ctx): State<RpcApiContext>,
 ) -> axum::response::Response {
-    ws.on_upgrade(|mut socket| async move {
-        handle_websocket(&mut socket, &ctx, |req| {
-            let c = ctx.clone();
-            async move { map_http_requests(&req, c).await }
+    ws.on_upgrade(|socket| async move {
+        let route_context = ctx.clone();
+        serve_websocket(socket, ctx, move |req| {
+            let context = route_context.clone();
+            async move { dispatch_public_request(&req, context).await }
         })
         .await;
     })
@@ -1266,7 +2787,7 @@ pub async fn shutdown_signal(cancel_token: CancellationToken) {
 /// the public HTTP port or the engine auth port. Matches geth's
 /// `--engine.batchitemlimit` default. Larger batches are rejected up front
 /// with `-32600 InvalidRequest` before any per-request work runs.
-const MAX_BATCH_SIZE: usize = 1000;
+pub(crate) const MAX_BATCH_SIZE: usize = 1000;
 
 /// JSON-RPC 2.0 §5.1: when the request body is not a valid Request object the
 /// response id MUST be null. Build these transport-level errors directly so we
@@ -1305,7 +2826,7 @@ pub fn validate_batch(wrapper: &RpcRequestWrapper) -> Option<Value> {
 /// than one call may. Each call is held to the cap on its own, but a batch runs every
 /// call and keeps every response, so without this one batch of individually valid calls
 /// could still ask for hundreds of thousands of proofs.
-fn batch_proof_keys_error(requests: &[RpcRequest]) -> Option<RpcErr> {
+pub(crate) fn batch_proof_keys_error(requests: &[RpcRequest]) -> Option<RpcErr> {
     let keys = requests
         .iter()
         .map(eth::account::proof_storage_key_count)
@@ -1318,42 +2839,200 @@ fn batch_proof_keys_error(requests: &[RpcRequest]) -> Option<RpcErr> {
     })
 }
 
+/// Time a public HTTP request has to deliver its whole body once its headers are in, as
+/// on the Auth-RPC port. Without it, a body that trickles in would hold its connection and
+/// its buffered bytes indefinitely.
+pub(crate) const PUBLIC_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Serves a public HTTP request. The body is taken as the bytes hyper read, checked to be
+/// UTF-8 in place, parsed, and dropped before any method runs: the parsed requests own
+/// what they need.
 pub(crate) async fn handle_http_request(
     State(service_context): State<RpcApiContext>,
-    body: String,
-) -> Result<Json<Value>, StatusCode> {
-    let wrapper: RpcRequestWrapper = match serde_json::from_str(&body) {
-        Ok(w) => w,
+    request: Request,
+) -> Response {
+    let body = match timeout(PUBLIC_BODY_READ_TIMEOUT, Bytes::from_request(request, &())).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(rejection)) => return rejection.into_response(),
         Err(_) => {
-            return Ok(Json(
-                rpc_response(
-                    RpcRequestId::String("".to_string()),
-                    Err(RpcErr::ServerError("Invalid request body".to_string())),
-                )
-                .map_err(|_| StatusCode::BAD_REQUEST)?,
+            let error = RpcErr::InvalidRequest(format!(
+                "request body not received within {} seconds",
+                PUBLIC_BODY_READ_TIMEOUT.as_secs_f64()
             ));
+            return json_http_response(StatusCode::REQUEST_TIMEOUT, null_id_error_bytes(error));
         }
     };
+    let parsed = match std::str::from_utf8(&body) {
+        Ok(text) => serde_json::from_str::<RpcRequestWrapper>(text),
+        // The rejection a `String` body gets, as before.
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("Request body didn't contain valid UTF-8: {error}"),
+            )
+                .into_response();
+        }
+    };
+    drop(body);
+    json_http_response_bytes(
+        StatusCode::OK,
+        serve_public_body(&service_context, parsed).await,
+    )
+}
 
+/// The response to a public request body (one request or a batch), parsed or not.
+pub(crate) async fn serve_public_body(
+    context: &RpcApiContext,
+    parsed: Result<RpcRequestWrapper, serde_json::Error>,
+) -> ResponseBytes {
+    let Ok(wrapper) = parsed else {
+        let mut buf = Vec::with_capacity(96);
+        write_response(
+            &mut buf,
+            &RpcRequestId::String(String::new()),
+            Err::<RpcOutput, _>(RpcErr::ServerError("Invalid request body".to_string())),
+        );
+        return buf.into();
+    };
     if let Some(err) = validate_batch(&wrapper) {
-        return Ok(Json(err));
+        return serde_json::to_vec(&err).unwrap_or_default().into();
     }
-
-    let res = match wrapper {
-        RpcRequestWrapper::Single(request) => {
-            let res = map_http_requests(&request, service_context).await;
-            rpc_response(request.id, res).map_err(|_| StatusCode::BAD_REQUEST)?
-        }
+    match wrapper {
+        RpcRequestWrapper::Single(request) => serve_public_request(&request, context.clone()).await,
         RpcRequestWrapper::Multiple(requests) => {
-            let mut responses = Vec::with_capacity(requests.len());
-            for req in requests {
-                let res = map_http_requests(&req, service_context.clone()).await;
-                responses.push(rpc_response(req.id, res).map_err(|_| StatusCode::BAD_REQUEST)?);
-            }
-            serde_json::to_value(responses).map_err(|_| StatusCode::BAD_REQUEST)?
+            serve_batch(requests, |request| async move {
+                serve_public_request(&request, context.clone()).await
+            })
+            .await
         }
+    }
+}
+
+/// The response to one request on a public endpoint.
+pub(crate) async fn serve_public_request(
+    request: &RpcRequest,
+    context: RpcApiContext,
+) -> ResponseBytes {
+    let result = dispatch_public_request(request, context).await;
+    response_parts(&request.id, result)
+}
+
+/// Most requests of one batch served at once. Responses keep the order of the requests
+/// whatever order they finish in.
+const MAX_BATCH_CONCURRENCY: usize = 16;
+
+/// Most requests of one batch that run the EVM at once, so a batch of calls takes no more
+/// than this much of the node's shared EVM queue.
+const MAX_BATCH_EVM_CONCURRENCY: usize = 2;
+
+/// Methods whose effect, or whose answer, depends on the requests before them in the same
+/// batch. A batch holding one is served in order, one request at a time.
+fn is_order_sensitive(method: &str) -> bool {
+    matches!(
+        method,
+        "eth_sendRawTransaction"
+            | "eth_sendTransaction"
+            | "eth_newFilter"
+            | "eth_newBlockFilter"
+            | "eth_newPendingTransactionFilter"
+            | "eth_uninstallFilter"
+            | "eth_getFilterChanges"
+            | "eth_getFilterLogs"
+            | "eth_subscribe"
+            | "eth_unsubscribe"
+            | "debug_setHead"
+    ) || method.starts_with("admin_")
+        || method.starts_with("testing_")
+        || method.starts_with("engine_")
+}
+
+/// Methods that execute transactions, including the ones that re-execute blocks to build
+/// an execution witness.
+fn runs_evm(method: &str) -> bool {
+    matches!(
+        method,
+        "eth_call"
+            | "eth_estimateGas"
+            | "eth_createAccessList"
+            | "eth_callBundle"
+            | "eth_simulateV1"
+            | "debug_traceCall"
+            | "debug_traceTransaction"
+            | "debug_traceBlockByNumber"
+            | "debug_traceBlockByHash"
+            | "debug_executionWitness"
+            | "debug_executionWitnessByBlockHash"
+    )
+}
+
+/// Methods answered from memory, whose handlers never wait on anything: a batch of only
+/// these is served one request after the other, as running them concurrently would only
+/// add the cost of tracking each request's future.
+fn is_answered_from_memory(method: &str) -> bool {
+    matches!(
+        method,
+        "eth_chainId"
+            | "eth_blockNumber"
+            | "net_version"
+            | "net_listening"
+            | "web3_clientVersion"
+            | "web3_sha3"
+    )
+}
+
+/// Serves a batch with `serve_one` and joins the responses into one JSON array, in the
+/// requests' order (see [`write_batch_vectored`]). Independent requests run concurrently,
+/// bounded by [`MAX_BATCH_CONCURRENCY`]; a batch with an order-sensitive request runs in
+/// order, as does one answered from memory throughout.
+pub(crate) async fn serve_batch<F, Fut, R>(requests: Vec<RpcRequest>, serve_one: F) -> ResponseBytes
+where
+    F: Fn(RpcRequest) -> Fut,
+    Fut: std::future::Future<Output = R>,
+    R: Into<ResponseBytes>,
+{
+    let responses: Vec<ResponseBytes> = if requests
+        .iter()
+        .any(|request| is_order_sensitive(&request.method))
+        || requests
+            .iter()
+            .all(|request| is_answered_from_memory(&request.method))
+    {
+        let mut responses = Vec::with_capacity(requests.len());
+        for request in requests {
+            responses.push(serve_one(request).await.into());
+        }
+        responses
+    } else {
+        let evm_slots = Semaphore::new(MAX_BATCH_EVM_CONCURRENCY);
+        let (evm_slots, serve_one) = (&evm_slots, &serve_one);
+        futures::stream::iter(requests)
+            .map(|request| async move {
+                // The semaphore is never closed, so `acquire` only fails if it were.
+                let _slot = if runs_evm(&request.method) {
+                    evm_slots.acquire().await.ok()
+                } else {
+                    None
+                };
+                serve_one(request).await.into()
+            })
+            .buffered(MAX_BATCH_CONCURRENCY)
+            .collect()
+            .await
     };
-    Ok(Json(res))
+    write_batch_vectored(responses)
+}
+
+fn is_new_payload_method(method: &str) -> bool {
+    matches!(
+        method,
+        "engine_newPayloadV1"
+            | "engine_newPayloadV2"
+            | "engine_newPayloadV3"
+            | "engine_newPayloadV4"
+            | "engine_newPayloadV5"
+            | "engine_newPayloadWithWitnessV4"
+            | "engine_newPayloadWithWitnessV5"
+    )
 }
 
 /// Serves an Auth-RPC request. The JWT check and the body budget run before this as
@@ -1363,39 +3042,389 @@ pub(crate) async fn handle_http_request(
 pub(crate) async fn handle_authrpc_request(
     State(service_context): State<RpcApiContext>,
     body: String,
-) -> Result<Json<Value>, StatusCode> {
-    let wrapper: RpcRequestWrapper = match serde_json::from_str(&body) {
-        Ok(w) => w,
-        Err(_) => {
-            return Ok(Json(null_id_error(RpcErr::InvalidRequest(
-                "could not parse JSON-RPC request body".to_string(),
-            ))));
+    body_permit: Option<BodyBudgetPermit>,
+    ingress_at: Option<std::time::Instant>,
+) -> Result<Response, StatusCode> {
+    /// The `engine_newPayload` versions served from the raw body.
+    enum RawNewPayload {
+        V3,
+        V4,
+        V5,
+    }
+
+    enum AuthDispatch {
+        PreparsedNewPayload {
+            id: RpcRequestId,
+            method: &'static str,
+            decoded: Result<crate::engine::payload::DecodedNewPayloadV3V4, RpcErr>,
+            detached_permit: tokio::sync::OwnedSemaphorePermit,
+            started_at: std::time::Instant,
+        },
+        NewPayload {
+            id: RpcRequestId,
+            method: &'static str,
+            version: RawNewPayload,
+            param_ranges: Option<Vec<std::ops::Range<usize>>>,
+            detached_permit: tokio::sync::OwnedSemaphorePermit,
+        },
+        Single(RpcRequest),
+        Multiple(Vec<RpcRequest>),
+    }
+
+    let dispatch = {
+        let allow_stream =
+            body_permit.is_some() && body.len() <= MAX_STREAMING_NEW_PAYLOAD_BODY_BYTES;
+        let mut params_parse_failed = false;
+        let wrapper =
+            match parse_authrpc_request_wrapper(&body, allow_stream, &mut params_parse_failed) {
+                Ok(w) => w,
+                // Only retry with the generic capped-raw parser when the specialized
+                // `PreparsedNewPayload` params visitor itself failed (e.g. wrong arity or
+                // malformed engine_newPayloadV3/V4 param), so the handler produces the exact
+                // -32602 error with `req.id`. Envelope syntax/duplicate-key/missing-field
+                // errors fail immediately without re-scanning the body.
+                Err(_) if params_parse_failed => {
+                    #[cfg(test)]
+                    record_streaming_fallback_retry();
+                    let mut unused = false;
+                    match parse_authrpc_request_wrapper(&body, false, &mut unused) {
+                        Ok(w) => w,
+                        Err(_) => {
+                            return Ok(json_http_response(
+                                StatusCode::OK,
+                                null_id_error_bytes(RpcErr::InvalidRequest(
+                                    "could not parse JSON-RPC request body".to_string(),
+                                )),
+                            ));
+                        }
+                    }
+                }
+                Err(_) => {
+                    return Ok(json_http_response(
+                        StatusCode::OK,
+                        null_id_error_bytes(RpcErr::InvalidRequest(
+                            "could not parse JSON-RPC request body".to_string(),
+                        )),
+                    ));
+                }
+            };
+        match wrapper {
+            BorrowedRpcRequestWrapper::PreparsedNewPayload {
+                id,
+                method,
+                payload,
+            } => {
+                if let Some(detached_permit) = body_permit.as_ref().and_then(BodyBudgetPermit::take)
+                {
+                    #[cfg(test)]
+                    record_single_pass_hit();
+                    let started_at = std::time::Instant::now();
+                    let decoded = crate::engine::payload::decode_preparsed_new_payload_v3_v4(
+                        *payload,
+                        &service_context,
+                    );
+                    AuthDispatch::PreparsedNewPayload {
+                        id,
+                        method,
+                        decoded,
+                        detached_permit,
+                        started_at,
+                    }
+                } else {
+                    let mut unused = false;
+                    match parse_authrpc_request_wrapper(&body, false, &mut unused) {
+                        Ok(BorrowedRpcRequestWrapper::Single(req)) => {
+                            AuthDispatch::Single(req.into_owned())
+                        }
+                        _ => {
+                            return Ok(json_http_response(
+                                StatusCode::OK,
+                                null_id_error_bytes(RpcErr::InvalidRequest(
+                                    "could not parse JSON-RPC request body".to_string(),
+                                )),
+                            ));
+                        }
+                    }
+                }
+            }
+            BorrowedRpcRequestWrapper::Single(req) => {
+                if let Some((method, version)) = match req.method.as_ref() {
+                    "engine_newPayloadV3" => Some(("engine_newPayloadV3", RawNewPayload::V3)),
+                    "engine_newPayloadV4" => Some(("engine_newPayloadV4", RawNewPayload::V4)),
+                    "engine_newPayloadV5" => Some(("engine_newPayloadV5", RawNewPayload::V5)),
+                    _ => None,
+                } {
+                    let param_ranges = match &req.params {
+                        None => Some(None),
+                        Some(params) => params
+                            .iter()
+                            .map(|raw| slice_range_in_body(&body, raw.get()))
+                            .collect::<Option<Vec<_>>>()
+                            .map(Some),
+                    };
+                    if let (Some(param_ranges), Some(detached_permit)) = (
+                        param_ranges,
+                        body_permit.as_ref().and_then(BodyBudgetPermit::take),
+                    ) {
+                        AuthDispatch::NewPayload {
+                            id: req.id,
+                            method,
+                            version,
+                            param_ranges,
+                            detached_permit,
+                        }
+                    } else {
+                        AuthDispatch::Single(req.into_owned())
+                    }
+                } else {
+                    AuthDispatch::Single(req.into_owned())
+                }
+            }
+            BorrowedRpcRequestWrapper::Multiple(requests) => AuthDispatch::Multiple(requests),
         }
     };
-    // The parsed request owns copies of its params, so the body text is not needed while
-    // they are decoded and handled.
+
+    let ingress_window = if ethrex_blockchain::BLOCK_METRICS_ENABLED {
+        ingress_at.map(|at| {
+            ethrex_metrics::RestartWindow::from_age_secs(ethrex_metrics::restart_age_secs_at(at))
+        })
+    } else {
+        None
+    };
+
+    if let AuthDispatch::PreparsedNewPayload {
+        id,
+        method,
+        decoded,
+        detached_permit,
+        started_at,
+    } = dispatch
+    {
+        let raw_res = Box::pin(
+            crate::engine::payload::handle_preparsed_new_payload_v3_v4_raw_json(
+                &id,
+                body,
+                detached_permit,
+                decoded,
+                service_context,
+                ingress_at,
+            ),
+        )
+        .await;
+        ethrex_metrics::rpc::METRICS_RPC_DURATION
+            .with_label_values(&["engine", method])
+            .observe(started_at.elapsed().as_secs_f64());
+        let outcome = match &raw_res {
+            Ok(_) => RpcOutcome::Success,
+            Err(err) => RpcOutcome::Error(get_error_kind(err)),
+        };
+        record_rpc_outcome("engine", method, outcome);
+        let response = match raw_res {
+            Ok(json_bytes) => (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                json_bytes,
+            )
+                .into_response(),
+            Err(err) => json_http_response(
+                StatusCode::OK,
+                response_bytes(&id, Err::<RpcOutput, _>(err)),
+            ),
+        };
+        if ethrex_blockchain::BLOCK_METRICS_ENABLED
+            && let (Some(at), Some(window)) = (ingress_at, ingress_window)
+        {
+            ethrex_metrics::blocks::METRICS_BLOCKS
+                .observe_newpayload_ingress_to_response_ms_in_window(
+                    window,
+                    at.elapsed().as_secs_f64() * 1000.0,
+                );
+        }
+        return Ok(response);
+    }
+
+    if let AuthDispatch::NewPayload {
+        id,
+        method,
+        version,
+        param_ranges,
+        detached_permit,
+    } = dispatch
+    {
+        let is_v4 = match version {
+            RawNewPayload::V3 => false,
+            RawNewPayload::V4 => true,
+            RawNewPayload::V5 => {
+                // Answered with the bytes the standard handler's JSON value is written as.
+                let res = record_async_duration(
+                    "engine",
+                    method,
+                    Box::pin(crate::engine::payload::handle_new_payload_v5_raw_json(
+                        body,
+                        param_ranges,
+                        detached_permit,
+                        crate::engine::payload::retained_id_bytes(&id),
+                        service_context,
+                        ingress_at,
+                    )),
+                )
+                .await;
+                let outcome = match &res {
+                    Ok(_) => RpcOutcome::Success,
+                    Err(err) => RpcOutcome::Error(get_error_kind(err)),
+                };
+                record_rpc_outcome("engine", method, outcome);
+                let response = json_http_response(StatusCode::OK, response_bytes(&id, res));
+                if ethrex_blockchain::BLOCK_METRICS_ENABLED
+                    && let (Some(at), Some(window)) = (ingress_at, ingress_window)
+                {
+                    ethrex_metrics::blocks::METRICS_BLOCKS
+                        .observe_newpayload_ingress_to_response_ms_in_window(
+                            window,
+                            at.elapsed().as_secs_f64() * 1000.0,
+                        );
+                }
+                return Ok(response);
+            }
+        };
+        let raw_res = record_async_duration(
+            "engine",
+            method,
+            Box::pin(crate::engine::payload::handle_new_payload_v3_v4_raw_json(
+                &id,
+                is_v4,
+                body,
+                param_ranges,
+                detached_permit,
+                service_context,
+                ingress_at,
+            )),
+        )
+        .await;
+        let outcome = match &raw_res {
+            Ok(_) => RpcOutcome::Success,
+            Err(err) => RpcOutcome::Error(get_error_kind(err)),
+        };
+        record_rpc_outcome("engine", method, outcome);
+        let response = match raw_res {
+            Ok(json_bytes) => (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                json_bytes,
+            )
+                .into_response(),
+            Err(err) => json_http_response(
+                StatusCode::OK,
+                response_bytes(&id, Err::<RpcOutput, _>(err)),
+            ),
+        };
+        if ethrex_blockchain::BLOCK_METRICS_ENABLED
+            && let (Some(at), Some(window)) = (ingress_at, ingress_window)
+        {
+            ethrex_metrics::blocks::METRICS_BLOCKS
+                .observe_newpayload_ingress_to_response_ms_in_window(
+                    window,
+                    at.elapsed().as_secs_f64() * 1000.0,
+                );
+        }
+        return Ok(response);
+    }
+
+    // All non-newPayload paths own their parsed params, so release the raw HTTP body now.
     drop(body);
+
+    let wrapper = match dispatch {
+        AuthDispatch::Single(req) => RpcRequestWrapper::Single(req),
+        AuthDispatch::Multiple(requests) => RpcRequestWrapper::Multiple(requests),
+        AuthDispatch::PreparsedNewPayload { .. } | AuthDispatch::NewPayload { .. } => {
+            unreachable!()
+        }
+    };
 
     // Reject empty / oversize batches before any dispatch work.
     if let Some(err) = validate_batch(&wrapper) {
-        return Ok(Json(err));
+        return Ok(Json(err).into_response());
     }
 
-    let res = match wrapper {
+    let (body, new_payload_count) = match wrapper {
         RpcRequestWrapper::Single(req) => {
-            let res = map_authrpc_requests(&req, service_context).await;
-            rpc_response(req.id, res).map_err(|_| StatusCode::BAD_REQUEST)?
-        }
-        RpcRequestWrapper::Multiple(requests) => {
-            let mut responses = Vec::with_capacity(requests.len());
-            for req in requests {
-                let res = map_authrpc_requests(&req, service_context.clone()).await;
-                responses.push(rpc_response(req.id, res).map_err(|_| StatusCode::BAD_REQUEST)?);
+            if matches!(
+                req.method.as_str(),
+                "engine_getBlobsV1" | "engine_getBlobsV2" | "engine_getBlobsV3"
+            ) && let Some(raw_res) = record_async_duration(
+                "engine",
+                req.method.as_str(),
+                Box::pin(async {
+                    crate::engine::blobs::try_handle_get_blobs_raw_json(&req, &service_context)
+                }),
+            )
+            .await
+            {
+                let outcome = match &raw_res {
+                    Ok(_) => RpcOutcome::Success,
+                    Err(err) => RpcOutcome::Error(get_error_kind(err)),
+                };
+                record_rpc_outcome("engine", req.method.as_str(), outcome);
+                return match raw_res {
+                    Ok(json_bytes) => Ok((
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        json_bytes,
+                    )
+                        .into_response()),
+                    Err(err) => Ok(json_http_response(
+                        StatusCode::OK,
+                        response_bytes(&req.id, Err::<RpcOutput, _>(err)),
+                    )),
+                };
             }
-            serde_json::to_value(responses).map_err(|_| StatusCode::BAD_REQUEST)?
+            let count = usize::from(is_new_payload_method(req.method.as_str()));
+            let res =
+                dispatch_authrpc_request_with_ingress(&req, service_context, ingress_at).await;
+            (response_bytes(&req.id, res), count)
+        }
+        // Engine calls in one batch keep their order: a `forkchoiceUpdated` may name the
+        // block a `newPayload` before it carries.
+        RpcRequestWrapper::Multiple(requests) => {
+            let mut responses: Vec<ResponseBytes> = Vec::with_capacity(requests.len());
+            let mut count = 0usize;
+            for req in requests {
+                if is_new_payload_method(req.method.as_str()) {
+                    count += 1;
+                }
+                let res = dispatch_authrpc_request_with_ingress(
+                    &req,
+                    service_context.clone(),
+                    ingress_at,
+                )
+                .await;
+                responses.push(response_bytes(&req.id, res).into());
+            }
+            (write_batch(responses), count)
         }
     };
-    Ok(Json(res))
+    let response = json_http_response(StatusCode::OK, body);
+    if ethrex_blockchain::BLOCK_METRICS_ENABLED
+        && new_payload_count > 0
+        && let (Some(at), Some(window)) = (ingress_at, ingress_window)
+    {
+        let elapsed_ms = at.elapsed().as_secs_f64() * 1000.0;
+        for _ in 0..new_payload_count {
+            ethrex_metrics::blocks::METRICS_BLOCKS
+                .observe_newpayload_ingress_to_response_ms_in_window(window, elapsed_ms);
+        }
+    }
+    Ok(response)
+}
+
+/// One response, as its own buffer.
+fn response_bytes<E: Into<RpcErrorMetadata>>(
+    id: &RpcRequestId,
+    result: Result<RpcOutput, E>,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(128);
+    write_response(&mut buf, id, result);
+    buf
 }
 
 /// Handle a WebSocket connection.
@@ -1405,7 +3434,12 @@ pub(crate) async fn handle_authrpc_request(
 ///
 /// The `route_request` closure handles non-subscription JSON-RPC methods.
 /// L1 passes its own `map_http_requests`; L2 passes its variant so that
-/// L2-specific methods (e.g. `ethrexL2_*`) are reachable over WebSocket.
+/// L2-specific methods (e.g. `ethrex_*`) are reachable over WebSocket.
+///
+/// Requests are served concurrently and their responses written as they complete, so a
+/// slow call holds up neither the others nor the subscription notifications; `newHeads`
+/// notifications go out ahead of the rest. The requests run on the connection's task:
+/// [`serve_websocket`] runs each on a task of its own.
 pub async fn handle_websocket<F, Fut, E>(
     socket: &mut WebSocket,
     context: &RpcApiContext,
@@ -1415,77 +3449,190 @@ pub async fn handle_websocket<F, Fut, E>(
     Fut: std::future::Future<Output = Result<Value, E>>,
     E: Into<RpcErrorMetadata>,
 {
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<String>(
-        crate::subscription_manager::SUBSCRIBER_CHANNEL_CAPACITY,
-    );
-    // The IDs of this connection's subscriptions, of every type: the manager
-    // tells the types apart by ID.
-    let mut subscription_ids: Vec<String> = Vec::new();
+    let route = &route_request;
+    run_connection(&mut WsTransport(socket), context, route, |wrapper| {
+        serve_routed(wrapper, route)
+    })
+    .await;
+}
 
-    'conn: loop {
-        tokio::select! {
-            msg = socket.recv() => {
-                let Some(msg) = msg else { break };
-                let body = match msg {
-                    Ok(Message::Text(text)) => text.to_string(),
-                    Ok(Message::Close(_)) => break,
-                    Ok(_) => continue,
-                    Err(_) => break,
-                };
+/// Serves a WebSocket connection like [`handle_websocket`], with each request (or batch)
+/// served on a task of its own, so even a request that keeps a thread busy cannot hold up
+/// the connection's other responses or its notifications.
+pub async fn serve_websocket<F, Fut, O, E>(
+    mut socket: WebSocket,
+    context: RpcApiContext,
+    route_request: F,
+) where
+    F: Fn(RpcRequest) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<O, E>> + Send + 'static,
+    O: Into<RpcOutput> + Send + 'static,
+    E: Into<RpcErrorMetadata> + Send + 'static,
+{
+    let route = route_request.clone();
+    run_connection(&mut WsTransport(&mut socket), &context, &route, |wrapper| {
+        spawn_routed(wrapper, route_request.clone())
+    })
+    .await;
+}
 
-                let response = handle_ws_request(
-                    &body, context, &out_tx, &mut subscription_ids, &route_request,
-                ).await;
-                if let Some(resp) = response
-                    && socket.send(Message::Text(resp.into())).await.is_err()
-                {
-                    break;
+/// A WebSocket as a [`MessageTransport`]: text frames are messages, other frames are
+/// skipped. Notifications are fed to the socket's write buffer, one text frame each, and
+/// go out when it is flushed; everything else is flushed as it is written.
+struct WsTransport<'a>(&'a mut WebSocket);
+
+impl MessageTransport for WsTransport<'_> {
+    async fn recv(&mut self) -> Option<Result<RpcRequestWrapper, String>> {
+        loop {
+            match self.0.recv().await? {
+                Ok(Message::Text(text)) => {
+                    return Some(crate::connection::parse_message(text.as_str()));
                 }
-            }
-
-            Some(msg) = out_rx.recv() => {
-                // One entry can hold several notifications, one per line.
-                for notification in msg.split('\n') {
-                    if socket.send(Message::Text(notification.into())).await.is_err() {
-                        break 'conn;
-                    }
-                }
+                Ok(Message::Close(_)) | Err(_) => return None,
+                Ok(_) => continue,
             }
         }
     }
 
-    if let Some(ws) = &context.ws {
-        for id in subscription_ids {
-            let _ = ws.subscription_manager.unsubscribe(id).await;
+    async fn send(&mut self, message: String) -> bool {
+        self.0.send(Message::Text(message.into())).await.is_ok()
+    }
+
+    async fn feed_notifications(&mut self, entry: String) -> bool {
+        let socket: &mut WebSocket = self.0;
+        if !entry.contains('\n') {
+            return futures::SinkExt::feed(socket, Message::Text(entry.into()))
+                .await
+                .is_ok();
+        }
+        let frames: Vec<Message> = entry
+            .split('\n')
+            .map(|notification| Message::Text(notification.to_string().into()))
+            .collect();
+        for frame in frames {
+            if futures::SinkExt::feed(&mut *socket, frame).await.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn flush(&mut self) -> bool {
+        futures::SinkExt::flush(&mut *self.0).await.is_ok()
+    }
+}
+
+/// The response to a message served with `route`: one request, or a batch served as
+/// [`serve_batch`] does.
+pub(crate) async fn serve_routed<R, RF, O, E>(
+    wrapper: RpcRequestWrapper,
+    route: &R,
+) -> ResponseBytes
+where
+    R: Fn(RpcRequest) -> RF,
+    RF: std::future::Future<Output = Result<O, E>>,
+    O: Into<RpcOutput>,
+    E: Into<RpcErrorMetadata>,
+{
+    match wrapper {
+        RpcRequestWrapper::Single(request) => routed_response(request, route).await,
+        RpcRequestWrapper::Multiple(requests) => {
+            serve_batch(requests, |request| routed_response(request, route)).await
         }
     }
 }
 
-async fn handle_ws_request<F, Fut, E>(
+async fn routed_response<R, RF, O, E>(request: RpcRequest, route: &R) -> ResponseBytes
+where
+    R: Fn(RpcRequest) -> RF,
+    RF: std::future::Future<Output = Result<O, E>>,
+    O: Into<RpcOutput>,
+    E: Into<RpcErrorMetadata>,
+{
+    let id = request.id.clone();
+    let result = route(request).await;
+    response_parts(&id, result.map(Into::into))
+}
+
+/// [`serve_routed`] on a task of its own. Should that task panic, every request it was
+/// serving gets an internal error rather than no answer.
+pub(crate) fn spawn_routed<F, Fut, O, E>(
+    wrapper: RpcRequestWrapper,
+    route: F,
+) -> impl std::future::Future<Output = ResponseBytes>
+where
+    F: Fn(RpcRequest) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<O, E>> + Send + 'static,
+    O: Into<RpcOutput> + Send + 'static,
+    E: Into<RpcErrorMetadata> + Send + 'static,
+{
+    let ids: Vec<RpcRequestId> = match &wrapper {
+        RpcRequestWrapper::Single(request) => vec![request.id.clone()],
+        RpcRequestWrapper::Multiple(requests) => {
+            requests.iter().map(|request| request.id.clone()).collect()
+        }
+    };
+    let batch = matches!(wrapper, RpcRequestWrapper::Multiple(_));
+    let task = tokio::spawn(async move { serve_routed(wrapper, &route).await });
+    async move {
+        match task.await {
+            Ok(response) => response,
+            Err(err) => {
+                tracing::error!("An RPC request task failed: {err}");
+                let error_response = |id: &RpcRequestId| {
+                    let error = RpcErr::Internal("the request failed to complete".to_string());
+                    response_bytes(id, Err::<RpcOutput, _>(error))
+                };
+                if batch {
+                    write_batch(ids.iter().map(|id| error_response(id).into()).collect()).into()
+                } else {
+                    ids.first().map(error_response).unwrap_or_default().into()
+                }
+            }
+        }
+    }
+}
+
+/// Serves a message in place, its requests one after the other: how messages holding
+/// `eth_subscribe` or `eth_unsubscribe` are served.
+#[cfg(test)]
+async fn handle_ws_request<S, F, Fut, O, E>(
     body: &str,
     context: &RpcApiContext,
-    out_tx: &tokio::sync::mpsc::Sender<String>,
+    out_tx: &S,
     subscription_ids: &mut Vec<String>,
     route_request: &F,
 ) -> Option<String>
 where
+    S: NotificationSinks + ?Sized,
     F: Fn(RpcRequest) -> Fut,
-    Fut: std::future::Future<Output = Result<Value, E>>,
+    Fut: std::future::Future<Output = Result<O, E>>,
+    O: Into<RpcOutput>,
     E: Into<RpcErrorMetadata>,
 {
-    // Accept both a single request and a batch (array), matching HTTP behavior.
-    let wrapper: RpcRequestWrapper = match serde_json::from_str(body) {
-        Ok(w) => w,
-        // Tell -32700 Parse error (malformed JSON) from -32600 Invalid Request (valid JSON,
-        // but not a JSON-RPC request) by checking the syntax, without allocating. The
-        // parse error alone cannot: it stops at the first problem, and a value of the wrong
-        // type can come before a syntax error.
-        Err(_) if serde_json::from_str::<IgnoredAny>(body).is_err() => {
-            return Some(ws_error_response(None, -32700, "Parse error"));
+    match crate::connection::parse_message(body) {
+        Err(error_response) => Some(error_response),
+        Ok(wrapper) => {
+            handle_ws_wrapper(wrapper, context, out_tx, subscription_ids, route_request).await
         }
-        Err(_) => return Some(ws_error_response(None, -32600, "Invalid Request")),
-    };
+    }
+}
 
+/// [`handle_ws_request`] of a message already parsed and checked by [`parse_message`].
+pub(crate) async fn handle_ws_wrapper<S, F, Fut, O, E>(
+    wrapper: RpcRequestWrapper,
+    context: &RpcApiContext,
+    out_tx: &S,
+    subscription_ids: &mut Vec<String>,
+    route_request: &F,
+) -> Option<String>
+where
+    S: NotificationSinks + ?Sized,
+    F: Fn(RpcRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<O, E>>,
+    O: Into<RpcOutput>,
+    E: Into<RpcErrorMetadata>,
+{
     match wrapper {
         RpcRequestWrapper::Single(req) => {
             let resp =
@@ -1493,16 +3640,6 @@ where
             Some(resp.to_string())
         }
         RpcRequestWrapper::Multiple(reqs) => {
-            // Per JSON-RPC 2.0 spec, an empty batch is an invalid request. An oversize
-            // one was only parsed up to `MAX_BATCH_SIZE + 1` requests, so it must be
-            // rejected rather than served partially.
-            if reqs.is_empty() || reqs.len() > MAX_BATCH_SIZE {
-                return Some(ws_error_response(None, -32600, "Invalid Request"));
-            }
-            if let Some(err) = batch_proof_keys_error(&reqs) {
-                let error = RpcErrorMetadata::from(err);
-                return Some(ws_error_response(None, error.code, &error.message));
-            }
             let mut responses = Vec::with_capacity(reqs.len());
             for req in reqs {
                 if let Some(resp) =
@@ -1520,16 +3657,18 @@ where
     }
 }
 
-async fn process_ws_request<F, Fut, E>(
+async fn process_ws_request<S, F, Fut, O, E>(
     req: RpcRequest,
     context: &RpcApiContext,
-    out_tx: &tokio::sync::mpsc::Sender<String>,
+    out_tx: &S,
     subscription_ids: &mut Vec<String>,
     route_request: &F,
 ) -> Option<Value>
 where
+    S: NotificationSinks + ?Sized,
     F: Fn(RpcRequest) -> Fut,
-    Fut: std::future::Future<Output = Result<Value, E>>,
+    Fut: std::future::Future<Output = Result<O, E>>,
+    O: Into<RpcOutput>,
     E: Into<RpcErrorMetadata>,
 {
     match req.method.as_str() {
@@ -1552,15 +3691,28 @@ where
         }
         _ => {
             let id = req.id.clone();
-            let res = route_request(req).await;
+            let res = match route_request(req).await {
+                Ok(output) => output_into_value(output.into()),
+                Err(err) => Err(err.into()),
+            };
             rpc_response(id, res).ok()
+        }
+    }
+}
+
+/// A method's output as a JSON tree.
+fn output_into_value(output: RpcOutput) -> Result<Value, RpcErrorMetadata> {
+    match output {
+        RpcOutput::Value(value) => Ok(value),
+        RpcOutput::Raw(raw) => {
+            serde_json::from_slice(&raw).map_err(|error| RpcErr::Internal(error.to_string()).into())
         }
     }
 }
 
 /// Build a JSON-RPC 2.0 error response. Used for transport-level errors
 /// (parse error, invalid request) where the request ID is unknown.
-fn ws_error_response(id: Option<RpcRequestId>, code: i32, message: &str) -> String {
+pub(crate) fn ws_error_response(id: Option<RpcRequestId>, code: i32, message: &str) -> String {
     let id = match id {
         Some(id) => serde_json::to_value(id).unwrap_or(Value::Null),
         None => Value::Null,
@@ -1578,10 +3730,10 @@ fn ws_error_response(id: Option<RpcRequestId>, code: i32, message: &str) -> Stri
 /// Supports `"newHeads"`, `"newPendingTransactions"` (hashes only), `"logs"` and
 /// `"syncing"`. Registers this connection with the `SubscriptionManager` actor and returns the
 /// subscription ID.
-pub async fn handle_eth_subscribe(
+pub async fn handle_eth_subscribe<S: NotificationSinks + ?Sized>(
     req: &crate::utils::RpcRequest,
     context: &RpcApiContext,
-    out_tx: &tokio::sync::mpsc::Sender<String>,
+    out_tx: &S,
     subscription_ids: &mut Vec<String>,
 ) -> Result<Value, RpcErr> {
     use crate::subscription_manager::MAX_SUBSCRIPTIONS_PER_CONNECTION;
@@ -1605,7 +3757,11 @@ pub async fn handle_eth_subscribe(
         .as_ref()
         .ok_or_else(|| RpcErr::Internal("WebSocket server not enabled".to_string()))?;
     let subscribed = match sub_type.as_str() {
-        "newHeads" => ws.subscription_manager.subscribe(out_tx.clone()).await,
+        "newHeads" => {
+            ws.subscription_manager
+                .subscribe(out_tx.new_heads().clone())
+                .await
+        }
         "syncing" => {
             if context.syncer.is_none() {
                 return Err(RpcErr::Internal(
@@ -1614,7 +3770,7 @@ pub async fn handle_eth_subscribe(
             }
             let subscribed = ws
                 .subscription_manager
-                .subscribe_syncing(out_tx.clone())
+                .subscribe_syncing(out_tx.others().clone())
                 .await;
             // Has the syncing feed send the new subscriber its initial status.
             context.storage.notify_sync_status_changed();
@@ -1624,13 +3780,13 @@ pub async fn handle_eth_subscribe(
             // geth's optional second param asks for full transaction objects.
             let full_txs = crate::eth::filter::parse_pending_full_txs(params.get(1).map(|v| &**v))?;
             ws.subscription_manager
-                .subscribe_pending_transactions(out_tx.clone(), full_txs)
+                .subscribe_pending_transactions(out_tx.others().clone(), full_txs)
                 .await
         }
         "logs" => {
             let filter = parse_log_subscription_filter(params.get(1).map(|v| &**v))?;
             ws.subscription_manager
-                .subscribe_logs(out_tx.clone(), filter)
+                .subscribe_logs(out_tx.others().clone(), filter)
                 .await
         }
         other => {
@@ -1779,10 +3935,14 @@ fn engine_not_on_http(method: &str) -> RpcErr {
 
 /// Handle requests that can come from either clients or other users
 pub async fn map_http_requests(req: &RpcRequest, context: RpcApiContext) -> Result<Value, RpcErr> {
-    let namespace = match req.namespace() {
-        Ok(ns) => ns,
-        Err(rpc_err) => return Err(rpc_err),
-    };
+    let namespace = public_namespace(req, &context)?;
+    map_public_namespace(namespace, req, context).await
+}
+
+/// The namespace of a request to a public endpoint (HTTP, WebSocket, IPC), when that
+/// endpoint serves it.
+fn public_namespace(req: &RpcRequest, context: &RpcApiContext) -> Result<RpcNamespace, RpcErr> {
+    let namespace = req.namespace()?;
     // Engine is served on the authenticated port only. The CLI parser already
     // rejects `--http.api engine`, but `allowed_namespaces` can also be built
     // programmatically (e.g. in tests or future call sites), so HTTP dispatch
@@ -1796,6 +3956,98 @@ pub async fn map_http_requests(req: &RpcRequest, context: RpcApiContext) -> Resu
     if !context.allowed_namespaces.contains(&namespace) {
         return Err(namespace_not_enabled(&req.method, namespace));
     }
+    Ok(namespace)
+}
+
+/// Serves a request on a public endpoint (HTTP, WebSocket, IPC): [`map_http_requests`],
+/// with the methods polled most often answered from memory and the large results
+/// serialized once, straight into the response.
+pub(crate) async fn dispatch_public_request(
+    req: &RpcRequest,
+    context: RpcApiContext,
+) -> Result<RpcOutput, RpcErr> {
+    let namespace = public_namespace(req, &context)?;
+    // Pause speculative warm-start during state-heavy public HTTP/WS execution & state reads
+    // so public traffic cannot overlap refill or contend on flat/code/trie caches.
+    let _fg_guard = (runs_evm(&req.method)
+        || matches!(
+            req.method.as_str(),
+            "eth_getProof"
+                | "eth_getStorageAt"
+                | "eth_getStorageValues"
+                | "eth_getBalance"
+                | "eth_getCode"
+                | "eth_getTransactionCount"
+                | "debug_getRawBlock"
+                | "debug_getRawReceipts"
+        ))
+    .then(|| context.blockchain.enter_foreground_activity());
+    match req.method.as_str() {
+        "eth_chainId" => ChainId::call_direct_unboxed(req, context).await,
+        "eth_blockNumber" => BlockNumberRequest::call_direct_unboxed(req, context).await,
+        "eth_syncing" => Syncing::call_raw_unboxed(req, context).await,
+        "eth_gasPrice" => GasPrice::call_direct(req, context).await,
+        "eth_maxPriorityFeePerGas" => {
+            eth::max_priority_fee::MaxPriorityFee::call_direct(req, context).await
+        }
+        "eth_getBalance" => GetBalanceRequest::call_direct(req, context).await,
+        "eth_getTransactionCount" => GetTransactionCountRequest::call_direct(req, context).await,
+        "eth_call" => CallRequest::call_direct(req, context).await,
+        "eth_callBundle" => CallBundleRequest::call_owned(req, context).await,
+        "eth_simulateV1" => EthSimulateRequest::call_owned(req, context).await,
+        "eth_getBlockByNumber" => GetBlockByNumberRequest::call_raw_unboxed(req, context).await,
+        "eth_getBlockByHash" => GetBlockByHashRequest::call_raw_unboxed(req, context).await,
+        "eth_getBlockReceipts" => GetBlockReceiptsRequest::call_raw_unboxed(req, context).await,
+        "eth_getTransactionReceipt" => {
+            GetTransactionReceiptRequest::call_raw_unboxed(req, context).await
+        }
+        "debug_traceBlockByNumber" => TraceBlockByNumberRequest::call_raw(req, context).await,
+        "debug_traceBlockByHash" => TraceBlockByHashRequest::call_raw(req, context).await,
+        "debug_traceTransaction" => TraceTransactionRequest::call_raw(req, context).await,
+        "debug_traceCall" => TraceCallRequest::call_raw(req, context).await,
+        "eth_getCode" => GetCodeRequest::call_direct(req, context).await,
+        "eth_getStorageAt" => GetStorageAtRequest::call_direct(req, context).await,
+        "eth_getStorageValues" => GetStorageValuesRequest::call_direct(req, context).await,
+        "eth_getProof" => GetProofRequest::call_raw(req, context).await,
+        "eth_getTransactionByHash" => {
+            GetTransactionByHashRequest::call_raw_unboxed(req, context).await
+        }
+        "eth_getTransactionByBlockNumberAndIndex" => {
+            GetTransactionByBlockNumberAndIndexRequest::call_raw_unboxed(req, context).await
+        }
+        "eth_getTransactionByBlockHashAndIndex" => {
+            GetTransactionByBlockHashAndIndexRequest::call_raw_unboxed(req, context).await
+        }
+        "eth_getRawTransactionByHash" => GetRawTransaction::call_direct(req, context).await,
+        "eth_getRawTransactionByBlockNumberAndIndex"
+        | "eth_getRawTransactionByBlockHashAndIndex" => {
+            GetRawTransactionByBlockAndIndex::call_direct(req, context).await
+        }
+        "eth_getHeaderByNumber" => GetHeaderByNumberRequest::call_direct(req, context).await,
+        "eth_getHeaderByHash" => GetHeaderByHashRequest::call_direct(req, context).await,
+        "eth_blobBaseFee" => GetBlobBaseFee::call_direct(req, context).await,
+        "eth_getBlockTransactionCountByNumber" | "eth_getBlockTransactionCountByHash" => {
+            GetBlockTransactionCountRequest::call_direct(req, context).await
+        }
+        "eth_getUncleCountByBlockNumber" | "eth_getUncleCountByBlockHash" => {
+            GetUncleCountRequest::call_direct(req, context).await
+        }
+        "eth_estimateGas" => EstimateGasRequest::call_direct(req, context).await,
+        "eth_createAccessList" => CreateAccessListRequest::call_direct(req, context).await,
+        "eth_feeHistory" => FeeHistoryRequest::call_raw(req, context).await,
+        "eth_getLogs" => LogsFilter::call_raw(req, context).await,
+        "eth_sendRawTransaction" => SendRawTransactionRequest::call_direct(req, context).await,
+        _ => map_public_namespace(namespace, req, context)
+            .await
+            .map(RpcOutput::Value),
+    }
+}
+
+async fn map_public_namespace(
+    namespace: RpcNamespace,
+    req: &RpcRequest,
+    context: RpcApiContext,
+) -> Result<Value, RpcErr> {
     match namespace {
         RpcNamespace::Eth => map_eth_requests(req, context).await,
         RpcNamespace::Admin => map_admin_requests(req, context).await,
@@ -1811,13 +4063,53 @@ pub async fn map_http_requests(req: &RpcRequest, context: RpcApiContext) -> Resu
     }
 }
 
+/// [`map_authrpc_requests`] for the authenticated endpoint, answering the
+/// `engine_forkchoiceUpdated` versions with their results serialized directly, with no
+/// JSON tree in between, byte for byte as the tree is written.
+#[cfg(test)]
+pub(crate) async fn dispatch_authrpc_request(
+    req: &RpcRequest,
+    context: RpcApiContext,
+) -> Result<RpcOutput, RpcErr> {
+    dispatch_authrpc_request_with_ingress(req, context, None).await
+}
+
+async fn dispatch_authrpc_request_with_ingress(
+    req: &RpcRequest,
+    context: RpcApiContext,
+    ingress_at: Option<std::time::Instant>,
+) -> Result<RpcOutput, RpcErr> {
+    let _fg_guard = (req.method.starts_with("engine_newPayload")
+        || req.method.starts_with("engine_forkchoiceUpdated"))
+    .then(|| context.blockchain.enter_foreground_activity());
+    match req.method.as_str() {
+        "engine_forkchoiceUpdatedV1" => ForkChoiceUpdatedV1::call_direct(req, context).await,
+        "engine_forkchoiceUpdatedV2" => ForkChoiceUpdatedV2::call_direct(req, context).await,
+        "engine_forkchoiceUpdatedV3" => ForkChoiceUpdatedV3::call_direct(req, context).await,
+        "engine_forkchoiceUpdatedV4" => ForkChoiceUpdatedV4::call_direct(req, context).await,
+        _ => map_authrpc_requests_with_ingress(req, context, ingress_at)
+            .await
+            .map(RpcOutput::Value),
+    }
+}
+
 /// Handle requests from consensus client
 pub async fn map_authrpc_requests(
     req: &RpcRequest,
     context: RpcApiContext,
 ) -> Result<Value, RpcErr> {
+    map_authrpc_requests_with_ingress(req, context, None).await
+}
+
+async fn map_authrpc_requests_with_ingress(
+    req: &RpcRequest,
+    context: RpcApiContext,
+    ingress_at: Option<std::time::Instant>,
+) -> Result<Value, RpcErr> {
     match req.namespace() {
-        Ok(RpcNamespace::Engine) => map_engine_requests(req, context).await,
+        Ok(RpcNamespace::Engine) => {
+            map_engine_requests_with_ingress(req, context, ingress_at).await
+        }
         Ok(RpcNamespace::Eth) => map_eth_requests(req, context).await,
         // A known namespace that this port does not serve is not the same as an
         // unparseable method name, which `namespace()` already rejects.
@@ -1982,6 +4274,37 @@ pub async fn map_debug_requests(req: &RpcRequest, context: RpcApiContext) -> Res
     }
 }
 
+async fn call_handler_with_ingress<H, F, Fut>(
+    req: &RpcRequest,
+    context: RpcApiContext,
+    ingress_at: Option<std::time::Instant>,
+    run: F,
+) -> Result<Value, RpcErr>
+where
+    H: RpcHandler,
+    F: FnOnce(H, RpcApiContext, Option<std::time::Instant>) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, RpcErr>>,
+{
+    let request = H::parse(&req.params)?;
+    let namespace = match req.namespace() {
+        Ok(RpcNamespace::Engine) => "engine",
+        _ => "rpc",
+    };
+    let method = req.method.as_str();
+    let result = record_async_duration(
+        namespace,
+        method,
+        Box::pin(run(request, context, ingress_at)),
+    )
+    .await;
+    let outcome = match &result {
+        Ok(_) => RpcOutcome::Success,
+        Err(err) => RpcOutcome::Error(get_error_kind(err)),
+    };
+    record_rpc_outcome(namespace, method, outcome);
+    result
+}
+
 /// Routes `engine_*` namespace requests to their handlers.
 ///
 /// These are Engine API methods used by consensus clients (e.g., Lighthouse, Prysm)
@@ -1998,6 +4321,17 @@ pub async fn map_engine_requests(
     req: &RpcRequest,
     context: RpcApiContext,
 ) -> Result<Value, RpcErr> {
+    map_engine_requests_with_ingress(req, context, None).await
+}
+
+async fn map_engine_requests_with_ingress(
+    req: &RpcRequest,
+    context: RpcApiContext,
+    ingress_at: Option<std::time::Instant>,
+) -> Result<Value, RpcErr> {
+    let _fg_guard = (req.method.starts_with("engine_newPayload")
+        || req.method.starts_with("engine_forkchoiceUpdated"))
+    .then(|| context.blockchain.enter_foreground_activity());
     match req.method.as_str() {
         "engine_exchangeCapabilities" => ExchangeCapabilitiesRequest::call(req, context).await,
         "engine_forkchoiceUpdatedV1" => Box::pin(ForkChoiceUpdatedV1::call(req, context)).await,
@@ -2011,17 +4345,74 @@ pub async fn map_engine_requests(
         // they live on the heap instead of inflating the stack frame that even a
         // lightweight `forkchoiceUpdated` poll must reserve — otherwise a single
         // poll overflows the 2 MB tokio worker stack in unoptimized debug builds.
+        //
+        // The V5 requests are registered as receiving their block before they are parsed,
+        // since parsing decodes the block access list.
         "engine_newPayloadWithWitnessV5" => {
-            Box::pin(NewPayloadWithWitnessV5Request::call(req, context)).await
+            let receiving =
+                crate::engine::payload::begin_receiving_claimed_block(&req.params, &context);
+            Box::pin(call_handler_with_ingress(
+                req,
+                context,
+                ingress_at,
+                move |r: NewPayloadWithWitnessV5Request, ctx, ing| async move {
+                    r.handle_with_ingress(ctx, ing, receiving).await
+                },
+            ))
+            .await
         }
         "engine_newPayloadWithWitnessV4" => {
-            Box::pin(NewPayloadWithWitnessV4Request::call(req, context)).await
+            Box::pin(call_handler_with_ingress(
+                req,
+                context,
+                ingress_at,
+                |r: NewPayloadWithWitnessV4Request, ctx, ing| async move {
+                    r.handle_with_ingress(ctx, ing).await
+                },
+            ))
+            .await
         }
-        "engine_newPayloadV5" => Box::pin(NewPayloadV5Request::call(req, context)).await,
-        "engine_newPayloadV4" => Box::pin(NewPayloadV4Request::call(req, context)).await,
-        "engine_newPayloadV3" => Box::pin(NewPayloadV3Request::call(req, context)).await,
-        "engine_newPayloadV2" => NewPayloadV2Request::call(req, context).await,
-        "engine_newPayloadV1" => NewPayloadV1Request::call(req, context).await,
+        "engine_newPayloadV5" => {
+            let receiving =
+                crate::engine::payload::begin_receiving_claimed_block(&req.params, &context);
+            Box::pin(call_handler_with_ingress(
+                req,
+                context,
+                ingress_at,
+                move |r: NewPayloadV5Request, ctx, ing| async move {
+                    r.handle_with_ingress(ctx, ing, receiving).await
+                },
+            ))
+            .await
+        }
+        "engine_newPayloadV4" => Box::pin(call_handler_with_ingress(
+            req,
+            context,
+            ingress_at,
+            |r: NewPayloadV4Request, ctx, ing| async move { r.handle_with_ingress(ctx, ing).await },
+        ))
+        .await,
+        "engine_newPayloadV3" => Box::pin(call_handler_with_ingress(
+            req,
+            context,
+            ingress_at,
+            |r: NewPayloadV3Request, ctx, ing| async move { r.handle_with_ingress(ctx, ing).await },
+        ))
+        .await,
+        "engine_newPayloadV2" => call_handler_with_ingress(
+            req,
+            context,
+            ingress_at,
+            |r: NewPayloadV2Request, ctx, ing| async move { r.handle_with_ingress(ctx, ing).await },
+        )
+        .await,
+        "engine_newPayloadV1" => call_handler_with_ingress(
+            req,
+            context,
+            ingress_at,
+            |r: NewPayloadV1Request, ctx, ing| async move { r.handle_with_ingress(ctx, ing).await },
+        )
+        .await,
         "engine_exchangeTransitionConfigurationV1" => {
             ExchangeTransitionConfigV1Req::call(req, context).await
         }
@@ -2150,6 +4541,7 @@ where
 mod tests {
     use super::*;
     use crate::test_utils::default_context_with_storage;
+    use ethrex_common::types::Block;
     use ethrex_common::{
         H160, H256,
         types::{BlockHeader, ChainConfig, Genesis},
@@ -2410,9 +4802,7 @@ mod tests {
         let storage = Store::new("temp.db", EngineType::InMemory).expect("in-memory store");
         let context = default_context_with_storage(storage).await;
         let body = proof_batch(&[MAX_PROOF_STORAGE_KEYS, 1]);
-        let Json(response) = handle_http_request(State(context.clone()), body)
-            .await
-            .unwrap();
+        let response = crate::test_utils::call_http(&context, body).await;
         assert_eq!(response["error"]["code"], -32005, "{response}");
     }
 
@@ -2897,13 +5287,26 @@ mod tests {
             .unwrap();
         subscription_manager.new_head(header.clone()).unwrap();
 
-        // Waits for the actor to handle the head.
-        subscription_manager
-            .unsubscribe(String::new())
-            .await
-            .unwrap();
-        let mut matched = Vec::new();
+        // Logs are served by a task of their own, which queues every subscriber's entry
+        // for a head in one go: wait for this subscriber's, then take the rest.
+        let id_text = id.as_str().unwrap().to_string();
+        let mut entries = Vec::new();
+        loop {
+            let entry = tokio::time::timeout(Duration::from_secs(10), out_rx.recv())
+                .await
+                .expect("timed out waiting for the logs notification")
+                .unwrap();
+            let has_id = entry.contains(&id_text);
+            entries.push(entry);
+            if has_id {
+                break;
+            }
+        }
         while let Ok(entry) = out_rx.try_recv() {
+            entries.push(entry);
+        }
+        let mut matched = Vec::new();
+        for entry in entries {
             for notification in entry.split('\n') {
                 let notification: Value = serde_json::from_str(notification).unwrap();
                 if notification["params"]["subscription"] == id {
@@ -3428,6 +5831,1682 @@ mod tests {
                 matches!(result, Err(RpcErr::InvalidParams(_))),
                 "{params} gave {result:?}"
             );
+        }
+    }
+
+    fn request(method: &str, params: &str, id: u64) -> RpcRequest {
+        serde_json::from_str(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{params}}}"#
+        ))
+        .unwrap()
+    }
+
+    /// Every method answered with a serialized result gives the same JSON as the `Value`
+    /// path, errors included, and does take the direct path.
+    #[tokio::test]
+    async fn direct_results_match_value_results() {
+        use ethrex_common::types::{Log, Receipt, TxType};
+        let storage = crate::test_utils::setup_store().await;
+        crate::test_utils::add_legacy_tx_blocks(&storage, 3, 2).await;
+        let head = storage.get_latest_block_header();
+        let body = storage
+            .get_block_body_by_hash(head.hash())
+            .await
+            .unwrap()
+            .unwrap();
+        // The fixture repeats the same transactions in every block, so each gets receipts.
+        for number in 1..=head.number {
+            let header = storage.get_block_header(number).unwrap().unwrap();
+            let receipts = body
+                .transactions
+                .iter()
+                .enumerate()
+                .map(|(index, _)| {
+                    let log = Log {
+                        address: H160::from_low_u64_be(index as u64 + 1),
+                        topics: vec![H256::from_low_u64_be(7)],
+                        data: vec![1, 2, 3].into(),
+                    };
+                    Receipt::new(TxType::Legacy, true, 21_000 * (index as u64 + 1), vec![log])
+                })
+                .collect();
+            storage.add_receipts(header.hash(), receipts).await.unwrap();
+        }
+        let tx_hash = body.transactions[0].hash(&ethrex_crypto::NativeCrypto);
+        let context = default_context_with_storage(storage).await;
+        let account = "0x0000000000000000000000000000000000000001";
+        let block_hash = format!("{:#x}", head.hash());
+        let requests = [
+            ("eth_chainId", "[]".to_string()),
+            ("eth_blockNumber", "[]".to_string()),
+            ("eth_syncing", "[]".to_string()),
+            ("eth_gasPrice", "[]".to_string()),
+            ("eth_maxPriorityFeePerGas", "[]".to_string()),
+            ("eth_getBalance", format!(r#"["{account}","latest"]"#)),
+            ("eth_getBalance", format!(r#"["{account}"]"#)),
+            (
+                "eth_getTransactionCount",
+                format!(r#"["{account}","latest"]"#),
+            ),
+            (
+                "eth_getTransactionCount",
+                format!(r#"["{account}","0x99"]"#),
+            ),
+            ("eth_getBlockByNumber", r#"["latest",false]"#.to_string()),
+            ("eth_getBlockByNumber", r#"["latest",true]"#.to_string()),
+            ("eth_getBlockByNumber", r#"["0x99",true]"#.to_string()),
+            ("eth_getBlockByHash", format!(r#"["{block_hash}",false]"#)),
+            ("eth_getBlockByHash", format!(r#"["{block_hash}",true]"#)),
+            ("eth_getBlockReceipts", r#"["latest"]"#.to_string()),
+            ("eth_getBlockReceipts", r#"["0x99"]"#.to_string()),
+            ("eth_getTransactionReceipt", format!(r#"["{tx_hash:#x}"]"#)),
+            ("eth_getBlockByNumber", r#"["latest"]"#.to_string()),
+        ];
+        for (method, params) in requests {
+            let request = request(method, &params, 1);
+            let direct = dispatch_public_request(&request, context.clone()).await;
+            let value = map_http_requests(&request, context.clone()).await;
+            match (direct, value) {
+                (Ok(RpcOutput::Raw(raw)), Ok(value)) => assert_eq!(
+                    serde_json::from_slice::<Value>(&raw).unwrap(),
+                    value,
+                    "{method} {params}"
+                ),
+                (Ok(RpcOutput::Value(_)), _) => {
+                    panic!("{method} must be answered with a serialized result")
+                }
+                (Err(direct), Err(value)) => {
+                    assert_eq!(format!("{direct:?}"), format!("{value:?}"), "{method}")
+                }
+                (direct, value) => panic!("{method} {params}: {direct:?} vs {value:?}"),
+            }
+        }
+        // The hydrated block and the receipts were really served, not both errors.
+        for (method, params) in [
+            ("eth_getBlockByNumber", r#"["latest",true]"#.to_string()),
+            ("eth_getBlockReceipts", r#"["latest"]"#.to_string()),
+            ("eth_getTransactionReceipt", format!(r#"["{tx_hash:#x}"]"#)),
+        ] {
+            let value = map_http_requests(&request(method, &params, 1), context.clone())
+                .await
+                .unwrap();
+            assert!(!value.is_null(), "{method}");
+        }
+    }
+
+    /// Every read, simulation, submission and trace answered with a serialized result
+    /// SHALL give the same JSON as its `Value` path, errors and `null`s included, and SHALL
+    /// take the direct path.
+    #[tokio::test]
+    async fn routed_reads_and_simulations_match_value_results() {
+        use ethrex_common::U256;
+        use ethrex_common::types::{LegacyTransaction, Log, Receipt, Transaction, TxType};
+        let storage = crate::test_utils::setup_store().await;
+        crate::test_utils::add_legacy_tx_blocks(&storage, 3, 2).await;
+        let head = storage.get_latest_block_header();
+        let body = storage
+            .get_block_body_by_hash(head.hash())
+            .await
+            .unwrap()
+            .unwrap();
+        for number in 1..=head.number {
+            let header = storage.get_block_header(number).unwrap().unwrap();
+            let receipts = body
+                .transactions
+                .iter()
+                .enumerate()
+                .map(|(index, _)| {
+                    let log = Log {
+                        address: H160::from_low_u64_be(index as u64 + 1),
+                        topics: vec![H256::from_low_u64_be(7)],
+                        data: vec![1, 2, 3].into(),
+                    };
+                    Receipt::new(TxType::Legacy, true, 21_000 * (index as u64 + 1), vec![log])
+                })
+                .collect();
+            storage.add_receipts(header.hash(), receipts).await.unwrap();
+        }
+        let tx_hash = format!(
+            "{:#x}",
+            body.transactions[1].hash(&ethrex_crypto::NativeCrypto)
+        );
+        // Signed by no one who can pay for it: the pool rejects it, every time alike.
+        let unpayable = Transaction::LegacyTransaction(LegacyTransaction {
+            nonce: 3,
+            gas: 21_000,
+            to: ethrex_common::types::TxKind::Call(H160::repeat_byte(5)),
+            v: U256::from(27),
+            r: U256::from(1),
+            s: U256::from(1),
+            ..Default::default()
+        });
+        let unpayable = format!("0x{}", hex::encode(unpayable.encode_canonical_to_vec()));
+        let context = default_context_with_storage(storage).await;
+        let account = "0x0000000000000000000000000000000000000001";
+        let other = "0x0000000000000000000000000000000000000002";
+        let block_hash = format!("{:#x}", head.hash());
+        let unknown = format!("{:#x}", H256::repeat_byte(0x42));
+        // Funded in the genesis state.
+        let funded = "0x3f1eae7d46d88f08fc2f8ed27fcb2ab183eb2d0e";
+        let call = format!(r#"{{"from":"{funded}","to":"{other}","value":"0x1"}}"#);
+        let requests = [
+            ("eth_getCode", format!(r#"["{account}","0x0"]"#)),
+            ("eth_getCode", format!(r#"["{account}","latest"]"#)),
+            ("eth_getStorageAt", format!(r#"["{account}","0x0","0x0"]"#)),
+            ("eth_getStorageAt", format!(r#"["{account}","0x1","0x99"]"#)),
+            (
+                "eth_getStorageValues",
+                format!(r#"[{{"{account}":["0x0","0x1"],"{other}":["0x2"]}},"0x0"]"#),
+            ),
+            (
+                "eth_getProof",
+                format!(r#"["{account}",["0x0","0x01"],"0x0"]"#),
+            ),
+            ("eth_getProof", format!(r#"["{other}",[],"0x0"]"#)),
+            ("eth_getProof", format!(r#"["{account}",[],"0x99"]"#)),
+            ("eth_getTransactionByHash", format!(r#"["{tx_hash}"]"#)),
+            ("eth_getTransactionByHash", format!(r#"["{unknown}"]"#)),
+            (
+                "eth_getTransactionByBlockNumberAndIndex",
+                r#"["latest","0x0"]"#.to_string(),
+            ),
+            (
+                "eth_getTransactionByBlockNumberAndIndex",
+                r#"["0x2","0x1"]"#.to_string(),
+            ),
+            (
+                "eth_getTransactionByBlockNumberAndIndex",
+                r#"["latest","0x2"]"#.to_string(),
+            ),
+            (
+                "eth_getTransactionByBlockNumberAndIndex",
+                r#"["0x99","0x0"]"#.to_string(),
+            ),
+            (
+                "eth_getTransactionByBlockHashAndIndex",
+                format!(r#"["{block_hash}","0x1"]"#),
+            ),
+            (
+                "eth_getTransactionByBlockHashAndIndex",
+                format!(r#"["{block_hash}","0x9"]"#),
+            ),
+            (
+                "eth_getTransactionByBlockHashAndIndex",
+                format!(r#"["{unknown}","0x0"]"#),
+            ),
+            ("eth_getRawTransactionByHash", format!(r#"["{tx_hash}"]"#)),
+            ("eth_getRawTransactionByHash", format!(r#"["{unknown}"]"#)),
+            (
+                "eth_getRawTransactionByBlockNumberAndIndex",
+                r#"["latest","0x1"]"#.to_string(),
+            ),
+            (
+                "eth_getRawTransactionByBlockNumberAndIndex",
+                r#"["latest","0x5"]"#.to_string(),
+            ),
+            (
+                "eth_getRawTransactionByBlockHashAndIndex",
+                format!(r#"["{block_hash}","0x0"]"#),
+            ),
+            ("eth_getHeaderByNumber", r#"["latest"]"#.to_string()),
+            ("eth_getHeaderByNumber", r#"["pending"]"#.to_string()),
+            ("eth_getHeaderByNumber", r#"["0x0"]"#.to_string()),
+            ("eth_getHeaderByNumber", r#"["0x99"]"#.to_string()),
+            ("eth_getHeaderByHash", format!(r#"["{block_hash}"]"#)),
+            ("eth_getHeaderByHash", format!(r#"["{unknown}"]"#)),
+            ("eth_blobBaseFee", "[]".to_string()),
+            (
+                "eth_getBlockTransactionCountByNumber",
+                r#"["latest"]"#.to_string(),
+            ),
+            (
+                "eth_getBlockTransactionCountByNumber",
+                r#"["0x99"]"#.to_string(),
+            ),
+            (
+                "eth_getBlockTransactionCountByHash",
+                format!(r#"["{block_hash}"]"#),
+            ),
+            (
+                "eth_getBlockTransactionCountByHash",
+                format!(r#"["{unknown}"]"#),
+            ),
+            (
+                "eth_getUncleCountByBlockNumber",
+                r#"["latest"]"#.to_string(),
+            ),
+            (
+                "eth_getUncleCountByBlockHash",
+                format!(r#"["{block_hash}"]"#),
+            ),
+            ("eth_getUncleCountByBlockHash", format!(r#"["{unknown}"]"#)),
+            ("eth_estimateGas", format!(r#"[{call},"0x0"]"#)),
+            (
+                "eth_estimateGas",
+                format!(r#"[{call},"0x0",{{"{other}":{{"balance":"0x5"}}}}]"#),
+            ),
+            ("eth_createAccessList", format!(r#"[{call},"0x0"]"#)),
+            (
+                "eth_createAccessList",
+                format!(r#"[{call},"0x0",{{"{other}":{{"code":"0x6001600055"}}}}]"#),
+            ),
+            ("eth_feeHistory", r#"["0x0","latest",[]]"#.to_string()),
+            ("eth_feeHistory", r#"["0x1","0x2",[]]"#.to_string()),
+            ("eth_feeHistory", r#"["0x3","latest",[]]"#.to_string()),
+            (
+                "eth_feeHistory",
+                r#"["0x400","latest",[25.0,50.0,75.0]]"#.to_string(),
+            ),
+            (
+                "eth_getLogs",
+                r#"[{"fromBlock":"0x1","toBlock":"latest"}]"#.to_string(),
+            ),
+            (
+                "eth_getLogs",
+                format!(r#"[{{"blockHash":"{block_hash}","address":"{other}"}}]"#),
+            ),
+            (
+                "eth_getLogs",
+                r#"[{"fromBlock":"0x2","toBlock":"0x1"}]"#.to_string(),
+            ),
+            ("eth_sendRawTransaction", format!(r#"["{unpayable}"]"#)),
+            ("debug_traceTransaction", format!(r#"["{tx_hash}"]"#)),
+            ("debug_traceCall", format!(r#"[{call},"0x0"]"#)),
+            (
+                "debug_traceCall",
+                format!(r#"[{call},"0x0",{{"tracer":"prestateTracer"}}]"#),
+            ),
+        ];
+        let mut answered = 0;
+        for (method, params) in requests {
+            let request = request(method, &params, 1);
+            let direct = dispatch_public_request(&request, context.clone()).await;
+            let value = map_http_requests(&request, context.clone()).await;
+            match (direct, value) {
+                (Ok(RpcOutput::Raw(raw)), Ok(value)) => {
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&raw).unwrap(),
+                        value,
+                        "{method} {params}"
+                    );
+                    answered += usize::from(!value.is_null());
+                }
+                (Ok(RpcOutput::Value(_)), _) => {
+                    panic!("{method} must be answered with a serialized result")
+                }
+                (Err(direct), Err(value)) => {
+                    assert_eq!(format!("{direct:?}"), format!("{value:?}"), "{method}")
+                }
+                (direct, value) => panic!("{method} {params}: {direct:?} vs {value:?}"),
+            }
+        }
+        // Every request but the errors and `null`s they are there for is answered with a
+        // real result.
+        assert_eq!(answered, 32);
+    }
+
+    /// A large result SHALL reach HTTP/1.1 and cleartext HTTP/2 clients of the public
+    /// endpoint as the single-buffer writer writes it, with its exact length declared and
+    /// never chunked.
+    #[tokio::test]
+    async fn large_results_reach_http_clients_whole() {
+        let storage = crate::test_utils::setup_store().await;
+        crate::test_utils::add_legacy_tx_blocks(&storage, 1, 60).await;
+        let context = default_context_with_storage(storage).await.into_detached();
+        let body =
+            r#"{"jsonrpc":"2.0","id":3,"method":"eth_getBlockByNumber","params":["latest",true]}"#;
+        let expected =
+            serve_public_request(&serde_json::from_str(body).unwrap(), context.clone()).await;
+        assert!(matches!(expected, ResponseBytes::Spliced { .. }));
+        let expected = expected.into_vec();
+        let router = Router::new()
+            .route("/", post(handle_http_request))
+            .layer(CorsLayer::permissive())
+            .with_state(context);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let server = tokio::spawn(server::serve(
+            listener,
+            router,
+            HttpServerConfig::default(),
+            stop.clone().cancelled_owned(),
+        ));
+        for client in [
+            reqwest::Client::new(),
+            reqwest::Client::builder()
+                .http2_prior_knowledge()
+                .build()
+                .unwrap(),
+        ] {
+            let response = client
+                .post(format!("http://{addr}"))
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            let version = response.version();
+            let headers = response.headers().clone();
+            assert_eq!(
+                headers["content-length"],
+                expected.len().to_string().as_str(),
+                "{version:?}"
+            );
+            assert_eq!(headers["content-type"], "application/json", "{version:?}");
+            assert!(headers.get("transfer-encoding").is_none(), "{version:?}");
+            assert_eq!(
+                response.bytes().await.unwrap().as_ref(),
+                expected.as_slice(),
+                "{version:?}"
+            );
+        }
+        stop.cancel();
+        server.await.unwrap().unwrap();
+    }
+
+    /// A batch holding large results SHALL reach HTTP/1.1 and cleartext HTTP/2 clients as
+    /// the JSON array of the responses its requests get one by one, byte for byte, with its
+    /// exact length declared and never chunked, its large results kept as they are.
+    #[tokio::test]
+    async fn large_result_batches_reach_http_clients_whole() {
+        let storage = crate::test_utils::setup_store().await;
+        crate::test_utils::add_legacy_tx_blocks(&storage, 2, 60).await;
+        let context = default_context_with_storage(storage).await.into_detached();
+        let requests = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["latest",true]}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"eth_getBlockByNumber","params":["0x1",true]}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"eth_getBlockByNumber","params":["0x2",true]}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"eth_nope","params":[]}"#,
+        ];
+        let body = format!("[{}]", requests.join(","));
+        let mut expected = b"[".to_vec();
+        for (index, request) in requests.iter().enumerate() {
+            if index > 0 {
+                expected.push(b',');
+            }
+            let response =
+                serve_public_request(&serde_json::from_str(request).unwrap(), context.clone())
+                    .await;
+            expected.extend_from_slice(&response.into_vec());
+        }
+        expected.push(b']');
+        let served = serve_public_body(&context, serde_json::from_str(&body)).await;
+        let ResponseBytes::Chunks(chunks) = &served else {
+            panic!("a batch with large results is written in chunks");
+        };
+        assert_eq!(chunks.len(), 7);
+        assert_eq!(served.len(), expected.len());
+        assert_eq!(served.into_vec(), expected);
+
+        let router = Router::new()
+            .route("/", post(handle_http_request))
+            .layer(CorsLayer::permissive())
+            .with_state(context);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let server = tokio::spawn(server::serve(
+            listener,
+            router,
+            HttpServerConfig::default(),
+            stop.clone().cancelled_owned(),
+        ));
+        for client in [
+            reqwest::Client::new(),
+            reqwest::Client::builder()
+                .http2_prior_knowledge()
+                .build()
+                .unwrap(),
+        ] {
+            let response = client
+                .post(format!("http://{addr}"))
+                .header("content-type", "application/json")
+                .body(body.clone())
+                .send()
+                .await
+                .unwrap();
+            let version = response.version();
+            let headers = response.headers().clone();
+            assert_eq!(
+                headers["content-length"],
+                expected.len().to_string().as_str(),
+                "{version:?}"
+            );
+            assert_eq!(headers["content-type"], "application/json", "{version:?}");
+            assert!(headers.get("transfer-encoding").is_none(), "{version:?}");
+            assert_eq!(
+                response.bytes().await.unwrap().as_ref(),
+                expected.as_slice(),
+                "{version:?}"
+            );
+        }
+        stop.cancel();
+        server.await.unwrap().unwrap();
+    }
+
+    /// A batch's responses keep the order of its requests whatever order they complete
+    /// in, and its requests run concurrently.
+    #[tokio::test]
+    async fn concurrent_batch_keeps_request_order() {
+        let requests: Vec<RpcRequest> = (0..40).map(|id| request("eth_test", "[]", id)).collect();
+        let started = std::time::Instant::now();
+        let response = serve_batch(requests, |request| async move {
+            let RpcRequestId::Number(id) = request.id else {
+                unreachable!("numeric ids")
+            };
+            // Later requests finish first.
+            tokio::time::sleep(Duration::from_millis((40 - id) * 5)).await;
+            response_bytes(
+                &request.id,
+                Ok::<_, RpcErr>(RpcOutput::Value(Value::from(id))),
+            )
+        })
+        .await;
+        let responses: Vec<Value> = serde_json::from_slice(&response.into_vec()).unwrap();
+        for (expected, response) in responses.iter().enumerate() {
+            assert_eq!(response["id"], expected, "{response}");
+            assert_eq!(response["result"], expected, "{response}");
+        }
+        // One at a time would take over four seconds.
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A batch holding a request whose effect depends on its order runs one request at a
+    /// time; otherwise requests overlap, and at most two of them run the EVM at once.
+    #[tokio::test]
+    async fn batch_concurrency_follows_its_methods() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        async fn max_overlap(methods: &[&str], counted: &str) -> usize {
+            let (running, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let requests = methods
+                .iter()
+                .enumerate()
+                .map(|(id, method)| request(method, "[]", id as u64))
+                .collect();
+            serve_batch(requests, |request| {
+                let (running, peak) = (&running, &peak);
+                async move {
+                    let counts = request.method == counted;
+                    if counts {
+                        let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    if counts {
+                        running.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    response_bytes(&request.id, Ok::<_, RpcErr>(RpcOutput::Value(Value::Null)))
+                }
+            })
+            .await;
+            peak.load(Ordering::SeqCst)
+        }
+        let reads = ["eth_getBalance"; 20];
+        assert!(max_overlap(&reads, "eth_getBalance").await > 2);
+        let polls = ["eth_blockNumber"; 10];
+        assert_eq!(max_overlap(&polls, "eth_blockNumber").await, 1);
+        let mut mixed = polls.to_vec();
+        mixed.push("eth_getBalance");
+        assert!(max_overlap(&mixed, "eth_blockNumber").await > 1);
+        let mut with_send = reads.to_vec();
+        with_send.push("eth_sendRawTransaction");
+        assert_eq!(max_overlap(&with_send, "eth_getBalance").await, 1);
+        let calls = ["eth_call"; 10];
+        assert_eq!(
+            max_overlap(&calls, "eth_call").await,
+            MAX_BATCH_EVM_CONCURRENCY
+        );
+        for witness_method in [
+            "debug_executionWitness",
+            "debug_executionWitnessByBlockHash",
+        ] {
+            let witnesses = [witness_method; 10];
+            assert_eq!(
+                max_overlap(&witnesses, witness_method).await,
+                MAX_BATCH_EVM_CONCURRENCY
+            );
+        }
+    }
+
+    /// Requests sent as one HTTP body get their responses in one array, in order.
+    #[tokio::test]
+    async fn http_batch_responses_are_in_request_order() {
+        let context = default_context_with_storage(crate::test_utils::setup_store().await).await;
+        let body = r#"[
+            {"jsonrpc":"2.0","id":3,"method":"eth_chainId","params":[]},
+            {"jsonrpc":"2.0","id":"b","method":"eth_nope","params":[]},
+            {"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}
+        ]"#;
+        let response = crate::test_utils::call_http(&context, body.to_string()).await;
+        let ids: Vec<Value> = response
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|response| response["id"].clone())
+            .collect();
+        assert_eq!(ids, vec![Value::from(3), Value::from("b"), Value::from(1)]);
+        assert_eq!(response[1]["error"]["code"], -32601);
+        assert_eq!(response[2]["result"], "0x0");
+    }
+
+    /// The node's servers end to end: the public port over HTTP/1.1, cleartext HTTP/2 and
+    /// WebSocket, the engine port over both HTTP versions, and the IPC socket with its
+    /// subscriptions; and shutdown removes the socket file.
+    #[tokio::test]
+    async fn servers_answer_over_every_transport() {
+        use futures::{SinkExt, StreamExt};
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let storage = crate::test_utils::setup_store().await;
+        let blockchain = Arc::new(Blockchain::for_test_harness(storage.clone()));
+        let socket_dir = tempfile::tempdir().unwrap();
+        let socket_path = socket_dir.path().join("ethrex.ipc");
+        let localhost: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let subscription_manager = SubscriptionManager::spawn(storage.clone());
+        let cancel = CancellationToken::new();
+        let bound = bind_api(
+            cancel.clone(),
+            localhost,
+            Some(WebSocketConfig {
+                addr: localhost,
+                subscription_manager: subscription_manager.clone(),
+            }),
+            localhost,
+            storage.clone(),
+            blockchain,
+            Bytes::new(),
+            crate::test_utils::example_shared_local_node(),
+            crate::test_utils::dummy_sync_manager().await,
+            crate::test_utils::dummy_peer_handler(storage.clone()).await,
+            ClientVersion::new(
+                "ethrex".to_string(),
+                "0.1.0".to_string(),
+                "test".to_string(),
+                "abcd1234".to_string(),
+                "x86_64-unknown-linux".to_string(),
+                "1.70.0".to_string(),
+            ),
+            None,
+            30_000_000,
+            DEFAULT_RPC_GAS_CAP,
+            String::new(),
+            crate::test_utils::all_namespaces_for_tests(),
+            LogQueryLimits::default(),
+            DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE,
+            Some(IpcListener::bind(&socket_path).unwrap()),
+        )
+        .await
+        .unwrap();
+        let http_addr = bound.http.0.local_addr().unwrap();
+        let auth_addr = bound.authrpc.0.local_addr().unwrap();
+        let auth_context = bound.ipc.as_ref().unwrap().1.clone();
+        let server = tokio::spawn(bound.serve());
+
+        assert_eq!(
+            std::fs::metadata(&socket_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let expected_chain_id = format!("{:#x}", storage.get_chain_config().chain_id);
+
+        let chain_id = r#"{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}"#;
+        let batch = format!(
+            r#"[{chain_id},{{"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}}]"#
+        );
+        for client in [
+            reqwest::Client::new(),
+            reqwest::Client::builder()
+                .http2_prior_knowledge()
+                .build()
+                .unwrap(),
+        ] {
+            let response = client
+                .post(format!("http://{http_addr}"))
+                .header("content-type", "application/json")
+                .body(chain_id)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.headers()["content-type"],
+                "application/json",
+                "{:?}",
+                response.version()
+            );
+            let response: Value = response.json().await.unwrap();
+            assert_eq!(response["result"], expected_chain_id, "{response}");
+            let response: Value = client
+                .post(format!("http://{http_addr}"))
+                .header("content-type", "application/json")
+                .body(batch.clone())
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(response[1]["result"], "0x0", "{response}");
+
+            let auth = crate::test_utils::jwt_auth_header_for(&auth_context).unwrap();
+            let response: Value = client
+                .post(format!("http://{auth_addr}"))
+                .bearer_auth(auth.0.token())
+                .header("content-type", "application/json")
+                .body(r#"{"jsonrpc":"2.0","id":7,"method":"engine_exchangeCapabilities","params":[[]]}"#)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(response["result"].is_array(), "{response}");
+        }
+        let response = reqwest::Client::builder()
+            .http2_prior_knowledge()
+            .build()
+            .unwrap()
+            .post(format!("http://{http_addr}"))
+            .body(chain_id)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.version(), reqwest::Version::HTTP_2);
+
+        // IPC: two requests back to back without a separator, then a batch, then a
+        // subscription.
+        let stream = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        let mut next_line = async || -> Value {
+            let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+                .await
+                .expect("timed out waiting for an IPC response")
+                .unwrap()
+                .unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+        writer
+            .write_all(format!("{chain_id}{chain_id}\n{batch}\n").as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(next_line().await["result"], expected_chain_id);
+        assert_eq!(next_line().await["result"], expected_chain_id);
+        assert_eq!(next_line().await[1]["result"], "0x0");
+        writer
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":9,"method":"eth_subscribe","params":["newHeads"]}"#,
+            )
+            .await
+            .unwrap();
+        let ipc_subscription = next_line().await["result"].clone();
+        assert!(ipc_subscription.is_string(), "{ipc_subscription}");
+
+        // WebSocket on the HTTP port.
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{http_addr}"))
+            .await
+            .unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            r#"{"jsonrpc":"2.0","id":5,"method":"eth_subscribe","params":["newHeads"]}"#.into(),
+        ))
+        .await
+        .unwrap();
+        let mut next_ws = async || -> Value {
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(10), ws.next())
+                    .await
+                    .expect("timed out waiting for a WebSocket message")
+                    .unwrap()
+                    .unwrap();
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = message {
+                    return serde_json::from_str(&text).unwrap();
+                }
+            }
+        };
+        let ws_subscription = next_ws().await["result"].clone();
+        assert!(ws_subscription.is_string(), "{ws_subscription}");
+
+        let head = BlockHeader {
+            number: 1,
+            ..Default::default()
+        };
+        subscription_manager.new_head(head.clone()).unwrap();
+        for (notification, subscription) in [
+            (next_line().await, ipc_subscription),
+            (next_ws().await, ws_subscription),
+        ] {
+            assert_eq!(notification["method"], "eth_subscription");
+            assert_eq!(notification["params"]["subscription"], subscription);
+            assert_eq!(
+                notification["params"]["result"]["hash"],
+                format!("{:#x}", head.hash())
+            );
+        }
+
+        cancel.cancel();
+        drop(writer);
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("servers did not shut down")
+            .unwrap()
+            .unwrap();
+        assert!(
+            !socket_path.exists(),
+            "the IPC socket is removed on shutdown"
+        );
+    }
+
+    /// Notification entries fed to a WebSocket SHALL reach the client once flushed, one
+    /// text frame per notification, in order, whether an entry holds one notification or
+    /// several, one per line.
+    #[tokio::test]
+    async fn fed_notifications_reach_websocket_clients_one_frame_each() {
+        use futures::StreamExt;
+
+        let entries = [
+            r#"{"n":1}"#.to_string(),
+            "{\"n\":2}\n{\"n\":3}\n{\"n\":4}".to_string(),
+            r#"{"n":5}"#.to_string(),
+        ];
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move |upgrade: WebSocketUpgrade| async move {
+                upgrade.on_upgrade(move |mut socket| async move {
+                    let mut transport = WsTransport(&mut socket);
+                    for entry in entries {
+                        assert!(transport.feed_notifications(entry).await);
+                    }
+                    assert!(transport.flush().await);
+                    // Open until the client closes it.
+                    while socket.recv().await.is_some_and(|message| message.is_ok()) {}
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        for n in 1..=5 {
+            let message = tokio::time::timeout(Duration::from_secs(10), ws.next())
+                .await
+                .expect("timed out waiting for a notification")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                message,
+                tokio_tungstenite::tungstenite::Message::Text(format!(r#"{{"n":{n}}}"#).into())
+            );
+        }
+    }
+
+    /// Asserts that `method` with `params` is answered on the direct path with a serialized
+    /// result that parses to what the `Value` path answers, or with the same error, and
+    /// returns the serialized result or the error.
+    async fn direct_matching_value(
+        context: &RpcApiContext,
+        method: &str,
+        params: &str,
+    ) -> Result<bytes::Bytes, String> {
+        let request = request(method, params, 1);
+        let direct = dispatch_public_request(&request, context.clone()).await;
+        let value = map_http_requests(&request, context.clone()).await;
+        match (direct, value) {
+            (Ok(RpcOutput::Raw(raw)), Ok(value)) => {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&raw).unwrap(),
+                    value,
+                    "{method} {params}"
+                );
+                Ok(raw)
+            }
+            (Ok(RpcOutput::Value(_)), _) => {
+                panic!("{method} must be answered with a serialized result")
+            }
+            (Err(direct), Err(value)) => {
+                assert_eq!(
+                    format!("{direct:?}"),
+                    format!("{value:?}"),
+                    "{method} {params}"
+                );
+                Err(format!("{direct:?}"))
+            }
+            (direct, value) => panic!("{method} {params}: {direct:?} vs {value:?}"),
+        }
+    }
+
+    /// Block receipts and blocks read cold, the body read in the same hop as the receipts
+    /// and as the build, and the transaction getters, answered from the transaction cache
+    /// once built, SHALL answer what the `Value` path answers: for the genesis block, a block
+    /// stored without its body, a block missing a receipt, both again at and below the
+    /// earliest block with history, a block no longer canonical, an index past the last
+    /// transaction and a pending transaction. Only transactions found in canonical blocks
+    /// SHALL be kept.
+    #[tokio::test]
+    async fn cold_receipts_and_cached_transactions_match_value_results() {
+        use ethrex_common::types::{
+            Block, LegacyTransaction, Log, MempoolTransaction, Receipt, Transaction, TxType,
+        };
+        use ethrex_crypto::NativeCrypto;
+        let storage = crate::test_utils::setup_store().await;
+        crate::test_utils::add_legacy_tx_blocks(&storage, 3, 2).await;
+        let hash_at = |number: u64| storage.get_block_header(number).unwrap().unwrap().hash();
+        let three = hash_at(3);
+        let body = storage
+            .get_block_body_by_hash(three)
+            .await
+            .unwrap()
+            .unwrap();
+        let receipts = |count: usize| -> Vec<Receipt> {
+            (0..count)
+                .map(|index| {
+                    let log = Log {
+                        address: H160::from_low_u64_be(index as u64 + 1),
+                        topics: vec![H256::from_low_u64_be(7)],
+                        data: vec![1, 2, 3].into(),
+                    };
+                    Receipt::new(TxType::Legacy, true, 21_000 * (index as u64 + 1), vec![log])
+                })
+                .collect()
+        };
+        for number in 1..=3 {
+            storage
+                .add_receipts(hash_at(number), receipts(2))
+                .await
+                .unwrap();
+        }
+        let header = |number: u64, parent_hash: H256, tag: u8| BlockHeader {
+            number,
+            parent_hash,
+            timestamp: number * 12,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(1_000_000_000),
+            extra_data: vec![tag].into(),
+            ..Default::default()
+        };
+        // Block 4 is stored without its body, block 5 with one receipt of its two.
+        let four = header(4, three, 4);
+        let five = Block::new(header(5, four.hash(), 5), body.clone());
+        storage.add_block_headers(vec![four.clone()]).await.unwrap();
+        storage.add_block(five.clone()).await.unwrap();
+        storage
+            .add_receipts(five.hash(), receipts(1))
+            .await
+            .unwrap();
+        // A sibling of block 2 the chain left behind.
+        let sibling = Block::new(header(2, hash_at(1), 0xee), body.clone());
+        storage.add_block(sibling.clone()).await.unwrap();
+        storage
+            .forkchoice_update(vec![(4, four.hash())], 5, five.hash(), None, None)
+            .await
+            .unwrap();
+        let two = hash_at(2);
+        let tx_hash = body.transactions[1].hash(&NativeCrypto);
+        // A transaction only the mempool holds.
+        let Transaction::LegacyTransaction(signed) = &body.transactions[0] else {
+            panic!("the fixture holds legacy transactions");
+        };
+        let pending = Transaction::LegacyTransaction(LegacyTransaction {
+            nonce: 99,
+            gas_price: signed.gas_price,
+            gas: signed.gas,
+            to: signed.to.clone(),
+            value: signed.value,
+            v: signed.v,
+            r: signed.r,
+            s: signed.s,
+            ..Default::default()
+        });
+        let pending_hash = pending.hash(&NativeCrypto);
+        let pending_sender = pending.sender(&NativeCrypto).unwrap();
+        let context = default_context_with_storage(storage.clone()).await;
+        context
+            .blockchain
+            .mempool
+            .add_transaction(
+                pending_hash,
+                pending_sender,
+                MempoolTransaction::new(pending, pending_sender),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let hex = |hash: H256| format!("{hash:#x}");
+        let requests = |phase: &str| {
+            let mut requests = vec![
+                ("eth_getBlockReceipts", r#"["0x0"]"#.to_string()),
+                ("eth_getBlockReceipts", r#"["0x1"]"#.to_string()),
+                ("eth_getBlockReceipts", r#"["0x4"]"#.to_string()),
+                ("eth_getBlockReceipts", r#"["0x5"]"#.to_string()),
+                (
+                    "eth_getBlockReceipts",
+                    format!(r#"["{}"]"#, hex(four.hash())),
+                ),
+                (
+                    "eth_getBlockReceipts",
+                    format!(r#"["{}"]"#, hex(sibling.hash())),
+                ),
+                ("eth_getBlockReceipts", r#"["0x99"]"#.to_string()),
+                ("eth_getBlockByNumber", r#"["0x4",true]"#.to_string()),
+                ("eth_getBlockByNumber", r#"["0x4",false]"#.to_string()),
+                ("eth_getBlockByNumber", r#"["0x5",true]"#.to_string()),
+                (
+                    "eth_getBlockByHash",
+                    format!(r#"["{}",false]"#, hex(sibling.hash())),
+                ),
+                (
+                    "eth_getTransactionByHash",
+                    format!(r#"["{}"]"#, hex(tx_hash)),
+                ),
+                (
+                    "eth_getTransactionByHash",
+                    format!(r#"["{}"]"#, hex(pending_hash)),
+                ),
+                (
+                    "eth_getTransactionByHash",
+                    format!(r#"["{}"]"#, hex(H256::repeat_byte(0x42))),
+                ),
+                (
+                    "eth_getTransactionByBlockNumberAndIndex",
+                    r#"["0x2","0x1"]"#.to_string(),
+                ),
+                (
+                    "eth_getTransactionByBlockNumberAndIndex",
+                    r#"["0x4","0x0"]"#.to_string(),
+                ),
+                (
+                    "eth_getTransactionByBlockNumberAndIndex",
+                    r#"["0x2","0x5"]"#.to_string(),
+                ),
+                (
+                    "eth_getTransactionByBlockNumberAndIndex",
+                    r#"["0x99","0x0"]"#.to_string(),
+                ),
+                (
+                    "eth_getTransactionByBlockHashAndIndex",
+                    format!(r#"["{}","0x0"]"#, hex(two)),
+                ),
+                (
+                    "eth_getTransactionByBlockHashAndIndex",
+                    format!(r#"["{}","0x0"]"#, hex(sibling.hash())),
+                ),
+                (
+                    "eth_getTransactionByBlockHashAndIndex",
+                    format!(r#"["{}","0x0"]"#, hex(four.hash())),
+                ),
+                (
+                    "eth_getTransactionByBlockHashAndIndex",
+                    format!(r#"["{}","0x0"]"#, hex(H256::repeat_byte(0x42))),
+                ),
+            ];
+            if phase == "pruned" {
+                requests.retain(|(method, _)| !method.contains("ByHash"));
+            }
+            requests
+        };
+        // Twice: cold, then from the caches.
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let mut round = Vec::new();
+            for (method, params) in requests("kept") {
+                round.push(direct_matching_value(&context, method, &params).await);
+            }
+            answers.push(round);
+        }
+        assert_eq!(answers[0], answers[1]);
+        let errors: Vec<&String> = answers[0].iter().filter_map(|a| a.as_ref().err()).collect();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .all(|error| error.contains("Expected 2 receipts, got"))
+        );
+        // The genesis block has no receipts.
+        assert_eq!(answers[0][0].as_ref().unwrap().as_ref(), b"[]");
+
+        let cache = &context.result_cache;
+        assert!(cache.cached_receipts(&hash_at(1)).is_some());
+        assert!(cache.cached_transaction(&two, 1).is_some());
+        assert!(cache.cached_transaction(&two, 0).is_some());
+        assert!(cache.cached_transaction(&sibling.hash(), 0).is_none());
+        assert!(cache.cached_transaction(&four.hash(), 0).is_none());
+        let kept = cache.kept_transactions();
+        // The transactions found by hash, number and index, and canonical hash and index.
+        assert_eq!(kept, 3);
+
+        // Below and at the earliest block with history.
+        storage.update_earliest_block_number(5).await.unwrap();
+        let mut pruned = 0;
+        for (method, params) in requests("pruned") {
+            let answer = direct_matching_value(&context, method, &params).await;
+            pruned += usize::from(
+                answer
+                    .as_ref()
+                    .is_err_and(|error| error.contains("PrunedHistoryUnavailable")),
+            );
+        }
+        // Block 4's receipts by number and by hash, both its block forms and its transaction
+        // by number and by hash; block 5's receipts, missing at the earliest block; and the
+        // receipts of block 2's sibling, missing below it.
+        assert_eq!(pruned, 8);
+        assert_eq!(cache.kept_transactions(), kept);
+    }
+
+    fn http_get_ping(addr: SocketAddr, io_timeout: Duration) -> std::io::Result<String> {
+        use std::io::{Read, Write};
+
+        let mut stream = std::net::TcpStream::connect_timeout(&addr, io_timeout)?;
+        stream.set_read_timeout(Some(io_timeout))?;
+        stream.set_write_timeout(Some(io_timeout))?;
+        stream.write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp)?;
+        Ok(resp)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_authrpc_isolated_stays_responsive_when_main_runtime_is_blocked() {
+        use std::sync::Barrier;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = Router::new().route(
+            "/ping",
+            axum::routing::get(|| async {
+                let name = std::thread::current()
+                    .name()
+                    .unwrap_or_default()
+                    .to_string();
+                assert!(
+                    name.starts_with("authrpc-worker"),
+                    "Auth-RPC handler ran on unexpected thread: {name}"
+                );
+                "ok"
+            }),
+        );
+        let cancel = CancellationToken::new();
+        let server_task = tokio::spawn(serve_authrpc_isolated(
+            listener,
+            router,
+            cancel.clone(),
+            AuthRpcClassifierGate::new(),
+        ));
+
+        // Wait until the dedicated Auth-RPC runtime has actually handled an HTTP request,
+        // not merely bound the socket.
+        let mut ready = false;
+        for _ in 0..50 {
+            let probe = tokio::task::spawn_blocking(move || {
+                http_get_ping(addr, Duration::from_millis(100))
+            })
+            .await
+            .unwrap();
+            if let Ok(resp) = probe
+                && resp.starts_with("HTTP/1.1 200 OK")
+                && resp.ends_with("ok")
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ready, "isolated Auth-RPC server did not serve HTTP /ping");
+
+        // Saturate every worker on the main 2-thread Tokio runtime for 300 ms while an
+        // external probe sends an HTTP request to Auth-RPC.
+        let barrier = Arc::new(Barrier::new(3));
+        let mut blockers = Vec::new();
+        for _ in 0..2 {
+            let b = Arc::clone(&barrier);
+            blockers.push(tokio::spawn(async move {
+                b.wait();
+                std::thread::sleep(Duration::from_millis(300));
+            }));
+        }
+
+        let probe_barrier = Arc::clone(&barrier);
+        let probe = std::thread::spawn(move || {
+            probe_barrier.wait();
+            let start = std::time::Instant::now();
+            let resp = http_get_ping(addr, Duration::from_millis(150)).unwrap();
+            (start.elapsed(), resp)
+        });
+
+        let (elapsed, resp) = tokio::task::spawn_blocking(move || probe.join().unwrap())
+            .await
+            .unwrap();
+        for b in blockers {
+            b.await.unwrap();
+        }
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK") && resp.ends_with("ok"),
+            "unexpected Auth-RPC response: {resp:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "Auth-RPC stalled behind blocked main Tokio runtime: {elapsed:?}"
+        );
+
+        cancel.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("Auth-RPC server did not shut down cleanly")
+            .expect("server task panicked");
+        assert!(
+            res.is_ok(),
+            "serve_authrpc_isolated returned error: {res:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_authrpc_isolated_forces_shutdown_when_client_stalls() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler_entered = Arc::new(AtomicBool::new(false));
+        let entered_clone = Arc::clone(&handler_entered);
+        let router = Router::new()
+            .route("/ping", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/stall",
+                axum::routing::get(move || {
+                    let entered = Arc::clone(&entered_clone);
+                    async move {
+                        entered.store(true, Ordering::Release);
+                        std::future::pending::<&'static str>().await
+                    }
+                }),
+            );
+
+        let cancel = CancellationToken::new();
+        let server_task = tokio::spawn(serve_authrpc_isolated_with_timeouts(
+            listener,
+            router,
+            cancel.clone(),
+            AuthRpcClassifierGate::new(),
+            Duration::from_millis(150),
+            ClassifierDrainTimeouts::with_drain(Duration::from_millis(150)),
+            Duration::from_millis(500),
+        ));
+
+        // Confirm HTTP readiness before opening the stalled request.
+        for _ in 0..50 {
+            if let Ok(resp) =
+                tokio::task::spawn_blocking(move || http_get_ping(addr, Duration::from_millis(100)))
+                    .await
+                    .unwrap()
+                && resp.starts_with("HTTP/1.1 200 OK")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Open an in-flight HTTP request that never finishes.
+        let mut stalled_client =
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).unwrap();
+        stalled_client
+            .write_all(b"GET /stall HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        for _ in 0..50 {
+            if handler_entered.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            handler_entered.load(Ordering::Acquire),
+            "stalled handler never started"
+        );
+
+        cancel.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("Auth-RPC shutdown hung on stalled client")
+            .expect("server task panicked");
+        assert!(res.is_ok());
+        drop(stalled_client);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_authrpc_isolated_drains_classifier_tasks_before_exit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let classifier_gate = AuthRpcClassifierGate::new();
+        let classifier_finished = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+
+        let handler_gate = classifier_gate.clone();
+        let handler_finished = Arc::clone(&classifier_finished);
+        let router = Router::new().route(
+            "/ping",
+            axum::routing::get(move || {
+                let gate = handler_gate.clone();
+                let finished = Arc::clone(&handler_finished);
+                let rx_slot = Arc::clone(&release_rx);
+                async move {
+                    if let Some(rx) = rx_slot.lock().unwrap().take() {
+                        let (token, force_cancel) = gate
+                            .try_reserve()
+                            .expect("classifier gate open during request");
+                        tokio::spawn(async move {
+                            let _token = token;
+                            tokio::select! {
+                                biased;
+                                () = force_cancel.cancelled() => {}
+                                _ = rx => {
+                                    finished.store(true, Ordering::Release);
+                                }
+                            }
+                        });
+                    }
+                    "ok"
+                }
+            }),
+        );
+
+        let cancel = CancellationToken::new();
+        let post_shutdown_gate = classifier_gate.clone();
+        let server_task = tokio::spawn(serve_authrpc_isolated_with_timeouts(
+            listener,
+            router,
+            cancel.clone(),
+            classifier_gate,
+            Duration::from_secs(1),
+            ClassifierDrainTimeouts::with_drain(Duration::from_secs(2)),
+            Duration::from_secs(1),
+        ));
+
+        let mut served = false;
+        for _ in 0..50 {
+            if let Ok(resp) =
+                tokio::task::spawn_blocking(move || http_get_ping(addr, Duration::from_millis(100)))
+                    .await
+                    .unwrap()
+                && resp.starts_with("HTTP/1.1 200 OK")
+            {
+                served = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(served, "Auth-RPC server did not serve /ping");
+
+        // Signal shutdown after the HTTP request has completed, while the detached
+        // classifier task is still waiting on its simulated block executor.
+        cancel.cancel();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !server_task.is_finished(),
+            "Auth-RPC exited before draining tracked classifier task"
+        );
+        // Once Auth-RPC closes its gate for draining, late handlers must not be able to
+        // reserve new classifier slots.
+        assert!(
+            post_shutdown_gate.try_reserve().is_none(),
+            "classifier gate must reject new reservations during shutdown drain"
+        );
+
+        // Complete the simulated block execution and verify the classifier runs to
+        // completion before the dedicated Auth-RPC runtime shuts down.
+        let _ = release_tx.send(());
+        let res = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("Auth-RPC server did not finish after classifier completed")
+            .expect("server task panicked");
+        assert!(res.is_ok());
+        assert!(
+            classifier_finished.load(Ordering::Acquire),
+            "tracked classifier task did not complete before Auth-RPC shutdown"
+        );
+    }
+
+    /// Shared state of [`HeldWriteBackend`].
+    #[derive(Default)]
+    struct HeldWrite {
+        /// Key of the `HEADERS` row whose write batch is held at commit.
+        target_header_key: Mutex<Option<Vec<u8>>>,
+        /// Told when the held commit is reached; the commit then waits on the receiver.
+        hold: Mutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+        /// Told when the final flush starts.
+        flush_entered: Mutex<Option<oneshot::Sender<()>>>,
+        /// Ordering of the held write landing and the final flush.
+        events: Mutex<Vec<&'static str>>,
+    }
+
+    impl fmt::Debug for HeldWrite {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("HeldWrite")
+        }
+    }
+
+    /// In-memory backend whose write of one chosen block is held at commit until the
+    /// test releases it, and whose `flush` (the last step of `Store::shutdown`) is
+    /// recorded, so a test can order a real store write against the final flush.
+    #[derive(Debug)]
+    struct HeldWriteBackend {
+        inner: ethrex_storage::backend::in_memory::InMemoryBackend,
+        state: Arc<HeldWrite>,
+    }
+
+    struct HeldWriteBatch {
+        inner: Box<dyn ethrex_storage::api::StorageWriteBatch + 'static>,
+        state: Arc<HeldWrite>,
+        writes_target: bool,
+    }
+
+    impl ethrex_storage::api::StorageWriteBatch for HeldWriteBatch {
+        fn put_batch(
+            &mut self,
+            table: &'static str,
+            batch: Vec<(Vec<u8>, Vec<u8>)>,
+        ) -> Result<(), ethrex_storage::error::StoreError> {
+            if table == ethrex_storage::api::tables::HEADERS {
+                let target = self.state.target_header_key.lock().unwrap();
+                if let Some(target) = target.as_ref() {
+                    self.writes_target |= batch.iter().any(|(key, _)| key == target);
+                }
+            }
+            self.inner.put_batch(table, batch)
+        }
+
+        fn delete(
+            &mut self,
+            table: &'static str,
+            key: &[u8],
+        ) -> Result<(), ethrex_storage::error::StoreError> {
+            self.inner.delete(table, key)
+        }
+
+        fn delete_range(
+            &mut self,
+            table: &'static str,
+            start: &[u8],
+            end: &[u8],
+        ) -> Result<(), ethrex_storage::error::StoreError> {
+            self.inner.delete_range(table, start, end)
+        }
+
+        fn merge(
+            &mut self,
+            table: &'static str,
+            key: &[u8],
+            operand: &[u8],
+        ) -> Result<(), ethrex_storage::error::StoreError> {
+            self.inner.merge(table, key, operand)
+        }
+
+        fn commit(&mut self) -> Result<(), ethrex_storage::error::StoreError> {
+            if !self.writes_target {
+                return self.inner.commit();
+            }
+            let hold = self.state.hold.lock().unwrap().take();
+            if let Some((entered, release)) = hold {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+            self.inner.commit()?;
+            self.state.events.lock().unwrap().push("stash write landed");
+            Ok(())
+        }
+    }
+
+    impl ethrex_storage::api::StorageBackend for HeldWriteBackend {
+        fn clear_table(
+            &self,
+            table: &'static str,
+        ) -> Result<(), ethrex_storage::error::StoreError> {
+            self.inner.clear_table(table)
+        }
+
+        fn begin_read(
+            &self,
+        ) -> Result<Arc<dyn ethrex_storage::api::StorageReadView>, ethrex_storage::error::StoreError>
+        {
+            self.inner.begin_read()
+        }
+
+        fn begin_write(
+            &self,
+        ) -> Result<
+            Box<dyn ethrex_storage::api::StorageWriteBatch + 'static>,
+            ethrex_storage::error::StoreError,
+        > {
+            Ok(Box::new(HeldWriteBatch {
+                inner: self.inner.begin_write()?,
+                state: Arc::clone(&self.state),
+                writes_target: false,
+            }))
+        }
+
+        fn begin_locked(
+            &self,
+            table_name: &'static str,
+        ) -> Result<
+            Box<dyn ethrex_storage::api::StorageLockedView + 'static>,
+            ethrex_storage::error::StoreError,
+        > {
+            self.inner.begin_locked(table_name)
+        }
+
+        fn create_checkpoint(
+            &self,
+            path: &std::path::Path,
+        ) -> Result<(), ethrex_storage::error::StoreError> {
+            self.inner.create_checkpoint(path)
+        }
+
+        fn flush(&self) -> Result<(), ethrex_storage::error::StoreError> {
+            self.state.events.lock().unwrap().push("final flush");
+            if let Some(entered) = self.state.flush_entered.lock().unwrap().take() {
+                let _ = entered.send(());
+            }
+            self.inner.flush()
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum AuthRpcRuntimeKind {
+        Dedicated,
+        Fallback,
+    }
+
+    /// Sends one request and reads until the server answers or closes the connection.
+    fn http_post_and_drain(addr: SocketAddr, path: &str) {
+        use std::io::{Read, Write};
+
+        let Ok(mut stream) = std::net::TcpStream::connect(addr) else {
+            return;
+        };
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        );
+        if stream.write_all(request.as_bytes()).is_err() {
+            return;
+        }
+        let mut resp = Vec::new();
+        let _ = stream.read_to_end(&mut resp);
+    }
+
+    /// An ACCEPTED payload stash ignores cancellation, so on shutdown its write can still
+    /// be in flight after the classifier drain has hit its deadline and its cancel grace.
+    /// Auth-RPC must not report itself done (which lets the node run its final
+    /// `store.shutdown()` flush) until that admitted write has landed.
+    ///
+    /// The write is held inside the store's backend commit, past every Auth-RPC
+    /// deadline, then exactly one of two things happens first: the final flush starts
+    /// (the bug) or the drain announces it is waiting for admitted writes (the fix).
+    async fn admitted_stash_write_lands_before_final_flush(kind: AuthRpcRuntimeKind) {
+        use ethrex_rlp::encode::RLPEncode;
+
+        let state = Arc::new(HeldWrite::default());
+        let backend = Arc::new(HeldWriteBackend {
+            inner: ethrex_storage::backend::in_memory::InMemoryBackend::open().unwrap(),
+            state: Arc::clone(&state),
+        });
+        let store = Store::from_backend_for_test(backend, "memory").unwrap();
+
+        let block = Block::default();
+        let block_hash = block.hash();
+        let (write_entered_tx, write_entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (flush_entered_tx, flush_entered_rx) = oneshot::channel();
+        *state.target_header_key.lock().unwrap() = Some(block_hash.encode_to_vec());
+        *state.hold.lock().unwrap() = Some((write_entered_tx, release_rx));
+        *state.flush_entered.lock().unwrap() = Some(flush_entered_tx);
+
+        let gate = AuthRpcClassifierGate::new();
+        let (admitted_wait_tx, admitted_wait_rx) = oneshot::channel();
+        *gate.admitted_write_wait_hook.lock().unwrap() = Some(admitted_wait_tx);
+
+        let handler_gate = gate.clone();
+        let handler_store = store.clone();
+        let router = Router::new().route(
+            "/stash",
+            post(move || {
+                let gate = handler_gate.clone();
+                let store = handler_store.clone();
+                let block = block.clone();
+                async move {
+                    match crate::engine::payload::stash_accepted_block(&gate, &store, block, None)
+                        .await
+                    {
+                        Ok(()) => StatusCode::OK,
+                        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                    }
+                }
+            }),
+        );
+
+        // Every Auth-RPC deadline is tiny except the wait for admitted writes, which the
+        // test ends by releasing the write.
+        let timeouts = ClassifierDrainTimeouts {
+            drain: Duration::from_millis(1),
+            cancel_grace: Duration::from_millis(1),
+            admitted_writes: Duration::from_secs(3600),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let server = match kind {
+            AuthRpcRuntimeKind::Dedicated => tokio::spawn(serve_authrpc_isolated_with_timeouts(
+                listener,
+                router,
+                cancel.clone(),
+                gate,
+                Duration::from_millis(1),
+                timeouts,
+                Duration::from_millis(1),
+            )),
+            AuthRpcRuntimeKind::Fallback => tokio::spawn(serve_authrpc_fallback(
+                listener.into_std().unwrap(),
+                router,
+                cancel.clone(),
+                gate,
+                Duration::from_millis(1),
+                timeouts,
+            )),
+        };
+        // What `server_shutdown` does: wait for Auth-RPC, then the final store flush.
+        let flush_store = store.clone();
+        let node_shutdown = tokio::spawn(async move {
+            let served = server.await.expect("Auth-RPC server task panicked");
+            flush_store.shutdown().await.expect("final store flush");
+            served
+        });
+
+        let client = tokio::task::spawn_blocking(move || http_post_and_drain(addr, "/stash"));
+        write_entered_rx
+            .await
+            .expect("payload stash never reached the store commit");
+
+        cancel.cancel();
+        let mut flush_entered_rx = flush_entered_rx;
+        let flush_won = tokio::select! {
+            entered = &mut flush_entered_rx => {
+                entered.expect("flush hook dropped");
+                true
+            }
+            waiting = admitted_wait_rx => match waiting {
+                Ok(()) => false,
+                // The drain returned without waiting and dropped the gate with its hook;
+                // the final flush follows.
+                Err(_) => {
+                    flush_entered_rx.await.expect("flush hook dropped");
+                    true
+                }
+            },
+        };
+
+        release_tx.send(()).unwrap();
+        let served = node_shutdown.await.expect("node shutdown task panicked");
+        client.await.unwrap();
+
+        assert!(
+            !flush_won,
+            "{kind:?} Auth-RPC: the final store flush ran while an admitted payload stash write was still outstanding"
+        );
+        assert!(served.is_ok(), "Auth-RPC returned error: {served:?}");
+        assert_eq!(
+            *state.events.lock().unwrap(),
+            ["stash write landed", "final flush"],
+            "{kind:?} Auth-RPC: stash write and final flush out of order"
+        );
+        assert!(
+            store
+                .get_block_header_by_hash(block_hash)
+                .unwrap()
+                .is_some(),
+            "stashed block missing after shutdown"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admitted_stash_write_lands_before_final_flush_on_dedicated_runtime() {
+        admitted_stash_write_lands_before_final_flush(AuthRpcRuntimeKind::Dedicated).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admitted_stash_write_lands_before_final_flush_on_fallback_runtime() {
+        admitted_stash_write_lands_before_final_flush(AuthRpcRuntimeKind::Fallback).await;
+    }
+
+    #[test]
+    fn is_new_payload_method_matches_all_versions_only() {
+        for m in [
+            "engine_newPayloadV1",
+            "engine_newPayloadV2",
+            "engine_newPayloadV3",
+            "engine_newPayloadV4",
+            "engine_newPayloadV5",
+            "engine_newPayloadWithWitnessV4",
+            "engine_newPayloadWithWitnessV5",
+        ] {
+            assert!(is_new_payload_method(m), "expected {m} to match");
+        }
+        for m in [
+            "engine_forkchoiceUpdatedV3",
+            "engine_getBlobsV2",
+            "engine_exchangeCapabilities",
+            "eth_blockNumber",
+        ] {
+            assert!(!is_new_payload_method(m), "did not expect {m} to match");
         }
     }
 }

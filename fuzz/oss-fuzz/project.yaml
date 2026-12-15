@@ -1,0 +1,12 @@
+# Draft of projects/ethrex/project.yaml for google/oss-fuzz. Not submitted: see README.md.
+homepage: "https://github.com/lambdaclass/ethrex"
+main_repo: "https://github.com/lambdaclass/ethrex"
+language: rust
+# OSS-Fuzz sends crash reports and grants access to the ClusterFuzz dashboard to these
+# addresses. The maintainers fill them in when they submit.
+primary_contact: ""
+auto_ccs: []
+fuzzing_engines:
+  - libfuzzer
+sanitizers:
+  - address

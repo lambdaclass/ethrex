@@ -1,5 +1,6 @@
 //! The executors behind one trait: the guest's EVM (`Ours`), the three oracles that run
-//! beside it on every case, and the spec, which only adjudicates.
+//! beside it on every case (the node's LEVM, revm and geth), and the spec, which only
+//! adjudicates.
 
 use crate::case::Case;
 use crate::outcome::Outcome;

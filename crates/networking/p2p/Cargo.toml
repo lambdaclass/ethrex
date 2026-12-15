@@ -36,10 +36,13 @@ spawned-rt.workspace = true
 spawned-concurrency.workspace = true
 sha2.workspace = true
 futures.workspace = true
+arc-swap.workspace = true
 indexmap.workspace = true
 rustc-hash.workspace = true
 rocksdb = { workspace = true, optional = true }
 prometheus = "0.14.0"
+data-encoding = { version = "2", optional = true }
+hickory-resolver = { version = "0.26.4", optional = true }
 
 tokio-stream = "0.1.17"
 
@@ -69,14 +72,29 @@ path = "./p2p.rs"
 [features]
 default = ["c-kzg"]
 c-kzg = ["ethrex-blockchain/c-kzg", "ethrex-common/c-kzg"]
+rocksdb = ["dep:rocksdb", "ethrex-storage/rocksdb"]
+ethrexdb = ["rocksdb", "ethrex-storage/ethrexdb", "dep:data-encoding", "dep:hickory-resolver"]
 sync-test = []
 l2 = ["dep:ethrex-storage-rollup", "dep:ethrex-l2-common"]
 test-utils = []
+# Deterministic RLPx session and handshake entry points for the cargo-fuzz targets in
+# `fuzz/`. Never enable it in a node build: it hard-codes the session keys.
+fuzzing = []
 metrics = ["dep:ethrex-metrics"]
 
 [lints.clippy]
-unwrap_used = "deny"
+# Workspace lints, repeated because a crate with its own table cannot inherit them.
 redundant_clone = "warn"
+# LEVM's panic-relevant set (crates/vm/levm/Cargo.toml). This crate decodes bytes from
+# peers, so an index out of range, an overflow, an `unwrap` or a lossy cast is a remote
+# crash or a wrong value. Sites that predate the lints are allowed where they are, and
+# listed as a backlog in docs/developers/l1/testing/rust.md; new code is held to them.
+indexing_slicing = "warn"
+arithmetic_side_effects = "warn"
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "warn"
+as_conversions = "warn"
 
 [[bench]]
 name = "decode"
