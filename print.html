@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-82bbc391.js";
+            window.path_to_searchindex_js = "searchindex-562770d7.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-a6a3d26a.js"></script>
@@ -14363,10 +14363,9 @@ P2P options:
 
 Storage options:
       --storage-backend &lt;BACKEND&gt;
-          Storage backend engine (`rocksdb` or `ethrexdb`). Selecting `ethrexdb` requires building with `--features ethrexdb` and is currently supported for L1 nodes only.
+          Storage backend engine (`rocksdb` or `ethrexdb`). When omitted, Linux L1 snap-sync builds compiled with `--features ethrexdb` default to `ethrexdb` (with automatic crash-atomic datadir transition); full-sync, L2, and non-Linux/default builds default to `rocksdb`. Selecting `ethrexdb` requires building with `--features ethrexdb` and is currently supported for L1 nodes only.
           
           [env: ETHREX_STORAGE_BACKEND=]
-          [default: rocksdb]
           [possible values: rocksdb, ethrexdb]
 
       --rocksdb.block-cache-size &lt;BYTES&gt;
