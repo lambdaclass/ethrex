@@ -85,7 +85,7 @@ pub struct EthrexMonitor {
     cancellation_token: CancellationToken,
 }
 
-#[actor(protocol = MonitorProtocol)]
+#[actor(protocol = MonitorProtocol, allow_shared_state)]
 impl EthrexMonitor {
     pub async fn spawn(
         sequencer_state: SequencerState,

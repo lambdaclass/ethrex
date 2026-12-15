@@ -2,6 +2,20 @@ use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serializer, de::Error, ser::SerializeSeq};
 
+/// Splits a quantity string the way geth's `math.ParseUint64` does: a `0x` or `0X`
+/// prefix means hex, anything else is decimal. Returns `None` unless at least one digit
+/// of that radix follows and nothing else does, so a sign or a second prefix is rejected.
+fn hex_or_dec_digits(value: &str) -> Option<(&str, u32)> {
+    let (digits, radix) = match value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        Some(hex) => (hex, 16),
+        None => (value, 10),
+    };
+    (!digits.is_empty() && digits.chars().all(|c| c.is_digit(radix))).then_some((digits, radix))
+}
+
 pub mod u256 {
     use super::*;
     use ethereum_types::U256;
@@ -64,6 +78,37 @@ pub mod u256 {
         S: Serializer,
     {
         serializer.serialize_str(&value.to_string())
+    }
+
+    /// Reads a `U256` the way geth reads genesis balances: a JSON number, a `0x`-prefixed
+    /// hex string or a decimal string, with an empty string read as 0.
+    pub mod hex_or_dec {
+        use super::*;
+
+        pub fn deserialize<'de, D>(d: D) -> Result<U256, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            let text = match serde_json::Value::deserialize(d)? {
+                // serde_json holds an integer above `u64::MAX` as a float, whose text is
+                // not all digits, so it is rejected rather than rounded.
+                serde_json::Value::Number(number) => number.to_string(),
+                serde_json::Value::String(text) => text,
+                other => {
+                    return Err(D::Error::custom(format!(
+                        "expected a number or a string for a u256 value, got {other}"
+                    )));
+                }
+            };
+            if text.is_empty() {
+                return Ok(U256::zero());
+            }
+            hex_or_dec_digits(&text)
+                .and_then(|(digits, radix)| U256::from_str_radix(digits, radix).ok())
+                .ok_or_else(|| {
+                    D::Error::custom(format!("Failed to deserialize u256 value {text:?}"))
+                })
+        }
     }
 
     pub mod vec {
@@ -197,9 +242,20 @@ pub mod u64 {
         where
             D: Deserializer<'de>,
         {
-            let value = String::deserialize(d)?;
-            u64::from_str_radix(value.trim_start_matches("0x"), 16)
-                .map_err(|_| D::Error::custom("Failed to deserialize u64 value"))
+            struct U64HexVisitor;
+            impl serde::de::Visitor<'_> for U64HexVisitor {
+                type Value = u64;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    formatter.write_str("a 0x-prefixed hex u64 string")
+                }
+
+                fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                    u64::from_str_radix(value.trim_start_matches("0x"), 16)
+                        .map_err(|_| E::custom("Failed to deserialize u64 value"))
+                }
+            }
+            d.deserialize_str(U64HexVisitor)
         }
 
         pub fn deser_vec<'de, D>(deserializer: D) -> Result<Vec<u64>, D::Error>
@@ -223,6 +279,71 @@ pub mod u64 {
             serializer.serialize_str(&format!("{value:#x}"))
         }
     }
+    /// Reads a `u64` the way geth reads genesis quantities: a JSON number, a
+    /// `0x`-prefixed hex string or a decimal string, with an empty string read as 0.
+    /// Writes a `0x` hex string.
+    pub mod hex_or_dec {
+        use super::*;
+
+        pub fn deserialize<'de, D>(d: D) -> Result<u64, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            from_value(serde_json::Value::deserialize(d)?).map_err(D::Error::custom)
+        }
+
+        pub fn serialize<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            super::hex_str::serialize(value, serializer)
+        }
+
+        pub(super) fn from_value(value: serde_json::Value) -> Result<u64, String> {
+            let text = match value {
+                serde_json::Value::Number(number) => number.to_string(),
+                serde_json::Value::String(text) => text,
+                other => {
+                    return Err(format!(
+                        "expected a number or a string for a u64 value, got {other}"
+                    ));
+                }
+            };
+            if text.is_empty() {
+                return Ok(0);
+            }
+            hex_or_dec_digits(&text)
+                .and_then(|(digits, radix)| u64::from_str_radix(digits, radix).ok())
+                .ok_or_else(|| format!("Failed to deserialize u64 value {text:?}"))
+        }
+    }
+
+    /// [`hex_or_dec`] for an optional quantity: a missing field, `null` or an empty
+    /// string is `None`. Writes a `0x` hex string.
+    pub mod hex_or_dec_opt {
+        use super::*;
+
+        pub fn deserialize<'de, D>(d: D) -> Result<Option<u64>, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            match Option::<serde_json::Value>::deserialize(d)? {
+                None => Ok(None),
+                Some(serde_json::Value::String(text)) if text.is_empty() => Ok(None),
+                Some(value) => super::hex_or_dec::from_value(value)
+                    .map(Some)
+                    .map_err(D::Error::custom),
+            }
+        }
+
+        pub fn serialize<S>(value: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            super::hex_str_opt::serialize(value, serializer)
+        }
+    }
+
     pub mod hex_str_padding {
         use super::*;
 
@@ -257,19 +378,75 @@ pub mod u64 {
         where
             D: Deserializer<'de>,
         {
-            let value: Option<serde_json::Value> = Option::deserialize(d)?;
-            match value {
-                Some(serde_json::Value::String(s)) if !s.is_empty() => {
+            use serde::de::{self, Visitor};
+            struct OptHexU64Visitor;
+
+            impl<'de> Visitor<'de> for OptHexU64Visitor {
+                type Value = Option<u64>;
+
+                fn expecting(&self, formatter: &mut core::fmt::Formatter) -> core::fmt::Result {
+                    formatter.write_str("an optional hex string or integer")
+                }
+
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(None)
+                }
+
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(None)
+                }
+
+                fn visit_some<D2: Deserializer<'de>>(
+                    self,
+                    deserializer: D2,
+                ) -> Result<Self::Value, D2::Error> {
+                    deserializer.deserialize_any(self)
+                }
+
+                fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                    if s.is_empty() {
+                        return Ok(None);
+                    }
                     u64::from_str_radix(s.trim_start_matches("0x"), 16)
-                        .map_err(|_| D::Error::custom("Failed to deserialize u64 value"))
+                        .map_err(|_| E::custom("Failed to deserialize u64 value"))
                         .map(Some)
                 }
-                Some(serde_json::Value::Number(n)) => n
-                    .as_u64()
-                    .ok_or_else(|| D::Error::custom("Failed to deserialize u64 value"))
-                    .map(Some),
-                _ => Ok(None),
+
+                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(Some(v))
+                }
+
+                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    u64::try_from(v)
+                        .map_err(|_| E::custom("Failed to deserialize u64 value"))
+                        .map(Some)
+                }
+
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(None)
+                }
+
+                fn visit_seq<A: de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                    Ok(None)
+                }
+
+                fn visit_map<A: de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while map
+                        .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
+                        .is_some()
+                    {}
+                    Ok(None)
+                }
             }
+
+            d.deserialize_option(OptHexU64Visitor)
         }
     }
 
@@ -405,10 +582,20 @@ pub mod vec_u8 {
     where
         D: Deserializer<'de>,
     {
-        let value = String::deserialize(d)?;
-        let bytes = hex_simd::decode_to_vec(value.trim_start_matches("0x"))
-            .map_err(|e| D::Error::custom(e.to_string()))?;
-        Ok(bytes)
+        struct HexVecVisitor;
+        impl serde::de::Visitor<'_> for HexVecVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a 0x-prefixed hex string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                hex_simd::decode_to_vec(value.trim_start_matches("0x"))
+                    .map_err(|e| E::custom(e.to_string()))
+            }
+        }
+        d.deserialize_str(HexVecVisitor)
     }
 
     pub fn serialize<S>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error>
@@ -429,10 +616,7 @@ pub mod bytes {
     where
         D: Deserializer<'de>,
     {
-        let value = String::deserialize(d)?;
-        let bytes = hex_simd::decode_to_vec(value.trim_start_matches("0x"))
-            .map_err(|e| D::Error::custom(e.to_string()))?;
-        Ok(Bytes::from(bytes))
+        vec_u8::deserialize(d).map(Bytes::from)
     }
 
     pub fn serialize<S>(value: &Bytes, serializer: S) -> Result<S::Ok, S::Error>
@@ -491,6 +675,38 @@ pub mod bool {
     }
 }
 
+/// Appends `"0x"` followed by lowercase SIMD-encoded hex for `bytes` into `out`.
+pub fn push_hex_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(b"0x");
+    let start = out.len();
+    out.resize(start + bytes.len() * 2, 0);
+    let _ = hex_simd::encode(
+        bytes,
+        hex_simd::Out::from_slice(&mut out[start..]),
+        hex_simd::AsciiCase::Lower,
+    );
+}
+
+/// Decodes a hex string (stripping any leading `"0x"` prefixes, matching
+/// [`vec_u8::deserialize`]) into `out` using SIMD, reusing `out`'s allocation.
+pub fn decode_hex_into(hex_str: &str, out: &mut Vec<u8>) -> Result<(), hex_simd::Error> {
+    let stripped = hex_str.trim_start_matches("0x").as_bytes();
+    out.clear();
+    if stripped.len() & 1 != 0 {
+        return hex_simd::decode_to_vec(stripped).map(|_| ());
+    }
+    out.resize(stripped.len() / 2, 0);
+    hex_simd::decode(stripped, hex_simd::Out::from_slice(out.as_mut_slice())).map(|_| ())
+}
+
+/// Encodes `bytes` into a `"0x"`-prefixed lowercase hex `String` in a single allocation using SIMD.
+pub fn encode_hex_prefixed(bytes: &[u8]) -> String {
+    let mut buf = Vec::with_capacity(2 + bytes.len() * 2);
+    push_hex_prefixed(&mut buf, bytes);
+    // `b"0x"` and lowercase ASCII hex digits emitted by `hex_simd::encode` are always valid UTF-8.
+    String::from_utf8(buf).expect("hex_simd emits valid ASCII")
+}
+
 pub mod bytes48 {
     use super::*;
 
@@ -498,7 +714,16 @@ pub mod bytes48 {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&format!("0x{}", hex::encode(value)))
+        let mut buf = [0u8; 2 + 48 * 2];
+        buf[0] = b'0';
+        buf[1] = b'x';
+        let _ = hex_simd::encode(
+            value,
+            hex_simd::Out::from_slice(&mut buf[2..]),
+            hex_simd::AsciiCase::Lower,
+        );
+        let hex = std::str::from_utf8(&buf).expect("hex_simd emits valid ASCII");
+        serializer.serialize_str(hex)
     }
 
     pub mod vec {
@@ -543,7 +768,7 @@ pub mod blob {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&format!("0x{}", hex::encode(value)))
+        serializer.serialize_str(&encode_hex_prefixed(value))
     }
 
     pub mod vec {
@@ -590,8 +815,13 @@ fn serialize_vec_of_hex_encodables<S: Serializer, T: std::convert::AsRef<[u8]>>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     let mut seq_serializer = serializer.serialize_seq(Some(value.len()))?;
+    let mut buf = Vec::new();
     for encoded in value {
-        seq_serializer.serialize_element(&format!("0x{}", hex::encode(encoded)))?;
+        let bytes = encoded.as_ref();
+        buf.clear();
+        push_hex_prefixed(&mut buf, bytes);
+        let hex = std::str::from_utf8(&buf).expect("hex_simd emits valid ASCII");
+        seq_serializer.serialize_element(hex)?;
     }
     seq_serializer.end()
 }
@@ -631,9 +861,13 @@ pub mod duration {
 /// The acceptable format is a concatentation of positive numeric values (with decimals allowed) followed by a time unit of measurement.
 /// The units accepted are: Hours(h), Minutes(m), Senconds(s), Milliseconds(ms), Microseconds (us|µs) and Nanoseconds(ns)
 /// For example, a duration such as "1h30m" or "1.6m" will be accepted but "-1s" or "30mh" will not
-/// Some imprecision can be expected when using milliseconds/microseconds/nanoseconds with significant decimal components
-/// If the format is incorrect this function will return None
+/// Each value is converted exactly and rounded to whole nanoseconds
+/// If the format is incorrect, or the duration does not fit a `Duration`, this function
+/// returns None
 pub fn parse_duration(input: String) -> Option<Duration> {
+    const NANOS_PER_MICRO: u128 = 1_000;
+    const NANOS_PER_MILLI: u128 = 1_000_000;
+    const NANOS_PER_SEC: u128 = 1_000_000_000;
     let mut res = Duration::ZERO;
     let mut integer_buffer = String::new();
     let mut chars = input.chars().peekable();
@@ -643,28 +877,28 @@ pub fn parse_duration(input: String) -> Option<Duration> {
             char @ '0'..='9' | char @ '.' => integer_buffer.push(char),
             // Unit of Measurement
             char => {
-                // Parse the numeric value we collected
-                let integer: f64 = integer_buffer.parse().ok()?;
-                // Obtain the duration component based off of the unit of measurement
-                let duration_component = match char {
+                // The numeric value we collected must be a number (one `.` at most).
+                let _: f64 = integer_buffer.parse().ok()?;
+                // The length of the unit of measurement, in nanoseconds
+                let unit = match char {
                     // Hour
-                    'h' => Duration::from_secs_f64(60_f64 * 60_f64 * integer),
+                    'h' => 3600 * NANOS_PER_SEC,
                     'm' => {
                         if chars.peek().is_some_and(|c| *c == 's') {
                             chars.next();
                             // Millisecond
-                            Duration::from_micros((integer * 1000_f64).round() as u64)
+                            NANOS_PER_MILLI
                         } else {
                             // Minute
-                            Duration::from_secs_f64(60_f64 * integer)
+                            60 * NANOS_PER_SEC
                         }
                     }
                     // Second
-                    's' => Duration::from_secs_f64(integer),
+                    's' => NANOS_PER_SEC,
                     // Microsecond
                     'u' | 'µ' => {
                         if chars.next().is_some_and(|c| c == 's') {
-                            Duration::from_nanos((integer * 1000_f64).round() as u64)
+                            NANOS_PER_MICRO
                         } else {
                             return None;
                         }
@@ -672,21 +906,57 @@ pub fn parse_duration(input: String) -> Option<Duration> {
                     // Nanosecond
                     'n' => {
                         if chars.next().is_some_and(|c| c == 's') {
-                            Duration::from_nanos(integer.round() as u64)
+                            1
                         } else {
                             return None;
                         }
                     }
                     _ => return None,
                 };
-                // Add duration component to result
-                res += duration_component;
+                // Add duration component to result. A client sends this string: a
+                // duration too large for `Duration` is rejected rather than panicking.
+                res = res.checked_add(duration_component(&integer_buffer, unit)?)?;
                 // Clear state so we can parse the next value
                 integer_buffer.clear();
             }
         }
     }
     Some(res)
+}
+
+/// `value` (decimal digits with at most one `.`) times `unit` nanoseconds, rounded half up
+/// to whole nanoseconds, or `None` when that does not fit a `Duration`. The digits are
+/// converted exactly, without going through `f64`, so a value near the limit is neither
+/// rounded across it nor saturated.
+fn duration_component(value: &str, unit: u128) -> Option<Duration> {
+    const NANOS_PER_SEC: u128 = 1_000_000_000;
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let whole: u128 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().ok()?
+    };
+    let mut nanos = whole.checked_mul(unit)?;
+    if !fraction.is_empty() {
+        // `0.fraction * unit`, exactly and in constant space: multiply the fraction's
+        // digits by `unit` from the least significant one, carrying. The last digit this
+        // produces is the product's first fractional digit, which decides the rounding,
+        // and the final carry is its whole part (below `unit`, as the fraction is below
+        // one).
+        let mut carry: u128 = 0;
+        let mut first_fractional_digit: u128 = 0;
+        for digit in fraction.bytes().rev() {
+            let value = u128::from(digit.wrapping_sub(b'0')) * unit + carry;
+            first_fractional_digit = value % 10;
+            carry = value / 10;
+        }
+        nanos = nanos
+            .checked_add(carry)?
+            .checked_add(u128::from(first_fractional_digit >= 5))?;
+    }
+    let secs = u64::try_from(nanos / NANOS_PER_SEC).ok()?;
+    let subsec = u32::try_from(nanos % NANOS_PER_SEC).ok()?;
+    Some(Duration::new(secs, subsec))
 }
 
 pub mod block_access_list {
@@ -772,5 +1042,27 @@ pub mod block_access_list {
                 .map(|bytes| format!("0x{}", hex::encode(bytes)));
             Option::<String>::serialize(&bal, serializer)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_hex_into_reuses_buffer_and_rejects_invalid_inputs() {
+        let mut buf = Vec::new();
+        decode_hex_into("0xdeadbeef", &mut buf).unwrap();
+        assert_eq!(buf, vec![0xde, 0xad, 0xbe, 0xef]);
+
+        decode_hex_into("0x0102", &mut buf).unwrap();
+        assert_eq!(buf, vec![0x01, 0x02]);
+
+        decode_hex_into("0x", &mut buf).unwrap();
+        assert!(buf.is_empty());
+
+        // Odd-length and non-hex strings must fail cleanly.
+        assert!(decode_hex_into("0xabc", &mut buf).is_err());
+        assert!(decode_hex_into("0xzzzz", &mut buf).is_err());
     }
 }

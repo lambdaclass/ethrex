@@ -129,17 +129,26 @@ impl BlobsBundle {
             .collect()
     }
 
+    /// Zero-copy borrowed counterpart of [`Self::get_blob_tuple_by_index`].
+    pub fn get_blob_tuple_ref_by_index(
+        &self,
+        index: usize,
+    ) -> Option<(&Blob, &Commitment, &[Proof])> {
+        let blob = self.blobs.get(index)?;
+        let commitment = self.commitments.get(index)?;
+        let proofs = if self.version == 0 {
+            self.proofs.get(index..index + 1)?
+        } else {
+            self.proofs.chunks(CELLS_PER_EXT_BLOB).nth(index)?
+        };
+        Some((blob, commitment, proofs))
+    }
+
     /// Given an index returns all or nothing `BlobTuple` if either of the commitment, proof or
     /// blob is not found then it will return None instead of Partial data.
     pub fn get_blob_tuple_by_index(&self, index: usize) -> Option<BlobTuple> {
-        let blob = Box::new(*self.blobs.get(index)?);
-        let commitment = *self.commitments.get(index)?;
-        let proofs = if self.version == 0 {
-            vec![*self.proofs.get(index)?]
-        } else {
-            self.proofs.chunks(CELLS_PER_EXT_BLOB).nth(index)?.to_vec()
-        };
-        Some((blob, commitment, proofs))
+        let (blob, commitment, proofs) = self.get_blob_tuple_ref_by_index(index)?;
+        Some((Box::new(*blob), *commitment, proofs.to_vec()))
     }
 
     /// Full blob bundle validation: structural checks + KZG cryptographic proof verification.
@@ -155,8 +164,12 @@ impl BlobsBundle {
 
     /// Verifies KZG cryptographic proofs against the blobs and commitments.
     /// Dispatches to cell-proof or standard verification based on bundle version.
+    ///
+    /// Callers running on an async runtime should offload this to a blocking thread pool
+    /// (`tokio::task::spawn_blocking`) because Fulu/Osaka cell-proof verification takes
+    /// tens of milliseconds of synchronous CPU work.
     #[cfg(feature = "c-kzg")]
-    fn verify_kzg_proofs(&self) -> Result<(), BlobsBundleError> {
+    pub fn verify_kzg_proofs(&self) -> Result<(), BlobsBundleError> {
         let valid = if self.version != 0 {
             ethrex_crypto::kzg::verify_cell_kzg_proof_batch(
                 &self.blobs,
@@ -249,6 +262,10 @@ impl BlobsBundle {
     ) -> Result<(), BlobsBundleError> {
         use super::CELLS_PER_EXT_BLOB;
 
+        if !self.blobs.is_empty() {
+            return Err(BlobsBundleError::BlobsBundleWrongLen);
+        }
+
         let blob_count = self.commitments.len();
 
         if blob_count == 0 {
@@ -257,8 +274,13 @@ impl BlobsBundle {
         if blob_count > max_blobs_per_block(fork) {
             return Err(BlobsBundleError::MaxBlobsExceeded);
         }
-        // The elided form only exists on eth/72 (Osaka+) with the cell-proof wrapper.
-        if self.version == 0 || fork < Fork::Osaka {
+        // EIP-7594: a single transaction may carry at most MAX_BLOB_COUNT (6) blobs,
+        // independent of the higher per-block limit.
+        if blob_count > MAX_BLOB_COUNT {
+            return Err(BlobsBundleError::MaxBlobsExceeded);
+        }
+        // The elided form only exists on eth/72 (Osaka+) with the v1 cell-proof wrapper.
+        if self.version != 1 || fork < Fork::Osaka {
             return Err(BlobsBundleError::InvalidBlobVersionForFork);
         }
         if blob_count != tx.blob_versioned_hashes.len()
@@ -268,6 +290,93 @@ impl BlobsBundle {
         }
 
         self.validate_blob_commitment_hashes(&tx.blob_versioned_hashes)
+    }
+
+    /// Convert this bundle to EIP-4844 v0 format (one KZG blob proof per blob)
+    /// for pre-Osaka (`getPayloadV3` / `getPayloadV4`) `BlobsBundleV1` responses.
+    ///
+    /// - If already v0, validates structural lengths and returns a clone.
+    /// - If v1 (cell proofs), derives the EIP-4844 blob proof for each blob via KZG
+    ///   and verifies the derived commitment matches the stored commitment.
+    /// - Without the `c-kzg` feature, v1 bundles cannot be converted and fail closed
+    ///   with `InvalidBlobVersionForFork`.
+    pub fn to_v0(&self) -> Result<Self, BlobsBundleError> {
+        match self.version {
+            0 => {
+                if self.blobs.len() != self.commitments.len()
+                    || self.blobs.len() != self.proofs.len()
+                {
+                    return Err(BlobsBundleError::BlobsBundleWrongLen);
+                }
+                return Ok(self.clone());
+            }
+            1 => {}
+            _ => return Err(BlobsBundleError::InvalidBlobVersionForFork),
+        }
+
+        if self.blobs.is_empty() {
+            return Err(BlobsBundleError::BlobBundleEmptyError);
+        }
+        if self.blobs.len() != self.commitments.len() {
+            return Err(BlobsBundleError::BlobsBundleWrongLen);
+        }
+
+        #[cfg(feature = "c-kzg")]
+        {
+            let mut blob_proofs = Vec::with_capacity(self.blobs.len());
+            for (blob, expected_commitment) in self.blobs.iter().zip(self.commitments.iter()) {
+                let (commitment, proof) =
+                    ethrex_crypto::kzg::blob_to_kzg_commitment_and_proof(blob)?;
+                if commitment != *expected_commitment {
+                    return Err(BlobsBundleError::BlobToCommitmentAndProofError);
+                }
+                blob_proofs.push(proof);
+            }
+            Ok(Self {
+                blobs: self.blobs.clone(),
+                commitments: self.commitments.clone(),
+                proofs: blob_proofs,
+                version: 0,
+            })
+        }
+        #[cfg(not(feature = "c-kzg"))]
+        {
+            Err(BlobsBundleError::InvalidBlobVersionForFork)
+        }
+    }
+
+    /// Validates that `rhs` has the exact same supported format version (`0` or `1`) as
+    /// `self` and consistent `(blobs, commitments, proofs)` lengths for that version.
+    pub fn validate_append(&self, rhs: &Self) -> Result<(), BlobsBundleError> {
+        if self.version != rhs.version {
+            return Err(BlobsBundleError::InvalidBlobVersionForFork);
+        }
+        if rhs.blobs.len() != rhs.commitments.len() {
+            return Err(BlobsBundleError::BlobsBundleWrongLen);
+        }
+        let expected_proofs = match self.version {
+            0 => rhs.blobs.len(),
+            1 => rhs
+                .blobs
+                .len()
+                .checked_mul(CELLS_PER_EXT_BLOB)
+                .ok_or(BlobsBundleError::BlobsBundleWrongLen)?,
+            _ => return Err(BlobsBundleError::InvalidBlobVersionForFork),
+        };
+        if rhs.proofs.len() != expected_proofs {
+            return Err(BlobsBundleError::BlobsBundleWrongLen);
+        }
+        Ok(())
+    }
+
+    /// Appends `rhs` into `self` if and only if both share the exact same format
+    /// version and `rhs` has valid structural lengths. Never mutates `self.version`.
+    pub fn try_append(&mut self, rhs: Self) -> Result<(), BlobsBundleError> {
+        self.validate_append(&rhs)?;
+        self.blobs.extend_from_slice(&rhs.blobs);
+        self.commitments.extend_from_slice(&rhs.commitments);
+        self.proofs.extend_from_slice(&rhs.proofs);
+        Ok(())
     }
 
     /// Return cells for the requested column indices (one inner Vec per blob).
@@ -346,11 +455,9 @@ impl RLPDecode for BlobsBundle {
 
 impl AddAssign for BlobsBundle {
     fn add_assign(&mut self, rhs: Self) {
-        self.blobs.extend_from_slice(&rhs.blobs);
-        self.commitments.extend_from_slice(&rhs.commitments);
-        self.proofs.extend_from_slice(&rhs.proofs);
-        // Never downgrade: accumulator must track the highest version seen.
-        self.version = self.version.max(rhs.version);
+        if let Err(err) = self.try_append(rhs) {
+            panic!("BlobsBundle::add_assign invariant violated: {err}");
+        }
     }
 }
 
@@ -715,6 +822,205 @@ mod tests {
         assert!(matches!(
             blobs_bundle.validate(&tx, crate::types::Fork::Amsterdam),
             Err(crate::types::BlobsBundleError::InvalidBlobVersionForFork)
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "c-kzg")]
+    fn to_v0_converts_cell_proofs_to_valid_blob_proofs() {
+        let blobs = vec!["Hello, world!".as_bytes(), "Goodbye, world!".as_bytes()]
+            .into_iter()
+            .map(|data| {
+                crate::types::blobs_bundle::blob_from_bytes(data.into())
+                    .expect("Failed to create blob")
+            })
+            .collect();
+
+        let v1_bundle = crate::types::BlobsBundle::create_from_blobs(&blobs, Some(1))
+            .expect("Failed to create v1 blobs bundle");
+        assert_eq!(v1_bundle.version, 1);
+        assert_eq!(
+            v1_bundle.proofs.len(),
+            blobs.len() * crate::types::CELLS_PER_EXT_BLOB
+        );
+
+        let v0_bundle = v1_bundle
+            .to_v0()
+            .expect("v1 bundle must convert to valid v0 blob proofs");
+        assert_eq!(v0_bundle.version, 0);
+        assert_eq!(v0_bundle.blobs.len(), 2);
+        assert_eq!(v0_bundle.commitments, v1_bundle.commitments);
+        assert_eq!(v0_bundle.proofs.len(), 2);
+        assert!(v0_bundle.verify_kzg_proofs().is_ok());
+
+        let tx = crate::types::transaction::EIP4844Transaction {
+            nonce: 0,
+            gas: 21_000,
+            to: crate::Address::from_low_u64_be(1),
+            blob_versioned_hashes: v0_bundle.generate_versioned_hashes(),
+            ..Default::default()
+        };
+        assert!(v0_bundle.validate(&tx, crate::types::Fork::Prague).is_ok());
+    }
+
+    #[test]
+    #[cfg(feature = "c-kzg")]
+    fn to_v0_rejects_mismatched_commitment() {
+        let blob_a = crate::types::blobs_bundle::blob_from_bytes(b"blob-a".as_slice().into())
+            .expect("blob a");
+        let blob_b = crate::types::blobs_bundle::blob_from_bytes(b"blob-b".as_slice().into())
+            .expect("blob b");
+        let mut bundle_a =
+            crate::types::BlobsBundle::create_from_blobs(&vec![blob_a], Some(1)).expect("bundle a");
+        let bundle_b =
+            crate::types::BlobsBundle::create_from_blobs(&vec![blob_b], Some(1)).expect("bundle b");
+        bundle_a.commitments[0] = bundle_b.commitments[0];
+
+        assert!(matches!(
+            bundle_a.to_v0(),
+            Err(crate::types::BlobsBundleError::BlobToCommitmentAndProofError)
+        ));
+    }
+
+    #[test]
+    fn try_append_rejects_version_mismatch_even_when_empty() {
+        let mut v0_acc = crate::types::BlobsBundle {
+            version: 0,
+            ..Default::default()
+        };
+        let v1_item = crate::types::BlobsBundle {
+            blobs: vec![[0u8; crate::types::BYTES_PER_BLOB]],
+            commitments: vec![[0u8; 48]],
+            proofs: vec![[0u8; 48]; crate::types::CELLS_PER_EXT_BLOB],
+            version: 1,
+        };
+        assert!(matches!(
+            v0_acc.try_append(v1_item),
+            Err(crate::types::BlobsBundleError::InvalidBlobVersionForFork)
+        ));
+        assert_eq!(v0_acc.version, 0);
+        assert!(v0_acc.is_empty());
+
+        let mut v1_acc = crate::types::BlobsBundle {
+            version: 1,
+            ..Default::default()
+        };
+        let v0_item = crate::types::BlobsBundle {
+            blobs: vec![[0u8; crate::types::BYTES_PER_BLOB]],
+            commitments: vec![[0u8; 48]],
+            proofs: vec![[0u8; 48]],
+            version: 0,
+        };
+        assert!(matches!(
+            v1_acc.try_append(v0_item),
+            Err(crate::types::BlobsBundleError::InvalidBlobVersionForFork)
+        ));
+        assert_eq!(v1_acc.version, 1);
+        assert!(v1_acc.is_empty());
+
+        // Unsupported versions (e.g. version 2) must be rejected by both `to_v0` and `try_append`.
+        let mut v2_acc = crate::types::BlobsBundle {
+            version: 2,
+            ..Default::default()
+        };
+        let v2_item = crate::types::BlobsBundle {
+            blobs: vec![[0u8; crate::types::BYTES_PER_BLOB]],
+            commitments: vec![[0u8; 48]],
+            proofs: vec![[0u8; 48]; crate::types::CELLS_PER_EXT_BLOB],
+            version: 2,
+        };
+        assert!(matches!(
+            v2_item.to_v0(),
+            Err(crate::types::BlobsBundleError::InvalidBlobVersionForFork)
+        ));
+        assert!(matches!(
+            v2_acc.try_append(v2_item),
+            Err(crate::types::BlobsBundleError::InvalidBlobVersionForFork)
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "BlobsBundle::add_assign invariant violated")]
+    fn add_assign_panics_on_version_mismatch_unconditionally() {
+        let mut v0_acc = crate::types::BlobsBundle {
+            version: 0,
+            ..Default::default()
+        };
+        let v1_item = crate::types::BlobsBundle {
+            blobs: vec![[0u8; crate::types::BYTES_PER_BLOB]],
+            commitments: vec![[0u8; 48]],
+            proofs: vec![[0u8; 48]; crate::types::CELLS_PER_EXT_BLOB],
+            version: 1,
+        };
+        v0_acc += v1_item;
+    }
+
+    #[test]
+    #[cfg(not(feature = "c-kzg"))]
+    fn to_v0_fails_closed_without_ckzg_feature() {
+        let v1_item = crate::types::BlobsBundle {
+            blobs: vec![[0u8; crate::types::BYTES_PER_BLOB]],
+            commitments: vec![[0u8; 48]],
+            proofs: vec![[0u8; 48]; crate::types::CELLS_PER_EXT_BLOB],
+            version: 1,
+        };
+        assert!(matches!(
+            v1_item.to_v0(),
+            Err(crate::types::BlobsBundleError::InvalidBlobVersionForFork)
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "c-kzg")]
+    fn validate_elided_enforces_version_1_empty_blobs_and_per_tx_cap() {
+        let blob =
+            crate::types::blobs_bundle::blob_from_bytes(b"elided".as_slice().into()).expect("blob");
+        let full = crate::types::BlobsBundle::create_from_blobs(&vec![blob], Some(1)).expect("v1");
+        let tx = crate::types::transaction::EIP4844Transaction {
+            blob_versioned_hashes: full.generate_versioned_hashes(),
+            ..Default::default()
+        };
+        // Non-empty blobs must fail validate_elided
+        assert!(matches!(
+            full.validate_elided(&tx, crate::types::Fork::Osaka),
+            Err(crate::types::BlobsBundleError::BlobsBundleWrongLen)
+        ));
+
+        // Version != 1 must fail validate_elided
+        let mut elided_v2 = crate::types::BlobsBundle {
+            blobs: vec![],
+            commitments: full.commitments.clone(),
+            proofs: full.proofs.clone(),
+            version: 2,
+        };
+        assert!(matches!(
+            elided_v2.validate_elided(&tx, crate::types::Fork::Osaka),
+            Err(crate::types::BlobsBundleError::InvalidBlobVersionForFork)
+        ));
+        elided_v2.version = 1;
+        assert!(
+            elided_v2
+                .validate_elided(&tx, crate::types::Fork::Osaka)
+                .is_ok()
+        );
+
+        // > MAX_BLOB_COUNT (6) blobs in one tx must fail on Osaka
+        let too_many_commitments = vec![full.commitments[0]; super::MAX_BLOB_COUNT + 1];
+        let too_many_proofs =
+            vec![full.proofs[0]; (super::MAX_BLOB_COUNT + 1) * crate::types::CELLS_PER_EXT_BLOB];
+        let elided_too_many = crate::types::BlobsBundle {
+            blobs: vec![],
+            commitments: too_many_commitments,
+            proofs: too_many_proofs,
+            version: 1,
+        };
+        let tx_too_many = crate::types::transaction::EIP4844Transaction {
+            blob_versioned_hashes: elided_too_many.generate_versioned_hashes(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            elided_too_many.validate_elided(&tx_too_many, crate::types::Fork::Osaka),
+            Err(crate::types::BlobsBundleError::MaxBlobsExceeded)
         ));
     }
 }

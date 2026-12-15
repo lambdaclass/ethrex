@@ -144,17 +144,19 @@ impl RLPxMessage for GetStorageRanges {
         let (account_hashes, decoder) = decoder.decode_field("accountHashes")?;
         // Handle empty starting_hash as default (zero hash)
         let (starting_hash, decoder): (Bytes, _) = decoder.decode_field("startingHash")?;
-        let starting_hash = if !starting_hash.is_empty() {
-            H256::from_slice(&starting_hash)
-        } else {
-            Default::default()
+        // A non-empty bound must be a full hash: `H256::from_slice` panics on any other
+        // length, and these bytes come from the peer.
+        let starting_hash = match starting_hash.len() {
+            0 => Default::default(),
+            32 => H256::from_slice(&starting_hash),
+            _ => return Err(RLPDecodeError::InvalidLength),
         };
         // Handle empty limit_hash as max hash
         let (limit_hash, decoder): (Bytes, _) = decoder.decode_field("limitHash")?;
-        let limit_hash = if !limit_hash.is_empty() {
-            H256::from_slice(&limit_hash)
-        } else {
-            H256([0xFF; 32])
+        let limit_hash = match limit_hash.len() {
+            0 => H256([0xFF; 32]),
+            32 => H256::from_slice(&limit_hash),
+            _ => return Err(RLPDecodeError::InvalidLength),
         };
         let (response_bytes, decoder) = decoder.decode_field("responseBytes")?;
         decoder.finish()?;
@@ -477,5 +479,39 @@ impl RLPDecode for StorageSlot {
         let (data, decoder) = decoder.get_encoded_item()?;
         let data = U256::decode(ethrex_rlp::decode::decode_bytes(&data)?.0)?;
         Ok((Self { hash, data }, decoder.finish()?))
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+    use crate::rlpx::snap::GetStorageRanges;
+    use bytes::Bytes;
+
+    fn get_storage_ranges(starting_hash: &[u8], limit_hash: &[u8]) -> Vec<u8> {
+        let mut encoded = Vec::new();
+        Encoder::new(&mut encoded)
+            .encode_field(&1u64)
+            .encode_field(&H256::repeat_byte(9))
+            .encode_field(&vec![H256::repeat_byte(10)])
+            .encode_field(&Bytes::copy_from_slice(starting_hash))
+            .encode_field(&Bytes::copy_from_slice(limit_hash))
+            .encode_field(&512u64)
+            .finish();
+        snappy_compress(encoded).expect("compress")
+    }
+
+    /// Found by the `p2p_message` and `rlpx_frame` fuzz targets: a `GetStorageRanges` whose
+    /// starting or limit hash was neither empty nor 32 bytes reached `H256::from_slice`,
+    /// which panics. Any snap peer could send one.
+    #[test]
+    fn get_storage_ranges_with_a_short_or_long_bound_is_rejected_not_panicked() {
+        for bad in [&[0x01][..], &[0x02; 31][..], &[0x03; 33][..]] {
+            assert!(GetStorageRanges::decode(&get_storage_ranges(bad, &[])).is_err());
+            assert!(GetStorageRanges::decode(&get_storage_ranges(&[], bad)).is_err());
+        }
+        let ok = GetStorageRanges::decode(&get_storage_ranges(&[], &[0xee; 32])).expect("valid");
+        assert_eq!(ok.starting_hash, H256::zero());
+        assert_eq!(ok.limit_hash, H256::repeat_byte(0xee));
     }
 }

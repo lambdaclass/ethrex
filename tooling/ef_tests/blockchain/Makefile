@@ -1,4 +1,4 @@
-.PHONY: download-test-vectors clean-vectors test test-levm test-stateless zkevm-vectors zkevm-benchmark-vectors
+.PHONY: download-test-vectors clean-vectors test test-levm test-flat-state-cache test-store-modes test-stateless zkevm-vectors zkevm-benchmark-vectors
 
 VECTORS_ROOT := vectors
 FIXTURES_FILE := ../.fixtures_url
@@ -23,7 +23,8 @@ LEGACYTEST_ARCHIVE_ROOT := legacytests-$(LEGACYTEST_COMMIT)/Cancun/BlockchainTes
 # and that base must match `.fixtures_url` above: when the two drift, the bundles
 # describe slightly different chains. The zkevm line shares the base's major and
 # minor numbers but ships patch releases of its own, so a zkevm-only bump such as
-# v21.0.1, on the unchanged tests@v21.0.0 base, leaves `.fixtures_url` alone.
+# v21.0.1, on the unchanged tests@v21.0.0 base, leaves `.fixtures_url` alone,
+# while v21.0.7, filled from tests@v21.0.2, moves both pins together.
 # Both bundles extract a `for_amsterdam/` subtree, so we keep the zkevm bundle in
 # a separate root that only the stateless harness reads, to avoid overlaying the
 # regular Amsterdam fixtures.
@@ -149,6 +150,22 @@ clean-vectors: ## 🗑️  Clean test vectors
 
 test-levm: $(VECTORS_TARGETS) ## 🧪 Run blockchain tests with LEVM
 	cargo test --profile release-fast
+
+# The same tests with a flat state cache of one slot and one account a shard, so it is
+# filled, read and evicted on nearly every block. The in-memory store's default runs
+# them without one. See "Flat state cache" in docs/developers/l1/testing/ef-tests.md.
+test-flat-state-cache: $(VECTORS_TARGETS) ## 🧪 Run blockchain tests with LEVM and a tiny flat state cache
+	EF_TESTS_FLAT_STATE_CACHE=tiny cargo test --profile release-fast --test all
+# test-levm runs on complete flat key-value tables (the `flat` store mode, the
+# default). These are the other modes; see "Store modes" in
+# docs/developers/l1/testing/ef-tests.md.
+STORE_MODES := flat-partial flat-commit trie
+
+test-store-modes: $(VECTORS_TARGETS) ## 🧪 Run blockchain tests with LEVM in the other store modes
+	@for mode in $(STORE_MODES); do \
+		echo "== EF_TESTS_STORE_MODE=$$mode"; \
+		EF_TESTS_STORE_MODE=$$mode cargo test --profile release-fast --test all || exit 1; \
+	done
 
 test-stateless: zkevm-vectors
 	cargo test --profile release-fast --features stateless

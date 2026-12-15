@@ -19,6 +19,27 @@ impl Evm {
         with_log: bool,
         log_index_base: u64,
     ) -> Result<CallTrace, EvmError> {
+        self.trace_tx_calls_with_cancel(
+            block,
+            tx_index,
+            only_top_call,
+            with_log,
+            log_index_base,
+            None,
+        )
+    }
+
+    /// [`Self::trace_tx_calls`], with the execution giving up at its next jump once
+    /// `cancel` returns true.
+    pub fn trace_tx_calls_with_cancel(
+        &mut self,
+        block: &Block,
+        tx_index: usize,
+        only_top_call: bool,
+        with_log: bool,
+        log_index_base: u64,
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<CallTrace, EvmError> {
         let tx = block
             .body
             .transactions
@@ -27,7 +48,7 @@ impl Evm {
                 "Missing Transaction for Trace".to_string(),
             ))?;
 
-        LEVM::trace_tx_calls(
+        LEVM::trace_tx_calls_with_cancel(
             &mut self.db,
             &block.header,
             tx,
@@ -37,6 +58,7 @@ impl Evm {
             self.vm_type,
             self.crypto.as_ref(),
             self.stateless_validator.as_deref(),
+            cancel,
         )
     }
 
@@ -68,6 +90,35 @@ impl Evm {
         )
     }
 
+    /// [`Self::trace_tx_prestate`], with the execution giving up at its next jump once
+    /// `cancel` returns true.
+    pub fn trace_tx_prestate_with_cancel(
+        &mut self,
+        block: &Block,
+        tx_index: usize,
+        diff_mode: bool,
+        include_empty: bool,
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<PrestateResult, EvmError> {
+        let tx = block
+            .body
+            .transactions
+            .get(tx_index)
+            .ok_or(EvmError::Custom(
+                "Missing Transaction for Trace".to_string(),
+            ))?;
+        LEVM::trace_tx_prestate_with_cancel(
+            &mut self.db,
+            &block.header,
+            tx,
+            diff_mode,
+            include_empty,
+            self.vm_type,
+            self.crypto.as_ref(),
+            cancel,
+        )
+    }
+
     /// Executes a single tx and captures the per-opcode (EIP-3155) trace.
     /// Assumes that the received state already contains changes from previous transactions.
     pub fn trace_tx_opcodes(
@@ -75,6 +126,18 @@ impl Evm {
         block: &Block,
         tx_index: usize,
         cfg: OpcodeTracerConfig,
+    ) -> Result<OpcodeTraceResult, EvmError> {
+        self.trace_tx_opcodes_with_cancel(block, tx_index, cfg, None)
+    }
+
+    /// [`Self::trace_tx_opcodes`], with the execution giving up at its next jump once
+    /// `cancel` returns true.
+    pub fn trace_tx_opcodes_with_cancel(
+        &mut self,
+        block: &Block,
+        tx_index: usize,
+        cfg: OpcodeTracerConfig,
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<OpcodeTraceResult, EvmError> {
         let tx = block
             .body
@@ -84,13 +147,14 @@ impl Evm {
                 "Missing Transaction for Trace".to_string(),
             ))?;
 
-        LEVM::trace_tx_opcodes(
+        LEVM::trace_tx_opcodes_with_cancel(
             &mut self.db,
             &block.header,
             tx,
             cfg,
             self.vm_type,
             self.crypto.as_ref(),
+            cancel,
         )
     }
 
@@ -104,7 +168,28 @@ impl Evm {
         with_log: bool,
         log_index_base: u64,
     ) -> Result<CallTrace, EvmError> {
-        LEVM::trace_call_calls(
+        self.trace_call_calls_with_cancel(
+            block_header,
+            tx,
+            only_top_call,
+            with_log,
+            log_index_base,
+            None,
+        )
+    }
+
+    /// [`Self::trace_call_calls`], with the execution giving up at its next jump once
+    /// `cancel` returns true.
+    pub fn trace_call_calls_with_cancel(
+        &mut self,
+        block_header: &BlockHeader,
+        tx: &GenericTransaction,
+        only_top_call: bool,
+        with_log: bool,
+        log_index_base: u64,
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<CallTrace, EvmError> {
+        LEVM::trace_call_calls_with_cancel(
             &mut self.db,
             block_header,
             tx,
@@ -113,6 +198,7 @@ impl Evm {
             log_index_base,
             self.vm_type,
             self.crypto.as_ref(),
+            cancel,
         )
     }
 
@@ -124,7 +210,20 @@ impl Evm {
         diff_mode: bool,
         include_empty: bool,
     ) -> Result<PrestateResult, EvmError> {
-        LEVM::trace_call_prestate(
+        self.trace_call_prestate_with_cancel(block_header, tx, diff_mode, include_empty, None)
+    }
+
+    /// [`Self::trace_call_prestate`], with the execution giving up at its next jump once
+    /// `cancel` returns true.
+    pub fn trace_call_prestate_with_cancel(
+        &mut self,
+        block_header: &BlockHeader,
+        tx: &GenericTransaction,
+        diff_mode: bool,
+        include_empty: bool,
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<PrestateResult, EvmError> {
+        LEVM::trace_call_prestate_with_cancel(
             &mut self.db,
             block_header,
             tx,
@@ -132,6 +231,7 @@ impl Evm {
             include_empty,
             self.vm_type,
             self.crypto.as_ref(),
+            cancel,
         )
     }
 
@@ -143,13 +243,26 @@ impl Evm {
         tx: &GenericTransaction,
         cfg: OpcodeTracerConfig,
     ) -> Result<OpcodeTraceResult, EvmError> {
-        LEVM::trace_call_opcodes(
+        self.trace_call_opcodes_with_cancel(block_header, tx, cfg, None)
+    }
+
+    /// [`Self::trace_call_opcodes`], with the execution giving up at its next jump once
+    /// `cancel` returns true.
+    pub fn trace_call_opcodes_with_cancel(
+        &mut self,
+        block_header: &BlockHeader,
+        tx: &GenericTransaction,
+        cfg: OpcodeTracerConfig,
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<OpcodeTraceResult, EvmError> {
+        LEVM::trace_call_opcodes_with_cancel(
             &mut self.db,
             block_header,
             tx,
             cfg,
             self.vm_type,
             self.crypto.as_ref(),
+            cancel,
         )
     }
 
@@ -169,6 +282,26 @@ impl Evm {
             with_log,
             self.vm_type,
             self.crypto.as_ref(),
+        )
+    }
+
+    /// [`Self::trace_block_calls`], giving up between transactions, and inside one at its
+    /// next jump, once `cancel` returns true.
+    pub fn trace_block_calls_with_cancel(
+        &mut self,
+        block: &Block,
+        only_top_call: bool,
+        with_log: bool,
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<Vec<(H256, CallTrace)>, EvmError> {
+        LEVM::trace_block_calls_with_cancel(
+            &mut self.db,
+            block,
+            only_top_call,
+            with_log,
+            self.vm_type,
+            self.crypto.as_ref(),
+            cancel,
         )
     }
 
@@ -200,6 +333,24 @@ impl Evm {
         LEVM::trace_block_opcodes(&mut self.db, block, cfg, self.vm_type, self.crypto.as_ref())
     }
 
+    /// [`Self::trace_block_opcodes`], giving up between transactions, and inside one at its
+    /// next jump, once `cancel` returns true.
+    pub fn trace_block_opcodes_with_cancel(
+        &mut self,
+        block: &Block,
+        cfg: OpcodeTracerConfig,
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<Vec<(H256, OpcodeTraceResult)>, EvmError> {
+        LEVM::trace_block_opcodes_with_cancel(
+            &mut self.db,
+            block,
+            cfg,
+            self.vm_type,
+            self.crypto.as_ref(),
+            cancel,
+        )
+    }
+
     /// Reruns the given block, saving the changes on the state, doesn't output any results or receipts.
     /// If the optional argument `stop_index` is set, the run will stop just before executing the transaction at that index
     /// and won't process the withdrawals afterwards.
@@ -216,6 +367,24 @@ impl Evm {
             self.vm_type,
             self.crypto.as_ref(),
             self.stateless_validator.as_deref(),
+        )
+    }
+
+    /// [`Self::rerun_block`], giving up before any transaction once `cancel` returns true.
+    pub fn rerun_block_with_cancel(
+        &mut self,
+        block: &Block,
+        stop_index: Option<usize>,
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<(), EvmError> {
+        LEVM::rerun_block_with_cancel(
+            &mut self.db,
+            block,
+            stop_index,
+            self.vm_type,
+            self.crypto.as_ref(),
+            self.stateless_validator.as_deref(),
+            cancel,
         )
     }
 }

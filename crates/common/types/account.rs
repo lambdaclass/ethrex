@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, OnceLock};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use ethereum_types::{H256, U256};
@@ -18,11 +18,19 @@ use ethrex_rlp::{
 use super::GenesisAccount;
 use crate::constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH};
 
-/// Shared empty jumpdest bitmap. `Code::default()` and any bytecode without a
-/// `JUMPDEST` clone this (a refcount bump) instead of allocating a fresh empty
-/// `Arc` header each time. This matters because the per-tx `Code::default()`
-/// placeholder and every EOA / empty-code load would otherwise each allocate.
-static EMPTY_JUMPDESTS: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(Vec::new()));
+std::thread_local! {
+    /// Shared empty jumpdest bitmap. `Code::default()` and any bytecode without a
+    /// `JUMPDEST` clone this (a refcount bump) instead of allocating a fresh empty
+    /// `Arc` header each time. This matters because the per-tx `Code::default()`
+    /// placeholder and every EOA / empty-code load would otherwise each allocate.
+    /// One per thread: with a single process-wide `Arc`, threads executing
+    /// transactions in parallel all bump the same reference count and contend on it.
+    static EMPTY_JUMPDESTS: Arc<[u8]> = Arc::from(Vec::new());
+}
+
+fn empty_jumpdests() -> Arc<[u8]> {
+    EMPTY_JUMPDESTS.with(Arc::clone)
+}
 
 /// The allocations an initcode [`Code`] is built in: its bytecode buffer and its
 /// jump-destination bitmap. A finished initcode hands them back through
@@ -70,6 +78,13 @@ impl InitcodeBuffer {
     pub fn is_allocated(&self) -> bool {
         self.bytecode.capacity() > 0 || self.jumpdests.is_some()
     }
+
+    /// Approximate total heap bytes retained by the bytecode buffer and jumpdest bitmap.
+    pub fn allocated_bytes(&self) -> usize {
+        self.bytecode
+            .capacity()
+            .saturating_add(self.jumpdests.as_ref().map_or(0, |bitmap| bitmap.len()))
+    }
 }
 
 /// A zeroed jump-destination bitmap of `len` bytes, in one allocation: one built in a `Vec`
@@ -105,12 +120,12 @@ fn zeroed_bitmap_in(scratch: Option<Arc<[u8]>>, len: usize) -> Arc<[u8]> {
 /// See [`Code::compute_jumpdests`] for why the scan depends on the target.
 fn mark_jumpdests(code: &[u8], bitmap: &mut [u8]) -> bool {
     #[cfg(any(
-        target_arch = "aarch64",
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "x86_64", target_feature = "ssse3")
     ))]
     let any = by_block::jumpdests(code, bitmap);
     #[cfg(not(any(
-        target_arch = "aarch64",
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "x86_64", target_feature = "ssse3")
     )))]
     let any = jumpdests_by_opcode(code, bitmap);
@@ -123,7 +138,21 @@ fn mark_jumpdests(code: &[u8], bitmap: &mut [u8]) -> bool {
 /// padding regardless of which opcode sits at the last real byte.
 pub const BYTECODE_PADDING: usize = 33;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// JUMPDEST bitmap storage for [`Code`].
+///
+/// Precomputed bytecodes (loaded from disk via [`Code::from_parts_unchecked`], empty bytecodes,
+/// and pooled initcode buffers) store the bitmap inline as `Ready(Arc<[u8]>)` with zero extra
+/// heap allocation or pointer indirection on the hot execution path. Freshly deployed bytecodes
+/// (`CREATE`/`CREATE2` outputs via [`Code::from_bytecode`]) defer scanning until first execution
+/// via `Lazy(Arc<OnceLock<Arc<[u8]>>>)` so never-called data contracts (e.g. SSTORE2 24 KiB blobs)
+/// pay zero JUMPDEST scan or bitmap allocation cost.
+#[derive(Clone, Debug)]
+enum Jumpdests {
+    Ready(Arc<[u8]>),
+    Lazy(Arc<OnceLock<Arc<[u8]>>>),
+}
+
+#[derive(Clone, Debug)]
 pub struct Code {
     // hash is only used for bytecodes stored in the DB, either for reading it from the DB
     // or with the CODEHASH opcode, which needs an account address as argument and
@@ -131,45 +160,72 @@ pub struct Code {
     // We use a bogus H256::zero() value for initcodes as there is no way for the VM or
     // endpoints to access that hash, saving one expensive Keccak hash.
     pub hash: H256,
-    /// bytecode padded with 33 zeroes (STOP opcodes, due to PUSH32) to avoid checks on the hot path.
+    /// Bytecode padded with 33 zeroes (STOP opcodes, due to PUSH32) to avoid checks on the hot path.
     bytecode: Bytes,
-    /// The real bytecode length, needed for some opcodes, `bytecode` is padded with 33 STOPs to avoid checked adds on hot loop.
+    /// The real bytecode length, needed for some opcodes; `bytecode` is padded with 33 STOPs to avoid checked adds on hot loop.
     bytecode_len: usize,
     /// One bit per bytecode byte, set when that offset holds a `JUMPDEST` that is not
-    /// part of a `PUSH` immediate. Costs `ceil(len / 8)` bytes regardless of how dense
-    /// the jump destinations are, and validating a jump is a bit test rather than a
-    /// search.
-    ///
-    /// Bytecode with no jump destination stores a zero-length bitmap ([`EMPTY_JUMPDESTS`])
-    /// rather than an all-zero one, so this is not always `ceil(len / 8)` bytes long;
-    /// [`Code::is_valid_jumpdest`] reads a missing byte as "no jump destination". Initcode
-    /// built by [`Code::from_initcode_buffer`] is the exception: it keeps the bitmap it was
-    /// built in, which can be all zero, or longer than `ceil(len / 8)` and zero past it.
-    //
-    // `Arc<[u8]>` so cloning `Code` (hot: every message-call resolves and clones
-    // the callee's code) is a refcount bump instead of deep-copying the bitmap.
-    // Serializes via serde's `rc` feature (enabled workspace-wide).
-    jumpdests: Arc<[u8]>,
+    /// part of a `PUSH` immediate. Precomputed for disk loads (`Ready`) and lazily populated
+    /// on first execution for freshly deployed `CREATE`/`CREATE2` bytecodes (`Lazy`).
+    jumpdests: Jumpdests,
+}
+
+impl PartialEq for Code {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.code() == other.code()
+    }
+}
+
+impl Eq for Code {}
+
+impl std::hash::Hash for Code {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.hash.hash(state);
+        self.code().hash(state);
+    }
 }
 
 impl Code {
+    /// Builds a padded `Code` with a lazily initialized JUMPDEST bitmap.
+    fn from_bytecode_lazy_parts(hash: H256, code: &[u8]) -> Self {
+        let bytecode_len = code.len();
+        if bytecode_len == 0 {
+            return Self {
+                hash,
+                bytecode: Bytes::from_static(&[0u8; BYTECODE_PADDING]),
+                bytecode_len: 0,
+                jumpdests: Jumpdests::Ready(empty_jumpdests()),
+            };
+        }
+        let mut padded_code = Vec::with_capacity(bytecode_len + BYTECODE_PADDING);
+        padded_code.extend_from_slice(code);
+        padded_code.extend_from_slice(&[0u8; BYTECODE_PADDING]);
+        Self {
+            hash,
+            bytecode: Bytes::from_owner(padded_code),
+            bytecode_len,
+            jumpdests: Jumpdests::Lazy(Arc::new(OnceLock::new())),
+        }
+    }
+
     // SAFETY: hash will be stored as-is, so it either needs to match
     // the real code hash (i.e. it was precomputed and we're reusing)
     // or never be read (e.g. for initcode).
     //
     // `code` is the logical, unpadded bytecode; `BYTECODE_PADDING` STOP bytes are
-    // appended internally by `from_parts_unchecked`.
+    // appended internally. The JUMPDEST bitmap is computed lazily on first execution.
     pub fn from_bytecode_unchecked(code: Bytes, hash: H256) -> Self {
-        let jumpdests = Self::compute_jumpdests(&code);
-        Self::from_parts_unchecked(hash, &code, jumpdests)
+        Self::from_bytecode_lazy_parts(hash, &code)
     }
 
     /// `code` is the logical, unpadded bytecode; `BYTECODE_PADDING` STOP bytes are
-    /// appended internally by `from_parts_unchecked`.
+    /// appended internally. The JUMPDEST bitmap is computed lazily on first execution
+    /// so never-called `CREATE`/`CREATE2` outputs skip scanning the bytecode.
     pub fn from_bytecode(code: Bytes, crypto: &dyn Crypto) -> Self {
-        let jumpdests = Self::compute_jumpdests(&code);
         let hash = H256(crypto.keccak256(code.as_ref()));
-        Self::from_parts_unchecked(hash, &code, jumpdests)
+        Self::from_bytecode_lazy_parts(hash, &code)
     }
 
     /// Builds a `Code` from precomputed parts. The caller must guarantee `hash`
@@ -188,7 +244,7 @@ impl Code {
             hash,
             bytecode: Bytes::from_owner(padded_code),
             bytecode_len,
-            jumpdests,
+            jumpdests: Jumpdests::Ready(jumpdests),
         }
     }
 
@@ -217,7 +273,7 @@ impl Code {
             hash: H256::zero(),
             bytecode: bytecode.freeze(),
             bytecode_len,
-            jumpdests,
+            jumpdests: Jumpdests::Ready(jumpdests),
         }
     }
 
@@ -227,11 +283,16 @@ impl Code {
     pub fn into_initcode_buffer(self) -> InitcodeBuffer {
         let mut bytecode = self.bytecode.try_into_mut().unwrap_or_default();
         bytecode.clear();
-        let mut jumpdests = self.jumpdests;
-        let unique = Arc::get_mut(&mut jumpdests).is_some();
+        let jumpdests = match self.jumpdests {
+            Jumpdests::Ready(mut jd) => Arc::get_mut(&mut jd).is_some().then_some(jd),
+            Jumpdests::Lazy(cell) => Arc::try_unwrap(cell)
+                .ok()
+                .and_then(OnceLock::into_inner)
+                .and_then(|mut jd| Arc::get_mut(&mut jd).is_some().then_some(jd)),
+        };
         InitcodeBuffer {
             bytecode,
-            jumpdests: unique.then_some(jumpdests),
+            jumpdests,
         }
     }
 
@@ -247,29 +308,72 @@ impl Code {
     pub fn compute_jumpdests(code: &[u8]) -> Arc<[u8]> {
         // Even an empty `Arc` allocates its reference counts.
         if code.is_empty() {
-            return EMPTY_JUMPDESTS.clone();
+            return empty_jumpdests();
         }
         let mut bitmap = zeroed_bitmap(code.len().div_ceil(8));
         let any = mark_jumpdests(code, Arc::make_mut(&mut bitmap));
         // Share the single empty bitmap for jumpless bytecode (very common: EOAs,
         // tiny contracts) so we don't keep an all-zero map; `is_valid_jumpdest`
         // reads a missing byte as "no jump destination".
-        if any { bitmap } else { EMPTY_JUMPDESTS.clone() }
+        if any { bitmap } else { empty_jumpdests() }
     }
 
     /// Whether `offset` is a valid jump destination, i.e. it holds a `JUMPDEST` that is
     /// not part of a `PUSH` immediate. Offsets past the bytecode are not valid.
     #[inline]
     pub fn is_valid_jumpdest(&self, offset: usize) -> bool {
-        self.jumpdests
+        self.jumpdests()
             .get(offset / 8)
             .is_some_and(|byte| byte & (1 << (offset % 8)) != 0)
     }
 
-    /// The raw [`Code::jumpdests`] bitmap, for persisting it alongside the bytecode.
+    /// Cold path computing a lazy JUMPDEST bitmap on first execution.
+    #[cold]
+    #[inline(never)]
+    fn jumpdests_lazy_cold<'a>(&'a self, cell: &'a OnceLock<Arc<[u8]>>) -> &'a [u8] {
+        cell.get_or_init(|| Self::compute_jumpdests(self.code()))
+    }
+
+    /// The raw [`Code::jumpdests`] bitmap, lazily computed on first access if not pre-populated.
     #[inline]
     pub fn jumpdests(&self) -> &[u8] {
-        &self.jumpdests
+        match &self.jumpdests {
+            Jumpdests::Ready(bitmap) => bitmap,
+            Jumpdests::Lazy(cell) => match cell.get() {
+                Some(bitmap) => bitmap,
+                None => self.jumpdests_lazy_cold(cell),
+            },
+        }
+    }
+
+    /// Whether the JUMPDEST bitmap has already been populated (without triggering computation).
+    #[inline]
+    pub fn has_computed_jumpdests(&self) -> bool {
+        match &self.jumpdests {
+            Jumpdests::Ready(_) => true,
+            Jumpdests::Lazy(cell) => cell.get().is_some(),
+        }
+    }
+
+    /// Conservative upper bound on the JUMPDEST bitmap length in bytes without triggering lazy
+    /// computation (exact when already initialized, `ceil(len / 8)` while lazy).
+    #[inline]
+    pub fn jumpdests_size_bound(&self) -> usize {
+        match &self.jumpdests {
+            Jumpdests::Ready(bitmap) => bitmap.len(),
+            Jumpdests::Lazy(cell) => cell
+                .get()
+                .map_or_else(|| self.bytecode_len.div_ceil(8), |bitmap| bitmap.len()),
+        }
+    }
+
+    /// Extra heap overhead of the lazy `Arc<OnceLock<Arc<[u8]>>>` wrapper (0 for `Ready` codes).
+    #[inline]
+    pub fn lazy_jumpdests_wrapper_bytes(&self) -> usize {
+        match &self.jumpdests {
+            Jumpdests::Ready(_) => 0,
+            Jumpdests::Lazy(_) => 2 * size_of::<usize>() + size_of::<OnceLock<Arc<[u8]>>>(),
+        }
     }
 
     #[inline]
@@ -305,7 +409,8 @@ impl Code {
     ///
     /// Note: an estimate. It ignores allocator overhead and the `Arc`/`Bytes` control
     /// blocks, so it slightly under-counts, and a shared allocation is attributed in
-    /// full to every entry holding it.
+    /// full to every entry holding it. Uses [`Self::jumpdests_size_bound`] so accounting
+    /// never triggers lazy JUMPDEST computation yet covers the bitmap if computed later.
     ///
     /// # Returns
     ///
@@ -313,7 +418,7 @@ impl Code {
     pub fn size(&self) -> usize {
         let hash_size = size_of::<H256>();
         let bytes_size = size_of::<Bytes>() + self.bytecode.len();
-        let bitmap_size = size_of::<Arc<[u8]>>() + self.jumpdests.len();
+        let bitmap_size = size_of::<Jumpdests>() + self.jumpdests_size_bound();
         hash_size + bytes_size + bitmap_size
     }
 }
@@ -333,7 +438,7 @@ const OP_PUSH32: u8 = 0x7F;
 /// of every iteration rather than only the ones that find a destination.
 #[cfg_attr(
     any(
-        target_arch = "aarch64",
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "x86_64", target_feature = "ssse3")
     ),
     allow(dead_code)
@@ -380,7 +485,7 @@ fn jumpdests_by_opcode(code: &[u8], bitmap: &mut [u8]) -> bool {
 ///    leaves a group is where it enters the next one, so four dependent loads pick the
 ///    walk of each group, and give where the walk enters the next block.
 #[cfg(any(
-    target_arch = "aarch64",
+    all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "x86_64", target_feature = "ssse3")
 ))]
 mod by_block {
@@ -512,7 +617,7 @@ mod by_block {
         (exits, low_stops, high_stops)
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     mod lanes {
         use core::arch::aarch64::*;
 
@@ -520,59 +625,70 @@ mod by_block {
         #[derive(Clone, Copy)]
         pub(super) struct Lanes(uint8x16_t);
 
-        // SAFETY (every `unsafe` below): NEON is part of the aarch64 baseline, and the
-        // loads and stores go through a reference to exactly 16 bytes, with no alignment
-        // requirement.
+        // SAFETY (every `unsafe` below): NEON is enabled at compile time (this module is
+        // gated on `target_feature = "neon"`, which every aarch64 target except the
+        // soft-float ones has), and the loads and stores go through a reference to
+        // exactly 16 bytes, with no alignment requirement.
         impl Lanes {
             #[inline(always)]
             pub(super) fn load(bytes: &[u8; 16]) -> Self {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); reads exactly the 16 bytes of `bytes`, unaligned loads allowed.
                 unsafe { Self(vld1q_u8(bytes.as_ptr())) }
             }
 
             #[inline(always)]
             pub(super) fn store(self, out: &mut [u8; 16]) {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); writes exactly the 16 bytes of `out`, unaligned stores allowed.
                 unsafe { vst1q_u8(out.as_mut_ptr(), self.0) }
             }
 
             #[inline(always)]
             pub(super) fn splat(byte: u8) -> Self {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vdupq_n_u8(byte)) }
             }
 
             #[inline(always)]
             pub(super) fn and(self, other: Self) -> Self {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vandq_u8(self.0, other.0)) }
             }
 
             #[inline(always)]
             pub(super) fn or(self, other: Self) -> Self {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vorrq_u8(self.0, other.0)) }
             }
 
             #[inline(always)]
             pub(super) fn add(self, other: Self) -> Self {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vaddq_u8(self.0, other.0)) }
             }
 
             #[inline(always)]
             pub(super) fn sub(self, other: Self) -> Self {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vsubq_u8(self.0, other.0)) }
             }
 
             /// All ones in the lanes that are equal, zero in the others.
             #[inline(always)]
             pub(super) fn eq(self, other: Self) -> Self {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vceqq_u8(self.0, other.0)) }
             }
 
             #[inline(always)]
             pub(super) fn max(self, other: Self) -> Self {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vmaxq_u8(self.0, other.0)) }
             }
 
             /// Lane `i` of `self` for each lane `i` of `indices` below 16, zero for the rest.
             #[inline(always)]
             pub(super) fn lookup(self, indices: Self) -> Self {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe { Self(vqtbl1q_u8(self.0, indices.0)) }
             }
 
@@ -583,6 +699,7 @@ mod by_block {
             /// pack them into one `u64`.
             #[inline(always)]
             pub(super) fn bits(masks: [Self; 4]) -> u64 {
+                // SAFETY: NEON (enabled for this build: see the module's `cfg`); register-only, no memory access.
                 unsafe {
                     let position_bits = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
                     let [a, b, c, d] = masks.map(|m| vandq_u8(m.0, position_bits));
@@ -607,47 +724,56 @@ mod by_block {
         impl Lanes {
             #[inline(always)]
             pub(super) fn load(bytes: &[u8; 16]) -> Self {
+                // SAFETY: SSE2 (x86_64 baseline); reads exactly the 16 bytes of `bytes`, unaligned loads allowed.
                 unsafe { Self(_mm_loadu_si128(bytes.as_ptr().cast())) }
             }
 
             #[inline(always)]
             pub(super) fn store(self, out: &mut [u8; 16]) {
+                // SAFETY: SSE2 (x86_64 baseline); writes exactly the 16 bytes of `out`, unaligned stores allowed.
                 unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), self.0) }
             }
 
             #[inline(always)]
             pub(super) fn splat(byte: u8) -> Self {
+                // SAFETY: SSE2 (x86_64 baseline); register-only, no memory access.
                 unsafe { Self(_mm_set1_epi8(byte as i8)) }
             }
 
             #[inline(always)]
             pub(super) fn and(self, other: Self) -> Self {
+                // SAFETY: SSE2 (x86_64 baseline); register-only, no memory access.
                 unsafe { Self(_mm_and_si128(self.0, other.0)) }
             }
 
             #[inline(always)]
             pub(super) fn or(self, other: Self) -> Self {
+                // SAFETY: SSE2 (x86_64 baseline); register-only, no memory access.
                 unsafe { Self(_mm_or_si128(self.0, other.0)) }
             }
 
             #[inline(always)]
             pub(super) fn add(self, other: Self) -> Self {
+                // SAFETY: SSE2 (x86_64 baseline); register-only, no memory access.
                 unsafe { Self(_mm_add_epi8(self.0, other.0)) }
             }
 
             #[inline(always)]
             pub(super) fn sub(self, other: Self) -> Self {
+                // SAFETY: SSE2 (x86_64 baseline); register-only, no memory access.
                 unsafe { Self(_mm_sub_epi8(self.0, other.0)) }
             }
 
             /// All ones in the lanes that are equal, zero in the others.
             #[inline(always)]
             pub(super) fn eq(self, other: Self) -> Self {
+                // SAFETY: SSE2 (x86_64 baseline); register-only, no memory access.
                 unsafe { Self(_mm_cmpeq_epi8(self.0, other.0)) }
             }
 
             #[inline(always)]
             pub(super) fn max(self, other: Self) -> Self {
+                // SAFETY: SSE2 (x86_64 baseline); register-only, no memory access.
                 unsafe { Self(_mm_max_epu8(self.0, other.0)) }
             }
 
@@ -658,6 +784,7 @@ mod by_block {
                 // PSHUFB zeroes the lanes whose index has its top bit set and otherwise
                 // uses the index's low 4 bits. Adding 0x70 sets the top bit of 16..=143
                 // and keeps the low 4 bits of 0..=15.
+                // SAFETY: SSSE3 (enabled for this build, see the `cfg` on `by_block`); register-only, no memory access.
                 unsafe {
                     let indices = _mm_add_epi8(indices.0, _mm_set1_epi8(0x70));
                     Self(_mm_shuffle_epi8(self.0, indices))
@@ -668,6 +795,7 @@ mod by_block {
             #[inline(always)]
             pub(super) fn bits(masks: [Self; 4]) -> u64 {
                 masks.iter().enumerate().fold(0, |bits, (i, m)| {
+                    // SAFETY: SSE2 (x86_64 baseline); register-only, no memory access.
                     let lanes = unsafe { _mm_movemask_epi8(m.0) } as u16;
                     bits | (u64::from(lanes) << (16 * i))
                 })
@@ -714,17 +842,13 @@ impl Serialize for Code {
 impl<'de> Deserialize<'de> for Code {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         // `jump_targets` is read only to consume its bytes (layout compatibility);
-        // the bitmap is always recomputed from `code`.
+        // the bitmap is computed lazily from `code` on first execution.
         let CodeSerde {
             hash,
             code,
             jump_targets: _,
         } = CodeSerde::deserialize(deserializer)?;
-        Ok(Self::from_parts_unchecked(
-            hash,
-            &code,
-            Self::compute_jumpdests(&code),
-        ))
+        Ok(Self::from_bytecode_unchecked(code, hash))
     }
 }
 
@@ -792,7 +916,7 @@ impl Default for Code {
             bytecode: Bytes::from_static(&[0u8; BYTECODE_PADDING]),
             bytecode_len: 0,
             hash: *EMPTY_KECCAK_HASH,
-            jumpdests: EMPTY_JUMPDESTS.clone(),
+            jumpdests: Jumpdests::Ready(empty_jumpdests()),
         }
     }
 }
@@ -859,13 +983,88 @@ impl RLPDecode for AccountInfo {
 }
 
 impl RLPEncode for AccountState {
+    #[inline]
     fn encode(&self, buf: &mut dyn bytes::BufMut) {
-        Encoder::new(buf)
-            .encode_field(&self.nonce)
-            .encode_field(&self.balance)
-            .encode_field(&self.storage_root)
-            .encode_field(&self.code_hash)
-            .finish();
+        let payload_len = self.nonce.length()
+            + self.balance.length()
+            + self.storage_root.length()
+            + self.code_hash.length();
+        ethrex_rlp::encode::encode_length(payload_len, buf);
+        self.nonce.encode(buf);
+        self.balance.encode(buf);
+        self.storage_root.encode(buf);
+        self.code_hash.encode(buf);
+    }
+
+    #[inline]
+    fn length(&self) -> usize {
+        let payload_len = self.nonce.length()
+            + self.balance.length()
+            + self.storage_root.length()
+            + self.code_hash.length();
+        ethrex_rlp::encode::list_length(payload_len)
+    }
+
+    #[inline]
+    fn encode_to_vec(&self) -> Vec<u8> {
+        let nonce_start = if self.nonce < 0x80 {
+            8
+        } else {
+            (self.nonce.leading_zeros() / 8) as usize
+        };
+        let nonce_enc_len = if self.nonce < 0x80 {
+            1
+        } else {
+            1 + (8 - nonce_start)
+        };
+
+        let balance_lz = self.balance.leading_zeros();
+        let balance_single = balance_lz >= 249;
+        let balance_start = if balance_single {
+            32
+        } else {
+            (balance_lz / 8) as usize
+        };
+        let balance_enc_len = if balance_single {
+            1
+        } else {
+            1 + (32 - balance_start)
+        };
+
+        // Two 32-byte hashes (storage_root, code_hash): each is 0xa0 + 32 bytes = 33 bytes.
+        // payload_len is always in [68, 108], so the list header is always [0xf8, payload_len].
+        let payload_len = nonce_enc_len + balance_enc_len + 66;
+        let mut buf = Vec::with_capacity(2 + payload_len);
+        buf.push(0xf8);
+        buf.push(payload_len as u8);
+
+        if self.nonce == 0 {
+            buf.push(0x80);
+        } else if self.nonce < 0x80 {
+            buf.push(self.nonce as u8);
+        } else {
+            let nonce_be = self.nonce.to_be_bytes();
+            let suffix = &nonce_be[nonce_start..];
+            buf.push(0x80 + suffix.len() as u8);
+            buf.extend_from_slice(suffix);
+        }
+
+        if balance_lz == 256 {
+            buf.push(0x80);
+        } else if balance_single {
+            buf.push(self.balance.low_u32() as u8);
+        } else {
+            let balance_be = self.balance.to_big_endian();
+            let suffix = &balance_be[balance_start..];
+            buf.push(0x80 + suffix.len() as u8);
+            buf.extend_from_slice(suffix);
+        }
+
+        buf.push(0xa0);
+        buf.extend_from_slice(self.storage_root.as_bytes());
+        buf.push(0xa0);
+        buf.extend_from_slice(self.code_hash.as_bytes());
+        buf
     }
 }
 
@@ -1146,7 +1345,7 @@ mod test {
     // On these targets `compute_jumpdests` runs `by_block`, so the scan it replaces only
     // runs here, as the reference: both must give the same bitmap.
     #[cfg(any(
-        target_arch = "aarch64",
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "x86_64", target_feature = "ssse3")
     ))]
     mod by_block_against_the_scan {
@@ -1164,6 +1363,10 @@ mod test {
         /// groups and 64-byte blocks, so every PUSH below crosses each boundary, and is cut
         /// short by the end of the code.
         #[test]
+        #[cfg_attr(
+            miri,
+            ignore = "about 180,000 codes: too slow under Miri; see miri_sized_boundaries"
+        )]
         fn matches_around_group_and_block_boundaries() {
             // STOP, JUMPDEST, the shortest PUSHes, the ones that fill a group with their
             // immediates or come a byte short or over, and the longest ones.
@@ -1202,9 +1405,38 @@ mod test {
             }
         }
 
+        /// A cut-down `matches_around_group_and_block_boundaries` that Miri can run in
+        /// seconds: every SIMD lane operation (the `unsafe` in `lanes`) still runs on
+        /// codes that end inside a group, on a group boundary, and past a block, with
+        /// PUSHes placed at and around each boundary.
+        #[test]
+        fn miri_sized_boundaries() {
+            const BYTES: [u8; 6] = [
+                0x00,
+                OP_JUMPDEST,
+                OP_PUSH1,
+                OP_PUSH1 + 15,
+                OP_PUSH1 + 16,
+                OP_PUSH32,
+            ];
+            const OFFSETS: [usize; 13] = [0, 1, 14, 15, 16, 17, 31, 32, 47, 63, 64, 65, 128];
+            for filler in [OP_JUMPDEST, OP_PUSH1] {
+                for len in [16, 17, 129] {
+                    for at in OFFSETS.into_iter().filter(|&at| at < len) {
+                        for first in BYTES {
+                            let mut code = vec![filler; len];
+                            code[at] = first;
+                            assert_same_jumpdests(&code);
+                        }
+                    }
+                }
+            }
+        }
+
         /// Random code up to 4 KiB long, over byte mixes that make the scan's branches
         /// unpredictable.
         #[test]
+        #[cfg_attr(miri, ignore = "800 codes of up to 4 KiB: too slow under Miri")]
         fn matches_on_random_code() {
             // xorshift64, so every run checks the same inputs.
             let mut state = 0x9E37_79B9_7F4A_7C15_u64;
@@ -1325,5 +1557,105 @@ mod test {
         let rebuilt = Code::from_initcode_buffer(code.into_initcode_buffer());
 
         assert!(rebuilt.is_empty());
+    }
+
+    #[test]
+    fn lazy_jumpdests_skips_scan_for_24kb_data_contract_and_computes_on_demand() {
+        // 24 KiB SSTORE2-like payload with both real JUMPDEST (0x5b) and PUSH32-masked 0x5b bytes.
+        let mut raw = vec![0x5b; 24 * 1024];
+        // Offset 0: PUSH32 followed by 32 bytes of 0x5b (offsets 1..=32 are NOT valid JUMPDESTs).
+        raw[0] = 0x7f;
+        // Offset 33 is a real JUMPDEST (0x5b).
+        let bytes = Bytes::from(raw);
+        let lazy = Code::from_bytecode(bytes.clone(), &NativeCrypto);
+
+        assert!(
+            !lazy.has_computed_jumpdests(),
+            "Code::from_bytecode must not eagerly scan 24 KiB deployed data contracts"
+        );
+        // Conservative memory accounting must not trigger lazy computation yet must cover the bitmap.
+        assert!(lazy.size() >= bytes.len() + bytes.len().div_ceil(8));
+        assert!(
+            !lazy.has_computed_jumpdests(),
+            "Code::size must not force lazy JUMPDEST computation"
+        );
+
+        // Equality and hashing against an eagerly constructed Code must match without forcing computation.
+        let eager = Code::from_parts_unchecked(
+            lazy.hash,
+            bytes.as_ref(),
+            Code::compute_jumpdests(bytes.as_ref()),
+        );
+        assert!(eager.has_computed_jumpdests());
+        assert_eq!(lazy, eager);
+        assert!(
+            !lazy.has_computed_jumpdests(),
+            "PartialEq must not force lazy JUMPDEST computation"
+        );
+
+        // First jump validation computes the bitmap lazily and matches the eager bitmap bit-for-bit.
+        assert!(!lazy.is_valid_jumpdest(0));
+        assert!(lazy.has_computed_jumpdests());
+        for off in 1..=32 {
+            assert!(!lazy.is_valid_jumpdest(off), "PUSH32 immediate at {off}");
+        }
+        assert!(lazy.is_valid_jumpdest(33));
+        assert!(lazy.is_valid_jumpdest(24 * 1024 - 1));
+        assert_eq!(lazy.jumpdests(), eager.jumpdests());
+    }
+
+    #[test]
+    fn account_state_encode_to_vec_matches_rlp_encode_across_edge_cases() {
+        let mut nonces = vec![0u64, 1, 2, 0x7e, 0x7f, 0x80, 0x81, u64::MAX];
+        for bytes in 1..8u32 {
+            let boundary = 1u64 << (bytes * 8);
+            nonces.push(boundary - 1);
+            nonces.push(boundary);
+            nonces.push(boundary + 1);
+        }
+
+        let mut balances = vec![
+            U256::zero(),
+            U256::from(1u64),
+            U256::from(0x7eu64),
+            U256::from(0x7fu64),
+            U256::from(0x80u64),
+            U256::from(0x81u64),
+            U256::MAX,
+        ];
+        for bytes in 1..32usize {
+            let boundary = U256::one() << (bytes * 8);
+            balances.push(boundary - U256::one());
+            balances.push(boundary);
+            balances.push(boundary + U256::one());
+        }
+
+        let mut storage_bytes = [0u8; 32];
+        let mut code_bytes = [0u8; 32];
+        for i in 0..32 {
+            storage_bytes[i] = i as u8;
+            code_bytes[i] = (0x80 + i) as u8;
+        }
+        let storage_root = H256(storage_bytes);
+        let code_hash = H256(code_bytes);
+
+        for &nonce in &nonces {
+            for &balance in &balances {
+                let state = AccountState {
+                    nonce,
+                    balance,
+                    storage_root,
+                    code_hash,
+                };
+                let mut generic = Vec::new();
+                state.encode(&mut generic);
+                let fast = state.encode_to_vec();
+                assert_eq!(
+                    fast, generic,
+                    "AccountState::encode_to_vec mismatch for nonce={nonce}, balance={balance}"
+                );
+                assert_eq!(fast.len(), state.length());
+            }
+        }
     }
 }

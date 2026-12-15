@@ -80,6 +80,7 @@ fn minimal_batch(number: BlockNumber, parent_hash: H256) -> (Block, UpdateBatch)
     let batch = UpdateBatch {
         account_updates: vec![],
         storage_updates: vec![],
+        wiped_storages: vec![],
         receipts: vec![(block.hash(), vec![])],
         blocks: vec![block.clone()],
         code_updates: vec![],
@@ -491,6 +492,7 @@ async fn batch_path_advances_flushed_upto() {
     let batch = UpdateBatch {
         account_updates: vec![],
         storage_updates: vec![],
+        wiped_storages: vec![],
         receipts,
         blocks,
         code_updates: vec![],
@@ -1063,6 +1065,7 @@ async fn shutdown_does_not_force_commit_trie_layers() {
         let batch_a = UpdateBatch {
             account_updates: vec![(Nibbles::from_hex(key_a.clone()), vec![0x42])],
             storage_updates: vec![],
+            wiped_storages: vec![],
             receipts: vec![(hash_a, vec![])],
             blocks: vec![block_a],
             code_updates: vec![],

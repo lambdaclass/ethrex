@@ -95,7 +95,10 @@ async fn request_bodies_with_retry(
 /// on them fails forever with `state root missing`, so full sync must keep and re-execute
 /// them rather than skip them as "already canonical".
 pub fn is_resume_point(store: &Store, header: &BlockHeader) -> Result<bool, SyncError> {
-    Ok(store.is_canonical_sync(header.hash())? && store.has_state_root(header.state_root)?)
+    let hash = header.hash();
+    Ok(!store.is_block_stashed_accepted(hash)
+        && store.is_canonical_sync(hash)?
+        && store.has_state_root(header.state_root)?)
 }
 
 /// Whether the forkchoice head is already executed locally: its header is known and its
@@ -107,10 +110,16 @@ pub fn is_resume_point(store: &Store, header: &BlockHeader) -> Result<bool, Sync
 /// right after `engine_newPayload` executes the block, the follow-up FCU that would
 /// canonicalize it has not been applied yet.
 pub fn sync_head_executed(store: &Store, sync_head: H256) -> Result<bool, SyncError> {
-    match store.get_block_header_by_hash(sync_head)? {
-        Some(header) => Ok(store.has_state_root(header.state_root)?),
-        None => Ok(false),
+    // Read the header BEFORE checking `is_block_stashed_accepted` so this matches the
+    // mark-before-persist ordering in `stash_accepted_block`: a concurrent stash that marks
+    // and then writes the header cannot slip between a negative marker check and a header hit.
+    let Some(header) = store.get_block_header_by_hash(sync_head)? else {
+        return Ok(false);
+    };
+    if store.is_block_stashed_accepted(sync_head) {
+        return Ok(false);
     }
+    Ok(store.has_state_root(header.state_root)?)
 }
 
 /// Index of the first resume point in a single newest->oldest header batch, or `None` if the
@@ -428,6 +437,7 @@ pub async fn sync_cycle_full(
             // past the executed state.
             let state_head = start_block_number.saturating_sub(1);
             diagnostics.write().await.executed_head = state_head;
+            store.notify_sync_status_changed();
             if start_block_number <= canonical_head {
                 warn!(
                     state_head,
@@ -756,6 +766,8 @@ async fn add_blocks_in_batch(
         )
         .await?;
 
+    blockchain.cancel_superseded_payload_builds().await;
+
     let execution_time: f64 = execution_start.elapsed().as_millis() as f64 / 1000.0;
     let blocks_per_second = blocks_len as f64 / execution_time;
 
@@ -799,8 +811,11 @@ async fn run_blocks_pipeline(
     bals: Vec<Option<BlockAccessList>>,
 ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
     tokio::task::spawn_blocking(move || {
-        let mut last_valid_hash = H256::default();
-        for (block, bal) in blocks.into_iter().zip(bals.into_iter()) {
+        let mut last_valid_hash = blocks
+            .first()
+            .map(|block| block.header.parent_hash)
+            .unwrap_or_default();
+        for (block, bal) in blocks.into_iter().zip(bals) {
             let block_hash = block.hash();
             blockchain
                 .add_block_pipeline_bounded(block, bal.map(Arc::new), DB_COMMIT_THRESHOLD)

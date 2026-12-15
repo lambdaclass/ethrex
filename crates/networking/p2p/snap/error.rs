@@ -83,6 +83,10 @@ pub enum SnapError {
     #[error("Task panicked: {0}")]
     TaskPanic(String),
 
+    /// Serving request was cancelled (e.g. peer disconnected or node shutting down)
+    #[error("Snap serving request cancelled")]
+    Cancelled,
+
     /// Invalid data received from peer
     #[error("Invalid data received")]
     InvalidData,

@@ -96,18 +96,31 @@ Before publishing the release, run through the following checks using the pre-re
 - [ ] Upgrade `ethrex-teku`
 - [ ] Upgrade `ethrex-grandine`
 - [ ] Launch multisync on `ethrex-multisync-main`
-- [ ] Upgrade a local L2 created with the previous version and run the integration tests
+- [ ] Upgrade an L2 created with the previous version, with and without downtime, and run the integration tests, on the GPU server (`l2-gpu`) with the SP1 prover
 - [ ] Run the L2 integration tests with a SP1 prover on the GPU server (`l2-gpu`)
 
-The commands for each target follow. The host roster changes between releases — fill in the ones you run and leave the placeholders for the rest. Replace `vX.Y.Z-rc.W` / `release/vX.Y.Z` with the version under test.
+The commands for each target follow. The host roster changes between releases — fill in the ones you run and leave the placeholders for the rest. Replace `vX.Y.Z-rc.W` / `release/vX.Y.Z` with the version under test, and `A.B.C[-rc.N]` with the ethlambda version paired with it.
 
 #### `ethrex-ethdocker-mainnet`
+
+This host is part of both the ethrex and the ethlambda release processes. It always runs ethrex and ethlambda together, each at its latest release or at its active release candidate:
+
+| Testing | ethrex | ethlambda |
+|---------|--------|-----------|
+| An ethrex RC, no ethlambda RC active | the ethrex RC | the latest ethlambda release |
+| An ethlambda RC, no ethrex RC active | the latest ethrex release | the ethlambda RC |
+| Both RCs | the ethrex RC | the ethlambda RC |
+
+So when releasing ethrex, keep ethlambda at its latest release unless an ethlambda RC is also under test; then pair the two RCs.
+
+The consensus client runs through eth-docker's own `ethlambda-cl-only.yml` (`CORE_FILES=ethrex.yml:ethlambda-cl-only.yml` in `.env`). `./ethd update` and `./ethd up` handle it like any other eth-docker client, so a release here only takes the two versions below. `ETHREX_SRC_BUILD_TARGET` is an ethrex git tag, with its leading `v`. `ETHLAMBDA_DOCKER_TAG` is a `ghcr.io/lambdaclass/ethlambda` image tag, which has none.
 
 ```bash
 ssh admin@ethrex-ethdocker-mainnet
 cd eth-docker/
-# In .env, set the release tag on this line:
+# In .env, set both clients on these lines:
 #   ETHREX_SRC_BUILD_TARGET=vX.Y.Z-rc.W
+#   ETHLAMBDA_DOCKER_TAG=A.B.C          # or A.B.C-rc.N while an ethlambda RC is active
 nano .env
 ./ethd update
 ./ethd up
@@ -146,22 +159,45 @@ tmux new-session -d -s ethrex \
 
 #### `ethrex-multisync-main`
 
+This host is also shared with the ethlambda release process. Every network runs ethrex with ethlambda as its consensus client, paired as on `ethrex-ethdocker-mainnet`: each at its latest release or at its active release candidate. `MULTISYNC_BRANCH` picks the ethrex code to build. `ETHLAMBDA_IMAGE` picks the ethlambda image; left unset, it is `ghcr.io/lambdaclass/ethlambda:latest`, the latest ethlambda release. Pin it anyway: the command then records the pairing, and the pairing holds if ethlambda publishes a release mid-run, since every cycle pulls the image again.
+
 ```bash
 ssh admin@ethrex-multisync-main
 cd ethrex/tooling/sync/
 tmux kill-session -t sync 2>/dev/null || true   # drop a leftover sync session from a previous RC
-tmux new-session -d -s sync "make multisync-loop-auto MULTISYNC_BRANCH=release/vX.Y.Z 2>&1"
+tmux new-session -d -s sync "make multisync-loop-auto MULTISYNC_BRANCH=release/vX.Y.Z ETHLAMBDA_IMAGE=ghcr.io/lambdaclass/ethlambda:A.B.C 2>&1"
 ```
+
+While an ethlambda RC is active, use `ETHLAMBDA_IMAGE=ghcr.io/lambdaclass/ethlambda:A.B.C-rc.N`. To test an ethlambda RC with no ethrex RC active, set `MULTISYNC_BRANCH` to the latest ethrex release tag (e.g. `vX.Y.Z`).
+
+`multisync-loop-auto` checks `MULTISYNC_BRANCH` out in the same tree it reads `docker-compose.multisync.yaml` from, so `ETHLAMBDA_IMAGE` only takes effect on a branch or tag whose compose file already runs ethlambda. On an older one, the cycle runs that ref's consensus client and ignores `ETHLAMBDA_IMAGE`.
 
 Check progress later with `tmux attach -t sync` (detach with `Ctrl-b` then `d`).
 
-#### Local L2 upgrade + integration tests
+#### L2 upgrade + integration tests (`l2-gpu`)
 
 See [Upgrade test](l2/upgrade-test.md) for the full procedure.
+
+It upgrades twice from the previous release: with downtime, restarting the sequencer on the new release over the old data directory, and without downtime, handing block production over to a new-release sequencer at a chosen block. Run both: the restart is the only path that opens an old data directory with the new release, and the handover is the only one where a new-release sequencer syncs the chain over p2p and commits blocks the old release produced.
+
+Run it on `l2-gpu` with `--backend sp1`, not locally with `--backend exec`. The
+`exec` backend produces no proof, so it never consults a verification key — and
+the verification key is exactly what an upgrade changes. Batches are committed
+under `keccak(VERGEN_GIT_SHA)`, baked into the binary at build time, and
+`commitBatch` rejects a commit hash the deployment holds no key for, so an
+upgraded sequencer commits nothing at all until the new release's key is
+registered. Under `exec` that whole class of upgrade failure is invisible.
+
+Both L2 checks share the ports and datadirs on `l2-gpu`, so run them one after
+the other, not concurrently.
 
 #### L2 integration tests with a SP1 prover (`l2-gpu`)
 
 See [L2 integration tests with a SP1 GPU prover](l2/sp1-gpu-integration-test.md) for the full procedure.
+
+This one deploys the new version from scratch; the upgrade test above covers the
+path from the previous release. Keep both: a release can deploy cleanly and still
+fail to upgrade, and the reverse.
 
 ### Publish
 

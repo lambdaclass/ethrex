@@ -30,6 +30,8 @@ pub enum PeerConnectionError {
     NoMatchingCapabilities,
     #[error("Too many peers")]
     TooManyPeers,
+    #[error("Already connected to this peer")]
+    AlreadyConnected,
     #[error("Outbound send to peer timed out")]
     OutboundSendTimeout,
     #[error("Outbound queue full (peer not keeping up)")]
@@ -143,6 +145,7 @@ impl From<SnapError> for PeerConnectionError {
             SnapError::Store(e) => PeerConnectionError::StoreError(e),
             SnapError::Protocol(e) => e,
             SnapError::BadRequest(msg) => PeerConnectionError::BadRequest(msg),
+            SnapError::Cancelled => PeerConnectionError::Disconnected,
             other => PeerConnectionError::InternalError(other.to_string()),
         }
     }

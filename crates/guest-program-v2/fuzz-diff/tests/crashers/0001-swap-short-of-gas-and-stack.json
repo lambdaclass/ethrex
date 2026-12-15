@@ -1,0 +1,59 @@
+{
+  "id": "0001-swap-short-of-gas-and-stack",
+  "fork": "amsterdam",
+  "checks": "SWAP and DUP charge GAS_VERY_LOW before they check the stack (vm/instructions/stack.py swap_n, dup_n): SWAP1 on an empty stack with under 3 gas halts with OutOfGas.",
+  "case": {
+    "env": {
+      "coinbase": "0x5cbdd86a2fa8dc4bddd8a8f69dba48572eec07fb",
+      "gasLimit": "0x3938700",
+      "number": "0x7dad89",
+      "timestamp": "0x640816254f",
+      "prevRandao": "0xda11ab13474203d1fb46b263346eef9aa744c1097b5c6ab9875071afdba89d9b",
+      "baseFee": "0x15836",
+      "excessBlobGas": "0x0",
+      "slotNumber": "0x1dd44211"
+    },
+    "pre": {
+      "0x5cbdd86a2fa8dc4bddd8a8f69dba48572eec07fb": {
+        "nonce": "0x0",
+        "balance": "0xd5c967396849dfe563f3e58de4a43c470e4aae3f7b45c6fb",
+        "code": "0x",
+        "storage": {}
+      },
+      "0xc0de000000000000000000000000000000000001": {
+        "nonce": "0x2",
+        "balance": "0x169eb11ce6f7f9",
+        "code": "0x90",
+        "storage": {}
+      }
+    },
+    "tx": {
+      "type": "0x4",
+      "chainId": "0x1",
+      "nonce": "0x0",
+      "gasLimit": "0x5920",
+      "gasPrice": "0x159cb",
+      "priorityFee": "0x12db1",
+      "to": "0xc0de000000000000000000000000000000000001",
+      "value": "0x0",
+      "data": "0x",
+      "accessList": [],
+      "maxFeePerBlobGas": "0x0",
+      "blobHashes": [],
+      "authorizations": [
+        {
+          "chainId": "0x0",
+          "address": "0x0000000000000000000000000000000000000000",
+          "nonce": "0x0",
+          "key": "0x5555555555555555555555555555555555555555555555555555555555555555",
+          "signature": "bad-parity",
+          "authority": "0xe1fae9b4fab2f5726677ecfa912d96b0b683e6a9"
+        }
+      ],
+      "key": "0x3333333333333333333333333333333333333333333333333333333333333333",
+      "signature": "valid",
+      "sender": "0x5cbdd86a2fa8dc4bddd8a8f69dba48572eec07fb",
+      "raw": "0x04f8c6018083012db1830159cb82592094c0de0000000000000000000000000000000000018080c0f85cf85a809400000000000000000000000000000000000000008002a0688d98d5f0c2892e3cc55b7459a4e0ed81644df13b504dd8dc8d7c1828af6499a0111a40fa43a045555b20770f96207443f62910250ed65b8ef0544a23cafd3c4701a045a360f4a298415efab3ccb99f19765d4439a0b42c1f6900d409608e02e83dc5a06f806e6684e3e60fc96e0c7fa16bc1ce2306abd92226f17e032f9daf09f161fd"
+    }
+  }
+}

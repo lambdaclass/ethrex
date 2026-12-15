@@ -75,6 +75,7 @@ fn random_legacy_tx(rng: &mut impl Rng) -> LegacyTransaction {
         s: U256(rng.random()),
         inner_hash: OnceCell::new(),
         sender_cache: OnceCell::new(),
+        verified_digest: Default::default(),
     }
 }
 
@@ -89,12 +90,13 @@ fn random_eip1559_tx(rng: &mut impl Rng) -> EIP1559Transaction {
         value: U256(rng.random()),
         data: Bytes::from((0..32).map(|_| rng.random::<u8>()).collect::<Vec<_>>()),
         access_list: vec![],
-        signature_y_parity: rng.random(),
+        signature_y_parity: rng.random::<u8>().into(),
         signature_r: U256(rng.random()),
         signature_s: U256(rng.random()),
         inner_hash: OnceCell::new(),
         sender_cache: OnceCell::new(),
         cached_canonical: OnceCell::new(),
+        verified_digest: Default::default(),
     }
 }
 

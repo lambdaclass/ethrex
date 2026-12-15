@@ -1,0 +1,45 @@
+[package]
+name = "crypto"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+primitives = { path = "../primitives" }
+
+# Host-only test oracles. Declared for non-zkVM targets only, so no build for the
+# ZisK target can pull one in, whatever features are enabled.
+[target.'cfg(not(target_os = "zkvm"))'.dependencies]
+sha2 = { version = "=0.11.1", optional = true }
+ripemd = { version = "=0.2.0", optional = true }
+k256 = { version = "=0.14.0", optional = true }
+p256 = { version = "=0.14.0", optional = true }
+ark-bn254 = { version = "=0.6.0", optional = true }
+ark-ec = { version = "=0.6.0", optional = true }
+ark-ff = { version = "=0.6.0", optional = true }
+blst = { version = "=0.3.17", optional = true }
+c-kzg = { version = "=2.1.8", optional = true }
+tiny-keccak = { version = "=2.0.2", optional = true, features = ["keccak"] }
+
+[target.'cfg(all(target_os = "zkvm", target_vendor = "zisk"))'.dependencies]
+zkvm-interface = { git = "https://github.com/eth-act/zkvm-standards", rev = "d1191c57b5c19c13e4ad3520adf08fa75bb8db4d" }
+
+[dev-dependencies]
+crypto = { path = ".", features = ["host"] }
+
+[features]
+host = ["dep:sha2", "dep:ripemd", "dep:k256", "dep:p256", "dep:ark-bn254", "dep:ark-ec", "dep:ark-ff", "dep:blst", "dep:c-kzg", "dep:tiny-keccak"]
+# The keccak repeat cache of the ZisK arm: the software memo over 20-, 32- and 64-byte inputs
+# by default, ZisK's keccak-f cache fcalls with this feature, which catch a repeated
+# permutation at any input length.
+keccakf-cache = []
+# ZisK profile tags per component and per precompile (`profile`), which ziskemu's `-X` report
+# aggregates per tag name for a profile run; bin/zisk's `profiling` feature turns it on. Such
+# an ELF is never proved.
+profiling = []
+
+[lints.rust]
+# ZisK's target vendor is unknown to the host compiler's cfg list.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_vendor, values("zisk"))'] }

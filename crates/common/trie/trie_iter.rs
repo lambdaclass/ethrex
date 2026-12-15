@@ -4,7 +4,7 @@ use alloc::{boxed::Box, vec::Vec};
 use core::cmp::Ordering;
 
 use crate::{
-    PathRLP, Trie, TrieDB, TrieError, ValueRLP,
+    InconsistentTreeError, PathRLP, Trie, TrieDB, TrieError, ValueRLP,
     nibbles::Nibbles,
     node::{Node, NodeRef},
 };
@@ -16,6 +16,10 @@ pub struct TrieIterator {
     // The stack is really used as a convoluted FIFO, so elements are added in the reverse order they will be popped.
     // This avoids extra copies caused by taking elements from the front.
     stack: Vec<(Nibbles, NodeRef)>,
+    /// First database, RLP-decode, missing-node, or hash-mismatch error observed during
+    /// [`Self::advance`] or [`Self::next`], so callers like `flatkeyvalue_generator` never
+    /// confuse an aborted traversal with clean exhaustion.
+    last_error: Option<TrieError>,
 }
 
 impl TrieIterator {
@@ -24,7 +28,17 @@ impl TrieIterator {
         if trie.root.is_valid() {
             stack.push((Nibbles::default(), trie.root));
         }
-        Self { db: trie.db, stack }
+        Self {
+            db: trie.db,
+            stack,
+            last_error: None,
+        }
+    }
+
+    /// Takes and returns the first trie/database error encountered during iteration or seek,
+    /// if any. Callers requiring completeness MUST check this after exhausting the iterator.
+    pub fn take_error(&mut self) -> Option<TrieError> {
+        self.last_error.take()
     }
 
     /// Position the iterator to the first leaf >= key.
@@ -44,13 +58,24 @@ impl TrieIterator {
             mut target_nibbles: Nibbles,
             node: NodeRef,
             new_stack: &mut Vec<(Nibbles, NodeRef)>,
+            last_error: &mut Option<TrieError>,
         ) -> Result<(), TrieError> {
-            let Some(mut next_node) = node
-                .get_node_checked(db, prefix_nibbles.clone())
-                .ok()
-                .flatten()
-            else {
-                return Ok(());
+            let mut next_node = match node.get_node_checked(db, prefix_nibbles.clone()) {
+                Ok(Some(n)) => n,
+                Ok(None) => {
+                    if last_error.is_none() {
+                        *last_error = Some(TrieError::InconsistentTree(Box::new(
+                            InconsistentTreeError::RootNotFoundNoHash,
+                        )));
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    if last_error.is_none() {
+                        *last_error = Some(err);
+                    }
+                    return Ok(());
+                }
             };
             match Arc::make_mut(&mut next_node) {
                 Node::Branch(branch_node) => {
@@ -68,11 +93,12 @@ impl TrieIterator {
                             target_nibbles,
                             child.clone(),
                             new_stack,
+                            last_error,
                         )?;
                     }
                     // Because we can't add the branch, we need to add the valid greater children.
-                    for i in choice + 1..16 {
-                        let child = &branch_node.choices[i];
+                    for (offset, child) in branch_node.choices[choice + 1..16].iter().enumerate() {
+                        let i = choice + 1 + offset;
                         if child.is_valid() {
                             new_stack.push((prefix_nibbles.append_new(i as u8), child.clone()));
                         }
@@ -103,6 +129,7 @@ impl TrieIterator {
                                 target_nibbles.clone(),
                                 extension_node.child.clone(),
                                 new_stack,
+                                last_error,
                             )
                         }
                     }
@@ -130,6 +157,7 @@ impl TrieIterator {
             target_nibbles,
             root_ref,
             &mut self.stack,
+            &mut self.last_error,
         )?;
         // We add nodes before recursing, so they're backwards.
         self.stack.reverse();
@@ -146,10 +174,25 @@ impl Iterator for TrieIterator {
         };
         // Fetch the last node in the stack
         let (mut path, next_node_ref) = self.stack.pop()?;
-        let next_node = next_node_ref
-            .get_node_checked(self.db.as_ref(), path.clone())
-            .ok()
-            .flatten()?;
+        let next_node = match next_node_ref.get_node_checked(self.db.as_ref(), path.clone()) {
+            Ok(Some(node)) => node,
+            Ok(None) => {
+                if self.last_error.is_none() {
+                    self.last_error = Some(TrieError::InconsistentTree(Box::new(
+                        InconsistentTreeError::RootNotFoundNoHash,
+                    )));
+                }
+                self.stack.clear();
+                return None;
+            }
+            Err(err) => {
+                if self.last_error.is_none() {
+                    self.last_error = Some(err);
+                }
+                self.stack.clear();
+                return None;
+            }
+        };
         match &(*next_node) {
             Node::Branch(branch_node) => {
                 // Add all children to the stack (in reverse order so we process first child frist)

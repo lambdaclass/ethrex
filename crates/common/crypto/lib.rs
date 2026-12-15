@@ -6,13 +6,21 @@ extern crate alloc;
 pub mod blake2f;
 #[cfg(feature = "blst")]
 mod bls_blst;
+mod bn254;
 pub mod keccak;
 pub mod kzg;
+#[cfg(feature = "std")]
+mod modexp_montgomery;
 pub mod native;
 #[cfg(feature = "aws-lc-rs")]
 mod p256_awslc;
 pub mod provider;
-pub use native::NativeCrypto;
+#[cfg(feature = "std")]
+mod safegcd;
+pub mod u256_div;
+#[cfg(feature = "std")]
+pub use native::native_crypto_arc;
+pub use native::{NativeCrypto, native_crypto};
 pub use provider::{Crypto, CryptoError};
 
 /// `true` when `NativeCrypto` routes `secp256r1_verify` through the native

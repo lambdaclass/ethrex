@@ -1,0 +1,33 @@
+# Without unaligned-scalar-mem, every u64::from_le_bytes over a byte slice compiles to eight
+# byte loads on the ZisK target. cargo-zisk reads this file when it builds bin/zisk.
+#
+# The LLVM settings after it are the `ethrex` profile for ZisK of eth-act/ere v0.20.0
+# (https://github.com/eth-act/ere) without four of its knobs: --inline-call-penalty=12,
+# --max-num-inline-blocks=6, --bonus-inst-threshold=5 and --max-speculation-depth=0. They are
+# left out because with them LLVM saves 7 callee-saved registers instead of 3 in the
+# CALLDATACOPY and CODECOPY handlers and loads their operands before the size == 0 test, on
+# every call. What stays: more inlining, and wider memory-dependence and load scans. The ELF's
+# .text stays far below the ~8 MiB that ZisK's ASM proving emulators accept.
+[target.riscv64ima-zisk-zkvm-elf]
+rustflags = [
+    "-C", "target-feature=+unaligned-scalar-mem",
+    "-C", "llvm-args=--inline-threshold=4749",
+    "-C", "llvm-args=--unroll-threshold=378",
+    "-C", "llvm-args=--memdep-block-number-limit=2510",
+    "-C", "llvm-args=--memdep-block-scan-limit=98",
+    "-C", "llvm-args=--jump-threading-threshold=16",
+    "-C", "llvm-args=--licm-versioning-max-depth-threshold=0",
+    "-C", "llvm-args=--max-uses-for-sinking=119",
+    "-C", "llvm-args=--inline-instr-cost=1",
+    "-C", "llvm-args=--inline-memaccess-cost=1",
+    "-C", "llvm-args=--available-load-scan-limit=23",
+    "-C", "llvm-args=--loop-interchange-threshold=2",
+    "-C", "llvm-args=--licm-max-num-uses-traversed=24",
+    "-C", "llvm-args=--early-ifcvt-limit=29",
+    "-C", "llvm-args=--jump-threading-implication-search-threshold=6",
+    "-C", "llvm-args=--loop-distribute-scev-check-threshold=0",
+    "-C", "llvm-args=--loop-load-elimination-scev-check-threshold=7",
+    "-C", "llvm-args=--max-dependences=6",
+    "-C", "llvm-args=--max-nested-scalar-reduction-interleave=2",
+    "-C", "llvm-args=--disable-licm-promotion",
+]

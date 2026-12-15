@@ -324,8 +324,6 @@ impl Encoder<rlpx::Message> for RLPxCodec {
             return Err(PeerConnectionError::InvalidMessageLength);
         }
 
-        let mac_aes_cipher = Aes256Enc::new_from_slice(&self.mac_key.0)?;
-
         // header = frame-size || header-data || header-padding
         let mut header = Vec::with_capacity(32);
         let frame_size = frame_data.len().to_be_bytes();
@@ -337,6 +335,31 @@ impl Encoder<rlpx::Message> for RLPxCodec {
         let header_data = (0_u8, 0_u8);
         header_data.encode(&mut header);
 
+        header.resize(16, 0);
+        self.seal_frame(header, frame_data, buffer)
+    }
+}
+
+impl RLPxCodec {
+    /// Marks `id` as a request this connection sent, so the decoder decodes its response
+    /// instead of dropping it unread.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn expect_response(&mut self, id: u64) {
+        self.awaited_responses.insert(id);
+    }
+
+    /// Encrypts and MACs one frame, `header` (16 plaintext bytes, frame-size first) followed by
+    /// `frame_data` (padded here to a multiple of 16), and appends it to `buffer`.
+    ///
+    /// Split out of [`Encoder::encode`] so the fuzz harness can seal frames whose header does
+    /// not match their body, which the encoder itself never produces.
+    pub(crate) fn seal_frame(
+        &mut self,
+        mut header: Vec<u8>,
+        mut frame_data: Vec<u8>,
+        buffer: &mut BytesMut,
+    ) -> Result<(), PeerConnectionError> {
+        let mac_aes_cipher = Aes256Enc::new_from_slice(&self.mac_key.0)?;
         header.resize(16, 0);
         self.egress_aes
             .try_apply_keystream(header.get_mut(..16).ok_or_else(|| {

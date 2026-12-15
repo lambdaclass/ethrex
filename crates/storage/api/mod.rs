@@ -38,8 +38,10 @@ pub struct CfStats {
     pub live_data_bytes: u64,
     /// Estimated number of keys.
     pub num_keys: u64,
-    /// Live SST file count.
+    /// Live SST file count across all levels.
     pub num_files: u64,
+    /// Live SST file count at level 0 (overlapping uncompacted SSTs).
+    pub l0_files: u64,
     /// Live blob file bytes (only ACCOUNT_CODES uses blobs).
     pub blob_bytes: u64,
     /// Estimated pending compaction bytes (write-debt indicator).
@@ -73,6 +75,44 @@ pub trait StorageBackend: Debug + Send + Sync {
     /// Opens a new read view.
     fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError>;
 
+    /// Returns `true` iff this backend is backed by an external read cache (e.g. RocksDB block
+    /// cache / OS page cache) that benefits from speculative read-ahead prefetching. In-memory
+    /// backends return `false` so speculative sweeps never hold snapshots across overlapping writes.
+    fn has_read_cache(&self) -> bool {
+        false
+    }
+
+    /// Zero-copy point lookup without allocating a `StorageReadView` wrapper or copying the value.
+    fn get_pinned_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        self.begin_read()?.get_pinned_with(table, key, f)
+    }
+
+    /// Zero-copy point lookup that avoids inserting missed blocks into backend block caches
+    /// (e.g. RocksDB `ReadOptions::set_fill_cache(false)`). Used by speculative warm-start
+    /// reads that populate application-level caches without polluting shared DB block caches.
+    fn get_pinned_no_cache_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        self.get_pinned_with(table, key, f)
+    }
+
+    /// Opens a read view pinned to the database as it is now: writes committed
+    /// after it opens are not visible through it. For reads that must not see a
+    /// commit land partway through, such as checking that a state root is held
+    /// and then reading that state. Backends whose `begin_read` already reads a
+    /// snapshot keep this default.
+    fn begin_snapshot_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+        self.begin_read()
+    }
+
     /// Creates a new write batch.
     fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, StoreError>;
 
@@ -96,18 +136,248 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(())
     }
 
+    /// Flushes every column family to SST files and compacts them to the bottommost level.
+    /// Used by offline tooling (such as PGO training DB seeding) to materialize real L6 SST
+    /// files, Ribbon/Bloom filters, and BlobDB files before reopening the store.
+    fn compact_all_cfs(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Returns per-column-family and DB-wide RocksDB observability stats, or
     /// `None` for backends that don't expose them (e.g. in-memory).
     fn db_stats(&self) -> Option<RocksDbStats> {
         None
     }
+
+    /// Lock-free sample of the shared block cache `(usage_bytes, capacity_bytes)` without
+    /// acquiring the backend's global DB mutex, or `None` for backends without a bounded
+    /// block cache.
+    fn block_cache_usage_and_capacity(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// Best-effort enumeration of live L1..L6 SST probe keys for the requested prioritized
+    /// column families (capped at `max_keys`), ordered upper levels first (`L1..L5`) and
+    /// then bottommost level (`L6`). Returns an empty list on backends without SST files.
+    fn hot_sst_filter_probe_keys(
+        &self,
+        _tables: &[&'static str],
+        _max_keys: usize,
+        _should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<SstFilterProbe>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Best-effort non-blocking, cancellable SST filter warmup batch on a live (non-snapshot)
+    /// view. Returns `(hits, attempted, completed)`.
+    fn warm_sst_probe_batch_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(usize, usize, bool), StoreError> {
+        if should_stop() || keys.is_empty() {
+            return Ok((0, 0, !should_stop()));
+        }
+        let read_view = self.begin_read()?;
+        Ok(read_view.warm_multi_get_until(table, keys, should_stop, None))
+    }
 }
+
+/// Best-effort SST filter/index warmup probe key for one live L1..L6 table file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SstFilterProbe {
+    pub table: &'static str,
+    pub level: i32,
+    pub key: Vec<u8>,
+}
+
+/// Outcome of a speculative, non-blocking, cancellable batched read.
+#[derive(Debug)]
+pub enum SpeculativeBatchResult {
+    /// Every input key produced a result in input order.
+    Completed(Vec<Result<Option<Vec<u8>>, StoreError>>),
+    /// Stopped early due to foreground cancellation or deadline.
+    Cancelled,
+    /// Speculative read pool was busy/full; caller should yield without blocking foreground work.
+    Deferred,
+}
+
+/// Result slice delivered to [`StorageReadView::multi_get_pinned_with`] callbacks.
+pub type PinnedSliceResult<'a> = Result<Option<&'a [u8]>, StoreError>;
 
 /// Read-only transaction interface.
 /// Provides methods to read data from the database
 pub trait StorageReadView: Send + Sync {
     /// Retrieves a value by key from the specified table.
     fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError>;
+
+    /// Zero-copy point lookup: invokes `f` with the value slice if present, returning whether a
+    /// key existed. Backends supporting pinned slices (e.g. RocksDB `get_pinned_cf`) override this
+    /// to avoid copying the value into a `Vec<u8>`.
+    fn get_pinned_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        match self.get(table, key)? {
+            Some(v) => {
+                f(&v);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Zero-copy point lookup that avoids inserting missed blocks into backend block caches
+    /// (e.g. RocksDB `ReadOptions::set_fill_cache(false)`). Always executes as a single-key
+    /// point read and never enters batched foreground read pools.
+    fn get_pinned_no_cache_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        self.get_pinned_with(table, key, f)
+    }
+
+    /// Batched lookup delivering callback-scoped slices: invokes `f(idx, res)` exactly once
+    /// for every index in `0..keys.len()`, borrowing each present value for the duration of
+    /// the callback.
+    ///
+    /// Backends that support pinned slices (e.g. RocksDB inline and point-read routes) avoid
+    /// copying hit values into a `Vec<u8>` as an optimization; the default implementation and
+    /// RocksDB's pooled `rocksdb-io-uring` route copy values before invoking `f` on the caller
+    /// thread.
+    ///
+    /// Callback invocation order across indices is unspecified (for example, on unsorted or
+    /// duplicate inputs, RocksDB's inline and point-read routes deliver callbacks in sorted-key
+    /// order passing each key's original input index `idx`, whereas its pooled
+    /// `rocksdb-io-uring` route scatters results back into input order before invoking `f`).
+    ///
+    /// Implementations MUST deliver one callback per input index (no omissions or duplicates);
+    /// callers treat missing or duplicate indices as a backend error.
+    fn multi_get_pinned_with(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
+    ) {
+        for (idx, res) in self.multi_get(table, keys).into_iter().enumerate() {
+            match res {
+                Ok(Some(v)) => f(idx, Ok(Some(v.as_slice()))),
+                Ok(None) => f(idx, Ok(None)),
+                Err(e) => f(idx, Err(e)),
+            }
+        }
+    }
+
+    /// Warming-only batched read: populates backend caches and returns
+    /// `(hits, attempted, completed)` without copying every value into a `Vec<u8>`. Polls
+    /// `should_stop` between point reads when supported by the backend; `attempted` (and
+    /// optional live `attempted_counter`) reflects the exact number of keys actually issued to
+    /// the backend, and `completed` is `true` iff every lookup completed without a backend error
+    /// or early stop.
+    fn warm_multi_get_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        should_stop: &(dyn Fn() -> bool + Sync),
+        attempted_counter: Option<&std::sync::atomic::AtomicUsize>,
+    ) -> (usize, usize, bool) {
+        let mut hits = 0usize;
+        let mut attempted = 0usize;
+        let mut all_ok = true;
+        for key in keys {
+            if should_stop() {
+                return (hits, attempted, false);
+            }
+            attempted += 1;
+            if let Some(c) = attempted_counter {
+                c.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+            match self.get(table, key) {
+                Ok(Some(_)) => hits += 1,
+                Ok(None) => {}
+                Err(_) => all_ok = false,
+            }
+        }
+        (hits, attempted, all_ok && !should_stop())
+    }
+
+    /// Warming-only batched read: populates backend caches and returns `(hits, all_ok)` without
+    /// copying every value into a `Vec<u8>`. `all_ok` is `true` iff every lookup completed without
+    /// a backend error (distinguishing absent keys from failed reads).
+    fn warm_multi_get_checked(&self, table: &'static str, keys: &[&[u8]]) -> (usize, bool) {
+        let (hits, _, ok) = self.warm_multi_get_until(table, keys, &|| false, None);
+        (hits, ok)
+    }
+
+    /// Warming-only batched read: populates backend caches and returns the number of keys found
+    /// without copying every value into a `Vec<u8>`.
+    fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
+        self.warm_multi_get_checked(table, keys).0
+    }
+
+    /// Speculative, non-blocking, cancellable batched read on the background lane (never enters
+    /// foreground read queues). Optionally fills backend block caches when `fill_cache == true`
+    /// and rejects values larger than `max_value_bytes` before copying into heap memory.
+    fn speculative_multi_get_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        fill_cache: bool,
+        max_value_bytes: Option<usize>,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> SpeculativeBatchResult {
+        if should_stop() {
+            return SpeculativeBatchResult::Cancelled;
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for &key in keys {
+            if should_stop() {
+                return SpeculativeBatchResult::Cancelled;
+            }
+            let mut val: Option<Result<Vec<u8>, StoreError>> = None;
+            let res = if fill_cache {
+                self.get_pinned_with(table, key, &mut |bytes| {
+                    if max_value_bytes.is_some_and(|max| bytes.len() > max) {
+                        val = Some(Err(StoreError::Custom(format!(
+                            "speculative read value exceeds max size ({} bytes)",
+                            bytes.len()
+                        ))));
+                    } else {
+                        val = Some(Ok(bytes.to_vec()));
+                    }
+                })
+            } else {
+                self.get_pinned_no_cache_with(table, key, &mut |bytes| {
+                    if max_value_bytes.is_some_and(|max| bytes.len() > max) {
+                        val = Some(Err(StoreError::Custom(format!(
+                            "speculative read value exceeds max size ({} bytes)",
+                            bytes.len()
+                        ))));
+                    } else {
+                        val = Some(Ok(bytes.to_vec()));
+                    }
+                })
+            };
+            match res {
+                Ok(true) => match val {
+                    Some(Ok(v)) => out.push(Ok(Some(v))),
+                    Some(Err(e)) => out.push(Err(e)),
+                    None => out.push(Ok(None)),
+                },
+                Ok(false) => out.push(Ok(None)),
+                Err(e) => out.push(Err(e)),
+            }
+        }
+        if should_stop() {
+            return SpeculativeBatchResult::Cancelled;
+        }
+        SpeculativeBatchResult::Completed(out)
+    }
 
     /// Retrieves multiple values by key from the specified table.
     /// Returns results in the same order as the input keys.
@@ -187,7 +457,7 @@ pub trait StorageWriteBatch: Send {
     ///
     /// The actual combine step is deferred — backends with a registered merge
     /// operator (RocksDB) apply it at read or compaction time; backends without
-    /// (InMemory) dispatch by table and apply inline.
+    /// (InMemory) dispatch by table and resolve the operand when the batch commits.
     ///
     /// Currently used for `TRANSACTION_LOCATIONS`. Calling on a table without
     /// a registered merge function is an error.

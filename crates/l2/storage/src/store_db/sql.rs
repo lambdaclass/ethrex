@@ -646,6 +646,7 @@ impl StoreEngineRollup for SQLStore {
         Ok(None)
     }
 
+    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     async fn get_blob_bundle_by_batch_number(
         &self,
         batch_number: u64,

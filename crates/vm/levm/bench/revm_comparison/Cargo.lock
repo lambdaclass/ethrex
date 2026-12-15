@@ -88,6 +88,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
+name = "arc-swap"
+version = "1.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "ark-bn254"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1101,8 +1110,9 @@ dependencies = [
 
 [[package]]
 name = "ethrex-blockchain"
-version = "29.0.1"
+version = "33.0.0"
 dependencies = [
+ "arc-swap",
  "bytes",
  "crossbeam",
  "ethrex-common",
@@ -1113,10 +1123,12 @@ dependencies = [
  "ethrex-storage",
  "ethrex-trie",
  "ethrex-vm",
+ "hashbrown 0.16.1",
  "libssz",
  "libssz-merkle",
  "rayon",
  "rustc-hash",
+ "rustix",
  "thiserror",
  "tokio",
  "tokio-util",
@@ -1125,7 +1137,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-common"
-version = "29.0.1"
+version = "33.0.0"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -1133,6 +1145,7 @@ dependencies = [
  "ethrex-crypto",
  "ethrex-rlp",
  "ethrex-trie",
+ "foldhash 0.2.0",
  "hex",
  "hex-literal",
  "hex-simd",
@@ -1158,7 +1171,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-crypto"
-version = "29.0.1"
+version = "33.0.0"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -1181,7 +1194,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-guest-program"
-version = "29.0.1"
+version = "33.0.0"
 dependencies = [
  "bytes",
  "ethereum-types",
@@ -1203,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-l2-common"
-version = "29.0.1"
+version = "33.0.0"
 dependencies = [
  "bytes",
  "ethereum-types",
@@ -1220,14 +1233,13 @@ dependencies = [
 
 [[package]]
 name = "ethrex-levm"
-version = "29.0.1"
+version = "33.0.0"
 dependencies = [
  "bytes",
  "derive_more 1.0.0",
  "ethrex-common",
  "ethrex-crypto",
  "ethrex-rlp",
- "foldhash 0.2.0",
  "libssz",
  "malachite",
  "rayon",
@@ -1239,7 +1251,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-metrics"
-version = "29.0.1"
+version = "33.0.0"
 dependencies = [
  "ethrex-common",
  "serde",
@@ -1250,7 +1262,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-rlp"
-version = "29.0.1"
+version = "33.0.0"
 dependencies = [
  "bytes",
  "ethereum-types",
@@ -1259,19 +1271,22 @@ dependencies = [
 
 [[package]]
 name = "ethrex-storage"
-version = "29.0.1"
+version = "33.0.0"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "bytes",
  "ethrex-common",
  "ethrex-crypto",
  "ethrex-rlp",
  "ethrex-trie",
  "fastbloom",
+ "hashbrown 0.16.1",
  "indexmap 2.14.0",
  "lru",
  "rayon",
  "rustc-hash",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror",
@@ -1281,7 +1296,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-trie"
-version = "29.0.1"
+version = "33.0.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1300,7 +1315,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-vm"
-version = "29.0.1"
+version = "33.0.0"
 dependencies = [
  "bytes",
  "derive_more 1.0.0",

@@ -28,7 +28,7 @@ use std::{
 };
 
 const DEFAULT_FORKS: [&str; 6] = [
-    "Merge",
+    "Paris",
     "Shanghai",
     "Cancun",
     "Prague",
@@ -209,10 +209,25 @@ impl Tests {
             gas_price: raw_tx.gas_price,
             nonce: raw_tx.nonce,
             secret_key: raw_tx.secret_key,
-            sender: raw_tx.sender,
+            sender: match (raw_tx.sender, raw_tx.secret_key) {
+                (Some(sender), _) => sender,
+                (None, Some(key)) => {
+                    let key = secp256k1::SecretKey::from_slice(key.as_bytes())
+                        .map_err(|e| RunnerError::Custom(format!("invalid secretKey: {e}")))?;
+                    ethrex_l2_rpc::signer::LocalSigner::new(key).address
+                }
+                (None, None) => {
+                    return Err(RunnerError::Custom(
+                        "transaction has neither `sender` nor `secretKey`".to_string(),
+                    ));
+                }
+            },
             max_fee_per_blob_gas: raw_tx.max_fee_per_blob_gas,
             max_fee_per_gas: raw_tx.max_fee_per_gas,
-            max_priority_fee_per_gas: raw_tx.max_priority_fee_per_gas,
+            // geth: a fee-cap transaction without a tip cap pays up to its fee cap.
+            max_priority_fee_per_gas: raw_tx.max_priority_fee_per_gas.or(raw_tx
+                .max_fee_per_gas
+                .filter(|_| raw_tx.gas_price.is_none())),
             to: raw_tx.to.clone(),
             fork: *fork,
             authorization_list: raw_tx.authorization_list.clone(),
@@ -243,7 +258,7 @@ pub struct Test {
     pub test_cases: Vec<TestCase>, // A vector of specific cases to be tested under these conditions (transactions).
 }
 
-fn get_chain_config_from_fork(fork: &Fork) -> ChainConfig {
+pub fn get_chain_config_from_fork(fork: &Fork) -> ChainConfig {
     let mut basic_chain_config = ChainConfig {
         chain_id: 1,
         homestead_block: Some(0),
@@ -289,6 +304,15 @@ fn get_chain_config_from_fork(fork: &Fork) -> ChainConfig {
     }
     if *fork >= Fork::Osaka {
         basic_chain_config.osaka_time = Some(0);
+    }
+    // The test forks after Osaka include the BPO forks before them, as in
+    // EEST's fork definitions and geth's state-test configs: Amsterdam runs
+    // with BPO2's blob schedule, which it inherits under EIP-7892.
+    if *fork >= Fork::BPO1 {
+        basic_chain_config.bpo1_time = Some(0);
+    }
+    if *fork >= Fork::BPO2 {
+        basic_chain_config.bpo2_time = Some(0);
     }
     if *fork >= Fork::Amsterdam {
         basic_chain_config.amsterdam_time = Some(0);
@@ -376,12 +400,28 @@ pub struct Info {
     pub reference_spec_version: Option<String>,
 }
 
+fn default_current_base_fee() -> Option<U256> {
+    Some(U256::from(0x0a))
+}
+
+/// An explicit `null` gets the default too, as in geth.
+fn deser_current_base_fee<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<U256>, D::Error> {
+    Ok(u256::deser_hex_str_opt(d)?.or_else(default_current_base_fee))
+}
+
 /// Block enviroment previous to the execution of the transaction. Matches the `env` field in the
 /// `.json` file.
 #[derive(Debug, Deserialize, Clone, Copy)]
 #[serde(rename_all = "camelCase")]
 pub struct Env {
-    #[serde(default, deserialize_with = "u256::deser_hex_str_opt")]
+    /// geth's state-test runner uses 0x0a when a London-or-later fixture omits it, and every
+    /// fork ethrex executes is past London; so does this runner.
+    #[serde(
+        default = "default_current_base_fee",
+        deserialize_with = "deser_current_base_fee"
+    )]
     pub current_base_fee: Option<U256>,
     pub current_coinbase: Address,
     #[serde(deserialize_with = "u256::deser_hex_str")]
@@ -562,7 +602,9 @@ pub struct RawTransaction {
     // (no private key can produce a bad signature); the signed tx lives in `post[].txbytes`.
     #[serde(default)]
     pub secret_key: Option<H256>,
-    pub sender: Address,
+    /// geth derives it from `secretKey` when absent.
+    #[serde(default)]
+    pub sender: Option<Address>,
     pub to: TxKind,
     #[serde(with = "u256::vec")]
     pub value: Vec<U256>,
@@ -582,6 +624,19 @@ pub struct RawTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each test fork runs with the blob schedule EEST and geth give it:
+    /// Prague's for Prague and Osaka, BPO2's for Amsterdam (EIP-7892: a named
+    /// fork inherits the latest BPO entry). Prague's schedule under Amsterdam
+    /// made BLOBBASEFEE 2 instead of 1 at an excess blob gas of 5,000,000.
+    #[test]
+    fn test_forks_use_their_blob_schedule() {
+        let schedule = BlobSchedule::default();
+        let at = |fork| get_chain_config_from_fork(&fork).get_fork_blob_schedule(1000);
+        assert_eq!(at(Fork::Prague), Some(schedule.prague));
+        assert_eq!(at(Fork::Osaka), Some(schedule.osaka));
+        assert_eq!(at(Fork::Amsterdam), Some(schedule.bpo2));
+    }
 
     /// Minimal fixture body — Tests::deserialize parses every test object as a
     /// (test_name -> raw fields) map, so the inner fields just need to be

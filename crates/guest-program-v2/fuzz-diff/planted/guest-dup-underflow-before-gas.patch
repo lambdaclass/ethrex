@@ -1,0 +1,18 @@
+Expect: status halt(StackUnderflow)/halt(OutOfGas)
+
+The guest's EVM checks a DUP's stack before it charges, so too few items with too little gas halts as StackUnderflow where stack.py dup_n charges first and raises OutOfGasError. LEVM and revm charge first too, and each disagrees under an exclusion of its own (underflow-before-gas-kind, dup-underflow-kind) that no other executor can vouch for: only the spec settles it.
+
+diff --git a/crates/guest-program-v2/crates/evm/src/interpreter.rs b/crates/guest-program-v2/crates/evm/src/interpreter.rs
+index 02f2da7..ca117cb 100644
+--- a/crates/guest-program-v2/crates/evm/src/interpreter.rs
++++ b/crates/guest-program-v2/crates/evm/src/interpreter.rs
+@@ -1608,8 +1608,8 @@ macro_rules! define_ops {
+         // cycles, whose next arm reads the copy at once, from the limbs already in registers.
+         macro_rules! dup {
+             ($d n:literal) => {{
+-                charge_deferred!(F::GAS_VERY_LOW);
+                 need!($d n);
++                charge_deferred!(F::GAS_VERY_LOW);
+                 room!();
+                 copy_word($top.add(1), $top.sub($d n - 1));
+                 $top = $top.add(1);

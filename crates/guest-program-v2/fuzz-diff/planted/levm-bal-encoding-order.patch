@@ -1,0 +1,17 @@
+Expect: block access list as received
+
+The block access list's RLP encoding sorts its accounts by address descending, against EIP-7928's order.
+
+diff --git a/crates/common/types/block_access_list.rs b/crates/common/types/block_access_list.rs
+index c70632e..90e2c7f 100644
+--- a/crates/common/types/block_access_list.rs
++++ b/crates/common/types/block_access_list.rs
+@@ -743,7 +743,7 @@ pub fn has_exact_change_storage(changes: &[StorageChange], idx: u32) -> bool {
+ 
+ impl RLPEncode for BlockAccessList {
+     fn encode(&self, buf: &mut dyn BufMut) {
+-        encode_sorted_by(&self.inner, buf, |a| a.address);
++        encode_sorted_by(&self.inner, buf, |a| std::cmp::Reverse(a.address));
+     }
+ }
+ 

@@ -140,11 +140,15 @@ impl RLPEncode for Capability {
 
 impl RLPDecode for Capability {
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
-        let (protocol_name, rest) = String::decode_unfinished(&rlp[1..])?;
+        // `[name, version]`. Decoded as a list, so the header's kind and length are checked
+        // against the fields; this used to skip one byte, assuming a short list header.
+        let decoder = Decoder::new(rlp)?;
+        let (protocol_name, decoder): (String, _) = decoder.decode_field("name")?;
         if protocol_name.len() > CAPABILITY_NAME_MAX_LENGTH {
             return Err(RLPDecodeError::InvalidLength);
         }
-        let (version, rest) = u8::decode_unfinished(rest)?;
+        let (version, decoder): (u8, _) = decoder.decode_field("version")?;
+        let rest = decoder.finish()?;
         let mut protocol = [0; CAPABILITY_NAME_MAX_LENGTH];
         protocol[..protocol_name.len()].copy_from_slice(protocol_name.as_bytes());
         Ok((Capability { protocol, version }, rest))
@@ -395,13 +399,16 @@ impl RLPxMessage for PingMessage {
     }
 
     fn decode(msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
-        // decode ping message: data is empty list [] or string but it is snappy compressed
+        // The body is the empty list `0xc0`, snappy-compressed. The empty string `0x80` is
+        // accepted too: it carries nothing either, and go-ethereum discards a ping's body
+        // unread, so rejecting it would only cost interop. Anything with content is rejected.
         let decompressed_data = snappy_decompress(msg_data)?;
         let (_, payload, remaining) = decode_rlp_item(&decompressed_data)?;
 
-        let empty: &[u8] = &[];
-        assert_eq!(payload, empty, "Ping payload should be &[]");
-        assert_eq!(remaining, empty, "Ping remaining should be &[]");
+        // Peer-controlled: a non-empty ping is a protocol error, not a bug here.
+        if !payload.is_empty() || !remaining.is_empty() {
+            return Err(RLPDecodeError::MalformedData);
+        }
         Ok(Self {})
     }
 }
@@ -425,9 +432,65 @@ impl RLPxMessage for PongMessage {
         let decompressed_data = snappy_decompress(msg_data)?;
         let (_, payload, remaining) = decode_rlp_item(&decompressed_data)?;
 
-        let empty: &[u8] = &[];
-        assert_eq!(payload, empty, "Pong payload should be &[]");
-        assert_eq!(remaining, empty, "Pong remaining should be &[]");
+        // Peer-controlled: a non-empty pong is a protocol error, not a bug here.
+        if !payload.is_empty() || !remaining.is_empty() {
+            return Err(RLPDecodeError::MalformedData);
+        }
         Ok(Self {})
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+    use crate::rlpx::utils::snappy_compress;
+
+    /// Found by the `p2p_message` and `rlpx_frame` fuzz targets: a ping or pong whose body
+    /// was not the empty list hit an `assert_eq!` and panicked the connection task. Any
+    /// peer could send one, before or after Hello.
+    #[test]
+    fn ping_and_pong_with_a_body_are_rejected_not_panicked() {
+        for body in [
+            vec![0x01],
+            vec![0xc1, 0x01],
+            vec![0xc0, 0xc0],
+            vec![0x81, 0xff],
+        ] {
+            let data = snappy_compress(body).expect("compress");
+            assert!(PingMessage::decode(&data).is_err());
+            assert!(PongMessage::decode(&data).is_err());
+        }
+        // The empty list, and the empty string, which carries nothing either (see decode).
+        for body in [vec![0xc0], vec![0x80]] {
+            let empty = snappy_compress(body).expect("compress");
+            assert!(PingMessage::decode(&empty).is_ok());
+            assert!(PongMessage::decode(&empty).is_ok());
+        }
+    }
+
+    /// Capability used to skip its first byte as if it were a short list header, without
+    /// checking it: a string, a long-list header or a list whose length disagrees with
+    /// its fields was decoded anyway, as long as the bytes after it parsed.
+    #[test]
+    fn capability_checks_its_list_header() {
+        let eth = Capability::eth(68);
+        let encoded = eth.encode_to_vec();
+        assert_eq!(Capability::decode(&encoded), Ok(eth));
+
+        // `0x83 "eth" 0x44` behind a string header instead of a list header.
+        let mut as_string = encoded.clone();
+        as_string[0] = 0x80 + (as_string[0] - 0xc0);
+        assert!(Capability::decode(&as_string).is_err());
+
+        // A list header claiming one byte more than the input holds.
+        let mut too_long = encoded.clone();
+        too_long[0] += 1;
+        assert!(Capability::decode(&too_long).is_err());
+
+        // An extra field.
+        let mut extra = encoded;
+        extra[0] += 1;
+        extra.push(0x01);
+        assert!(Capability::decode(&extra).is_err());
     }
 }

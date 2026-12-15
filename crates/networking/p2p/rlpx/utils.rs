@@ -30,6 +30,27 @@ pub fn sha256_hmac(
     Ok(hasher.finalize().into_bytes().into())
 }
 
+/// Whether `tag` is the HMAC-SHA256 of `inputs || size_data` under `key`. Compares in
+/// constant time (`Mac::verify_slice`), so the time taken does not reveal how many leading
+/// bytes of a forged tag were right.
+pub fn sha256_hmac_verify(
+    key: &[u8],
+    inputs: &[&[u8]],
+    size_data: &[u8],
+    tag: &[u8],
+) -> Result<bool, CryptographyError> {
+    use hmac::Mac;
+    use sha2::Sha256;
+
+    let mut hasher = hmac::Hmac::<Sha256>::new_from_slice(key)
+        .map_err(|error| CryptographyError::InvalidKey(error.to_string()))?;
+    for input in inputs {
+        hasher.update(input);
+    }
+    hasher.update(size_data);
+    Ok(hasher.verify_slice(tag).is_ok())
+}
+
 pub fn ecdh_xchng(
     secret_key: &SecretKey,
     public_key: &PublicKey,

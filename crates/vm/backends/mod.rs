@@ -3,20 +3,25 @@ use ethrex_levm::precompiles::PrecompileMoves;
 use levm::LEVM;
 
 use crate::db::{DynVmDatabase, VmDatabase};
-use crate::errors::EvmError;
+use crate::errors::{EvmError, SimulationTxError};
 use crate::execution_result::ExecutionResult;
 use ethrex_common::types::block_access_list::BlockAccessList;
 use ethrex_common::types::requests::Requests;
 use ethrex_common::types::{
-    AccessList, AccountUpdate, Block, BlockHeader, Fork, GenericTransaction, Receipt, Transaction,
-    Withdrawal,
+    AccessList, AccountUpdate, Block, BlockHeader, CompactAccountUpdateBatch, Fork,
+    GenericTransaction, Receipt, Transaction, Withdrawal,
 };
-use ethrex_common::{Address, types::fee_config::FeeConfig};
+use ethrex_common::{Address, U256, types::fee_config::FeeConfig};
 use ethrex_crypto::Crypto;
 pub use ethrex_levm::StatelessValidator;
 pub use ethrex_levm::call_frame::CallFrameBackup;
+pub use ethrex_levm::db::gen_db::DeferredDatabaseCaches;
 use ethrex_levm::db::gen_db::GeneralizedDatabase;
-pub use ethrex_levm::db::{BLOATED_BATCH_THRESHOLD, CachingDatabase, Database as LevmDatabase};
+pub use ethrex_levm::db::{
+    BLOATED_BATCH_THRESHOLD, CachingDatabase, Database as LevmDatabase,
+    DeferredCachingDatabaseCaches, DirectFlatView, FlatAccount, FlatStateLayer,
+    StateRootProvenance, alloc_size_bound, code_heap_bytes, hash_map_table_bytes,
+};
 pub use ethrex_levm::errors::{self, InternalError, VMError};
 use ethrex_levm::errors::{ExecutionReport, TxResult};
 pub use ethrex_levm::vm::VMType;
@@ -31,6 +36,32 @@ pub struct Evm {
     pub vm_type: VMType,
     pub crypto: Arc<dyn Crypto>,
     pub stateless_validator: Option<Arc<dyn StatelessValidator>>,
+}
+
+/// Per-transaction knobs for `eth_simulateV1` execution
+/// (see [`Evm::execute_tx_simulate`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SimTxConfig {
+    /// `validation` payload flag: when false the tx runs with `eth_call`-like
+    /// relaxed checks (no nonce enforcement, zeroed unpriced blob fees).
+    pub validate: bool,
+    /// `traceTransfers` payload flag: emit informational ETH-transfer logs.
+    pub trace_transfers: bool,
+}
+
+/// What a simulation does with the EIP-8037 cap on execution gas (Amsterdam+).
+///
+/// A transaction may spend at most the per-transaction execution limit on execution and
+/// routes the rest of its gas limit to the state-gas reservoir. A simulation that is never
+/// submitted need not: geth lets `eth_call` and `debug_traceCall` spend their whole gas
+/// limit on execution, while `eth_estimateGas` keeps the cap so that its answer holds for a
+/// transaction that can be included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionGasCap {
+    /// The transaction rule applies.
+    Enforced,
+    /// The whole gas limit is execution gas.
+    Lifted,
 }
 
 impl core::fmt::Debug for Evm {
@@ -48,11 +79,38 @@ impl Evm {
         self.db.precompile_moves = (!moves.is_empty()).then(|| Arc::new(moves));
     }
 
+    /// Drops the backing database handles, crypto provider, and stateless validator
+    /// synchronously on the caller's thread and returns only the owned in-memory caches
+    /// for deferred deallocation.
+    pub fn into_caches_for_drop(self) -> DeferredDatabaseCaches {
+        let Self {
+            db,
+            vm_type: _,
+            crypto,
+            stateless_validator,
+        } = self;
+        drop(crypto);
+        drop(stateless_validator);
+        db.into_caches_for_drop()
+    }
+
     /// Creates a new EVM instance, but with block hash in zero, so if we want to execute a block or transaction we have to set it.
     pub fn new_for_l1(db: impl VmDatabase + 'static, crypto: Arc<dyn Crypto>) -> Self {
         let wrapped_db: DynVmDatabase = Box::new(db);
         Evm {
             db: GeneralizedDatabase::new(Arc::new(wrapped_db)),
+            vm_type: VMType::L1,
+            crypto,
+            stateless_validator: None,
+        }
+    }
+
+    /// Like [`Self::new_for_l1`], reusing pre-cleared, capacity-capped [`GeneralizedDatabase`]
+    /// backing tables from the bounded recycler when available.
+    pub fn new_for_l1_pooled(db: impl VmDatabase + 'static, crypto: Arc<dyn Crypto>) -> Self {
+        let wrapped_db: DynVmDatabase = Box::new(db);
+        Evm {
+            db: GeneralizedDatabase::new_pooled(Arc::new(wrapped_db)),
             vm_type: VMType::L1,
             crypto,
             stateless_validator: None,
@@ -134,6 +192,7 @@ impl Evm {
         queue_length: &AtomicUsize,
         bal: Option<Arc<BlockAccessList>>,
         bal_parallel_exec_enabled: bool,
+        warmed: Option<&levm::WarmedTxs>,
     ) -> Result<(BlockExecutionResult, Option<BlockAccessList>), EvmError> {
         LEVM::execute_block_pipeline(
             block,
@@ -145,6 +204,36 @@ impl Evm {
             bal,
             bal_parallel_exec_enabled,
             self.stateless_validator.as_deref(),
+            warmed,
+        )
+    }
+
+    #[instrument(
+        level = "trace",
+        name = "Block execution",
+        skip_all,
+        fields(namespace = "block_execution")
+    )]
+    pub fn execute_block_pipeline_compact(
+        &mut self,
+        block: &Block,
+        merkleizer: Option<Sender<CompactAccountUpdateBatch>>,
+        queue_length: &AtomicUsize,
+        bal: Option<Arc<BlockAccessList>>,
+        bal_parallel_exec_enabled: bool,
+        warmed: Option<&levm::WarmedTxs>,
+    ) -> Result<(BlockExecutionResult, Option<BlockAccessList>), EvmError> {
+        LEVM::execute_block_pipeline_compact(
+            block,
+            &mut self.db,
+            self.vm_type,
+            merkleizer,
+            queue_length,
+            self.crypto.as_ref(),
+            bal,
+            bal_parallel_exec_enabled,
+            self.stateless_validator.as_deref(),
+            warmed,
         )
     }
 
@@ -198,6 +287,78 @@ impl Evm {
         }
 
         Ok((receipt, execution_report))
+    }
+
+    /// Like [`Evm::execute_tx`] but for `eth_simulateV1`: validation failures
+    /// are returned structured (see [`SimulationTxError`]) and the simulation
+    /// relaxations from `config` are applied.
+    ///
+    /// No receipt is built here, unlike [`Evm::execute_tx`]: the simulation engine
+    /// keeps trace-transfer logs out of receipts, so it builds its own from the
+    /// filtered logs.
+    pub fn execute_tx_simulate(
+        &mut self,
+        tx: &Transaction,
+        block_header: &BlockHeader,
+        cumulative_gas_spent: &mut u64,
+        sender: Address,
+        config: &SimTxConfig,
+    ) -> Result<ExecutionReport, SimulationTxError> {
+        let execution_report = LEVM::execute_tx_for_simulation(
+            tx,
+            sender,
+            block_header,
+            &mut self.db,
+            self.vm_type,
+            self.crypto.as_ref(),
+            config.validate,
+            config.trace_transfers,
+        )?;
+
+        *cumulative_gas_spent += execution_report.gas_spent;
+
+        Ok(execution_report)
+    }
+
+    /// [`Evm::execute_tx_simulate`] that stops early once `cancel_check` returns true, checked
+    /// at the interpreter's existing cancellation points (`JUMP`/`JUMPI`). The stop comes back
+    /// as [`SimulationTxError::Evm`]; `None` runs exactly like [`Evm::execute_tx_simulate`].
+    pub fn execute_tx_simulate_with_cancel(
+        &mut self,
+        tx: &Transaction,
+        block_header: &BlockHeader,
+        cumulative_gas_spent: &mut u64,
+        sender: Address,
+        config: &SimTxConfig,
+        cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<ExecutionReport, SimulationTxError> {
+        let execution_report = LEVM::execute_tx_for_simulation_with_cancel(
+            tx,
+            sender,
+            block_header,
+            &mut self.db,
+            self.vm_type,
+            self.crypto.as_ref(),
+            config.validate,
+            config.trace_transfers,
+            cancel_check,
+        )?;
+
+        *cumulative_gas_spent += execution_report.gas_spent;
+
+        Ok(execution_report)
+    }
+
+    /// Current nonce for `address`, read through the live EVM cache so writes
+    /// from previously executed transactions (same simulated block) are
+    /// visible. Used by `eth_simulateV1` nonce auto-fill.
+    pub fn get_account_nonce(&mut self, address: Address) -> Result<u64, EvmError> {
+        Ok(self.db.get_account(address)?.info.nonce)
+    }
+
+    /// Current balance of `address`, through the EVM cache.
+    pub fn get_account_balance(&mut self, address: Address) -> Result<U256, EvmError> {
+        Ok(self.db.get_account(address)?.info.balance)
     }
 
     pub fn undo_last_tx(&mut self) -> Result<(), EvmError> {
@@ -284,6 +445,7 @@ impl Evm {
         &mut self,
         tx: &GenericTransaction,
         header: &BlockHeader,
+        execution_gas_cap: ExecutionGasCap,
     ) -> Result<ExecutionResult, EvmError> {
         LEVM::simulate_tx_from_generic(
             tx,
@@ -292,6 +454,7 @@ impl Evm {
             self.vm_type,
             self.crypto.as_ref(),
             self.stateless_validator.as_deref(),
+            execution_gas_cap,
         )
     }
 
@@ -424,6 +587,10 @@ pub struct BlockExecutionResult {
     /// re-derived data. Used by `validate_gas_used` mismatch logging to localize
     /// which tx and which dimension caused the divergence.
     pub tx_gas_breakdowns: Vec<TxGasBreakdown>,
+    /// Optional `(receipts_root, logs_bloom)` streamed concurrently during block execution.
+    /// When `Some`, callers may validate directly against the block header instead of
+    /// rehashing all receipts serially after execution completes.
+    pub precomputed_receipts_root_and_bloom: Option<(ethrex_common::H256, ethrex_common::Bloom)>,
 }
 
 /// Per-tx gas-dimension snapshot captured at the block-execution boundary.
@@ -488,7 +655,8 @@ impl TxGasBreakdown {
 
 /// Emit a structured per-tx gas-dimension dump. Called from the block-validation
 /// site when `block_gas_used` disagrees with `header.gas_used`. If `breakdowns` is
-/// empty (paths that don't populate it, e.g. L2 producer), a one-liner is logged.
+/// empty (paths that omit detailed per-tx breakdowns, e.g. L2 producer or pre-Amsterdam
+/// sequential pipeline unless `ETHREX_GAS_DIAGNOSTICS=1` is set), a one-liner is logged.
 pub fn log_gas_used_mismatch(
     breakdowns: &[TxGasBreakdown],
     block_number: u64,

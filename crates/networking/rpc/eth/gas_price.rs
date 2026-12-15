@@ -3,7 +3,8 @@
 //! This module implements the gas price oracle that estimates a reasonable
 //! gas price based on recent block history and network conditions.
 
-use crate::rpc::{RpcApiContext, RpcHandler};
+use crate::eth::gas_tip_estimator::estimate_gas_tip;
+use crate::rpc::{RpcApiContext, RpcHandler, TypedRpcHandler};
 use crate::utils::RpcErr;
 use ethrex_blockchain::BlockchainType;
 use serde_json::{Value, value::RawValue};
@@ -33,24 +34,27 @@ impl RpcHandler for GasPrice {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let latest_block_number = context.storage.get_latest_block_number()?;
-        let latest_header = context
-            .storage
-            .get_block_header(latest_block_number)?
-            .ok_or(RpcErr::Internal(format!(
-                "Missing latest block with number {latest_block_number}"
-            )))?;
+        self.handle_typed(context).await.map(Value::String)
+    }
+}
+
+impl TypedRpcHandler for GasPrice {
+    type Output = String;
+
+    async fn handle_typed(&self, context: RpcApiContext) -> Result<String, RpcErr> {
+        // The canonical head, from memory: the same header the latest number resolves to.
+        let latest_header = context.storage.get_latest_block_header();
         let Some(base_fee) = latest_header.base_fee_per_gas else {
             return Err(RpcErr::Internal(
                 "Error calculating gas price: missing base_fee on block".to_string(),
             ));
         };
-        let estimated_gas_tip = context
-            .gas_tip_estimator
-            .lock()
-            .await
-            .estimate_gas_tip(&context.storage, context.blockchain.options.min_tip_wei)
-            .await?;
+        let estimated_gas_tip = estimate_gas_tip(
+            &context.gas_tip_estimator,
+            &context.storage,
+            context.blockchain.options.min_tip_wei,
+        )
+        .await?;
         // To complete the gas price, we need to add the base fee to the estimated gas tip.
         let mut gas_price = base_fee + estimated_gas_tip;
 
@@ -65,8 +69,7 @@ impl RpcHandler for GasPrice {
             }
         }
 
-        let gas_as_hex = format!("0x{gas_price:x}");
-        Ok(serde_json::Value::String(gas_as_hex))
+        Ok(format!("0x{gas_price:x}"))
     }
 }
 

@@ -13,7 +13,7 @@ use ethrex_levm::{
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::Store;
 use ethrex_vm::backends;
-use rustc_hash::FxHashMap;
+use std::collections::BTreeMap;
 
 use crate::modules::{
     error::RunnerError,
@@ -51,7 +51,8 @@ pub struct AccountMismatch {
     pub balance_diff: Option<(U256, U256)>,
     pub nonce_diff: Option<(u64, u64)>,
     pub code_diff: Option<(H256, H256)>,
-    pub storage_diff: Option<(FxHashMap<H256, U256>, FxHashMap<H256, U256>)>,
+    /// Expected and actual storage, sorted by slot so reports read the same every run.
+    pub storage_diff: Option<(BTreeMap<H256, U256>, BTreeMap<H256, U256>)>,
 }
 
 /// Verify if the test has reached the expected results: if an exception was expected, check it was the corresponding
@@ -152,78 +153,81 @@ fn exception_matches_expected(
     expected_exceptions: Vec<TransactionExpectedException>,
     returned_error: VMError,
 ) -> bool {
+    let VMError::TxValidation(returned_error) = &returned_error else {
+        return false;
+    };
     expected_exceptions.iter().any(|exception| {
         matches!(
-            (exception, &returned_error),
+            (exception, returned_error.as_ref()),
             (
                 TransactionExpectedException::IntrinsicGasTooLow,
-                VMError::TxValidation(TxValidationError::IntrinsicGasTooLow)
+                TxValidationError::IntrinsicGasTooLow
             ) | (
                 TransactionExpectedException::IntrinsicGasBelowFloorGasCost,
-                VMError::TxValidation(TxValidationError::IntrinsicGasBelowFloorGasCost)
+                TxValidationError::IntrinsicGasBelowFloorGasCost
             ) | (
                 TransactionExpectedException::InsufficientAccountFunds,
-                VMError::TxValidation(TxValidationError::InsufficientAccountFunds)
+                TxValidationError::InsufficientAccountFunds
             ) | (
                 TransactionExpectedException::PriorityGreaterThanMaxFeePerGas,
-                VMError::TxValidation(TxValidationError::PriorityGreaterThanMaxFeePerGas {
+                TxValidationError::PriorityGreaterThanMaxFeePerGas {
                     priority_fee: _,
                     max_fee_per_gas: _
-                })
+                }
             ) | (
                 TransactionExpectedException::GasLimitPriceProductOverflow,
-                VMError::TxValidation(TxValidationError::GasLimitPriceProductOverflow)
+                TxValidationError::GasLimitPriceProductOverflow
             ) | (
                 TransactionExpectedException::SenderNotEoa,
-                VMError::TxValidation(TxValidationError::SenderNotEOA(_))
+                TxValidationError::SenderNotEOA(_)
             ) | (
                 TransactionExpectedException::InsufficientMaxFeePerGas,
-                VMError::TxValidation(TxValidationError::InsufficientMaxFeePerGas)
+                TxValidationError::InsufficientMaxFeePerGas
             ) | (
                 TransactionExpectedException::NonceIsMax,
-                VMError::TxValidation(TxValidationError::NonceIsMax)
+                TxValidationError::NonceIsMax
             ) | (
                 TransactionExpectedException::GasAllowanceExceeded,
-                VMError::TxValidation(TxValidationError::GasAllowanceExceeded {
+                TxValidationError::GasAllowanceExceeded {
                     block_gas_limit: _,
                     tx_gas_limit: _
-                })
+                }
             ) | (
                 TransactionExpectedException::Type3TxPreFork,
-                VMError::TxValidation(TxValidationError::Type3TxPreFork)
+                TxValidationError::Type3TxPreFork
             ) | (
                 TransactionExpectedException::Type3TxBlobCountExceeded,
-                VMError::TxValidation(TxValidationError::Type3TxBlobCountExceeded {
+                TxValidationError::Type3TxBlobCountExceeded {
                     max_blob_count: _,
                     actual_blob_count: _
-                })
+                }
             ) | (
                 TransactionExpectedException::Type3TxZeroBlobs,
-                VMError::TxValidation(TxValidationError::Type3TxZeroBlobs)
+                TxValidationError::Type3TxZeroBlobs
             ) | (
                 TransactionExpectedException::Type3TxContractCreation,
-                VMError::TxValidation(TxValidationError::Type3TxContractCreation)
+                TxValidationError::Type3TxContractCreation
             ) | (
                 TransactionExpectedException::Type3TxInvalidBlobVersionedHash,
-                VMError::TxValidation(TxValidationError::Type3TxInvalidBlobVersionedHash)
+                TxValidationError::Type3TxInvalidBlobVersionedHash
             ) | (
                 TransactionExpectedException::InsufficientMaxFeePerBlobGas,
-                VMError::TxValidation(TxValidationError::InsufficientMaxFeePerBlobGas {
+                TxValidationError::InsufficientMaxFeePerBlobGas {
                     base_fee_per_blob_gas: _,
                     tx_max_fee_per_blob_gas: _
-                })
+                }
             ) | (
                 TransactionExpectedException::InitcodeSizeExceeded,
-                VMError::TxValidation(TxValidationError::InitcodeSizeExceeded {
+                TxValidationError::InitcodeSizeExceeded {
                     max_size: _,
                     actual_size: _
-                })
+                }
             ) | (
                 TransactionExpectedException::Type4TxContractCreation,
-                VMError::TxValidation(TxValidationError::Type4TxContractCreation)
+                TxValidationError::Type4TxContractCreation
             ) | (
                 TransactionExpectedException::Other,
-                VMError::TxValidation(_) //TODO: Decide whether to support more specific errors, I think this is enough.
+                _ //TODO: Decide whether to support more specific errors, I think this is enough.
             )
         )
     })
@@ -306,7 +310,7 @@ fn verify_matching_accounts(
     actual_account: &LevmAccount,
     expected_account: &AccountState,
 ) -> Option<AccountMismatch> {
-    let mut formatted_expected_storage = FxHashMap::default();
+    let mut formatted_expected_storage = BTreeMap::new();
     for (key, value) in &expected_account.storage {
         let formatted_key = H256::from(key.to_big_endian());
         formatted_expected_storage.insert(formatted_key, *value);
@@ -315,7 +319,12 @@ fn verify_matching_accounts(
     let code_matches = actual_account.info.code_hash == keccak(&expected_account.code);
     let balance_matches = actual_account.info.balance == expected_account.balance;
     let nonce_matches = actual_account.info.nonce == expected_account.nonce;
-    let storage_matches = formatted_expected_storage == actual_account.storage;
+    let actual_storage: BTreeMap<H256, U256> = actual_account
+        .storage
+        .iter()
+        .map(|(slot, value)| (*slot, *value))
+        .collect();
+    let storage_matches = formatted_expected_storage == actual_storage;
 
     if !code_matches {
         account_mismatch.code_diff = Some((
@@ -331,8 +340,7 @@ fn verify_matching_accounts(
         account_mismatch.nonce_diff = Some((expected_account.nonce, actual_account.info.nonce));
     }
     if !storage_matches {
-        account_mismatch.storage_diff =
-            Some((formatted_expected_storage, actual_account.storage.clone()));
+        account_mismatch.storage_diff = Some((formatted_expected_storage, actual_storage));
     }
 
     if account_mismatch != AccountMismatch::default() {

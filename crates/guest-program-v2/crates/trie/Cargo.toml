@@ -1,0 +1,24 @@
+[package]
+name = "trie"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+crypto = { path = "../crypto" }
+primitives = { path = "../primitives" }
+
+[dev-dependencies]
+crypto = { path = "../crypto", features = ["host"] }
+primitives = { path = "../primitives", features = ["test-support"] }
+# The crate's own tests reach the post-state dispatcher's hooks.
+trie = { path = ".", features = ["test-hooks"] }
+
+[features]
+# 8-byte slots in the witness node table instead of 4-byte ones (bin/zisk `node-index-8`).
+node-index-8 = []
+# `Tries::root_after_writes_with`: the post-state root on a forced path, and the path taken, for
+# the crate's own differential tests. Never in a guest build.
+test-hooks = []

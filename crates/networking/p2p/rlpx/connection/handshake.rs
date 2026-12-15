@@ -6,10 +6,13 @@ use super::{
 use crate::rlpx::l2::l2_connection::L2ConnState;
 use crate::{
     rlpx::{
-        connection::server::{ConnectionState, Established},
+        connection::server::{ConnectionId, ConnectionState, Established, WindowCounter},
         error::PeerConnectionError,
         message::{EthCapVersion, SnapCapVersion},
-        utils::{compress_pubkey, decompress_pubkey, ecdh_xchng, kdf, sha256, sha256_hmac},
+        utils::{
+            compress_pubkey, decompress_pubkey, ecdh_xchng, kdf, sha256, sha256_hmac,
+            sha256_hmac_verify,
+        },
     },
     types::Node,
 };
@@ -58,12 +61,78 @@ pub(crate) struct LocalState {
     pub(crate) init_message: Vec<u8>,
 }
 
+/// Shared wrapper around `Arc<TcpStream>` allowing the RLPx reader task to observe
+/// peer TCP `READ_CLOSED` (`EPOLLRDHUP` / `EV_EOF`) independently of inbound mailbox
+/// backpressure while `Framed<ArcTcpStream, RLPxCodec>` owns frame I/O.
+#[derive(Clone, Debug)]
+pub(crate) struct ArcTcpStream(pub(crate) Arc<TcpStream>);
+
+impl AsyncRead for ArcTcpStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        loop {
+            match self.0.try_read(buf.initialize_unfilled()) {
+                Ok(n) => {
+                    buf.advance(n);
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    futures::ready!(self.0.poll_read_ready(cx))?;
+                }
+                Err(e) => return std::task::Poll::Ready(Err(e)),
+            }
+        }
+    }
+}
+
+impl AsyncWrite for ArcTcpStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        loop {
+            match self.0.try_write(buf) {
+                Ok(n) => return std::task::Poll::Ready(Ok(n)),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    futures::ready!(self.0.poll_write_ready(cx))?;
+                }
+                Err(e) => return std::task::Poll::Ready(Err(e)),
+            }
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 pub(crate) async fn perform(
     state: ConnectionState,
     eth_version: Arc<RwLock<EthCapVersion>>,
     snap_version: Arc<RwLock<Option<SnapCapVersion>>>,
-) -> Result<(Established, SplitStream<Framed<TcpStream, RLPxCodec>>), PeerConnectionError> {
-    let (context, node, framed, is_inbound) = match state {
+) -> Result<
+    (
+        Established,
+        SplitStream<Framed<ArcTcpStream, RLPxCodec>>,
+        Arc<TcpStream>,
+    ),
+    PeerConnectionError,
+> {
+    let (context, node, peer_socket, framed, is_inbound) = match state {
         ConnectionState::Initiator(Initiator { context, node }) => {
             let addr = SocketAddr::new(node.ip, node.tcp_port);
             let mut stream = match tcp_stream(addr).await {
@@ -88,7 +157,9 @@ pub(crate) async fn perform(
                 snap_version,
             )?;
             trace!(peer=%node, "Completed handshake as initiator");
-            (context, node, Framed::new(stream, codec), false)
+            let peer_socket = Arc::new(stream);
+            let framed = Framed::new(ArcTcpStream(Arc::clone(&peer_socket)), codec);
+            (context, node, peer_socket, framed, false)
         }
         ConnectionState::Receiver(Receiver {
             context,
@@ -120,7 +191,9 @@ pub(crate) async fn perform(
                 remote_state.public_key,
             );
             trace!(peer=%node, "Completed handshake as receiver");
-            (context, node, Framed::new(stream, codec), true)
+            let peer_socket = Arc::new(stream);
+            let framed = Framed::new(ArcTcpStream(Arc::clone(&peer_socket)), codec);
+            (context, node, peer_socket, framed, true)
         }
         ConnectionState::Established(_) => {
             return Err(PeerConnectionError::StateError(
@@ -136,15 +209,22 @@ pub(crate) async fn perform(
         }
     };
     let (sink, stream) = framed.split();
+    let connection_closed = context.shutdown.child_token();
     // Move the socket sink into a dedicated writer task; the actor keeps only a bounded
     // sender, so it never blocks on a slow peer's network write (see `spawn_outbound_writer`).
     let (outbound_tx, outbound_writer_timed_out) =
-        crate::rlpx::connection::server::spawn_outbound_writer(sink);
+        crate::rlpx::connection::server::spawn_outbound_writer(sink, connection_closed.clone());
     Ok((
         Established {
             signer: context.signer,
             outbound_tx,
             outbound_writer_timed_out,
+            snap_serving_limiter: context.snap_serving_limiter.clone(),
+            eth_serving_limiter: context.eth_serving_limiter.clone(),
+            cells_serving_limiter: context.cells_serving_limiter.clone(),
+            tx_admission_limiter: context.tx_admission_limiter.clone(),
+            node_shutdown: context.shutdown.clone(),
+            connection_closed,
             node,
             is_inbound,
             storage: context.storage.clone(),
@@ -158,6 +238,8 @@ pub(crate) async fn perform(
             pending_tx_requests: Vec::new(),
             pending_tx_requests_72: Vec::new(),
             pending_cell_requests: Vec::new(),
+            pending_flush_timer: None,
+            pending_flush_generation: 0,
             requested_cells: HashMap::new(),
             last_custody_generation: 0,
             client_version: context.client_version.clone(),
@@ -171,13 +253,17 @@ pub(crate) async fn perform(
             current_requests: HashMap::new(),
             disconnect_reason: None,
             is_validated: false,
-            serve_request_window_start: std::time::Instant::now(),
-            serve_requests_in_window: 0,
+            serve_requests: WindowCounter::new(),
+            announced_hashes: WindowCounter::new(),
+            short_tx_answer_strikes: 0,
+            connection_id: ConnectionId::next(),
+            broadcaster_session_id: None,
             txs_sent_to_peer: 0,
             received_txs_from_peer: false,
             missed_pongs: 0,
         },
         stream,
+        peer_socket,
     ))
 }
 
@@ -229,7 +315,7 @@ async fn send_ack<S: AsyncWrite + std::marker::Unpin>(
     })
 }
 
-async fn receive_auth<S: AsyncRead + std::marker::Unpin>(
+pub(crate) async fn receive_auth<S: AsyncRead + std::marker::Unpin>(
     signer: &SecretKey,
     stream: S,
 ) -> Result<RemoteState, PeerConnectionError> {
@@ -250,7 +336,7 @@ async fn receive_auth<S: AsyncRead + std::marker::Unpin>(
     })
 }
 
-async fn receive_ack<S: AsyncRead + std::marker::Unpin>(
+pub(crate) async fn receive_ack<S: AsyncRead + std::marker::Unpin>(
     signer: &SecretKey,
     remote_public_key: H512,
     stream: S,
@@ -395,8 +481,11 @@ fn decrypt_message(
     let (iv, rest) = rest
         .split_at_checked(16)
         .ok_or_else(|| PeerConnectionError::InvalidMessageLength)?;
+    // `checked_sub`: a message too short to hold the MAC must be rejected, not underflow.
     let (c, d) = rest
-        .split_at_checked(rest.len() - 32)
+        .len()
+        .checked_sub(32)
+        .and_then(|len| rest.split_at_checked(len))
         .ok_or_else(|| PeerConnectionError::InvalidMessageLength)?;
 
     // Derive the message shared secret.
@@ -413,10 +502,10 @@ fn decrypt_message(
     let aes_key = &buf[..16];
     let mac_key = sha256(&buf[16..]);
 
-    // Verify the MAC.
-    let expected_d = sha256_hmac(&mac_key, &[iv, c], size_data)
+    // Verify the MAC, in constant time.
+    let mac_ok = sha256_hmac_verify(&mac_key, &[iv, c], size_data, d)
         .map_err(|error| PeerConnectionError::CryptographyError(error.to_string()))?;
-    if d != expected_d {
+    if !mac_ok {
         return Err(PeerConnectionError::HandshakeError(String::from(
             "Invalid MAC",
         )));
@@ -431,17 +520,40 @@ fn decrypt_message(
 
 fn encrypt_message(
     remote_static_pubkey: &PublicKey,
-    mut encoded_msg: Vec<u8>,
+    encoded_msg: Vec<u8>,
 ) -> Result<Vec<u8>, PeerConnectionError> {
-    const SIGNATURE_SIZE: u16 = 65;
-    const IV_SIZE: u16 = 16;
-    const MAC_FOOTER_SIZE: u16 = 32;
-
     let mut rng = rand::thread_rng();
 
     // Pad with random amount of data. the amount needs to be at least 100 bytes to make
     // the message distinguishable from pre-EIP-8 handshakes.
     let padding_length = rng.gen_range(100..=300);
+
+    // Generate a keypair just for this message.
+    let message_secret_key = SecretKey::new(&mut rng);
+    let iv = H128::random_using(&mut rng);
+
+    encrypt_message_with(
+        remote_static_pubkey,
+        encoded_msg,
+        padding_length,
+        &message_secret_key,
+        iv,
+    )
+}
+
+/// [`encrypt_message`] with its random inputs (padding length, per-message key and IV) given,
+/// so the fuzz harness can build deterministic handshake messages.
+pub(crate) fn encrypt_message_with(
+    remote_static_pubkey: &PublicKey,
+    mut encoded_msg: Vec<u8>,
+    padding_length: usize,
+    message_secret_key: &SecretKey,
+    iv: H128,
+) -> Result<Vec<u8>, PeerConnectionError> {
+    const SIGNATURE_SIZE: u16 = 65;
+    const IV_SIZE: u16 = 16;
+    const MAC_FOOTER_SIZE: u16 = 32;
+
     encoded_msg.resize(encoded_msg.len() + padding_length, 0);
 
     // Precompute the size of the message. This is needed for computing the MAC.
@@ -450,19 +562,17 @@ fn encrypt_message(
         .len()
         .try_into()
         .map_err(|_| PeerConnectionError::CryptographyError("Invalid message length".to_owned()))?;
-    let auth_size = ecies_overhead + encoded_msg_len;
+    let auth_size = ecies_overhead.checked_add(encoded_msg_len).ok_or_else(|| {
+        PeerConnectionError::CryptographyError("Invalid message length".to_owned())
+    })?;
     let auth_size_bytes = auth_size.to_be_bytes();
 
-    // Generate a keypair just for this message.
-    let message_secret_key = SecretKey::new(&mut rng);
-
     // Derive a shared secret for this message.
-    let message_secret =
-        ecdh_xchng(&message_secret_key, remote_static_pubkey).map_err(|error| {
-            PeerConnectionError::CryptographyError(format!(
-                "Invalid generated message secret:  {error}"
-            ))
-        })?;
+    let message_secret = ecdh_xchng(message_secret_key, remote_static_pubkey).map_err(|error| {
+        PeerConnectionError::CryptographyError(format!(
+            "Invalid generated message secret:  {error}"
+        ))
+    })?;
 
     // Derive the AES and MAC keys from the message secret.
     let mut secret_keys = [0; 32];
@@ -472,7 +582,6 @@ fn encrypt_message(
     let mac_key = sha256(&secret_keys[16..]);
 
     // Use the AES secret to encrypt the auth message.
-    let iv = H128::random_using(&mut rng);
     let mut aes_cipher = Aes128Ctr64BE::new_from_slices(aes_key, &iv.0)?;
     aes_cipher.try_apply_keystream(&mut encoded_msg)?;
     let encrypted_auth_msg = encoded_msg;
@@ -506,7 +615,7 @@ fn retrieve_remote_ephemeral_key(
     Ok(secp256k1::SECP256K1.recover_ecdsa(&msg, &sig)?)
 }
 
-fn sign_shared_secret(
+pub(crate) fn sign_shared_secret(
     shared_secret: H256,
     local_nonce: H256,
     local_ephemeral_key: &SecretKey,
@@ -629,5 +738,27 @@ impl RLPDecode for AckMessage {
             version,
         };
         Ok((this, rest))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Found by the `rlpx_handshake` fuzz target: an auth or ack shorter than
+    /// pubkey (65) + IV (16) + MAC (32) bytes underflowed `rest.len() - 32`, which panics
+    /// in builds with overflow checks (debug, `release-fast`); release builds wrapped and
+    /// happened to reject it.
+    #[test]
+    fn handshake_message_too_short_for_its_mac_is_rejected() {
+        let key = SecretKey::from_byte_array(&[7; 32]).expect("valid key");
+        for len in [81, 100, 112] {
+            let msg = vec![0x04; len];
+            let size = u16::try_from(len).expect("short").to_be_bytes();
+            assert!(matches!(
+                decrypt_message(&key, &msg, &size),
+                Err(PeerConnectionError::InvalidMessageLength)
+            ));
+        }
     }
 }

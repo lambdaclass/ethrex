@@ -1,0 +1,79 @@
+[package]
+name = "ethrex-fuzz"
+version = "0.0.0"
+edition = "2024"
+authors = ["LambdaClass"]
+license = "MIT OR Apache-2.0"
+description = "cargo-fuzz (libFuzzer) targets for ethrex's RLP and RLPx decoders"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# A standalone workspace: the fuzz targets need a nightly toolchain (pinned in
+# ./rust-toolchain.toml), so they stay out of the root workspace and its default
+# members, and normal builds and CI never compile them.
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4.10"
+bytes = "1.6.0"
+ethereum-types = { version = "0.15.1", default-features = false, features = ["ethbloom"] }
+ethrex-rlp = { path = "../crates/common/rlp" }
+ethrex-common = { path = "../crates/common" }
+ethrex-trie = { path = "../crates/common/trie" }
+ethrex-p2p = { path = "../crates/networking/p2p", features = ["fuzzing"] }
+
+[dev-dependencies]
+# Only for examples/gen_seeds.rs, which reads the repository's fixtures.
+hex = "0.4.3"
+serde_json = "1.0.117"
+
+[lints.clippy]
+unwrap_used = "deny"
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "rlp_decode"
+path = "fuzz_targets/rlp_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rlp_roundtrip"
+path = "fuzz_targets/rlp_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rlpx_frame"
+path = "fuzz_targets/rlpx_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rlpx_handshake"
+path = "fuzz_targets/rlpx_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "p2p_message"
+path = "fuzz_targets/p2p_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "block_headers"
+path = "fuzz_targets/block_headers.rs"
+test = false
+doc = false
+bench = false

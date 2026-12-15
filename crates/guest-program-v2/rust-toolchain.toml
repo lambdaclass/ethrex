@@ -1,0 +1,5 @@
+# Matches the root pinned nightly toolchain so fuzz-diff compiles and fuzzes ethrex-levm with its
+# default `nightly-tco` interpreter. bin/zisk builds with ZisK's own toolchain instead.
+[toolchain]
+channel = "nightly-2026-11-30"
+profile = "default"

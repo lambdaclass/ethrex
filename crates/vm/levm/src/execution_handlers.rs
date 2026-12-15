@@ -2,12 +2,12 @@ use crate::{
     constants::*,
     errors::{ContextResult, ExceptionalHalt, InternalError, TxResult, VMError},
     gas_cost::{CODE_DEPOSIT_COST, CODE_DEPOSIT_REGULAR_COST_PER_WORD},
-    utils::create_eth_transfer_log,
+    memory::ReturnData,
     vm::VM,
 };
 
 use bytes::Bytes;
-use ethrex_common::types::{Code, Fork};
+use ethrex_common::types::Fork;
 
 impl<'a> VM<'a> {
     pub fn handle_precompile_result(
@@ -24,7 +24,7 @@ impl<'a> VM<'a> {
                     result: TxResult::Success,
                     gas_used,
                     gas_spent: gas_used, // Will be updated in finalize_execution
-                    output,
+                    output: ReturnData::from_bytes(output),
                 })
             }
             Err(error) => {
@@ -36,13 +36,12 @@ impl<'a> VM<'a> {
                     result: TxResult::Revert(error),
                     gas_used: gas_limit,
                     gas_spent: gas_limit, // Will be updated in finalize_execution
-                    output: Bytes::new(),
+                    output: ReturnData::default(),
                 })
             }
         }
     }
 
-    #[cold] // used in the hot path loop, called only really once.
     pub fn handle_opcode_result(&mut self) -> Result<ContextResult, VMError> {
         // On successful create check output validity
         if self.is_create()? {
@@ -75,14 +74,22 @@ impl<'a> VM<'a> {
                     result: TxResult::Revert(error),
                     gas_used,
                     gas_spent: gas_used, // Will be updated in finalize_execution
-                    output: Bytes::new(),
+                    output: ReturnData::default(),
                 });
             }
 
-            // Set bytecode to the newly created contract.
+            // Set bytecode to the newly created contract. Keep `current_call_frame.output` intact
+            // across all fallible/unwinding operations (`build_deployed_code`, `update_account_bytecode`,
+            // `gas_used` subtraction) and fall through to move it out only once everything succeeds.
             let contract_address = self.current_call_frame.to;
-            let code = self.current_call_frame.output.clone();
-            self.update_account_bytecode(contract_address, Code::from_bytecode(code, self.crypto))?;
+            let code_obj = match self.current_call_frame.output.as_bytes_ref() {
+                Some(bytes) => self.db.build_deployed_code(bytes, self.crypto),
+                None => {
+                    let deployed_bytes = self.current_call_frame.output.clone().into_bytes();
+                    self.db.build_deployed_code(&deployed_bytes, self.crypto)
+                }
+            };
+            self.update_account_bytecode(contract_address, code_obj)?;
         }
 
         #[expect(clippy::as_conversions, reason = "remaining gas conversion")]
@@ -101,7 +108,6 @@ impl<'a> VM<'a> {
         })
     }
 
-    #[cold] // used in the hot path loop, called only really once.
     pub fn handle_opcode_error(&mut self, error: VMError) -> Result<ContextResult, VMError> {
         if error.should_propagate() {
             return Err(error);
@@ -186,19 +192,16 @@ impl<'a> VM<'a> {
                 result: TxResult::Revert(ExceptionalHalt::AddressAlreadyOccupied.into()),
                 gas_used: self.env.gas_limit,
                 gas_spent: self.env.gas_limit, // Will be updated in finalize_execution
-                output: Bytes::new(),
+                output: ReturnData::default(),
             }));
         }
 
         let value = self.current_call_frame.msg_value;
         self.increase_account_balance(new_contract_address, value)?;
 
-        // EIP-7708: Emit transfer log for nonzero-value contract creation transactions.
-        // Origin is sender, new_contract_address is the recipient.
-        if self.env.config.fork >= Fork::Amsterdam && !value.is_zero() {
-            let log = create_eth_transfer_log(self.env.origin, new_contract_address, value);
-            self.substate.add_log(log);
-        }
+        // EIP-7708 / traceTransfers: emit transfer log for nonzero-value contract
+        // creation transactions. Origin is sender, new_contract_address is the recipient.
+        self.add_eth_transfer_logs(self.env.origin, new_contract_address, value);
 
         self.increment_account_nonce(new_contract_address)?;
 

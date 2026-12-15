@@ -7,16 +7,36 @@ use ethrex_common::{
 use serde::{Deserialize, Serialize};
 use thiserror;
 
+use crate::memory::ReturnData;
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize, Display)]
 pub enum VMError {
     /// Errors that break execution, they shouldn't ever happen. Contains subcategory `DatabaseError`.
-    Internal(#[from] InternalError),
+    /// Boxed to keep `VMError` (and every hot `Result<_, VMError>` in the opcode loop) at 16 bytes.
+    Internal(Box<InternalError>),
     /// Returned when a transaction doesn't pass all validations before executing.
-    TxValidation(#[from] TxValidationError),
+    /// Boxed to keep `VMError` at 16 bytes.
+    TxValidation(Box<TxValidationError>),
     /// Errors contemplated by the EVM, they revert and consume all gas of the current context.
     ExceptionalHalt(#[from] ExceptionalHalt),
     /// Revert Opcode called. It behaves like ExceptionalHalt, except it doesn't consume all gas left.
     RevertOpcode,
+}
+
+impl From<InternalError> for VMError {
+    #[cold]
+    #[inline(never)]
+    fn from(err: InternalError) -> Self {
+        VMError::Internal(Box::new(err))
+    }
+}
+
+impl From<TxValidationError> for VMError {
+    #[cold]
+    #[inline(never)]
+    fn from(err: TxValidationError) -> Self {
+        VMError::TxValidation(Box::new(err))
+    }
 }
 
 impl VMError {
@@ -30,11 +50,20 @@ impl VMError {
     pub fn is_revert_opcode(&self) -> bool {
         matches!(self, VMError::RevertOpcode)
     }
+
+    /// Whether this is a failure of the node's database rather than a verdict on the
+    /// transaction. Code that turns execution errors into a revert or an invalid
+    /// transaction must propagate these instead.
+    pub fn is_database(&self) -> bool {
+        matches!(self, VMError::Internal(e) if matches!(e.as_ref(), InternalError::Database(_)))
+    }
 }
 
 impl From<DatabaseError> for VMError {
+    #[cold]
+    #[inline(never)]
     fn from(err: DatabaseError) -> Self {
-        VMError::Internal(InternalError::Database(err))
+        VMError::Internal(Box::new(InternalError::Database(err)))
     }
 }
 
@@ -47,8 +76,10 @@ impl From<PrecompileError> for VMError {
 /// Useful to use ? in try_into, specially when slicing with known bounds to fixed size arrays,
 /// which is a error that never really happens.
 impl From<std::array::TryFromSliceError> for VMError {
+    #[cold]
+    #[inline(never)]
     fn from(_: std::array::TryFromSliceError) -> Self {
-        VMError::Internal(InternalError::TypeConversion)
+        VMError::Internal(Box::new(InternalError::TypeConversion))
     }
 }
 
@@ -129,6 +160,10 @@ pub enum TxValidationError {
         base_fee_per_blob_gas: U256,
         tx_max_fee_per_blob_gas: U256,
     },
+    #[error("Type 1 transactions are not supported before the Berlin fork")]
+    Type1TxPreFork,
+    #[error("Type 2 transactions are not supported before the London fork")]
+    Type2TxPreFork,
     #[error("Type 3 transactions are not supported before the Cancun fork")]
     Type3TxPreFork,
     #[error("Type 3 transaction without blobs")]
@@ -200,6 +235,27 @@ pub enum InternalError {
 impl InternalError {
     pub fn msg(msg: &'static str) -> Self {
         Self::Custom(msg.to_owned())
+    }
+
+    /// `fallback`, the verdict the caller gives a failed balance or nonce update, unless
+    /// `self` is a database failure: that is propagated as itself, never recast as a
+    /// verdict on the transaction.
+    pub fn unless_database(self, fallback: impl Into<VMError>) -> VMError {
+        match self {
+            InternalError::Database(_) => self.into(),
+            _ => fallback.into(),
+        }
+    }
+
+    /// `self` with `context` prepended. A database failure stays one, so callers up the
+    /// stack can still tell it from a broken invariant.
+    pub fn with_context(self, context: &str) -> Self {
+        match self {
+            InternalError::Database(DatabaseError::Custom(msg)) => {
+                InternalError::Database(DatabaseError::Custom(format!("{context}: {msg}")))
+            }
+            other => InternalError::Custom(format!("{context}: {other}")),
+        }
     }
 }
 
@@ -292,7 +348,7 @@ pub struct ContextResult {
     pub gas_used: u64,
     /// Gas spent after refunds (what the user actually pays).
     pub gas_spent: u64,
-    pub output: Bytes,
+    pub output: ReturnData,
 }
 
 impl ContextResult {
