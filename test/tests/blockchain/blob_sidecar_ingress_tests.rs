@@ -254,6 +254,80 @@ async fn eth72_pooled_transactions_reject_a_blob_transaction_with_blobs() {
     assert!(!blockchain.mempool.contains_tx(hash_of(&tx)).unwrap());
 }
 
+/// A blob transaction the pool already holds SHALL be held to its channel's sidecar form
+/// too: submitted again in the wrong form it is rejected, not answered as a known
+/// transaction, and the bundle in the pool stays as it was. In the right form it is a known
+/// transaction, accepted without changing the pool.
+#[tokio::test]
+async fn a_pooled_blob_transaction_is_rejected_in_the_wrong_sidecar_form() {
+    // Admitted with its blobs, then delivered without them.
+    let (store, chain_id) = osaka_store().await;
+    let context = default_context_with_storage(store).await;
+    let bundle = full_v1_bundle();
+    let tx = signed_blob_tx(chain_id, &bundle).await;
+    let hash = hash_of(&tx);
+    let blockchain = &context.blockchain;
+    let send = |blobs_bundle: BlobsBundle| {
+        let raw = hex::encode(wrapped(&tx, blobs_bundle).encode_canonical_to_vec());
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["0x{raw}"],"id":1}}"#
+        )
+    };
+    let kept = || blockchain.mempool.get_blobs_bundle(hash).unwrap().unwrap();
+
+    let response = call_http(&context, send(bundle.clone())).await;
+    assert_eq!(response["result"], format!("{hash:#x}"), "{response}");
+    assert_eq!(kept(), bundle);
+
+    let response = call_http(&context, send(elided(&bundle))).await;
+    assert!(response.get("result").is_none(), "{response}");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Blob bundle is empty")),
+        "{response}"
+    );
+    assert_eq!(kept(), bundle);
+
+    let outcome = deliver_pre72(blockchain, vec![wrapped(&tx, elided(&bundle))]).await;
+    assert!(
+        matches!(
+            outcome,
+            Err(MempoolError::BlobsBundleError(
+                BlobsBundleError::BlobBundleEmptyError
+            ))
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(kept(), bundle);
+
+    let response = call_http(&context, send(bundle.clone())).await;
+    assert_eq!(response["result"], format!("{hash:#x}"), "{response}");
+    assert_eq!(kept(), bundle);
+
+    // Admitted without its blobs over eth/72, then delivered with them.
+    let (store, _) = osaka_store().await;
+    let blockchain = Arc::new(Blockchain::default_with_store(store));
+    let kept = || blockchain.mempool.get_blobs_bundle(hash).unwrap().unwrap();
+    assert_admitted(deliver_eth72(&blockchain, vec![wrapped(&tx, elided(&bundle))]).await);
+    assert_eq!(kept(), elided(&bundle));
+
+    let outcome = deliver_eth72(&blockchain, vec![wrapped(&tx, bundle.clone())]).await;
+    assert!(
+        matches!(
+            outcome,
+            Err(MempoolError::BlobsBundleError(
+                BlobsBundleError::UnexpectedBlobs
+            ))
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(kept(), elided(&bundle));
+
+    assert_admitted(deliver_eth72(&blockchain, vec![wrapped(&tx, elided(&bundle))]).await);
+    assert_eq!(kept(), elided(&bundle));
+}
+
 /// A valid elided version-1 bundle on an Osaka chain SHALL be admitted over eth/72, the pool
 /// keeping its commitments and proofs without blobs.
 #[tokio::test]

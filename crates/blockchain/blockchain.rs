@@ -11154,6 +11154,19 @@ impl Blockchain {
         form: BlobSidecarForm,
         broadcast: bool,
     ) -> Result<H256, MempoolError> {
+        // A sidecar in the wrong form for its channel is an error even when the pool already
+        // holds the transaction, so this comes before the duplicate check below. The other
+        // structural checks and the KZG proofs run after it, only for a new transaction.
+        match form {
+            BlobSidecarForm::WithBlobs if blobs_bundle.blobs.is_empty() => {
+                return Err(ethrex_common::types::BlobsBundleError::BlobBundleEmptyError.into());
+            }
+            BlobSidecarForm::Elided if !blobs_bundle.blobs.is_empty() => {
+                return Err(ethrex_common::types::BlobsBundleError::UnexpectedBlobs.into());
+            }
+            BlobSidecarForm::WithBlobs | BlobSidecarForm::Elided => {}
+        }
+
         let fork = self.current_fork()?;
 
         let transaction = Transaction::EIP4844Transaction(transaction);
