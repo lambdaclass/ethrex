@@ -224,7 +224,12 @@ where
 
     SNAP_TELEMETRY.record_hedge_triggered();
     let hedge_start = Instant::now();
-    let hedge_req = build_request(rand::random(), hedge_tuning.response_bytes);
+    // Cap hedged response bytes to the primary reservation so concurrent hedges can never
+    // exceed the caller's in-flight response byte budget (P1-4).
+    let hedge_response_bytes = hedge_tuning
+        .response_bytes
+        .min(primary_tuning.response_bytes);
+    let hedge_req = build_request(rand::random(), hedge_response_bytes);
     let hedge_fut = hedge_conn.outgoing_request(hedge_req, hedge_tuning.timeout);
     tokio::pin!(hedge_fut);
 

@@ -3555,29 +3555,24 @@ async fn snap1_ethrexdb_direct_sync(
                             let defer_budget =
                                 crate::sync::storage_ingest::MAX_POST_HEAL_DEFERRED_ACCOUNTS
                                     .saturating_sub(storage_accounts.post_heal_deferred_count);
-                            if defer_budget > 0 || disk_cursor.is_exhausted() {
+                            let heal_headroom = crate::sync::storage_ingest::MAX_BULK_HEALED_CAP
+                                .saturating_sub(storage_accounts.healed_accounts.len());
+                            let drain_limit = defer_budget.min(heal_headroom);
+                            if drain_limit > 0 {
                                 warn!(
                                     pending_accounts =
                                         storage_accounts.accounts_with_storage_root.len(),
-                                    defer_budget,
+                                    drain_limit,
                                     disk_cursor_exhausted = disk_cursor.is_exhausted(),
                                     consecutive_no_progress_rounds,
                                     "Flat storage download made zero progress across consecutive rounds; transferring active pending accounts permanently to post-heal recovery"
                                 );
-                                let to_drain: Vec<H256> = if disk_cursor.is_exhausted() {
-                                    storage_accounts
-                                        .accounts_with_storage_root
-                                        .keys()
-                                        .copied()
-                                        .collect()
-                                } else {
-                                    storage_accounts
-                                        .accounts_with_storage_root
-                                        .keys()
-                                        .take(defer_budget)
-                                        .copied()
-                                        .collect()
-                                };
+                                let to_drain: Vec<H256> = storage_accounts
+                                    .accounts_with_storage_root
+                                    .keys()
+                                    .take(drain_limit)
+                                    .copied()
+                                    .collect();
                                 for acc_hash in to_drain {
                                     storage_accounts
                                         .accounts_with_storage_root
@@ -3587,18 +3582,21 @@ async fn snap1_ethrexdb_direct_sync(
                                     storage_accounts.mark_post_heal_deferred(acc_hash);
                                 }
                             } else {
-                                // P1-4: Post-heal deferral cap reached under sustained global peer
-                                // outage; hold active pending accounts bounded in memory while
-                                // refreshing pivot instead of draining millions from `disk_cursor`.
+                                // P1-2 + P1-4: Recovery-set cap reached under sustained global
+                                // peer outage; hold active pending accounts bounded in memory
+                                // while refreshing pivot instead of overflowing recovery sets.
                                 warn!(
                                     pending_accounts =
                                         storage_accounts.accounts_with_storage_root.len(),
+                                    healed_accounts = storage_accounts.healed_accounts.len(),
                                     post_heal_deferred = storage_accounts.post_heal_deferred_count,
-                                    "Sustained zero-progress rounds hit post-heal deferral cap; waiting for healthy peers before advancing disk cursor"
+                                    "Sustained zero-progress rounds hit recovery-set cap; waiting for healthy peers before advancing"
                                 );
                             }
                         }
-                        if disk_cursor.is_exhausted() {
+                        if disk_cursor.is_exhausted()
+                            && storage_accounts.accounts_with_storage_root.is_empty()
+                        {
                             break;
                         }
                         // Unscanned accounts remain on disk: force pivot refresh and pause briefly
@@ -4083,6 +4081,13 @@ async fn snap1_ethrexdb_direct_sync(
     wait_peer_ms = wait_peer_ms.saturating_add(heal_timings.wait_peer_ms);
     verify_cpu_ms = verify_cpu_ms.saturating_add(heal_timings.verify_cpu_ms);
     disk_write_ms = disk_write_ms.saturating_add(heal_timings.disk_write_ms);
+    // P2-2: Verify no spill/read I/O error was latched during final healing before discarding map.
+    if let Err(err) = storage_accounts.verified_storage_roots.check_healthy() {
+        let _ = bg_codes.cancel_and_drain().await;
+        return Err(SyncError::FileSystem(format!(
+            "verified storage roots I/O error during final healing: {err}"
+        )));
+    }
     // Reclaim the 16-shard `verified_storage_roots` map (both hot RAM & temporary spill files)
     // and auxiliary healing sets now that healing is complete and before bytecode reconciliation
     // + 256-bucket EthrexDB v6 bulk build begin.

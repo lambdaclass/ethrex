@@ -22,13 +22,16 @@ use tracing::warn;
 pub const VERIFIED_ROOT_SHARDS: usize = 16;
 
 /// Per-shard hot-entry cap before auto-spilling when a spill directory is attached.
-/// `200_000` fits inside a `2^18` hashbrown bucket table (`262_144 * 7/8 = 229_376`),
-/// guaranteeing no shard ever allocates a `2^19` table (~17 MiB max per shard).
-const MAX_HOT_ENTRIES_PER_SHARD: usize = 200_000;
+/// `100_000` fits inside a `2^17` hashbrown bucket table (`131_072 * 7/8 = 114_688`, ~8.25 MiB),
+/// guaranteeing no shard ever allocates a `2^18` table.
+const MAX_HOT_ENTRIES_PER_SHARD: usize = 100_000;
 
-/// Global hot-entry ceiling across all 16 shards (~150-200 MiB worst-case hot table RAM
-/// even under adversarial shard skew, insertions, or tombstone-only invalidations).
-const MAX_TOTAL_HOT_ENTRIES: usize = 1_600_000;
+/// Global hot-entry and allocated-capacity ceilings across all 16 shards.
+/// Enforcing both entry count (`1_200_000`) and summed `HashMap::capacity()` (`1_600_000`,
+/// `~1.83M` buckets × 66 B ≈ `115 MiB` + `<= 8 MiB` spill scratch) guarantees total hot
+/// allocation stays strictly below `150 MiB` under any adversarial shard distribution.
+const MAX_TOTAL_HOT_ENTRIES: usize = 1_200_000;
+const MAX_TOTAL_HOT_CAPACITY: usize = 1_600_000;
 
 /// Sparse index stride: 1 key per 256 sorted 64-byte records (16 KiB read blocks).
 /// For 30M contracts across 16 shards, total sparse-index RAM is `~3.75 MiB`.
@@ -211,6 +214,7 @@ pub struct VerifiedStorageRoots {
     instance_id: u64,
     max_hot_per_shard: usize,
     max_total_hot: usize,
+    max_total_hot_capacity: usize,
     /// Latched on any disk read/spill I/O failure observed through non-fallible convenience
     /// methods so callers calling [`Self::check_healthy`] abort immediately instead of silently
     /// treating I/O failures as missing roots or corrupting checkpoints.
@@ -233,6 +237,7 @@ impl VerifiedStorageRoots {
             instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             max_hot_per_shard: MAX_HOT_ENTRIES_PER_SHARD,
             max_total_hot: MAX_TOTAL_HOT_ENTRIES,
+            max_total_hot_capacity: MAX_TOTAL_HOT_CAPACITY,
             io_error: Mutex::new(None),
         }
     }
@@ -285,6 +290,11 @@ impl VerifiedStorageRoots {
         self.shards.iter().map(|s| s.hot.len()).sum()
     }
 
+    #[inline]
+    pub fn total_hot_capacity(&self) -> usize {
+        self.shards.iter().map(|s| s.hot.capacity()).sum()
+    }
+
     /// Fallible point lookup that propagates spilled-shard I/O errors instead of masking them.
     pub fn try_get(&self, acct: &H256) -> io::Result<Option<H256>> {
         self.check_healthy()?;
@@ -324,18 +334,31 @@ impl VerifiedStorageRoots {
         if shard_over {
             self.spill_shard(touched_shard)?;
         }
-        while self.total_hot_entries() >= self.max_total_hot {
-            let Some((largest_idx, largest_len)) = self
+        while self.total_hot_entries() >= self.max_total_hot
+            || self.total_hot_capacity() >= self.max_total_hot_capacity
+        {
+            let Some((largest_idx, largest_cap)) = self
                 .shards
                 .iter()
                 .enumerate()
-                .map(|(i, s)| (i, s.hot.len()))
-                .max_by_key(|&(_, len)| len)
+                .map(|(i, s)| (i, s.hot.capacity().max(s.hot.len())))
+                .max_by_key(|&(_, cap)| cap)
             else {
                 break;
             };
-            if largest_len == 0 {
+            if largest_cap == 0 {
                 break;
+            }
+            if self
+                .shards
+                .get(largest_idx)
+                .is_some_and(|s| s.hot.is_empty())
+            {
+                // Empty hot map with retained capacity: free table immediately.
+                if let Some(shard) = self.shards.get_mut(largest_idx) {
+                    shard.hot = FxHashMap::default();
+                }
+                continue;
             }
             self.spill_shard(largest_idx)?;
         }

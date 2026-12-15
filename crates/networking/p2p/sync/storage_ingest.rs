@@ -1048,18 +1048,20 @@ const SLIDING_WINDOW_LOW_WATER_TASKS: usize = 512;
 /// Hard caps on initial-bulk deferred/healed set growth so sustained global peer failure across
 /// windows can never accumulate millions of accounts in memory (strict `<= 8 GiB` RSS safety).
 pub(crate) const MAX_POST_HEAL_DEFERRED_ACCOUNTS: usize = 250_000;
-const MAX_BULK_HEALED_CAP: usize = 750_000;
+pub(crate) const MAX_BULK_HEALED_CAP: usize = 750_000;
 
 /// Minimum raw contract scan chunk per blocking disk read so filtering long runs of already-
 /// verified contracts never degenerates into repeated single-account shard seeks.
 const MIN_CURSOR_RAW_SCAN_CHUNK: usize = 16_384;
 
-/// Decoupled in-flight network worker cap + hard `128 MiB` wire/decoded response byte budget:
-/// up to 256 workers saturate 150+ snap peers at `512 KiB` adaptive soft limit (or 64 workers at
-/// `2 MiB` soft limit), guaranteeing total in-flight + finished response memory stays `<= 128 MiB`.
+/// Decoupled in-flight network worker cap + combined primary+hedge+decoded response budget:
+/// each worker reserves `3×` its primary `response_bytes` (1× primary wire + 1× hedge wire
+/// capped to `<= primary_tuning.response_bytes` + 1× decoded/proof verification scratch) against
+/// `6,144 × 64 KiB = 384 MiB` total budget (256 workers at `512 KiB`, 128 at `1 MiB`, 64 at
+/// `2 MiB`), keeping throughput saturated while strictly bounding worker memory under `384 MiB`.
 const MAX_INFLIGHT_STORAGE_WORKERS: usize = 256;
 const STORAGE_RESPONSE_BUDGET_CHUNK_BYTES: usize = 64 * 1024;
-const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 2_048; // 2048 * 64 KiB = 128 MiB
+const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 6_144; // 6144 * 64 KiB = 384 MiB (3x primary wire)
 
 /// Bounded cross-window cache of cryptographically verified small shared proxy storage tries.
 /// Pre-allocates a fixed `16_384`-entry table (~1.53 MiB buckets + control bytes) and caps
@@ -1844,11 +1846,53 @@ pub async fn stream_storage_ranges_flat_with_cursor(
         Ok(())
     }
 
+    /// Centralized per-owner deferral helper enforcing `MAX_BULK_HEALED_CAP` and
+    /// `MAX_POST_HEAL_DEFERRED_ACCOUNTS` per individual account across ALL deferral paths (P1-2).
+    /// Any owner that would overshoot `MAX_BULK_HEALED_CAP` under sustained global peer outage is
+    /// returned to `accounts_with_storage_root` (bounded by `SLIDING_WINDOW_MAX_ACCOUNTS`).
+    fn defer_owners_to_healing(
+        roots: &mut AccountStorageRoots,
+        owners: &[H256],
+        fallback_root: H256,
+        mark_post_heal: bool,
+        track_dispatched: bool,
+        stats: &mut StorageIngestStats,
+    ) -> u64 {
+        let mut deferred = 0u64;
+        for &acct in owners {
+            if roots.healed_accounts.contains(&acct)
+                || roots.healed_accounts.len() < MAX_BULK_HEALED_CAP
+            {
+                roots.healed_accounts.insert(acct);
+                roots.incomplete_bulk_accounts.insert(acct);
+                roots.accounts_with_storage_root.remove(&acct);
+                if mark_post_heal
+                    && roots.post_heal_deferred_count < MAX_POST_HEAL_DEFERRED_ACCOUNTS
+                {
+                    roots.mark_post_heal_deferred(acct);
+                }
+                if track_dispatched {
+                    stats.dispatched_failed_accounts.insert(acct);
+                }
+                deferred = deferred.saturating_add(1);
+            } else {
+                roots
+                    .accounts_with_storage_root
+                    .insert(acct, (Some(fallback_root), Vec::new()));
+            }
+        }
+        deferred
+    }
+
     let loop_res: Result<(), SyncError> = async {
         loop {
             // Continuous sliding-window refill: keep `tasks_queue_not_started` well above
-            // `SLIDING_WINDOW_LOW_WATER_TASKS` while strictly capping active slab accounts at
-            // `SLIDING_WINDOW_MAX_ACCOUNTS`, with ZERO wave-drain barriers!
+            // `SLIDING_WINDOW_LOW_WATER_TASKS` while strictly enforcing:
+            // 1. Active slab `<= SLIDING_WINDOW_MAX_ACCOUNTS` (500k),
+            // 2. Combined active slab + pending BTreeMap `<= SLIDING_WINDOW_MAX_ACCOUNTS` before
+            //    admitting fresh disk work (P1-1: prevents reconstructing a multi-GiB pending map),
+            // 3. Recovery-set backpressure `healed_accounts.len() < MAX_BULK_HEALED_CAP` before
+            //    admitting fresh disk work (P1-2).
             let feeder_has_more = !account_storage_roots.accounts_with_storage_root.is_empty()
                 || disk_cursor.as_ref().is_some_and(|c| !c.is_exhausted());
 
@@ -1860,11 +1904,20 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                 && !mass_stale_triggered
             {
                 let has_mem = !account_storage_roots.accounts_with_storage_root.is_empty();
-                let has_disk = disk_cursor.as_ref().is_some_and(|c| !c.is_exhausted());
+                let in_mem_before_refill = slab
+                    .active_account_count()
+                    .saturating_add(account_storage_roots.accounts_with_storage_root.len());
+                let combined_disk_headroom =
+                    SLIDING_WINDOW_MAX_ACCOUNTS.saturating_sub(in_mem_before_refill);
+                let heal_headroom =
+                    MAX_BULK_HEALED_CAP.saturating_sub(account_storage_roots.healed_accounts.len());
+                let can_admit_disk = disk_cursor.as_ref().is_some_and(|c| !c.is_exhausted())
+                    && combined_disk_headroom > 0
+                    && heal_headroom > 0;
                 // P1-6 fairness guarantee: when BOTH memory retries and unscanned disk accounts
-                // exist, split the refill batch (50/50) so interrupted memory contracts can never
-                // starve `disk_cursor`!
-                let mem_cap = if has_mem && has_disk {
+                // have headroom, split the refill batch (50/50) so interrupted memory contracts
+                // can never starve `disk_cursor`!
+                let mem_cap = if has_mem && can_admit_disk {
                     SLIDING_WINDOW_REFILL_BATCH / 2
                 } else {
                     SLIDING_WINDOW_REFILL_BATCH
@@ -1898,7 +1951,17 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                         .await?;
                     }
                 }
-                let disk_budget = SLIDING_WINDOW_REFILL_BATCH.saturating_sub(admitted_from_mem);
+                let in_mem_after_mem = slab
+                    .active_account_count()
+                    .saturating_add(account_storage_roots.accounts_with_storage_root.len());
+                let post_mem_disk_headroom =
+                    SLIDING_WINDOW_MAX_ACCOUNTS.saturating_sub(in_mem_after_mem);
+                let post_mem_heal_headroom =
+                    MAX_BULK_HEALED_CAP.saturating_sub(account_storage_roots.healed_accounts.len());
+                let disk_budget = SLIDING_WINDOW_REFILL_BATCH
+                    .saturating_sub(admitted_from_mem)
+                    .min(post_mem_disk_headroom)
+                    .min(post_mem_heal_headroom);
                 if disk_budget > 0
                     && !block_is_stale(pivot_header)
                     && let Some(cursor) = disk_cursor.as_deref_mut()
@@ -2081,19 +2144,15 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                             slot.deferred_stale = true;
                             slot.active_tasks = slot.active_tasks.saturating_sub(1);
                             let owners: Vec<H256> = slot.group.owners.accounts().to_vec();
-                            for &acct in &owners {
-                                account_storage_roots.healed_accounts.insert(acct);
-                                account_storage_roots.incomplete_bulk_accounts.insert(acct);
-                                account_storage_roots
-                                    .accounts_with_storage_root
-                                    .remove(&acct);
-                                if mark_deferred_post_heal
-                                    && account_storage_roots.post_heal_deferred_count
-                                        < MAX_POST_HEAL_DEFERRED_ACCOUNTS
-                                {
-                                    account_storage_roots.mark_post_heal_deferred(acct);
-                                }
-                            }
+                            let fallback_root = slot.group.root;
+                            let _ = defer_owners_to_healing(
+                                account_storage_roots,
+                                &owners,
+                                fallback_root,
+                                mark_deferred_post_heal,
+                                false,
+                                &mut stats,
+                            );
                             if slot.active_tasks == 0 {
                                 slab.finalize_and_free(
                                     slot_id,
@@ -2182,23 +2241,17 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                                 slot.deferred_stale = true;
                                 slot.active_tasks = slot.active_tasks.saturating_sub(1);
                                 let owners: Vec<H256> = slot.group.owners.accounts().to_vec();
-                                for &acct in &owners {
-                                    account_storage_roots.healed_accounts.insert(acct);
-                                    account_storage_roots.incomplete_bulk_accounts.insert(acct);
-                                    account_storage_roots
-                                        .accounts_with_storage_root
-                                        .remove(&acct);
-                                    if mark_deferred_post_heal
-                                        && account_storage_roots.post_heal_deferred_count
-                                            < MAX_POST_HEAL_DEFERRED_ACCOUNTS
-                                    {
-                                        account_storage_roots.mark_post_heal_deferred(acct);
-                                    }
-                                    if track_dispatched_failures {
-                                        stats.dispatched_failed_accounts.insert(acct);
-                                    }
-                                }
-                                stats.accounts_deferred_stale_root += owners.len() as u64;
+                                let fallback_root = slot.group.root;
+                                let deferred = defer_owners_to_healing(
+                                    account_storage_roots,
+                                    &owners,
+                                    fallback_root,
+                                    mark_deferred_post_heal,
+                                    track_dispatched_failures,
+                                    &mut stats,
+                                );
+                                stats.accounts_deferred_stale_root =
+                                    stats.accounts_deferred_stale_root.saturating_add(deferred);
                                 if slot.active_tasks == 0 {
                                     slab.finalize_and_free(
                                         rem[0],
@@ -2278,25 +2331,18 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                                         slot.active_tasks = slot.active_tasks.saturating_sub(1);
                                         let owners: Vec<H256> =
                                             slot.group.owners.accounts().to_vec();
-                                        for &acct in &owners {
-                                            account_storage_roots.healed_accounts.insert(acct);
-                                            account_storage_roots
-                                                .incomplete_bulk_accounts
-                                                .insert(acct);
-                                            account_storage_roots
-                                                .accounts_with_storage_root
-                                                .remove(&acct);
-                                            if mark_deferred_post_heal
-                                                && account_storage_roots.post_heal_deferred_count
-                                                    < MAX_POST_HEAL_DEFERRED_ACCOUNTS
-                                            {
-                                                account_storage_roots.mark_post_heal_deferred(acct);
-                                            }
-                                            if track_dispatched_failures {
-                                                stats.dispatched_failed_accounts.insert(acct);
-                                            }
-                                        }
-                                        stats.accounts_deferred_stale_root += owners.len() as u64;
+                                        let fallback_root = slot.group.root;
+                                        let deferred = defer_owners_to_healing(
+                                            account_storage_roots,
+                                            &owners,
+                                            fallback_root,
+                                            mark_deferred_post_heal,
+                                            track_dispatched_failures,
+                                            &mut stats,
+                                        );
+                                        stats.accounts_deferred_stale_root = stats
+                                            .accounts_deferred_stale_root
+                                            .saturating_add(deferred);
                                         if slot.active_tasks == 0 {
                                             slab.finalize_and_free(
                                                 rem[0],
@@ -2406,25 +2452,17 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                                     slot.active_tasks = slot.active_tasks.saturating_sub(1);
                                     let owners: Vec<H256> =
                                         slot.group.owners.accounts().to_vec();
-                                    for &acct in &owners {
-                                        account_storage_roots.healed_accounts.insert(acct);
-                                        account_storage_roots
-                                            .incomplete_bulk_accounts
-                                            .insert(acct);
-                                        account_storage_roots
-                                            .accounts_with_storage_root
-                                            .remove(&acct);
-                                        if mark_deferred_post_heal
-                                            && account_storage_roots.post_heal_deferred_count
-                                                < MAX_POST_HEAL_DEFERRED_ACCOUNTS
-                                        {
-                                            account_storage_roots.mark_post_heal_deferred(acct);
-                                        }
-                                        if track_dispatched_failures {
-                                            stats.dispatched_failed_accounts.insert(acct);
-                                        }
-                                    }
-                                    stats.accounts_deferred_stale_root += owners.len() as u64;
+                                    let fallback_root = slot.group.root;
+                                    let deferred = defer_owners_to_healing(
+                                        account_storage_roots,
+                                        &owners,
+                                        fallback_root,
+                                        mark_deferred_post_heal,
+                                        track_dispatched_failures,
+                                        &mut stats,
+                                    );
+                                    stats.accounts_deferred_stale_root =
+                                        stats.accounts_deferred_stale_root.saturating_add(deferred);
                                     if slot.active_tasks == 0 {
                                         slab.finalize_and_free(
                                             rem[0],
@@ -2736,11 +2774,12 @@ pub async fn stream_storage_ranges_flat_with_cursor(
             };
             peers_busy = false;
 
-            // Enforce the 128 MiB in-flight + finished response byte budget BEFORE spawning.
+            // Enforce the combined 384 MiB primary+hedge+decoded response budget BEFORE spawning
+            // (3x primary wire bytes: 1x primary + 1x capped hedge + 1x decoded/proof scratch, P1-4).
             let chunk_bytes = u64::try_from(STORAGE_RESPONSE_BUDGET_CHUNK_BYTES).unwrap_or(65_536);
-            let needed_permits = u32::try_from(tuning.response_bytes.div_ceil(chunk_bytes))
-                .unwrap_or(32)
-                .clamp(1, 64);
+            let primary_permits =
+                u32::try_from(tuning.response_bytes.div_ceil(chunk_bytes)).unwrap_or(32);
+            let needed_permits = primary_permits.saturating_mul(3).clamp(3, 96);
             let Ok(budget_permit) =
                 Arc::clone(&response_budget).try_acquire_many_owned(needed_permits)
             else {
@@ -2834,7 +2873,6 @@ pub async fn stream_storage_ranges_flat_with_cursor(
 
     // Reconcile any remaining active slab entries (`<= SLIDING_WINDOW_MAX_ACCOUNTS = 500k` max)
     // before propagating errors or returning on staleness/mass-stale exit.
-    let cursor_has_more = disk_cursor.as_ref().is_some_and(|c| !c.is_exhausted());
     let slot_len = slab.slots.len();
     for id in 0..slot_len {
         let Some(entry) = slab.take_and_free(id) else {
@@ -2874,40 +2912,31 @@ pub async fn stream_storage_ranges_flat_with_cursor(
             for &account in entry.group.owners.accounts() {
                 slab.preexisting_healed.remove(&account);
             }
-        } else if mass_stale_triggered
-            && account_storage_roots.healed_accounts.len() < MAX_BULK_HEALED_CAP
-        {
+        } else if mass_stale_triggered {
             for &account in entry.group.owners.accounts() {
                 slab.preexisting_healed.remove(&account);
-                account_storage_roots.healed_accounts.insert(account);
-                account_storage_roots
-                    .incomplete_bulk_accounts
-                    .insert(account);
-                account_storage_roots
-                    .accounts_with_storage_root
-                    .remove(&account);
-                if mark_deferred_post_heal
-                    && account_storage_roots.post_heal_deferred_count
-                        < MAX_POST_HEAL_DEFERRED_ACCOUNTS
-                {
-                    account_storage_roots.mark_post_heal_deferred(account);
-                }
             }
-            stats.accounts_deferred_stale_root = stats
-                .accounts_deferred_stale_root
-                .saturating_add(entry.group.owners.accounts().len() as u64);
+            let deferred = defer_owners_to_healing(
+                account_storage_roots,
+                entry.group.owners.accounts(),
+                entry.group.root,
+                mark_deferred_post_heal,
+                false,
+                &mut stats,
+            );
+            stats.accounts_deferred_stale_root =
+                stats.accounts_deferred_stale_root.saturating_add(deferred);
         } else {
-            // Normal pivot-stale (or bounded mass-stale / error) exit: return uncompleted
-            // active-window contracts to `accounts_with_storage_root` (preserving partial
-            // intervals on the first owner). If a contract has already been interrupted across
-            // >= 3 pivot rotations while unscanned disk contracts remain, defer it to post-heal
-            // recovery (within the bounded cap) so perpetually mutating mega-contracts cannot
-            // starve `disk_cursor` (P1-6).
+            // Normal pivot-stale (or error) exit: return uncompleted active-window contracts to
+            // `accounts_with_storage_root` (preserving partial intervals on the first owner).
+            // P1-3: Maintain per-account cross-pivot interruption accounting BOTH before AND after
+            // cursor exhaustion; after >= 3 interruptions, transfer to bounded post-heal recovery
+            // so a perpetually mutating mega-contract cannot livelock the initial bulk loop!
             let mut intervals_opt = Some(entry.intervals);
             for &account in entry.group.owners.accounts() {
                 slab.preexisting_healed.remove(&account);
                 let ivs = intervals_opt.take().unwrap_or_default();
-                let retries = if cursor_has_more && loop_res.is_ok() && loop_err.is_none() {
+                let retries = if loop_res.is_ok() && loop_err.is_none() {
                     account_storage_roots.increment_cross_pivot_retry(account)
                 } else {
                     0
@@ -2915,6 +2944,8 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                 if retries >= 3
                     && account_storage_roots.post_heal_deferred_count
                         < MAX_POST_HEAL_DEFERRED_ACCOUNTS
+                    && (account_storage_roots.healed_accounts.contains(&account)
+                        || account_storage_roots.healed_accounts.len() < MAX_BULK_HEALED_CAP)
                 {
                     account_storage_roots.healed_accounts.insert(account);
                     account_storage_roots

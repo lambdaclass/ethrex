@@ -1817,6 +1817,10 @@ pub async fn heal_flat_storage(
     METRICS.current_step.set(CurrentStepValue::HealingStorage);
 
     if storage_accounts.healed_accounts.is_empty() {
+        storage_accounts
+            .verified_storage_roots
+            .check_healthy()
+            .map_err(|e| SyncError::FileSystem(format!("verified storage roots I/O error: {e}")))?;
         timings.healing_ms = timings
             .healing_ms
             .saturating_add(duration_ms(pass_start.elapsed()));
@@ -2418,6 +2422,10 @@ pub async fn heal_flat_storage(
     if !any_mismatched {
         debug!("Flat storage healing had zero mismatched contracts");
     }
+    storage_accounts
+        .verified_storage_roots
+        .check_healthy()
+        .map_err(|e| SyncError::FileSystem(format!("verified storage roots I/O error: {e}")))?;
     timings.healing_ms = timings
         .healing_ms
         .saturating_add(duration_ms(pass_start.elapsed()));
