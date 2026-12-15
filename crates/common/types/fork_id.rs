@@ -600,8 +600,8 @@ mod tests {
             fork_next: 0,
         };
         let remote = ForkId {
+            fork_hash: local.fork_hash,
             fork_next,
-            ..local.clone()
         };
         local.is_valid(
             remote,
