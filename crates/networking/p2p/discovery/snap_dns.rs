@@ -24,7 +24,7 @@ const MAX_RECORDS: usize = 768;
 const TOPUP_MAX_QUERIES: usize = 512;
 const TOPUP_MAX_RECORDS: usize = 384;
 const DNS_CONCURRENCY: usize = 32;
-const TARGET_HEALTHY_SNAP_PEERS: usize = 80;
+const TARGET_HEALTHY_SNAP_PEERS: usize = 128;
 /// Fast-ramp healthy snap peer floor: while below this threshold with free slots, poll DNS
 /// much more frequently so a cold node reaches 50+ healthy snap peers quickly.
 const FAST_RAMP_HEALTHY_SNAP_PEERS: usize = 50;

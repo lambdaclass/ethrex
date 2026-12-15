@@ -2946,11 +2946,20 @@ async fn snap1_ethrexdb_direct_sync(
     diagnostics.write().await.current_phase = "storage_ranges".to_string();
     *METRICS.storage_tries_download_start_time.lock().await = Some(SystemTime::now());
 
+    let mut heal_timings = FlatHealingTimings::default();
+    let mut global_state_leafs_healed: u64 = 0;
+    let mut global_storage_leafs_healed: u64 = 0;
+    let mut prebuilt_account_hash_index: Option<(
+        H256,
+        crate::sync::flat_staging::FlatAccountHashIndex,
+    )> = None;
+
     let mut storage_attempts = 0u64;
     let mut consecutive_no_progress_rounds = 0u32;
     let mut downloaded_storage_accounts = 0u64;
     let mut downloaded_storage_slots = 0u64;
     let mut pivot_refreshed = !single_pivot;
+    let mut roots_fresh_for_current_pivot = single_pivot;
     while !storage_accounts.accounts_with_storage_root.is_empty() {
         let is_stale = block_is_stale(pivot_header);
         let proactive_entry_refresh = !is_stale
@@ -2979,6 +2988,7 @@ async fn snap1_ethrexdb_direct_sync(
                 Ok(new_pivot) => {
                     *pivot_header = new_pivot;
                     pivot_refreshed = true;
+                    roots_fresh_for_current_pivot = false;
                 }
                 Err(err) => {
                     let _ = bg_codes.cancel_and_drain().await;
@@ -2998,6 +3008,7 @@ async fn snap1_ethrexdb_direct_sync(
             {
                 Ok(true) => {
                     pivot_refreshed = true;
+                    roots_fresh_for_current_pivot = false;
                 }
                 Ok(false) => {}
                 Err(err) => {
@@ -3005,6 +3016,179 @@ async fn snap1_ethrexdb_direct_sync(
                     return Err(err);
                 }
             }
+        }
+
+        // Phase 2A-1: Pre-Storage Flat State Heal!
+        // When the pivot rotated during account download or via `#1b` proactive pre-storage
+        // refresh, hot contracts (including multi-hundred-million-slot mega-contracts) hold
+        // stale `storage_root`s in `accounts_with_storage_root`. Running ONE fast (~40s) state
+        // heal pass right now updates ALL mutated contracts to the fresh pivot BEFORE Bulk
+        // Storage Round 1 begins, preventing stale-root deferrals and eliminating a separate
+        // 15m post-heal mega-contract bulk re-download pass.
+        if storage_attempts == 0 && !roots_fresh_for_current_pivot && !block_is_stale(pivot_header)
+        {
+            let pre_heal_t0 = Instant::now();
+            diagnostics.write().await.current_phase = "pre_storage_state_heal".to_string();
+            let hash_t0 = Instant::now();
+            let staging_for_idx = staging.clone();
+            let idx_guard = snap_cycle_barrier(datadir).read_owned().await;
+            let idx_res = tokio::task::spawn_blocking(move || {
+                let _guard = idx_guard;
+                staging_for_idx.flush_all_overlays()?;
+                staging_for_idx.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+            })
+            .await;
+            let (idx_root, mut account_hash_index) = match idx_res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    return Err(err);
+                }
+                Err(join_err) => {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    return Err(SyncError::from(join_err));
+                }
+            };
+            let hash_elapsed = hash_t0.elapsed();
+            verify_cpu_ms = verify_cpu_ms
+                .saturating_add(u64::try_from(hash_elapsed.as_millis()).unwrap_or(u64::MAX));
+            SNAP_TELEMETRY.record_verify_cpu(hash_elapsed);
+
+            let state_done = if idx_root == pivot_header.state_root {
+                true
+            } else {
+                let _heal_timer = SNAP_TELEMETRY.time_healing();
+                match heal_flat_state_wrap(
+                    pivot_header.state_root,
+                    &staging,
+                    &mut account_hash_index,
+                    peers,
+                    calculate_staleness_timestamp(pivot_header.timestamp),
+                    &mut global_state_leafs_healed,
+                    &mut storage_accounts,
+                    &mut code_hash_collector,
+                    &mut heal_timings,
+                )
+                .await
+                {
+                    Ok(done) => done,
+                    Err(err) => {
+                        let _ = bg_codes.cancel_and_drain().await;
+                        return Err(err);
+                    }
+                }
+            };
+            bg_codes.try_push(code_hash_collector.drain_buffer_hints());
+
+            if state_done {
+                let healed_candidates: Vec<H256> =
+                    storage_accounts.healed_accounts.iter().copied().collect();
+                let mut refreshed_roots = 0usize;
+                let mut reused_early = 0usize;
+                let mut pruned_empty = 0usize;
+                if !healed_candidates.is_empty() {
+                    let staging_lookup = staging.clone();
+                    let lookup_guard = snap_cycle_barrier(datadir).read_owned().await;
+                    let resolved_res = tokio::task::spawn_blocking(move || {
+                        let _guard = lookup_guard;
+                        let mut by_shard: Vec<Vec<H256>> = (0
+                            ..crate::sync::flat_staging::SHARD_COUNT)
+                            .map(|_| Vec::new())
+                            .collect();
+                        for acct in healed_candidates {
+                            let s = crate::sync::flat_staging::shard_for_account(acct);
+                            if let Some(bucket) = by_shard.get_mut(s) {
+                                bucket.push(acct);
+                            }
+                        }
+                        let mut out: Vec<(H256, Option<H256>)> = Vec::new();
+                        for mut accts in by_shard {
+                            if accts.is_empty() {
+                                continue;
+                            }
+                            accts.sort_unstable();
+                            let mut cache =
+                                crate::sync::flat_staging::AccountShardReaderCache::new();
+                            for acct in accts {
+                                let root = staging_lookup
+                                    .get_account_cached(&mut cache, acct)?
+                                    .map(|st| st.storage_root)
+                                    .filter(|r| *r != *EMPTY_TRIE_HASH);
+                                out.push((acct, root));
+                            }
+                        }
+                        Ok::<_, SyncError>(out)
+                    })
+                    .await;
+                    let resolved = match resolved_res {
+                        Ok(Ok(v)) => v,
+                        Ok(Err(err)) => {
+                            let _ = bg_codes.cancel_and_drain().await;
+                            return Err(err);
+                        }
+                        Err(join_err) => {
+                            let _ = bg_codes.cancel_and_drain().await;
+                            return Err(SyncError::from(join_err));
+                        }
+                    };
+                    for (acct, new_root_opt) in resolved {
+                        match new_root_opt {
+                            None => {
+                                storage_accounts.accounts_with_storage_root.remove(&acct);
+                                storage_accounts.verified_storage_roots.remove(&acct);
+                                if !has_resumed_manifest
+                                    && !storage_touched_accounts.contains(&acct)
+                                {
+                                    storage_accounts.healed_accounts.remove(&acct);
+                                    pruned_empty = pruned_empty.saturating_add(1);
+                                }
+                            }
+                            Some(new_root) => {
+                                if storage_accounts.verified_storage_roots.get(&acct)
+                                    == Some(&new_root)
+                                {
+                                    storage_accounts.accounts_with_storage_root.remove(&acct);
+                                    storage_accounts.healed_accounts.remove(&acct);
+                                    reused_early = reused_early.saturating_add(1);
+                                } else {
+                                    storage_accounts.verified_storage_roots.remove(&acct);
+                                    let keep_existing_ivs = storage_accounts
+                                        .accounts_with_storage_root
+                                        .get(&acct)
+                                        .is_some_and(|(old_root, ivs)| {
+                                            *old_root == Some(new_root) && !ivs.is_empty()
+                                        });
+                                    if !keep_existing_ivs {
+                                        storage_accounts
+                                            .accounts_with_storage_root
+                                            .insert(acct, (Some(new_root), Vec::new()));
+                                    }
+                                    storage_accounts.healed_accounts.remove(&acct);
+                                    refreshed_roots = refreshed_roots.saturating_add(1);
+                                }
+                            }
+                        }
+                    }
+                }
+                roots_fresh_for_current_pivot = true;
+                info!(
+                    pivot = pivot_header.number,
+                    elapsed_ms =
+                        u64::try_from(pre_heal_t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    refreshed_roots,
+                    reused_early,
+                    pruned_empty,
+                    pending_storage_accounts = storage_accounts.accounts_with_storage_root.len(),
+                    "Completed pre-storage flat state heal; all bulk storage roots synchronized to fresh pivot"
+                );
+            }
+            let updated_root = account_hash_index.root_hash().unwrap_or(*EMPTY_TRIE_HASH);
+            prebuilt_account_hash_index = Some((updated_root, account_hash_index));
+            diagnostics.write().await.current_phase = "storage_ranges".to_string();
+        }
+
+        if storage_accounts.accounts_with_storage_root.is_empty() {
+            break;
         }
 
         let pending_accounts = storage_accounts.accounts_with_storage_root.len();
@@ -3027,10 +3211,14 @@ async fn snap1_ethrexdb_direct_sync(
 
         let replace_existing =
             has_resumed_manifest || pivot_refreshed || !storage_touched_accounts.is_empty();
-        let deferral_mode = if pivot_refreshed {
-            StorageRangeDeferralMode::StalePivotRoots
+        let deferral_mode = if roots_fresh_for_current_pivot {
+            if pivot_refreshed {
+                StorageRangeDeferralMode::FreshRootsInitialBulk
+            } else {
+                StorageRangeDeferralMode::StrictFreshRoots
+            }
         } else {
-            StorageRangeDeferralMode::StrictFreshRoots
+            StorageRangeDeferralMode::StalePivotRoots
         };
         // #4 Sound clean-empty scope across ALL remaining initial bulk candidates on fresh staging
         // (including after proactive or mid-storage pivot refreshes!): any remaining candidate NOT
@@ -3122,23 +3310,26 @@ async fn snap1_ethrexdb_direct_sync(
     // Flat State & Storage Healing (ZERO RocksDB trie!).
     diagnostics.write().await.current_phase = "healing".to_string();
     *METRICS.heal_start_time.lock().await = Some(SystemTime::now());
-    let mut heal_timings = FlatHealingTimings::default();
-    let mut global_state_leafs_healed: u64 = 0;
-    let mut global_storage_leafs_healed: u64 = 0;
 
-    let hash_t0 = Instant::now();
-    let staging_for_idx = staging.clone();
-    let idx_guard = snap_cycle_barrier(datadir).read_owned().await;
-    let (computed_root, mut account_hash_index) = tokio::task::spawn_blocking(move || {
-        let _guard = idx_guard;
-        staging_for_idx.flush_all_overlays()?;
-        staging_for_idx.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
-    })
-    .await??;
-    let hash_elapsed = hash_t0.elapsed();
-    verify_cpu_ms =
-        verify_cpu_ms.saturating_add(u64::try_from(hash_elapsed.as_millis()).unwrap_or(u64::MAX));
-    SNAP_TELEMETRY.record_verify_cpu(hash_elapsed);
+    let (computed_root, mut account_hash_index) =
+        if let Some(prebuilt) = prebuilt_account_hash_index.take() {
+            prebuilt
+        } else {
+            let hash_t0 = Instant::now();
+            let staging_for_idx = staging.clone();
+            let idx_guard = snap_cycle_barrier(datadir).read_owned().await;
+            let pair = tokio::task::spawn_blocking(move || {
+                let _guard = idx_guard;
+                staging_for_idx.flush_all_overlays()?;
+                staging_for_idx.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+            })
+            .await??;
+            let hash_elapsed = hash_t0.elapsed();
+            verify_cpu_ms = verify_cpu_ms
+                .saturating_add(u64::try_from(hash_elapsed.as_millis()).unwrap_or(u64::MAX));
+            SNAP_TELEMETRY.record_verify_cpu(hash_elapsed);
+            pair
+        };
 
     let fast_path_clean = computed_root == pivot_header.state_root
         && storage_accounts.healed_accounts.is_empty()
@@ -3505,13 +3696,15 @@ async fn snap1_ethrexdb_direct_sync(
     //    post-load Merkle verify + durable pivot manifest).
     // 3. Commit RocksDB canonical mappings + `flushed_upto` + earliest frontier, complete manifest,
     //    and only then delete `snap1_flat_staging`.
+    let bg_verified_codes = bg_codes.verified_codes();
     let spec_codes = bg_codes.cancel_and_drain().await?;
     if let Err(err) = code_hash_collector.clear_spilled().await {
         warn!(error = %err, "Failed to clean up speculative code hash spill files (ignored; final reconciliation reads healed state)");
     }
 
     let (reconciled, verified_codes) =
-        reconcile_required_flat_bytecodes(peers, store, &staging, diagnostics).await?;
+        reconcile_required_flat_bytecodes(peers, store, &staging, diagnostics, bg_verified_codes)
+            .await?;
     debug!(
         speculative = spec_codes,
         reconciled, "Reconciled exact required bytecodes for final healed flat state"
@@ -3696,13 +3889,13 @@ async fn reconcile_required_flat_bytecodes(
     store: &Store,
     staging: &Arc<SnapFlatStaging>,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+    verified_codes: Arc<VerifiedCodeSet>,
 ) -> Result<(u64, Arc<VerifiedCodeSet>), SyncError> {
     const RECONCILE_SCAN_CHUNK: usize = 2_048;
     const LOCAL_PRESENT_CACHE_CAP: usize = 16_384;
-    const MAX_CODE_SCAN_PARALLELISM: usize = 4;
+    const MAX_CODE_SCAN_PARALLELISM: usize = 8;
     let staging_codes = staging.clone();
     let store_codes = store.clone();
-    let verified_codes = Arc::new(VerifiedCodeSet::new());
     let verified_codes_scan = Arc::clone(&verified_codes);
     let scan_guard = snap_cycle_barrier(staging.root_dir().parent().unwrap_or(staging.root_dir()))
         .read_owned()

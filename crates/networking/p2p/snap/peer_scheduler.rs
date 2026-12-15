@@ -28,7 +28,7 @@ pub const MIN_ADAPTIVE_STORAGE_BATCH: usize = 64;
 /// Default storage account batch size for unproven/medium peers.
 pub const DEFAULT_ADAPTIVE_STORAGE_BATCH: usize = 300;
 /// Maximum storage account batch size for fast proven peers.
-pub const MAX_ADAPTIVE_STORAGE_BATCH: usize = 600;
+pub const MAX_ADAPTIVE_STORAGE_BATCH: usize = 800;
 
 /// Lower clamp bound for adaptive peer timeouts (`clamp(3 * ewma_rtt, 1.5s, 6.0s)`).
 pub const MIN_ADAPTIVE_TIMEOUT: Duration = Duration::from_millis(1_500);
@@ -45,7 +45,7 @@ pub const DEFAULT_HEDGE_AFTER: Duration = Duration::from_millis(1_200);
 pub const MAX_HEDGE_AFTER: Duration = Duration::from_millis(3_000);
 
 /// Maximum pipelined concurrent requests allowed on a single blazing-fast low-RTT snap peer.
-pub const MAX_PIPELINED_PER_PEER: usize = 32;
+pub const MAX_PIPELINED_PER_PEER: usize = 48;
 /// Reference throughput per concurrent request slot (256 KiB/s -> 1 slot).
 const THROUGHPUT_PER_SLOT_BPS: f64 = 256.0 * 1024.0;
 /// EWMA smoothing factor for throughput and RTT observations.
@@ -61,7 +61,7 @@ const MIN_PROVEN_PEERS_BEFORE_THROTTLE: usize = 16;
 /// Number of invalid-proof strikes before immediately banning the peer from snap selection.
 pub const INVALID_PROOF_BAN_STRIKES: u32 = 1;
 /// Maximum number of concurrent straggler hedge requests globally to avoid retry storms.
-const MAX_CONCURRENT_HEDGES: usize = 12;
+const MAX_CONCURRENT_HEDGES: usize = 32;
 /// Maximum number of peer stats retained in memory (idle disconnected peers are LRU-evicted).
 const MAX_TRACKED_PEERS: usize = 512;
 

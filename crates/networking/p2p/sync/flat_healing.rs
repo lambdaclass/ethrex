@@ -911,11 +911,11 @@ fn inspect_state_child_cached(
 /// Maximum number of mismatching contracts indexed & healed concurrently in one wave.
 /// Large enough to saturate dozens of snap peers in parallel while keeping sparse
 /// `FlatStorageHashIndex` memory strictly bounded.
-const STORAGE_HEAL_WAVE_SIZE: usize = 256;
+const STORAGE_HEAL_WAVE_SIZE: usize = 512;
 
 /// Minimum wave size target before cutting off pipelined prefetch or skipping synchronous
 /// top-up, preventing tiny 1..19-contract waves that starve network peers.
-const STORAGE_HEAL_MIN_WAVE_TARGET: usize = 64;
+const STORAGE_HEAL_MIN_WAVE_TARGET: usize = 128;
 
 /// Maximum wall-clock time spent preparing indices in one wave once at least one contract
 /// is ready to dispatch, ensuring network healing begins promptly even on huge contracts.
@@ -928,7 +928,7 @@ const STORAGE_HEAL_TOPUP_BUDGET: Duration = Duration::from_millis(1_500);
 
 /// Target minimum parallel peer fan-out for storage healing `GetTrieNodes` requests so a
 /// 64–256 contract wave distributes across many peers instead of stalling behind one peer.
-const STORAGE_HEAL_MIN_PEER_FANOUT: usize = 16;
+const STORAGE_HEAL_MIN_PEER_FANOUT: usize = 32;
 
 /// Minimum nodes per `GetTrieNodes` request when fanning out across peers, avoiding excessive
 /// 1-node round-trips on tiny queues or single-peer test setups.
@@ -3173,13 +3173,13 @@ mod tests {
 
     #[test]
     fn storage_heal_batch_cap_fans_out_across_peers_instead_of_single_peer_stall() {
-        // A 64-contract wave must spread across 16 peers (4 nodes each), not 1 peer (64 nodes).
+        // A 64-contract wave spreads across peers (min 4 nodes each), not 1 peer (64 nodes).
         assert_eq!(storage_heal_batch_cap(64, 0, 300), 4);
-        // A 256-contract wave spreads evenly across 16 peers (16 nodes each).
-        assert_eq!(storage_heal_batch_cap(256, 0, 300), 16);
-        assert_eq!(storage_heal_batch_cap(240, 1, 300), 16);
-        // Once fanout peers are already in flight, use full peer batch cap.
-        assert_eq!(storage_heal_batch_cap(256, 16, 300), 300);
+        // A 256-contract wave spreads evenly across 32 fanout peers (8 nodes each).
+        assert_eq!(storage_heal_batch_cap(256, 0, 300), 8);
+        assert_eq!(storage_heal_batch_cap(240, 1, 300), 8);
+        // Once all 32 fanout peers are already in flight, use full peer batch cap.
+        assert_eq!(storage_heal_batch_cap(256, 32, 300), 300);
         // Very large queues saturate peer batch cap immediately.
         assert_eq!(storage_heal_batch_cap(10_000, 0, 300), 300);
         // Tiny peer caps are always respected.

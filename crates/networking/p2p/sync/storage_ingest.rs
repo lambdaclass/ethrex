@@ -92,10 +92,13 @@ const STORAGE_STALL_WARN_SECS: u64 = 10;
 pub enum StorageRangeDeferralMode {
     /// Strict fresh-pivot mode: invalid proofs penalize the peer and never defer accounts.
     StrictFreshRoots,
-    /// Post-state-heal fresh-pivot mode: queued roots are verified fresh for the current pivot, so
-    /// invalid proofs penalize the misbehaving peer (`VerifyFailure::InvalidProof`) and mass-stale
-    /// cohort sweeps are disabled, while individual repeatedly failing accounts bisect and defer
-    /// cleanly to healing with `dispatched_failed_accounts` tracking.
+    /// Initial bulk download after pre-storage state heal: queued roots are verified fresh for the
+    /// current pivot (so invalid proofs penalize the peer and mass-stale cohort sweeps are
+    /// disabled, while individual repeatedly failing accounts bisect and defer cleanly), WITHOUT
+    /// allocating a 29M-account `progressed_accounts` tracking set.
+    FreshRootsInitialBulk,
+    /// Post-state-heal fresh-pivot retry mode: like [`Self::FreshRootsInitialBulk`], plus
+    /// per-account `progressed_accounts` tracking for bounded post-healing retry cohorts.
     FreshRootsBoundedDeferral,
     /// Refreshed-pivot stale-root mode: queued roots may belong to an older pivot, so proof
     /// failures are classified as `VerifyFailure::StaleRootMismatch` (no peer penalty) and both
@@ -1243,7 +1246,7 @@ pub async fn stream_storage_ranges_flat(
         });
     }
 
-    const MAX_STORAGE_RESPONSES: usize = 256;
+    const MAX_STORAGE_RESPONSES: usize = 512;
     let (task_sender, mut task_receiver) =
         mpsc::channel::<FlatStorageTaskResult>(MAX_STORAGE_RESPONSES);
     let mut outstanding = 0usize;
@@ -2324,15 +2327,15 @@ async fn request_flat_storage_worker(
 /// while spare peers saturate storage downloads once `>= 16` peers connect.
 #[inline]
 pub(crate) fn early_storage_inflight_cap(snap_peers: usize) -> usize {
-    const MAX_EARLY_INFLIGHT: usize = 48;
+    const MAX_EARLY_INFLIGHT: usize = 160;
     if snap_peers == 0 {
         0
-    } else if snap_peers < 8 {
+    } else if snap_peers < 4 {
         1
     } else if snap_peers < 16 {
-        snap_peers / 2
+        snap_peers
     } else {
-        snap_peers.saturating_mul(2).min(MAX_EARLY_INFLIGHT)
+        snap_peers.saturating_mul(3).min(MAX_EARLY_INFLIGHT)
     }
 }
 
@@ -2378,12 +2381,12 @@ impl EarlyFlatStoragePipeline {
         let cancelled_worker = cancelled.clone();
         let pivot_epoch = Arc::new(AtomicU64::new(0));
         let (pivot_tx, mut pivot_rx) = watch::channel((0u64, pivot_header.clone()));
-        let (tx, mut rx) = mpsc::channel::<(u64, Vec<(H256, H256)>)>(128);
+        let (tx, mut rx) = mpsc::channel::<(u64, Vec<(H256, H256)>)>(256);
         let handle = tokio::spawn(async move {
             let mut result = EarlyStorageResult::default();
-            // Bounded VecDeque (~4 MiB RAM) holds incoming contracts while grouping duplicate
+            // Bounded VecDeque (~8 MiB RAM) holds incoming contracts while grouping duplicate
             // storage roots into shared fetches without back-pressuring account downloads.
-            const MAX_EARLY_PENDING: usize = 65_536;
+            const MAX_EARLY_PENDING: usize = 131_072;
             const HANDOFF_DRAIN_DEADLINE: Duration = Duration::from_secs(2);
             let mut pending: VecDeque<(H256, H256)> = VecDeque::new();
             let mut queued_accounts: HashSet<H256> = HashSet::new();
@@ -3188,10 +3191,11 @@ mod tests {
     fn early_storage_dedup_groups_shared_roots_and_respects_cap() {
         assert_eq!(early_storage_inflight_cap(0), 0);
         assert_eq!(early_storage_inflight_cap(1), 1);
-        assert_eq!(early_storage_inflight_cap(7), 1);
-        assert_eq!(early_storage_inflight_cap(10), 5);
-        assert_eq!(early_storage_inflight_cap(16), 32);
-        assert_eq!(early_storage_inflight_cap(64), 48);
+        assert_eq!(early_storage_inflight_cap(3), 1);
+        assert_eq!(early_storage_inflight_cap(7), 7);
+        assert_eq!(early_storage_inflight_cap(10), 10);
+        assert_eq!(early_storage_inflight_cap(16), 48);
+        assert_eq!(early_storage_inflight_cap(64), 160);
 
         let root_a = keccak(b"root-a");
         let root_b = keccak(b"root-b");
