@@ -11154,6 +11154,20 @@ impl Blockchain {
         form: BlobSidecarForm,
         broadcast: bool,
     ) -> Result<H256, MempoolError> {
+        // Whether the sidecar carries its blobs, against what the channel requires, comes first.
+        // A sidecar in the wrong form is a blob sidecar error whatever its size, which a P2P
+        // caller answers by asking another announcer and disconnecting the peer, and whether or
+        // not the pool already holds the transaction.
+        match form {
+            BlobSidecarForm::WithBlobs if blobs_bundle.blobs.is_empty() => {
+                return Err(ethrex_common::types::BlobsBundleError::BlobBundleEmptyError.into());
+            }
+            BlobSidecarForm::Elided if !blobs_bundle.blobs.is_empty() => {
+                return Err(ethrex_common::types::BlobsBundleError::UnexpectedBlobs.into());
+            }
+            BlobSidecarForm::WithBlobs | BlobSidecarForm::Elided => {}
+        }
+
         let fork = self.current_fork()?;
 
         let transaction = Transaction::EIP4844Transaction(transaction);
@@ -11179,7 +11193,7 @@ impl Blockchain {
         // The ingress channel, not the bundle's shape, decides the form: only eth/72 elides
         // blobs (commitments + cell proofs, KZG verification deferred until the cells are
         // fetched via GetCells). Every other channel must deliver the blobs, so an elided
-        // bundle there fails `validate_cheap` and never skips KZG.
+        // bundle there was refused above and never skips KZG.
         if let Transaction::EIP4844Transaction(transaction) = &transaction {
             match form {
                 BlobSidecarForm::WithBlobs => blobs_bundle.validate_cheap(transaction, fork)?,

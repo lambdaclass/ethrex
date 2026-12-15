@@ -13,7 +13,7 @@ use ethrex_common::{
     H160, H256, U256,
     types::{
         BYTES_PER_BLOB, BlobsBundle, BlobsBundleError, EIP4844Transaction, Genesis, GenesisAccount,
-        P2PTransaction, Transaction, WrappedEIP4844Transaction,
+        MAX_BLOB_TX_SIZE, P2PTransaction, Transaction, WrappedEIP4844Transaction,
     },
 };
 use ethrex_crypto::NativeCrypto;
@@ -430,6 +430,75 @@ async fn a_pooled_blob_transaction_is_rejected_over_eth72_with_a_missing_or_malf
         let kept = blockchain.mempool.get_blobs_bundle(hash).unwrap();
         assert_eq!(kept.as_ref(), Some(&bundle), "{error}");
     }
+}
+
+/// A sidecar in the wrong form for its channel SHALL be refused for its form even when the
+/// wrapper is also past the size cap, for a new transaction and for one the pool holds: a
+/// P2P peer is asked for the transaction elsewhere and disconnected on that error, not on a
+/// size error. A wrapper in the right form past the cap is still refused for its size.
+#[tokio::test]
+async fn an_oversized_sidecar_is_refused_for_its_form_first() {
+    let (store, chain_id) = osaka_store().await;
+    let blockchain = Arc::new(Blockchain::default_with_store(store));
+    let bundle = full_v1_bundle();
+    let held = signed_blob_tx(chain_id, &bundle).await;
+    assert_admitted(deliver_eth72(&blockchain, vec![wrapped(&held, elided(&bundle))]).await);
+    let new = EIP4844Transaction {
+        nonce: 1,
+        ..held.clone()
+    };
+    let with_blobs = BlobsBundle {
+        blobs: vec![[0; BYTES_PER_BLOB]; 9],
+        ..bundle.clone()
+    };
+    let without_blobs = BlobsBundle {
+        proofs: vec![[0; 48]; MAX_BLOB_TX_SIZE / 48],
+        ..elided(&bundle)
+    };
+
+    for tx in [&held, &new] {
+        let outcome = blockchain
+            .add_elided_blob_transaction_to_pool(tx.clone(), with_blobs.clone())
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                Err(MempoolError::BlobsBundleError(
+                    BlobsBundleError::UnexpectedBlobs
+                ))
+            ),
+            "{outcome:?}"
+        );
+        let outcome = blockchain
+            .add_blob_transaction_to_pool(tx.clone(), without_blobs.clone())
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                Err(MempoolError::BlobsBundleError(
+                    BlobsBundleError::BlobBundleEmptyError
+                ))
+            ),
+            "{outcome:?}"
+        );
+    }
+    let kept = blockchain.mempool.get_blobs_bundle(hash_of(&held)).unwrap();
+    assert_eq!(kept, Some(elided(&bundle)));
+
+    let outcome = blockchain
+        .add_blob_transaction_to_pool(new.clone(), with_blobs)
+        .await;
+    assert!(
+        matches!(outcome, Err(MempoolError::TxSizeExceeded { .. })),
+        "{outcome:?}"
+    );
+    let outcome = blockchain
+        .add_elided_blob_transaction_to_pool(new, without_blobs)
+        .await;
+    assert!(
+        matches!(outcome, Err(MempoolError::TxSizeExceeded { .. })),
+        "{outcome:?}"
+    );
 }
 
 /// A valid elided version-1 bundle on an Osaka chain SHALL be admitted over eth/72, the pool

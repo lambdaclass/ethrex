@@ -4995,6 +4995,92 @@ mod tx_announcement_tests {
         assert_eq!(state.short_tx_answer_strikes, 1);
     }
 
+    /// A requested eth/72 answer with a blob transaction that carries its blobs, which eth/72
+    /// elides, is a blob sidecar error even when the wrapper is also past the size cap: the
+    /// transaction is requested from another peer that announced it, and the peer that
+    /// answered is disconnected.
+    #[tokio::test]
+    async fn an_oversized_blob_tx_in_the_wrong_form_is_requested_from_another_announcer() {
+        let (mut state, mut outbound) = session(72);
+        let blob_tx = P2PTransaction::EIP4844TransactionWithBlobs(WrappedEIP4844Transaction {
+            tx: EIP4844Transaction::default(),
+            wrapper_version: Some(1),
+            blobs_bundle: BlobsBundle {
+                blobs: vec![[0; ethrex_common::types::BYTES_PER_BLOB]; 9],
+                ..Default::default()
+            },
+        });
+        assert!(blob_tx.encode_canonical_len() > ethrex_common::types::MAX_BLOB_TX_SIZE);
+        let hash = blob_tx.compute_hash();
+        let announcement =
+            Message::NewPooledTransactionHashes72(NewPooledTransactionHashes72::from_raw(
+                vec![3u8].into(),
+                vec![131_072],
+                vec![hash],
+                None,
+            ));
+        handle_incoming_message(&mut state, announcement)
+            .await
+            .unwrap();
+
+        // Another connected peer announced it too.
+        let (mut other, mut other_outbound) = session(68);
+        let other_key = SecretKey::from_slice(&[10; 32]).expect("other peer key");
+        other.node = Node::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            30304,
+            30304,
+            public_key_from_signing_key(&other_key),
+        );
+        let other_node = other.node.clone();
+        let other_connection_id = other.connection_id;
+        state
+            .peer_table
+            .new_connected_peer(
+                other_node.clone(),
+                PeerConnection::start_established_for_test(other),
+                other_connection_id,
+                vec![],
+                vec![],
+                None,
+                false,
+            )
+            .await
+            .expect("register the other peer");
+        state
+            .blockchain
+            .mempool
+            .reserve_unknown_hashes(&[hash], &[3], &[131_072], other_node.node_id())
+            .unwrap();
+        let (id, requested) = flush_requests(&mut state, &mut outbound).await.remove(0);
+        assert_eq!(requested, vec![hash]);
+
+        let result = handle_incoming_message(&mut state, answer(72, id, vec![blob_tx])).await;
+        assert!(
+            matches!(
+                result,
+                Err(PeerConnectionError::DisconnectSent(
+                    DisconnectReason::SubprotocolError
+                ))
+            ),
+            "got {result:?}"
+        );
+        let asked = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let item = other_outbound
+                    .recv()
+                    .await
+                    .expect("the other peer stays connected");
+                if let Message::GetPooledTransactions(request) = item.message {
+                    return request.transaction_hashes;
+                }
+            }
+        })
+        .await
+        .expect("the other peer is asked for the transaction");
+        assert_eq!(asked, vec![hash]);
+    }
+
     #[test]
     fn a_window_counter_admits_hits_up_to_its_limit() {
         let mut counter = WindowCounter::new();
