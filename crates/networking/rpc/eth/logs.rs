@@ -192,7 +192,8 @@ fn parse_topics_filter(raw: &str) -> Result<Option<Vec<TopicFilter>>, RpcErr> {
                             // Canonicalize any OR-set containing `null` to a single wildcard
                             // immediately on parse to prevent RAM amplification.
                             has_wildcard = true;
-                            alternatives = Vec::new();
+                            alternatives.clear();
+                            alternatives.shrink_to_fit();
                         }
                     }
                     None => break,
