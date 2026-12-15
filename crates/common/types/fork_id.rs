@@ -78,16 +78,17 @@ impl ForkId {
         let (block_number_based_forks, timestamp_based_forks) =
             chain_config.gather_forks(genesis_header);
 
-        // Determine whether to compare the remote fork_next using a block number or a timestamp.
-        let head = if head_timestamp >= TIMESTAMP_THRESHOLD {
-            head_timestamp
-        } else {
-            latest_block_number
-        };
-
         if remote.fork_hash == self.fork_hash {
-            // validation rule #1
-            if remote.fork_next <= head && remote.fork_next != 0 {
+            // validation rule #1: the remote must not announce a fork that already passed
+            // locally. FORK_NEXT carries no unit: it is always compared with the head block
+            // number, and also with the head timestamp when it is above the threshold, where
+            // timestamps are. Choosing one unit from the local head instead would compare a
+            // future block number with a timestamp and reject every peer that announces one.
+            let next = remote.fork_next;
+            let passed = next != 0
+                && (next <= latest_block_number
+                    || (next > TIMESTAMP_THRESHOLD && next <= head_timestamp));
+            if passed {
                 debug!("Future fork already passed locally.");
                 return false;
             }
@@ -589,6 +590,160 @@ mod tests {
         );
         assert!(!result_a);
         assert!(!result_b);
+    }
+
+    /// Validates a remote that shares the local fork hash and announces `fork_next`, so that
+    /// only rule #1 decides.
+    fn accepts_next_fork(fork_next: u64, latest_block_number: u64, head_timestamp: u64) -> bool {
+        let local = ForkId {
+            fork_hash: H32::from_str("0x88cf81d9").unwrap(),
+            fork_next: 0,
+        };
+        let remote = ForkId {
+            fork_next,
+            ..local.clone()
+        };
+        local.is_valid(
+            remote,
+            latest_block_number,
+            head_timestamp,
+            ChainConfig::default(),
+            BlockHeader::default(),
+        )
+    }
+
+    #[test]
+    fn sepolia_block_number_fork_is_compared_with_the_head_block_number() {
+        let (genesis, genesis_header) = get_sepolia_genesis();
+        let remote = |fork_next| ForkId {
+            fork_hash: H32::from_str("0xfe3366e7").unwrap(),
+            fork_next,
+        };
+        // The head is one block before the fork at block 1735371, with a timestamp above
+        // TIMESTAMP_THRESHOLD, as every Sepolia block has.
+        let test_cases = vec![
+            TestCase {
+                head: 1_735_370,
+                time: 1_633_267_481,
+                fork_id: remote(1_735_371),
+                is_valid: true,
+            },
+            TestCase {
+                head: 1_735_370,
+                time: 1_633_267_481,
+                fork_id: remote(1_735_370),
+                is_valid: false,
+            },
+        ];
+        assert_test_cases(test_cases, genesis.config, genesis_header);
+    }
+
+    #[test]
+    fn mainnet_block_number_fork_is_accepted_until_the_head_reaches_it() {
+        // The last block before the fork at block 7280000.
+        assert!(accepts_next_fork(7_280_000, 7_279_999, 1_667_999_999));
+        assert!(!accepts_next_fork(7_280_000, 7_280_000, 1_667_999_999));
+    }
+
+    #[test]
+    fn matching_hash_compares_a_block_number_fork_under_a_modern_timestamp() {
+        let head_block = 20_000_000;
+        let head_timestamp = 1_750_000_000;
+        for (fork_next, is_valid) in [
+            (0, true), // no fork announced
+            (1, false),
+            (head_block - 1, false),
+            (head_block, false),
+            (head_block + 1, true),
+        ] {
+            assert_eq!(
+                accepts_next_fork(fork_next, head_block, head_timestamp),
+                is_valid,
+                "fork_next {fork_next}"
+            );
+        }
+        // No fork announced is accepted at any head.
+        assert!(accepts_next_fork(0, 0, 0));
+        assert!(accepts_next_fork(0, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn fork_next_around_the_timestamp_threshold() {
+        let below = TIMESTAMP_THRESHOLD - 1;
+        let at = TIMESTAMP_THRESHOLD;
+        let above = TIMESTAMP_THRESHOLD + 1;
+        // (fork_next, head block number, head timestamp, accepted)
+        let cases = [
+            // Up to the threshold, included, only the block number counts.
+            (below, 0, 0, true),
+            (below, 0, below, true),
+            (below, 0, u64::MAX, true),
+            (below, below - 1, u64::MAX, true),
+            (below, below, 0, false),
+            (at, 0, 0, true),
+            (at, 0, at, true),
+            (at, 0, u64::MAX, true),
+            (at, at - 1, u64::MAX, true),
+            (at, at, 0, false),
+            // Above the threshold, reaching it with either one is enough.
+            (above, 0, 0, true),
+            (above, 0, at, true),
+            (above, 0, above, false),
+            (above, 0, u64::MAX, false),
+            (above, above - 1, at, true),
+            (above, above, 0, false),
+            (above, above, above, false),
+            // A block number above the threshold is still compared as one.
+            (above + 1_000, above + 999, 0, true),
+            (above + 1_000, above + 1_000, 0, false),
+            (above + 1_000, above + 1_001, at, false),
+        ];
+        for (fork_next, head_block, head_timestamp, is_valid) in cases {
+            assert_eq!(
+                accepts_next_fork(fork_next, head_block, head_timestamp),
+                is_valid,
+                "fork_next {fork_next}, head block {head_block}, head timestamp {head_timestamp}"
+            );
+        }
+    }
+
+    #[test]
+    fn timestamp_fork_is_accepted_until_the_head_timestamp_reaches_it() {
+        let fork_time = 1_746_612_311;
+        let head_block = 22_000_000;
+        assert!(accepts_next_fork(fork_time, head_block, fork_time - 1));
+        assert!(!accepts_next_fork(fork_time, head_block, fork_time));
+        assert!(!accepts_next_fork(fork_time, head_block, fork_time + 1));
+    }
+
+    #[test]
+    fn different_hash_is_validated_against_the_fork_schedule() {
+        let (genesis, genesis_header) = get_sepolia_genesis();
+        // The local head is between the forks at 1677557088 and 1706655072.
+        let case = |fork_hash, fork_next, is_valid| TestCase {
+            head: 4_000_000,
+            time: 1_690_000_000,
+            fork_id: ForkId {
+                fork_hash: H32::from_str(fork_hash).unwrap(),
+                fork_next,
+            },
+            is_valid,
+        };
+        let test_cases = vec![
+            // Rule #2: a past fork hash is valid only with the fork that followed it.
+            case("0xfe3366e7", 1_735_371, true),
+            case("0xb96cbd13", 1_677_557_088, true),
+            case("0xb96cbd13", 0, false),
+            case("0xb96cbd13", 1_677_557_089, false),
+            // Rule #3: a hash the local node reaches later is valid, whatever it announces.
+            case("0x88cf81d9", 1_741_159_776, true),
+            case("0x88cf81d9", 0, true),
+            case("0xed88b5fd", 1, true),
+            // Rule #4: any other hash is not.
+            case("0xdeadbeef", 0, false),
+            case("0xdeadbeef", 1_706_655_072, false),
+        ];
+        assert_test_cases(test_cases, genesis.config, genesis_header);
     }
 
     #[test]
