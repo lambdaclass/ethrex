@@ -315,10 +315,10 @@ fn set_extra_encodes_a_byte_string_not_a_list() {
 }
 
 #[test]
-fn a_malformed_extra_entry_reads_as_missing_and_keeps_the_record_usable() {
+fn an_extra_entry_of_an_unexpected_type_reads_as_missing_and_keeps_the_record_usable() {
     // Why the accessors answer `None` instead of propagating a decode error. A
-    // peer emitting `quic` as a non-minimal integer, or an opaque payload as an
-    // RLP list, must cost us that one entry and nothing more. Failing the whole
+    // peer emitting `quic` with a leading zero, or an opaque payload as an RLP
+    // list, must cost us that one entry and nothing more. Failing the whole
     // decode would cost the record, and because a discv5 NODES response decodes
     // `nodes` as a single field, every other peer in the batch with it.
     let mut pairs = NodeRecordPairs {
@@ -327,11 +327,17 @@ fn a_malformed_extra_entry_reads_as_missing_and_keeps_the_record_usable() {
         ..Default::default()
     };
     // Pushed rather than set, because no setter will produce these: they are
-    // what arrives from a peer, and this record stands in for that one.
-    // 0x81 0x0a: non-minimal encoding of 10.
+    // what arrives from a peer, and this record stands in for that one. All of
+    // them are canonical RLP.
+    // 0x82 0x00 0x0a: a two-byte string, not the minimal encoding of 10.
     pairs.extra_fields.push((
         Bytes::from_static(b"quic"),
-        Bytes::from_static(&[0x81, 0x0a]),
+        Bytes::from_static(&[0x82, 0x00, 0x0a]),
+    ));
+    // 0x83 ...: a three-byte string where a port belongs.
+    pairs.extra_fields.push((
+        Bytes::from_static(b"quic6"),
+        Bytes::from_static(&[0x83, 0x01, 0x02, 0x03]),
     ));
     // 0xc2 ...: a list where a byte string belongs.
     pairs.extra_fields.push((
@@ -346,9 +352,42 @@ fn a_malformed_extra_entry_reads_as_missing_and_keeps_the_record_usable() {
     assert_eq!(decoded.encode_to_vec(), record.encode_to_vec());
     assert_eq!(decoded.pairs().udp_port, Some(30303));
 
-    // Only the unreadable entries are unavailable.
+    // Only the typed reads of those entries are unavailable.
     assert_eq!(decoded.pairs().extra_int::<u16>(b"quic"), None);
+    assert_eq!(decoded.pairs().extra_int::<u16>(b"quic6"), None);
     assert_eq!(decoded.pairs().extra(b"opaque"), None);
+    assert_eq!(
+        decoded.pairs().extra(b"quic"),
+        Some(Bytes::from_static(&[0x00, 0x0a]))
+    );
+}
+
+#[test]
+fn a_record_with_a_non_canonical_entry_does_not_decode() {
+    // A value whose header is not canonical RLP is not an entry of an unexpected
+    // type but a malformed record, whatever its key means.
+    for value in [
+        // A single byte below 0x80 wrapped in a string.
+        [0x81, 0x0a].as_slice(),
+        // A one-byte string and a one-byte list in the long form.
+        &[0xb8, 0x01, 0xaa],
+        &[0xf8, 0x01, 0x01],
+    ] {
+        let mut pairs = NodeRecordPairs {
+            ip: Some(Ipv4Addr::LOCALHOST),
+            udp_port: Some(30303),
+            ..Default::default()
+        };
+        pairs
+            .extra_fields
+            .push((Bytes::from_static(b"quic"), Bytes::copy_from_slice(value)));
+        let record = NodeRecord::from_pairs(1, &test_signer(), pairs).unwrap();
+
+        assert!(
+            NodeRecord::decode(&record.encode_to_vec()).is_err(),
+            "{value:02x?}"
+        );
+    }
 }
 
 #[test]
