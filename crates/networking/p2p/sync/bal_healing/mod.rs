@@ -65,6 +65,24 @@ pub fn try_apply_bal_block(
     parent_state_root: H256,
     expected_parent_hash: H256,
 ) -> Result<H256, ApplyBalError> {
+    try_apply_bal_block_with_code_store(
+        store,
+        store,
+        header,
+        bal,
+        parent_state_root,
+        expected_parent_hash,
+    )
+}
+
+fn try_apply_bal_block_with_code_store(
+    code_store: &Store,
+    state_store: &Store,
+    header: &BlockHeader,
+    bal: &BlockAccessList,
+    parent_state_root: H256,
+    expected_parent_hash: H256,
+) -> Result<H256, ApplyBalError> {
     bal.validate_ordering()
         .map_err(ApplyBalError::BadOrdering)?;
     validate_bal_code_sizes(bal, AMSTERDAM_MAX_CODE_SIZE).map_err(ApplyBalError::CodeTooLarge)?;
@@ -87,9 +105,10 @@ pub fn try_apply_bal_block(
         });
     }
 
-    match apply_bal(store, parent_state_root, bal, header) {
+    match apply::apply_bal_with_code_store(code_store, state_store, parent_state_root, bal, header)
+    {
         Ok(new_root) => {
-            if let Err(e) = store.store_block_access_list(header.hash(), bal) {
+            if let Err(e) = code_store.store_block_access_list(header.hash(), bal) {
                 warn!(
                     "try_apply_bal_block: failed to persist BAL for {:?}: {e}",
                     header.hash()
@@ -128,20 +147,21 @@ pub fn try_apply_bal_block(
 /// internal store errors) propagate via `Err`.
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub async fn advance_state_via_bals(
-    store: &Store,
+    header_store: &Store,
+    state_store: &Store,
     peers: &mut PeerHandler,
     start_block: BlockHeader,
     target_block_hash: H256,
     diagnostics: &Arc<tokio::sync::RwLock<SyncDiagnostics>>,
 ) -> Result<H256, SyncError> {
-    let target = store
+    let target = header_store
         .get_block_header_by_hash(target_block_hash)?
         .ok_or(SyncError::MissingHeaderForBal(target_block_hash))?;
     if target.number <= start_block.number {
         info!("advance_state_via_bals: no headers to replay, returning start root");
         return Ok(start_block.state_root);
     }
-    let headers = gap_headers(store, &start_block, &target)?;
+    let headers = gap_headers(header_store, &start_block, &target)?;
 
     let mut current_root = start_block.state_root;
     let mut parent_hash = start_block.hash();
@@ -214,7 +234,14 @@ pub async fn advance_state_via_bals(
                     break;
                 };
 
-                match try_apply_bal_block(store, header, &bal, current_root, parent_hash) {
+                match try_apply_bal_block_with_code_store(
+                    header_store,
+                    state_store,
+                    header,
+                    &bal,
+                    current_root,
+                    parent_hash,
+                ) {
                     Ok(new_root) => {
                         current_root = new_root;
                         parent_hash = block_hash;

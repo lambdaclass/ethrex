@@ -748,12 +748,16 @@ impl Blockchain {
         // `Arc::make_mut` then pays for at most one copy per block, and only while a
         // database built from the previous contents is still alive.
         let mut overlay = Arc::new(SimulationOverlay::new(base.number));
-        // `None` when no snapshot of the base state opens; each block's root is then
-        // computed from the cumulative changes instead. The tries read through the view the
-        // database reads through, when it has one.
-        let mut state_roots = match store_db.state_view() {
-            Some(view) => Some(SimulatedStateRoots::over(view.clone())?),
-            None => SimulatedStateRoots::open(&self.storage, base.state_root)?,
+        // `None` when no snapshot of the base state opens OR on Format v2/v6 inline-Merkle
+        // storage (`EthrexDB`) where legacy mutable state/storage tries are not stored and
+        // roots are computed natively via `preview_account_updates_state_root`.
+        let mut state_roots = if self.storage.is_inline_merkle_v2() {
+            None
+        } else {
+            match store_db.state_view() {
+                Some(view) => Some(SimulatedStateRoots::over(view.clone())?),
+                None => SimulatedStateRoots::open(&self.storage, base.state_root)?,
+            }
         };
         let mut budget_remaining = if request.gas_cap == 0 {
             u64::MAX
@@ -980,6 +984,19 @@ impl Blockchain {
             check_cancelled()?;
             header.state_root = match state_roots.as_mut() {
                 Some(state_roots) => state_roots.apply(&overlay, changes, parent.state_root)?,
+                None if self.storage.is_inline_merkle_v2() => {
+                    if changes.0.is_empty() {
+                        parent.state_root
+                    } else {
+                        let updates = overlay.updates_vec();
+                        self.storage
+                            .preview_account_updates_state_root(base_hash, &updates)
+                            .map_err(internal)?
+                            .ok_or_else(|| {
+                                SimulationError::Internal("base block state not found".to_string())
+                            })?
+                    }
+                }
                 None => {
                     // The cumulative changes applied to the base block's trie.
                     let updates = overlay.updates_vec();

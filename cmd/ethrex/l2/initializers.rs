@@ -219,7 +219,22 @@ pub async fn init_l2(
 ) -> eyre::Result<()> {
     raise_fd_limit()?;
     let datadir = opts.node_opts.datadir.clone();
+    if opts.node_opts.storage_backend == crate::cli::StorageBackendArg::Ethrexdb
+        || std::env::var("ETHREX_STORAGE_BACKEND")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("ethrexdb"))
+        || datadir.join("ethrexdb.dat").exists()
+    {
+        return Err(eyre::eyre!(
+            "EthrexDB hybrid backend (`--storage-backend ethrexdb`) is currently supported for L1 nodes only; L2 requires MPT state trie storage for prover witness generation"
+        ));
+    }
     init_datadir(&opts.node_opts.datadir);
+    let _datadir_lock = if cfg!(feature = "l2-sql") || !crate::utils::is_memory_datadir(&datadir) {
+        Some(crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?)
+    } else {
+        None
+    };
 
     let rollup_store_dir = datadir.join("rollup_store");
 
@@ -237,6 +252,11 @@ pub async fn init_l2(
         .map(StoreConfig::with_rocksdb_block_cache_size)
         .unwrap_or_default();
     let store = init_store_with_config(&datadir, genesis.clone(), store_config).await?;
+    if store.is_inline_merkle_v2() {
+        return Err(eyre::eyre!(
+            "EthrexDB hybrid backend is currently supported for L1 nodes only; L2 requires MPT state trie storage for prover witness generation"
+        ));
+    }
     let rollup_store = init_rollup_store(&rollup_store_dir).await;
 
     let operator_fee_config = get_operator_fee_config(&opts.sequencer_opts)?;
@@ -533,11 +553,31 @@ pub async fn init_native_rollup_l2(
 
     raise_fd_limit()?;
     let datadir = opts.node_opts.datadir.clone();
+    if opts.node_opts.storage_backend == crate::cli::StorageBackendArg::Ethrexdb
+        || std::env::var("ETHREX_STORAGE_BACKEND")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("ethrexdb"))
+        || datadir.join("ethrexdb.dat").exists()
+    {
+        return Err(eyre::eyre!(
+            "EthrexDB hybrid backend (`--storage-backend ethrexdb`) is currently supported for L1 nodes only; native rollup requires MPT state trie storage for prover witness generation"
+        ));
+    }
     init_datadir(&opts.node_opts.datadir);
+    let _datadir_lock = if cfg!(feature = "l2-sql") || !crate::utils::is_memory_datadir(&datadir) {
+        Some(crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?)
+    } else {
+        None
+    };
 
     let network = get_network(&opts.node_opts);
     let genesis = network.get_genesis()?;
     let store = init_store(&datadir, genesis).await?;
+    if store.is_inline_merkle_v2() {
+        return Err(eyre::eyre!(
+            "EthrexDB hybrid backend is currently supported for L1 nodes only; native rollup requires MPT state trie storage for prover witness generation"
+        ));
+    }
 
     // Native rollup L2 uses BlockchainType::L1 because the whole point of native
     // rollups is that L2 blocks run through an unmodified L1 execution environment

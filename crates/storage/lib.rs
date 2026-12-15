@@ -93,14 +93,60 @@ pub use store::{
     MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, PersistStats, PersistStatsSnapshot, PersistTelemetryHooks,
     ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT, SpeculativeCodeWarm, SpeculativeCodeWarmOutcome, StateView,
     Store, StoreConfig, TrieReadContext, TryStateViewOutcome, UpdateBatch,
-    VerifiedAccountBatchItem, VerifiedAccountLookup, VerifiedBatchOutcome, VerifiedNodeCache,
-    VerifiedSlotBatchItem, VerifiedSlotLookup, VerifiedStorageOwner, code_cache_size_for,
-    default_rocksdb_block_cache_size, detected_memory_limit_bytes, encode_code,
+    V2StartupReconcileOutcome, VerifiedAccountBatchItem, VerifiedAccountLookup,
+    VerifiedBatchOutcome, VerifiedNodeCache, VerifiedSlotBatchItem, VerifiedSlotLookup,
+    VerifiedStorageOwner, code_cache_size_for, default_rocksdb_block_cache_size,
+    detected_memory_limit_bytes, encode_code, ethrexdb_flat_state_cache_budget_for,
     flat_state_cache_budget_for, has_valid_db, hash_address, hash_key, read_chain_id_from_db,
     rocksdb_block_cache_size_beside_flat_state_for, rocksdb_block_cache_size_for,
     thread_trie_root_wait_us, verify_pgo_seed_db_read_only,
 };
 pub use trie_handoff::{HandoffInsertOutcome, PrewarmedTrieHandoff, TrieHandoffOutcome};
+
+/// Canonical filename for the primary EthrexDB Format v6 state file inside a datadir.
+pub const ETHREXDB_STATE_FILENAME: &str = "ethrexdb.dat";
+/// Prefix used by temporary EthrexDB bulk-load staging files inside a datadir.
+pub const ETHREXDB_STAGING_PREFIX: &str = "ethrexdb.dat.staging.";
+/// Filename prefix for the pre-pivot backup created during atomic pivot installation.
+pub const ETHREXDB_PREV_STATE_FILENAME: &str = "ethrexdb.dat.prev";
+/// Filename for the atomic pivot installation recovery manifest.
+pub const ETHREXDB_PIVOT_MANIFEST_FILENAME: &str = "ethrexdb.pivot_manifest";
+/// Filename for the managed EthrexDB bytecode slab inside a datadir.
+pub const ETHREXDB_CODE_FILENAME: &str = "ethrexdb.code";
+
+/// Returns `true` when `name` is an EthrexDB state, index, filter, staging, backup, manifest, or
+/// managed code-slab artifact inside a datadir. Shared between backend cleanup and operational
+/// datadir detection/reset so filenames never drift.
+pub fn is_ethrexdb_artifact_filename(name: &str) -> bool {
+    matches!(
+        name,
+        ETHREXDB_STATE_FILENAME
+            | "ethrexdb.dat.lidx"
+            | "ethrexdb.dat.sflt"
+            | ETHREXDB_PREV_STATE_FILENAME
+            | ETHREXDB_PIVOT_MANIFEST_FILENAME
+            | "ethrexdb.staging"
+            | ETHREXDB_CODE_FILENAME
+            | "code.slab"
+    ) || name.starts_with(ETHREXDB_STAGING_PREFIX)
+        || name.starts_with("ethrexdb.staging")
+        || name.starts_with(ETHREXDB_PIVOT_MANIFEST_FILENAME)
+        || name.starts_with(ETHREXDB_PREV_STATE_FILENAME)
+        || name.starts_with("ethrexdb.dat.lidx.")
+        || name.starts_with("ethrexdb.dat.sflt.")
+        || name.starts_with("ethrexdb.code.")
+        || name.starts_with("code.slab.")
+}
+
+/// Returns `true` when `name` proves a datadir holds active or in-progress EthrexDB state
+/// (state file, pivot manifest, prev backup, or bulk-load staging file).
+pub fn is_ethrexdb_presence_filename(name: &str) -> bool {
+    name == ETHREXDB_STATE_FILENAME
+        || name == ETHREXDB_PIVOT_MANIFEST_FILENAME
+        || name == ETHREXDB_PREV_STATE_FILENAME
+        || name.starts_with(ETHREXDB_STAGING_PREFIX)
+        || name.starts_with("ethrexdb.staging")
+}
 
 /// Registers the calling persistent thread to run RocksDB batched reads inline (zero-copy pinned
 /// slices without `POOL` channel handoff) when `rocksdb-io-uring` is enabled.

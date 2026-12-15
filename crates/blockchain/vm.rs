@@ -859,7 +859,7 @@ impl StoreVmDatabase {
         block_header: BlockHeader,
         state_view: Arc<StateView>,
     ) -> Self {
-        debug_assert_eq!(state_view.state_root(), block_header.state_root);
+        let state_root = state_view.state_root();
         let block_hash = block_header.hash();
         let mut block_hash_cache = BTreeMap::new();
         block_hash_cache.insert(block_header.number, block_hash);
@@ -871,7 +871,7 @@ impl StoreVmDatabase {
             block_hash,
             block_hash_cache: Arc::new(Mutex::new(block_hash_cache)),
             account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
-            state_root: block_header.state_root,
+            state_root,
             state_view: Some(state_view),
         }
     }

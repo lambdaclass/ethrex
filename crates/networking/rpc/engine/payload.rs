@@ -2795,6 +2795,19 @@ async fn try_execute_payload(
             )
             .await;
         }
+        // On EthrexDB inline-Merkle v2, a previously validated non-canonical side-branch block
+        // can be re-materialized on demand by `reconcile_v2_state_to_block` during FCU even while
+        // the live v2 head sits on a sibling branch; never re-stash it as unexecuted ACCEPTED.
+        if block_validated && storage.is_inline_merkle_v2() {
+            drop(receiving);
+            return payload_status_for_existing_block(
+                &block,
+                &context.storage,
+                &context.blockchain,
+                make_witness,
+            )
+            .await;
+        }
         // Header known but this block's state was evicted or never validated. Only
         // re-execute when we can: the parent must itself be validated AND extendable
         // (reaching the current disk root or active deep-reorg overlay) for execution
@@ -2879,9 +2892,24 @@ async fn try_execute_payload(
     let parent_header = storage.get_block_header_by_hash(block.header.parent_hash)?;
     let parent_can_extend = match &parent_header {
         Some(parent_header) => measure_trie_wait(&mut || {
-            storage
-                .can_extend_state_root(parent_header.state_root)
-                .map_err(Into::into)
+            if storage.is_inline_merkle_v2() {
+                let direct = storage.inline_merkle_v2_can_extend_block(
+                    parent_header.number,
+                    block.header.parent_hash,
+                    parent_header.state_root,
+                );
+                if direct {
+                    Ok(true)
+                } else {
+                    storage
+                        .can_reconcile_inline_merkle_v2_block(parent_header)
+                        .map_err(Into::into)
+                }
+            } else {
+                storage
+                    .can_extend_state_root(parent_header.state_root)
+                    .map_err(Into::into)
+            }
         })?,
         None => true,
     };

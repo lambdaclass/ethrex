@@ -3,7 +3,7 @@ use crate::api::tables::{
 };
 use crate::api::{StorageBackend, StorageLockedView, StorageReadView};
 use crate::error::StoreError;
-use crate::layering::{account_leaf_key, apply_prefix};
+use crate::layering::{account_leaf_key, apply_prefix, storage_trie_prefix, with_prefixed_key};
 use crate::store::TrieCommits;
 use ethrex_common::H256;
 use ethrex_rlp::decode::RLPDecode;
@@ -558,7 +558,39 @@ impl TrieDB for BackendTrieDB {
         results
     }
 
+    // Sorted snap builders already hold all nodes in a bounded buffer.
+    // Encode directly into the transaction with one scratch buffer per batch.
+    fn put_batch_no_alloc(&self, nodes: &[(Nibbles, Node)]) -> Result<(), TrieError> {
+        let prefix = self.address_prefix.map(storage_trie_prefix);
+        let mut encoded = Vec::with_capacity(544);
+        self.write_batch(|tx| {
+            for (path, node) in nodes {
+                encoded.clear();
+                node.encode_into_vec(&mut encoded);
+                with_prefixed_key(prefix.as_ref(), path.as_ref(), |key| {
+                    tx.put(self.table_for_key(key), key, &encoded)
+                })?;
+            }
+            Ok(())
+        })
+    }
+
     fn put_batch(&self, key_values: Vec<(Nibbles, Vec<u8>)>) -> Result<(), TrieError> {
+        self.write_batch(|tx| {
+            for (key, value) in key_values {
+                let key = self.make_key(key);
+                tx.put(self.table_for_key(&key), &key, &value)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+impl BackendTrieDB {
+    fn write_batch(
+        &self,
+        write: impl FnOnce(&mut dyn crate::api::StorageWriteBatch) -> Result<(), StoreError>,
+    ) -> Result<(), TrieError> {
         let _committing = (self.nodes_table == ACCOUNT_TRIE_NODES)
             .then_some(self.trie_commits.as_deref())
             .flatten()
@@ -566,12 +598,8 @@ impl TrieDB for BackendTrieDB {
         let mut tx = self.db.begin_write().map_err(|e| {
             TrieError::DbError(anyhow::anyhow!("Failed to begin write transaction: {}", e))
         })?;
-        for (key, value) in key_values {
-            let prefixed_key = self.make_key(key);
-            let table = self.table_for_key(&prefixed_key);
-            tx.put_batch(table, vec![(prefixed_key, value)])
-                .map_err(|e| TrieError::DbError(anyhow::anyhow!("Failed to write batch: {}", e)))?;
-        }
+        write(tx.as_mut())
+            .map_err(|e| TrieError::DbError(anyhow::anyhow!("Failed to write batch: {}", e)))?;
         tx.commit()
             .map_err(|e| TrieError::DbError(anyhow::anyhow!("Failed to write batch: {}", e)))
     }

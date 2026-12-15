@@ -163,22 +163,25 @@ impl SyncManager {
         let recovery_cancel = cancel_token.clone();
         let backfill_blockchain = blockchain.clone();
 
+        let snap_active = snap_enabled.load(Ordering::Relaxed);
         let needs_trie_nodes = state_sync_needs_trie_nodes(
-            snap_enabled.load(Ordering::Relaxed),
+            snap_active,
             &store.get_chain_config(),
             current_unix_time(),
         );
+        blockchain.set_state_sync_active(snap_active);
         blockchain.set_state_sync_needs_trie_nodes(needs_trie_nodes);
 
-        // Fetch checkpoint once to avoid duplicate DB reads
-        let has_checkpoint = store
-            .get_header_download_checkpoint()
-            .await
-            .unwrap_or_else(|e| {
+        // Fetch checkpoint once to avoid duplicate DB reads. Treat read errors conservatively as
+        // potentially having a checkpoint so startup still attempts cleanup rather than stranding
+        // FullSync with an unreadable/persisted checkpoint.
+        let has_checkpoint = match store.get_header_download_checkpoint().await {
+            Ok(opt) => opt.is_some(),
+            Err(e) => {
                 warn!("Failed to read header download checkpoint: {e}");
-                None
-            })
-            .is_some();
+                true
+            }
+        };
 
         // Auto-switch from snap to full sync if node already has synced state.
         // For post-merge networks (terminal_total_difficulty_passed), any stored
@@ -195,11 +198,43 @@ impl SyncManager {
                 false
             };
             if is_synced {
-                info!("Node has synced state (block {latest_block}), switching to full sync");
-                snap_enabled.store(false, Ordering::Relaxed);
-                blockchain.set_state_sync_needs_trie_nodes(false);
-                if has_checkpoint && let Err(e) = store.clear_snap_state().await {
-                    warn!("Failed to clear stale snap state: {e}");
+                // Clear any stale snap checkpoint BEFORE disabling snap mode; if cleanup fails,
+                // keep snap mode enabled so the sync loop never strands FullSync against a
+                // persisted snap checkpoint.
+                let cleanup_ok = if has_checkpoint {
+                    match store.clear_snap_state().await {
+                        Ok(()) => true,
+                        Err(e) => {
+                            warn!(
+                                "Failed to clear stale snap state on startup; keeping snap mode enabled until cleanup succeeds: {e}"
+                            );
+                            false
+                        }
+                    }
+                } else {
+                    true
+                };
+                if cleanup_ok {
+                    info!("Node has synced state (block {latest_block}), switching to full sync");
+                    snap_enabled.store(false, Ordering::Relaxed);
+                    blockchain.set_state_sync_active(false);
+                    blockchain.set_state_sync_needs_trie_nodes(false);
+                }
+                // P2-1: Startup GC of any superseded flat staging directory left behind by a
+                // crash right after canonical pivot activation completed.
+                if store.is_inline_merkle_v2() {
+                    let flat_staging_dir =
+                        datadir.join(crate::sync::flat_staging::FLAT_STAGING_DIR_NAME);
+                    if flat_staging_dir.exists()
+                        && let Err(e) =
+                            crate::snap::async_fs::remove_dir_all(&flat_staging_dir).await
+                    {
+                        warn!(
+                            path = %flat_staging_dir.display(),
+                            error = %e,
+                            "Failed to remove superseded snap/1 flat staging directory on startup"
+                        );
+                    }
                 }
             }
         }
@@ -517,6 +552,7 @@ impl SyncManager {
         }
         self.snap_enabled.store(false, Ordering::Release);
         self.store.set_snap_sync_active(false);
+        self.blockchain.set_state_sync_active(false);
         self.blockchain.set_state_sync_needs_trie_nodes(false);
     }
 
@@ -742,6 +778,7 @@ async fn resolve_unknown_recovery_status(
             };
             let use_snap = snap_permitted && !is_synced;
             snap_enabled.store(use_snap, Ordering::SeqCst);
+            blockchain.set_state_sync_active(use_snap);
             blockchain.set_state_sync_needs_trie_nodes(state_sync_needs_trie_nodes(
                 use_snap,
                 &chain_config,

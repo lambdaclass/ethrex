@@ -208,6 +208,11 @@ pub(crate) async fn perform(
             ));
         }
     };
+    // Do not hold Hello, Status or a small snap request waiting for
+    // acknowledgement of a previous write.
+    if let Err(err) = peer_socket.set_nodelay(true) {
+        debug!(%err, "Could not enable TCP_NODELAY for RLPx");
+    }
     let (sink, stream) = framed.split();
     let connection_closed = context.shutdown.child_token();
     // Move the socket sink into a dedicated writer task; the actor keeps only a bounded

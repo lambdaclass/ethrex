@@ -97,6 +97,7 @@ allow-git = [
   "https://github.com/0xPolygonHermez/zisk.git",
   "https://github.com/Plonky3/Plonky3.git",
   "https://github.com/axiom-crypto/openvm-kzg.git",
+  "https://github.com/lambdaclass/ethrexdb.git",
   "https://github.com/lambdaclass/lambdaworks.git",
   # TEMPORARY FORK (remove once upstreamed or replaced by ethrexdb):
   # Allows the `[patch.crates-io]` pin for `librocksdb-sys` carrying the minimal upstream

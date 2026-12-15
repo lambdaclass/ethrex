@@ -6,12 +6,17 @@
 
 mod backfill;
 pub mod bal_healing;
-mod code_collector;
+pub(crate) mod code_collector;
+#[cfg(all(test, feature = "ethrexdb"))]
+mod ethrexdb_snap_tests;
+pub(crate) mod flat_healing;
+pub(crate) mod flat_staging;
 mod full;
 pub(crate) use full::SyncTargetGuard;
 mod healing;
 pub mod snap2;
 mod snap_sync;
+pub(crate) mod storage_ingest;
 
 pub use backfill::{
     BackfillConfig, reconcile_history_bounds_at_startup, reconcile_history_bounds_when_synced,
@@ -32,16 +37,19 @@ use crate::peer_handler::{BlockRequestOrder, HeaderFetchOutcome, PeerHandler, Pe
 use crate::snap::constants::{EXECUTE_BATCH_SIZE_DEFAULT, MIN_FULL_BLOCKS};
 use crate::utils::delete_leaves_folder;
 use ethrex_blockchain::{Blockchain, error::ChainError};
-use ethrex_common::{H256, types::BlockNumber};
+use ethrex_common::{
+    H256,
+    types::{BlockHeader, BlockNumber},
+};
 use ethrex_rlp::error::RLPDecodeError;
 use ethrex_storage::{Store, error::StoreError};
 use ethrex_trie::TrieError;
 use ethrex_trie::trie_sorted::TrieGenerationError;
 use spawned_concurrency::error::ActorError;
-use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc,
+    Arc, LazyLock, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use tokio::sync::mpsc::error::SendError;
@@ -382,14 +390,14 @@ impl Syncer {
             // existing in-loop `head_close_to_0` guard in `sync_cycle_snap`
             // (snap_sync.rs, same `< MIN_FULL_BLOCKS` check) is only reached
             // after a successful header batch, which can stall when peers are
-            // barely synced themselves. Pre-checking avoids that. The probe
-            // response is intentionally discarded; on the snap path the loop
-            // re-fetches headers, which keeps `sync_cycle_snap`'s entry simple.
+            // barely synced themselves. Keep the hash-checked header so a fresh
+            // snap/1 client can request proofs while it fetches history.
             // Skip the short-chain FullSync pre-check while state-recovery Snap is in progress
             // (a competing branch may diverge below retained state even when the old canonical
             // tip is still extendable).
             let mut target = target;
             let mut sync_head = sync_head;
+            let mut probe = None;
             if !self.snap_recovery_in_progress.load(Ordering::Acquire)
                 && !store.is_snap_recovery_in_progress()?
             {
@@ -398,12 +406,21 @@ impl Syncer {
                 // directly instead of returning early and starving short-chain FullSync fallback.
                 const MAX_SHORT_CHAIN_REPROBES: usize = 3;
                 for _ in 0..MAX_SHORT_CHAIN_REPROBES {
-                    let Some(sync_head_number) =
-                        probe_sync_head_number(&mut self.peers, sync_head).await
+                    let Some(probed_header) = probe_sync_head(&mut self.peers, sync_head).await
                     else {
                         break;
                     };
+                    let sync_head_number = probed_header.number;
+                    probe = Some(probed_header);
                     if sync_head_number >= *MIN_FULL_BLOCKS {
+                        break;
+                    }
+                    if !snap_sync::can_fallback_to_full_sync(
+                        &store,
+                        sync_head,
+                        sync_head_number,
+                        self.snap_recovery_in_progress.load(Ordering::Acquire),
+                    )? {
                         break;
                     }
                     let _fcu_guard = store.lock_fcu().await;
@@ -431,6 +448,7 @@ impl Syncer {
                                 .is_some_and(|hdr| hdr.number < *MIN_FULL_BLOCKS);
                             target.rebind_target(cur_rev, cur_head);
                             sync_head = cur_head;
+                            probe = None;
                             if !replacement_known_short {
                                 drop(_fcu_guard);
                                 continue;
@@ -448,17 +466,17 @@ impl Syncer {
                         sync_head_number,
                         "Sync head below MIN_FULL_BLOCKS ({}), using full sync", *MIN_FULL_BLOCKS
                     );
+                    // Clear any stale snap checkpoint BEFORE disabling snap mode so a failed
+                    // cleanup never strands `sync_manager.rs` looping FullSync with a live checkpoint.
+                    if let Err(e) = store.clear_snap_state_locked(_fcu_guard).await {
+                        warn!("Failed to clear stale snap state: {e}");
+                        return Err(e.into());
+                    }
                     self.snap_enabled.store(false, Ordering::Release);
                     self.snap_recovery_in_progress
                         .store(false, Ordering::Release);
+                    self.blockchain.set_state_sync_active(false);
                     self.blockchain.set_state_sync_needs_trie_nodes(false);
-                    // Clear any stale snap checkpoint so the manager loop in
-                    // `sync_manager.rs` doesn't keep re-entering this branch
-                    // after the full sync completes. Mirrors the cleanup done
-                    // when the manager auto-switches to full on startup.
-                    if let Err(e) = store.clear_snap_state_locked(_fcu_guard).await {
-                        warn!("Failed to clear stale snap state: {e}");
-                    }
                     return full::sync_cycle_full_with_target(
                         &mut self.peers,
                         self.blockchain.clone(),
@@ -480,9 +498,10 @@ impl Syncer {
                 if cur_rev != target.target_rev && !cur_head.is_zero() {
                     target.rebind_target(cur_rev, cur_head);
                     sync_head = cur_head;
+                    probe = None;
                 }
             }
-            self.run_snap_cycle(sync_head, store, target, None, false)
+            self.run_snap_cycle(sync_head, store, target, None, false, probe)
                 .await
         } else {
             let result = full::sync_cycle_full_with_target(
@@ -584,7 +603,7 @@ impl Syncer {
                 // superseding this target during preflight leaves healthy Full mode intact.
                 SnapSyncActiveGuard::activate(store.clone())
             };
-            self.run_snap_cycle(sync_head, store, target, Some(active_guard), true)
+            self.run_snap_cycle(sync_head, store, target, Some(active_guard), true, None)
                 .await
         }
     }
@@ -598,6 +617,7 @@ impl Syncer {
         target: full::SyncTargetGuard,
         active_guard: Option<SnapSyncActiveGuard>,
         is_escalation_attempt: bool,
+        probe: Option<BlockHeader>,
     ) -> Result<(), SyncError> {
         let _active_guard = {
             let _fcu_guard = store.lock_fcu().await;
@@ -621,6 +641,9 @@ impl Syncer {
             }
             active_guard.unwrap_or_else(|| SnapSyncActiveGuard::activate(store.clone()))
         };
+        // P1-2 / P1-3: Wait for any detached blocking builder or shard writer from a previously
+        // cancelled sync cycle on this `datadir` to exit BEFORE wiping snapshot directories!
+        wait_for_snap_cycle_barrier(&self.datadir).await;
         // Release `Store::lock_fcu` BEFORE recursive directory cleanup and offload it to
         // `spawn_blocking` while retaining exclusive `Syncer` and `SnapSyncActiveGuard`
         // ownership so FCU admission and Tokio workers are never blocked by filesystem I/O.
@@ -636,12 +659,19 @@ impl Syncer {
             is_escalation_attempt,
             self.cancel_token.clone(),
             sync_head,
+            probe,
             store,
             &self.datadir,
             &self.diagnostics,
             target,
         )
         .await;
+        if !self.snap_enabled.load(Ordering::Acquire)
+            && !self.snap_recovery_in_progress.load(Ordering::Acquire)
+        {
+            self.blockchain.set_state_sync_active(false);
+            self.blockchain.set_state_sync_needs_trie_nodes(false);
+        }
         METRICS.disable().await;
         sync_cycle_result
     }
@@ -664,12 +694,69 @@ impl Drop for SnapSyncActiveGuard {
     }
 }
 
+/// Persistent per-datadir barrier serializing snap-sync retries behind any detached blocking
+/// account-trie builder or shard writers from an externally cancelled cycle (P1-2 + P1-3).
+static SNAP_CYCLE_BARRIERS: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::RwLock<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Return the persistent cycle barrier `RwLock` for `datadir`.
+///
+/// Active background builders and shard writers hold an `OwnedRwLockReadGuard` until their
+/// blocking I/O finishes. A new sync cycle acquires `write_owned().await` before touching
+/// `datadir` or `store`, guaranteeing zero concurrent writes across retries even after external
+/// future cancellation.
+fn normalize_barrier_path(datadir: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(datadir) {
+        return canon;
+    }
+    let abs = if datadir.is_absolute() {
+        datadir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(datadir))
+            .unwrap_or_else(|_| datadir.to_path_buf())
+    };
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut resolved = canon;
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        cur = parent;
+    }
+    abs
+}
+
+pub(crate) fn snap_cycle_barrier(datadir: &Path) -> Arc<tokio::sync::RwLock<()>> {
+    let key = normalize_barrier_path(datadir);
+    let mut map = SNAP_CYCLE_BARRIERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        map.entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(()))),
+    )
+}
+
+/// Wait until all background builders and shard writers from any prior cycle on `datadir` exit.
+pub(crate) async fn wait_for_snap_cycle_barrier(datadir: &Path) {
+    let barrier = snap_cycle_barrier(datadir);
+    let _guard = barrier.write_owned().await;
+}
+
 /// Number of attempts to fetch the sync head's header for the snap-vs-full pre-check.
 const PROBE_SYNC_HEAD_ATTEMPTS: u32 = 3;
 /// Delay between probe attempts.
 const PROBE_SYNC_HEAD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Tries to fetch the block header for `sync_head` and return its number.
+/// Tries to fetch the block header matching `sync_head`.
 ///
 /// Returns `None` if peers don't respond with the requested header within
 /// `PROBE_SYNC_HEAD_ATTEMPTS`. Callers should treat that as "couldn't decide"
@@ -680,15 +767,15 @@ const PROBE_SYNC_HEAD_RETRY_DELAY: std::time::Duration = std::time::Duration::fr
 /// `PROBE_SYNC_HEAD_RETRY_DELAY` = ~19s on a peer-starved network before we
 /// fall through to the snap path. On a healthy network the first attempt
 /// usually returns in well under a second.
-async fn probe_sync_head_number(peers: &mut PeerHandler, sync_head: H256) -> Option<u64> {
+async fn probe_sync_head(peers: &mut PeerHandler, sync_head: H256) -> Option<BlockHeader> {
     for attempt in 1..=PROBE_SYNC_HEAD_ATTEMPTS {
         match peers
             .request_block_headers_from_hash(sync_head, BlockRequestOrder::NewToOld)
             .await
         {
             Ok(HeaderFetchOutcome::Headers(headers)) => {
-                if let Some(header) = headers.iter().find(|h| h.hash() == sync_head) {
-                    return Some(header.number);
+                if let Some(header) = headers.into_iter().find(|h| h.hash() == sync_head) {
+                    return Some(header);
                 }
                 debug!("Sync head probe: response did not contain target header");
             }
@@ -719,6 +806,81 @@ pub struct AccountStorageRoots {
     /// If an account has been healed, it may return to a previous state, so we just store the account
     /// in a hashset
     pub healed_accounts: HashSet<H256>,
+    /// Accounts whose full storage has been cryptographically verified for the recorded
+    /// `storage_root`. Preserved across pivot updates so contracts with unchanged
+    /// `storage_root` skip redundant storage downloads and healing.
+    pub verified_storage_roots: std::collections::HashMap<H256, H256>,
+    /// Number of contract storage fetches/heals skipped because their `storage_root`
+    /// remained unchanged across a pivot move.
+    pub reused_storage_accounts: u64,
+    /// Accounts whose bulk `GetStorageRanges` download was deferred or interrupted before
+    /// completion (0 local slots or incomplete partial intervals). Routed back to fast
+    /// `GetStorageRanges` after State Healing refreshes their pivot `storage_root` instead
+    /// of downloading millions of slots via `GetTrieNodes`.
+    pub incomplete_bulk_accounts: HashSet<H256>,
+}
+
+impl AccountStorageRoots {
+    /// Returns `true` if `account_hash` already has verified storage matching `storage_root`.
+    #[inline]
+    pub fn is_verified_for_root(&self, account_hash: H256, storage_root: H256) -> bool {
+        self.verified_storage_roots.get(&account_hash) == Some(&storage_root)
+    }
+
+    /// Record that `account_hash`'s full storage has been verified against `storage_root`.
+    #[inline]
+    pub fn record_verified_storage_root(&mut self, account_hash: H256, storage_root: H256) {
+        self.incomplete_bulk_accounts.remove(&account_hash);
+        self.verified_storage_roots
+            .insert(account_hash, storage_root);
+    }
+
+    /// Increment the counter of contracts reused across a pivot update.
+    #[inline]
+    pub fn record_reused_storage(&mut self) {
+        self.reused_storage_accounts = self.reused_storage_accounts.saturating_add(1);
+    }
+
+    /// Remove tracking for an account deleted during state healing.
+    pub fn remove_deleted_account(&mut self, account_hash: H256) {
+        self.accounts_with_storage_root.remove(&account_hash);
+        self.healed_accounts.remove(&account_hash);
+        self.incomplete_bulk_accounts.remove(&account_hash);
+        self.verified_storage_roots.remove(&account_hash);
+    }
+
+    /// Mark an account whose healed `storage_root` is now empty.
+    pub fn mark_empty_storage(&mut self, account_hash: H256) {
+        self.accounts_with_storage_root.remove(&account_hash);
+        self.incomplete_bulk_accounts.remove(&account_hash);
+        self.verified_storage_roots.remove(&account_hash);
+        // P0-1: Keep `account_hash` tracked in `healed_accounts` instead of dropping it: if a
+        // later pivot restores an identical prior leaf on disk (which trie state healing skips
+        // re-visiting), storage healing still verifies it; while still empty/absent, storage
+        // healing skips it in O(1).
+        self.healed_accounts.insert(account_hash);
+    }
+
+    /// Record that a healed account now has a changed non-empty `storage_root`.
+    pub fn mark_account_storage_changed(&mut self, account_hash: H256, new_root: H256) {
+        self.verified_storage_roots.remove(&account_hash);
+        if let Some((known_root, intervals)) =
+            self.accounts_with_storage_root.get_mut(&account_hash)
+        {
+            if *known_root == Some(new_root) && intervals.is_empty() {
+                return;
+            }
+            // Refresh the pending bulk target root; if partial intervals were already
+            // written under an older root, also mark for healing so stale slots are pruned.
+            if !intervals.is_empty() {
+                intervals.clear();
+                self.healed_accounts.insert(account_hash);
+            }
+            *known_root = Some(new_root);
+        } else {
+            self.healed_accounts.insert(account_hash);
+        }
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -906,3 +1068,6 @@ impl<T> From<SendError<T>> for SyncError {
         Self::Send(value.to_string())
     }
 }
+
+#[cfg(all(test, feature = "rocksdb"))]
+mod snap_bench;
