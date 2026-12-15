@@ -14256,6 +14256,62 @@ impl Store {
         self.backend.has_read_cache()
     }
 
+    /// Best-effort, panic-free, read-only startup warm-up for disk-backed stores.
+    ///
+    /// Pre-initializes backend `ReadOptions`/`WriteOptions` statics, and touches the latest
+    /// canonical headers, top account-trie levels (`0..=2`), and the provided `system_accounts`
+    /// (plus the head block's coinbase) so SST index/filter blocks and hot system-contract
+    /// metadata/code are resident before the first `engine_newPayload`.
+    ///
+    /// No-op for in-memory stores (`!self.has_read_cache()`) so unit tests incur zero overhead.
+    pub fn warm_up_runtime(&self, system_accounts: &[Address]) {
+        if !self.has_read_cache() {
+            return;
+        }
+        #[cfg(feature = "rocksdb")]
+        crate::backend::rocksdb::warm_up_runtime();
+
+        let Ok(head) = self.get_latest_block_number() else {
+            return;
+        };
+        let mut head_header = None;
+        for number in head.saturating_sub(7)..=head {
+            if let Ok(Some(header)) = self.get_block_header(number)
+                && number == head
+            {
+                head_header = Some(header);
+            }
+        }
+        let Some(head_header) = head_header else {
+            return;
+        };
+        if !self.has_state_root(head_header.state_root).unwrap_or(false) {
+            return;
+        }
+        let mut warm_accounts = Vec::with_capacity(system_accounts.len().saturating_add(1));
+        warm_accounts.extend_from_slice(system_accounts);
+        if !warm_accounts.contains(&head_header.coinbase) {
+            warm_accounts.push(head_header.coinbase);
+        }
+        let _ = self.prefetch_trie_nodes_with_depth_ranges(&[], &warm_accounts, 0..=0, 0..=2, None);
+        if let Ok(Some(view)) = self.unshared_state_view(head_header.state_root) {
+            let mut code_hashes = Vec::new();
+            for &address in &warm_accounts {
+                if let Ok(Some(account)) = view.account_state(address)
+                    && account.code_hash != *ethrex_common::constants::EMPTY_KECCAK_HASH
+                    && !code_hashes.contains(&account.code_hash)
+                {
+                    code_hashes.push(account.code_hash);
+                }
+            }
+            if !code_hashes.is_empty() {
+                // `get_account_codes_batch` skips legacy jumpdest-bitmap backfill writes so
+                // startup warm-up remains strictly read-only even inside a Tokio runtime.
+                let _ = self.get_account_codes_batch(&code_hashes);
+            }
+        }
+    }
+
     /// Like [`Self::prefetch_trie_nodes_until`], allowing distinct inclusive depth ranges for
     /// per-contract storage tries and the global account state trie. Ranges are intersected with
     /// `0..=8`; empty or out-of-range inputs (e.g. `9..=8`) are preserved as empty no-ops.
@@ -25144,6 +25200,86 @@ mod account_code_tests {
             .get_code_metadata(code.hash)
             .expect("metadata read must not fail off-runtime");
         assert_eq!(metadata.map(|m| m.length), Some(code.len() as u64));
+    }
+
+    /// Startup warm-up MUST remain strictly read-only even when invoked inside an active Tokio
+    /// runtime against a disk-backed RocksDB store containing legacy (pre-bitmap) bytecode rows.
+    #[cfg(feature = "rocksdb")]
+    #[tokio::test]
+    async fn warm_up_runtime_is_strictly_read_only_on_legacy_code_rows() {
+        use ethrex_common::types::{AccountState, Genesis, GenesisAccount};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), EngineType::RocksDB).unwrap();
+        let system_addr = Address::from_low_u64_be(0x4788);
+        let code = jumpdest_dense_code();
+        let code_bytes = Bytes::copy_from_slice(code.code());
+        let legacy_bytes = encode_code_legacy(&code);
+
+        let mut genesis = Genesis::default();
+        genesis.alloc.insert(
+            system_addr,
+            GenesisAccount {
+                code: code_bytes.clone(),
+                storage: Default::default(),
+                balance: ethrex_common::U256::zero(),
+                nonce: 1,
+            },
+        );
+        let mut store = store;
+        store.add_initial_state(genesis).await.unwrap();
+
+        // Resolve the real code hash stored for `system_addr` and overwrite its `ACCOUNT_CODES`
+        // row with the legacy (pre-bitmap) encoding, clearing the in-memory code cache first.
+        let head = store.get_block_header(0).unwrap().unwrap();
+        let view = store.unshared_state_view(head.state_root).unwrap().unwrap();
+        let AccountState { code_hash, .. } = view.account_state(system_addr).unwrap().unwrap();
+        drop(view);
+        let legacy_for_hash = {
+            let mut raw = Code::from_bytecode_unchecked(code_bytes, code_hash);
+            raw.hash = code_hash;
+            encode_code_legacy(&raw)
+        };
+        assert_eq!(legacy_for_hash.len(), legacy_bytes.len());
+        // Overwrite `ACCOUNT_CODES` with the legacy (pre-bitmap) encoding, then flush and reopen
+        // `Store` to simulate a cold restart with an empty in-memory code cache.
+        {
+            let mut tx = store.backend.begin_write().unwrap();
+            tx.put(ACCOUNT_CODES, code_hash.as_bytes(), &legacy_for_hash)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        drop(store);
+
+        let reopened = Store::new(dir.path(), EngineType::RocksDB).unwrap();
+        reopened.load_initial_state().await.unwrap();
+        reopened.warm_up_runtime(&[system_addr]);
+        // Yield to give any mistakenly spawned Tokio backfill task a chance to execute.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        let stored_after = reopened
+            .backend
+            .begin_read()
+            .unwrap()
+            .get(ACCOUNT_CODES, code_hash.as_bytes())
+            .unwrap()
+            .expect("legacy code row must still exist");
+        assert_eq!(
+            stored_after, legacy_for_hash,
+            "warm_up_runtime must not mutate legacy ACCOUNT_CODES rows"
+        );
+        // Also verify the bytecode actually warmed into the in-memory code cache.
+        assert!(
+            reopened
+                .account_code_cache
+                .shard(&code_hash)
+                .unwrap()
+                .get(&code_hash)
+                .unwrap()
+                .is_some(),
+            "warm_up_runtime should populate account_code_cache via read-only batch read"
+        );
     }
 
     /// A max-size contract that is almost entirely JUMPDESTs, the shape that makes the

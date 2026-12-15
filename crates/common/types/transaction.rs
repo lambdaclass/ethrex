@@ -311,6 +311,16 @@ fn signer_cache_shard_index(tx_hash: &H256) -> usize {
 fn signer_cache_shard(tx_hash: &H256) -> &'static Mutex<SignerCacheShard> {
     &GLOBAL_SIGNER_CACHE[signer_cache_shard_index(tx_hash)]
 }
+
+/// Eagerly initializes the process-wide signer cache shards and shard hasher at node startup so
+/// the first `engine_newPayload` incurs no lazy `LazyLock` initialization overhead.
+pub fn warm_up_signer_cache() {
+    #[cfg(not(target_os = "zkvm"))]
+    {
+        core::hint::black_box(&*SIGNER_CACHE_SHARD_HASHER);
+        core::hint::black_box(&*GLOBAL_SIGNER_CACHE);
+    }
+}
 use rkyv::{Archive, Deserialize as RDeserialize, Serialize as RSerialize};
 use serde::{Serialize, ser::SerializeStruct};
 pub use serde_impl::{

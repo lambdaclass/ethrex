@@ -479,7 +479,26 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
     // ── KZG ────────────────────────────────────────────────────────────
 
     /// KZG point evaluation. Used by POINT_EVALUATION precompile (0x0a, Cancun).
-    #[cfg(feature = "c-kzg")]
+    ///
+    /// Prefer direct `blst` verification whenever `blst` is enabled: it uses the exact same
+    /// BLS12-381 pairing library as `c-kzg` and achieves full acceptance parity across all
+    /// EIP-4844 test vectors (returning typed `InvalidInput`/`InvalidPoint` errors rather than
+    /// `Other`, which precompile `0x0a` maps uniformly to `ParsingInputError`), while needing only
+    /// the single `[τ]₂` G2 setup point (`< 0.1 ms`) instead of blocking the first
+    /// `engine_newPayload` for ~2 seconds on `c_kzg::ethereum_kzg_settings(8)`'s 4096-point MSM
+    /// precompute table (which is only needed for full blob/cell verification).
+    #[cfg(feature = "blst")]
+    fn verify_kzg_proof(
+        &self,
+        z: &[u8; 32],
+        y: &[u8; 32],
+        commitment: &[u8; 48],
+        proof: &[u8; 48],
+    ) -> Result<(), CryptoError> {
+        crate::bls_blst::verify_kzg_proof(z, y, commitment, proof)
+    }
+
+    #[cfg(all(not(feature = "blst"), feature = "c-kzg"))]
     fn verify_kzg_proof(
         &self,
         z: &[u8; 32],
@@ -505,18 +524,7 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
             })
     }
 
-    #[cfg(all(not(feature = "c-kzg"), feature = "blst"))]
-    fn verify_kzg_proof(
-        &self,
-        z: &[u8; 32],
-        y: &[u8; 32],
-        commitment: &[u8; 48],
-        proof: &[u8; 48],
-    ) -> Result<(), CryptoError> {
-        crate::bls_blst::verify_kzg_proof(z, y, commitment, proof)
-    }
-
-    #[cfg(all(not(feature = "c-kzg"), not(feature = "blst")))]
+    #[cfg(all(not(feature = "blst"), not(feature = "c-kzg")))]
     fn verify_kzg_proof(
         &self,
         z: &[u8; 32],

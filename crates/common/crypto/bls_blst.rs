@@ -13,25 +13,21 @@
 //! on-curve check, subgroup checks where required, and point-at-infinity
 //! handling.
 
-#[cfg(any(test, not(feature = "c-kzg")))]
 use blst::{
-    BLST_ERROR, blst_fp2_cneg, blst_p1_add_or_double_affine, blst_p1_cneg, blst_p1_generator,
-    blst_p1_uncompress, blst_p2_add_or_double_affine, blst_p2_affine_generator, blst_p2_cneg,
-    blst_p2_generator, blst_p2_uncompress, blst_scalar_fr_check, blst_scalar_from_bendian,
-};
-use blst::{
-    blst_bendian_from_fp, blst_final_exp, blst_fp, blst_fp_add, blst_fp_eucl_inverse,
+    BLST_ERROR, blst_bendian_from_fp, blst_final_exp, blst_fp, blst_fp_add, blst_fp_eucl_inverse,
     blst_fp_from_bendian, blst_fp_mul, blst_fp_mul_by_3, blst_fp_sqr, blst_fp_sub, blst_fp2,
-    blst_fp2_add, blst_fp2_eucl_inverse, blst_fp2_mul, blst_fp2_mul_by_3, blst_fp2_sqr,
-    blst_fp2_sub, blst_fp12, blst_fp12_is_one, blst_map_to_g1, blst_map_to_g2, blst_miller_loop_n,
-    blst_p1, blst_p1_affine, blst_p1_affine_in_g1, blst_p1_affine_is_inf, blst_p1_affine_on_curve,
-    blst_p1_from_affine, blst_p1_mult, blst_p1_to_affine, blst_p1s_mult_pippenger,
-    blst_p1s_mult_pippenger_scratch_sizeof, blst_p2, blst_p2_affine, blst_p2_affine_in_g2,
-    blst_p2_affine_is_inf, blst_p2_affine_on_curve, blst_p2_from_affine, blst_p2_mult,
-    blst_p2_to_affine, blst_p2s_mult_pippenger, blst_p2s_mult_pippenger_scratch_sizeof,
-    blst_scalar, blst_scalar_from_be_bytes,
+    blst_fp2_add, blst_fp2_cneg, blst_fp2_eucl_inverse, blst_fp2_mul, blst_fp2_mul_by_3,
+    blst_fp2_sqr, blst_fp2_sub, blst_fp12, blst_fp12_is_one, blst_map_to_g1, blst_map_to_g2,
+    blst_miller_loop_n, blst_p1, blst_p1_add_or_double_affine, blst_p1_affine,
+    blst_p1_affine_in_g1, blst_p1_affine_is_inf, blst_p1_affine_on_curve, blst_p1_cneg,
+    blst_p1_from_affine, blst_p1_generator, blst_p1_mult, blst_p1_to_affine, blst_p1_uncompress,
+    blst_p1s_mult_pippenger, blst_p1s_mult_pippenger_scratch_sizeof, blst_p2,
+    blst_p2_add_or_double_affine, blst_p2_affine, blst_p2_affine_generator, blst_p2_affine_in_g2,
+    blst_p2_affine_is_inf, blst_p2_affine_on_curve, blst_p2_cneg, blst_p2_from_affine,
+    blst_p2_generator, blst_p2_mult, blst_p2_to_affine, blst_p2_uncompress,
+    blst_p2s_mult_pippenger, blst_p2s_mult_pippenger_scratch_sizeof, blst_scalar,
+    blst_scalar_fr_check, blst_scalar_from_be_bytes, blst_scalar_from_bendian,
 };
-#[cfg(any(test, not(feature = "c-kzg")))]
 use std::sync::OnceLock;
 
 use crate::provider::CryptoError;
@@ -663,25 +659,21 @@ pub fn fp2_to_g2(fp2: ([u8; 48], [u8; 48])) -> Result<[u8; 192], CryptoError> {
 // ── EIP-4844 KZG point evaluation (blst) ───────────────────────────────────
 
 /// BLS12-381 scalar field modulus `r` (big-endian), per EIP-4844 `BLS_MODULUS`.
-#[cfg(any(test, not(feature = "c-kzg")))]
 const BLS_SCALAR_MODULUS_BE: [u8; 32] =
     hex_literal::hex!("73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001");
 
 /// Canonical Ethereum Mainnet EIP-4844 trusted setup `[τ]₂` (`g2_monomial[1]`), compressed.
-#[cfg(any(test, not(feature = "c-kzg")))]
 const KZG_G2_TAU_COMPRESSED: [u8; 96] = hex_literal::hex!(
     "b5bfd7dd8cdeb128843bc287230af38926187075cbfbefa81009a2ce615ac53d"
     "2914e5870cb452d2afaaab24f3499f72185cbfee53492714734429b7b38608e2"
     "3926c911cceceac9a36851477ba4c60b087041de621000edc98edada20c1def2"
 );
 
-#[cfg(any(test, not(feature = "c-kzg")))]
 struct KzgG2Setup {
     tau_affine: blst_p2_affine,
     neg_g2_gen: blst_p2_affine,
 }
 
-#[cfg(any(test, not(feature = "c-kzg")))]
 fn kzg_g2_setup() -> &'static KzgG2Setup {
     static SETUP: OnceLock<KzgG2Setup> = OnceLock::new();
     SETUP.get_or_init(|| {
@@ -704,13 +696,18 @@ fn kzg_g2_setup() -> &'static KzgG2Setup {
     })
 }
 
+/// Eagerly initializes the single-point EIP-4844 KZG `[τ]₂` G2 setup (`< 0.1 ms`), avoiding any
+/// lazy first-call cost during `POINT_EVALUATION` precompile execution.
+pub fn warm_up_kzg_g2_setup() {
+    std::hint::black_box(kzg_g2_setup());
+}
+
 /// Verifies an EIP-4844 KZG point evaluation proof directly via `blst`:
 /// `e(C - [y]G1, -G2) * e(proof, [τ]₂ - [z]G2) == 1`.
 ///
 /// Enforces canonical scalar bounds (`z < r`, `y < r`), Zcash compressed G1 decoding, and
 /// prime-order G1 subgroup checks on both `commitment` and `proof`, matching `c-kzg` and
 /// the EIP-4844 specification bit-for-bit.
-#[cfg(any(test, not(feature = "c-kzg")))]
 pub fn verify_kzg_proof(
     z: &[u8; 32],
     y: &[u8; 32],
