@@ -21,6 +21,19 @@ pub use backends::{
 pub use db::{DynVmDatabase, VmAccountStateWithRootHint, VmDatabase, VmStorageRootHint};
 pub use errors::{EvmError, SimulationTxError};
 pub use ethrex_levm::StatelessValidator;
+pub use ethrex_levm::basic_block;
+
+/// Returns `true` when LEVM selects `run_dispatch_tco` (with the 7 in-place TCO fusions)
+/// on `Fork::Shanghai+`, and `false` when it selects `run_dispatch_fast` (compiled BB-IR).
+#[inline]
+pub const fn levm_uses_tco_on_shanghai() -> bool {
+    cfg!(all(
+        feature = "nightly-tco",
+        not(feature = "perf_opcode_timings"),
+        not(target_os = "zkvm"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
+}
 /// Sentinel emitter address for `eth_simulateV1` traceTransfers logs,
 /// re-exported so callers can filter them out of receipts/blooms.
 pub use ethrex_levm::constants::TRACE_TRANSFER_ADDRESS;

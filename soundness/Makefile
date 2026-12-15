@@ -73,8 +73,9 @@ parallel-equiv:
 	@set -euo pipefail; $(TOOLCHAIN_ENV); \
 	log=$$(mktemp "$${TMPDIR:-/tmp}/ethrex-parallel-equiv.XXXXXX"); \
 	trap 'rm -f "$$log"' EXIT; \
-	cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-parallel-equiv --test parallel_equiv | tee "$$log"; \
-	grep -Fq "test result: ok. 7 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: parallel-equiv did not run all 7 expected tests!" >&2; exit 1; }; \
+	cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-parallel-equiv | tee "$$log"; \
+	grep -Fq "test result: ok. 7 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: parallel_equiv did not run all 7 expected tests!" >&2; exit 1; }; \
+	grep -Fq "test result: ok. 8 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: block_stm_adversarial_equiv did not run all 8 expected tests!" >&2; exit 1; }; \
 	for t in \
 		independent_mpt_reconstruction_catches_unwatched_leaf_corruption \
 		prague_optimized_pipeline_matches_naive_serial_across_block_n_and_n_plus_1 \
@@ -82,9 +83,19 @@ parallel-equiv:
 		both_paths_reject_corrupted_state_root \
 		live_one_block_reorg_matches_clean_serial_chain_with_zero_stale_state \
 		live_multi_block_reorg_a1_a3_to_b1_b4_matches_clean_serial_chain \
-		live_rocksdb_one_block_reorg_survives_shutdown_reopen_and_n_plus_2; do \
-		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required parallel_equiv test did not pass: $$t" >&2; exit 1; }; \
-	done
+		live_rocksdb_one_block_reorg_survives_shutdown_reopen_and_n_plus_2 \
+		block_stm_same_sender_nonce_chains_and_interleaved_transfers_equiv \
+		block_stm_coinbase_balance_readers_and_direct_calls_equiv \
+		block_stm_selfdestruct_recreate_and_reverted_readsets_equiv \
+		block_stm_eip7702_delegation_conflicts_equiv \
+		block_stm_hostile_100pct_conflict_circuit_breaker_and_equiv \
+		block_stm_randomized_multi_tx_blocks_equiv \
+		block_stm_bal_whole_block_planner_amsterdam_equiv \
+		block_stm_speculative_reuse_with_compiled_bb_ir_and_tco_fusions_equiv; do \
+		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required parallel-equiv test did not pass: $$t" >&2; exit 1; }; \
+	done; \
+	cargo test --locked --manifest-path "$(ROOT_DIR)/Cargo.toml" -p ethrex-vm --no-default-features --features secp256k1,rayon --lib block_stm_compiled_bb_ir_speculative_reuse | tee "$$log"; \
+	grep -Fq "test backends::levm::cross_sender_speculative_forwarding_tests::block_stm_compiled_bb_ir_speculative_reuse ... ok" "$$log" || { echo "ERROR: non-TCO Compiled BB-IR + Block-STM cross-feature test did not pass!" >&2; exit 1; }
 
 # NOTE: Every new soundness integration test (including VOPR and future Block-STM
 # adversarial suites) MUST be explicitly listed by exact test identity in its gate

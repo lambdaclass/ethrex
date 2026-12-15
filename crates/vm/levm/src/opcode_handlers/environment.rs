@@ -23,11 +23,10 @@ use crate::{
     gas_cost::{self},
     memory::calculate_memory_size,
     opcode_handlers::OpcodeHandler,
-    utils::{size_offset_to_usize, u256_to_usize, word_to_address},
+    utils::{address_to_word, size_offset_to_usize, u256_to_usize, word_to_address},
     vm::VM,
 };
 use ethrex_common::{U256, utils::u256_from_big_endian_const};
-use std::mem;
 
 /// Implementation for the `ADDRESS` opcode.
 pub struct OpAddressHandler;
@@ -37,13 +36,9 @@ impl OpcodeHandler for OpAddressHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::ADDRESS)?;
 
-        #[expect(unsafe_code, reason = "safe")]
-        vm.current_call_frame.stack.push(U256(unsafe {
-            let mut bytes: [u8; 32] = [0; 32];
-            bytes[12..].copy_from_slice(&vm.current_call_frame.to.0);
-            bytes.reverse();
-            mem::transmute_copy::<[u8; 32], [u64; 4]>(&bytes)
-        }))?;
+        vm.current_call_frame
+            .stack
+            .push(address_to_word(vm.current_call_frame.to))?;
 
         Ok(OpcodeResult::Continue)
     }
@@ -89,13 +84,9 @@ impl OpcodeHandler for OpOriginHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::ORIGIN)?;
 
-        #[expect(unsafe_code, reason = "safe")]
-        vm.current_call_frame.stack.push(U256(unsafe {
-            let mut bytes: [u8; 32] = [0; 32];
-            bytes[12..].copy_from_slice(&vm.env.origin.0);
-            bytes.reverse();
-            mem::transmute_copy::<[u8; 32], [u64; 4]>(&bytes)
-        }))?;
+        vm.current_call_frame
+            .stack
+            .push(address_to_word(vm.env.origin))?;
 
         Ok(OpcodeResult::Continue)
     }
@@ -123,13 +114,9 @@ impl OpcodeHandler for OpCallerHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::CALLER)?;
 
-        #[expect(unsafe_code, reason = "safe")]
-        vm.current_call_frame.stack.push(U256(unsafe {
-            let mut bytes: [u8; 32] = [0; 32];
-            bytes[12..].copy_from_slice(&vm.current_call_frame.msg_sender.0);
-            bytes.reverse();
-            mem::transmute_copy::<[u8; 32], [u64; 4]>(&bytes)
-        }))?;
+        vm.current_call_frame
+            .stack
+            .push(address_to_word(vm.current_call_frame.msg_sender))?;
 
         Ok(OpcodeResult::Continue)
     }

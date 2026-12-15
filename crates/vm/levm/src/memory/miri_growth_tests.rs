@@ -421,20 +421,19 @@ fn run(entry: &[u8], dispatch: Dispatch) -> (bool, Vec<u8>) {
         None,
     )
     .unwrap();
+    #[cfg(feature = "debug")]
+    {
+        vm.debug_mode.enabled = false;
+    }
     match dispatch {
         Dispatch::Default => {
             take_tco_probe();
             let report = vm.execute().unwrap();
             // With TCO compiled in, Prague takes `run_dispatch_tco`: it must have been called
-            // once and have entered at least one handler chain. It never builds the
-            // basic-block table that `run_dispatch_fast` uses.
+            // once and have entered at least one handler chain.
             if let Some((runs, chains)) = take_tco_probe() {
                 assert_eq!(runs, 1, "VM::execute did not run the TCO loop");
                 assert!(chains >= 1, "the TCO loop entered no handler chain");
-                assert!(
-                    vm.current_call_frame.basic_blocks.is_none(),
-                    "VM::execute did not take the TCO loop"
-                );
             }
             (
                 matches!(report.result, TxResult::Success),
