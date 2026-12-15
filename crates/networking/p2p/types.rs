@@ -3,7 +3,8 @@ use ethrex_common::types::ForkId;
 use ethrex_common::{H256, H264, H512};
 use ethrex_crypto::keccak::keccak_hash;
 use ethrex_rlp::{
-    decode::{RLPDecode, get_item_with_prefix},
+    constants::RLP_EMPTY_LIST,
+    decode::{RLPDecode, decode_rlp_item, get_item_with_prefix},
     encode::RLPEncode,
     error::RLPDecodeError,
     structs::{self, Decoder, Encoder},
@@ -718,6 +719,15 @@ impl RLPDecode for NodeRecord {
         let (signature, decoder) = decoder.decode_field("signature")?;
         let (seq, decoder) = decoder.decode_field("seq")?;
         let (pairs, decoder) = decode_node_record_optional_fields(vec![], decoder)?;
+        for (_, value) in &pairs {
+            // Nothing else decodes the items of a list kept as an opaque entry.
+            if value
+                .first()
+                .is_some_and(|prefix| *prefix >= RLP_EMPTY_LIST)
+            {
+                validate_rlp_items(value)?;
+            }
+        }
 
         // all fields in pairs are optional except for id
         let id_pair = pairs.iter().find(|(k, _v)| k.eq("id".as_bytes()));
@@ -764,6 +774,20 @@ fn decode_node_record_optional_fields(
     } else {
         Ok((pairs, decoder))
     }
+}
+
+/// Checks that `items` is a sequence of canonical RLP items, the contents of lists included.
+///
+/// The recursion is bounded by the length of `items`, since every list takes at least a byte.
+fn validate_rlp_items(mut items: &[u8]) -> Result<(), RLPDecodeError> {
+    while !items.is_empty() {
+        let (is_list, payload, rest) = decode_rlp_item(items)?;
+        if is_list {
+            validate_rlp_items(payload)?;
+        }
+        items = rest;
+    }
+    Ok(())
 }
 
 impl RLPEncode for NodeRecord {
@@ -1075,5 +1099,71 @@ mod tests {
         let result = record.set_fork_id(ForkId::default(), &signer);
         assert!(matches!(result, Err(NodeError::InvalidFormat(_))));
         assert_eq!(record, full);
+    }
+
+    fn record_with_raw_entry(key: &'static [u8], value: &[u8]) -> NodeRecord {
+        let mut pairs = endpoint_pairs();
+        pairs
+            .extra_fields
+            .push((Bytes::from_static(key), Bytes::copy_from_slice(value)));
+        sign_unchecked(Some("v4"), pairs)
+    }
+
+    #[test]
+    fn opaque_list_entries_are_kept_verbatim() {
+        // Lists nested until they take more than 100 bytes.
+        let mut deep = vec![RLP_EMPTY_LIST];
+        while deep.len() <= 100 {
+            let payload_len = u8::try_from(deep.len()).unwrap();
+            let mut outer = match payload_len {
+                0..=55 => vec![RLP_EMPTY_LIST + payload_len],
+                _ => vec![0xf8, payload_len],
+            };
+            outer.extend_from_slice(&deep);
+            deep = outer;
+        }
+        for value in [
+            [0xc0].as_slice(),
+            &[0xc2, 0x01, 0x02],
+            &[0xc4, 0xc3, 0xc2, 0x01, 0x02],
+            &[0xc6, 0x82, 0xab, 0xcd, 0x80, 0x81, 0x80],
+            &deep,
+        ] {
+            let record = record_with_raw_entry(b"list", value);
+            let encoded = record.encode_to_vec();
+            let decoded = NodeRecord::decode(&encoded).unwrap();
+            assert_eq!(decoded.pairs().extra_fields, record.pairs().extra_fields);
+            assert_eq!(decoded.encode_to_vec(), encoded);
+            assert!(decoded.verify_signature());
+        }
+    }
+
+    #[test]
+    fn a_malformed_item_inside_an_opaque_list_fails_the_record() {
+        for value in [
+            // A single byte below 0x80 wrapped in a string, at depths one and two.
+            [0xc2, 0x81, 0x01].as_slice(),
+            &[0xc3, 0xc2, 0x81, 0x01],
+            // After a valid item, and after a valid nested list.
+            &[0xc3, 0x01, 0x81, 0x01],
+            &[0xc4, 0xc1, 0x01, 0x81, 0x01],
+            // A one-byte string and a one-byte list in the long form.
+            &[0xc3, 0xb8, 0x01, 0xaa],
+            &[0xc3, 0xf8, 0x01, 0x01],
+            // A length with a leading zero.
+            &[0xc2, 0xb8, 0x00],
+            // Items that end past the list holding them.
+            &[0xc1, 0x82],
+            &[0xc2, 0xc2, 0x01],
+            // The list itself in the long form.
+            &[0xf8, 0x01, 0x01],
+        ] {
+            let record = record_with_raw_entry(b"list", value);
+            assert!(record.verify_signature());
+            assert!(
+                NodeRecord::decode(&record.encode_to_vec()).is_err(),
+                "{value:02x?}"
+            );
+        }
     }
 }
