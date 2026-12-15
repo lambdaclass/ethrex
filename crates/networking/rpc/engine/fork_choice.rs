@@ -482,17 +482,22 @@ fn parse_payload_attributes<T: serde::de::DeserializeOwned>(
     let Some(param) = param else {
         return Ok(Ok(None));
     };
-    match serde_json::from_str::<Value>(param.get())? {
-        Value::Null => Ok(Ok(None)),
-        // Decoded from the raw text, as the other parameters are.
-        Value::Object(_) => Ok(serde_json::from_str::<T>(param.get())
-            .map(Some)
-            .map_err(|error| format!("invalid payload attributes: {error}"))),
-        // An array too: a struct decodes from one by position.
-        _ => Err(RpcErr::BadParams(
-            "payloadAttributes must be an object or null".to_owned(),
-        )),
+    // The text is known to be valid JSON, so its first byte tells its type. Building a
+    // `Value` to find out would fail on an object nested past `serde_json`'s recursion limit,
+    // and reject it before the forkchoice state is applied.
+    let json = param.get().trim_ascii();
+    if json == "null" {
+        return Ok(Ok(None));
     }
+    // Not an array either: a struct decodes from one by position.
+    if !json.starts_with('{') {
+        return Err(RpcErr::BadParams(
+            "payloadAttributes must be an object or null".to_owned(),
+        ));
+    }
+    Ok(serde_json::from_str::<T>(json)
+        .map(Some)
+        .map_err(|error| format!("invalid payload attributes: {error}")))
 }
 
 /// Splits [`parse_payload_attributes`]'s result into the attributes and the reason they

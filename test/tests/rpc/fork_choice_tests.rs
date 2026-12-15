@@ -841,6 +841,116 @@ async fn fcu_with_payload_attributes_of_a_wrong_type_on_an_unknown_head_is_inval
     }
 }
 
+/// `payloadAttributes` objects nested past the depth `serde_json` reads into a `Value`, none
+/// of which decodes as the attributes of any version: one nested in a field the attributes
+/// have, and one in a field they do not have, which is skipped and leaves the required ones
+/// missing.
+fn deeply_nested_payload_attributes() -> [String; 2] {
+    const DEPTH: usize = 200;
+    let objects = format!("{}{{}}{}", r#"{"nested":"#.repeat(DEPTH), "}".repeat(DEPTH));
+    let arrays = format!("{}{}", "[".repeat(DEPTH), "]".repeat(DEPTH));
+    let attributes = [format!(r#"{{"withdrawals":{arrays}}}"#), objects];
+    for attributes in &attributes {
+        let error = serde_json::from_str::<serde_json::Value>(attributes)
+            .expect_err("the object must be nested past the limit of a `Value`");
+        assert!(
+            error.to_string().contains("recursion limit exceeded"),
+            "{error}"
+        );
+        assert!(serde_json::from_str::<PayloadAttributesV3>(attributes).is_err());
+        assert!(serde_json::from_str::<PayloadAttributesV4>(attributes).is_err());
+    }
+    attributes
+}
+
+/// [`fcu_request_with_attributes`] with the attributes as JSON text, for the ones a `Value`
+/// cannot hold.
+fn fcu_request_with_raw_attributes(
+    method: &str,
+    head: H256,
+    payload_attributes: &str,
+) -> RpcRequest {
+    let zero = H256::zero();
+    let body = format!(
+        r#"{{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "{method}",
+            "params": [
+                {{
+                    "headBlockHash": "{head:#x}",
+                    "safeBlockHash": "{zero:#x}",
+                    "finalizedBlockHash": "{zero:#x}"
+                }},
+                {payload_attributes}
+            ]
+        }}"#
+    );
+    serde_json::from_str(&body).expect("valid FCU request")
+}
+
+// An object is the parameter's type however deep it is nested, so one that does not decode
+// is `-38003: Invalid payload attributes` once the forkchoice state is applied, not
+// `-32602: Invalid params` before it (execution-apis paris.md, engine_forkchoiceUpdatedV1,
+// point 8).
+#[tokio::test]
+async fn fcu_with_deeply_nested_payload_attributes_applies_the_head_then_answers_invalid_payload_attributes()
+ {
+    for version in 1..=4 {
+        for attributes in deeply_nested_payload_attributes() {
+            let (store, block_1) = store_with_unapplied_block_1().await;
+            let context = default_context_with_storage(store.clone()).await;
+            let request = fcu_request_with_raw_attributes(
+                &format!("engine_forkchoiceUpdatedV{version}"),
+                block_1.hash(),
+                &attributes,
+            );
+
+            let err = call_forkchoice_updated(version, &request, context.clone())
+                .await
+                .expect_err("payload attributes that do not decode must be rejected");
+
+            assert!(
+                matches!(err, RpcErr::InvalidPayloadAttributes(_)),
+                "V{version}: {err:?}"
+            );
+            assert_eq!(RpcErrorMetadata::from(err).code, -38003, "V{version}");
+            assert_eq!(
+                store.get_latest_block_header().hash(),
+                block_1.hash(),
+                "V{version}: the forkchoice state must be applied before the attributes are checked"
+            );
+        }
+    }
+}
+
+// Nor does the depth of the attributes turn the answer for an unknown head from SYNCING into
+// an error, since they are not checked at all unless the head is VALID.
+#[tokio::test]
+async fn fcu_with_deeply_nested_payload_attributes_on_an_unknown_head_answers_syncing() {
+    let context = default_context_with_storage(amsterdam_test_store().await).await;
+
+    for version in 1..=4 {
+        for attributes in deeply_nested_payload_attributes() {
+            let request = fcu_request_with_raw_attributes(
+                &format!("engine_forkchoiceUpdatedV{version}"),
+                H256::random(),
+                &attributes,
+            );
+
+            let response = call_forkchoice_updated(version, &request, context.clone())
+                .await
+                .expect("an unknown head answers SYNCING");
+
+            assert_eq!(
+                response["payloadStatus"]["status"], "SYNCING",
+                "V{version}: {response}"
+            );
+            assert!(response["payloadId"].is_null(), "V{version}: {response}");
+        }
+    }
+}
+
 // ── eth/72 (EIP-8070) custodyColumns: parse_v4 / parse_custody_columns /
 // apply_custody_update ───────────────────────────────────────────────────────
 //
