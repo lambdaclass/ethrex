@@ -731,6 +731,18 @@ fn compile_time_exhaustive_enum_and_struct_surface_lock() {
         "StateNotReachable"
     );
     assert_eq!(
+        invalid_fork_choice_lock(&InvalidForkChoice::MissingBodies(Vec::new())),
+        "MissingBodies"
+    );
+    assert_eq!(
+        invalid_fork_choice_lock(&InvalidForkChoice::ReorgDeferred),
+        "ReorgDeferred"
+    );
+    assert_eq!(
+        invalid_fork_choice_lock(&InvalidForkChoice::UnexecutedHead),
+        "UnexecutedHead"
+    );
+    assert_eq!(
         evm_error_lock(&EvmError::InvalidDepositRequest),
         "InvalidDepositRequest"
     );

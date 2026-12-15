@@ -2,7 +2,11 @@
 
 ## Soundness
 
-See [`soundness/CHANGELOG.md`](./soundness/CHANGELOG.md) for the full detailed soundness changelog, invariant history, and verification notes.
+See [`soundness/CHANGELOG.md`](./soundness/CHANGELOG.md) for the full detailed soundness changelog, permanent bug-and-audit ledger, invariant history, and verification notes.
+
+### 2026-12-15
+
+- **Permanent Soundness Bug & Audit Ledger (`VOPR-Finding-1` fix, `#7939`, `#7940`, `#7934`, `#7931`, `#7933`):** Fixed `VOPR-Finding-1` in `crates/storage/integrity.rs` so a corrupted canonical header at the tip or during the durable-head walk reports `ProblemKind::CorruptHeader` instead of silently rewinding `durable_head` by 1 (with regression tests and tightened VOPR tip bit-flip probe); logged all bugs found, fixed, and Codex-audited across our soundness work in [`soundness/CHANGELOG.md`](./soundness/CHANGELOG.md) (merged `#7931` 32-bit/zkVM `RETURNDATACOPY` `checked_add` overflow, merged `#7939` 3 simulated L2 PCT actor concurrency races, merged `#7934` P0 `debug_executionWitnessByBlockHash` validated-block requirement, merged `#7940` Mega-Batch #4 `environment.rs` portable address fix + `-41` net `unsafe` reduction `1,281 → 1,240` + Two-Tier `ConflictCircuitBreaker` + 8 Block-STM adversarial tests in `soundness/Makefile`, and open `#7933` P0 RocksDB/FCU/Reorg `U1`/`U2`/`U4` + indeterminate-commit + ARM 2 MiB `Box::pin` stack fix).
 
 ### 2026-12-14
 
