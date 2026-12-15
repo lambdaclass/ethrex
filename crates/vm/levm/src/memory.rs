@@ -76,6 +76,17 @@ impl From<Bytes> for CallData {
 }
 
 impl CallData {
+    /// Borrows `bytes` into an owned [`CallData`] without invoking `Bytes::clone()` (and its
+    /// vtable / atomic refcount bump) when `bytes` is empty.
+    #[inline(always)]
+    pub fn from_bytes_ref(bytes: &Bytes) -> Self {
+        if bytes.is_empty() {
+            Self::Owned(Bytes::new())
+        } else {
+            Self::Owned(bytes.clone())
+        }
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         match self {
@@ -253,6 +264,16 @@ impl ReturnData {
             ReturnDataInner::Empty => {}
             ReturnDataInner::Inline { .. } => self.0 = ReturnDataInner::Empty,
             ReturnDataInner::Heap(b) => b.clear(),
+        }
+    }
+
+    /// Returns a reference to the backing [`Bytes`] when stored on the heap, avoiding any clone
+    /// or refcount bump when only a borrowed `&Bytes` is needed.
+    #[inline]
+    pub(crate) fn as_bytes_ref(&self) -> Option<&Bytes> {
+        match &self.0 {
+            ReturnDataInner::Heap(b) => Some(b),
+            ReturnDataInner::Empty | ReturnDataInner::Inline { .. } => None,
         }
     }
 
@@ -568,11 +589,12 @@ impl Memory {
         };
         let buf_len = buf.len();
         drop(buf);
-        let mut mem = self.clone();
-        mem.current_base = buf_len.max(self.current_base.saturating_add(self.len));
-        mem.len = 0;
-        mem.cached_base = core::ptr::null_mut();
-        mem
+        Memory {
+            buffer: Rc::clone(&self.buffer),
+            len: 0,
+            current_base: buf_len.max(self.current_base.saturating_add(self.len)),
+            cached_base: core::ptr::null_mut(),
+        }
     }
 
     /// Cleans the memory from base onwards, this must be used in callframes when handling returns.
@@ -598,6 +620,53 @@ impl Memory {
         {
             buf.truncate(self.current_base);
         }
+    }
+
+    /// Truncates any child tail past `child.current_base`, optionally copies `ret_slice` into
+    /// this parent frame at `ret_offset`, and refreshes [`Self::cached_base`] in a single
+    /// `RefCell::try_borrow_mut` whenever parent and child share the backing buffer.
+    #[inline]
+    pub(crate) fn restore_after_child_return(
+        &mut self,
+        child: &Memory,
+        ret_offset: usize,
+        ret_slice: &[u8],
+    ) -> Result<(), VMError> {
+        if ret_slice.is_empty() {
+            child.truncate_to_base();
+            return Ok(());
+        }
+        if Rc::ptr_eq(&self.buffer, &child.buffer) {
+            let mut buffer = self.buffer.try_borrow_mut().map_err(|_| {
+                VMError::from(InternalError::Custom(
+                    "memory buffer is currently borrowed".to_owned(),
+                ))
+            })?;
+            // Always truncate the child tail first so error exits (e.g., return-offset overflow)
+            // never leave stale child bytes in the shared backing buffer.
+            if buffer.len() > child.current_base {
+                buffer.truncate(child.current_base);
+            }
+            if let Some(new_size) = ret_offset.checked_add(ret_slice.len())
+                && new_size <= self.len
+                && let Some(required) = self.current_base.checked_add(self.len)
+                && let Some(real_end) = self.current_base.checked_add(new_size)
+                && buffer.len() >= required
+                && let Some(dst) =
+                    buffer.get_mut(self.current_base.wrapping_add(ret_offset)..real_end)
+            {
+                dst.copy_from_slice(ret_slice);
+                let (_, ptr, _) =
+                    Self::cached_base_from_buf(&mut buffer, self.current_base, self.len, required);
+                drop(buffer);
+                self.cached_base = ptr;
+                return Ok(());
+            }
+            drop(buffer);
+            return self.store_data(ret_offset, ret_slice);
+        }
+        child.truncate_to_base();
+        self.store_data(ret_offset, ret_slice)
     }
 
     /// Unchecked shared access to the backing buffer, skipping `RefCell`'s runtime
@@ -865,6 +934,24 @@ impl Memory {
         }
 
         let new_size = offset.checked_add(size).ok_or(OutOfBounds)?;
+        if new_size <= self.len
+            && let Some(required) = self.current_base.checked_add(self.len)
+            && let Some(true_offset) = offset.checked_add(self.current_base)
+            && let Some(end) = true_offset.checked_add(size)
+        {
+            let buf = self.buffer.try_borrow().map_err(|_| {
+                VMError::from(InternalError::Custom(
+                    "EVM memory backing buffer is actively borrowed".to_owned(),
+                ))
+            })?;
+            if buf.len() >= required
+                && let Some(range) = buf.get(true_offset..end)
+            {
+                return Ok(f(range));
+            }
+            drop(buf);
+        }
+
         self.resize(new_size)?;
 
         let true_offset = offset.checked_add(self.current_base).ok_or(OutOfBounds)?;
@@ -1515,6 +1602,8 @@ pub(crate) fn calculate_memory_size_u64(offset: u64, size: u64) -> Result<u64, V
 
 #[cfg(test)]
 mod miri_growth_tests;
+#[cfg(test)]
+mod miri_hotpath_torture_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -2134,5 +2223,92 @@ mod tests {
             .borrow_mut()
             .resize(child.current_base.saturating_add(64), 0);
         assert!(!child.try_copy_caller_calldata_in_bounds(30, range, 0, 8));
+    }
+
+    #[test]
+    fn restore_after_child_return_fuses_truncate_and_copy() {
+        let mut parent = Memory::new();
+        parent.resize(64).unwrap();
+        parent.store_data(0, &[0x11; 32]).unwrap();
+
+        let mut child = parent.next_memory();
+        child.resize(128).unwrap();
+        child.store_data(0, &[0xCC; 64]).unwrap();
+        assert!(parent.buffer.borrow().len() >= 192);
+
+        // Shared buffer, non-empty return slice: truncates child tail and copies into parent.
+        parent
+            .restore_after_child_return(&child, 32, &[0x22; 16])
+            .unwrap();
+        assert_eq!(parent.buffer.borrow().len(), 64);
+        assert_eq!(parent.load_range(0, 32).unwrap().as_ref(), &[0x11; 32]);
+        assert_eq!(parent.load_range(32, 16).unwrap().as_ref(), &[0x22; 16]);
+        assert_eq!(parent.load_range(48, 16).unwrap().as_ref(), &[0x00; 16]);
+
+        // Shared buffer, empty return slice: still truncates child tail.
+        let mut child2 = parent.next_memory();
+        child2.resize(64).unwrap();
+        assert_eq!(parent.buffer.borrow().len(), 128);
+        parent.restore_after_child_return(&child2, 0, &[]).unwrap();
+        assert_eq!(parent.buffer.borrow().len(), 64);
+
+        // Shared buffer, return-offset overflow: still truncates child tail before returning Err.
+        let mut child3 = parent.next_memory();
+        child3.resize(64).unwrap();
+        child3.store_data(0, &[0xEE; 32]).unwrap();
+        assert_eq!(parent.buffer.borrow().len(), 128);
+        assert!(
+            parent
+                .restore_after_child_return(&child3, usize::MAX, &[0x44; 4])
+                .is_err()
+        );
+        assert_eq!(parent.buffer.borrow().len(), 64);
+
+        // Detached child buffer: truncates child's own buffer and writes parent's buffer.
+        let mut detached = Memory::new();
+        detached.resize(64).unwrap();
+        detached.store_data(0, &[0xDD; 32]).unwrap();
+        parent
+            .restore_after_child_return(&detached, 48, &[0x33; 16])
+            .unwrap();
+        assert_eq!(detached.buffer.borrow().len(), 0);
+        assert_eq!(parent.load_range(48, 16).unwrap().as_ref(), &[0x33; 16]);
+
+        // Externally truncated shared backing buffer falls back cleanly to resize + store.
+        let mut child3 = parent.next_memory();
+        child3.resize(32).unwrap();
+        parent.buffer.borrow_mut().truncate(16);
+        parent
+            .restore_after_child_return(&child3, 32, &[0x44; 16])
+            .unwrap();
+        assert_eq!(parent.buffer.borrow().len(), 64);
+        assert_eq!(parent.load_range(32, 16).unwrap().as_ref(), &[0x44; 16]);
+    }
+
+    #[test]
+    fn with_range_fast_path_and_truncated_backing_fallback() {
+        let mut mem = Memory::new();
+        mem.store_data(0, &[0xAA; 32]).unwrap();
+        // Fast path: new_size <= self.len and backing intact.
+        let got = mem.with_range(0, 16, |s| s.to_vec()).unwrap();
+        assert_eq!(got, vec![0xAA; 16]);
+
+        // Externally truncated backing buffer must restore zeros cleanly.
+        mem.buffer.borrow_mut().truncate(8);
+        let got_after_trunc = mem.with_range(0, 16, |s| s.to_vec()).unwrap();
+        assert_eq!(got_after_trunc.get(..8), Some([0xAA; 8].as_slice()));
+        assert_eq!(got_after_trunc.get(8..), Some([0x00; 8].as_slice()));
+        assert_eq!(mem.buffer.borrow().len(), 32);
+    }
+
+    #[test]
+    fn calldata_from_bytes_ref_empty_is_zero_clone() {
+        let empty = Bytes::new();
+        let cd = CallData::from_bytes_ref(&empty);
+        assert!(cd.is_empty());
+
+        let non_empty = Bytes::from_static(&[1, 2, 3, 4]);
+        let cd2 = CallData::from_bytes_ref(&non_empty);
+        assert_eq!(cd2.to_bytes().unwrap().as_ref(), &[1, 2, 3, 4]);
     }
 }

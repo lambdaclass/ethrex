@@ -348,6 +348,29 @@ enum Dispatch {
     Traced,
 }
 
+/// `(calls to run_dispatch_tco, handler chains it entered)` on this thread since the last
+/// call, or `None` when the TCO loop is not compiled in.
+#[cfg(all(
+    feature = "nightly-tco",
+    not(feature = "perf_opcode_timings"),
+    not(target_os = "zkvm"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn take_tco_probe() -> Option<(u64, u64)> {
+    let probe = crate::tco_dispatch::test_probe::take();
+    Some((probe.runs, probe.chains))
+}
+
+#[cfg(not(all(
+    feature = "nightly-tco",
+    not(feature = "perf_opcode_timings"),
+    not(target_os = "zkvm"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn take_tco_probe() -> Option<(u64, u64)> {
+    None
+}
+
 /// Runs a call to `ENTRY` (whose code is `entry`) and returns (success, output).
 fn run(entry: &[u8], dispatch: Dispatch) -> (bool, Vec<u8>) {
     let code = |bc: Vec<u8>| {
@@ -400,18 +423,19 @@ fn run(entry: &[u8], dispatch: Dispatch) -> (bool, Vec<u8>) {
     .unwrap();
     match dispatch {
         Dispatch::Default => {
+            take_tco_probe();
             let report = vm.execute().unwrap();
-            // With TCO compiled in, Prague takes `run_dispatch_tco`, which never builds the
+            // With TCO compiled in, Prague takes `run_dispatch_tco`: it must have been called
+            // once and have entered at least one handler chain. It never builds the
             // basic-block table that `run_dispatch_fast` uses.
-            #[cfg(all(
-                feature = "nightly-tco",
-                not(feature = "perf_opcode_timings"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
-            assert!(
-                vm.current_call_frame.basic_blocks.is_none(),
-                "VM::execute did not take the TCO loop"
-            );
+            if let Some((runs, chains)) = take_tco_probe() {
+                assert_eq!(runs, 1, "VM::execute did not run the TCO loop");
+                assert!(chains >= 1, "the TCO loop entered no handler chain");
+                assert!(
+                    vm.current_call_frame.basic_blocks.is_none(),
+                    "VM::execute did not take the TCO loop"
+                );
+            }
             (
                 matches!(report.result, TxResult::Success),
                 report.output.to_vec(),
@@ -420,7 +444,11 @@ fn run(entry: &[u8], dispatch: Dispatch) -> (bool, Vec<u8>) {
         Dispatch::Traced => {
             vm.opcode_tracer.active = true;
             vm.opcode_tracer.cfg.disable_storage = true;
+            take_tco_probe();
             let report = vm.execute().unwrap();
+            if let Some((runs, _)) = take_tco_probe() {
+                assert_eq!(runs, 0, "the traced loop ran the TCO loop");
+            }
             (
                 matches!(report.result, TxResult::Success),
                 report.output.to_vec(),
@@ -429,7 +457,11 @@ fn run(entry: &[u8], dispatch: Dispatch) -> (bool, Vec<u8>) {
         #[cfg(not(feature = "perf_opcode_timings"))]
         Dispatch::Fast => {
             vm.prepare_execution().unwrap();
+            take_tco_probe();
             let ctx = vm.run_dispatch_fast().unwrap();
+            if let Some((runs, _)) = take_tco_probe() {
+                assert_eq!(runs, 0, "run_dispatch_fast ran the TCO loop");
+            }
             (ctx.is_success(), ctx.output.to_vec())
         }
     }
@@ -742,9 +774,7 @@ fn tco_uninit_stack_pushes_and_tstore_soundness() {
     // Fold every single pushed word into one accumulator via XOR so Miri validates every read
     // of every formerly-uninitialized slot (except `GAS` which varies across dispatchers? No:
     // gas is identical across TCO, Fast, and Traced!).
-    for _ in 1..depth {
-        bc.push(0x18); // XOR
-    }
+    bc.extend(std::iter::repeat_n(0x18, depth - 1)); // XOR
 
     // Exercise PUSH0 + MSTORE, warm prologue, EXP, LOG0..LOG4, warm account queries,
     // and TLOAD/TSTORE (empty, inline hit/miss/update, overflow spill past 8 keys):

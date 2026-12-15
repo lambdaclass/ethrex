@@ -12,7 +12,7 @@ use criterion::{
 };
 use ethrex_blockchain::{
     Blockchain, BlockchainOptions, BlockchainType,
-    payload::{BuildPayloadArgs, PayloadBuildResult, create_payload},
+    payload::{BuildPayloadArgs, create_payload},
 };
 use ethrex_common::{
     Address, H160,

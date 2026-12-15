@@ -82,10 +82,13 @@ use ethrex_common::types::block_access_list::BlockAccessList;
 use ethrex_common::types::block_execution_witness::ExecutionWitness;
 use ethrex_common::types::fee_config::FeeConfig;
 use ethrex_common::types::{
-    AccountInfo, AccountState, AccountUpdate, BalSynthesisItem, Block, BlockHash, BlockHeader,
-    BlockNumber, Code, Transaction, WrappedEIP4844Transaction, synthesize_bal_updates,
+    AccountInfo, AccountState, AccountUpdate, BalSynthesisBatch, Block, BlockHash, BlockHeader,
+    BlockNumber, Code, CompactAccountUpdateBatch, CompactBalSynthesisItem,
+    FrozenAccountUpdateBatch, Transaction, WrappedEIP4844Transaction, synthesize_bal_updates_flat,
     validate_block_body,
 };
+#[cfg(test)]
+use ethrex_common::types::{BalSynthesisItem, synthesize_bal_updates};
 use ethrex_common::types::{EIP7702_DELEGATED_CODE_LEN, is_eip7702_delegation};
 use ethrex_common::types::{ELASTICITY_MULTIPLIER, P2PTransaction};
 use ethrex_common::types::{Fork, MempoolTransaction};
@@ -93,9 +96,10 @@ use ethrex_common::utils::keccak;
 use ethrex_common::validate_block_access_list_size;
 use ethrex_common::{Address, H256, U256};
 pub use ethrex_common::{
-    get_total_blob_gas, validate_block_access_list_hash, validate_block_pre_execution,
+    SizedBlock, get_total_blob_gas, validate_block_access_list_hash, validate_block_pre_execution,
     validate_burned_fees, validate_gas_used, validate_receipts_root_and_logs_bloom,
-    validate_requests_hash, validate_supplied_block_access_list,
+    validate_requests_hash, validate_sized_block_pre_execution,
+    validate_supplied_block_access_list,
 };
 use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_metrics::metrics;
@@ -182,7 +186,7 @@ const STREAM_STORAGE_FLUSH_BATCH: usize = 64;
 // shards and yielding promptly to higher-priority inbox routing and drain work.
 const STREAM_WARMING_LOCAL_FLUSH_QUANTUM: usize = 4;
 const STREAM_POST_WARM_LOCAL_FLUSH_QUANTUM: usize = 8;
-const STREAM_POST_WARM_SHARDED_FLUSH_QUANTUM: usize = 2;
+const STREAM_POST_WARM_SHARDED_FLUSH_QUANTUM: usize = COLLECT_STORAGE_BATCH_SIZE;
 // Bounded FIFO message batch popped per shard claim while routing is still open, so a large
 // burst on one shard cannot monopolize SIGMA's 1-worker warming budget or starve peer shards.
 /// Minimum initial per-shard pure `ACCOUNT_TRIE` write/prefetch duration (excluding trie open
@@ -393,7 +397,7 @@ struct PipelineDropBundle {
 /// cache identity and no database handles).
 enum DeferredDropPayload {
     PipelineCaches(Box<PipelineDropBundle>),
-    BalSynthesisAccounts(Vec<(Address, H256, BalSynthesisItem)>),
+    BalSynthesisAccounts(BalSynthesisBatch),
     TrieRoot(NodeRef),
     TrieNodes(Box<ethrex_trie::DeferredTrieNodes>),
     MerkleWorkerGarbage(Box<PendingWorkerDrop>),
@@ -849,10 +853,9 @@ impl DropQueue {
     }
 
     #[inline]
-    fn defer_bal_synthesis_accounts(&self, accounts: Vec<(Address, H256, BalSynthesisItem)>) {
-        // `Vec` is stored inline inside `DeferredDropPayload::BalSynthesisAccounts` (no extra box).
+    fn defer_bal_synthesis_accounts(&self, batch: BalSynthesisBatch) {
         self.defer_estimated_payload(
-            accounts,
+            batch,
             0,
             true,
             bal_synthesis_accounts_estimated_bytes_bounded,
@@ -873,8 +876,7 @@ impl DropQueue {
                 let est = h
                     .nodes_used()
                     .saturating_mul(2048)
-                    .min(MAX_SPECULATIVE_TRIE_HANDOFF_BYTES)
-                    .max(1);
+                    .clamp(1, MAX_SPECULATIVE_TRIE_HANDOFF_BYTES);
                 (est <= limit).then_some(est)
             },
             DeferredDropPayload::SpeculativeTrieHandoff,
@@ -1173,9 +1175,9 @@ fn drop_queue() -> Option<&'static DropQueue> {
 /// Offloads dropping synthesized BAL accounts to `drop_queue()` subject to
 /// [`MAX_PENDING_HEAVY_DROPS`], [`MAX_PENDING_DROP_BYTES`], and [`DROP_QUEUE_CAP`].
 #[inline]
-fn defer_drop_bal_synthesis_accounts(accounts: Vec<(Address, H256, BalSynthesisItem)>) {
+fn defer_drop_bal_synthesis_accounts(batch: BalSynthesisBatch) {
     if let Some(queue) = drop_queue() {
-        queue.defer_bal_synthesis_accounts(accounts);
+        queue.defer_bal_synthesis_accounts(batch);
     }
 }
 
@@ -1508,32 +1510,172 @@ fn teardown_pipeline_caches(
 }
 
 fn bal_synthesis_accounts_estimated_bytes_bounded(
-    accounts: &Vec<(Address, H256, BalSynthesisItem)>,
+    batch: &BalSynthesisBatch,
     budget: usize,
 ) -> Option<usize> {
     let mut total = ethrex_vm::backends::alloc_size_bound(
-        accounts
+        batch
+            .items
             .capacity()
-            .saturating_mul(core::mem::size_of::<(Address, H256, BalSynthesisItem)>()),
-    );
+            .saturating_mul(core::mem::size_of::<CompactBalSynthesisItem>()),
+    )
+    .checked_add(ethrex_vm::backends::alloc_size_bound(
+        batch
+            .storage_slots
+            .capacity()
+            .saturating_mul(core::mem::size_of::<(H256, U256)>()),
+    ))?;
     if total > budget {
         return None;
     }
-    for (_, _, item) in accounts {
-        total = total
-            .checked_add(ethrex_vm::backends::hash_map_table_bytes::<H256, U256>(
-                item.added_storage.capacity(),
-            ))?
-            .checked_add(
-                item.code
-                    .as_ref()
-                    .map_or(0, ethrex_vm::backends::code_heap_bytes),
-            )?;
+    for item in &batch.items {
+        total = total.checked_add(
+            item.code
+                .as_ref()
+                .map_or(0, ethrex_vm::backends::code_heap_bytes),
+        )?;
         if total > budget {
             return None;
         }
     }
     Some(total)
+}
+
+/// Deferred teardown of execution/warmer caches and snapshots from [`Blockchain::execute_block_pipeline`].
+///
+/// Implements [`Drop`] so any early error or unwind still joins `warm_handle`, releases
+/// `warmer_coord.busy`, and releases all RocksDB snapshots cleanly.
+struct DeferredPipelineTeardown {
+    inner: Option<DeferredPipelineTeardownInner>,
+}
+
+struct DeferredPipelineTeardownInner {
+    #[cfg(feature = "rayon")]
+    warm_handle: Option<CoordinatorJobHandle<Option<(Duration, Instant)>>>,
+    #[cfg(feature = "rayon")]
+    warmed_owned: Option<Arc<ethrex_vm::backends::levm::WarmedTxs>>,
+    #[cfg(feature = "rayon")]
+    bal_cold_sampler: Option<Arc<ethrex_vm::backends::levm::ColdBlockSampler>>,
+    caching_store: Arc<dyn ethrex_vm::backends::LevmDatabase>,
+    flat_view: Option<Arc<FlatStateView>>,
+    vm: Evm,
+    original_store: Arc<dyn ethrex_vm::backends::LevmDatabase>,
+    block_cache: Arc<CachingDatabase>,
+    #[cfg(feature = "rayon")]
+    handoff_guard: Option<PublishedTrieHandoff>,
+}
+
+impl DeferredPipelineTeardown {
+    fn finish(&mut self) {
+        let Some(inner) = self.inner.take() else {
+            return;
+        };
+        let DeferredPipelineTeardownInner {
+            #[cfg(feature = "rayon")]
+            warm_handle,
+            #[cfg(feature = "rayon")]
+            warmed_owned,
+            #[cfg(feature = "rayon")]
+            bal_cold_sampler,
+            caching_store,
+            flat_view,
+            mut vm,
+            original_store,
+            block_cache,
+            #[cfg(feature = "rayon")]
+            handoff_guard,
+        } = inner;
+        // Join any still-running warmer so `warmer-coord` drops its `Arc` clones and clears
+        // `busy` before unwrapping `warmed_owned`/`block_cache` or starting block `N+1`.
+        #[cfg(feature = "rayon")]
+        if let Some(handle) = warm_handle {
+            let _ = handle.join();
+        }
+        #[cfg(feature = "rayon")]
+        if let Some(warmed) = warmed_owned.as_deref() {
+            warmed.finish_cold_classifier();
+        } else if let Some(sampler) = bal_cold_sampler.as_deref() {
+            sampler.finish();
+        }
+        // Release all backing database, snapshot, and flat-state handles synchronously on this
+        // thread, and offload only the owned pure-memory maps to the bounded background drop queue.
+        drop(caching_store);
+        drop(flat_view);
+        #[cfg(feature = "rayon")]
+        let warmed_unwrapped = warmed_owned.and_then(|arc| Arc::try_unwrap(arc).ok());
+        #[cfg(not(feature = "rayon"))]
+        let warmed_unwrapped: Option<ethrex_vm::backends::levm::WarmedTxs> = None;
+        if let Some(queue) = drop_queue() {
+            teardown_pipeline_caches(vm, original_store, block_cache, warmed_unwrapped, queue);
+        } else {
+            vm.db.store = original_store;
+            drop(vm);
+            drop(block_cache);
+            drop(warmed_unwrapped);
+        }
+        #[cfg(feature = "rayon")]
+        drop(handoff_guard);
+    }
+}
+
+impl Drop for DeferredPipelineTeardown {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Deferred post-`VALID` cleanup returned by
+/// [`Blockchain::add_block_pipeline_from_payload_with_deferred_cleanup`].
+///
+/// Holds strictly non-consensus, non-crash-safety teardown work that runs on the single-threaded
+/// `block_executor` strictly AFTER `notify.send(VALID)` and strictly BEFORE triggering the
+/// background mempool prewarmer or dequeuing block `N+1`:
+/// 1. Joining any still-winding-down warmer coordinator and finalizing its cold classifier,
+/// 2. Tearing down execution caches / RocksDB snapshots via `teardown_pipeline_caches`,
+/// 3. Enqueuing validated state changes into [`FlatStateCache`] (`enqueue_internal`),
+/// 4. Releasing the foreground activity guard.
+///
+/// Implements [`Drop`] to run [`Self::finish`] automatically so direct callers (or early exits)
+/// never leak resources or skip flat-state updates.
+pub struct PostValidCleanup {
+    inner: Option<PostValidCleanupInner>,
+}
+
+struct PostValidCleanupInner {
+    teardown: DeferredPipelineTeardown,
+    flat_state: Arc<FlatStateCache>,
+    flat_state_changes: Option<InternalBlockStateChanges>,
+    _fg_guard: Option<warm_start::ForegroundGuard>,
+}
+
+impl PostValidCleanup {
+    /// Runs all deferred post-`VALID` cleanup deterministically.
+    pub fn finish(mut self) {
+        self.finish_inner();
+    }
+
+    fn attach_fg_guard(&mut self, fg_guard: warm_start::ForegroundGuard) {
+        if let Some(inner) = self.inner.as_mut() {
+            inner._fg_guard = Some(fg_guard);
+        }
+    }
+
+    fn finish_inner(&mut self) {
+        let Some(mut inner) = self.inner.take() else {
+            return;
+        };
+        inner.teardown.finish();
+        if let Some(changes) = inner.flat_state_changes.take() {
+            inner.flat_state.enqueue_internal(changes);
+        }
+        // `_fg_guard` drops last as `inner` goes out of scope.
+    }
+}
+
+impl Drop for PostValidCleanup {
+    fn drop(&mut self) {
+        self.finish_inner();
+    }
 }
 
 // Result type for execute_block_pipeline
@@ -1545,9 +1687,10 @@ type BlockExecutionPipelineResult = (
     usize,                       // max queue length
     [Instant; 6],                // timing instants
     Option<(Instant, Instant)>,  // pure VM execution bounds (when telemetry is active)
-    Option<(Duration, Instant)>, // warmer duration and completion timestamp
+    Option<(Duration, Instant)>, // warmer duration and completion timestamp (if already finished)
     u64,                         // merkleizer thread PendingTrieRoots wait (microseconds)
     Option<InternalBlockStateChanges>, // changes for the flat state cache, once the block is stored
+    DeferredPipelineTeardown,    // deferred warmer join + cache/snapshot teardown
 );
 
 type AddBlockPipelineInnerResult = (
@@ -1555,6 +1698,7 @@ type AddBlockPipelineInnerResult = (
     Option<ExecutionWitness>,
     Result<(), ChainError>,
     Option<DeferredBlockLogs>,
+    PostValidCleanup,
 );
 
 //TODO: Implement a struct Chain or BlockChain to encapsulate
@@ -1619,7 +1763,7 @@ struct CoordinatorEnvelope<Job, R> {
 struct PersistentCoordinator<Job: Send + 'static, R: Send + 'static> {
     tx: Option<std::sync::mpsc::SyncSender<CoordinatorEnvelope<Job, R>>>,
     handle: Option<std::thread::JoinHandle<()>>,
-    busy: AtomicBool,
+    busy: Arc<AtomicBool>,
     retired: Arc<AtomicBool>,
 }
 
@@ -1676,7 +1820,7 @@ impl<Job: Send + 'static, R: Send + 'static> PersistentCoordinator<Job, R> {
         Some(Self {
             tx: Some(tx),
             handle: Some(handle),
-            busy: AtomicBool::new(false),
+            busy: Arc::new(AtomicBool::new(false)),
             retired,
         })
     }
@@ -1699,7 +1843,7 @@ impl<Job: Send + 'static, R: Send + 'static> PersistentCoordinator<Job, R> {
     /// Dispatches `job` onto the idle persistent thread, or returns `Err(job)` if the thread is
     /// busy, retired, or closed so the caller can fall back to a one-shot OS thread without
     /// cloning `job`.
-    fn try_dispatch(&self, job: Job) -> Result<CoordinatorJobHandle<'_, R>, Job> {
+    fn try_dispatch(&self, job: Job) -> Result<CoordinatorJobHandle<R>, Job> {
         if self.retired.load(Ordering::Acquire) {
             return Err(job);
         }
@@ -1722,7 +1866,7 @@ impl<Job: Send + 'static, R: Send + 'static> PersistentCoordinator<Job, R> {
         match tx.send(CoordinatorEnvelope { job, reply_tx }) {
             Ok(()) => Ok(CoordinatorJobHandle {
                 reply_rx: Some(reply_rx),
-                busy: Some(&self.busy),
+                busy: Some(Arc::clone(&self.busy)),
                 fallback_handle: None,
             }),
             Err(std::sync::mpsc::SendError(env)) => {
@@ -1745,13 +1889,41 @@ impl<Job: Send + 'static, R: Send + 'static> Drop for PersistentCoordinator<Job,
 /// RAII join handle for a dispatched coordinator job (either on a persistent thread or on a
 /// one-shot fallback thread). Guarantees completion, handle drop ordering, and `busy` release
 /// even on early `?` return or unwind.
-struct CoordinatorJobHandle<'a, R> {
+struct CoordinatorJobHandle<R> {
     reply_rx: Option<std::sync::mpsc::Receiver<R>>,
-    busy: Option<&'a AtomicBool>,
+    busy: Option<Arc<AtomicBool>>,
     fallback_handle: Option<std::thread::JoinHandle<()>>,
 }
 
-impl<R> CoordinatorJobHandle<'_, R> {
+impl<R> CoordinatorJobHandle<R> {
+    /// Non-blockingly collects the reply when the persistent coordinator has already finished,
+    /// releasing `busy` immediately. Returns `None` if the job is still running or running on a
+    /// one-shot fallback thread (leaving the handle armed for a subsequent [`Self::join`]).
+    #[cfg(feature = "rayon")]
+    fn try_join(&mut self) -> Option<Option<R>> {
+        if self.fallback_handle.is_some() {
+            return None;
+        }
+        let rx = self.reply_rx.as_ref()?;
+        match rx.try_recv() {
+            Ok(res) => {
+                self.reply_rx = None;
+                if let Some(busy) = self.busy.take() {
+                    busy.store(false, Ordering::Release);
+                }
+                Some(Some(res))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.reply_rx = None;
+                if let Some(busy) = self.busy.take() {
+                    busy.store(false, Ordering::Release);
+                }
+                Some(None)
+            }
+        }
+    }
+
     fn join(mut self) -> Option<R> {
         let res = self.reply_rx.take().and_then(|rx| rx.recv().ok());
         if let Some(handle) = self.fallback_handle.take() {
@@ -1764,7 +1936,7 @@ impl<R> CoordinatorJobHandle<'_, R> {
     }
 }
 
-impl<R> Drop for CoordinatorJobHandle<'_, R> {
+impl<R> Drop for CoordinatorJobHandle<R> {
     fn drop(&mut self) {
         if let Some(rx) = self.reply_rx.take() {
             let _ = rx.recv();
@@ -1784,7 +1956,7 @@ type MerkleCoordOutput = Result<
         Option<Vec<AccountUpdate>>,
         Vec<(H256, H256)>,
         Vec<(Address, H256)>,
-        Vec<Arc<[AccountUpdate]>>,
+        Vec<Arc<FrozenAccountUpdateBatch>>,
         usize,
         Instant,
         Instant,
@@ -1795,10 +1967,10 @@ type MerkleCoordOutput = Result<
 
 enum MerkleCoordWork {
     SynthesizedBal {
-        prepared: SeededHashMap<Address, BalSynthesisItem>,
+        prepared: BalSynthesisBatch,
     },
     Streaming {
-        rx: Receiver<Vec<AccountUpdate>>,
+        rx: Receiver<CompactAccountUpdateBatch>,
         streaming_trie_handoff: Option<Arc<ethrex_storage::PrewarmedTrieHandoff>>,
         signals: Arc<PipelineSignals>,
         collect_witness: bool,
@@ -2143,6 +2315,12 @@ pub struct Blockchain {
     /// pass clears it. Managed via [`enter_reorg`](Self::enter_reorg) which
     /// returns a [`ReorgGuard`] RAII that clears the flag on drop.
     reorg_in_progress: AtomicBool,
+    /// Work outside the Engine API that writes block state (the execution-witness RPC's
+    /// fallback execution) holds this shared, through [`Self::try_hold_off_deep_reorgs`];
+    /// a deep-reorg apply pass holds it exclusively before it swaps the layer cache, so
+    /// such work never straddles the swap. Unlike the reorg slot it does not make the
+    /// Engine API short-circuit to SYNCING.
+    deep_reorg_gate: Arc<tokio::sync::RwLock<()>>,
     /// Configuration options for blockchain behavior.
     pub options: BlockchainOptions,
     /// Cache of recently built payloads.
@@ -3435,6 +3613,59 @@ impl ethrex_vm::backends::levm::WarmWritesSink for SpeculativeTrieBatch {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static PREWARM_STATE_VIEW_REUSE_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Zero-allocation placeholder [`VmDatabase`] installed into pooled `Evm` instances when a
+/// [`PrewarmedEntry`] already supplies the execution `CachingDatabase` (so `execute_block_pipeline`
+/// immediately replaces `vm.db.store` with `prewarmed.cache.direct_flat_view()` before execution
+/// and only swaps this placeholder back during `teardown_pipeline_caches`).
+#[derive(Clone)]
+struct PrewarmPlaceholderVmDb;
+
+impl VmDatabase for PrewarmPlaceholderVmDb {
+    fn get_account_state(&self, _address: Address) -> Result<Option<AccountState>, EvmError> {
+        Err(EvmError::DB(
+            "PrewarmPlaceholderVmDb::get_account_state called unexpectedly".to_string(),
+        ))
+    }
+
+    fn get_storage_slot(&self, _address: Address, _key: H256) -> Result<Option<U256>, EvmError> {
+        Err(EvmError::DB(
+            "PrewarmPlaceholderVmDb::get_storage_slot called unexpectedly".to_string(),
+        ))
+    }
+
+    fn get_block_hash(&self, _block_number: u64) -> Result<H256, EvmError> {
+        Err(EvmError::DB(
+            "PrewarmPlaceholderVmDb::get_block_hash called unexpectedly".to_string(),
+        ))
+    }
+
+    fn get_chain_config(&self) -> Result<ethrex_common::types::ChainConfig, EvmError> {
+        Err(EvmError::DB(
+            "PrewarmPlaceholderVmDb::get_chain_config called unexpectedly".to_string(),
+        ))
+    }
+
+    fn get_account_code(&self, _code_hash: H256) -> Result<Code, EvmError> {
+        Err(EvmError::DB(
+            "PrewarmPlaceholderVmDb::get_account_code called unexpectedly".to_string(),
+        ))
+    }
+
+    fn get_code_metadata(
+        &self,
+        _code_hash: H256,
+    ) -> Result<ethrex_common::types::CodeMetadata, EvmError> {
+        Err(EvmError::DB(
+            "PrewarmPlaceholderVmDb::get_code_metadata called unexpectedly".to_string(),
+        ))
+    }
+}
+
 /// Newtype around the prewarmer's cache-handoff slot so `Blockchain` can keep
 /// deriving `Debug` (`dyn LevmDatabase` has no `Debug` impl).
 ///
@@ -3450,8 +3681,7 @@ pub(crate) struct PrewarmedCache(pub(crate) std::sync::Mutex<Option<PrewarmedEnt
 pub(crate) struct PrewarmedEntry {
     /// Parent block the cache was built on.
     pub(crate) parent_hash: H256,
-    /// Parent state root the cache and decoded trie handoff were built on.
-    #[cfg(feature = "rayon")]
+    /// Parent state root the cache, pinned `StateView`, and decoded trie handoff were built on.
     pub(crate) parent_state_root: H256,
     /// Fork the cache was warmed under.
     pub(crate) fork: Fork,
@@ -3459,11 +3689,18 @@ pub(crate) struct PrewarmedEntry {
     /// evicted off-lock so pinned RocksDB snapshots cannot leak across skipped/reorged slots.
     #[cfg_attr(not(feature = "rayon"), allow(dead_code))]
     pub(crate) deadline_unix: u64,
+    /// Extendable [`ethrex_storage::StateView`] pinned by `MempoolPrewarmer` at `parent_state_root`
+    /// under `commit_generation`. Reused directly by `add_block_pipeline_inner` when
+    /// `(parent_hash, parent_state_root, fork)`, `commit_generation`, and flat-KV generation all
+    /// match and `can_extend_state_root` still holds, avoiding a throwaway RocksDB snapshot +
+    /// throwaway `StoreVmDatabase` on Core 0.
+    pub(crate) state_view: Option<Arc<ethrex_storage::StateView>>,
     pub(crate) cache: Arc<CachingDatabase>,
     /// The flat state view the prewarmer attached to `cache`, if any.
     pub(crate) flat_view: Option<Arc<FlatStateView>>,
     /// Trie-layer disk commit generation captured before `cache` served any reads, so
-    /// merkleization only trusts live-read cache hits when no disk commit overlapped.
+    /// merkleization and `StateView` reuse only trust the pinned view when no disk commit
+    /// overlapped.
     pub(crate) commit_generation: u64,
     #[cfg(feature = "rayon")]
     pub(crate) prewarmed_txs: Arc<ethrex_vm::backends::levm::PrewarmedTxMap>,
@@ -3563,6 +3800,12 @@ impl Drop for ReorgGuard<'_> {
             .reorg_in_progress
             .store(false, Ordering::Release);
     }
+}
+
+/// Returned by [`Blockchain::try_hold_off_deep_reorgs`]: while it lives, no deep-reorg apply
+/// pass swaps the layer cache.
+pub struct DeepReorgHold {
+    _guard: tokio::sync::OwnedRwLockReadGuard<()>,
 }
 
 /// Default min-tip floor (wei). Matches geth's mempool `PriceLimit = 1 wei`.
@@ -3720,20 +3963,21 @@ fn log_batch_progress(batch_size: u32, current_block: u32) {
     }
 }
 
-/// Storage slots carried by [`WorkerRequest::ProcessAccount`]. When the flat state cache is
-/// active, batches are frozen into tight `Arc<[AccountUpdate]>` slices on the merkleizer
-/// dispatcher thread so shard workers and [`FlatStateCache`] share each account's storage map
-/// without cloning it or retaining spare `Vec` capacity.
+/// Storage slots carried by [`WorkerRequest::ProcessAccount`]. Batches are frozen into tight
+/// `Arc<FrozenAccountUpdateBatch>` arenas on the merkleizer dispatcher thread so shard workers
+/// and [`FlatStateCache`] share each account's contiguous `(H256, U256)` slice without per-account
+/// `SeededHashMap` allocations, cloning, or sparse bucket scans.
 enum ProcessAccountStorage {
     Empty,
-    Owned(SeededHashMap<H256, U256>),
-    /// Pre-chunked `(slot_key, value)` slice (`<= STREAM_ROUTING_SLOT_QUANTUM`) used when a
-    /// `Shared` flat-cache batch contains a large account so the merkle worker never copies or
-    /// scans more than one routing quantum per claim.
+    /// Owned contiguous `(slot_key, value)` slice (used by unit tests and direct chunks).
+    #[cfg_attr(not(test), allow(dead_code))]
     Chunk(Vec<(H256, U256)>),
-    Shared {
-        batch: Arc<[AccountUpdate]>,
-        index: usize,
+    /// Zero-copy contiguous slice `[start..start + len)` inside a frozen batch arena shared
+    /// between shard workers (and optionally `FlatStateCache`).
+    SharedSlice {
+        batch: Arc<FrozenAccountUpdateBatch>,
+        start: usize,
+        len: usize,
     },
 }
 
@@ -3745,11 +3989,20 @@ impl ProcessAccountStorage {
     fn len(&self) -> usize {
         match self {
             Self::Empty => 0,
-            Self::Owned(map) => map.len(),
             Self::Chunk(slots) => slots.len(),
-            Self::Shared { batch, index } => batch
-                .get(*index)
-                .map_or(0, |update| update.added_storage.len()),
+            Self::SharedSlice { batch, start, len } => {
+                let end = start.saturating_add(*len).min(batch.storage_slots.len());
+                end.saturating_sub((*start).min(end))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn from_map(map: SeededHashMap<H256, U256>) -> Self {
+        if map.is_empty() {
+            Self::Empty
+        } else {
+            Self::Chunk(map.into_iter().collect())
         }
     }
 }
@@ -3888,7 +4141,7 @@ type StreamingMerkleOutput = (
     Option<Vec<AccountUpdate>>,
     Vec<(H256, H256)>,
     Vec<(Address, H256)>,
-    Vec<Arc<[AccountUpdate]>>,
+    Vec<Arc<FrozenAccountUpdateBatch>>,
 );
 
 #[derive(Default)]
@@ -4051,6 +4304,7 @@ impl Blockchain {
             is_synced: AtomicBool::new(false),
             snap_syncing: AtomicBool::new(false),
             reorg_in_progress: AtomicBool::new(false),
+            deep_reorg_gate: Arc::default(),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options: blockchain_opts,
             merkle_pool: Arc::new(OnceLock::new()),
@@ -4091,6 +4345,7 @@ impl Blockchain {
             is_synced: AtomicBool::new(false),
             snap_syncing: AtomicBool::new(false),
             reorg_in_progress: AtomicBool::new(false),
+            deep_reorg_gate: Arc::default(),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options,
             merkle_pool: Arc::new(OnceLock::new()),
@@ -4152,6 +4407,7 @@ impl Blockchain {
             is_synced: AtomicBool::new(false),
             snap_syncing: AtomicBool::new(false),
             reorg_in_progress: AtomicBool::new(false),
+            deep_reorg_gate: Arc::default(),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options,
             merkle_pool: Arc::new(OnceLock::new()),
@@ -4475,16 +4731,50 @@ impl Blockchain {
             })
     }
 
+    /// Holds off deep-reorg apply passes while the returned guard lives, for work that
+    /// writes block state outside the Engine API. `None` while a pass is in flight: the
+    /// caller should refuse and let the request be retried. A pass that starts while the
+    /// guard lives waits for it, for a bounded time, before swapping the layer cache.
+    pub fn try_hold_off_deep_reorgs(&self) -> Option<DeepReorgHold> {
+        if self.is_reorg_in_progress() {
+            return None;
+        }
+        self.deep_reorg_gate
+            .clone()
+            .try_read_owned()
+            .ok()
+            .map(|guard| DeepReorgHold { _guard: guard })
+    }
+
+    /// Waits for every [`DeepReorgHold`] to drop, and keeps new ones from being taken
+    /// while the returned guard lives. Taken by a deep-reorg apply pass after it claims
+    /// the reorg slot.
+    pub async fn exclude_deep_reorg_holds(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.deep_reorg_gate.clone().write_owned().await
+    }
+
+    /// Like [`Self::exclude_deep_reorg_holds`], without waiting: `None` while a
+    /// [`DeepReorgHold`] lives.
+    pub fn try_exclude_deep_reorg_holds(&self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        self.deep_reorg_gate.clone().try_write_owned().ok()
+    }
+
     /// Executes a block withing a new vm instance and state
     fn execute_block(
         &self,
         block: &Block,
     ) -> Result<(BlockExecutionResult, Vec<AccountUpdate>), ChainError> {
         // Validate if it can be the new head and find the parent
-        let Ok(parent_header) = find_parent_header(&block.header, &self.storage) else {
+        let parent_header = match find_parent_header(&block.header, &self.storage) {
+            Ok(parent_header) => parent_header,
             // If the parent is not present, we store it as pending.
-            self.storage.add_pending_block(block.clone())?;
-            return Err(ChainError::ParentNotFound);
+            Err(ChainError::ParentNotFound) => {
+                self.storage.add_pending_block(block.clone())?;
+                return Err(ChainError::ParentNotFound);
+            }
+            // A failed read is not a missing parent: reporting it as one would start a
+            // sync instead of surfacing the database failure.
+            Err(error) => return Err(error),
         };
 
         let chain_config = self.storage.get_chain_config();
@@ -4568,20 +4858,30 @@ impl Blockchain {
     #[allow(clippy::too_many_arguments)]
     fn execute_block_pipeline(
         &self,
-        block: &Arc<Block>,
+        sized_block: &SizedBlock,
         parent_header: &BlockHeader,
         parent_trie_ctx: TrieReadContext,
         mut vm: Evm,
         bal: Option<Arc<BlockAccessList>>,
         collect_witness: bool,
         body_check: BodyCheck,
+        #[cfg_attr(not(feature = "rayon"), allow(unused_mut))] mut prewarmed: Option<
+            PrewarmedEntry,
+        >,
     ) -> Result<BlockExecutionPipelineResult, ChainError> {
         let start_instant = Instant::now();
+        let block = sized_block.block();
 
         let chain_config = self.storage.get_chain_config();
 
-        // Validate the block pre-execution
-        validate_block_pre_execution(block, parent_header, &chain_config, ELASTICITY_MULTIPLIER)?;
+        // Validate the block pre-execution (using the RLP size structurally bound to `sized_block`
+        // when available, avoiding a serial O(N) tx walk on Core 0 for Osaka's `MAX_RLP_BLOCK_SIZE`).
+        validate_sized_block_pre_execution(
+            sized_block,
+            parent_header,
+            &chain_config,
+            ELASTICITY_MULTIPLIER,
+        )?;
         self.validate_l1_transaction_types(block)?;
         match body_check {
             BodyCheck::Verify => validate_block_body(&block.header, &block.body, &NativeCrypto)
@@ -4613,30 +4913,14 @@ impl Blockchain {
         // Wrap the store with CachingDatabase so both warming and execution
         // can benefit from shared caching of state lookups. If the mempool
         // prewarmer published a cache built on this block's parent state,
-        // seed execution with it when the parent hash and fork match (why
-        // both must match: see `PrewarmedCache` and the `CachingDatabase`
-        // invariant). Witness collection must start cold — pre-populated
-        // entries would hide reads from the witness logger beneath the cache.
+        // `add_block_pipeline_inner` already took it when `(parent_hash, fork)`
+        // matched (and reused its pinned `StateView` when valid). Witness
+        // collection always passes `prewarmed = None`.
         let original_store = vm.db.store.clone();
         let block_fork = chain_config.fork(block.header.timestamp);
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        #[cfg_attr(not(feature = "rayon"), allow(unused_mut))]
-        let mut prewarmed = if collect_witness {
-            // Witness execution starts cold, but still evicts any expired entry off-lock so
-            // repeated witness blocks cannot pin an old RocksDB snapshot across slots.
-            #[cfg(feature = "rayon")]
-            self.prewarmed.evict_expired(now_unix, 0);
-            None
-        } else {
-            self.prewarmed.take_matching_or_evict_expired(
-                block.header.parent_hash,
-                block_fork,
-                now_unix,
-            )
-        };
+        if collect_witness {
+            prewarmed = None;
+        }
         // Keep discovery enabled even when a mempool prewarmer cache is present:
         // `warm_units_discovering` already skips every unit seeded from `prewarmed`, so only
         // unseeded private/MEV/late-arriving transactions ever run discovery passes, and they
@@ -4823,9 +5107,9 @@ impl Blockchain {
         // executor (see `bal_parallel_exec_enabled` below) streams per-tx
         // updates over the channel, which only the streaming merkleizer
         // consumes — the synthesized path would leave the receiver dropped.
-        let optimistic_updates: Option<SeededHashMap<Address, BalSynthesisItem>> =
+        let optimistic_updates: Option<BalSynthesisBatch> =
             if self.options.bal_parallel_trie_enabled && !collect_witness {
-                bal.as_deref().map(synthesize_bal_updates)
+                bal.as_deref().map(synthesize_bal_updates_flat)
             } else {
                 None
             };
@@ -4929,19 +5213,19 @@ impl Blockchain {
             let mut write_slots: Vec<(Address, H256)> = Vec::new();
             let mut write_accounts: Vec<Address> = Vec::new();
             let mut total_writes: usize = 0;
-            for (addr, item) in updates {
+            for item in &updates.items {
                 total_writes = total_writes
                     .saturating_add(1)
-                    .saturating_add(item.added_storage.len());
+                    .saturating_add(item.storage_len);
                 if write_accounts.len() < MAX_SPECULATIVE_TRIE_ACCOUNTS {
-                    write_accounts.push(*addr);
+                    write_accounts.push(item.address);
                 }
                 if write_slots.len() < MAX_SPECULATIVE_TRIE_SLOTS {
-                    for slot in item.added_storage.keys() {
+                    for &(slot, _) in updates.storage_slice(item) {
                         if write_slots.len() >= MAX_SPECULATIVE_TRIE_SLOTS {
                             break;
                         }
-                        write_slots.push((*addr, *slot));
+                        write_slots.push((item.address, slot));
                     }
                 }
                 if total_writes >= BLOATED_BATCH_THRESHOLD
@@ -5013,7 +5297,7 @@ impl Blockchain {
         let mut core0_isolation = (runs_sequential && baseline_ready)
             .then(ethrex_common::utils::Core0IsolationSession::start);
 
-        let (execution_result, merkleization_result, warmer_timing) =
+        let (execution_result, merkleization_result, warmer_timing, warm_handle) =
             (|| -> Result<_, ChainError> {
                 // Dispatch warmer job onto the persistent `warmer-coord` thread (falling back cleanly
                 // to a one-shot OS thread on rare concurrent contention, retirement, or failed restore).
@@ -5021,8 +5305,8 @@ impl Blockchain {
                 // `_warm_cancel_guard` drops FIRST (signaling cancellation + `warmed.finish()`), and
                 // `warmer_handle` drops AFTER (joining the warmer and releasing `busy` + all `Arc`s).
                 #[cfg(feature = "rayon")]
-                let warm_handle = (!collect_witness)
-                    .then(|| -> Result<CoordinatorJobHandle<'_, Option<(Duration, Instant)>>, ChainError> {
+                let mut warm_handle = (!collect_witness)
+                    .then(|| -> Result<CoordinatorJobHandle<Option<(Duration, Instant)>>, ChainError> {
                         let job = WarmerCoordJob {
                             storage: self.storage.clone(),
                             parent_state_root: parent_header.state_root,
@@ -5222,7 +5506,7 @@ impl Blockchain {
                             .map(|_| ethrex_common::utils::backend_read_metrics::Scope::enter());
                         let telemetry_active = self.telemetry_active();
                         let exec_start_instant = telemetry_active.then(Instant::now);
-                        let result = vm.execute_block_pipeline(
+                        let result = vm.execute_block_pipeline_compact(
                             block,
                             tx,
                             &signals.queue_length,
@@ -5319,39 +5603,54 @@ impl Blockchain {
                 });
                 #[cfg(feature = "rayon")]
                 trie_warm_done.store(true, Ordering::Release);
-                // Cancel warmer explicitly before waiting so Wave-2 exits promptly even if execution
-                // skipped `_exec_cancel_guard` or failed early.
+                // Cancel warmer explicitly before returning so Wave-2 exits promptly even if
+                // execution skipped `_exec_cancel_guard` or failed early.
                 drop(_warm_cancel_guard);
+                // Non-blockingly collect warmer timing if `warmer-coord` already finished; if it
+                // is still winding down, hand `warm_handle` to `DeferredPipelineTeardown` so
+                // `notify.send(VALID)` is never stalled waiting for warmer teardown.
                 #[cfg(feature = "rayon")]
-                let warmer_timing = warm_handle.and_then(|handle| handle.join().flatten());
-                #[cfg(feature = "rayon")]
-                if let Some(warmed) = warmed {
-                    warmed.finish_cold_classifier();
-                } else if let Some(sampler) = bal_cold_sampler_ref {
-                    sampler.finish();
-                }
+                let warmer_timing = warm_handle
+                    .as_mut()
+                    .and_then(|handle| handle.try_join())
+                    .flatten()
+                    .flatten();
                 #[cfg(not(feature = "rayon"))]
-                let warmer_timing = None;
-                Ok((execution_result, merkleization_result, warmer_timing))
+                let (warmer_timing, warm_handle) = {
+                    type WarmerTiming = Option<(Duration, Instant)>;
+                    let timing: WarmerTiming = None;
+                    let handle: Option<CoordinatorJobHandle<WarmerTiming>> = None;
+                    (timing, handle)
+                };
+                Ok((
+                    execution_result,
+                    merkleization_result,
+                    warmer_timing,
+                    warm_handle,
+                ))
             })()?;
-        // Release all backing database, snapshot, and flat-state handles synchronously on this
-        // thread BEFORE propagating execution/merkleization errors, and offload only the owned
-        // pure-memory maps to the bounded background drop queue. Both `merkle-coord` and
-        // `warmer-coord` have already dropped their `Arc` clones before signaling completion, so
-        // `Arc::try_unwrap` on `warmed_owned` and `block_cache` succeeds cleanly.
-        drop(caching_store);
-        drop(flat_view);
-        let warmed_owned = warmed_owned.and_then(|arc| Arc::try_unwrap(arc).ok());
-        if let Some(queue) = drop_queue() {
-            teardown_pipeline_caches(vm, original_store, block_cache, warmed_owned, queue);
-        } else {
-            vm.db.store = original_store;
-            drop(vm);
-            drop(block_cache);
-            drop(warmed_owned);
-        }
-        #[cfg(feature = "rayon")]
-        drop(_handoff_guard);
+        #[cfg(not(feature = "rayon"))]
+        let _ = warm_handle;
+        // Defer warmer join (if still winding down) and cache/snapshot teardown past `store_block`
+        // and `notify.send(VALID)` via `DeferredPipelineTeardown`. Its `Drop` guarantees cleanup
+        // runs immediately on any early `?` error below (or if a direct caller drops it).
+        let deferred_teardown = DeferredPipelineTeardown {
+            inner: Some(DeferredPipelineTeardownInner {
+                #[cfg(feature = "rayon")]
+                warm_handle,
+                #[cfg(feature = "rayon")]
+                warmed_owned,
+                #[cfg(feature = "rayon")]
+                bal_cold_sampler,
+                caching_store,
+                flat_view,
+                vm,
+                original_store,
+                block_cache,
+                #[cfg(feature = "rayon")]
+                handoff_guard: _handoff_guard,
+            }),
+        };
 
         let (
             account_updates_list,
@@ -5408,6 +5707,7 @@ impl Blockchain {
             warmer_timing,
             merkle_trie_wait_us,
             flat_state_changes,
+            deferred_teardown,
         ))
     }
 
@@ -5597,11 +5897,11 @@ impl Blockchain {
         fields(namespace = "block_execution")
     )]
     #[allow(clippy::too_many_arguments)]
-    fn run_merkleization_with_handoff(
+    fn run_merkleization_with_handoff<B: Into<CompactAccountUpdateBatch>>(
         storage: &Store,
         merkle_pool: &rayon::ThreadPool,
         account_trie_cold_streak: &std::sync::atomic::AtomicU8,
-        rx: Receiver<Vec<AccountUpdate>>,
+        rx: Receiver<B>,
         parent_state_root: H256,
         preopened_ctx: Option<TrieReadContext>,
         prewarmed_trie_nodes: Option<Arc<ethrex_storage::PrewarmedTrieHandoff>>,
@@ -5723,7 +6023,7 @@ impl Blockchain {
 
             let mut accumulator: Option<SeededHashMap<Address, AccountUpdate>> =
                 collect_witness.then(SeededHashMap::default);
-            let mut flat_write_batches: Option<Vec<Arc<[AccountUpdate]>>> =
+            let mut flat_write_batches: Option<Vec<Arc<FrozenAccountUpdateBatch>>> =
                 report_storage_roots.then(Vec::new);
 
             // Use a bounded receive timeout on `std::sync::mpsc::Receiver` so a worker failure
@@ -5733,7 +6033,7 @@ impl Blockchain {
                 if scheduler_ref.is_shutdown() {
                     break;
                 }
-                let mut updates = match rx.recv_timeout(Duration::from_millis(2)) {
+                let raw_updates = match rx.recv_timeout(Duration::from_millis(2)) {
                     Ok(updates) => updates,
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -5743,21 +6043,23 @@ impl Blockchain {
                 if scheduler_ref.is_shutdown() {
                     break;
                 }
+                let mut updates: CompactAccountUpdateBatch = raw_updates.into();
                 if updates.is_empty() {
                     continue;
                 }
                 // Accumulate updates for witness generation if enabled
                 if let Some(acc) = &mut accumulator {
-                    for update in &updates {
+                    for update in &updates.accounts {
                         if scheduler_ref.is_shutdown() {
                             break;
                         }
+                        let slots = updates.storage_slice(update);
                         match acc.entry(update.address) {
                             Entry::Vacant(e) => {
-                                e.insert(update.clone());
+                                e.insert(update.to_account_update(slots));
                             }
                             Entry::Occupied(mut e) => {
-                                e.get_mut().merge(update.clone());
+                                e.get_mut().merge_compact(update, slots);
                             }
                         }
                     }
@@ -5767,17 +6069,26 @@ impl Blockchain {
                 }
 
                 let mut touched_mask = 0u16;
-                if let Some(batches) = &mut flat_write_batches {
-                    // Extract deployed bytecode before freezing into a tight `Arc<[AccountUpdate]>`:
-                    // `FlatStateCache` never reads `code`, and `Arc::from(Vec)` sheds any spare
-                    // vector capacity left over from LEVM's dirty-account preallocation.
-                    let mut update_has_code = Vec::with_capacity(updates.len());
-                    for update in &mut updates {
+                if flat_write_batches.is_some() || !updates.storage_slots.is_empty() {
+                    // Extract deployed bytecode before freezing into a tight
+                    // `Arc<FrozenAccountUpdateBatch>`: `FlatStateCache` never reads `code`.
+                    // Track `has_code` in a stack bitmask for the common <= 64 account batch so
+                    // per-tx dispatch avoids an extra `Vec<bool>` heap allocation.
+                    let mut code_mask: u64 = 0;
+                    let mut overflow_has_code: Vec<bool> = Vec::new();
+                    for (idx, update) in updates.accounts.iter_mut().enumerate() {
                         if scheduler_ref.is_shutdown() {
                             break;
                         }
                         let code = update.code.take();
-                        update_has_code.push(code.is_some());
+                        let had_code = code.is_some();
+                        if idx < 64 {
+                            if had_code {
+                                code_mask |= 1u64 << idx;
+                            }
+                        } else {
+                            overflow_has_code.push(had_code);
+                        }
                         record_account_code(
                             update.address,
                             update.removed,
@@ -5788,11 +6099,17 @@ impl Blockchain {
                     if scheduler_ref.is_shutdown() {
                         break;
                     }
-                    let batch: Arc<[AccountUpdate]> = Arc::from(updates);
-                    batches.push(Arc::clone(&batch));
+                    let batch = Arc::new(updates.into_frozen());
+                    if let Some(batches) = &mut flat_write_batches {
+                        batches.push(Arc::clone(&batch));
+                    }
 
-                    for (index, (update, has_code)) in batch.iter().zip(update_has_code).enumerate()
-                    {
+                    for (idx, update) in batch.accounts.iter().enumerate() {
+                        let has_code = if idx < 64 {
+                            (code_mask & (1u64 << idx)) != 0
+                        } else {
+                            overflow_has_code.get(idx - 64).copied().unwrap_or(false)
+                        };
                         if scheduler_ref.is_shutdown() {
                             break;
                         }
@@ -5838,87 +6155,97 @@ impl Blockchain {
                                     has_code,
                                 },
                             );
-                        } else if update.added_storage.len() > STREAM_ROUTING_SLOT_QUANTUM
-                            || update.added_storage.capacity() > STREAM_ROUTING_SLOT_QUANTUM * 2
-                        {
-                            // Split giant or sparse-capacity shared updates into dense
-                            // `STREAM_ROUTING_SLOT_QUANTUM` chunks on the coordinator thread,
-                            // waking idle workers IMMEDIATELY after the first 64 slots so
-                            // hashing/routing/prefetch overlap with streaming the remaining chunks
-                            // and no worker ever scans an oversized hash table.
-                            if touched_mask != 0 {
-                                scheduler_ref.notify_urgent_mask(touched_mask);
-                                touched_mask = 0;
-                            }
-                            has_storage.insert(hashed_address);
-                            let mut iter = update.added_storage.iter().map(|(&k, &v)| (k, v));
-                            let first_chunk: Vec<(H256, U256)> =
-                                iter.by_ref().take(STREAM_ROUTING_SLOT_QUANTUM).collect();
-                            scheduler_ref.push_request_unnotified(
-                                bucket,
-                                WorkerRequest::ProcessAccount {
-                                    prefix: hashed_address,
-                                    parent_state,
-                                    info: update.info.clone(),
-                                    storage: ProcessAccountStorage::Chunk(first_chunk),
-                                    removed: false,
-                                    removed_storage: update.removed_storage,
-                                    has_code,
-                                },
-                            );
-                            scheduler_ref.notify_urgent_mask(1u16 << bucket);
-                            loop {
-                                if scheduler_ref.is_shutdown() {
-                                    break;
+                        } else {
+                            let range = batch.storage_range(update);
+                            if range.len() > STREAM_ROUTING_SLOT_QUANTUM {
+                                // Split giant updates into zero-copy `STREAM_ROUTING_SLOT_QUANTUM`
+                                // slices over the shared arena, waking idle workers IMMEDIATELY
+                                // after the first 64 slots so hashing/routing/prefetch overlap
+                                // with streaming the remaining slices without allocating per chunk.
+                                if touched_mask != 0 {
+                                    scheduler_ref.notify_urgent_mask(touched_mask);
+                                    touched_mask = 0;
                                 }
-                                let next_chunk: Vec<(H256, U256)> =
-                                    iter.by_ref().take(STREAM_ROUTING_SLOT_QUANTUM).collect();
-                                if next_chunk.is_empty() {
-                                    break;
+                                has_storage.insert(hashed_address);
+                                let mut offset = range.start;
+                                let first_len =
+                                    (range.end - offset).min(STREAM_ROUTING_SLOT_QUANTUM);
+                                scheduler_ref.push_request_unnotified(
+                                    bucket,
+                                    WorkerRequest::ProcessAccount {
+                                        prefix: hashed_address,
+                                        parent_state,
+                                        info: update.info.clone(),
+                                        storage: ProcessAccountStorage::SharedSlice {
+                                            batch: Arc::clone(&batch),
+                                            start: offset,
+                                            len: first_len,
+                                        },
+                                        removed: false,
+                                        removed_storage: update.removed_storage,
+                                        has_code,
+                                    },
+                                );
+                                scheduler_ref.notify_urgent_mask(1u16 << bucket);
+                                offset += first_len;
+                                while offset < range.end {
+                                    if scheduler_ref.is_shutdown() {
+                                        break;
+                                    }
+                                    let chunk_len =
+                                        (range.end - offset).min(STREAM_ROUTING_SLOT_QUANTUM);
+                                    scheduler_ref.push_request_unnotified(
+                                        bucket,
+                                        WorkerRequest::ProcessAccount {
+                                            prefix: hashed_address,
+                                            parent_state: None,
+                                            info: None,
+                                            storage: ProcessAccountStorage::SharedSlice {
+                                                batch: Arc::clone(&batch),
+                                                start: offset,
+                                                len: chunk_len,
+                                            },
+                                            removed: false,
+                                            removed_storage: false,
+                                            has_code: false,
+                                        },
+                                    );
+                                    scheduler_ref.notify_urgent_mask(1u16 << bucket);
+                                    offset += chunk_len;
+                                }
+                            } else {
+                                let storage = if range.is_empty() {
+                                    ProcessAccountStorage::Empty
+                                } else {
+                                    ProcessAccountStorage::SharedSlice {
+                                        batch: Arc::clone(&batch),
+                                        start: range.start,
+                                        len: range.len(),
+                                    }
+                                };
+                                if update.removed_storage || !storage.is_empty() {
+                                    has_storage.insert(hashed_address);
                                 }
                                 scheduler_ref.push_request_unnotified(
                                     bucket,
                                     WorkerRequest::ProcessAccount {
                                         prefix: hashed_address,
-                                        parent_state: None,
-                                        info: None,
-                                        storage: ProcessAccountStorage::Chunk(next_chunk),
+                                        parent_state,
+                                        info: update.info.clone(),
+                                        storage,
                                         removed: false,
-                                        removed_storage: false,
-                                        has_code: false,
+                                        removed_storage: update.removed_storage,
+                                        has_code,
                                     },
                                 );
-                                scheduler_ref.notify_urgent_mask(1u16 << bucket);
                             }
-                        } else {
-                            let storage = if update.added_storage.is_empty() {
-                                ProcessAccountStorage::Empty
-                            } else {
-                                ProcessAccountStorage::Shared {
-                                    batch: Arc::clone(&batch),
-                                    index,
-                                }
-                            };
-                            if update.removed_storage || !storage.is_empty() {
-                                has_storage.insert(hashed_address);
-                            }
-                            scheduler_ref.push_request_unnotified(
-                                bucket,
-                                WorkerRequest::ProcessAccount {
-                                    prefix: hashed_address,
-                                    parent_state,
-                                    info: update.info.clone(),
-                                    storage,
-                                    removed: false,
-                                    removed_storage: update.removed_storage,
-                                    has_code,
-                                },
-                            );
                         }
                         touched_mask |= 1u16 << bucket;
                     }
                 } else {
-                    for update in updates {
+                    // No storage slots in this batch and flat state cache is inactive: dispatch
+                    // directly without allocating an `Arc` or cloning `AccountInfo`.
+                    for update in updates.accounts {
                         if scheduler_ref.is_shutdown() {
                             break;
                         }
@@ -5971,63 +6298,8 @@ impl Blockchain {
                                     has_code,
                                 },
                             );
-                        } else if update.added_storage.len() > STREAM_ROUTING_SLOT_QUANTUM
-                            || update.added_storage.capacity() > STREAM_ROUTING_SLOT_QUANTUM * 2
-                        {
-                            // Split giant or sparse-capacity owned updates into dense
-                            // `STREAM_ROUTING_SLOT_QUANTUM` chunks on the coordinator thread so
-                            // no worker ever scans an arbitrary-capacity hash table.
-                            if touched_mask != 0 {
-                                scheduler_ref.notify_urgent_mask(touched_mask);
-                                touched_mask = 0;
-                            }
-                            has_storage.insert(hashed_address);
-                            let mut iter = update.added_storage.into_iter();
-                            let first_chunk: Vec<(H256, U256)> =
-                                iter.by_ref().take(STREAM_ROUTING_SLOT_QUANTUM).collect();
-                            scheduler_ref.push_request_unnotified(
-                                bucket,
-                                WorkerRequest::ProcessAccount {
-                                    prefix: hashed_address,
-                                    parent_state,
-                                    info: update.info,
-                                    storage: ProcessAccountStorage::Chunk(first_chunk),
-                                    removed: false,
-                                    removed_storage: update.removed_storage,
-                                    has_code,
-                                },
-                            );
-                            scheduler_ref.notify_urgent_mask(1u16 << bucket);
-                            loop {
-                                if scheduler_ref.is_shutdown() {
-                                    break;
-                                }
-                                let next_chunk: Vec<(H256, U256)> =
-                                    iter.by_ref().take(STREAM_ROUTING_SLOT_QUANTUM).collect();
-                                if next_chunk.is_empty() {
-                                    break;
-                                }
-                                scheduler_ref.push_request_unnotified(
-                                    bucket,
-                                    WorkerRequest::ProcessAccount {
-                                        prefix: hashed_address,
-                                        parent_state: None,
-                                        info: None,
-                                        storage: ProcessAccountStorage::Chunk(next_chunk),
-                                        removed: false,
-                                        removed_storage: false,
-                                        has_code: false,
-                                    },
-                                );
-                                scheduler_ref.notify_urgent_mask(1u16 << bucket);
-                            }
                         } else {
-                            let storage = if update.added_storage.is_empty() {
-                                ProcessAccountStorage::Empty
-                            } else {
-                                ProcessAccountStorage::Owned(update.added_storage)
-                            };
-                            if update.removed_storage || !storage.is_empty() {
+                            if update.removed_storage {
                                 has_storage.insert(hashed_address);
                             }
                             scheduler_ref.push_request_unnotified(
@@ -6036,7 +6308,7 @@ impl Blockchain {
                                     prefix: hashed_address,
                                     parent_state,
                                     info: update.info,
-                                    storage,
+                                    storage: ProcessAccountStorage::Empty,
                                     removed: false,
                                     removed_storage: update.removed_storage,
                                     has_code,
@@ -6057,16 +6329,14 @@ impl Blockchain {
             }
 
             // Execution has finished streaming updates: restore full host affinity on the
-            // coordinator and step the scheduler up to its host-sized drain budget, enqueueing
-            // `FinishRouting` and `CollectState` for all 16 logical shards.
+            // coordinator, push `FinishRouting` + `CollectState` under one inbox lock per shard,
+            // and then transition to `Drain` and wake workers once so every waking worker sees
+            // `FinishRouting` immediately instead of waking prematurely on an empty inbox.
             coord_pin.sync(false);
-            scheduler_ref.enter_drain();
-
             for i in 0..16u8 {
-                scheduler_ref.push_request_unnotified(i, WorkerRequest::FinishRouting);
-                scheduler_ref.push_request_unnotified(i, WorkerRequest::CollectState);
+                scheduler_ref.push_drain_requests_unnotified(i);
             }
-            scheduler_ref.notify_urgent_mask(0xFFFF);
+            scheduler_ref.enter_drain_and_notify_all();
 
             scheduler_ref.wait_until_done();
             if let Some(err) = scheduler_ref.take_error() {
@@ -6243,7 +6513,7 @@ impl Blockchain {
         Self::run_merkleization_bal_from_updates(
             &self.storage,
             self.merkle_pool(),
-            prepared,
+            BalSynthesisBatch::from_map(prepared),
             parent_header.state_root,
             preopened_ctx,
             report_storage_roots,
@@ -6253,7 +6523,7 @@ impl Blockchain {
         )
     }
 
-    /// Validation path synthesizes `BalSynthesisItem`s from the input BAL pre-execution and
+    /// Validation path synthesizes `CompactBalSynthesisItem`s from the input BAL pre-execution and
     /// merkleizes optimistically in parallel with EVM execution. Two gates guard the result:
     /// (1) the EIP-7928 `block_access_list_hash` commitment check, and
     /// (2) the downstream `state_root` comparison against the block header. The parallel
@@ -6272,7 +6542,7 @@ impl Blockchain {
     fn run_merkleization_bal_from_updates(
         storage: &Store,
         merkle_pool: &rayon::ThreadPool,
-        prepared: SeededHashMap<Address, BalSynthesisItem>,
+        mut prepared: BalSynthesisBatch,
         parent_state_root: H256,
         preopened_ctx: Option<TrieReadContext>,
         report_storage_roots: bool,
@@ -6294,12 +6564,13 @@ impl Blockchain {
             None => storage.open_trie_read_context(parent_state_root)?,
         };
 
-        // Batch-hash addresses via SIMD Keccak-256. Bytecode updates are collected in
-        // Stage C from the shard workers' existing parent state-trie reads so no extra
-        // serial parent-account lookups are issued.
-        let mut accounts: Vec<(Address, H256, BalSynthesisItem)> = prepared
-            .into_iter()
-            .map(|(addr, item)| (addr, keccak(addr), item))
+        // Hash addresses into a parallel flat vector without cloning or moving `prepared.items`.
+        // Bytecode updates are collected in Stage C from the shard workers' existing parent
+        // state-trie reads so no extra serial parent-account lookups are issued.
+        let hashed_addresses: Vec<H256> = prepared
+            .items
+            .iter()
+            .map(|item| keccak(item.address))
             .collect();
 
         // === Stage B: Parallel per-account storage root computation ===
@@ -6310,8 +6581,8 @@ impl Blockchain {
         // When hot_indices is empty the behavior is byte-identical to the previous code.
         let mut normal_indices: Vec<usize> = Vec::new();
         let mut hot_indices: Vec<usize> = Vec::new();
-        for (i, (_, _, item)) in accounts.iter().enumerate() {
-            if item.added_storage.len() >= STORAGE_SHARD_THRESHOLD {
+        for (i, item) in prepared.items.iter().enumerate() {
+            if item.storage_len >= STORAGE_SHARD_THRESHOLD {
                 hot_indices.push(i);
             } else {
                 normal_indices.push(i);
@@ -6328,12 +6599,8 @@ impl Blockchain {
         let mut work_indices: Vec<(usize, usize)> = normal_indices
             .iter()
             .map(|&i| {
-                let item = &accounts[i].2;
-                let weight = if !item.added_storage.is_empty() {
-                    1.max(item.added_storage.len())
-                } else {
-                    0
-                };
+                let len = prepared.items[i].storage_len;
+                let weight = if len > 0 { 1.max(len) } else { 0 };
                 (i, weight)
             })
             .collect();
@@ -6355,13 +6622,14 @@ impl Blockchain {
 
         // Compute storage roots in parallel on the persistent `merkle_pool` (avoiding per-block OS
         // thread spawns) with SIMD batched storage-key Keccak-256.
-        let mut storage_roots: Vec<Option<H256>> = vec![None; accounts.len()];
+        let mut storage_roots: Vec<Option<H256>> = vec![None; prepared.items.len()];
         let mut storage_updates: Vec<(H256, Vec<TrieNode>)> = Vec::new();
 
         let active_bins: Vec<Vec<usize>> = bins.into_iter().filter(|b| !b.is_empty()).collect();
         if !active_bins.is_empty() {
             use rayon::prelude::*;
-            let accounts_ref = &accounts;
+            let prepared_ref = &prepared;
+            let hashed_addresses_ref = &hashed_addresses;
             let trie_ctx_ref = &trie_ctx;
             let bin_results: Vec<Vec<(usize, H256, Vec<TrieNode>)>> =
                 merkle_pool.install(|| {
@@ -6374,14 +6642,15 @@ impl Blockchain {
                                 // `block_cache` / `FlatStateCache`.
                                 let mut state_trie: Option<Trie> = None;
                                 for idx in bin {
-                                    let (addr, hashed_address, item) = &accounts_ref[idx];
-                                    if item.added_storage.is_empty() {
+                                    let item = &prepared_ref.items[idx];
+                                    let hashed_address = &hashed_addresses_ref[idx];
+                                    if item.storage_len == 0 {
                                         continue;
                                     }
 
                                     let storage_root = match ethrex_vm::backends::LevmDatabase::cached_account_state(
                                         block_cache,
-                                        *addr,
+                                        item.address,
                                     )
                                     .filter(|_| {
                                         parent_state_cache_consistent(
@@ -6416,13 +6685,11 @@ impl Blockchain {
                                     let mut trie = trie_ctx_ref
                                         .open_storage_trie(*hashed_address, storage_root)?;
 
-                                    // Pre-hash (SIMD batched when >= 2 slots) and sort by trie path
-                                    // so per-slot inserts walk the node arena in order.
-                                    let mut hashed_storage: Vec<(H256, U256)> = item
-                                        .added_storage
-                                        .iter()
-                                        .map(|(k, v)| (keccak(k), *v))
-                                        .collect();
+                                    // Pre-hash via 8-way SIMD batched Keccak-256 directly from the
+                                    // contiguous flat arena slice, then sort by trie path so
+                                    // per-slot inserts walk the node arena in order.
+                                    let mut hashed_storage =
+                                        ShardState::hash_slot_slice(prepared_ref.storage_slice(item));
                                     hashed_storage.sort_unstable_by_key(|a| a.0);
 
                                     if hashed_storage.len() >= STORAGE_PREFETCH_THRESHOLD {
@@ -6461,7 +6728,7 @@ impl Blockchain {
             for results in bin_results {
                 for (idx, root_hash, nodes) in results {
                     storage_roots[idx] = Some(root_hash);
-                    storage_updates.push((accounts[idx].1, nodes));
+                    storage_updates.push((hashed_addresses[idx], nodes));
                 }
             }
         }
@@ -6475,10 +6742,11 @@ impl Blockchain {
             let mut state_trie: Option<Trie> = None;
             for idx in &hot_indices {
                 let idx = *idx;
-                let (addr, hashed_address, item) = &accounts[idx];
+                let item = &prepared.items[idx];
+                let hashed_address = hashed_addresses[idx];
                 let storage_root = match ethrex_vm::backends::LevmDatabase::cached_account_state(
                     block_cache,
-                    *addr,
+                    item.address,
                 )
                 .filter(|_| {
                     parent_state_cache_consistent(
@@ -6512,31 +6780,25 @@ impl Blockchain {
                 };
                 // Slots are sorted by hashed key inside compute_sharded_storage_root
                 // to match Stage B's insert order (cache locality + identical node set).
-                let hashed_storage: Vec<(H256, U256)> = item
-                    .added_storage
-                    .iter()
-                    .map(|(k, v)| (keccak(k), *v))
-                    .collect();
+                let hashed_storage = ShardState::hash_slot_slice(prepared.storage_slice(item));
                 let (root_hash, nodes) = compute_sharded_storage_root_with_ctx(
                     &trie_ctx,
-                    *hashed_address,
+                    hashed_address,
                     storage_root,
                     &hashed_storage,
                 )?;
                 storage_roots[idx] = Some(root_hash);
-                storage_updates.push((*hashed_address, nodes));
+                storage_updates.push((hashed_address, nodes));
             }
         }
 
         // The roots written into the leaves of the accounts whose storage changed, for the
         // flat state cache.
         let reported_storage_roots: Vec<(H256, H256)> = if report_storage_roots {
-            accounts
+            hashed_addresses
                 .iter()
                 .zip(&storage_roots)
-                .filter_map(|((_, hashed_address, _), root)| {
-                    root.map(|root| (*hashed_address, root))
-                })
+                .filter_map(|(&hashed_address, root)| root.map(|root| (hashed_address, root)))
                 .collect()
         } else {
             Vec::new()
@@ -6546,11 +6808,13 @@ impl Blockchain {
 
         // Build per-shard work items
         let mut shards: Vec<Vec<BalStateWorkItem>> = (0..NUM_WORKERS).map(|_| Vec::new()).collect();
-        for (idx, (_, hashed_address, item)) in accounts.iter().enumerate() {
+        for (idx, (item, &hashed_address)) in
+            prepared.items.iter().zip(&hashed_addresses).enumerate()
+        {
             let bucket = (hashed_address.as_fixed_bytes()[0] >> 4) as usize;
             shards[bucket].push(BalStateWorkItem {
                 account_idx: idx,
-                hashed_address: *hashed_address,
+                hashed_address,
                 nonce: item.nonce,
                 balance: item.balance,
                 code_hash: item.code_hash,
@@ -6648,7 +6912,7 @@ impl Blockchain {
             state_updates.extend(state_nodes);
             root.choices[i] = subroot.choices[i].clone();
             for idx in shard_code_indices {
-                let (_, _, item) = &mut accounts[idx];
+                let item = &mut prepared.items[idx];
                 if let Some(ch) = item.code_hash
                     && let Some(code) = item.code.take()
                 {
@@ -6668,8 +6932,8 @@ impl Blockchain {
             state_updates.push((Nibbles::default(), vec![RLP_NULL]));
             *EMPTY_TRIE_HASH
         };
-        // Offload dropping synthesized per-account storage maps off the merkleization thread.
-        defer_drop_bal_synthesis_accounts(accounts);
+        // Offload dropping synthesized BAL buffers off the merkleization thread.
+        defer_drop_bal_synthesis_accounts(prepared);
 
         Ok((
             AccountUpdatesList {
@@ -6718,7 +6982,8 @@ impl Blockchain {
         let trie = self
             .storage
             .state_trie(first_block_header.parent_hash)
-            .map_err(|_| ChainError::ParentStateNotFound)?
+            // A failed read stays a storage error; only an absent state is missing.
+            .map_err(ChainError::StoreError)?
             .ok_or(ChainError::ParentStateNotFound)?;
         let initial_state_root = trie.hash_no_commit(&NativeCrypto);
 
@@ -6913,7 +7178,7 @@ impl Blockchain {
             let (new_state_trie_witness, updated_trie) = TrieLogger::open_trie(
                 self.storage
                     .state_trie(block.header.hash())
-                    .map_err(|_| ChainError::ParentStateNotFound)?
+                    .map_err(ChainError::StoreError)?
                     .ok_or(ChainError::ParentStateNotFound)?,
             );
 
@@ -7075,7 +7340,8 @@ impl Blockchain {
             None => self
                 .storage
                 .state_trie(parent_header.hash())
-                .map_err(|_| ChainError::ParentStateNotFound)?
+                // A failed read stays a storage error; only an absent state is missing.
+                .map_err(ChainError::StoreError)?
                 .ok_or(ChainError::ParentStateNotFound)?,
         };
         let initial_state_root = trie.hash_no_commit(&NativeCrypto);
@@ -7395,6 +7661,31 @@ impl Blockchain {
         .map_err(|e| e.into())
     }
 
+    fn store_block_arc_with_depth_and_parent_root(
+        &self,
+        block: Arc<Block>,
+        account_updates_list: AccountUpdatesList,
+        execution_result: BlockExecutionResult,
+        commit_depth: Option<usize>,
+        parent_state_root: H256,
+    ) -> Result<(), ChainError> {
+        // Check state root matches the one in block header
+        validate_state_root(&block.header, account_updates_list.state_trie_hash)?;
+
+        self.storage
+            .store_single_block_updates_arc_with_parent_state_root(
+                block,
+                execution_result.receipts,
+                account_updates_list.state_updates,
+                account_updates_list.storage_updates,
+                account_updates_list.wiped_storages,
+                account_updates_list.code_updates,
+                commit_depth,
+                parent_state_root,
+            )
+            .map_err(|e| e.into())
+    }
+
     pub fn add_block(&self, block: Block) -> Result<(), ChainError> {
         let since = Instant::now();
         let (res, updates) = self.execute_block(&block)?;
@@ -7437,8 +7728,8 @@ impl Blockchain {
         block: Block,
         bal: Option<Arc<BlockAccessList>>,
     ) -> Result<(), ChainError> {
-        let (_, _, result, deferred_logs) = self.add_block_pipeline_inner(
-            block,
+        let (_, _, result, deferred_logs, post_valid_cleanup) = self.add_block_pipeline_inner(
+            SizedBlock::new(block),
             bal,
             false,
             None,
@@ -7446,6 +7737,7 @@ impl Blockchain {
             BodyCheck::Verify,
             PayloadTelemetry::default(),
         )?;
+        post_valid_cleanup.finish();
         if let Some(logs) = deferred_logs {
             logs.emit();
         }
@@ -7494,27 +7786,31 @@ impl Blockchain {
         commit_depth: usize,
         body_check: BodyCheck,
     ) -> Result<Option<BlockAccessList>, ChainError> {
-        let fallback_block = bal.as_ref().map(|_| block.clone());
-        let (produced_bal, _, result, deferred_logs) = match self.add_block_pipeline_inner(
-            block,
-            bal,
-            false,
-            Some(commit_depth),
-            None,
-            body_check,
-            PayloadTelemetry::default(),
-        ) {
+        let sized_block = SizedBlock::new(block);
+        let fallback_block = bal.as_ref().map(|_| sized_block.clone());
+        let (produced_bal, _, result, deferred_logs, post_valid_cleanup) = match self
+            .add_block_pipeline_inner(
+                sized_block,
+                bal,
+                false,
+                Some(commit_depth),
+                None,
+                body_check,
+                PayloadTelemetry::default(),
+            ) {
             Ok(outcome) => outcome,
             Err(ChainError::EvmError(EvmError::Custom(_))) if fallback_block.is_some() => {
-                let (produced_bal, _, result, deferred_logs) = self.add_block_pipeline_inner(
-                    fallback_block.expect("fallback block was checked above"),
-                    None,
-                    false,
-                    Some(commit_depth),
-                    None,
-                    body_check,
-                    PayloadTelemetry::default(),
-                )?;
+                let (produced_bal, _, result, deferred_logs, post_valid_cleanup) = self
+                    .add_block_pipeline_inner(
+                        fallback_block.expect("fallback block was checked above"),
+                        None,
+                        false,
+                        Some(commit_depth),
+                        None,
+                        body_check,
+                        PayloadTelemetry::default(),
+                    )?;
+                post_valid_cleanup.finish();
                 if let Some(logs) = deferred_logs {
                     logs.emit();
                 }
@@ -7523,6 +7819,7 @@ impl Blockchain {
             }
             Err(error) => return Err(error),
         };
+        post_valid_cleanup.finish();
         if let Some(logs) = deferred_logs {
             logs.emit();
         }
@@ -7541,15 +7838,17 @@ impl Blockchain {
         block: Block,
         bal: Option<Arc<BlockAccessList>>,
     ) -> Result<Option<BlockAccessList>, ChainError> {
-        let (produced_bal, _, result, deferred_logs) = self.add_block_pipeline_inner(
-            block,
-            bal,
-            false,
-            None,
-            None,
-            BodyCheck::Verify,
-            PayloadTelemetry::default(),
-        )?;
+        let (produced_bal, _, result, deferred_logs, post_valid_cleanup) = self
+            .add_block_pipeline_inner(
+                SizedBlock::new(block),
+                bal,
+                false,
+                None,
+                None,
+                BodyCheck::Verify,
+                PayloadTelemetry::default(),
+            )?;
+        post_valid_cleanup.finish();
         if let Some(logs) = deferred_logs {
             logs.emit();
         }
@@ -7626,35 +7925,75 @@ impl Blockchain {
         bal: Option<Arc<BlockAccessList>>,
         parent_header: Option<BlockHeader>,
         collect_witness: bool,
-        mut telemetry: PayloadTelemetry,
+        telemetry: PayloadTelemetry,
     ) -> (
         Result<Option<ExecutionWitness>, ChainError>,
         Option<DeferredBlockLogs>,
     ) {
-        let _fg_guard = self.enter_foreground_activity();
+        let (result, deferred_logs, post_valid_cleanup) = self
+            .add_block_pipeline_from_payload_with_deferred_cleanup(
+                SizedBlock::new(block),
+                bal,
+                parent_header,
+                collect_witness,
+                telemetry,
+            );
+        if let Some(cleanup) = post_valid_cleanup {
+            cleanup.finish();
+        }
+        (result, deferred_logs)
+    }
+
+    /// Hot-path Engine API entry point accepting [`SizedBlock`] (immutable `Arc<Block>` shared with
+    /// cancellable early ECDSA recovery and staged zero-copy into `BlockDataBuffer`, structurally
+    /// paired at decode time with its exact RLP byte length for O(1) Osaka `MAX_RLP_BLOCK_SIZE`
+    /// validation), and returning [`PostValidCleanup`] so `block_executor` can run non-consensus
+    /// teardown (`warm_handle.join`, `teardown_pipeline_caches`, `flat_state.enqueue_internal`)
+    /// strictly AFTER `notify.send(VALID)` and strictly BEFORE triggering the mempool prewarmer or
+    /// dequeuing the next block.
+    ///
+    /// All crash-safety and visibility boundaries (`validate_state_root`, `can_extend_state_root`,
+    /// witness/BAL persistence, `pending_trie_roots.register`, `BlockDataBuffer::insert`, and
+    /// `persist_tx.send(PersistMessage::Block)`) still complete synchronously BEFORE this returns.
+    pub fn add_block_pipeline_from_payload_with_deferred_cleanup(
+        &self,
+        sized_block: SizedBlock,
+        bal: Option<Arc<BlockAccessList>>,
+        parent_header: Option<BlockHeader>,
+        collect_witness: bool,
+        mut telemetry: PayloadTelemetry,
+    ) -> (
+        Result<Option<ExecutionWitness>, ChainError>,
+        Option<DeferredBlockLogs>,
+        Option<PostValidCleanup>,
+    ) {
+        let fg_guard = self.enter_foreground_activity();
         telemetry.is_payload = true;
-        let (_, witness, result, deferred_logs) = match self.add_block_pipeline_inner(
-            block,
-            bal,
-            collect_witness,
-            None,
-            parent_header,
-            BodyCheck::DerivedFromBody,
-            telemetry,
-        ) {
+        let (_, witness, result, deferred_logs, mut post_valid_cleanup) = match self
+            .add_block_pipeline_inner(
+                sized_block,
+                bal,
+                collect_witness,
+                None,
+                parent_header,
+                BodyCheck::DerivedFromBody,
+                telemetry,
+            ) {
             Ok(outcome) => outcome,
-            Err(err) => return (Err(err), None),
+            Err(err) => return (Err(err), None, None),
         };
+        post_valid_cleanup.attach_fg_guard(fg_guard);
         if let Err(err) = result {
-            return (Err(err), deferred_logs);
+            post_valid_cleanup.finish();
+            return (Err(err), deferred_logs, None);
         }
         if !collect_witness {
-            return (Ok(None), deferred_logs);
+            return (Ok(None), deferred_logs, Some(post_valid_cleanup));
         }
         let witness_res = witness.map(Some).ok_or_else(|| {
             ChainError::Custom("Block executed with witness collection but produced none".into())
         });
-        (witness_res, deferred_logs)
+        (witness_res, deferred_logs, Some(post_valid_cleanup))
     }
 
     /// Same as [`add_block_pipeline`] but returns the execution witness produced
@@ -7664,15 +8003,17 @@ impl Blockchain {
         block: Block,
         bal: Option<Arc<BlockAccessList>>,
     ) -> Result<ExecutionWitness, ChainError> {
-        let (_, witness, result, deferred_logs) = self.add_block_pipeline_inner(
-            block,
-            bal,
-            true,
-            None,
-            None,
-            BodyCheck::Verify,
-            PayloadTelemetry::default(),
-        )?;
+        let (_, witness, result, deferred_logs, post_valid_cleanup) = self
+            .add_block_pipeline_inner(
+                SizedBlock::new(block),
+                bal,
+                true,
+                None,
+                None,
+                BodyCheck::Verify,
+                PayloadTelemetry::default(),
+            )?;
+        post_valid_cleanup.finish();
         if let Some(logs) = deferred_logs {
             logs.emit();
         }
@@ -7695,7 +8036,7 @@ impl Blockchain {
     #[allow(clippy::too_many_arguments)]
     fn add_block_pipeline_inner(
         &self,
-        block: Block,
+        sized_block: SizedBlock,
         bal: Option<Arc<BlockAccessList>>,
         force_witness: bool,
         commit_depth: Option<usize>,
@@ -7703,6 +8044,7 @@ impl Blockchain {
         body_check: BodyCheck,
         payload_telemetry: PayloadTelemetry,
     ) -> Result<AddBlockPipelineInnerResult, ChainError> {
+        let block = sized_block.block();
         // Capture setup clock, thread-local trie-wait baseline, and persist backlog before
         // touching parent state or executing — only when Prometheus metrics or performance
         // logs are enabled so disabled builds incur zero extra clock/atomic/TLS reads.
@@ -7733,11 +8075,16 @@ impl Blockchain {
             Some(header) if header.hash() == block.header.parent_hash => header,
             _ => match find_parent_header(&block.header, &self.storage) {
                 Ok(header) => header,
-                Err(_) => {
-                    // If the parent is not present, we store it as pending.
-                    self.storage.add_pending_block(block)?;
+                // If the parent is not present, we store it as pending.
+                Err(ChainError::ParentNotFound) => {
+                    let pending_block = Arc::try_unwrap(sized_block.into_block())
+                        .unwrap_or_else(|arc| (*arc).clone());
+                    self.storage.add_pending_block(pending_block)?;
                     return Err(ChainError::ParentNotFound);
                 }
+                // A failed read is not a missing parent: reporting it as one would
+                // start a sync (or skip an import file) over a fault of this node.
+                Err(error) => return Err(error),
             },
         };
 
@@ -7746,10 +8093,11 @@ impl Blockchain {
         let parent_state_root = parent_header.state_root;
         let parent_gas_used = parent_header.gas_used;
         let parent_hash = parent_header.hash();
+        let chain_config = self.storage.get_chain_config();
         let is_first_amsterdam_block = matches!(self.options.r#type, BlockchainType::L1)
             && !glamsterdam::shown()
             && glamsterdam::is_first_amsterdam_block(
-                &self.storage.get_chain_config(),
+                &chain_config,
                 parent_header.timestamp,
                 block.header.timestamp,
             );
@@ -7757,19 +8105,70 @@ impl Blockchain {
         let should_store_witness = self.options.precompute_witnesses && self.is_synced();
         let collect_witness = should_store_witness || force_witness;
 
-        // Pin an extendable parent state snapshot ONCE before execution and share it across
-        // execution (`StoreVmDatabase::from_state_view`), merkleization (`TrieReadContext`), and
-        // witness generation. If the parent state is absent, orphaned, or an unextendable
-        // empty-root fork over non-empty disk, return `ChainError::ParentStateNotFound`; once
-        // pinned, every pipeline stage reads the exact same consistent snapshot regardless of
-        // subsequent flushes.
-        let parent_state_view = Arc::new(
-            self.storage
-                .extendable_state_view(parent_state_root)?
-                .ok_or(ChainError::ParentStateNotFound)?,
-        );
+        // Check/take a matching `PrewarmedEntry` BEFORE calling `extendable_state_view`.
+        // When `(parent_hash, parent_state_root, fork)` matches, `commit_generation` is even
+        // and unchanged, flat-KV generation is still valid, and `can_extend_state_root` holds,
+        // reuse the prewarmer's already-pinned `Arc<StateView>` directly — skipping a throwaway
+        // RocksDB snapshot + throwaway `StoreVmDatabase` on Core 0. Fall back cleanly to
+        // `extendable_state_view` on any mismatch.
+        let block_fork = chain_config.fork(block.header.timestamp);
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut prewarmed = if collect_witness {
+            // Witness execution starts cold, but still evicts any expired entry off-lock so
+            // repeated witness blocks cannot pin an old RocksDB snapshot across slots.
+            #[cfg(feature = "rayon")]
+            self.prewarmed.evict_expired(now_unix, 0);
+            None
+        } else {
+            self.prewarmed
+                .take_matching_or_evict_expired(parent_hash, block_fork, now_unix)
+        };
+        let reused_state_view = match prewarmed.as_ref() {
+            Some(entry) if !collect_witness && entry.parent_state_root == parent_state_root => {
+                match entry.state_view.as_ref() {
+                    Some(view)
+                        if self.storage.can_reuse_state_view(
+                            view,
+                            parent_state_root,
+                            entry.commit_generation,
+                        )? =>
+                    {
+                        #[cfg(test)]
+                        PREWARM_STATE_VIEW_REUSE_HITS.with(|c| c.set(c.get().saturating_add(1)));
+                        Some(Arc::clone(view))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        // If a prewarmed entry was present but rejected by `can_reuse_state_view` (e.g. flat-KV
+        // invalidation, commit_generation bump, or root mismatch), discard the entire entry so
+        // execution NEVER installs `entry.cache` backed by the rejected snapshot while
+        // merkleization uses a fresh pin.
+        if reused_state_view.is_none() {
+            prewarmed = None;
+        }
+
+        // Pin an extendable parent state snapshot ONCE before execution (or reuse the verified
+        // prewarmed snapshot above) and share it across execution (`StoreVmDatabase`),
+        // merkleization (`TrieReadContext`), and witness generation. If the parent state is
+        // absent, orphaned, or an unextendable empty-root fork over non-empty disk, return
+        // `ChainError::ParentStateNotFound`; once pinned, every pipeline stage reads the exact
+        // same consistent snapshot regardless of subsequent flushes.
+        let parent_state_view = match reused_state_view {
+            Some(view) => view,
+            None => Arc::new(
+                self.storage
+                    .extendable_state_view(parent_state_root)?
+                    .ok_or(ChainError::ParentStateNotFound)?,
+            ),
+        };
         let parent_trie_ctx = parent_state_view.trie_read_context();
-        let witness_trie_ctx = collect_witness.then(|| parent_trie_ctx.clone());
+        let mut witness_trie_ctx = collect_witness.then(|| parent_trie_ctx.clone());
 
         let (vm, logger) = if collect_witness {
             // If witness pre-generation is enabled, we wrap the db with a logger
@@ -7790,13 +8189,20 @@ impl Blockchain {
                 BlockchainType::L2(l2_config) => Evm::new_from_db_for_l2(
                     logger.clone(),
                     *l2_config.fee_config.read().map_err(|_| {
-                        EvmError::Custom("Fee config lock was poisoned".to_string())
+                        EvmError::Internal("Fee config lock was poisoned".to_string())
                     })?,
                     ethrex_crypto::native_crypto_arc(),
                 ),
             };
             attach_stateless_validator(&mut vm);
             (vm, Some(logger))
+        } else if prewarmed.is_some() {
+            // `execute_block_pipeline` immediately installs `prewarmed.cache.direct_flat_view()`
+            // as `vm.db.store` before execution begins; skip constructing a throwaway
+            // `StoreVmDatabase` + `BTreeMap` + locks on Core 0.
+            drop(parent_state_view);
+            let vm = self.new_evm_pooled(PrewarmPlaceholderVmDb)?;
+            (vm, None)
         } else {
             let vm_db = StoreVmDatabase::from_state_view(
                 self.storage.clone(),
@@ -7809,11 +8215,7 @@ impl Blockchain {
 
         // Keep a copy of the input BAL Arc for the post-execution BAL store call below.
         // `execute_block_pipeline` takes ownership; this clone is a cheap pointer bump.
-        // Wrap `block` in `Arc<Block>` so the persistent `warmer-coord` thread can borrow it
-        // without cloning `Block`, then recover owned `Block` via `Arc::try_unwrap` before
-        // `store_block_with_depth_and_parent_root` once `execute_block_pipeline` joins the warmer.
         let input_bal = bal.clone();
-        let block = Arc::new(block);
         let (
             res,
             account_updates_list,
@@ -7825,15 +8227,17 @@ impl Blockchain {
             warmer_timing,
             merkle_trie_wait_us,
             flat_state_changes,
+            mut deferred_teardown,
         ) = {
             self.execute_block_pipeline(
-                &block,
+                &sized_block,
                 &parent_header,
                 parent_trie_ctx,
                 vm,
                 bal,
                 collect_witness,
                 body_check,
+                prewarmed,
             )?
         };
 
@@ -7862,14 +8266,16 @@ impl Blockchain {
         {
             let generated_witness = self.generate_witness_from_account_updates_inner(
                 account_updates,
-                &block,
+                block,
                 parent_header,
                 &logger,
                 witness_trie_ctx.as_ref(),
             )?;
-            // Release the witness logger's pinned storage snapshot before checking extendability
-            // or persisting the witness/block.
+            // Release both the witness logger's and `witness_trie_ctx`'s pinned storage
+            // snapshots before checking extendability or persisting the witness/block so
+            // copy-on-write in-memory backends do not clone the database during writes.
             drop(logger);
+            drop(witness_trie_ctx.take());
             // Re-check parent extendability after witness generation before persisting any
             // artifact or staging the block.
             if !self.storage.can_extend_state_root(parent_state_root)? {
@@ -7889,6 +8295,25 @@ impl Blockchain {
                 (false, false) => {}
             }
         };
+        // Ensure `witness_trie_ctx` is dropped even if `logger` or `accumulated_updates` was `None`.
+        drop(witness_trie_ctx);
+
+        // Pre-compute any Amsterdam BAL before staging the block.
+        let effective_bal = chain_config
+            .is_amsterdam_activated(block.header.timestamp)
+            .then(|| produced_bal.as_ref().or(input_bal.as_deref()))
+            .flatten();
+        let encoded_bal = effective_bal.map(RLPEncode::encode_to_vec);
+        let _bal_size_bytes = encoded_bal.as_ref().map_or(0, Vec::len);
+
+        // On copy-on-write in-memory backends (`EngineType::InMemory`), holding an execution read
+        // snapshot across either synchronous witness/BAL writes OR asynchronous persist-worker
+        // `flush_block_data` writes forces `Arc::make_mut` to clone the entire database under the
+        // write lock. Release execution snapshots before staging on COW backends while keeping
+        // teardown strictly deferred past `notify.send(VALID)` on RocksDB.
+        if self.storage.uses_cow_snapshots() {
+            deferred_teardown.finish();
+        }
 
         // Store any validated witness BEFORE staging the block (matching baseline error timing so
         // a witness serialization/DB failure fails before staging block data or queuing trie
@@ -7897,15 +8322,6 @@ impl Blockchain {
             self.storage.store_witness(block_hash, block_number, w)?;
         }
 
-        // Pre-compute and persist the validated BAL before `block` is moved into storage.
-        let effective_bal = self
-            .storage
-            .get_chain_config()
-            .is_amsterdam_activated(block.header.timestamp)
-            .then(|| produced_bal.as_ref().or(input_bal.as_deref()))
-            .flatten();
-        let encoded_bal = effective_bal.map(RLPEncode::encode_to_vec);
-        let _bal_size_bytes = encoded_bal.as_ref().map_or(0, Vec::len);
         if let Some(encoded) = encoded_bal
             && let Err(err) = self
                 .storage
@@ -7914,20 +8330,33 @@ impl Blockchain {
             warn!("Failed to store block access list for block {block_hash}: {err}");
         }
 
-        let block = Arc::try_unwrap(block).unwrap_or_else(|arc| (*arc).clone());
-        let result = self.store_block_with_depth_and_parent_root(
-            block,
+        // Stage `Arc<Block>` directly into `BlockDataBuffer` and enqueue `PersistMessage::Block`
+        // without waiting for `warm_handle` or early ECDSA recovery to drop their `Arc<Block>`
+        // clones.
+        let result = self.store_block_arc_with_depth_and_parent_root(
+            sized_block.into_block(),
             account_updates_list,
             res,
             commit_depth,
-            Some(parent_state_root),
+            parent_state_root,
         );
-        // Only a block whose state root checked out moves the flat state cache.
-        if result.is_ok()
-            && let Some(changes) = flat_state_changes
-        {
-            self.flat_state.enqueue_internal(changes);
-        }
+        // Only a block whose state root checked out AND storage succeeded moves the flat state
+        // cache. Hand off `flat_state_changes` + `deferred_teardown` inside `PostValidCleanup` so
+        // `block_executor` can run them immediately AFTER `notify.send(VALID)` and strictly
+        // BEFORE `prewarmer.trigger` or dequeuing block `N+1` (while direct callers run them on
+        // drop/finish before returning).
+        let post_valid_cleanup = PostValidCleanup {
+            inner: Some(PostValidCleanupInner {
+                teardown: deferred_teardown,
+                flat_state: Arc::clone(&self.flat_state),
+                flat_state_changes: if result.is_ok() {
+                    flat_state_changes
+                } else {
+                    None
+                },
+                _fg_guard: None,
+            }),
+        };
 
         let perf_logs = if let Some(setup_start) = setup_start {
             let stored = Instant::now();
@@ -8090,7 +8519,13 @@ impl Blockchain {
             METRICS_BAL.slot_count.set(slot_count as i64);
         });
 
-        Ok((produced_bal, witness, result, deferred_logs))
+        Ok((
+            produced_bal,
+            witness,
+            result,
+            deferred_logs,
+            post_valid_cleanup,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9184,6 +9619,9 @@ impl Blockchain {
                         }
                         // Simulation passed flag is false: evict.
                         Ok(_) => true,
+                        // A failed read says nothing about the tx: keep it, as
+                        // for the balance read above.
+                        Err(error) if error.is_local_failure() => false,
                         // A simulation error means the prefix can no longer be
                         // validated against the new state: evict (conservative).
                         Err(_) => true,
@@ -10112,18 +10550,22 @@ fn parent_state_cache_consistent(
 /// reallocates/rehashes) so drain commit can pack small tries into SIMD batches while committing
 /// hot tries incrementally in bounded node/tombstone chunks without monopolizing a worker.
 struct ShardStorageTrie {
-    trie: Trie,
+    trie: ethrex_storage::store::PinnedStorageTrie,
     dirty_slots: usize,
     tombstones: std::collections::BTreeSet<H256>,
 }
 
 impl ShardStorageTrie {
-    fn new(trie: Trie) -> Self {
+    fn new(trie: ethrex_storage::store::PinnedStorageTrie) -> Self {
         Self {
             trie,
             dirty_slots: 0,
             tombstones: std::collections::BTreeSet::new(),
         }
+    }
+
+    fn new_empty(prefix: H256) -> Self {
+        Self::new(ethrex_storage::store::PinnedStorageTrie::new_empty(prefix))
     }
 }
 
@@ -10141,25 +10583,26 @@ struct PendingStorageCommit {
 impl PendingStorageCommit {
     fn start(
         prefix: H256,
-        mut entry: ShardStorageTrie,
+        entry: ShardStorageTrie,
         failed_payload: &mut Option<Box<dyn Send>>,
     ) -> Result<Self, StoreError> {
-        let root_node = match entry.trie.root_node() {
+        let root_node = match entry.trie.trie().root_node() {
             Ok(node) => node,
             Err(err) => {
                 park_failed_payload(entry, failed_payload);
                 return Err(err.into());
             }
         };
-        entry.trie.root = NodeRef::default();
+        let mut trie = entry.trie.into_trie();
+        trie.root = NodeRef::default();
         let root = branchify(
             root_node
                 .map(Arc::unwrap_or_clone)
                 .unwrap_or_else(|| Node::Branch(Box::default())),
         );
-        // `entry.trie.root` is now empty and `insert_untracked`/`remove_untracked` left its
-        // internal sets empty, so dropping `entry.trie` releases `TrieDB` inline in O(1).
-        drop(entry.trie);
+        // `trie.root` is now empty and `insert_untracked`/`remove_untracked` left its
+        // internal sets empty, so dropping `trie` releases `TrieDB` inline in O(1).
+        drop(trie);
         Ok(Self {
             prefix,
             root,
@@ -10177,6 +10620,11 @@ struct PendingLocalCommit {
     prefix: H256,
     trie: Trie,
     node_chunks: std::collections::LinkedList<Vec<TrieNode>>,
+    /// Whether `(Nibbles::default(), vec![RLP_NULL])` has already been emitted for an empty root.
+    emitted_empty_root: bool,
+    /// Lazy tombstone iterator populated during `finalize_local_storage_account` from deduplicated
+    /// zero-valued slots so tombstone rows are constructed strictly within the per-claim op budget.
+    tombstones: std::vec::IntoIter<H256>,
 }
 
 /// Incremental bounded commit state for a shard's final state subtrie (`CollectState`),
@@ -10219,13 +10667,14 @@ impl PendingStateCommit {
         })
     }
 
-    fn advance(&mut self, index: u8) -> bool {
+    fn advance(&mut self, index: u8, budget: usize) -> bool {
+        let budget = budget.max(1);
         if !self.trie_committed {
             let mut chunk = Vec::new();
             self.trie_committed = self.root.choices[index as usize].commit_sequential_budgeted(
                 Nibbles::from_hex(vec![index]),
                 &mut chunk,
-                STREAM_COMMIT_NODE_QUANTUM,
+                budget,
                 &NativeCrypto,
             );
             if !chunk.is_empty() {
@@ -10235,13 +10684,65 @@ impl PendingStateCommit {
             return self.trie_committed && self.tombstones.len() == 0;
         }
         let mut chunk = Vec::new();
-        for key in self.tombstones.by_ref().take(STREAM_COMMIT_NODE_QUANTUM) {
+        for key in self.tombstones.by_ref().take(budget) {
             chunk.push((Nibbles::from_bytes(key.as_bytes()), Vec::new()));
         }
         if !chunk.is_empty() {
             self.node_chunks.push_back(chunk);
         }
         self.tombstones.len() == 0
+    }
+}
+
+/// Unwind-safe RAII guard holding `ShardStorageTrie` entries temporarily detached from
+/// `ShardState::storage_tries` during cross-contract `prefetch_pinned_storage_tries_batch`.
+/// Whether the call returns `Ok`, returns `Err`, or unwinds on panic, `Drop` unconditionally
+/// restores every detached entry back into `storage_tries` so no prefetched trie is ever dropped
+/// synchronously on a worker thread before `scheduler.fail` publishes shutdown.
+struct StagedShardedTries<'a, Meta> {
+    storage_tries: &'a mut std::collections::BTreeMap<H256, ShardStorageTrie>,
+    entries: Vec<(H256, ShardStorageTrie, Vec<Nibbles>, Meta)>,
+}
+
+impl<Meta> Drop for StagedShardedTries<'_, Meta> {
+    fn drop(&mut self) {
+        for (prefix, entry, _, _) in self.entries.drain(..) {
+            self.storage_tries.insert(prefix, entry);
+        }
+    }
+}
+
+/// Unwind-safe RAII guard holding local [`ethrex_storage::store::PinnedStorageTrie`]s temporarily
+/// detached from `ShardState::local_accounts` during background cross-contract prefetch.
+struct StagedLocalTries<'a> {
+    local_accounts: &'a mut std::collections::BTreeMap<H256, LocalStorageAccount>,
+    entries: Vec<(H256, ethrex_storage::store::PinnedStorageTrie, Vec<Nibbles>)>,
+}
+
+impl Drop for StagedLocalTries<'_> {
+    fn drop(&mut self) {
+        for (prefix, trie, _) in self.entries.drain(..) {
+            if let Some(local) = self.local_accounts.get_mut(&prefix) {
+                local.trie = Some(trie);
+            }
+        }
+    }
+}
+
+/// Unwind-safe RAII guard holding claimed `(H256, LocalStorageAccount)` entries inside
+/// `finalize_local_batch`. On `Err`, shutdown, OR panic unwind, `Drop` unconditionally parks any
+/// remaining entries into `failed_payload` (shard-owned) so prefetched local tries are never
+/// dropped synchronously on a worker thread before `scheduler.fail` publishes shutdown.
+struct ClaimedLocalGuard<'a> {
+    failed_payload: &'a mut Option<Box<dyn Send>>,
+    entries: VecDeque<(H256, LocalStorageAccount)>,
+}
+
+impl Drop for ClaimedLocalGuard<'_> {
+    fn drop(&mut self) {
+        if !self.entries.is_empty() {
+            park_failed_payload(std::mem::take(&mut self.entries), self.failed_payload);
+        }
     }
 }
 
@@ -10257,33 +10758,10 @@ fn get_or_open_storage_trie<'a>(
     match storage_tries.entry(prefix) {
         std::collections::btree_map::Entry::Occupied(e) => Ok(e.into_mut()),
         std::collections::btree_map::Entry::Vacant(e) => {
-            let trie = match handoff {
-                Some(h) => {
-                    trie_ctx.open_storage_trie_with_handoff(prefix, storage_root, h, true)?
-                }
-                None => trie_ctx.open_storage_trie(prefix, storage_root)?,
-            };
+            let trie = trie_ctx.open_pinned_storage_trie(prefix, storage_root, handoff, true)?;
             Ok(e.insert(ShardStorageTrie::new(trie)))
         }
     }
-}
-
-/// Prefetch storage trie paths for `keys` into `trie` without mutating any trie nodes or
-/// collapsing branches, overlapping `STORAGE_TRIE_NODES` RocksDB reads + RLP decoding with
-/// execution while guaranteeing 100% canonical node diffs at finalization.
-fn prefetch_storage_keys(trie: &mut Trie, keys: &[H256]) -> Result<(), StoreError> {
-    if keys.is_empty() || !trie.root.is_valid() {
-        return Ok(());
-    }
-    let mut sorted_keys = keys.to_vec();
-    sorted_keys.sort_unstable();
-    sorted_keys.dedup();
-    let paths: Vec<Nibbles> = sorted_keys
-        .iter()
-        .map(|k| Nibbles::from_bytes(k.as_bytes()))
-        .collect();
-    trie.prefetch_sorted(&paths)?;
-    Ok(())
 }
 
 /// Apply deduplicated (last-write-wins) final storage slot updates to `trie`.
@@ -10292,6 +10770,7 @@ fn prefetch_storage_keys(trie: &mut Trie, keys: &[H256]) -> Result<(), StoreErro
 /// `trie.remove(...)` (and any later non-zero `trie.insert(...)` for the same key automatically
 /// cancels that tombstone), so flat-KV tombstones survive temporary empty-trie transitions
 /// including post-wipe deduplication batches.
+#[cfg(test)]
 fn apply_storage_slots(
     trie: &mut Trie,
     mut slots: Vec<(H256, U256)>,
@@ -10342,7 +10821,7 @@ fn apply_storage_slots(
 ///
 /// Mid-block overlap (`ExecWarming`, `ExecPostWarm`, and `STREAM_STORAGE_FLUSH_BATCH` threshold)
 /// prefetches `unprefetched_keys` in chunks of at most `STREAM_STORAGE_FLUSH_BATCH` into
-/// `storage_tries[prefix]` via `Trie::prefetch_sorted` (zero trie mutation or branch collapse),
+/// `storage_tries[prefix]` via `TrieReadContext::prefetch_pinned_storage_tries_batch` (zero trie mutation or branch collapse),
 /// while `final_slots` (`BTreeMap`) maintains last-write-wins ordered final slot values with
 /// strictly O(log N) worst-case per-slot updates (zero full-table reallocation/rehashing on hot
 /// accounts, zero sparse hash gaps on drain, and ascending hashed-key locality during application).
@@ -10352,38 +10831,43 @@ struct ShardedStorageBuffer {
     unprefetched_keys: Vec<H256>,
 }
 
-/// Prefetch a bounded chunk from the tail so a large backlog never has to be moved.
-fn prefetch_sharded_keys(
-    trie: &mut Trie,
-    keys: &mut Vec<H256>,
-    max_keys: usize,
-) -> Result<usize, StoreError> {
-    let count = keys.len().min(max_keys).min(STREAM_STORAGE_FLUSH_BATCH);
-    let remaining = keys.len() - count;
-    prefetch_storage_keys(trie, &keys[remaining..])?;
-    keys.truncate(remaining);
-    Ok(count)
-}
-
 /// Prefetch one chunk of unprefetched keys in `buf` into `storage_tries[prefix]`.
+/// Honors `cancel` between BFS levels and leaves `buf.unprefetched_keys` intact if cancelled.
 fn prefetch_sharded_buffer(
     storage_tries: &mut std::collections::BTreeMap<H256, ShardStorageTrie>,
     trie_ctx: &TrieReadContext,
     handoff: Option<&Arc<ethrex_storage::PrewarmedTrieHandoff>>,
     prefix: H256,
     buf: &mut ShardedStorageBuffer,
-) -> Result<(), StoreError> {
-    if buf.unprefetched_keys.is_empty() {
-        return Ok(());
+    cancel: Option<&AtomicBool>,
+) -> Result<bool, StoreError> {
+    if buf.unprefetched_keys.is_empty() || cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Ok(false);
     }
     let entry =
         get_or_open_storage_trie(storage_tries, trie_ctx, handoff, prefix, buf.storage_root)?;
-    prefetch_sharded_keys(
-        &mut entry.trie,
-        &mut buf.unprefetched_keys,
-        STREAM_STORAGE_FLUSH_BATCH,
-    )?;
-    Ok(())
+    let count = buf.unprefetched_keys.len().min(STREAM_STORAGE_FLUSH_BATCH);
+    let remaining = buf.unprefetched_keys.len() - count;
+    if entry.trie.root_is_valid() {
+        let mut keys = buf.unprefetched_keys[remaining..].to_vec();
+        keys.sort_unstable();
+        keys.dedup();
+        let paths: Vec<Nibbles> = keys
+            .into_iter()
+            .map(|k| Nibbles::from_bytes(k.as_bytes()))
+            .collect();
+        trie_ctx.prefetch_pinned_storage_tries_batch(
+            handoff,
+            &mut [(&mut entry.trie, paths.as_slice())],
+            true,
+            cancel,
+        )?;
+    }
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Ok(false);
+    }
+    buf.unprefetched_keys.truncate(remaining);
+    Ok(true)
 }
 
 /// Lazy O(1)-setup chunked finalizer for a single sharded storage buffer during drain so even a
@@ -10454,8 +10938,9 @@ impl PendingWorkerDrop {
         }
     }
 
-    fn from_storage_trie(mut st: ShardStorageTrie) -> Self {
-        let root = std::mem::take(&mut st.trie.root);
+    fn from_storage_trie(st: ShardStorageTrie) -> Self {
+        let mut trie = st.trie.into_trie();
+        let root = std::mem::take(&mut trie.root);
         Self::TrieNodes {
             root,
             stack: Vec::new(),
@@ -10856,14 +11341,24 @@ impl PendingShardedFinalize {
         buf: ShardedStorageBuffer,
         failed_payload: &mut Option<Box<dyn Send>>,
     ) -> Result<Self, StoreError> {
-        if let Err(err) =
-            get_or_open_storage_trie(storage_tries, trie_ctx, handoff, prefix, buf.storage_root)
-        {
-            park_failed_payload(buf, failed_payload);
-            return Err(err);
-        }
-        let unprefetched_keys = if buf.unprefetched_keys.len() >= STREAM_STORAGE_PREFETCH_THRESHOLD
-        {
+        let root_is_valid = match get_or_open_storage_trie(
+            storage_tries,
+            trie_ctx,
+            handoff,
+            prefix,
+            buf.storage_root,
+        ) {
+            Ok(entry) => entry.trie.root_is_valid(),
+            Err(err) => {
+                park_failed_payload(buf, failed_payload);
+                return Err(err);
+            }
+        };
+        // Retain every unprefetched key (`>= 1`) for non-empty parent storage tries so
+        // drain-phase cross-contract BFS coalesces even 1..3-slot sharded contracts into one
+        // `STORAGE_TRIE_NODES` `multi_get` per level. Empty/wiped tries have no disk nodes to
+        // prefetch.
+        let unprefetched_keys = if root_is_valid {
             buf.unprefetched_keys
         } else {
             Vec::new()
@@ -10881,14 +11376,13 @@ impl PendingShardedFinalize {
         max_slots: usize,
     ) -> Result<usize, StoreError> {
         let mut applied = 0usize;
+        let trie = entry.trie.trie_mut();
         for (hashed_key, value) in self.slots.by_ref().take(max_slots) {
             if value.is_zero() {
                 entry.tombstones.insert(hashed_key);
-                entry.trie.remove_untracked(hashed_key.as_bytes())?;
+                trie.remove_untracked(hashed_key.as_bytes())?;
             } else {
-                entry
-                    .trie
-                    .insert_untracked(hashed_key.as_bytes().to_vec(), value.encode_to_vec())?;
+                trie.insert_untracked(hashed_key.as_bytes().to_vec(), value.encode_to_vec())?;
                 entry.tombstones.remove(&hashed_key);
             }
             entry.dirty_slots += 1;
@@ -10918,7 +11412,7 @@ struct LocalStorageAccount {
     prefetched_len: usize,
     /// Lazily opened local storage trie (prefetched hash-preservingly during execution overlap
     /// and mutated only once in [`finalize_local_storage_account`]).
-    trie: Option<Trie>,
+    trie: Option<ethrex_storage::store::PinnedStorageTrie>,
 }
 
 #[inline]
@@ -10927,11 +11421,8 @@ fn open_local_storage_trie(
     handoff: Option<&Arc<ethrex_storage::PrewarmedTrieHandoff>>,
     prefix: H256,
     storage_root: H256,
-) -> Result<Trie, StoreError> {
-    match handoff {
-        Some(h) => trie_ctx.open_storage_trie_with_handoff(prefix, storage_root, h, false),
-        None => trie_ctx.open_storage_trie(prefix, storage_root),
-    }
+) -> Result<ethrex_storage::store::PinnedStorageTrie, StoreError> {
+    trie_ctx.open_pinned_storage_trie(prefix, storage_root, handoff, false)
 }
 
 #[inline]
@@ -10939,6 +11430,15 @@ fn local_needs_prefetch(local: &LocalStorageAccount) -> bool {
     local.prefetched_len < local.all_slots.len()
         && !local.wiped
         && local.storage_root != *EMPTY_TRIE_HASH
+}
+
+#[inline]
+fn local_unprefetched_count(local: &LocalStorageAccount) -> usize {
+    if local_needs_prefetch(local) {
+        local.all_slots.len() - local.prefetched_len
+    } else {
+        0
+    }
 }
 
 fn sorted_unprefetched_slot_paths(local: &LocalStorageAccount) -> Vec<Nibbles> {
@@ -10953,38 +11453,6 @@ fn sorted_unprefetched_slot_paths(local: &LocalStorageAccount) -> Vec<Nibbles> {
         .collect()
 }
 
-/// Prefetch any unprefetched slots of a local storage account into its `Trie` (opening it lazily)
-/// without mutating or collapsing any trie branches during execution overlap.
-fn flush_local_storage_account(
-    trie_ctx: &TrieReadContext,
-    handoff: Option<&Arc<ethrex_storage::PrewarmedTrieHandoff>>,
-    prefix: H256,
-    local: &mut LocalStorageAccount,
-) -> Result<(), StoreError> {
-    if local.prefetched_len >= local.all_slots.len() {
-        return Ok(());
-    }
-    let trie = match local.trie.as_mut() {
-        Some(t) => t,
-        None => {
-            // Non-destructive handoff lookup during pre-finalization local overlap: if this
-            // account later crosses `STREAM_LOCAL_STORAGE_SHARD_THRESHOLD` and promotes to
-            // sharded workers, the promoted shards still find their nodes in `handoff`.
-            let opened = open_local_storage_trie(trie_ctx, handoff, prefix, local.storage_root)?;
-            local.trie.insert(opened)
-        }
-    };
-    if !local.wiped && local.storage_root != *EMPTY_TRIE_HASH {
-        let keys: Vec<H256> = local.all_slots[local.prefetched_len..]
-            .iter()
-            .map(|(k, _)| *k)
-            .collect();
-        prefetch_storage_keys(trie, &keys)?;
-    }
-    local.prefetched_len = local.all_slots.len();
-    Ok(())
-}
-
 /// Apply all deduplicated (last-write-wins) slots of a local storage account to its prefetched
 /// `Trie` and return a [`PendingLocalCommit`] ready for node-budgeted SIMD commit.
 fn finalize_local_storage_account(
@@ -10994,8 +11462,8 @@ fn finalize_local_storage_account(
     local: LocalStorageAccount,
     failed_payload: &mut Option<Box<dyn Send>>,
 ) -> Result<PendingLocalCommit, StoreError> {
-    let mut trie = match local.trie {
-        Some(t) => t,
+    let trie = match local.trie {
+        Some(t) => t.into_trie(),
         None => {
             let opened = match handoff {
                 Some(h) => {
@@ -11015,21 +11483,67 @@ fn finalize_local_storage_account(
             }
         }
     };
+    struct TrieUnwindGuard<'a> {
+        failed_payload: &'a mut Option<Box<dyn Send>>,
+        trie: Option<Trie>,
+    }
+    impl Drop for TrieUnwindGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(t) = self.trie.take() {
+                park_failed_payload(t, self.failed_payload);
+            }
+        }
+    }
+    let mut guard = TrieUnwindGuard {
+        failed_payload,
+        trie: Some(trie),
+    };
+    let mut tombstones = Vec::new();
     if !local.all_slots.is_empty() {
-        let prefetch_threshold = if local.prefetched_len < local.all_slots.len() {
-            STREAM_LOCAL_STORAGE_PREFETCH_THRESHOLD
-        } else {
-            usize::MAX
-        };
-        if let Err(err) = apply_storage_slots(&mut trie, local.all_slots, prefetch_threshold) {
-            park_failed_payload(trie, failed_payload);
-            return Err(err);
+        // Stable sort + last-write-wins dedup in ascending hashed-key order (matching
+        // `apply_storage_slots`), applying via `insert_untracked`/`remove_untracked` and
+        // capturing deduplicated zero-value keys into `tombstones` so completion constructs
+        // tombstone rows lazily within the per-claim op budget without populating `trie.dirty`
+        // or `trie.pending_removal`.
+        let mut slots = local.all_slots;
+        if slots.len() > 1 {
+            slots.sort_by_key(|a| a.0);
+            let mut write = 0usize;
+            for read in 0..slots.len() {
+                if read + 1 < slots.len() && slots[read].0 == slots[read + 1].0 {
+                    continue;
+                }
+                slots[write] = slots[read];
+                write += 1;
+            }
+            slots.truncate(write);
+        }
+        let trie = guard.trie.as_mut().expect("trie present");
+        if local.prefetched_len < slots.len()
+            && slots.len() >= STREAM_LOCAL_STORAGE_PREFETCH_THRESHOLD
+            && trie.root.is_valid()
+        {
+            let paths: Vec<Nibbles> = slots
+                .iter()
+                .map(|(k, _)| Nibbles::from_bytes(k.as_bytes()))
+                .collect();
+            trie.prefetch_sorted(&paths)?;
+        }
+        for &(hashed_key, value) in &slots {
+            if value.is_zero() {
+                tombstones.push(hashed_key);
+                trie.remove_untracked(hashed_key.as_bytes())?;
+            } else {
+                trie.insert_untracked(hashed_key.as_bytes().to_vec(), value.encode_to_vec())?;
+            }
         }
     }
     Ok(PendingLocalCommit {
         prefix,
-        trie,
+        trie: guard.trie.take().expect("trie present"),
         node_chunks: std::collections::LinkedList::new(),
+        emitted_empty_root: false,
+        tombstones: tombstones.into_iter(),
     })
 }
 
@@ -11317,6 +11831,10 @@ struct MerkleScheduler {
     /// message has already been pushed into its destination inbox.
     unrouted_shards: AtomicUsize,
     shutdown_flag: AtomicBool,
+    /// Set on `enter_drain` / `fail` / `abort` so any shard with `!own_routing_finished`
+    /// currently inside a speculative pre-drain `run_background_flush_step` stops between BFS
+    /// levels and pops `FinishRouting` immediately instead of stalling `all_routing_finished`.
+    bg_flush_cancel: AtomicBool,
     state: std::sync::Mutex<SchedulerState>,
     /// Condition variable waited on exclusively by Merkle pool workers in `claim_next_shard`.
     worker_cv: std::sync::Condvar,
@@ -11378,6 +11896,7 @@ impl MerkleScheduler {
             collected: std::array::from_fn(|_| std::sync::Mutex::new(None)),
             unrouted_shards: AtomicUsize::new(16),
             shutdown_flag: AtomicBool::new(false),
+            bg_flush_cancel: AtomicBool::new(false),
             state: std::sync::Mutex::new(SchedulerState {
                 running_mask: 0,
                 urgent_mask: 0,
@@ -11420,6 +11939,29 @@ impl MerkleScheduler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push_back(req);
+    }
+
+    fn push_drain_requests_unnotified(&self, shard: u8) {
+        let mut inbox = self.inboxes[shard as usize]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inbox.push_back(WorkerRequest::FinishRouting);
+        inbox.push_back(WorkerRequest::CollectState);
+    }
+
+    #[inline]
+    fn shutdown_flag(&self) -> &AtomicBool {
+        &self.shutdown_flag
+    }
+
+    #[inline]
+    fn bg_flush_cancel_flag(&self) -> &AtomicBool {
+        &self.bg_flush_cancel
+    }
+
+    #[inline]
+    fn is_bg_flush_cancelled(&self) -> bool {
+        self.bg_flush_cancel.load(Ordering::Acquire)
     }
 
     fn inbox_is_empty(&self, shard: u8) -> bool {
@@ -11546,7 +12088,9 @@ impl MerkleScheduler {
         self.execute_worker_wake_plan(wake_plan);
     }
 
+    #[cfg(test)]
     fn enter_drain(&self) {
+        self.bg_flush_cancel.store(true, Ordering::Release);
         let wake_plan = {
             let mut st = self
                 .state
@@ -11555,6 +12099,26 @@ impl MerkleScheduler {
             st.phase = SchedulerPhase::Drain;
             st.flush_mask |= st.deferred_flush_mask;
             st.deferred_flush_mask = 0;
+            self.plan_worker_wakes(&mut st)
+        };
+        self.execute_worker_wake_plan(wake_plan);
+    }
+
+    /// Transitions to [`SchedulerPhase::Drain`], cancels in-flight pre-drain background flushes
+    /// so shards pop `FinishRouting` promptly, marks every incomplete shard urgent, and wakes
+    /// sleeping workers once under a single `state` lock acquisition (called immediately after
+    /// pushing `FinishRouting` + `CollectState` to all 16 inboxes).
+    fn enter_drain_and_notify_all(&self) {
+        self.bg_flush_cancel.store(true, Ordering::Release);
+        let wake_plan = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.phase = SchedulerPhase::Drain;
+            st.flush_mask |= st.deferred_flush_mask;
+            st.deferred_flush_mask = 0;
+            st.urgent_mask |= !st.completed_mask;
             self.plan_worker_wakes(&mut st)
         };
         self.execute_worker_wake_plan(wake_plan);
@@ -11764,6 +12328,7 @@ impl MerkleScheduler {
             // Publish `shutdown_flag` AFTER storing `st.error` under `self.state` so any caller
             // observing `is_shutdown() == true` is guaranteed to see `Some(err)` in `take_error()`.
             self.shutdown_flag.store(true, Ordering::Release);
+            self.bg_flush_cancel.store(true, Ordering::Release);
             (
                 !was_terminal && st.sleeping_workers > 0,
                 !was_terminal && st.completion_waiters > 0,
@@ -11781,6 +12346,7 @@ impl MerkleScheduler {
             let was_terminal = st.shutdown || st.completed_mask == 0xFFFF;
             st.shutdown = true;
             self.shutdown_flag.store(true, Ordering::Release);
+            self.bg_flush_cancel.store(true, Ordering::Release);
             (
                 !was_terminal && st.sleeping_workers > 0,
                 !was_terminal && st.completion_waiters > 0,
@@ -11925,6 +12491,11 @@ impl FifoPrefixSet {
     }
 
     #[inline]
+    fn peek_front(&self) -> Option<H256> {
+        self.seq_to_key.first_key_value().map(|(_, &key)| key)
+    }
+
+    #[inline]
     fn pop_front(&mut self) -> Option<H256> {
         let (_, key) = self.seq_to_key.pop_first()?;
         self.key_to_seq.remove(&key);
@@ -11951,29 +12522,47 @@ impl FifoPrefixSet {
 
 /// Lazy source of unhashed `(slot_key, value)` entries for [`PendingSlotRouting`].
 enum PendingSlotSource {
-    /// Zero-copy owned map iterator: pulls `<= STREAM_ROUTING_SLOT_QUANTUM` entries per claim
-    /// without traversing or copying the whole map upfront.
-    Owned(std::collections::hash_map::IntoIter<H256, U256>),
-    /// Fallback cursor for pre-collected slices.
+    /// Zero-copy cursor into a shared frozen batch arena.
+    SharedSlice {
+        batch: Arc<FrozenAccountUpdateBatch>,
+        next_idx: usize,
+        end: usize,
+    },
+    /// Zero-copy cursor for owned contiguous slices.
+    #[cfg_attr(not(test), allow(dead_code))]
     Vec(Vec<(H256, U256)>, usize),
 }
 
 impl PendingSlotSource {
-    fn take_chunk(&mut self, max_slots: usize) -> Vec<(H256, U256)> {
+    fn take_chunk(&mut self, max_slots: usize) -> &[(H256, U256)] {
         match self {
-            Self::Owned(iter) => iter.by_ref().take(max_slots).collect(),
+            Self::SharedSlice {
+                batch,
+                next_idx,
+                end,
+            } => {
+                let clamped_end = (*end).min(batch.storage_slots.len());
+                let start = (*next_idx).min(clamped_end);
+                let chunk_end = start.saturating_add(max_slots).min(clamped_end);
+                *next_idx = chunk_end;
+                &batch.storage_slots[start..chunk_end]
+            }
             Self::Vec(slots, next_idx) => {
-                let start = *next_idx;
-                let end = (start + max_slots).min(slots.len());
+                let start = (*next_idx).min(slots.len());
+                let end = start.saturating_add(max_slots).min(slots.len());
                 *next_idx = end;
-                slots[start..end].to_vec()
+                &slots[start..end]
             }
         }
     }
 
     fn is_exhausted(&self) -> bool {
         match self {
-            Self::Owned(iter) => iter.len() == 0,
+            Self::SharedSlice {
+                batch,
+                next_idx,
+                end,
+            } => *next_idx >= (*end).min(batch.storage_slots.len()),
             Self::Vec(slots, next_idx) => *next_idx >= slots.len(),
         }
     }
@@ -11981,7 +12570,13 @@ impl PendingSlotSource {
     #[cfg(test)]
     fn remaining(&self) -> usize {
         match self {
-            Self::Owned(iter) => iter.len(),
+            Self::SharedSlice {
+                batch,
+                next_idx,
+                end,
+            } => (*end)
+                .min(batch.storage_slots.len())
+                .saturating_sub(*next_idx),
             Self::Vec(slots, next_idx) => slots.len().saturating_sub(*next_idx),
         }
     }
@@ -12088,8 +12683,10 @@ struct ShardState {
     /// Packed 1-byte cold `ACCOUNT_TRIE` batching and sampling state for this shard.
     account_trie_cold: AccountTrieColdState,
     pending_slot_routing: Option<PendingSlotRouting>,
-    drain_buffers: Option<std::collections::btree_map::IntoIter<H256, ShardedStorageBuffer>>,
-    pending_sharded_finalize: Option<PendingShardedFinalize>,
+    drain_buffers: Option<
+        std::iter::Peekable<std::collections::btree_map::IntoIter<H256, ShardedStorageBuffer>>,
+    >,
+    pending_sharded_batch: VecDeque<PendingShardedFinalize>,
     storage_to_collect:
         Option<std::iter::Peekable<std::collections::btree_map::IntoIter<H256, ShardStorageTrie>>>,
     pending_storage_batch: VecDeque<PendingStorageCommit>,
@@ -12114,6 +12711,15 @@ struct ShardState {
     /// cross-shard `MerklizeStorage` traffic keeps arriving, alternates inbox quanta with local
     /// finalization batches so independent local tries can never be starved by inbox traffic.
     local_finalize_turn: bool,
+    /// Consecutive light incoming-only steps taken without running `run_background_flush_step`
+    /// while ready background flush work was waiting; caps incoming-trickle starvation of
+    /// storage prefetch during execution without trapping shards at Drain entry (bounded by
+    /// `bg_flush_cancel`).
+    incoming_since_flush: u8,
+    /// Alternates pre-drain (`!own_routing_finished`) background prefetch claims between sharded
+    /// and local storage queues when both are ready, guaranteeing bounded progress for local
+    /// accounts while keeping each pre-drain claim to at most one cancellable 64-key BFS batch.
+    bg_local_turn: bool,
     own_routing_finished: bool,
     sharded_collection_started: bool,
     collect_requested: bool,
@@ -12161,7 +12767,7 @@ impl ShardState {
             account_trie_cold: AccountTrieColdState::new(batch_account_trie_prefetch),
             pending_slot_routing: None,
             drain_buffers: None,
-            pending_sharded_finalize: None,
+            pending_sharded_batch: VecDeque::new(),
             storage_to_collect: None,
             pending_storage_batch: VecDeque::new(),
             local_to_collect: None,
@@ -12171,6 +12777,8 @@ impl ShardState {
             pending_worker_drops: VecDeque::new(),
             failed_payload: None,
             local_finalize_turn: false,
+            incoming_since_flush: 0,
+            bg_local_turn: false,
             own_routing_finished: false,
             sharded_collection_started: false,
             collect_requested: false,
@@ -12276,6 +12884,7 @@ impl ShardState {
         self.any_sharded.remove(prefix);
     }
 
+    #[cfg(test)]
     fn push_sharded_slot(
         &mut self,
         prefix: H256,
@@ -12283,26 +12892,70 @@ impl ShardState {
         key: H256,
         value: U256,
         allow_inline_prefetch: bool,
+        test_counters: Option<&SubtrieTestCounters>,
+    ) -> Result<bool, StoreError> {
+        self.push_sharded_slot_cancellable(
+            prefix,
+            storage_root,
+            key,
+            value,
+            allow_inline_prefetch,
+            None,
+            test_counters,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_sharded_slot_cancellable(
+        &mut self,
+        prefix: H256,
+        storage_root: H256,
+        key: H256,
+        value: U256,
+        allow_inline_prefetch: bool,
+        cancel: Option<&AtomicBool>,
         #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
     ) -> Result<bool, StoreError> {
-        self.push_sharded_slots_batch(
+        self.push_sharded_slots_batch_cancellable(
             prefix,
             storage_root,
             &[(key, value)],
             allow_inline_prefetch,
+            cancel,
             #[cfg(test)]
             test_counters,
         )
     }
 
-    /// Buffer writes in arrival order, prefetching at most one chunk inline and queuing any
-    /// remainder for background prefetch. Returns whether an inline prefetch ran.
+    #[cfg(test)]
     fn push_sharded_slots_batch(
         &mut self,
         prefix: H256,
         storage_root: H256,
         slots: &[(H256, U256)],
         allow_inline_prefetch: bool,
+        test_counters: Option<&SubtrieTestCounters>,
+    ) -> Result<bool, StoreError> {
+        self.push_sharded_slots_batch_cancellable(
+            prefix,
+            storage_root,
+            slots,
+            allow_inline_prefetch,
+            None,
+            test_counters,
+        )
+    }
+
+    /// Buffer writes in arrival order, prefetching at most one chunk inline (honoring `cancel`
+    /// between BFS levels) and queuing any remainder for background prefetch. Returns whether an
+    /// inline prefetch completed.
+    fn push_sharded_slots_batch_cancellable(
+        &mut self,
+        prefix: H256,
+        storage_root: H256,
+        slots: &[(H256, U256)],
+        allow_inline_prefetch: bool,
+        cancel: Option<&AtomicBool>,
         #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
     ) -> Result<bool, StoreError> {
         if slots.is_empty() {
@@ -12321,23 +12974,28 @@ impl ShardState {
                 buf.unprefetched_keys.push(key);
             }
         }
-        let did_prefetch =
-            allow_inline_prefetch && buf.unprefetched_keys.len() >= STREAM_STORAGE_FLUSH_BATCH;
-        if did_prefetch {
-            prefetch_sharded_buffer(
+        let should_prefetch = allow_inline_prefetch
+            && buf.unprefetched_keys.len() >= STREAM_STORAGE_FLUSH_BATCH
+            && !cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+        let did_prefetch = if should_prefetch {
+            let completed = prefetch_sharded_buffer(
                 &mut self.storage_tries,
                 &self.trie_ctx,
                 self.handoff.as_ref(),
                 prefix,
                 buf,
+                cancel,
             )?;
             #[cfg(test)]
-            if let Some(counters) = test_counters {
+            if completed && let Some(counters) = test_counters {
                 counters
                     .sharded_threshold_flushes
                     .fetch_add(1, Ordering::Release);
             }
-        }
+            completed
+        } else {
+            false
+        };
         let remaining = buf.unprefetched_keys.len();
         self.update_sharded_prefetch_pending(prefix, remaining);
         Ok(did_prefetch)
@@ -12379,7 +13037,7 @@ impl ShardState {
             self.remove_dirty_local(&prefix);
             if let Some(local) = self.local_accounts.remove(&prefix) {
                 if let Some(prev_trie) = local.trie {
-                    self.defer_worker_drop_trie(prev_trie);
+                    self.defer_worker_drop_trie(prev_trie.into_trie());
                 }
                 if local.wiped {
                     if let Some(prev_buf) = self.storage_buffer.remove(&prefix) {
@@ -12388,7 +13046,7 @@ impl ShardState {
                     self.remove_sharded_prefetch_pending(&prefix);
                     if let Some(prev) = self
                         .storage_tries
-                        .insert(prefix, ShardStorageTrie::new(Trie::new_temp()))
+                        .insert(prefix, ShardStorageTrie::new_empty(prefix))
                     {
                         self.defer_worker_drop_storage_trie(prev);
                     }
@@ -12430,12 +13088,15 @@ impl ShardState {
                 let bucket = hashed_key.as_fixed_bytes()[0] >> 4;
                 *self.expected_shards.entry(prefix).or_insert(0u16) |= 1 << bucket;
                 if bucket == self.index {
-                    did_prefetch |= self.push_sharded_slot(
+                    did_prefetch |= self.push_sharded_slot_cancellable(
                         prefix,
                         storage_root,
                         hashed_key,
                         value,
-                        allow_inline_prefetch && !did_prefetch,
+                        allow_inline_prefetch
+                            && !did_prefetch
+                            && !scheduler.is_bg_flush_cancelled(),
+                        Some(scheduler.bg_flush_cancel_flag()),
                         #[cfg(test)]
                         test_counters,
                     )?;
@@ -12483,7 +13144,7 @@ impl ShardState {
             return Ok((0, false));
         };
         let raw_chunk = pending.source.take_chunk(max_slots);
-        let hashed_chunk = Self::hash_slot_slice(&raw_chunk);
+        let hashed_chunk = Self::hash_slot_slice(raw_chunk);
 
         let mut dirty_buckets = 0u16;
         let res = self.route_sharded_slots(
@@ -12521,7 +13182,7 @@ impl ShardState {
     /// Speculative prefetch errors are intentionally ignored so canonical error reporting remains
     /// bound to the exact failing message in FIFO order inside [`Self::handle_message`].
     #[inline(never)]
-    fn prefetch_inbox_account_paths(&mut self) {
+    fn prefetch_inbox_account_paths(&mut self, record_cold_sample: bool) {
         let prefetched = self.inbox_prefetched_len as usize;
         if prefetched >= self.inbox_carryover.len() {
             return;
@@ -12559,7 +13220,7 @@ impl ShardState {
             .iter()
             .map(|p| Nibbles::from_bytes(p.as_bytes()))
             .collect();
-        let should_sample = self.account_trie_cold.can_sample();
+        let should_sample = record_cold_sample && self.account_trie_cold.can_sample();
         let prefetch_outcome = if let Ok(state_trie) = self.state_trie_mut() {
             let t0 = should_sample.then(std::time::Instant::now);
             let ok = state_trie.prefetch_sorted(&paths).is_ok();
@@ -12646,6 +13307,13 @@ impl ShardState {
     }
 
     #[inline]
+    fn has_drain_buffers(&self) -> bool {
+        self.drain_buffers
+            .as_ref()
+            .is_some_and(|iter| iter.len() > 0)
+    }
+
+    #[inline]
     fn has_storage_to_collect(&self) -> bool {
         self.storage_to_collect
             .as_ref()
@@ -12680,16 +13348,23 @@ impl ShardState {
     }
 
     /// Advances one bounded step of sharded storage trie commit across `pending_storage_batch`:
-    /// stages up to `COLLECT_STORAGE_BATCH_SIZE` tries (`<= STREAM_ROUTING_SLOT_QUANTUM` total
-    /// dirty slots, always at least 1), commits strictly `<= STREAM_ROUTING_SLOT_QUANTUM` dirty
-    /// trie nodes via `NodeRef::commit_many_sequential_budgeted`, and drains shard-local
-    /// tombstones within the remaining 64-op budget before emitting `StorageShard`.
-    fn advance_storage_batch(&mut self, scheduler: &MerkleScheduler) -> Result<(), StoreError> {
+    /// stages up to `COLLECT_STORAGE_BATCH_SIZE` tries (`<= node_budget` total dirty slots,
+    /// always at least 1), commits strictly `<= node_budget` dirty trie nodes via
+    /// `NodeRef::commit_many_sequential_budgeted`, and drains shard-local tombstones within the
+    /// remaining budget before emitting `StorageShard`.
+    ///
+    /// Returns total commit + tombstone operations performed (strictly `<= node_budget`).
+    fn advance_storage_batch(
+        &mut self,
+        scheduler: &MerkleScheduler,
+        node_budget: usize,
+    ) -> Result<usize, StoreError> {
+        let node_budget = node_budget.max(1);
         if self.pending_storage_batch.is_empty() && self.has_storage_to_collect() {
             let mut batch_slots = 0usize;
             while self.pending_storage_batch.len() < COLLECT_STORAGE_BATCH_SIZE {
                 if scheduler.is_shutdown() {
-                    return Ok(());
+                    return Ok(0);
                 }
                 let next_slots = match self
                     .storage_to_collect
@@ -12699,8 +13374,7 @@ impl ShardState {
                     Some((_, entry)) => entry.dirty_slots,
                     None => break,
                 };
-                if !self.pending_storage_batch.is_empty()
-                    && batch_slots + next_slots > STREAM_COMMIT_NODE_QUANTUM
+                if !self.pending_storage_batch.is_empty() && batch_slots + next_slots > node_budget
                 {
                     break;
                 }
@@ -12720,7 +13394,7 @@ impl ShardState {
         }
 
         if self.pending_storage_batch.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
 
         let shard_idx = self.index as usize;
@@ -12737,7 +13411,7 @@ impl ShardState {
             NodeRef::commit_many_sequential_budgeted(
                 &mut batch_refs,
                 &mut chunk_accs,
-                STREAM_COMMIT_NODE_QUANTUM,
+                node_budget,
                 &NativeCrypto,
             )
         };
@@ -12747,7 +13421,8 @@ impl ShardState {
             }
         }
 
-        let mut remaining_budget = STREAM_COMMIT_NODE_QUANTUM.saturating_sub(nodes_committed);
+        let mut work_done = nodes_committed;
+        let mut remaining_budget = node_budget.saturating_sub(nodes_committed);
         let mut dirty_buckets = 0u16;
         while let Some(front) = self.pending_storage_batch.front_mut() {
             if front.root.choices[shard_idx].is_dirty() {
@@ -12761,7 +13436,9 @@ impl ShardState {
                 for key in front.tombstones.by_ref().take(remaining_budget) {
                     tomb_chunk.push((Nibbles::from_bytes(key.as_bytes()), Vec::new()));
                 }
-                remaining_budget = remaining_budget.saturating_sub(tomb_chunk.len());
+                let drained = tomb_chunk.len();
+                work_done += drained;
+                remaining_budget = remaining_budget.saturating_sub(drained);
                 if !tomb_chunk.is_empty() {
                     front.node_chunks.push_back(tomb_chunk);
                 }
@@ -12786,35 +13463,55 @@ impl ShardState {
             dirty_buckets |= 1u16 << bucket;
         }
         scheduler.notify_urgent_mask(dirty_buckets);
-        Ok(())
+        Ok(work_done)
     }
 
-    /// Advances one bounded step of unsharded local account finalization:
+    /// Advances one bounded step of unsharded local account finalization within `op_budget`:
     /// - When `pending_local_batch` is empty, applies slots for up to `COLLECT_STORAGE_BATCH_SIZE`
-    ///   accounts (`<= STREAM_ROUTING_SLOT_QUANTUM` total slots, keeping all prepared tries owned
-    ///   by `self` across shutdown/error exits so zero prefetched tries drop synchronously on a
-    ///   worker), then yields if any slots were mutated so mutation and commit never stack.
-    /// - When `pending_local_batch` is non-empty, commits strictly `<= STREAM_ROUTING_SLOT_QUANTUM`
-    ///   dirty trie nodes via `NodeRef::commit_many_sequential_budgeted` and emits completed
-    ///   accounts to `state_trie`.
+    ///   accounts (`<= min(STREAM_ROUTING_SLOT_QUANTUM, op_budget)` total slots, keeping all
+    ///   prepared tries owned by `self` across shutdown/error exits so zero prefetched tries drop
+    ///   synchronously on a worker). While routing is still open (or outside `Drain`), yields if
+    ///   any slots were mutated so mutation and commit never stack; during `Drain` with all
+    ///   routing finished, commits the freshly applied tries immediately within the remaining
+    ///   `op_budget - batch_slots` while hot in L1/L2 cache.
+    /// - When `pending_local_batch` is non-empty, commits strictly `<= remaining_budget` dirty
+    ///   trie nodes via `NodeRef::commit_many_sequential_budgeted` and emits completed accounts
+    ///   to `state_trie`.
+    ///
+    /// Returns total slot apply + node commit operations performed.
     fn finalize_local_batch(
         &mut self,
         scheduler: &MerkleScheduler,
+        phase: SchedulerPhase,
+        op_budget: usize,
         #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<usize, StoreError> {
+        let op_budget = op_budget.max(1);
         let early = !scheduler.all_routing_finished();
+        let drain_fast = phase == SchedulerPhase::Drain && !early;
+        let mut batch_slots = 0usize;
+        let mut batch_work = 0usize;
         if self.pending_local_batch.is_empty() && self.has_local_to_collect() {
             if scheduler.is_shutdown() {
-                return Ok(());
+                return Ok(0);
             }
-            let mut batch_slots = 0usize;
-            let mut claimed: Vec<(H256, LocalStorageAccount)> = Vec::new();
-            while claimed.len() < COLLECT_STORAGE_BATCH_SIZE {
-                let next_slots = match self.local_to_collect.as_mut().and_then(|iter| iter.peek()) {
-                    Some((_, local)) => local.all_slots.len(),
-                    None => break,
-                };
-                if !claimed.is_empty() && batch_slots + next_slots > STREAM_ROUTING_SLOT_QUANTUM {
+            let mut claimed = ClaimedLocalGuard {
+                failed_payload: &mut self.failed_payload,
+                entries: VecDeque::new(),
+            };
+            while claimed.entries.len() < COLLECT_STORAGE_BATCH_SIZE {
+                let (next_slots, next_unprefetched) =
+                    match self.local_to_collect.as_mut().and_then(|iter| iter.peek()) {
+                        Some((_, local)) => {
+                            (local.all_slots.len(), local_unprefetched_count(local))
+                        }
+                        None => break,
+                    };
+                let next_work = next_slots + next_unprefetched;
+                if !claimed.entries.is_empty()
+                    && (batch_slots + next_slots > STREAM_ROUTING_SLOT_QUANTUM
+                        || batch_work + next_work > op_budget)
+                {
                     break;
                 }
                 let (prefix, local) = self
@@ -12824,146 +13521,185 @@ impl ShardState {
                     .next()
                     .expect("checked peek");
                 batch_slots += next_slots;
-                claimed.push((prefix, local));
+                batch_work += next_work;
+                claimed.entries.push_back((prefix, local));
             }
-            if !self.has_local_to_collect() {
+            if self
+                .local_to_collect
+                .as_mut()
+                .is_none_or(|iter| iter.peek().is_none())
+            {
                 let _ = self.local_to_collect.take();
             }
 
-            // When >= 2 accounts in the claimed batch still have unprefetched non-empty storage
-            // slots, run ONE cross-contract level-batched BFS across all of them so roots and
-            // internal levels coalesce into one sorted `STORAGE_TRIE_NODES` `multi_get` per depth.
+            // Route ALL unprefetched accounts (`>= 1`) through cancellable
+            // `prefetch_pinned_storage_tries_batch` so even single-account local prefetches honor
+            // `shutdown_flag` between BFS levels and verify depth-0 roots before mutation.
             let unprefetched_count = claimed
+                .entries
                 .iter()
                 .filter(|(_, local)| local_needs_prefetch(local))
                 .count();
-            if unprefetched_count >= 2 {
-                let mut open_err: Option<StoreError> = None;
-                let mut path_bufs: Vec<Option<Vec<Nibbles>>> = vec![None; claimed.len()];
-                for (idx, (prefix, local)) in claimed.iter_mut().enumerate() {
+            if unprefetched_count >= 1 {
+                let mut path_bufs: Vec<Option<Vec<Nibbles>>> = vec![None; claimed.entries.len()];
+                for (idx, (prefix, local)) in claimed.entries.iter_mut().enumerate() {
                     if !local_needs_prefetch(local) {
                         continue;
                     }
                     if local.trie.is_none() {
-                        match open_local_storage_trie(
+                        let t = open_local_storage_trie(
                             &self.trie_ctx,
                             self.handoff.as_ref(),
                             *prefix,
                             local.storage_root,
-                        ) {
-                            Ok(t) => local.trie = Some(t),
-                            Err(err) => {
-                                open_err = Some(err);
-                                break;
-                            }
-                        }
+                        )?;
+                        local.trie = Some(t);
                     }
                     path_bufs[idx] = Some(sorted_unprefetched_slot_paths(local));
                 }
-                if let Some(err) = open_err {
-                    park_failed_payload(claimed, &mut self.failed_payload);
-                    return Err(err);
-                }
-                let prefetch_res = {
-                    let mut targets: Vec<(H256, &mut Trie, &[Nibbles])> =
-                        Vec::with_capacity(unprefetched_count);
-                    for ((prefix, local), paths_opt) in claimed.iter_mut().zip(&path_bufs) {
+                {
+                    let mut targets: Vec<(
+                        &mut ethrex_storage::store::PinnedStorageTrie,
+                        &[Nibbles],
+                    )> = Vec::with_capacity(unprefetched_count);
+                    for ((_, local), paths_opt) in claimed.entries.iter_mut().zip(&path_bufs) {
                         if let (Some(trie), Some(paths)) =
                             (local.trie.as_mut(), paths_opt.as_deref())
                         {
-                            targets.push((*prefix, trie, paths));
+                            targets.push((trie, paths));
                         }
                     }
-                    self.trie_ctx
-                        .prefetch_storage_tries_batch(self.handoff.as_ref(), &mut targets)
-                };
-                if let Err(err) = prefetch_res {
-                    park_failed_payload(claimed, &mut self.failed_payload);
-                    return Err(err);
+                    self.trie_ctx.prefetch_pinned_storage_tries_batch(
+                        self.handoff.as_ref(),
+                        &mut targets,
+                        false,
+                        Some(scheduler.shutdown_flag()),
+                    )?;
                 }
-                for ((_, local), paths_opt) in claimed.iter_mut().zip(&path_bufs) {
+                if scheduler.is_shutdown() {
+                    return Ok(batch_work);
+                }
+                for ((_, local), paths_opt) in claimed.entries.iter_mut().zip(&path_bufs) {
                     if paths_opt.is_some() {
                         local.prefetched_len = local.all_slots.len();
                     }
                 }
             }
 
-            let mut claimed_iter = claimed.into_iter();
-            while let Some((prefix, local)) = claimed_iter.next() {
+            while let Some((prefix, local)) = claimed.entries.pop_front() {
                 if scheduler.is_shutdown() {
-                    park_failed_payload(
-                        std::iter::once((prefix, local))
-                            .chain(claimed_iter)
-                            .collect::<Vec<_>>(),
-                        &mut self.failed_payload,
-                    );
-                    return Ok(());
+                    claimed.entries.push_front((prefix, local));
+                    return Ok(batch_work);
                 }
-                match finalize_local_storage_account(
+                let pending = finalize_local_storage_account(
                     &self.trie_ctx,
                     self.handoff.as_ref(),
                     prefix,
                     local,
-                    &mut self.failed_payload,
-                ) {
-                    Ok(pending) => self.pending_local_batch.push_back(pending),
-                    Err(err) => {
-                        let remaining: Vec<_> = claimed_iter.collect();
-                        if !remaining.is_empty() {
-                            park_failed_payload(remaining, &mut self.failed_payload);
-                        }
-                        return Err(err);
-                    }
-                }
+                    claimed.failed_payload,
+                )?;
+                self.pending_local_batch.push_back(pending);
             }
-            // Yield before committing dirty trie nodes if this claim already spent slot mutation
-            // budget applying local slots.
-            if batch_slots > 0 && !self.pending_local_batch.is_empty() {
-                return Ok(());
+            drop(claimed);
+            if scheduler.is_shutdown() {
+                return Ok(batch_work);
+            }
+            // Yield before committing dirty trie nodes while routing is still open (or outside
+            // Drain) so apply and commit never stack on low-core hosts during streaming overlap.
+            if !drain_fast && batch_slots > 0 && !self.pending_local_batch.is_empty() {
+                return Ok(batch_work);
             }
         }
 
         if self.pending_local_batch.is_empty() {
-            return Ok(());
+            return Ok(batch_work);
+        }
+
+        let commit_budget = op_budget.saturating_sub(batch_work);
+        if commit_budget == 0 {
+            return Ok(batch_work);
         }
 
         let mut chunk_accs: Vec<Vec<TrieNode>> = (0..self.pending_local_batch.len())
             .map(|_| Vec::new())
             .collect();
-        {
+        let nodes_committed = {
             let mut batch_refs: Vec<(Nibbles, &mut NodeRef)> = self
                 .pending_local_batch
                 .iter_mut()
                 .map(|item| (Nibbles::default(), &mut item.trie.root))
                 .collect();
-            let _ = NodeRef::commit_many_sequential_budgeted(
+            NodeRef::commit_many_sequential_budgeted(
                 &mut batch_refs,
                 &mut chunk_accs,
-                STREAM_COMMIT_NODE_QUANTUM,
+                commit_budget,
                 &NativeCrypto,
-            );
-        }
+            )
+        };
         for (item, chunk) in self.pending_local_batch.iter_mut().zip(chunk_accs) {
             if !chunk.is_empty() {
                 item.node_chunks.push_back(chunk);
             }
         }
 
+        let mut completion_work = 0usize;
+        let mut remaining_completion_budget = commit_budget.saturating_sub(nodes_committed);
         let mut completed_count = 0usize;
-        while let Some(front) = self.pending_local_batch.front() {
+        while let Some(front) = self.pending_local_batch.front_mut() {
             if front.trie.root.is_dirty() {
                 break;
             }
-            let mut item = self.pending_local_batch.pop_front().expect("front exists");
+            if !front.trie.root.is_valid() && !front.emitted_empty_root {
+                if remaining_completion_budget == 0
+                    && (batch_work > 0 || nodes_committed > 0 || completion_work > 0)
+                {
+                    break;
+                }
+                front
+                    .node_chunks
+                    .push_back(vec![(Nibbles::default(), vec![RLP_NULL])]);
+                front.emitted_empty_root = true;
+                completion_work += 1;
+                remaining_completion_budget = remaining_completion_budget.saturating_sub(1);
+            }
+            if front.tombstones.len() > 0 {
+                if remaining_completion_budget == 0
+                    && (batch_work > 0 || nodes_committed > 0 || completion_work > 0)
+                {
+                    break;
+                }
+                let tail_budget = if batch_work == 0 && nodes_committed == 0 && completion_work == 0
+                {
+                    remaining_completion_budget.max(1)
+                } else {
+                    remaining_completion_budget
+                };
+                let mut chunk = Vec::with_capacity(front.tombstones.len().min(tail_budget));
+                for key in front.tombstones.by_ref().take(tail_budget) {
+                    chunk.push((Nibbles::from_bytes(key.as_bytes()), Vec::new()));
+                }
+                if !chunk.is_empty() {
+                    let drained = chunk.len();
+                    completion_work += drained;
+                    remaining_completion_budget =
+                        remaining_completion_budget.saturating_sub(drained);
+                    front.node_chunks.push_back(chunk);
+                }
+                if front.tombstones.len() > 0 {
+                    break;
+                }
+            }
+            // Account for the state-trie write (`1` op) BEFORE popping `front` so total
+            // `batch_work + nodes_committed + completion_work` never exceeds `op_budget`.
+            if remaining_completion_budget == 0
+                && (batch_work > 0 || nodes_committed > 0 || completion_work > 0)
+            {
+                break;
+            }
+            let item = self.pending_local_batch.pop_front().expect("front exists");
             let new_storage_root = item.trie.hash_no_commit_sequential(&NativeCrypto);
-            let mut tail_chunk = Vec::new();
-            if new_storage_root == *EMPTY_TRIE_HASH {
-                tail_chunk.push((Nibbles::default(), vec![RLP_NULL]));
-            }
-            item.trie.drain_pending_removals(&mut tail_chunk);
-            if !tail_chunk.is_empty() {
-                item.node_chunks.push_back(tail_chunk);
-            }
+            completion_work += 1;
+            remaining_completion_budget = remaining_completion_budget.saturating_sub(1);
             self.defer_worker_drop_trie(item.trie);
             self.storage_nodes
                 .push((item.prefix, StorageNodeChunks(item.node_chunks)));
@@ -12992,12 +13728,13 @@ impl ShardState {
                 .fetch_add(completed_count, Ordering::Release);
         }
         let _ = (early, completed_count);
-        Ok(())
+        Ok(batch_work + nodes_committed + completion_work)
     }
 
     fn advance_state_commit(
         &mut self,
         scheduler: &MerkleScheduler,
+        node_budget: usize,
     ) -> Result<StepOutcome, StoreError> {
         let mut commit = match self.pending_state_commit.take() {
             Some(c) => c,
@@ -13007,7 +13744,7 @@ impl ShardState {
                 PendingStateCommit::start(state_trie, tombstones, &mut self.failed_payload)?
             }
         };
-        if commit.advance(self.index) {
+        if commit.advance(self.index, node_budget) {
             // Pre-size this shard's committed state subtree within a bounded node quantum only
             // when `DROP_QUEUE` is open with a free slot AND the shard's committed dirty node
             // count does not already exceed the quantum (so oversized shards skip speculative
@@ -13063,12 +13800,13 @@ impl ShardState {
             return Ok(StepOutcome::idle());
         }
         if self.pending_state_commit.is_some() {
-            return self.advance_state_commit(scheduler);
+            return self.advance_state_commit(scheduler, STREAM_COMMIT_NODE_QUANTUM);
         }
         // Drain any pending incremental worker drops (only non-empty when BOTH `DROP_SENDER` and
         // `deferred_garbage` were simultaneously saturated) strictly before popping further inbox
         // messages, bounding both retained memory and per-claim work.
         if !self.pending_worker_drops.is_empty() {
+            self.incoming_since_flush = 0;
             self.advance_pending_worker_drops(STREAM_ROUTING_SLOT_QUANTUM);
             let drops_all_rf = scheduler.all_routing_finished();
             let still_urgent = !self.pending_worker_drops.is_empty()
@@ -13078,8 +13816,8 @@ impl ShardState {
                 || self.ready_to_collect_state()
                 || self.has_pending_local_work()
                 || self.has_pending_storage_work()
-                || self.pending_sharded_finalize.is_some()
-                || self.drain_buffers.is_some()
+                || !self.pending_sharded_batch.is_empty()
+                || self.has_drain_buffers()
                 || (drops_all_rf && !self.sharded_collection_started);
             let (still_flush, deferred_flush) = self.flush_readiness(phase, drops_all_rf);
             return Ok(StepOutcome {
@@ -13097,8 +13835,10 @@ impl ShardState {
         // finalization.
         if self.own_routing_finished && self.has_pending_local_work() && self.local_finalize_turn {
             self.local_finalize_turn = false;
-            self.finalize_local_batch(
+            let _ = self.finalize_local_batch(
                 scheduler,
+                phase,
+                STREAM_COMMIT_NODE_QUANTUM,
                 #[cfg(test)]
                 test_counters,
             )?;
@@ -13110,8 +13850,8 @@ impl ShardState {
                 || self.ready_to_collect_state()
                 || self.has_pending_local_work()
                 || self.has_pending_storage_work()
-                || self.pending_sharded_finalize.is_some()
-                || self.drain_buffers.is_some()
+                || !self.pending_sharded_batch.is_empty()
+                || self.has_drain_buffers()
                 || (local_finalize_arf && !self.sharded_collection_started);
             let (still_flush, deferred_flush) = self.flush_readiness(phase, local_finalize_arf);
             return Ok(StepOutcome {
@@ -13131,11 +13871,13 @@ impl ShardState {
         // count (`STREAM_INBOX_MSG_QUANTUM`) AND slot hashing/routing work
         // (`STREAM_ROUTING_SLOT_QUANTUM`) per claim while preserving strict per-shard FIFO order.
         let all_routing_finished = scheduler.all_routing_finished();
+        let drain_fast = phase == SchedulerPhase::Drain && all_routing_finished;
 
         // Resume any in-progress chunked slot routing STRICTLY before popping further inbox
         // messages so same-account FIFO order (subsequent updates, wipes, `FinishRouting`) is
         // preserved while yielding cleanly between chunks on low-core hosts.
         if self.pending_slot_routing.is_some() {
+            self.incoming_since_flush = 0;
             self.advance_pending_slot_routing(
                 scheduler,
                 STREAM_ROUTING_SLOT_QUANTUM,
@@ -13161,8 +13903,9 @@ impl ShardState {
         } else {
             !scheduler.inbox_is_empty(self.index)
         };
-        if self.account_trie_cold.batch_enabled() {
-            self.prefetch_inbox_account_paths();
+        let cold_batch_enabled = self.account_trie_cold.batch_enabled();
+        if cold_batch_enabled || phase == SchedulerPhase::Drain {
+            self.prefetch_inbox_account_paths(cold_batch_enabled);
         }
 
         let had_incoming = !self.inbox_carryover.is_empty();
@@ -13199,19 +13942,28 @@ impl ShardState {
                     }
                     WorkerRequest::MerklizeStorage { .. } => 1,
                     WorkerRequest::MerklizeStorageBatch { slots, .. } => slots.len(),
+                    WorkerRequest::StorageShard { prefix, index, .. } => {
+                        let expected = self.expected_shards.get(prefix).copied().unwrap_or(0);
+                        let received = self.received_shards.get(prefix).copied().unwrap_or(0)
+                            | (1u16 << index);
+                        if expected != 0 && received == expected {
+                            8
+                        } else {
+                            0
+                        }
+                    }
                     _ => 0,
                 };
                 if next_slots > 0 && slots_routed + next_slots > STREAM_ROUTING_SLOT_QUANTUM {
                     break;
                 }
             }
-            let already_prefetched =
-                if self.account_trie_cold.batch_enabled() && self.inbox_prefetched_len > 0 {
-                    self.inbox_prefetched_len -= 1;
-                    true
-                } else {
-                    false
-                };
+            let already_prefetched = if self.inbox_prefetched_len > 0 {
+                self.inbox_prefetched_len -= 1;
+                true
+            } else {
+                false
+            };
             let msg = self.inbox_carryover.pop_front().expect("checked front");
             let (routed, msg_prefetched) = self.handle_message_inner(
                 msg,
@@ -13237,7 +13989,11 @@ impl ShardState {
                 break;
             }
         }
+        if scheduler.is_shutdown() {
+            return Ok(StepOutcome::idle());
+        }
         if !self.pending_worker_drops.is_empty() {
+            self.incoming_since_flush = 0;
             let (still_flush, deferred_flush) = self.flush_readiness(phase, all_routing_finished);
             return Ok(StepOutcome {
                 still_urgent: true,
@@ -13250,15 +14006,24 @@ impl ShardState {
             || !self.inbox_carryover.is_empty()
             || inbox_has_more;
 
+        let heavy_incoming = had_incoming
+            && (!drain_fast
+                || did_prefetch
+                || msgs_processed >= STREAM_INBOX_MSG_QUANTUM
+                || slots_routed >= STREAM_ROUTING_SLOT_QUANTUM);
+        let mut work_done = slots_routed;
+
         // Once all 16 shards have completed routing AND this shard has drained every cross-shard
         // `MerklizeStorage` / `DeleteStorage` (`!has_more_inbox`), stream `storage_buffer` once
-        // via a retained `drain_buffers` iterator (zero quadratic hash-table prefix scans) and
-        // apply deduplicated final sharded slot values bounded by BOTH `COLLECT_STORAGE_BATCH_SIZE`
-        // accounts AND `STREAM_DRAIN_SLOT_QUANTUM` slots per claim, including prefetch work.
+        // via a retained peekable `drain_buffers` iterator (zero quadratic hash-table prefix
+        // scans), batching up to `COLLECT_STORAGE_BATCH_SIZE` accounts (capped at
+        // `STREAM_DRAIN_SLOT_QUANTUM` total slots, always >= 1) into ONE cross-contract
+        // `prefetch_pinned_storage_tries_batch` BFS wave before applying deduplicated final slot
+        // values within the remaining `STREAM_DRAIN_SLOT_QUANTUM` budget.
         if all_routing_finished && !has_more_inbox && !self.sharded_collection_started {
-            // Yield before entering buffer finalization if this claim already spent its budget
-            // draining inbox messages or executing an inline threshold prefetch.
-            if had_incoming {
+            // Yield before entering buffer finalization if this claim already spent a full inbox
+            // message/routing/prefetch budget (or outside `Drain`).
+            if heavy_incoming {
                 return Ok(StepOutcome {
                     still_urgent: true,
                     still_flush: false,
@@ -13279,60 +14044,169 @@ impl ShardState {
                 });
             }
             if self.drain_buffers.is_none() && !self.storage_buffer.is_empty() {
-                self.drain_buffers = Some(std::mem::take(&mut self.storage_buffer).into_iter());
+                self.drain_buffers = Some(
+                    std::mem::take(&mut self.storage_buffer)
+                        .into_iter()
+                        .peekable(),
+                );
             }
-            let mut slots_processed = 0usize;
-            let mut accounts_started = 0usize;
-            while slots_processed < STREAM_DRAIN_SLOT_QUANTUM {
-                if scheduler.is_shutdown() {
-                    return Ok(StepOutcome::idle());
-                }
-                if self.pending_sharded_finalize.is_none() {
-                    if accounts_started >= COLLECT_STORAGE_BATCH_SIZE {
+            if self.pending_sharded_batch.is_empty() && self.has_drain_buffers() {
+                let mut staged_slots = 0usize;
+                while self.pending_sharded_batch.len() < COLLECT_STORAGE_BATCH_SIZE {
+                    if scheduler.is_shutdown() {
+                        return Ok(StepOutcome::idle());
+                    }
+                    let next_slots = match self.drain_buffers.as_mut().and_then(|iter| iter.peek())
+                    {
+                        Some((_, buf)) => buf.final_slots.len(),
+                        None => break,
+                    };
+                    if !self.pending_sharded_batch.is_empty()
+                        && staged_slots + next_slots > STREAM_DRAIN_SLOT_QUANTUM
+                    {
                         break;
                     }
-                    let next_entry = self.drain_buffers.as_mut().and_then(|iter| iter.next());
-                    let Some((prefix, buf)) = next_entry else {
-                        self.drain_buffers = None;
-                        break;
-                    };
-                    self.pending_sharded_finalize = Some(PendingShardedFinalize::from_buffer(
+                    let (prefix, buf) = self
+                        .drain_buffers
+                        .as_mut()
+                        .expect("non-empty iter")
+                        .next()
+                        .expect("checked peek");
+                    staged_slots += next_slots;
+                    let fin = PendingShardedFinalize::from_buffer(
                         &mut self.storage_tries,
                         &self.trie_ctx,
                         self.handoff.as_ref(),
                         prefix,
                         buf,
                         &mut self.failed_payload,
-                    )?);
-                    accounts_started += 1;
+                    )?;
+                    self.pending_sharded_batch.push_back(fin);
                 }
-                let fin = self
-                    .pending_sharded_finalize
-                    .as_mut()
-                    .expect("finalizer initialized");
-                let budget = STREAM_DRAIN_SLOT_QUANTUM - slots_processed;
+                if !self.has_drain_buffers() {
+                    self.drain_buffers = None;
+                }
+            }
+
+            // Prefetch up to the remaining `STREAM_DRAIN_SLOT_QUANTUM` budget of unprefetched
+            // keys across ALL staged sharded contracts in ONE cross-contract
+            // `prefetch_pinned_storage_tries_batch` BFS wave (unwind-safe restoration guard keeps
+            // every `ShardStorageTrie` shard-owned even on panic!).
+            let mut prefetched_total = 0usize;
+            let mut any_remaining_unprefetched = false;
+            if !self.pending_sharded_batch.is_empty() {
+                let mut prefetch_budget = STREAM_DRAIN_SLOT_QUANTUM.saturating_sub(work_done);
+                let mut staged = StagedShardedTries {
+                    storage_tries: &mut self.storage_tries,
+                    entries: Vec::new(),
+                };
+                for (idx, fin) in self.pending_sharded_batch.iter().enumerate() {
+                    if fin.unprefetched_keys.is_empty() {
+                        continue;
+                    }
+                    if prefetch_budget == 0 {
+                        any_remaining_unprefetched = true;
+                        break;
+                    }
+                    let count = fin.unprefetched_keys.len().min(prefetch_budget);
+                    let remaining = fin.unprefetched_keys.len() - count;
+                    if remaining > 0 {
+                        any_remaining_unprefetched = true;
+                    }
+                    prefetch_budget -= count;
+                    prefetched_total += count;
+                    let mut keys = fin.unprefetched_keys[remaining..].to_vec();
+                    keys.sort_unstable();
+                    keys.dedup();
+                    let paths: Vec<Nibbles> = keys
+                        .into_iter()
+                        .map(|k| Nibbles::from_bytes(k.as_bytes()))
+                        .collect();
+                    let entry = staged
+                        .storage_tries
+                        .remove(&fin.prefix)
+                        .expect("opened in from_buffer");
+                    staged
+                        .entries
+                        .push((fin.prefix, entry, paths, (idx, count)));
+                }
+                let prefetch_res = if !staged.entries.is_empty() {
+                    let mut targets: Vec<(
+                        &mut ethrex_storage::store::PinnedStorageTrie,
+                        &[Nibbles],
+                    )> = staged
+                        .entries
+                        .iter_mut()
+                        .map(|(_, entry, paths, _)| (&mut entry.trie, paths.as_slice()))
+                        .collect();
+                    self.trie_ctx.prefetch_pinned_storage_tries_batch(
+                        self.handoff.as_ref(),
+                        &mut targets,
+                        true,
+                        Some(scheduler.shutdown_flag()),
+                    )
+                } else {
+                    Ok(())
+                };
+                let completed_counts: Vec<(usize, usize)> =
+                    if prefetch_res.is_ok() && !scheduler.is_shutdown() {
+                        staged.entries.iter().map(|(_, _, _, meta)| *meta).collect()
+                    } else {
+                        Vec::new()
+                    };
+                drop(staged);
+                prefetch_res?;
+                if scheduler.is_shutdown() {
+                    return Ok(StepOutcome::idle());
+                }
+                for (idx, count) in completed_counts {
+                    let keys = &mut self.pending_sharded_batch[idx].unprefetched_keys;
+                    let new_len = keys.len().saturating_sub(count);
+                    keys.truncate(new_len);
+                }
+            }
+            work_done += prefetched_total;
+            // During `Drain` with all routing finished, immediately apply normal-sized batches
+            // within the remaining `STREAM_DRAIN_SLOT_QUANTUM` budget while prefetched trie nodes
+            // are hot in L1/L2 cache; yield for huge outlier batches (`work_done >= 256` or
+            // remaining unprefetched keys) or outside `Drain`.
+            if prefetched_total > 0
+                && (!drain_fast
+                    || any_remaining_unprefetched
+                    || work_done >= STREAM_DRAIN_SLOT_QUANTUM)
+            {
+                return Ok(StepOutcome {
+                    still_urgent: true,
+                    still_flush: false,
+                    deferred_flush: false,
+                    completed: false,
+                });
+            }
+
+            let apply_budget = STREAM_DRAIN_SLOT_QUANTUM.saturating_sub(work_done);
+            let mut slots_processed = 0usize;
+            while slots_processed < apply_budget {
+                if scheduler.is_shutdown() {
+                    return Ok(StepOutcome::idle());
+                }
+                let Some(fin) = self.pending_sharded_batch.front_mut() else {
+                    break;
+                };
+                debug_assert!(fin.unprefetched_keys.is_empty());
+                let budget = apply_budget - slots_processed;
                 let trie = self
                     .storage_tries
                     .get_mut(&fin.prefix)
                     .expect("opened in from_buffer");
-                let prefetched =
-                    prefetch_sharded_keys(&mut trie.trie, &mut fin.unprefetched_keys, budget)?;
-                if prefetched > 0 {
-                    // Yield after one prefetch chunk, even when there is budget left to apply.
-                    break;
-                }
                 slots_processed += fin.apply_chunk(trie, budget)?;
                 if fin.is_done() {
-                    self.pending_sharded_finalize = None;
+                    self.pending_sharded_batch.pop_front();
                 } else {
                     break;
                 }
             }
-            let has_more_buffers = self
-                .drain_buffers
-                .as_ref()
-                .is_some_and(|iter| iter.len() > 0);
-            if self.pending_sharded_finalize.is_some() || has_more_buffers {
+            work_done += slots_processed;
+            if !self.pending_sharded_batch.is_empty() || self.has_drain_buffers() {
                 return Ok(StepOutcome {
                     still_urgent: true,
                     still_flush: false,
@@ -13349,10 +14223,13 @@ impl ShardState {
                 );
             }
             self.sharded_collection_started = true;
-            // Yield before entering trie commit if this claim already spent its mutation budget
-            // finalizing sharded storage buffers so commit never piles on top of a full mutation
-            // quantum.
-            if (slots_processed > 0 || accounts_started > 0) && self.has_storage_to_collect() {
+            // Yield before entering trie commit only when outside `Drain` or when this claim
+            // saturated the `STREAM_COMMIT_NODE_QUANTUM` work budget. Normal drain batches fall
+            // straight into `advance_storage_batch` with the remaining budget while freshly
+            // mutated tries are hot in cache.
+            if (!drain_fast || work_done >= STREAM_COMMIT_NODE_QUANTUM)
+                && self.has_storage_to_collect()
+            {
                 return Ok(StepOutcome {
                     still_urgent: true,
                     still_flush: false,
@@ -13362,10 +14239,12 @@ impl ShardState {
             }
         }
 
-        // Fast-path state subtrie commit (bounded to <= 64 dirty nodes or tombstones per claim).
-        // Yield once if this claim already spent its budget draining inbox messages.
-        if !has_more_inbox && self.ready_to_collect_state() {
-            if had_incoming {
+        // Fast-path state subtrie commit (bounded to remaining quantum per claim).
+        // Yield once when outside `Drain` or when this claim already spent a full inbox
+        // message/routing/prefetch budget or saturated `STREAM_COMMIT_NODE_QUANTUM`.
+        if !has_more_inbox && !scheduler.is_shutdown() && self.ready_to_collect_state() {
+            let remaining = STREAM_COMMIT_NODE_QUANTUM.saturating_sub(work_done);
+            if heavy_incoming || (drain_fast && remaining == 0) {
                 return Ok(StepOutcome {
                     still_urgent: true,
                     still_flush: false,
@@ -13373,22 +14252,52 @@ impl ShardState {
                     completed: false,
                 });
             }
-            return self.advance_state_commit(scheduler);
+            let budget = if drain_fast {
+                remaining
+            } else {
+                STREAM_COMMIT_NODE_QUANTUM
+            };
+            return self.advance_state_commit(scheduler, budget);
         }
 
         // While execution is still streaming (`!own_routing_finished`), inbox routing takes strict
-        // priority over background storage flushes: if we just processed inbox messages, yield
-        // back to the scheduler so any peer shard with urgent inbox work runs first (preserving
-        // `still_urgent = has_more_inbox` for bounded leftovers). When claimed with an empty
-        // inbox, flush a bounded O(1) quantum of local/sharded storage buffers.
+        // priority over background storage flushes. When claimed with an empty inbox (and drain
+        // has not yet started), flush a bounded O(1) quantum of local/sharded storage buffers.
+        // Also break incoming-trickle starvation after 2 consecutive light incoming-only steps
+        // when ready background prefetch work is waiting and no more inbox messages remain.
         if !self.own_routing_finished {
-            if !had_incoming {
-                self.run_background_flush_step(
-                    scheduler,
-                    phase,
-                    #[cfg(test)]
-                    test_counters,
-                )?;
+            if !scheduler.is_bg_flush_cancelled() {
+                let (ready_flush, _) = self.flush_readiness(phase, all_routing_finished);
+                // On low-core hosts (`budgets.drain <= 6`), keep `ExecWarming` free of inline
+                // incoming-step flushes so merkle storage reads do not contend with Core 0 and
+                // Wave-1 warming; break incoming-trickle starvation once `ExecPostWarm` begins
+                // (or immediately on wider hosts with spare cores).
+                let allow_inline_flush =
+                    phase != SchedulerPhase::ExecWarming || scheduler.budgets.drain > 6;
+                let light_incoming = had_incoming
+                    && allow_inline_flush
+                    && !has_more_inbox
+                    && !did_prefetch
+                    && msgs_processed < STREAM_INBOX_MSG_QUANTUM
+                    && slots_routed < STREAM_ROUTING_SLOT_QUANTUM;
+                let should_flush = if !had_incoming {
+                    true
+                } else if light_incoming && ready_flush {
+                    self.incoming_since_flush = self.incoming_since_flush.saturating_add(1);
+                    self.incoming_since_flush >= 2
+                } else {
+                    self.incoming_since_flush = 0;
+                    false
+                };
+                if should_flush {
+                    self.incoming_since_flush = 0;
+                    self.run_background_flush_step(
+                        scheduler,
+                        phase,
+                        #[cfg(test)]
+                        test_counters,
+                    )?;
+                }
             }
             let (still_flush, deferred_flush) = self.flush_readiness(phase, all_routing_finished);
             return Ok(StepOutcome {
@@ -13400,12 +14309,12 @@ impl ShardState {
         }
 
         // `own_routing_finished == true`:
-        // - If we still have leftover inbox messages OR just processed incoming messages on this
-        //   claim (e.g. `FinishRouting`, `MerklizeStorage`, or `StorageShard`), yield before
-        //   entering trie commit or local finalization so no claim combines inbox work with a
-        //   commit/local batch; arm `local_finalize_turn` so ready local work runs on the very
-        //   next claim even under continuous cross-shard `MerklizeStorage` traffic.
-        if has_more_inbox || had_incoming {
+        // - If we still have leftover inbox messages OR spent a full routing/prefetch/message
+        //   budget (or handled incoming messages while routing is still open / outside `Drain`),
+        //   yield before entering trie commit or local finalization; arm `local_finalize_turn` so
+        //   ready local work runs on the very next claim even under continuous cross-shard
+        //   `MerklizeStorage` traffic.
+        if has_more_inbox || heavy_incoming {
             if self.has_pending_local_work() {
                 self.local_finalize_turn = true;
             }
@@ -13444,18 +14353,69 @@ impl ShardState {
             });
         }
 
+        let mut did_storage = false;
         if self.has_pending_storage_work() {
-            self.advance_storage_batch(scheduler)?;
-        } else if self.has_pending_local_work() {
-            self.finalize_local_batch(
-                scheduler,
-                #[cfg(test)]
-                test_counters,
-            )?;
+            let budget = if drain_fast {
+                STREAM_COMMIT_NODE_QUANTUM.saturating_sub(work_done)
+            } else {
+                STREAM_COMMIT_NODE_QUANTUM
+            };
+            if budget > 0 {
+                work_done += self.advance_storage_batch(scheduler, budget)?;
+                did_storage = true;
+            }
+        }
+        if !self.has_pending_storage_work()
+            && !scheduler.is_shutdown()
+            && self.pending_worker_drops.is_empty()
+            && self.has_pending_local_work()
+        {
+            let local_budget = if !did_storage {
+                if drain_fast {
+                    STREAM_COMMIT_NODE_QUANTUM.saturating_sub(work_done)
+                } else {
+                    STREAM_COMMIT_NODE_QUANTUM
+                }
+            } else if drain_fast {
+                STREAM_COMMIT_NODE_QUANTUM.saturating_sub(work_done)
+            } else {
+                0
+            };
+            // When chaining local finalization behind prior work in the same Drain claim, ensure
+            // the remaining budget can fit at least the next peeked local account's prefetch +
+            // apply + completion write.
+            let next_local_fits = !self.pending_local_batch.is_empty()
+                || self
+                    .local_to_collect
+                    .as_mut()
+                    .and_then(|iter| iter.peek())
+                    .is_some_and(|(_, local)| {
+                        let min_ops = local.all_slots.len()
+                            + local_unprefetched_count(local)
+                            + 1
+                            + usize::from(local.wiped && local.all_slots.is_empty());
+                        min_ops <= local_budget
+                    });
+            if local_budget > 0 && (work_done == 0 || next_local_fits) {
+                work_done += self.finalize_local_batch(
+                    scheduler,
+                    phase,
+                    local_budget,
+                    #[cfg(test)]
+                    test_counters,
+                )?;
+            }
+        }
+        // During `Drain` with all routing finished, chain directly into `advance_state_commit`
+        // using strictly the remaining budget (`<= STREAM_COMMIT_NODE_QUANTUM` combined ops per
+        // claim), avoiding an artificial `MerkleScheduler.state` mutex yield.
+        if drain_fast && !scheduler.is_shutdown() && self.ready_to_collect_state() {
+            let remaining = STREAM_COMMIT_NODE_QUANTUM.saturating_sub(work_done);
+            if remaining > 0 {
+                return self.advance_state_commit(scheduler, remaining);
+            }
         }
 
-        // Yield once before entering incremental state subtrie commit if this claim just executed
-        // storage/local finalization work.
         let (still_flush, deferred_flush) = self.flush_readiness(phase, all_routing_finished);
         let still_urgent = !self.pending_worker_drops.is_empty()
             || self.ready_to_collect_state()
@@ -13470,55 +14430,201 @@ impl ShardState {
         })
     }
 
+    fn restore_sharded_prefetch_pending(&mut self, popped: &[(H256, usize)]) {
+        for &(prefix, _) in popped {
+            if let Some(remaining) = self
+                .storage_buffer
+                .get(&prefix)
+                .map(|b| b.unprefetched_keys.len())
+                && remaining > 0
+            {
+                self.update_sharded_prefetch_pending(prefix, remaining);
+            }
+        }
+    }
+
+    fn restore_local_prefetch_pending(&mut self, popped: &[H256]) {
+        for &prefix in popped {
+            if let Some(local) = self.local_accounts.get(&prefix)
+                && local.prefetched_len < local.all_slots.len()
+            {
+                self.enqueue_dirty_local(prefix);
+            }
+        }
+    }
+
     fn run_background_flush_step(
         &mut self,
         scheduler: &MerkleScheduler,
         phase: SchedulerPhase,
         #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
     ) -> Result<(), StoreError> {
-        let (local_quantum, sharded_quantum, allow_small_sharded) = match phase {
-            SchedulerPhase::ExecWarming => (STREAM_WARMING_LOCAL_FLUSH_QUANTUM, 1usize, false),
-            SchedulerPhase::ExecPostWarm | SchedulerPhase::Drain => (
-                STREAM_POST_WARM_LOCAL_FLUSH_QUANTUM,
-                STREAM_POST_WARM_SHARDED_FLUSH_QUANTUM,
-                true,
+        // Before `own_routing_finished`, cancel speculative pre-drain background flushes between
+        // BFS levels as soon as `Drain` starts so this shard immediately pops `FinishRouting`
+        // instead of stalling `all_routing_finished` for all 16 shards. After `own_routing_finished`
+        // (peer prefetch while waiting on other shards), only honor full `shutdown_flag`.
+        let cancel_flag = if self.own_routing_finished {
+            scheduler.shutdown_flag()
+        } else {
+            scheduler.bg_flush_cancel_flag()
+        };
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        let (local_quantum, sharded_quantum, sharded_slot_budget, allow_small_sharded) = match phase
+        {
+            SchedulerPhase::ExecWarming => (
+                STREAM_WARMING_LOCAL_FLUSH_QUANTUM,
+                4usize,
+                STREAM_STORAGE_FLUSH_BATCH,
+                false,
             ),
+            SchedulerPhase::ExecPostWarm | SchedulerPhase::Drain => {
+                if !self.own_routing_finished {
+                    // Pre-drain overlap: keep each blocking RocksDB `multi_get` bounded to
+                    // `<= STREAM_STORAGE_FLUSH_BATCH` (64) keys and `<= 4` contracts so no shard
+                    // is ever trapped in a multi-millisecond background flush when `Drain` begins
+                    // (which would stall `all_routing_finished` for all 16 shards).
+                    (
+                        STREAM_WARMING_LOCAL_FLUSH_QUANTUM,
+                        4usize,
+                        STREAM_STORAGE_FLUSH_BATCH,
+                        true,
+                    )
+                } else {
+                    // Peer prefetch (`own_routing_finished == true && !all_routing_finished`):
+                    // this shard already cleared `FinishRouting`, so full 256-key batching is safe.
+                    let sharded_cap = if self.dirty_local.is_empty() {
+                        STREAM_DRAIN_SLOT_QUANTUM
+                    } else {
+                        STREAM_DRAIN_SLOT_QUANTUM.saturating_sub(STREAM_STORAGE_FLUSH_BATCH)
+                    };
+                    (
+                        STREAM_POST_WARM_LOCAL_FLUSH_QUANTUM,
+                        STREAM_POST_WARM_SHARDED_FLUSH_QUANTUM,
+                        sharded_cap,
+                        true,
+                    )
+                }
+            }
         };
 
-        // 1. Strict O(1) pop of up to `sharded_quantum` live sharded storage buffers
-        //    (`FifoPrefixSet` maintains zero stale entries).
-        let mut sharded_flushed = 0usize;
-        while sharded_flushed < sharded_quantum {
-            if scheduler.is_shutdown() {
-                return Ok(());
+        // Before `own_routing_finished`, run at most ONE cancellable storage-prefetch BFS batch
+        // (`<= 64` input keys) per claim so Drain entry never waits on back-to-back BFS passes.
+        // When both sharded and local queues are ready, alternate claims via `bg_local_turn` so
+        // sustained sharded arrivals can never starve local storage prefetch.
+        let sharded_ready =
+            !self.ready_sharded.is_empty() || (allow_small_sharded && !self.any_sharded.is_empty());
+        let local_ready = !self.dirty_local.is_empty();
+        let run_sharded = if !self.own_routing_finished && sharded_ready && local_ready {
+            let pick_local = self.bg_local_turn;
+            self.bg_local_turn = !pick_local;
+            !pick_local
+        } else {
+            sharded_ready
+        };
+
+        // 1. Strict O(1) pop of up to `sharded_quantum` live sharded storage buffers (capped at
+        //    `STREAM_STORAGE_FLUSH_BATCH` per prefix so one hot contract never starves ready
+        //    peer contracts and at `sharded_slot_budget` total keys across the batch). When >= 2
+        //    buffers are popped in `ExecPostWarm`/`Drain`, run ONE cross-contract level-batched
+        //    BFS over `STORAGE_TRIE_NODES` instead of per-contract serial reads.
+        let mut popped_sharded: Vec<(H256, usize)> = Vec::new();
+        let mut popped_sharded_keys = 0usize;
+        if run_sharded {
+            while popped_sharded.len() < sharded_quantum {
+                if cancel_flag.load(Ordering::Acquire) {
+                    self.restore_sharded_prefetch_pending(&popped_sharded);
+                    return Ok(());
+                }
+                if !popped_sharded.is_empty() && popped_sharded_keys >= sharded_slot_budget {
+                    break;
+                }
+                let (from_ready, prefix) = if let Some(prefix) = self.ready_sharded.peek_front() {
+                    (true, prefix)
+                } else if allow_small_sharded && let Some(prefix) = self.any_sharded.peek_front() {
+                    (false, prefix)
+                } else {
+                    break;
+                };
+                let unprefetched = match self.storage_buffer.get(&prefix) {
+                    Some(buf) if !buf.unprefetched_keys.is_empty() => buf.unprefetched_keys.len(),
+                    _ => {
+                        if from_ready {
+                            let _ = self.ready_sharded.pop_front();
+                            self.any_sharded.remove(&prefix);
+                        } else {
+                            let _ = self.any_sharded.pop_front();
+                            self.ready_sharded.remove(&prefix);
+                        }
+                        continue;
+                    }
+                };
+                let remaining_budget = sharded_slot_budget.saturating_sub(popped_sharded_keys);
+                let desired = unprefetched.min(STREAM_STORAGE_FLUSH_BATCH);
+                // Peek before popping: if we already selected >= 1 prefix and `remaining_budget`
+                // cannot fit a full chunk (`desired`), leave `prefix` at the FRONT of its FIFO
+                // queue instead of partially cutting it (which could demote a `ready_sharded`
+                // prefix below `STREAM_STORAGE_PREFETCH_THRESHOLD` into `any_sharded` and strand
+                // its remainder).
+                if !popped_sharded.is_empty() && remaining_budget < desired {
+                    break;
+                }
+                let take_count = desired.min(remaining_budget);
+                if take_count == 0 {
+                    break;
+                }
+                if from_ready {
+                    let _ = self.ready_sharded.pop_front();
+                    self.any_sharded.remove(&prefix);
+                } else {
+                    let _ = self.any_sharded.pop_front();
+                    self.ready_sharded.remove(&prefix);
+                }
+                popped_sharded_keys += take_count;
+                popped_sharded.push((prefix, take_count));
             }
-            let next_prefix = if let Some(prefix) = self.ready_sharded.pop_front() {
-                self.any_sharded.remove(&prefix);
-                Some(prefix)
-            } else if allow_small_sharded && let Some(prefix) = self.any_sharded.pop_front() {
-                self.ready_sharded.remove(&prefix);
-                Some(prefix)
-            } else {
-                None
-            };
-            let Some(prefix) = next_prefix else {
-                break;
-            };
+        }
+        if popped_sharded.len() == 1 {
+            let (prefix, take_count) = popped_sharded[0];
             if let Some(buf) = self.storage_buffer.get_mut(&prefix)
                 && !buf.unprefetched_keys.is_empty()
             {
-                prefetch_sharded_buffer(
+                let entry = get_or_open_storage_trie(
                     &mut self.storage_tries,
                     &self.trie_ctx,
                     self.handoff.as_ref(),
                     prefix,
-                    buf,
+                    buf.storage_root,
                 )?;
+                let count = buf.unprefetched_keys.len().min(take_count);
+                let remaining_idx = buf.unprefetched_keys.len() - count;
+                if entry.trie.root_is_valid() {
+                    let mut keys = buf.unprefetched_keys[remaining_idx..].to_vec();
+                    keys.sort_unstable();
+                    keys.dedup();
+                    let paths: Vec<Nibbles> = keys
+                        .into_iter()
+                        .map(|k| Nibbles::from_bytes(k.as_bytes()))
+                        .collect();
+                    let mut targets = [(&mut entry.trie, paths.as_slice())];
+                    self.trie_ctx.prefetch_pinned_storage_tries_batch(
+                        self.handoff.as_ref(),
+                        &mut targets,
+                        true,
+                        Some(cancel_flag),
+                    )?;
+                }
+                if cancel_flag.load(Ordering::Acquire) {
+                    self.restore_sharded_prefetch_pending(&popped_sharded);
+                    return Ok(());
+                }
+                buf.unprefetched_keys.truncate(remaining_idx);
                 let remaining = buf.unprefetched_keys.len();
                 if remaining > 0 {
                     self.update_sharded_prefetch_pending(prefix, remaining);
                 }
-                sharded_flushed += 1;
                 #[cfg(test)]
                 if let Some(counters) = test_counters {
                     counters
@@ -13531,85 +14637,203 @@ impl ShardState {
                     }
                 }
             }
+        } else if popped_sharded.len() >= 2 {
+            let mut staged = StagedShardedTries {
+                storage_tries: &mut self.storage_tries,
+                entries: Vec::with_capacity(popped_sharded.len()),
+            };
+            let mut invalid_root_done: Vec<(H256, usize)> = Vec::new();
+            for &(prefix, take_count) in &popped_sharded {
+                let Some(storage_root) = self.storage_buffer.get(&prefix).map(|b| b.storage_root)
+                else {
+                    continue;
+                };
+                let root_is_valid = get_or_open_storage_trie(
+                    staged.storage_tries,
+                    &self.trie_ctx,
+                    self.handoff.as_ref(),
+                    prefix,
+                    storage_root,
+                )?
+                .trie
+                .root_is_valid();
+                if root_is_valid {
+                    let buf = self.storage_buffer.get(&prefix).expect("checked buffer");
+                    let count = buf.unprefetched_keys.len().min(take_count);
+                    let remaining = buf.unprefetched_keys.len() - count;
+                    let mut keys = buf.unprefetched_keys[remaining..].to_vec();
+                    keys.sort_unstable();
+                    keys.dedup();
+                    let paths: Vec<Nibbles> = keys
+                        .into_iter()
+                        .map(|k| Nibbles::from_bytes(k.as_bytes()))
+                        .collect();
+                    let entry = staged
+                        .storage_tries
+                        .remove(&prefix)
+                        .expect("opened in get_or_open_storage_trie");
+                    staged.entries.push((prefix, entry, paths, count));
+                } else {
+                    invalid_root_done.push((prefix, take_count));
+                }
+            }
+            let prefetch_res = if !staged.entries.is_empty() {
+                let mut targets: Vec<(&mut ethrex_storage::store::PinnedStorageTrie, &[Nibbles])> =
+                    staged
+                        .entries
+                        .iter_mut()
+                        .map(|(_, entry, paths, _)| (&mut entry.trie, paths.as_slice()))
+                        .collect();
+                self.trie_ctx.prefetch_pinned_storage_tries_batch(
+                    self.handoff.as_ref(),
+                    &mut targets,
+                    true,
+                    Some(cancel_flag),
+                )
+            } else {
+                Ok(())
+            };
+            let completed_staged: Vec<(H256, usize)> =
+                if prefetch_res.is_ok() && !cancel_flag.load(Ordering::Acquire) {
+                    staged
+                        .entries
+                        .iter()
+                        .map(|(p, _, _, count)| (*p, *count))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            drop(staged);
+            prefetch_res?;
+            if cancel_flag.load(Ordering::Acquire) {
+                self.restore_sharded_prefetch_pending(&popped_sharded);
+                return Ok(());
+            }
+            for (prefix, count) in completed_staged.into_iter().chain(invalid_root_done) {
+                if let Some(buf) = self.storage_buffer.get_mut(&prefix) {
+                    let new_len = buf.unprefetched_keys.len().saturating_sub(count);
+                    buf.unprefetched_keys.truncate(new_len);
+                    if new_len > 0 {
+                        self.update_sharded_prefetch_pending(prefix, new_len);
+                    }
+                }
+            }
+            #[cfg(test)]
+            if let Some(counters) = test_counters {
+                counters
+                    .sharded_idle_flushes
+                    .fetch_add(popped_sharded.len(), Ordering::Release);
+                if phase == SchedulerPhase::ExecWarming {
+                    counters
+                        .warming_sharded_flushes
+                        .fetch_add(popped_sharded.len(), Ordering::Release);
+                }
+            }
         }
 
-        // 2. Strict O(1) pop of up to `local_quantum` live dirty local storage accounts.
-        //    When >= 2 accounts are popped, run ONE cross-contract level-batched BFS over
-        //    `STORAGE_TRIE_NODES` instead of per-contract serial point reads.
-        if scheduler.is_shutdown() {
+        // 2. Strict O(1) pop of up to `local_quantum` live dirty local storage accounts within
+        //    `local_slot_budget` (`STREAM_STORAGE_FLUSH_BATCH` = 64 keys pre-drain, or the
+        //    remaining 256-key budget during `own_routing_finished` peer prefetch).
+        //    Before `own_routing_finished`, yield after a non-empty sharded prefetch instead of
+        //    chaining a second storage-prefetch BFS batch in the same claim (`bg_local_turn`
+        //    alternates to local on the next claim when both queues are ready).
+        if cancel_flag.load(Ordering::Acquire)
+            || (!self.own_routing_finished && !popped_sharded.is_empty())
+        {
             return Ok(());
         }
-        let mut popped_local: Vec<H256> = Vec::new();
-        while popped_local.len() < local_quantum {
-            let Some(prefix) = self.dirty_local.pop_front() else {
-                break;
+        let local_slot_budget =
+            if !self.own_routing_finished || phase == SchedulerPhase::ExecWarming {
+                STREAM_STORAGE_FLUSH_BATCH
+            } else {
+                STREAM_DRAIN_SLOT_QUANTUM.saturating_sub(popped_sharded_keys)
             };
-            if self.local_accounts.contains_key(&prefix) {
+        let mut popped_local: Vec<H256> = Vec::new();
+        let mut popped_local_keys = 0usize;
+        if local_slot_budget > 0 || popped_sharded.is_empty() {
+            while popped_local.len() < local_quantum {
+                let Some(prefix) = self.dirty_local.peek_front() else {
+                    break;
+                };
+                let Some(local) = self.local_accounts.get(&prefix) else {
+                    let _ = self.dirty_local.pop_front();
+                    continue;
+                };
+                let need_keys = local_unprefetched_count(local);
+                if (!popped_local.is_empty() || !popped_sharded.is_empty())
+                    && popped_local_keys + need_keys > local_slot_budget
+                {
+                    break;
+                }
+                let _ = self.dirty_local.pop_front();
+                popped_local_keys += need_keys;
                 popped_local.push(prefix);
             }
         }
-        if popped_local.len() == 1 {
-            let prefix = popped_local[0];
-            if let Some(local) = self.local_accounts.get_mut(&prefix) {
-                flush_local_storage_account(&self.trie_ctx, self.handoff.as_ref(), prefix, local)?;
-            }
-        } else if popped_local.len() >= 2 {
-            let mut staged: Vec<(H256, Trie, Vec<Nibbles>)> =
-                Vec::with_capacity(popped_local.len());
+        if !popped_local.is_empty() {
+            let mut staged = StagedLocalTries {
+                local_accounts: &mut self.local_accounts,
+                entries: Vec::with_capacity(popped_local.len()),
+            };
             for &prefix in &popped_local {
-                let Some(local) = self.local_accounts.get_mut(&prefix) else {
+                let Some(local) = staged.local_accounts.get_mut(&prefix) else {
                     continue;
                 };
                 if local.prefetched_len >= local.all_slots.len() {
                     continue;
                 }
                 if local.trie.is_none() {
-                    let opened = match open_local_storage_trie(
+                    let opened = open_local_storage_trie(
                         &self.trie_ctx,
                         self.handoff.as_ref(),
                         prefix,
                         local.storage_root,
-                    ) {
-                        Ok(t) => t,
-                        Err(err) => {
-                            // Restore any previously detached tries before propagating error.
-                            for (p, t, _) in staged {
-                                if let Some(acct) = self.local_accounts.get_mut(&p) {
-                                    acct.trie = Some(t);
-                                }
-                            }
-                            return Err(err);
-                        }
-                    };
+                    )?;
                     local.trie = Some(opened);
                 }
                 if local_needs_prefetch(local) {
                     let paths = sorted_unprefetched_slot_paths(local);
                     if let Some(trie) = local.trie.take() {
-                        staged.push((prefix, trie, paths));
+                        staged.entries.push((prefix, trie, paths));
                     }
                 } else {
                     local.prefetched_len = local.all_slots.len();
                 }
             }
-            if !staged.is_empty() {
+            if !staged.entries.is_empty() {
                 let prefetch_res = {
-                    let mut targets: Vec<(H256, &mut Trie, &[Nibbles])> = staged
+                    let mut targets: Vec<(
+                        &mut ethrex_storage::store::PinnedStorageTrie,
+                        &[Nibbles],
+                    )> = staged
+                        .entries
                         .iter_mut()
-                        .map(|(p, t, paths)| (*p, t, paths.as_slice()))
+                        .map(|(_, t, paths)| (t, paths.as_slice()))
                         .collect();
-                    self.trie_ctx
-                        .prefetch_storage_tries_batch(self.handoff.as_ref(), &mut targets)
+                    self.trie_ctx.prefetch_pinned_storage_tries_batch(
+                        self.handoff.as_ref(),
+                        &mut targets,
+                        false,
+                        Some(cancel_flag),
+                    )
                 };
-                for (prefix, trie, _) in staged {
+                let completed_local: Vec<H256> =
+                    if prefetch_res.is_ok() && !cancel_flag.load(Ordering::Acquire) {
+                        staged.entries.iter().map(|(p, _, _)| *p).collect()
+                    } else {
+                        Vec::new()
+                    };
+                drop(staged);
+                prefetch_res?;
+                if cancel_flag.load(Ordering::Acquire) {
+                    self.restore_local_prefetch_pending(&popped_local);
+                    return Ok(());
+                }
+                for prefix in completed_local {
                     if let Some(local) = self.local_accounts.get_mut(&prefix) {
-                        local.trie = Some(trie);
-                        if prefetch_res.is_ok() {
-                            local.prefetched_len = local.all_slots.len();
-                        }
+                        local.prefetched_len = local.all_slots.len();
                     }
                 }
-                prefetch_res?;
             }
         }
         #[cfg(test)]
@@ -13766,7 +14990,7 @@ impl ShardState {
                         self.remove_sharded_prefetch_pending(&prefix);
                         if let Some(prev) = self
                             .storage_tries
-                            .insert(prefix, ShardStorageTrie::new(Trie::new_temp()))
+                            .insert(prefix, ShardStorageTrie::new_empty(prefix))
                         {
                             self.defer_worker_drop_storage_trie(prev);
                         }
@@ -13789,11 +15013,13 @@ impl ShardState {
                                 wiped: true,
                                 all_slots: Vec::new(),
                                 prefetched_len: 0,
-                                trie: Some(Trie::new_temp()),
+                                trie: Some(ethrex_storage::store::PinnedStorageTrie::new_empty(
+                                    prefix,
+                                )),
                             },
                         ) && let Some(prev_trie) = prev.trie
                         {
-                            self.defer_worker_drop_trie(prev_trie);
+                            self.defer_worker_drop_trie(prev_trie.into_trie());
                         }
                     }
                     if removed {
@@ -13826,7 +15052,7 @@ impl ShardState {
                         .saturating_sub(promotion_cost)
                         .max(1);
 
-                    let raw_slots: Vec<(H256, U256)> = match account_storage {
+                    let hashed_slots: Vec<(H256, U256)> = match account_storage {
                         ProcessAccountStorage::Empty => Vec::new(),
                         ProcessAccountStorage::Chunk(slots) => {
                             if slots.len() > first_chunk_budget {
@@ -13844,17 +15070,20 @@ impl ShardState {
                                 )?;
                                 return Ok((slots_routed + routed, did_prefetch || prefetched));
                             }
-                            slots
+                            Self::hash_slot_slice(&slots)
                         }
-                        ProcessAccountStorage::Owned(map) => {
-                            if map.len() > first_chunk_budget {
-                                // Large owned map (or promotion exceeding quantum): move directly
-                                // into lazy zero-copy `IntoIter` so this claim scans/routes at
-                                // most `STREAM_ROUTING_SLOT_QUANTUM` total slots.
+                        ProcessAccountStorage::SharedSlice { batch, start, len } => {
+                            let end = start.saturating_add(len).min(batch.storage_slots.len());
+                            let start = start.min(end);
+                            if end - start > first_chunk_budget {
                                 self.pending_slot_routing = Some(PendingSlotRouting {
                                     prefix,
                                     storage_root,
-                                    source: PendingSlotSource::Owned(map.into_iter()),
+                                    source: PendingSlotSource::SharedSlice {
+                                        batch,
+                                        next_idx: start,
+                                        end,
+                                    },
                                 });
                                 scheduler.notify_urgent_mask(dirty_buckets);
                                 let (routed, prefetched) = self.advance_pending_slot_routing(
@@ -13865,34 +15094,9 @@ impl ShardState {
                                 )?;
                                 return Ok((slots_routed + routed, did_prefetch || prefetched));
                             }
-                            map.into_iter().collect()
-                        }
-                        ProcessAccountStorage::Shared { batch, index } => {
-                            let map = batch
-                                .get(index)
-                                .map(|u| &u.added_storage)
-                                .expect("valid shared index");
-                            if map.len() > first_chunk_budget {
-                                let all: Vec<(H256, U256)> =
-                                    map.iter().map(|(&k, &v)| (k, v)).collect();
-                                self.pending_slot_routing = Some(PendingSlotRouting {
-                                    prefix,
-                                    storage_root,
-                                    source: PendingSlotSource::Vec(all, 0),
-                                });
-                                scheduler.notify_urgent_mask(dirty_buckets);
-                                let (routed, prefetched) = self.advance_pending_slot_routing(
-                                    scheduler,
-                                    first_chunk_budget,
-                                    #[cfg(test)]
-                                    test_counters,
-                                )?;
-                                return Ok((slots_routed + routed, did_prefetch || prefetched));
-                            }
-                            map.iter().map(|(&k, &v)| (k, v)).collect()
+                            Self::hash_slot_slice(&batch.storage_slots[start..end])
                         }
                     };
-                    let hashed_slots = Self::hash_slot_slice(&raw_slots);
 
                     if !already_sharded
                         && existing_local_len + hashed_slots.len()
@@ -13940,12 +15144,13 @@ impl ShardState {
                 storage_root,
             } => {
                 slots_routed += 1;
-                did_prefetch |= self.push_sharded_slot(
+                did_prefetch |= self.push_sharded_slot_cancellable(
                     prefix,
                     storage_root,
                     key,
                     value,
-                    true,
+                    phase != SchedulerPhase::Drain && !scheduler.is_bg_flush_cancelled(),
+                    Some(scheduler.bg_flush_cancel_flag()),
                     #[cfg(test)]
                     test_counters,
                 )?;
@@ -13956,11 +15161,12 @@ impl ShardState {
                 slots,
             } => {
                 slots_routed += slots.len();
-                did_prefetch |= self.push_sharded_slots_batch(
+                did_prefetch |= self.push_sharded_slots_batch_cancellable(
                     prefix,
                     storage_root,
                     &slots,
-                    true,
+                    phase != SchedulerPhase::Drain && !scheduler.is_bg_flush_cancelled(),
+                    Some(scheduler.bg_flush_cancel_flag()),
                     #[cfg(test)]
                     test_counters,
                 )?;
@@ -13972,7 +15178,7 @@ impl ShardState {
                 self.remove_sharded_prefetch_pending(&prefix);
                 if let Some(prev) = self
                     .storage_tries
-                    .insert(prefix, ShardStorageTrie::new(Trie::new_temp()))
+                    .insert(prefix, ShardStorageTrie::new_empty(prefix))
                 {
                     self.defer_worker_drop_storage_trie(prev);
                 }
@@ -14171,6 +15377,10 @@ impl ShardState {
                     self.write_account_to_state_trie(prefix, acct_snapshot)?;
 
                     self.pending_storage_accounts -= 1;
+                    // Charge completed sharded storage reassembly (parent restore, root collapse,
+                    // root commit, state trie write) against the inbox routing work budget so a
+                    // burst of StorageShard completions cannot bypass `heavy_incoming` yielding.
+                    slots_routed += 8;
                 }
             }
             WorkerRequest::CollectState => {
@@ -14256,7 +15466,7 @@ pub fn vm_type_for(blockchain_type: &BlockchainType) -> Result<VMType, EvmError>
             *l2_config
                 .fee_config
                 .read()
-                .map_err(|_| EvmError::Custom("Fee config lock was poisoned".to_string()))?,
+                .map_err(|_| EvmError::Internal("Fee config lock was poisoned".to_string()))?,
         ),
     })
 }
@@ -14271,7 +15481,7 @@ pub fn new_evm<D: VmDatabase + 'static>(
             let fee_config = *l2_config
                 .fee_config
                 .read()
-                .map_err(|_| EvmError::Custom("Fee config lock was poisoned".to_string()))?;
+                .map_err(|_| EvmError::Internal("Fee config lock was poisoned".to_string()))?;
 
             Evm::new_for_l2(vm_db, fee_config, ethrex_crypto::native_crypto_arc())?
         }
@@ -14292,7 +15502,7 @@ fn new_evm_pooled<D: VmDatabase + 'static>(
             let fee_config = *l2_config
                 .fee_config
                 .read()
-                .map_err(|_| EvmError::Custom("Fee config lock was poisoned".to_string()))?;
+                .map_err(|_| EvmError::Internal("Fee config lock was poisoned".to_string()))?;
 
             Evm::new_for_l2(vm_db, fee_config, ethrex_crypto::native_crypto_arc())?
         }
@@ -14716,6 +15926,286 @@ mod tests {
             Arc::new(NativeCrypto),
         )
         .expect("imported block witness must support stateless validation");
+    }
+
+    #[tokio::test]
+    async fn prewarmed_entry_state_view_reuse_hit_and_fallbacks() {
+        let (blockchain, blocks) = build_test_blockchain_with_one_block().await;
+        let store = blockchain.storage.clone();
+        let config = store.get_chain_config();
+        let genesis_header = store.get_block_header(0).unwrap().unwrap();
+        let block1 = blocks[0].clone();
+
+        let build_next = |parent: &BlockHeader| -> Block {
+            let args = BuildPayloadArgs {
+                parent: parent.hash(),
+                timestamp: parent.timestamp + 12,
+                fee_recipient: H160::zero(),
+                random: H256::zero(),
+                withdrawals: Some(Vec::new()),
+                beacon_root: Some(H256::zero()),
+                slot_number: None,
+                version: 1,
+                elasticity_multiplier: ELASTICITY_MULTIPLIER,
+                gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+            };
+            let tpl = create_payload(&args, &store, Bytes::new()).unwrap();
+            blockchain.build_payload(tpl).unwrap().payload
+        };
+
+        let make_prewarmed = |parent: &BlockHeader,
+                              fork: Fork,
+                              parent_state_root: H256,
+                              commit_generation: u64| {
+            let view = Arc::new(
+                store
+                    .extendable_state_view(parent.state_root)
+                    .unwrap()
+                    .expect("extendable state view"),
+            );
+            let vm_db =
+                StoreVmDatabase::from_state_view(store.clone(), parent.clone(), Arc::clone(&view));
+            let inner: Arc<dyn ethrex_vm::backends::LevmDatabase> =
+                Arc::new(Box::new(vm_db) as DynVmDatabase);
+            PrewarmedEntry {
+                parent_hash: parent.hash(),
+                parent_state_root,
+                fork,
+                deadline_unix: u64::MAX,
+                state_view: Some(view),
+                cache: Arc::new(CachingDatabase::new(inner, false)),
+                flat_view: None,
+                commit_generation,
+                #[cfg(feature = "rayon")]
+                prewarmed_txs: Arc::new(ethrex_vm::backends::levm::PrewarmedTxMap::new()),
+                #[cfg(feature = "rayon")]
+                prewarmed_trie_nodes: None,
+                #[cfg(feature = "rayon")]
+                consumed: PrewarmConsumedGuard(Arc::new(AtomicBool::new(false))),
+            }
+        };
+
+        // 1. Exact hit: matching (parent_hash, parent_state_root, fork) + matching even commit_generation.
+        let gen0 = store.trie_commit_generation();
+        let fork1 = config.fork(block1.header.timestamp);
+        *blockchain.prewarmed.0.lock().unwrap() = Some(make_prewarmed(
+            &genesis_header,
+            fork1,
+            genesis_header.state_root,
+            gen0,
+        ));
+        PREWARM_STATE_VIEW_REUSE_HITS.with(|c| c.set(0));
+        blockchain
+            .add_block_pipeline(block1.clone(), None)
+            .expect("block1 imports with reused prewarmed StateView");
+        assert_eq!(
+            PREWARM_STATE_VIEW_REUSE_HITS.with(|c| c.get()),
+            1,
+            "matching PrewarmedEntry must reuse its pinned StateView"
+        );
+
+        // 2. Fallback on commit_generation bump: must NOT reuse stale StateView AND must discard
+        //    the entire rejected `PrewarmedEntry` (including its `cache`, which still backs onto
+        //    the rejected snapshot).
+        let block2 = build_next(&block1.header);
+        let gen1 = store.trie_commit_generation();
+        let fork2 = config.fork(block2.header.timestamp);
+        let entry2 = make_prewarmed(
+            &block1.header,
+            fork2,
+            block1.header.state_root,
+            gen1.wrapping_add(2),
+        );
+        let entry2_cache_weak = Arc::downgrade(&entry2.cache);
+        *blockchain.prewarmed.0.lock().unwrap() = Some(entry2);
+        PREWARM_STATE_VIEW_REUSE_HITS.with(|c| c.set(0));
+        blockchain
+            .add_block_pipeline(block2.clone(), None)
+            .expect("block2 imports via extendable_state_view fallback on gen mismatch");
+        assert_eq!(
+            PREWARM_STATE_VIEW_REUSE_HITS.with(|c| c.get()),
+            0,
+            "mismatched commit_generation must fall back to extendable_state_view"
+        );
+        assert!(
+            entry2_cache_weak.upgrade().is_none(),
+            "rejected prewarmed cache must be dropped rather than installed into execution"
+        );
+
+        // 3. Fallback on parent_state_root mismatch: must NOT reuse StateView or cache, still imports cleanly.
+        let block3 = build_next(&block2.header);
+        let gen2 = store.trie_commit_generation();
+        let fork3 = config.fork(block3.header.timestamp);
+        let entry3 = make_prewarmed(&block2.header, fork3, H256::repeat_byte(0xee), gen2);
+        let entry3_cache_weak = Arc::downgrade(&entry3.cache);
+        *blockchain.prewarmed.0.lock().unwrap() = Some(entry3);
+        PREWARM_STATE_VIEW_REUSE_HITS.with(|c| c.set(0));
+        blockchain
+            .add_block_pipeline(block3, None)
+            .expect("block3 imports via extendable_state_view fallback on root mismatch");
+        assert_eq!(
+            PREWARM_STATE_VIEW_REUSE_HITS.with(|c| c.get()),
+            0,
+            "mismatched parent_state_root must fall back to extendable_state_view"
+        );
+        assert!(
+            entry3_cache_weak.upgrade().is_none(),
+            "root-mismatched prewarmed cache must be dropped rather than installed into execution"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_valid_cleanup_runs_after_storage_and_via_drop_fallback() {
+        let (blockchain, blocks) = build_test_blockchain_with_one_block().await;
+        let store = blockchain.storage;
+        // Enable a non-zero flat state cache so the test actively proves `enqueue_internal` is
+        // deferred until `PostValidCleanup::finish` / `Drop` (not trivially `None`).
+        let blockchain = Blockchain::default_with_store(store.clone()).with_flat_state_cache(
+            FlatStateCacheBudget {
+                slot_bytes: 4 << 20,
+                account_bytes: 4 << 20,
+            },
+        );
+        let genesis_header = store.get_block_header(0).unwrap().unwrap();
+        let config = store.get_chain_config();
+
+        let build_next = |parent: &BlockHeader| -> Block {
+            let args = BuildPayloadArgs {
+                parent: parent.hash(),
+                timestamp: parent.timestamp + 12,
+                fee_recipient: H160::zero(),
+                random: H256::zero(),
+                withdrawals: Some(Vec::new()),
+                beacon_root: Some(H256::zero()),
+                slot_number: None,
+                version: 1,
+                elasticity_multiplier: ELASTICITY_MULTIPLIER,
+                gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+            };
+            let tpl = create_payload(&args, &store, Bytes::new()).unwrap();
+            blockchain.build_payload(tpl).unwrap().payload
+        };
+
+        let block1 = blocks[0].clone();
+        let block1_hash = block1.hash();
+        let fork1 = config.fork(block1.header.timestamp);
+
+        let (result, _logs, cleanup) = blockchain
+            .add_block_pipeline_from_payload_with_deferred_cleanup(
+                SizedBlock::new(block1.clone()),
+                None,
+                Some(genesis_header),
+                false,
+                PayloadTelemetry::default(),
+            );
+        assert!(result.is_ok(), "block1 must validate and stage");
+        let cleanup = cleanup.expect("deferred PostValidCleanup returned");
+
+        // Crash-safety / visibility boundary: block1 MUST already be visible in BlockDataBuffer /
+        // storage BEFORE `PostValidCleanup::finish()` runs, while flat_state enqueue is deferred.
+        assert_eq!(
+            store.get_block_header_by_hash(block1_hash).unwrap(),
+            Some(block1.header.clone())
+        );
+        assert!(
+            store
+                .get_block_body_by_hash_sync(block1_hash)
+                .unwrap()
+                .is_some(),
+            "block1 body must be staged before VALID is sent"
+        );
+        assert!(
+            blockchain.flat_state.view_at(block1_hash, fork1).is_none(),
+            "flat_state.enqueue_internal must remain deferred until PostValidCleanup::finish"
+        );
+
+        // Running `finish()` completes teardown and enqueues flat-state changes before next block.
+        cleanup.finish();
+        assert!(
+            blockchain.flat_state.view_at(block1_hash, fork1).is_some(),
+            "flat_state must publish block1's view once PostValidCleanup::finish runs"
+        );
+        #[cfg(feature = "rayon")]
+        if let Some(coord) = blockchain.warmer_coord.get() {
+            assert!(
+                !coord.busy.load(Ordering::Acquire),
+                "warmer_coord must be idle after PostValidCleanup::finish"
+            );
+        }
+
+        // Verify `Drop` fallback (without explicit `.finish()`) also cleans up cleanly for
+        // non-RPC / early-drop callers.
+        let block2 = build_next(&block1.header);
+        let block2_hash = block2.hash();
+        let fork2 = config.fork(block2.header.timestamp);
+        let (result2, _logs2, cleanup2) = blockchain
+            .add_block_pipeline_from_payload_with_deferred_cleanup(
+                SizedBlock::new(block2.clone()),
+                None,
+                Some(block1.header),
+                false,
+                PayloadTelemetry::default(),
+            );
+        assert!(result2.is_ok(), "block2 must succeed");
+        assert!(
+            blockchain.flat_state.view_at(block2_hash, fork2).is_none(),
+            "block2 flat_state view must remain deferred before PostValidCleanup drop"
+        );
+        drop(cleanup2);
+        assert!(
+            blockchain.flat_state.view_at(block2_hash, fork2).is_some(),
+            "flat_state must publish block2's view via Drop fallback"
+        );
+        #[cfg(feature = "rayon")]
+        if let Some(coord) = blockchain.warmer_coord.get() {
+            assert!(
+                !coord.busy.load(Ordering::Acquire),
+                "warmer_coord must be idle after PostValidCleanup drop"
+            );
+        }
+        assert_eq!(
+            store.get_block_header_by_hash(block2_hash).unwrap(),
+            Some(block2.header.clone())
+        );
+
+        // Verify COW in-memory witness persistence releases execution teardown/snapshots BEFORE
+        // synchronous `store_witness`, leaving `deferred_teardown.inner` already drained on return.
+        let witness_opts = BlockchainOptions {
+            precompute_witnesses: true,
+            ..Default::default()
+        };
+        let witness_blockchain = Blockchain::new(store.clone(), witness_opts);
+        witness_blockchain.set_synced();
+        let block3 = build_next(&block2.header);
+        let block3_hash = block3.hash();
+        let (result3, _logs3, cleanup3) = witness_blockchain
+            .add_block_pipeline_from_payload_with_deferred_cleanup(
+                SizedBlock::new(block3.clone()),
+                None,
+                Some(block2.header),
+                true,
+                PayloadTelemetry::default(),
+            );
+        assert!(result3.expect("block3 witness import succeeds").is_some());
+        let cleanup3 = cleanup3.expect("cleanup returned for witness import");
+        assert!(
+            cleanup3
+                .inner
+                .as_ref()
+                .expect("cleanup not yet finished")
+                .teardown
+                .inner
+                .is_none(),
+            "COW InMemory backend must release execution snapshots before synchronous witness write"
+        );
+        cleanup3.finish();
+        assert!(
+            store
+                .get_witness_json_bytes(block3.header.number, block3_hash)
+                .unwrap()
+                .is_some(),
+            "persisted witness must be readable from store"
+        );
     }
 
     #[tokio::test]
@@ -16581,7 +18071,7 @@ mod tests {
                     prefix: h_promote,
                     parent_state: None,
                     info: None,
-                    storage: ProcessAccountStorage::Owned(tx1_promote_storage),
+                    storage: ProcessAccountStorage::from_map(tx1_promote_storage),
                     removed: false,
                     removed_storage: false,
                     has_code: false,
@@ -16607,7 +18097,7 @@ mod tests {
                     prefix: h_promote,
                     parent_state: None,
                     info: None,
-                    storage: ProcessAccountStorage::Owned(tx2_promote_storage),
+                    storage: ProcessAccountStorage::from_map(tx2_promote_storage),
                     removed: false,
                     removed_storage: false,
                     has_code: false,
@@ -16619,7 +18109,7 @@ mod tests {
                     prefix: h_tombstone,
                     parent_state: None,
                     info: None,
-                    storage: ProcessAccountStorage::Owned(tx1_tombstone_storage),
+                    storage: ProcessAccountStorage::from_map(tx1_tombstone_storage),
                     removed: false,
                     removed_storage: false,
                     has_code: false,
@@ -16631,7 +18121,7 @@ mod tests {
                     prefix: h_post_wipe,
                     parent_state: None,
                     info: None,
-                    storage: ProcessAccountStorage::Owned(tx1_post_wipe),
+                    storage: ProcessAccountStorage::from_map(tx1_post_wipe),
                     removed: false,
                     removed_storage: true,
                     has_code: false,
@@ -16643,7 +18133,7 @@ mod tests {
                     prefix: h_post_wipe,
                     parent_state: None,
                     info: None,
-                    storage: ProcessAccountStorage::Owned(tx2_post_wipe),
+                    storage: ProcessAccountStorage::from_map(tx2_post_wipe),
                     removed: false,
                     removed_storage: false,
                     has_code: false,
@@ -16655,7 +18145,7 @@ mod tests {
                     prefix: h_post_wipe,
                     parent_state: None,
                     info: None,
-                    storage: ProcessAccountStorage::Owned(tx3_post_wipe),
+                    storage: ProcessAccountStorage::from_map(tx3_post_wipe),
                     removed: false,
                     removed_storage: false,
                     has_code: false,
@@ -16789,7 +18279,7 @@ mod tests {
                         balance: U256::from(1u64),
                         nonce: 1,
                     }),
-                    storage: ProcessAccountStorage::Owned(local_slots),
+                    storage: ProcessAccountStorage::from_map(local_slots),
                     removed: false,
                     removed_storage: false,
                     has_code: false,
@@ -17013,7 +18503,7 @@ mod tests {
                         balance: U256::from(1234u64),
                         nonce: 2,
                     }),
-                    storage: ProcessAccountStorage::Owned(local_storage),
+                    storage: ProcessAccountStorage::from_map(local_storage),
                     removed: false,
                     removed_storage: false,
                     has_code: false,
@@ -18583,7 +20073,7 @@ mod tests {
                     balance: U256::from(10u64),
                     nonce: 1,
                 }),
-                storage: ProcessAccountStorage::Owned(big_slots.clone()),
+                storage: ProcessAccountStorage::from_map(big_slots.clone()),
                 removed: false,
                 removed_storage: false,
                 has_code: false,
@@ -18595,7 +20085,7 @@ mod tests {
                 prefix,
                 parent_state: None,
                 info: None,
-                storage: ProcessAccountStorage::Owned(after_wipe_slots.clone()),
+                storage: ProcessAccountStorage::from_map(after_wipe_slots.clone()),
                 removed: false,
                 removed_storage: true,
                 has_code: false,
@@ -18642,7 +20132,7 @@ mod tests {
                 prefix: p_b1,
                 parent_state: Some(AccountState::default()),
                 info: None,
-                storage: ProcessAccountStorage::Owned(slots_63),
+                storage: ProcessAccountStorage::from_map(slots_63),
                 removed: false,
                 removed_storage: false,
                 has_code: false,
@@ -18654,7 +20144,7 @@ mod tests {
                 prefix: p_b2,
                 parent_state: Some(AccountState::default()),
                 info: None,
-                storage: ProcessAccountStorage::Owned(slots_64),
+                storage: ProcessAccountStorage::from_map(slots_64),
                 removed: false,
                 removed_storage: false,
                 has_code: false,
@@ -18746,7 +20236,7 @@ mod tests {
                     prefix: p,
                     parent_state: None,
                     info: None,
-                    storage: ProcessAccountStorage::Owned(
+                    storage: ProcessAccountStorage::from_map(
                         [(H256::from_low_u64_be(i * 100 + 99), U256::from(99u64))]
                             .into_iter()
                             .collect(),
@@ -18805,11 +20295,67 @@ mod tests {
             "receiver drain after all_routing_finished must remain bounded by STREAM_INBOX_MSG_QUANTUM"
         );
 
-        // Case F: Single hot account buffer finalization during drain is bounded to one prefetch
-        // chunk or `STREAM_DRAIN_SLOT_QUANTUM` (256) slot applications per claim. Nonzero->zero flips
-        // leave a strictly dense ordered `final_slots` BTreeMap with zero sparse hash-table gaps!
+        // Case F: Single hot account buffer finalization during drain is bounded to one
+        // `STREAM_DRAIN_SLOT_QUANTUM` (256) prefetch chunk or 256 slot applications per claim.
+        // Nonzero->zero flips leave a strictly dense ordered `final_slots` BTreeMap with zero
+        // sparse hash-table gaps!
+        let hot_addr = Address::from_low_u64_be(0xCAFE_BEEF);
+        let hot_prefix = keccak(hot_addr.as_bytes());
+        // Seed a non-empty parent storage trie for `hot_addr` so `entry.trie.root.is_valid()` is
+        // true and bounded prefetch waves genuinely execute on the 768-slot outlier.
+        let mut hot_seed_storage: HashMap<_, _, _> = Default::default();
+        hot_seed_storage.insert(H256::from_low_u64_be(1), U256::from(11u64));
+        hot_seed_storage.insert(H256::from_low_u64_be(2), U256::from(22u64));
+        let hot_seed_updates = vec![AccountUpdate {
+            address: hot_addr,
+            removed: false,
+            info: Some(AccountInfo {
+                nonce: 1,
+                balance: U256::from(1u64),
+                code_hash: *EMPTY_KECCAK_HASH,
+            }),
+            code: None,
+            added_storage: hot_seed_storage,
+            removed_storage: false,
+        }];
+        let mut hot_t0 = store
+            .open_state_trie(*EMPTY_TRIE_HASH)
+            .expect("open empty state trie for case F");
+        let hot_batch = store
+            .apply_account_updates_from_trie_batch(&mut hot_t0, &hot_seed_updates)
+            .expect("apply case F seed");
+        let hot_parent_root = hot_batch.state_trie_hash;
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: hot_batch.state_updates,
+                    storage_updates: hot_batch.storage_updates,
+                    wiped_storages: hot_batch.wiped_storages,
+                    blocks: vec![Block::new(
+                        BlockHeader {
+                            number: 1,
+                            state_root: hot_parent_root,
+                            ..Default::default()
+                        },
+                        Default::default(),
+                    )],
+                    receipts: vec![],
+                    code_updates: hot_batch.code_updates,
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                },
+                *EMPTY_TRIE_HASH,
+            )
+            .expect("persist case F seed");
+        let hot_storage_root = store
+            .get_account_state_by_root(hot_parent_root, hot_addr)
+            .expect("read hot account")
+            .expect("hot account exists")
+            .storage_root;
+        assert_ne!(hot_storage_root, *EMPTY_TRIE_HASH);
+
         let trie_ctx_f = store
-            .open_trie_read_context(*EMPTY_TRIE_HASH)
+            .open_trie_read_context(hot_parent_root)
             .expect("trie_ctx_f");
         let scheduler_f = MerkleScheduler::new(trie_ctx_f.clone(), budgets, false, true);
         for _ in 0..16 {
@@ -18817,10 +20363,10 @@ mod tests {
         }
         let mut shard_f = ShardState::new(0, trie_ctx_f, false);
         shard_f.own_routing_finished = true;
-        let hot_prefix = H256::from_low_u64_be(0xCAFE);
         let mut hot_slots = std::collections::BTreeMap::new();
-        // Insert 768 keys into `final_slots`, then flip 400 of them to zero, leaving 368 live
-        // inserts + 400 zero removals in ascending hashed-key order!
+        // Insert 768 keys into `final_slots` (all in shard 0 so `choices[0]` receives every
+        // dirty leaf), then flip 400 of them to zero, leaving 368 live inserts + 400 zero
+        // removals in ascending hashed-key order!
         for k in 1u64..=768 {
             hot_slots.insert(H256::from_low_u64_be(k), U256::from(k));
         }
@@ -18832,19 +20378,19 @@ mod tests {
         shard_f.storage_buffer.insert(
             hot_prefix,
             ShardedStorageBuffer {
-                storage_root: *EMPTY_TRIE_HASH,
+                storage_root: hot_storage_root,
                 final_slots: hot_slots,
                 unprefetched_keys,
             },
         );
-        for remaining in (0..slot_count).step_by(STREAM_STORAGE_FLUSH_BATCH).rev() {
+        for remaining in (0..slot_count).step_by(STREAM_DRAIN_SLOT_QUANTUM).rev() {
             let outcome = shard_f
                 .step(&scheduler_f, SchedulerPhase::Drain, None)
                 .expect("bounded drain prefetch");
             assert!(outcome.still_urgent);
             let pending = shard_f
-                .pending_sharded_finalize
-                .as_ref()
+                .pending_sharded_batch
+                .front()
                 .expect("prefetch claim must leave writes pending");
             assert_eq!(pending.unprefetched_keys.len(), remaining);
             assert_eq!(pending.slots.len(), slot_count);
@@ -18858,9 +20404,9 @@ mod tests {
             "single 768-slot hot account must yield after 256 slots during drain finalization"
         );
         let fin_ref = shard_f
-            .pending_sharded_finalize
-            .as_ref()
-            .expect("expected pending_sharded_finalize cursor after first 256-slot drain chunk");
+            .pending_sharded_batch
+            .front()
+            .expect("expected pending_sharded_batch cursor after first 256-slot drain chunk");
         assert_eq!(fin_ref.slots.len(), 512);
         // 2 more bounded steps (256 * 3 = 768) complete buffer finalization cleanly AND yield
         // BEFORE entering trie commit so commit never piles onto the final mutation claim!
@@ -18869,14 +20415,15 @@ mod tests {
                 .step(&scheduler_f, SchedulerPhase::Drain, None)
                 .expect("subsequent drain step");
         }
-        assert!(shard_f.pending_sharded_finalize.is_none());
+        let hot_bucket = hot_prefix.as_fixed_bytes()[0] >> 4;
+        assert!(shard_f.pending_sharded_batch.is_empty());
         assert!(shard_f.sharded_collection_started);
         assert!(
             shard_f.has_storage_to_collect(),
             "final mutation claim must yield before committing the hot storage trie"
         );
         assert!(
-            scheduler_f.inbox_is_empty(0),
+            scheduler_f.inbox_is_empty(hot_bucket),
             "hot storage trie must not be committed on the final mutation claim"
         );
         // Next step starts incremental `pending_storage_batch` commit (committing <= 256 dirty
@@ -18891,7 +20438,7 @@ mod tests {
             "hot storage trie must commit incrementally across multiple claims"
         );
         assert!(
-            scheduler_f.inbox_is_empty(0),
+            scheduler_f.inbox_is_empty(hot_bucket),
             "hot storage trie should not emit StorageShard until all bounded commit/tombstone steps finish"
         );
         let mut commit_steps = 1usize;
@@ -18910,12 +20457,12 @@ mod tests {
             "expected >=3 bounded steps for 368 dirty leaves + 400 tombstones (got {commit_steps})"
         );
         assert!(
-            !scheduler_f.inbox_is_empty(0),
-            "completed hot storage trie should emit StorageShard to owning bucket 0"
+            !scheduler_f.inbox_is_empty(hot_bucket),
+            "completed hot storage trie should emit StorageShard to owning bucket"
         );
         // Verify incremental `PendingStorageCommit` output is 100% bit-identical to `collect_trie`!
         let mut emitted = VecDeque::new();
-        scheduler_f.drain_inbox_into(0, &mut emitted, 4);
+        scheduler_f.drain_inbox_into(hot_bucket, &mut emitted, 4);
         let Some(WorkerRequest::StorageShard {
             subroot: inc_root,
             node_chunks: inc_chunks,
@@ -18930,7 +20477,10 @@ mod tests {
             inc_chunks.len()
         );
         let mut inc_nodes = StorageNodeChunks(inc_chunks).into_vec();
-        let mut ref_trie = Trie::new_temp();
+        let mut ref_trie = shard_f
+            .trie_ctx
+            .open_storage_trie(hot_prefix, hot_storage_root)
+            .expect("open ref trie");
         for k in 1u64..=368 {
             let hk = H256::from_low_u64_be(k);
             ref_trie
@@ -20838,7 +22388,7 @@ mod tests {
                     prefix,
                     parent_state: None,
                     info: None,
-                    storage: ProcessAccountStorage::Owned(updates),
+                    storage: ProcessAccountStorage::from_map(updates),
                     removed: false,
                     removed_storage: false,
                     has_code: false,
@@ -23301,11 +24851,10 @@ mod fcu_pool_maintenance_tests {
                             | (1u16 << (((burst as usize) * 3 + round) & 15));
                         sched.notify_urgent_mask(mask);
                         if burst == 10 {
-                            sched.enter_drain();
+                            sched.enter_drain_and_notify_all();
                         }
                     }
-                    sched.enter_drain();
-                    sched.notify_urgent_mask(0xFFFF);
+                    sched.enter_drain_and_notify_all();
                     let watchdog_done =
                         Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
                     let timed_out = Arc::new(AtomicBool::new(false));
@@ -23371,12 +24920,10 @@ mod fcu_pool_maintenance_tests {
                             run_merkle_worker_loop(sched_ref, worker_idx as u8, None);
                         });
                     }
-                    sched.enter_drain();
                     for i in 0..16u8 {
-                        sched.push_request_unnotified(i, WorkerRequest::FinishRouting);
-                        sched.push_request_unnotified(i, WorkerRequest::CollectState);
+                        sched.push_drain_requests_unnotified(i);
                     }
-                    sched.notify_urgent_mask(0xFFFF);
+                    sched.enter_drain_and_notify_all();
                     sched.wait_until_done();
                 });
                 assert!(sched.take_error().is_none());
@@ -23943,7 +25490,7 @@ mod fcu_pool_maintenance_tests {
         };
 
         // First push two updates for the SAME prefix: only 1 distinct prefix -> no batch mark.
-        let mut shard = ShardState::new_with_handoff(0, trie_ctx.clone(), None, false, true);
+        let mut shard = ShardState::new_with_handoff(0, trie_ctx, None, false, true);
         shard
             .inbox_carryover
             .push_back(WorkerRequest::ProcessAccount {
@@ -23966,7 +25513,7 @@ mod fcu_pool_maintenance_tests {
                 removed_storage: false,
                 has_code: false,
             });
-        shard.prefetch_inbox_account_paths();
+        shard.prefetch_inbox_account_paths(true);
         assert_eq!(shard.inbox_prefetched_len, 0);
 
         // Now enqueue two more distinct prefixes behind a slot-budgeted first account so the
@@ -23987,7 +25534,7 @@ mod fcu_pool_maintenance_tests {
                 prefix: p1,
                 parent_state: Some(AccountState::default()),
                 info: Some(info1.clone()),
-                storage: ProcessAccountStorage::Owned(big_slots),
+                storage: ProcessAccountStorage::from_map(big_slots),
                 removed: false,
                 removed_storage: false,
                 has_code: false,
@@ -23999,7 +25546,7 @@ mod fcu_pool_maintenance_tests {
                 prefix: p2,
                 parent_state: Some(AccountState::default()),
                 info: Some(info2.clone()),
-                storage: ProcessAccountStorage::Owned(big_slots2),
+                storage: ProcessAccountStorage::from_map(big_slots2),
                 removed: false,
                 removed_storage: false,
                 has_code: false,
@@ -24285,7 +25832,6 @@ mod fcu_pool_maintenance_tests {
 
         let h1 = coord
             .try_dispatch(41)
-            .ok()
             .expect("first job dispatches before restore failure");
         assert_eq!(h1.join(), Some(42));
 
@@ -24423,11 +25969,17 @@ mod fcu_pool_maintenance_tests {
             }
         }
 
-        // 1. Exercise `run_background_flush_step` with 6 dirty local contracts (`ExecPostWarm`
-        //    quantum = 8 -> pops all 6 in one cross-contract BFS batch!).
+        // 1. Exercise pre-drain `run_background_flush_step` with 6 dirty local contracts
+        //    (pre-drain `ExecPostWarm` quantum = 4 -> flushes 4 on claim 1, remaining 2 on claim 2
+        //    so no pre-drain claim ever exceeds 4 contracts / 64 keys before `FinishRouting`).
         shard
             .run_background_flush_step(&scheduler, SchedulerPhase::ExecPostWarm, Some(&counters))
-            .expect("background flush batch");
+            .expect("background flush batch 1");
+        assert_eq!(counters.local_idle_flushes.load(Ordering::Acquire), 4);
+        assert_eq!(shard.dirty_local.len(), 2);
+        shard
+            .run_background_flush_step(&scheduler, SchedulerPhase::ExecPostWarm, Some(&counters))
+            .expect("background flush batch 2");
         assert!(shard.dirty_local.is_empty());
         assert_eq!(counters.local_idle_flushes.load(Ordering::Acquire), 6);
         for &(addr_hash, _, _) in &contracts[..6] {
@@ -24435,7 +25987,7 @@ mod fcu_pool_maintenance_tests {
             assert_eq!(local.prefetched_len, local.all_slots.len());
             let trie = local.trie.as_ref().expect("trie opened");
             assert!(
-                matches!(trie.root, ethrex_trie::NodeRef::Node(_, _)),
+                matches!(trie.trie().root, ethrex_trie::NodeRef::Node(_, _)),
                 "background batch BFS must resolve contract root in memory"
             );
         }
@@ -24452,7 +26004,12 @@ mod fcu_pool_maintenance_tests {
         let accounts_map = std::mem::take(&mut shard.local_accounts);
         shard.local_to_collect = Some(accounts_map.into_iter().peekable());
         shard
-            .finalize_local_batch(&scheduler, Some(&counters))
+            .finalize_local_batch(
+                &scheduler,
+                SchedulerPhase::Drain,
+                STREAM_COMMIT_NODE_QUANTUM,
+                Some(&counters),
+            )
             .expect("finalize_local_batch claim + apply");
         assert_eq!(
             shard.pending_local_batch.len(),
@@ -24468,5 +26025,1639 @@ mod fcu_pool_maintenance_tests {
                 item.prefix
             );
         }
+    }
+
+    /// End-to-end test for cross-contract sharded storage BFS across BOTH
+    /// `ShardState::run_background_flush_step` (`ExecPostWarm`, including 1..3-slot sharded
+    /// buffers `< STREAM_STORAGE_PREFETCH_THRESHOLD` and hot-prefix 64-key fairness) and
+    /// `ShardState::step` drain finalization (crossing `COLLECT_STORAGE_BATCH_SIZE = 16` via the
+    /// retained peekable `drain_buffers` iterator, empty-root contracts, wiped contracts, and
+    /// multi-account isolation), verifying bit-identical shard subtrie hashes, emitted node rows,
+    /// tombstones, and strictly one `StorageShard` per contract against canonical
+    /// `apply_storage_slots` + `collect_trie`.
+    #[test]
+    fn sharded_storage_batch_bfs_prefetch_and_drain_matches_single_trie_roots() {
+        let store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let mut updates = Vec::new();
+        let mut raw_addrs_and_slots = Vec::new();
+
+        // Persist 18 contracts on disk (> COLLECT_STORAGE_BATCH_SIZE = 16!), each with 24 slots
+        // including multiple slots in nibble 0.
+        for c in 0u64..18 {
+            let addr = Address::from_low_u64_be(0x30_0000 + c);
+            let addr_hash = keccak(addr.as_bytes());
+            let mut added_storage: HashMap<_, _, _> = Default::default();
+            let mut shard0_slot_hashes = Vec::new();
+            let mut s = 1u64;
+            while shard0_slot_hashes.len() < 4 || added_storage.len() < 24 {
+                let raw_slot = H256::from_low_u64_be(c * 100_000 + s);
+                let slot_hash = keccak(raw_slot.as_bytes());
+                let is_shard0 = (slot_hash.as_fixed_bytes()[0] >> 4) == 0;
+                if is_shard0 && shard0_slot_hashes.len() < 4 {
+                    added_storage.insert(raw_slot, U256::from(c * 1000 + s));
+                    shard0_slot_hashes.push(slot_hash);
+                } else if added_storage.len() < 24 {
+                    added_storage.insert(raw_slot, U256::from(c * 1000 + s));
+                }
+                s += 1;
+            }
+            updates.push(AccountUpdate {
+                address: addr,
+                removed: false,
+                info: Some(AccountInfo {
+                    nonce: 1,
+                    balance: U256::from(100 + c),
+                    code_hash: *EMPTY_KECCAK_HASH,
+                }),
+                code: None,
+                added_storage,
+                removed_storage: false,
+            });
+            raw_addrs_and_slots.push((addr, addr_hash, shard0_slot_hashes));
+        }
+
+        let mut t0 = store
+            .open_state_trie(*EMPTY_TRIE_HASH)
+            .expect("open empty state trie");
+        let batch = store
+            .apply_account_updates_from_trie_batch(&mut t0, &updates)
+            .expect("apply parent state");
+        let parent_state_root = batch.state_trie_hash;
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: batch.state_updates,
+                    storage_updates: batch.storage_updates,
+                    wiped_storages: batch.wiped_storages,
+                    blocks: vec![Block::new(
+                        BlockHeader {
+                            number: 1,
+                            state_root: parent_state_root,
+                            ..Default::default()
+                        },
+                        Default::default(),
+                    )],
+                    receipts: vec![],
+                    code_updates: batch.code_updates,
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                },
+                *EMPTY_TRIE_HASH,
+            )
+            .expect("persist parent state");
+
+        let mut contracts = Vec::new();
+        for (addr, addr_hash, shard0_slots) in raw_addrs_and_slots {
+            let acct = store
+                .get_account_state_by_root(parent_state_root, addr)
+                .expect("read account")
+                .expect("account exists");
+            contracts.push((addr_hash, acct.storage_root, shard0_slots));
+        }
+
+        let trie_ctx = store
+            .open_trie_read_context(parent_state_root)
+            .expect("open trie_ctx");
+        let budgets = MerkleWorkerBudgets::for_host(6, 6);
+        let scheduler = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+        let mut shard = ShardState::new(0, trie_ctx.clone(), false);
+        let counters = SubtrieTestCounters::default();
+
+        let mut expected_outputs: HashMap<H256, (ethrex_trie::NodeHash, Vec<TrieNode>)> =
+            HashMap::new();
+
+        // Seed all 18 existing contracts with ONLY 1..=3 shard-0 slots (`< 4`, previously skipped
+        // by `STREAM_STORAGE_PREFETCH_THRESHOLD`!), mixing updates, zero deletions, and new slots.
+        for (idx, &(addr_hash, storage_root, ref shard0_slots)) in contracts.iter().enumerate() {
+            let new_shard0_key = H256::from_low_u64_be(0x0000_0000_0000_1000 + idx as u64);
+            assert_eq!(new_shard0_key.as_fixed_bytes()[0] >> 4, 0);
+            let slots: Vec<(H256, U256)> = match idx % 3 {
+                0 => vec![(shard0_slots[0], U256::from(9_000 + idx as u64))], // 1 slot
+                1 => vec![
+                    (shard0_slots[0], U256::zero()), // delete existing
+                    (new_shard0_key, U256::from(7_000 + idx as u64)),
+                ], // 2 slots
+                _ => vec![
+                    (shard0_slots[0], U256::from(5_000 + idx as u64)),
+                    (shard0_slots[1], U256::zero()),
+                    (new_shard0_key, U256::from(3_000 + idx as u64)),
+                ], // 3 slots
+            };
+
+            // Reference canonical shard-0 subtrie hash + node rows + tombstones.
+            let mut ref_trie = trie_ctx
+                .open_storage_trie(addr_hash, storage_root)
+                .expect("ref trie");
+            apply_storage_slots(&mut ref_trie, slots.clone(), usize::MAX).expect("ref apply");
+            let (ref_branch, mut ref_nodes) = collect_trie(0, ref_trie).expect("ref collect_trie");
+            ref_nodes.sort_by(|a, b| a.0.cmp(&b.0));
+            expected_outputs.insert(
+                addr_hash,
+                (ref_branch.choices[0].compute_hash(&NativeCrypto), ref_nodes),
+            );
+
+            // Contracts 0..6 queued into `any_sharded` for `ExecPostWarm`; 6..18 wait for Drain.
+            let _ = shard
+                .push_sharded_slots_batch(addr_hash, storage_root, &slots, false, None)
+                .expect("push sharded slots");
+            if idx >= 6 {
+                shard.remove_sharded_prefetch_pending(&addr_hash);
+            }
+        }
+
+        // Include an empty-root contract (`EMPTY_TRIE_HASH`) and a wiped (`DeleteStorage`)
+        // contract to verify mixed empty/deleted/non-empty isolation (19 contracts total > 16).
+        let empty_addr_hash = H256::from_low_u64_be(0x00AA_0001);
+        let empty_slot = H256::from_low_u64_be(0x0000_0000_0000_2001);
+        let _ = shard
+            .push_sharded_slots_batch(
+                empty_addr_hash,
+                *EMPTY_TRIE_HASH,
+                &[(empty_slot, U256::from(42u64))],
+                false,
+                None,
+            )
+            .expect("push empty-root sharded slot");
+        {
+            let mut ref_empty = Trie::new_temp();
+            apply_storage_slots(
+                &mut ref_empty,
+                vec![(empty_slot, U256::from(42u64))],
+                usize::MAX,
+            )
+            .expect("ref empty apply");
+            let (ref_branch, mut ref_nodes) =
+                collect_trie(0, ref_empty).expect("ref empty collect");
+            ref_nodes.sort_by(|a, b| a.0.cmp(&b.0));
+            expected_outputs.insert(
+                empty_addr_hash,
+                (ref_branch.choices[0].compute_hash(&NativeCrypto), ref_nodes),
+            );
+        }
+
+        // Seed `wiped_addr_hash` (contract 17, which already has persisted on-disk storage AND a
+        // pre-wipe buffered write!) before sending `DeleteStorage`, so ignoring `DeleteStorage`
+        // would retain pre-wipe storage and fail the bit-identical node/root assertion!
+        let (wiped_addr_hash, wiped_prev_root, ref wiped_prev_slots) = contracts[17];
+        let wiped_slot = H256::from_low_u64_be(0x0000_0000_0000_2002);
+        let _ = shard
+            .push_sharded_slots_batch(
+                wiped_addr_hash,
+                wiped_prev_root,
+                &[(wiped_prev_slots[0], U256::from(777u64))],
+                false,
+                None,
+            )
+            .expect("push pre-wipe slot");
+        let _ = shard
+            .handle_message(
+                WorkerRequest::DeleteStorage(wiped_addr_hash),
+                &scheduler,
+                SchedulerPhase::ExecPostWarm,
+                None,
+            )
+            .expect("delete storage");
+        let _ = shard
+            .push_sharded_slots_batch(
+                wiped_addr_hash,
+                *EMPTY_TRIE_HASH,
+                &[(wiped_slot, U256::from(99u64))],
+                false,
+                None,
+            )
+            .expect("push post-wipe slot");
+        shard.remove_sharded_prefetch_pending(&wiped_addr_hash);
+        {
+            let mut ref_wiped = Trie::new_temp();
+            apply_storage_slots(
+                &mut ref_wiped,
+                vec![(wiped_slot, U256::from(99u64))],
+                usize::MAX,
+            )
+            .expect("ref wiped apply");
+            let (ref_branch, mut ref_nodes) =
+                collect_trie(0, ref_wiped).expect("ref wiped collect");
+            ref_nodes.sort_by(|a, b| a.0.cmp(&b.0));
+            expected_outputs.insert(
+                wiped_addr_hash,
+                (ref_branch.choices[0].compute_hash(&NativeCrypto), ref_nodes),
+            );
+        }
+
+        // 1. Pre-drain `ExecPostWarm` background flush batches up to 4 contracts (<= 64 keys) per
+        //    claim: claim 1 flushes 4 small contracts and claim 2 flushes the remaining 3.
+        shard
+            .run_background_flush_step(&scheduler, SchedulerPhase::ExecPostWarm, Some(&counters))
+            .expect("ExecPostWarm sharded batch BFS 1");
+        assert_eq!(
+            counters.sharded_idle_flushes.load(Ordering::Acquire),
+            4,
+            "pre-drain ExecPostWarm batch must bound sharded prefetch to 4 contracts per claim"
+        );
+        shard
+            .run_background_flush_step(&scheduler, SchedulerPhase::ExecPostWarm, Some(&counters))
+            .expect("ExecPostWarm sharded batch BFS 2");
+        assert_eq!(
+            counters.sharded_idle_flushes.load(Ordering::Acquire),
+            7,
+            "all 7 small sharded buffers must finish across two bounded pre-drain ExecPostWarm claims"
+        );
+        assert!(shard.any_sharded.is_empty());
+        for &(addr_hash, _, _) in &contracts[..6] {
+            assert!(
+                shard.storage_buffer[&addr_hash]
+                    .unprefetched_keys
+                    .is_empty()
+            );
+            let entry = shard.storage_tries.get(&addr_hash).expect("opened trie");
+            assert!(
+                matches!(entry.trie.trie().root, ethrex_trie::NodeRef::Node(_, _)),
+                "ExecPostWarm cross-contract sharded BFS must resolve 1..3-slot roots in memory"
+            );
+        }
+        // Contracts 6..17 were not in `any_sharded` and stay unprefetched until Drain
+        // (contract 17 was wiped via `DeleteStorage`, installing an empty trie).
+        for &(addr_hash, _, _) in &contracts[6..17] {
+            assert!(
+                !shard.storage_buffer[&addr_hash]
+                    .unprefetched_keys
+                    .is_empty()
+            );
+            assert!(!shard.storage_tries.contains_key(&addr_hash));
+        }
+
+        // 2. Enter Drain with `all_routing_finished`: 19 contracts (> COLLECT_STORAGE_BATCH_SIZE=16)
+        //    MUST exercise the retained `drain_buffers` peekable iterator across 2 batches (16 + 3),
+        //    prefetching 1..3-slot contracts via cross-contract BFS and emitting all 19 verified
+        //    `StorageShard` messages (exact subroot hash, exact node rows, exact tombstones, zero
+        //    duplicates)!
+        for _ in 0..16 {
+            scheduler.finish_shard_routing();
+        }
+        shard.own_routing_finished = true;
+        let mut emitted_msgs = Vec::new();
+        let mut drain_emitted = || {
+            for bucket in 0..16u8 {
+                let mut q = VecDeque::new();
+                while scheduler.drain_inbox_into(bucket, &mut q, 64) || !q.is_empty() {
+                    while let Some(msg) = q.pop_front() {
+                        emitted_msgs.push((bucket, msg));
+                    }
+                }
+            }
+        };
+
+        let step1 = shard
+            .step(&scheduler, SchedulerPhase::Drain, Some(&counters))
+            .expect("drain batch 1 (first 16 contracts)");
+        drain_emitted();
+        assert!(step1.still_urgent);
+        assert!(
+            !shard.sharded_collection_started,
+            "19 contracts (> 16) must leave 3 contracts in retained drain_buffers after batch 1"
+        );
+        assert!(shard.has_drain_buffers());
+
+        let mut drain_steps = 1usize;
+        while !shard.sharded_collection_started || shard.has_pending_storage_work() {
+            let _ = shard
+                .step(&scheduler, SchedulerPhase::Drain, Some(&counters))
+                .expect("drain remaining sharded batches");
+            drain_emitted();
+            drain_steps += 1;
+            assert!(drain_steps < 16, "sharded drain must converge quickly");
+        }
+        assert!(shard.pending_sharded_batch.is_empty());
+        assert!(!shard.has_drain_buffers());
+
+        // Verify strictly one `StorageShard` per contract with bit-identical subtrie hash,
+        // emitted trie nodes, and flat-storage tombstones!
+        let mut seen = std::collections::HashSet::new();
+        for (bucket, msg) in emitted_msgs {
+            if let WorkerRequest::StorageShard {
+                prefix,
+                index,
+                subroot,
+                node_chunks,
+            } = msg
+            {
+                assert_eq!(index, 0);
+                assert_eq!(prefix.as_fixed_bytes()[0] >> 4, bucket);
+                assert!(
+                    seen.insert(prefix),
+                    "duplicate StorageShard emitted for {prefix:?}"
+                );
+                let (ref expected_hash, ref expected_nodes) = expected_outputs[&prefix];
+                let got_hash = subroot.choices[0].compute_hash(&NativeCrypto);
+                assert_eq!(
+                    got_hash, *expected_hash,
+                    "sharded subtrie hash mismatch for {prefix:?}"
+                );
+                let mut got_nodes = StorageNodeChunks(node_chunks).into_vec();
+                got_nodes.sort_by(|a, b| a.0.cmp(&b.0));
+                assert_eq!(
+                    got_nodes, *expected_nodes,
+                    "sharded emitted nodes/tombstones mismatch for {prefix:?}"
+                );
+            }
+        }
+        assert_eq!(
+            seen.len(),
+            expected_outputs.len(),
+            "all 19 contracts must emit exactly one verified StorageShard message"
+        );
+
+        // 3. Verify `ExecPostWarm` hot-prefix capping (pre-drain 64-key bound) AND
+        //    post-routing peer-prefetch coalescing (256-key budget coalesces hot prefix capped at
+        //    64 + all 3 ready peer prefixes in ONE step).
+        let mut fair_shard = ShardState::new(0, trie_ctx.clone(), false);
+        let hot_p = contracts[0].0;
+        let hot_slots: Vec<(H256, U256)> = (1u64..=200)
+            .map(|k| (H256::from_low_u64_be(k), U256::from(k)))
+            .collect();
+        let _ = fair_shard
+            .push_sharded_slots_batch(hot_p, contracts[0].1, &hot_slots, false, None)
+            .expect("seed hot prefix");
+        for &(peer_p, peer_root, ref peer_slots) in &contracts[1..4] {
+            let _ = fair_shard
+                .push_sharded_slots_batch(
+                    peer_p,
+                    peer_root,
+                    &[
+                        (peer_slots[0], U256::from(1u64)),
+                        (peer_slots[1], U256::from(2u64)),
+                    ],
+                    false,
+                    None,
+                )
+                .expect("seed peer prefix");
+        }
+        let fair_sched = MerkleScheduler::new(trie_ctx, budgets, false, false);
+        let fair_counters = SubtrieTestCounters::default();
+        // Pre-drain (`!own_routing_finished`): hot prefix takes exactly 64 keys (leaving 136).
+        fair_shard
+            .run_background_flush_step(
+                &fair_sched,
+                SchedulerPhase::ExecPostWarm,
+                Some(&fair_counters),
+            )
+            .expect("fair pre-drain ExecPostWarm flush");
+        assert_eq!(
+            fair_counters.sharded_idle_flushes.load(Ordering::Acquire),
+            1,
+            "pre-drain 64-key cap must stop after the 64-key hot chunk"
+        );
+        assert_eq!(
+            fair_shard.storage_buffer[&hot_p].unprefetched_keys.len(),
+            200 - STREAM_STORAGE_FLUSH_BATCH,
+            "hot prefix must take at most STREAM_STORAGE_FLUSH_BATCH (64) keys per ExecPostWarm step"
+        );
+        // Once `own_routing_finished == true`, full 256-key peer prefetch coalesces hot (64) +
+        // all 3 peer prefixes in ONE step!
+        fair_shard.own_routing_finished = true;
+        fair_shard
+            .run_background_flush_step(
+                &fair_sched,
+                SchedulerPhase::ExecPostWarm,
+                Some(&fair_counters),
+            )
+            .expect("fair peer-prefetch flush");
+        assert_eq!(
+            fair_counters.sharded_idle_flushes.load(Ordering::Acquire),
+            5,
+            "hot prefix + all 3 peer prefixes must coalesce in one peer-prefetch step"
+        );
+        assert_eq!(
+            fair_shard.storage_buffer[&hot_p].unprefetched_keys.len(),
+            200 - 2 * STREAM_STORAGE_FLUSH_BATCH,
+            "hot prefix must remain capped at 64 keys per peer-prefetch step"
+        );
+        for &(peer_p, _, _) in &contracts[1..4] {
+            assert!(
+                fair_shard.storage_buffer[&peer_p]
+                    .unprefetched_keys
+                    .is_empty(),
+                "peer prefix must not be starved by hot prefix"
+            );
+        }
+    }
+
+    /// Verifies Drain-phase completion without artificial mutex yields (including a late incoming
+    /// `StorageShard` completing reassembly -> `advance_state_commit` in ONE step) AND verifies
+    /// strict per-claim budget bounding on a 511-key outlier (`prefetched + applied <= 256`).
+    #[test]
+    fn drain_phase_completes_normal_shard_without_artificial_yields() {
+        let store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let trie_ctx = store
+            .open_trie_read_context(*EMPTY_TRIE_HASH)
+            .expect("trie_ctx");
+        let budgets = MerkleWorkerBudgets::for_host(6, 6);
+
+        // Case 1: Normal shard with 2 local accounts + a late incoming `StorageShard` +
+        // `CollectState` completes reassembly, local apply+commit, AND `advance_state_commit` in
+        // ONE single Drain step!
+        let scheduler = MerkleScheduler::new(trie_ctx.clone(), budgets, false, true);
+        for _ in 0..16 {
+            scheduler.finish_shard_routing();
+        }
+        let mut shard = ShardState::new(0, trie_ctx, false);
+        shard.own_routing_finished = true;
+
+        // Seed 2 local accounts (in shard 0) and 1 sharded account waiting for its final
+        // `StorageShard` from shard 0.
+        for i in 1u64..=2 {
+            let prefix = H256::from_low_u64_be(0x0000_0000_0000_0100 + i);
+            assert_eq!(prefix.as_fixed_bytes()[0] >> 4, 0);
+            shard.accounts.insert(
+                prefix,
+                AccountState {
+                    nonce: i,
+                    balance: U256::from(i * 100),
+                    storage_root: *EMPTY_TRIE_HASH,
+                    code_hash: *EMPTY_KECCAK_HASH,
+                },
+            );
+            shard.local_accounts.insert(
+                prefix,
+                LocalStorageAccount {
+                    storage_root: *EMPTY_TRIE_HASH,
+                    wiped: false,
+                    all_slots: vec![
+                        (H256::from_low_u64_be(i * 10 + 1), U256::from(i + 1)),
+                        (H256::from_low_u64_be(i * 10 + 2), U256::from(i + 2)),
+                    ],
+                    prefetched_len: 0,
+                    trie: None,
+                },
+            );
+        }
+        let local_map = std::mem::take(&mut shard.local_accounts);
+        shard.local_to_collect = Some(local_map.into_iter().peekable());
+
+        let sharded_acct = H256::from_low_u64_be(0x0000_0000_0000_0200);
+        assert_eq!(sharded_acct.as_fixed_bytes()[0] >> 4, 0);
+        shard.accounts.insert(
+            sharded_acct,
+            AccountState {
+                nonce: 7,
+                balance: U256::from(777u64),
+                storage_root: *EMPTY_TRIE_HASH,
+                code_hash: *EMPTY_KECCAK_HASH,
+            },
+        );
+        shard.expected_shards.insert(sharded_acct, 1u16 << 0);
+        shard.pending_storage_accounts = 1;
+
+        let mut sharded_trie = Trie::new_temp();
+        sharded_trie
+            .insert(
+                H256::from_low_u64_be(1).as_bytes().to_vec(),
+                U256::from(99u64).encode_to_vec(),
+            )
+            .expect("insert");
+        let (subroot, nodes) = collect_trie(0, sharded_trie).expect("collect");
+        let mut node_chunks = std::collections::LinkedList::new();
+        node_chunks.push_back(nodes);
+        scheduler.push_request_unnotified(
+            0,
+            WorkerRequest::StorageShard {
+                prefix: sharded_acct,
+                index: 0,
+                subroot,
+                node_chunks,
+            },
+        );
+        scheduler.push_request_unnotified(0, WorkerRequest::CollectState);
+
+        let outcome = shard
+            .step(&scheduler, SchedulerPhase::Drain, None)
+            .expect("single-step drain completion with late StorageShard");
+        assert!(
+            outcome.completed,
+            "normal-sized shard with late StorageShard must complete in 1 Drain step"
+        );
+        assert!(shard.completed);
+        assert_eq!(shard.pending_storage_accounts, 0);
+        assert!(!shard.has_pending_local_work());
+        assert!(scheduler.collected[0].lock().unwrap().is_some());
+
+        // Case 2: 511-key outlier boundary — step 2 prefetches 255 keys and MUST apply at most
+        // `256 - 255 = 1` slot so combined `prefetched + applied <= STREAM_DRAIN_SLOT_QUANTUM`!
+        let outlier_addr = Address::from_low_u64_be(0x5110_CAFE);
+        let outlier_prefix = keccak(outlier_addr.as_bytes());
+        let mut seed_storage: HashMap<_, _, _> = Default::default();
+        seed_storage.insert(H256::from_low_u64_be(1), U256::from(1u64));
+        let mut t0 = store.open_state_trie(*EMPTY_TRIE_HASH).expect("t0");
+        let b = store
+            .apply_account_updates_from_trie_batch(
+                &mut t0,
+                &[AccountUpdate {
+                    address: outlier_addr,
+                    removed: false,
+                    info: Some(AccountInfo {
+                        nonce: 1,
+                        balance: U256::from(1u64),
+                        code_hash: *EMPTY_KECCAK_HASH,
+                    }),
+                    code: None,
+                    added_storage: seed_storage,
+                    removed_storage: false,
+                }],
+            )
+            .expect("seed outlier");
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: b.state_updates,
+                    storage_updates: b.storage_updates,
+                    wiped_storages: b.wiped_storages,
+                    blocks: vec![Block::new(
+                        BlockHeader {
+                            number: 1,
+                            state_root: b.state_trie_hash,
+                            ..Default::default()
+                        },
+                        Default::default(),
+                    )],
+                    receipts: vec![],
+                    code_updates: b.code_updates,
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                },
+                *EMPTY_TRIE_HASH,
+            )
+            .expect("persist outlier");
+        let outlier_storage_root = store
+            .get_account_state_by_root(b.state_trie_hash, outlier_addr)
+            .expect("read")
+            .expect("exists")
+            .storage_root;
+        let outlier_ctx = store
+            .open_trie_read_context(b.state_trie_hash)
+            .expect("ctx");
+        let outlier_sched = MerkleScheduler::new(outlier_ctx.clone(), budgets, false, true);
+        for _ in 0..16 {
+            outlier_sched.finish_shard_routing();
+        }
+        let mut outlier_shard = ShardState::new(0, outlier_ctx, false);
+        outlier_shard.own_routing_finished = true;
+        let mut slots_511 = std::collections::BTreeMap::new();
+        for k in 1u64..=511 {
+            slots_511.insert(H256::from_low_u64_be(k), U256::from(k));
+        }
+        let unprefetched_511: Vec<_> = slots_511.keys().copied().collect();
+        outlier_shard.storage_buffer.insert(
+            outlier_prefix,
+            ShardedStorageBuffer {
+                storage_root: outlier_storage_root,
+                final_slots: slots_511,
+                unprefetched_keys: unprefetched_511,
+            },
+        );
+        // Step 1: prefetches 256 keys (255 left), yields with 511 slots still pending.
+        let s1 = outlier_shard
+            .step(&outlier_sched, SchedulerPhase::Drain, None)
+            .expect("511 step 1");
+        assert!(s1.still_urgent);
+        assert_eq!(
+            outlier_shard
+                .pending_sharded_batch
+                .front()
+                .unwrap()
+                .unprefetched_keys
+                .len(),
+            255
+        );
+        assert_eq!(
+            outlier_shard
+                .pending_sharded_batch
+                .front()
+                .unwrap()
+                .slots
+                .len(),
+            511
+        );
+        // Step 2: prefetches remaining 255 keys and applies AT MOST 1 slot (255 + 1 == 256)!
+        let s2 = outlier_shard
+            .step(&outlier_sched, SchedulerPhase::Drain, None)
+            .expect("511 step 2");
+        assert!(s2.still_urgent);
+        let front = outlier_shard.pending_sharded_batch.front().unwrap();
+        assert_eq!(front.unprefetched_keys.len(), 0);
+        assert_eq!(
+            front.slots.len(),
+            510,
+            "combined prefetch (255) + apply (1) must never exceed STREAM_DRAIN_SLOT_QUANTUM (256)"
+        );
+    }
+
+    /// Regression coverage for strict drain/background budgets, fairness, inline cancellation,
+    /// completing `StorageShard` pre-pop FIFO pricing, and unwind-safe RAII guards:
+    /// 1. 4 hot sharded prefixes (200 keys each) + pending `dirty_local` sized `[31, 31, 10, 31]`
+    ///    with a continuous `31`-key arrival between claims in `ExecPostWarm`: sharded takes at
+    ///    most `192` keys (`256 - 64`), local makes progress on EVERY claim, combined
+    ///    `sharded + local <= 256` strictly, AND `peek_front` preserves FIFO position so the
+    ///    `10`-key account stays at the front after claim 1 and is processed FIRST on claim 2.
+    /// 2. Local completion of an empty-root wiped account and a tombstoned account under
+    ///    `op_budget = 1`: every step consumes strictly `<= 1` op with lazy tombstone emission.
+    /// 3. 10 completing `StorageShard` messages in inbox: pre-pop pricing (`8` units each) pops
+    ///    strictly `8` messages (`64 / 8`) on claim 1 and preserves FIFO order for the remaining 2.
+    /// 4. Inline threshold prefetch (`push_sharded_slots_batch_cancellable`) with pre-start
+    ///    cancellation asserted: returns `Ok(false)`, performs zero trie opens/reads, and keeps
+    ///    `unprefetched_keys` intact (mid-BFS between-level cancellation is separately covered in
+    ///    `ethrex-storage`'s `CancelAfterFirstReadView` test).
+    /// 5. Panic unwind under `StagedShardedTries` and `ClaimedLocalGuard`: restores detached
+    ///    entries into `storage_tries` and parks remaining local entries into `failed_payload`.
+    #[test]
+    fn drain_budgets_background_fairness_inline_cancel_and_unwind_guards() {
+        let store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let mut updates = Vec::new();
+        let mut raw_contracts = Vec::new();
+        for c in 0u8..9 {
+            let mut addr_bytes = [0u8; 20];
+            addr_bytes[0] = 0x70;
+            addr_bytes[19] = c + 1;
+            let addr = Address::from(addr_bytes);
+            let mut added_storage: ethrex_common::seeded_hash::SeededHashMap<H256, U256> =
+                Default::default();
+            let mut slot_hashes = Vec::new();
+            for s in 0u16..80 {
+                let mut sb = [0u8; 32];
+                sb[0] = c + 1;
+                sb[30] = (s >> 8) as u8;
+                sb[31] = (s & 0xFF) as u8;
+                let slot = H256::from(sb);
+                added_storage.insert(slot, U256::from((c as u64 + 1) * 100 + s as u64 + 1));
+                slot_hashes.push(keccak(slot));
+            }
+            updates.push(AccountUpdate {
+                address: addr,
+                removed: false,
+                info: Some(AccountInfo {
+                    nonce: 1,
+                    balance: U256::from(100u64),
+                    code_hash: *EMPTY_KECCAK_HASH,
+                }),
+                code: None,
+                added_storage,
+                removed_storage: false,
+            });
+            raw_contracts.push((addr, keccak(addr), slot_hashes));
+        }
+        let mut t0 = store.open_state_trie(*EMPTY_TRIE_HASH).expect("open empty");
+        let batch = store
+            .apply_account_updates_from_trie_batch(&mut t0, &updates)
+            .expect("apply parent");
+        let parent_root = batch.state_trie_hash;
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: batch.state_updates,
+                    storage_updates: batch.storage_updates,
+                    wiped_storages: batch.wiped_storages,
+                    blocks: vec![Block::new(
+                        BlockHeader {
+                            number: 1,
+                            state_root: parent_root,
+                            ..Default::default()
+                        },
+                        Default::default(),
+                    )],
+                    receipts: vec![],
+                    code_updates: batch.code_updates,
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                },
+                *EMPTY_TRIE_HASH,
+            )
+            .expect("persist parent");
+        let contracts: Vec<(H256, H256, Vec<H256>)> = raw_contracts
+            .into_iter()
+            .map(|(addr, hash, slots)| {
+                let acct = store
+                    .get_account_state_by_root(parent_root, addr)
+                    .expect("read")
+                    .expect("exists");
+                (hash, acct.storage_root, slots)
+            })
+            .collect();
+
+        let trie_ctx = store
+            .open_trie_read_context(parent_root)
+            .expect("open trie_ctx");
+        let budgets = MerkleWorkerBudgets::for_host(6, 6);
+
+        // 1. Multi-claim background fairness + per-account FIFO anti-starvation: 4 hot sharded
+        //    prefixes (200 keys each) + local accounts `[31, 31, 10, 31]` (with a 5th `31`-key
+        //    account arriving between the first and second local claims).
+        //    - Pre-drain (`!own_routing_finished`): each claim executes AT MOST ONE 64-key
+        //      blocking batch and strictly alternates sharded / local via `bg_local_turn`, so
+        //      sustained sharded arrivals never starve `dirty_local`, `peek_front` keeps `acct_10`
+        //      at the head of `dirty_local` after taking `31 + 31 = 62`, and the next local claim
+        //      services `acct_10` first!
+        //    - Post-routing peer prefetch (`own_routing_finished == true`): full 256-key combined
+        //      budget reserves 64 keys for pending local (`sharded <= 192`, `local > 0`,
+        //      `sharded + local <= 256`).
+        let mut fair_shard = ShardState::new(0, trie_ctx.clone(), false);
+        let fair_sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+        for &(p, root, _) in &contracts[..4] {
+            let slots: Vec<(H256, U256)> = (1u64..=200)
+                .map(|k| (H256::from_low_u64_be(k), U256::from(k)))
+                .collect();
+            let _ = fair_shard
+                .push_sharded_slots_batch(p, root, &slots, false, None)
+                .expect("seed hot sharded");
+        }
+        let local_sizes = [31usize, 31, 10, 31];
+        for (idx, &(p, root, ref slot_hashes)) in contracts[4..8].iter().enumerate() {
+            let local_slots: Vec<(H256, U256)> = slot_hashes[..local_sizes[idx]]
+                .iter()
+                .enumerate()
+                .map(|(i, &k)| (k, U256::from(i as u64 + 1)))
+                .collect();
+            fair_shard.local_accounts.insert(
+                p,
+                LocalStorageAccount {
+                    storage_root: root,
+                    wiped: false,
+                    all_slots: local_slots,
+                    prefetched_len: 0,
+                    trie: None,
+                },
+            );
+            fair_shard.enqueue_dirty_local(p);
+        }
+        let acct_10 = contracts[6].0;
+        let mut local_claims_seen = 0usize;
+        for claim in 0..4 {
+            let sharded_before: usize = fair_shard
+                .storage_buffer
+                .values()
+                .map(|b| b.unprefetched_keys.len())
+                .sum();
+            let local_before: usize = fair_shard
+                .local_accounts
+                .values()
+                .map(local_unprefetched_count)
+                .sum();
+            fair_shard
+                .run_background_flush_step(&fair_sched, SchedulerPhase::ExecPostWarm, None)
+                .expect("pre-drain fairness claim");
+            let sharded_after: usize = fair_shard
+                .storage_buffer
+                .values()
+                .map(|b| b.unprefetched_keys.len())
+                .sum();
+            let local_after: usize = fair_shard
+                .local_accounts
+                .values()
+                .map(local_unprefetched_count)
+                .sum();
+            let sharded_done = sharded_before - sharded_after;
+            let local_done = local_before - local_after;
+            assert!(
+                sharded_done + local_done <= STREAM_STORAGE_FLUSH_BATCH,
+                "pre-drain claim {claim}: combined sharded ({sharded_done}) + local ({local_done}) must be <= 64"
+            );
+            if claim % 2 == 0 {
+                assert_eq!(sharded_done, STREAM_STORAGE_FLUSH_BATCH);
+                assert_eq!(
+                    local_done, 0,
+                    "pre-drain claim {claim} must not chain a second blocking multi_get"
+                );
+            } else {
+                assert_eq!(sharded_done, 0);
+                assert!(
+                    local_done > 0,
+                    "pre-drain claim {claim}: alternating turn must service dirty_local"
+                );
+                if local_claims_seen == 0 {
+                    // First local claim took 31 + 31 = 62 local keys and MUST leave `acct_10` at the FRONT.
+                    assert_eq!(local_done, 62);
+                    assert_eq!(
+                        fair_shard.dirty_local.peek_front(),
+                        Some(acct_10),
+                        "deferred 10-key account must stay at the front of dirty_local, not rotate to the back"
+                    );
+                    // Append another 31-key arrival before the next local claim to prove zero FIFO starvation.
+                    let (p_new, root_new, ref slots_new) = contracts[8];
+                    let new_local_slots: Vec<(H256, U256)> = slots_new[..31]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &k)| (k, U256::from(i as u64 + 1)))
+                        .collect();
+                    fair_shard.local_accounts.insert(
+                        p_new,
+                        LocalStorageAccount {
+                            storage_root: root_new,
+                            wiped: false,
+                            all_slots: new_local_slots,
+                            prefetched_len: 0,
+                            trie: None,
+                        },
+                    );
+                    fair_shard.enqueue_dirty_local(p_new);
+                } else {
+                    // Second local claim MUST service `acct_10` (10) + `contracts[7]` (31) = 41 keys!
+                    assert_eq!(
+                        local_unprefetched_count(&fair_shard.local_accounts[&acct_10]),
+                        0,
+                        "10-key account at front must be prefetched on second local claim without starvation"
+                    );
+                }
+                local_claims_seen += 1;
+            }
+        }
+        assert_eq!(local_claims_seen, 2);
+        // Verify post-routing peer prefetch (`own_routing_finished == true`) uses full 256-key
+        // combined budget while reserving 64 keys for pending local (`contracts[8]`).
+        fair_shard.own_routing_finished = true;
+        let sharded_before: usize = fair_shard
+            .storage_buffer
+            .values()
+            .map(|b| b.unprefetched_keys.len())
+            .sum();
+        let local_before: usize = fair_shard
+            .local_accounts
+            .values()
+            .map(local_unprefetched_count)
+            .sum();
+        assert_eq!(local_before, 31);
+        fair_shard
+            .run_background_flush_step(&fair_sched, SchedulerPhase::Drain, None)
+            .expect("peer-prefetch fairness claim");
+        let sharded_done = sharded_before
+            - fair_shard
+                .storage_buffer
+                .values()
+                .map(|b| b.unprefetched_keys.len())
+                .sum::<usize>();
+        let local_done = local_before
+            - fair_shard
+                .local_accounts
+                .values()
+                .map(local_unprefetched_count)
+                .sum::<usize>();
+        assert!(sharded_done <= STREAM_DRAIN_SLOT_QUANTUM - STREAM_STORAGE_FLUSH_BATCH);
+        assert_eq!(local_done, 31);
+        assert!(sharded_done + local_done <= STREAM_DRAIN_SLOT_QUANTUM);
+
+        // 2. Empty-root wiped local account + tombstones under `op_budget = 1`:
+        //    `finalize_local_batch` MUST return `<= 1` op on claim 1 and finish cleanly on claim 2.
+        let mut local_shard = ShardState::new(0, trie_ctx.clone(), false);
+        let local_sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+        for _ in 0..16 {
+            local_sched.finish_shard_routing();
+        }
+        let wiped_prefix = contracts[0].0;
+        local_shard.accounts.insert(
+            wiped_prefix,
+            AccountState {
+                nonce: 1,
+                balance: U256::from(100u64),
+                storage_root: contracts[0].1,
+                code_hash: *EMPTY_KECCAK_HASH,
+            },
+        );
+        // Empty wiped account (emits 1 `RLP_NULL` row + 1 state-trie write = 2 completion ops).
+        let mut wiped_map = std::collections::BTreeMap::new();
+        wiped_map.insert(
+            wiped_prefix,
+            LocalStorageAccount {
+                storage_root: *EMPTY_TRIE_HASH,
+                wiped: true,
+                all_slots: Vec::new(),
+                prefetched_len: 0,
+                trie: Some(ethrex_storage::store::PinnedStorageTrie::new_empty(
+                    wiped_prefix,
+                )),
+            },
+        );
+        local_shard.local_to_collect = Some(wiped_map.into_iter().peekable());
+        let ops1 = local_shard
+            .finalize_local_batch(&local_sched, SchedulerPhase::Drain, 1, None)
+            .expect("budget=1 claim 1");
+        assert_eq!(
+            ops1, 1,
+            "budget=1 claim must drain only the 1 RLP_NULL row and not overshoot to 2"
+        );
+        assert_eq!(
+            local_shard.pending_local_batch.len(),
+            1,
+            "state-trie completion must defer to next claim when op_budget=1 is exhausted"
+        );
+        let ops2 = local_shard
+            .finalize_local_batch(&local_sched, SchedulerPhase::Drain, 1, None)
+            .expect("budget=1 claim 2");
+        assert_eq!(ops2, 1, "claim 2 must complete state-trie write in 1 op");
+        assert!(local_shard.pending_local_batch.is_empty());
+        assert_eq!(
+            local_shard.accounts[&wiped_prefix].storage_root,
+            *EMPTY_TRIE_HASH
+        );
+
+        // 2b. Non-empty persisted local account deleting 3 existing slots (generating both dirty
+        //     nodes and `pending_removals` tombstones) stepped with `op_budget = 1`: after initial
+        //     claim (prefetch+apply), every commit, tombstone-drain, and state-write step MUST
+        //     consume strictly `<= 1` op!
+        let (tomb_prefix, tomb_root, ref tomb_slots) = contracts[1];
+        local_shard.accounts.insert(
+            tomb_prefix,
+            AccountState {
+                nonce: 1,
+                balance: U256::from(100u64),
+                storage_root: tomb_root,
+                code_hash: *EMPTY_KECCAK_HASH,
+            },
+        );
+        let mut tomb_trie = trie_ctx
+            .open_pinned_storage_trie(tomb_prefix, tomb_root, None, false)
+            .expect("open tomb trie");
+        let del_slots: Vec<(H256, U256)> =
+            tomb_slots[..3].iter().map(|&k| (k, U256::zero())).collect();
+        let mut del_paths: Vec<Nibbles> = del_slots
+            .iter()
+            .map(|(k, _)| Nibbles::from_bytes(k.as_bytes()))
+            .collect();
+        del_paths.sort_unstable();
+        trie_ctx
+            .prefetch_pinned_storage_tries_batch(
+                None,
+                &mut [(&mut tomb_trie, del_paths.as_slice())],
+                false,
+                None,
+            )
+            .expect("prefetch del slots");
+        let mut tomb_map = std::collections::BTreeMap::new();
+        tomb_map.insert(
+            tomb_prefix,
+            LocalStorageAccount {
+                storage_root: tomb_root,
+                wiped: false,
+                all_slots: del_slots,
+                prefetched_len: 3,
+                trie: Some(tomb_trie),
+            },
+        );
+        local_shard.local_to_collect = Some(tomb_map.into_iter().peekable());
+        // Stage & apply (3 slots applied, `op_budget = 3` so commit_budget == 0).
+        let stage_ops = local_shard
+            .finalize_local_batch(&local_sched, SchedulerPhase::Drain, 3, None)
+            .expect("stage tomb account");
+        assert_eq!(stage_ops, 3);
+        assert_eq!(local_shard.pending_local_batch.len(), 1);
+        assert_eq!(
+            local_shard
+                .pending_local_batch
+                .front()
+                .unwrap()
+                .tombstones
+                .len(),
+            3,
+            "tombstones must be retained lazily in PendingLocalCommit before completion"
+        );
+        let mut step_count = 0usize;
+        let mut tombstone_drain_steps = 0usize;
+        while !local_shard.pending_local_batch.is_empty() {
+            let prev_tombstones = local_shard
+                .pending_local_batch
+                .front()
+                .unwrap()
+                .tombstones
+                .len();
+            let ops = local_shard
+                .finalize_local_batch(&local_sched, SchedulerPhase::Drain, 1, None)
+                .expect("budget=1 commit/tombstone/write step");
+            assert!(
+                ops <= 1,
+                "every commit/tombstone/completion step under op_budget=1 must consume <= 1 op (got {ops})"
+            );
+            let cur_tombstones = local_shard
+                .pending_local_batch
+                .front()
+                .map_or(0, |f| f.tombstones.len());
+            assert!(
+                prev_tombstones - cur_tombstones <= 1,
+                "lazy tombstone iterator must consume at most 1 key per op_budget=1 step"
+            );
+            if cur_tombstones < prev_tombstones {
+                tombstone_drain_steps += 1;
+            }
+            step_count += 1;
+            assert!(step_count < 200, "local budget=1 loop must terminate");
+        }
+        assert_eq!(
+            tombstone_drain_steps, 3,
+            "3 tombstones must drain incrementally across 3 op_budget=1 steps"
+        );
+        let mut emitted_tombstones: Vec<Nibbles> = local_shard
+            .storage_nodes
+            .chunks
+            .iter()
+            .flatten()
+            .filter(|(p, _)| *p == tomb_prefix)
+            .flat_map(|(_, chunks)| chunks.0.iter().flatten())
+            .filter(|(_, rlp)| rlp.is_empty())
+            .map(|(nib, _)| nib.clone())
+            .collect();
+        emitted_tombstones.sort();
+        let mut expected_tombstones: Vec<Nibbles> = tomb_slots[..3]
+            .iter()
+            .map(|k| Nibbles::from_bytes(k.as_bytes()))
+            .collect();
+        expected_tombstones.sort();
+        assert_eq!(
+            emitted_tombstones, expected_tombstones,
+            "exact 3 non-duplicate tombstone rows must be emitted for tomb_prefix"
+        );
+
+        // 1b. Ready-sharded FIFO anti-stranding under BOTH pre-drain (64-key) and peer-prefetch
+        //     (256-key) budgets: `[30, 30, 5]` under pre-drain `sharded_slot_budget = 64` MUST NOT
+        //     partially cut the 3rd prefix to `4 + 1` (which would demote it into `any_sharded`);
+        //     claim 1 takes `30 + 30 = 60`, leaves the 5-key prefix at the FRONT of `ready_sharded`,
+        //     and claim 2 drains it first despite new 16-key arrivals!
+        let mut pre_ready_shard = ShardState::new(0, trie_ctx.clone(), false);
+        let pre_ready_sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+        let pre_ready_sizes = [30usize, 30, 5];
+        for (idx, &(p, root, ref slot_hashes)) in contracts[..3].iter().enumerate() {
+            let slots: Vec<(H256, U256)> = slot_hashes[..pre_ready_sizes[idx]]
+                .iter()
+                .enumerate()
+                .map(|(i, &k)| (k, U256::from(i as u64 + 1)))
+                .collect();
+            let _ = pre_ready_shard
+                .push_sharded_slots_batch(p, root, &slots, false, None)
+                .expect("seed pre-drain ready prefix");
+        }
+        let third_prefix = contracts[2].0;
+        pre_ready_shard
+            .run_background_flush_step(&pre_ready_sched, SchedulerPhase::ExecPostWarm, None)
+            .expect("pre-drain ready claim 1");
+        assert_eq!(
+            pre_ready_shard.storage_buffer[&third_prefix]
+                .unprefetched_keys
+                .len(),
+            5,
+            "5-key ready prefix must not be partially cut to 1 key on pre-drain claim 1"
+        );
+        assert_eq!(
+            pre_ready_shard.ready_sharded.peek_front(),
+            Some(third_prefix),
+            "5-key ready prefix must remain at the FRONT of ready_sharded"
+        );
+        for &(p, root, ref slot_hashes) in &contracts[5..9] {
+            let slots: Vec<(H256, U256)> = slot_hashes[..16]
+                .iter()
+                .enumerate()
+                .map(|(i, &k)| (k, U256::from(i as u64 + 1)))
+                .collect();
+            let _ = pre_ready_shard
+                .push_sharded_slots_batch(p, root, &slots, false, None)
+                .expect("seed arriving ready prefix");
+        }
+        pre_ready_shard
+            .run_background_flush_step(&pre_ready_sched, SchedulerPhase::ExecPostWarm, None)
+            .expect("pre-drain ready claim 2");
+        assert!(
+            pre_ready_shard.storage_buffer[&third_prefix]
+                .unprefetched_keys
+                .is_empty(),
+            "5-key ready prefix at front must drain completely on pre-drain claim 2 without stranding"
+        );
+
+        // Same invariant under full 256-key peer-prefetch budget (`own_routing_finished == true`):
+        // `[63, 63, 63, 63, 5]` takes `63 * 4 = 252`, leaves the 5-key prefix at front, and
+        // drains it completely on claim 2 even after 4 new 16-key ready prefixes arrive.
+        let mut ready_shard = ShardState::new(0, trie_ctx.clone(), false);
+        ready_shard.own_routing_finished = true;
+        let ready_sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+        let ready_sizes = [63usize, 63, 63, 63, 5];
+        for (idx, &(p, root, ref slot_hashes)) in contracts[..5].iter().enumerate() {
+            let slots: Vec<(H256, U256)> = slot_hashes[..ready_sizes[idx]]
+                .iter()
+                .enumerate()
+                .map(|(i, &k)| (k, U256::from(i as u64 + 1)))
+                .collect();
+            let _ = ready_shard
+                .push_sharded_slots_batch(p, root, &slots, false, None)
+                .expect("seed ready prefix");
+        }
+        let fifth_prefix = contracts[4].0;
+        ready_shard
+            .run_background_flush_step(&ready_sched, SchedulerPhase::Drain, None)
+            .expect("peer-prefetch ready claim 1");
+        assert_eq!(
+            ready_shard.storage_buffer[&fifth_prefix]
+                .unprefetched_keys
+                .len(),
+            5,
+            "5-key ready prefix must not be partially cut to 1 key on claim 1"
+        );
+        assert_eq!(
+            ready_shard.ready_sharded.peek_front(),
+            Some(fifth_prefix),
+            "5-key ready prefix must remain at the FRONT of ready_sharded"
+        );
+        for &(p, root, ref slot_hashes) in &contracts[5..9] {
+            let slots: Vec<(H256, U256)> = slot_hashes[..16]
+                .iter()
+                .enumerate()
+                .map(|(i, &k)| (k, U256::from(i as u64 + 1)))
+                .collect();
+            let _ = ready_shard
+                .push_sharded_slots_batch(p, root, &slots, false, None)
+                .expect("seed arriving ready prefix");
+        }
+        ready_shard
+            .run_background_flush_step(&ready_sched, SchedulerPhase::Drain, None)
+            .expect("peer-prefetch ready claim 2");
+        assert!(
+            ready_shard.storage_buffer[&fifth_prefix]
+                .unprefetched_keys
+                .is_empty(),
+            "5-key ready prefix at front must drain completely on claim 2 without stranding"
+        );
+
+        // 3. Multiple completing `StorageShard` messages in inbox: pre-pop pricing (`8` units each)
+        //    caps claim 1 at `64 / 8 = 8` messages and preserves strict FIFO order for #9 and #10.
+        let mut fifo_shard = ShardState::new(0, trie_ctx.clone(), false);
+        let fifo_sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+        let mut fifo_prefixes = Vec::new();
+        for i in 0u8..10 {
+            let mut b = [0u8; 32];
+            b[0] = 0x00; // bucket 0
+            b[31] = i + 1;
+            let p = H256::from(b);
+            fifo_prefixes.push(p);
+            fifo_shard.accounts.insert(
+                p,
+                AccountState {
+                    nonce: 1,
+                    balance: U256::from(i as u64 + 1),
+                    storage_root: *EMPTY_TRIE_HASH,
+                    code_hash: *EMPTY_KECCAK_HASH,
+                },
+            );
+            fifo_shard.expected_shards.insert(p, 1u16 << 0);
+            fifo_shard.pending_storage_accounts += 1;
+            fifo_sched.push_request_unnotified(
+                0,
+                WorkerRequest::StorageShard {
+                    prefix: p,
+                    index: 0,
+                    subroot: Box::new(BranchNode::default()),
+                    node_chunks: std::collections::LinkedList::new(),
+                },
+            );
+        }
+        fifo_sched.notify_urgent_mask(1u16 << 0);
+        let step_fifo = fifo_shard
+            .step(&fifo_sched, SchedulerPhase::ExecPostWarm, None)
+            .expect("fifo step 1");
+        assert!(step_fifo.still_urgent);
+        assert_eq!(
+            fifo_shard.storage_nodes.len(),
+            STREAM_ROUTING_SLOT_QUANTUM / 8,
+            "claim 1 must pop strictly 64/8=8 completing StorageShard messages"
+        );
+        let first8: Vec<H256> = fifo_shard
+            .storage_nodes
+            .chunks
+            .iter()
+            .flatten()
+            .map(|(p, _)| *p)
+            .collect();
+        assert_eq!(first8, fifo_prefixes[..8], "strict FIFO order for first 8");
+        let _ = fifo_shard
+            .step(&fifo_sched, SchedulerPhase::ExecPostWarm, None)
+            .expect("fifo step 2");
+        let all10: Vec<H256> = fifo_shard
+            .storage_nodes
+            .chunks
+            .iter()
+            .flatten()
+            .map(|(p, _)| *p)
+            .collect();
+        assert_eq!(all10, fifo_prefixes, "strict FIFO order for remaining 2");
+
+        // 4. Inline sharded threshold cancellation via `push_sharded_slots_batch_cancellable` and
+        //    `prefetch_sharded_buffer` (between-level mid-BFS cancellation on the first read is
+        //    additionally exercised inside `ethrex-storage` unit tests via `CancelAfterFirstReadView`):
+        //    when `cancel` is asserted, inline prefetch returns `Ok(false)`, performs zero trie
+        //    opens/reads, and preserves `unprefetched_keys` intact.
+        let inline_cancel = AtomicBool::new(true);
+        let mut cancel_shard = ShardState::new(0, trie_ctx, false);
+        let cancel_counters = SubtrieTestCounters::default();
+        let (c_prefix, c_root, ref c_slots) = contracts[0];
+        let batch64: Vec<(H256, U256)> = c_slots[..STREAM_STORAGE_FLUSH_BATCH]
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| (k, U256::from(i as u64 + 1)))
+            .collect();
+        let completed_inline = cancel_shard
+            .push_sharded_slots_batch_cancellable(
+                c_prefix,
+                c_root,
+                &batch64,
+                true,
+                Some(&inline_cancel),
+                Some(&cancel_counters),
+            )
+            .expect("cancelled inline prefetch returns Ok");
+        assert!(
+            !completed_inline,
+            "cancelled inline threshold prefetch must return Ok(false)"
+        );
+        assert_eq!(
+            cancel_counters
+                .sharded_threshold_flushes
+                .load(Ordering::Acquire),
+            0,
+            "cancelled inline threshold prefetch must not record a flush"
+        );
+        assert!(
+            cancel_shard.storage_tries.is_empty(),
+            "cancelled inline threshold prefetch must not open or read the storage trie"
+        );
+        assert_eq!(
+            cancel_shard.storage_buffer[&c_prefix]
+                .unprefetched_keys
+                .len(),
+            STREAM_STORAGE_FLUSH_BATCH,
+            "cancelled inline prefetch must preserve unprefetched_keys intact"
+        );
+        // Clearing cancel allows the same helper to complete normally and truncate the backlog.
+        inline_cancel.store(false, Ordering::Release);
+        let buf = cancel_shard.storage_buffer.get_mut(&c_prefix).unwrap();
+        let completed_after_clear = prefetch_sharded_buffer(
+            &mut cancel_shard.storage_tries,
+            &cancel_shard.trie_ctx,
+            cancel_shard.handoff.as_ref(),
+            c_prefix,
+            buf,
+            Some(&inline_cancel),
+        )
+        .expect("uncancelled prefetch succeeds");
+        assert!(completed_after_clear);
+        assert!(
+            cancel_shard.storage_buffer[&c_prefix]
+                .unprefetched_keys
+                .is_empty()
+        );
+
+        // 5. Panic unwind safety for `StagedShardedTries` and `ClaimedLocalGuard`.
+        let mut tries_map = std::collections::BTreeMap::new();
+        let p_unwind = contracts[1].0;
+        tries_map.insert(p_unwind, ShardStorageTrie::new_empty(p_unwind));
+        let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut staged = StagedShardedTries {
+                storage_tries: &mut tries_map,
+                entries: Vec::new(),
+            };
+            let entry = staged.storage_tries.remove(&p_unwind).unwrap();
+            staged.entries.push((p_unwind, entry, Vec::new(), ()));
+            panic!("simulated panic during staged sharded prefetch");
+        }));
+        assert!(unwind_res.is_err());
+        assert!(
+            tries_map.contains_key(&p_unwind),
+            "StagedShardedTries Drop must restore detached entry on panic unwind"
+        );
+
+        let mut failed_slot: Option<Box<dyn Send>> = None;
+        let local_unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut claimed = ClaimedLocalGuard {
+                failed_payload: &mut failed_slot,
+                entries: VecDeque::new(),
+            };
+            claimed.entries.push_back((
+                p_unwind,
+                LocalStorageAccount {
+                    storage_root: *EMPTY_TRIE_HASH,
+                    wiped: true,
+                    all_slots: Vec::new(),
+                    prefetched_len: 0,
+                    trie: Some(ethrex_storage::store::PinnedStorageTrie::new_empty(
+                        p_unwind,
+                    )),
+                },
+            ));
+            panic!("simulated panic during claimed local application");
+        }));
+        assert!(local_unwind.is_err());
+        assert!(
+            failed_slot.is_some(),
+            "ClaimedLocalGuard Drop must park remaining claimed local entries into failed_payload on panic unwind"
+        );
+    }
+
+    #[test]
+    fn drain_cancel_and_account_batch_prefetch_preserve_invariants() {
+        let store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let trie_ctx = store
+            .open_trie_read_context(*EMPTY_TRIE_HASH)
+            .expect("open trie_ctx");
+
+        let budgets = MerkleWorkerBudgets::for_host(16, 16);
+        let scheduler = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+        assert!(!scheduler.is_bg_flush_cancelled());
+
+        // 1. Pre-drain (`!own_routing_finished`) background flush honors `bg_flush_cancel`,
+        //    preserving `unprefetched_keys` intact when Drain starts; once `own_routing_finished`
+        //    is set, peer prefetch uses `shutdown_flag` instead of `bg_flush_cancel`.
+        let mut shard = ShardState::new(0, trie_ctx.clone(), false);
+        let c_prefix = H256::from_low_u64_be(0xAA01);
+        let batch_slots: Vec<(H256, U256)> = (0..STREAM_STORAGE_FLUSH_BATCH as u64)
+            .map(|i| {
+                let mut k = H256::from_low_u64_be(i + 1);
+                k.0[0] &= 0x0f;
+                (k, U256::from(i + 1))
+            })
+            .collect();
+        let did_inline = shard
+            .push_sharded_slots_batch_cancellable(
+                c_prefix,
+                *EMPTY_TRIE_HASH,
+                &batch_slots,
+                false,
+                None,
+                None,
+            )
+            .expect("queue slots without inline prefetch");
+        assert!(!did_inline);
+        assert_eq!(
+            shard.storage_buffer[&c_prefix].unprefetched_keys.len(),
+            STREAM_STORAGE_FLUSH_BATCH
+        );
+
+        // Push FinishRouting + CollectState via the fused helper and enter Drain in one step.
+        for s in 0..16u8 {
+            scheduler.push_drain_requests_unnotified(s);
+        }
+        scheduler.enter_drain_and_notify_all();
+        assert!(
+            scheduler.is_bg_flush_cancelled(),
+            "enter_drain_and_notify_all must assert bg_flush_cancel"
+        );
+
+        let counters = SubtrieTestCounters::default();
+        shard
+            .run_background_flush_step(&scheduler, SchedulerPhase::Drain, Some(&counters))
+            .expect("cancelled pre-drain bg flush succeeds");
+        assert_eq!(
+            counters.sharded_idle_flushes.load(Ordering::Acquire),
+            0,
+            "pre-drain (!own_routing_finished) bg flush must cancel when bg_flush_cancel is set"
+        );
+        assert_eq!(
+            shard.storage_buffer[&c_prefix].unprefetched_keys.len(),
+            STREAM_STORAGE_FLUSH_BATCH,
+            "cancelled pre-drain bg flush must leave unprefetched_keys intact"
+        );
+
+        // Once own_routing_finished == true, peer prefetch is NOT cancelled by bg_flush_cancel.
+        shard.own_routing_finished = true;
+        shard
+            .run_background_flush_step(&scheduler, SchedulerPhase::Drain, Some(&counters))
+            .expect("post-routing peer prefetch runs during Drain");
+        assert_eq!(
+            counters.sharded_idle_flushes.load(Ordering::Acquire),
+            1,
+            "own_routing_finished peer prefetch must ignore bg_flush_cancel and only honor shutdown"
+        );
+        assert!(
+            shard.storage_buffer[&c_prefix].unprefetched_keys.is_empty(),
+            "peer prefetch must drain unprefetched_keys"
+        );
+
+        // 2. During Drain (or once `bg_flush_cancel` is set on an already-claimed `ExecPostWarm`
+        //    worker), MerklizeStorage / MerklizeStorageBatch skip inline per-contract prefetch so
+        //    inbox pops reach FinishRouting without blocking on inline RocksDB reads.
+        let drain_sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+        drain_sched.enter_drain_and_notify_all();
+        let mut drain_shard = ShardState::new(0, trie_ctx.clone(), false);
+        let drain_counters = SubtrieTestCounters::default();
+        drain_sched.push_request_unnotified(
+            0,
+            WorkerRequest::MerklizeStorageBatch {
+                prefix: c_prefix,
+                storage_root: *EMPTY_TRIE_HASH,
+                slots: batch_slots.clone(),
+            },
+        );
+        // Pass stale `ExecPostWarm` phase (simulating a worker claimed right before Drain began):
+        // live `bg_flush_cancel` check must still suppress speculative inline prefetch!
+        drain_shard
+            .step(
+                &drain_sched,
+                SchedulerPhase::ExecPostWarm,
+                Some(&drain_counters),
+            )
+            .expect("stale-phase step after Drain entered");
+        assert_eq!(
+            drain_counters
+                .sharded_threshold_flushes
+                .load(Ordering::Acquire),
+            0,
+            "MerklizeStorageBatch must skip inline prefetch once bg_flush_cancel is set"
+        );
+        assert_eq!(
+            drain_shard.storage_buffer[&c_prefix]
+                .unprefetched_keys
+                .len(),
+            STREAM_STORAGE_FLUSH_BATCH
+        );
+
+        // Same-shard `ProcessAccount` routing must also respect live `bg_flush_cancel` when a
+        // worker was claimed under stale `ExecPostWarm` right before Drain entered. Generate 64
+        // distinct raw storage keys whose Keccak-256 hashes all route to shard 0 (`hash[0] >> 4 == 0`).
+        let mut same_shard_prefix = H256::from_low_u64_be(0xAA02);
+        same_shard_prefix.0[0] &= 0x0f; // bucket 0
+        let mut same_shard_slots = SeededHashMap::default();
+        let mut candidate = 1u64;
+        while same_shard_slots.len() < STREAM_STORAGE_FLUSH_BATCH {
+            let raw_key = H256::from_low_u64_be(candidate);
+            candidate += 1;
+            if ethrex_common::utils::keccak(raw_key.as_bytes()).as_fixed_bytes()[0] >> 4 == 0 {
+                same_shard_slots.insert(raw_key, U256::from(candidate));
+            }
+        }
+        // Control: when `bg_flush_cancel` is NOT set, the same 64 same-shard keys DO trigger
+        // exactly 1 inline threshold flush.
+        let uncancelled_sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+        let mut uncancelled_shard = ShardState::new(0, trie_ctx.clone(), false);
+        let uncancelled_counters = SubtrieTestCounters::default();
+        uncancelled_sched.push_request_unnotified(
+            0,
+            WorkerRequest::ProcessAccount {
+                prefix: same_shard_prefix,
+                parent_state: None,
+                info: Some(AccountInfo {
+                    code_hash: *EMPTY_KECCAK_HASH,
+                    balance: U256::from(1u64),
+                    nonce: 1,
+                }),
+                storage: ProcessAccountStorage::from_map(same_shard_slots.clone()),
+                removed: false,
+                removed_storage: false,
+                has_code: false,
+            },
+        );
+        uncancelled_shard
+            .step(
+                &uncancelled_sched,
+                SchedulerPhase::ExecPostWarm,
+                Some(&uncancelled_counters),
+            )
+            .expect("uncancelled same-shard ProcessAccount");
+        assert_eq!(
+            uncancelled_counters
+                .sharded_threshold_flushes
+                .load(Ordering::Acquire),
+            1,
+            "control: 64 same-shard keys without bg_flush_cancel must trigger 1 threshold flush"
+        );
+        // Cancelled: with `bg_flush_cancel` set, even a stale `ExecPostWarm` worker skips inline
+        // prefetch and leaves all 64 keys unprefetched in `storage_buffer`.
+        drain_sched.push_request_unnotified(
+            0,
+            WorkerRequest::ProcessAccount {
+                prefix: same_shard_prefix,
+                parent_state: None,
+                info: Some(AccountInfo {
+                    code_hash: *EMPTY_KECCAK_HASH,
+                    balance: U256::from(1u64),
+                    nonce: 1,
+                }),
+                storage: ProcessAccountStorage::from_map(same_shard_slots),
+                removed: false,
+                removed_storage: false,
+                has_code: false,
+            },
+        );
+        drain_shard
+            .step(
+                &drain_sched,
+                SchedulerPhase::ExecPostWarm,
+                Some(&drain_counters),
+            )
+            .expect("stale-phase same-shard ProcessAccount after Drain entered");
+        assert_eq!(
+            drain_counters
+                .sharded_threshold_flushes
+                .load(Ordering::Acquire),
+            0,
+            "same-shard ProcessAccount must skip inline prefetch once bg_flush_cancel is set"
+        );
+        assert_eq!(
+            drain_shard.storage_buffer[&same_shard_prefix]
+                .unprefetched_keys
+                .len(),
+            STREAM_STORAGE_FLUSH_BATCH,
+            "cancelled same-shard ProcessAccount must preserve all 64 unprefetched keys"
+        );
+        // Verify queue restoration helpers restore popped sharded/local prefixes after cancel.
+        let popped_sharded = drain_shard
+            .ready_sharded
+            .pop_front()
+            .expect("ready sharded");
+        drain_shard.any_sharded.remove(&popped_sharded);
+        drain_shard
+            .restore_sharded_prefetch_pending(&[(popped_sharded, STREAM_STORAGE_FLUSH_BATCH)]);
+        assert!(
+            drain_shard
+                .ready_sharded
+                .key_to_seq
+                .contains_key(&popped_sharded)
+        );
+        let local_p = H256::from_low_u64_be(0xAA03);
+        drain_shard.local_accounts.insert(
+            local_p,
+            LocalStorageAccount {
+                storage_root: *EMPTY_TRIE_HASH,
+                wiped: false,
+                all_slots: vec![(H256::from_low_u64_be(1), U256::from(1))],
+                prefetched_len: 0,
+                trie: None,
+            },
+        );
+        drain_shard.restore_local_prefetch_pending(&[local_p]);
+        assert!(drain_shard.dirty_local.key_to_seq.contains_key(&local_p));
+
+        // 3. During Drain, `prefetch_inbox_account_paths(false)` runs even when
+        //    `account_trie_cold.batch_enabled() == false`, decrements `inbox_prefetched_len`
+        //    accurately across a GENUINE partial `inbox_carryover` split (triggered by routing
+        //    slot budget exhaustion), and does not perturb warm `account_trie_cold` state.
+        let acct_sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+        acct_sched.enter_drain_and_notify_all();
+        let mut acct_shard = ShardState::new(0, trie_ctx, false);
+        assert!(!acct_shard.account_trie_cold.batch_enabled());
+        // Enqueue 6 distinct accounts where the first 2 each carry 40 cross-shard storage slots
+        // (routed to bucket 1): step 1 drains all 6 into `inbox_carryover`, batch-prefetches all 6
+        // account paths (`inbox_prefetched_len == 6`), processes account 0 (40 slots), stops before
+        // account 1 (`40 + 40 > STREAM_ROUTING_SLOT_QUANTUM = 64`), and leaves 5 accounts in
+        // `inbox_carryover` with `inbox_prefetched_len == 5`!
+        let total_accts = 6usize;
+        for i in 0..total_accts {
+            let mut prefix = H256::from_low_u64_be(0x5000 + i as u64);
+            prefix.0[0] &= 0x0f;
+            let storage = if i < 2 {
+                let mut slots = SeededHashMap::default();
+                for s in 0..40u64 {
+                    let mut k = H256::from_low_u64_be((i as u64) * 100 + s + 1);
+                    k.0[0] = (1 << 4) | (k.0[0] & 0x0f); // bucket 1 (cross-shard)
+                    slots.insert(k, U256::from(s + 1));
+                }
+                ProcessAccountStorage::from_map(slots)
+            } else {
+                ProcessAccountStorage::Empty
+            };
+            acct_sched.push_request_unnotified(
+                0,
+                WorkerRequest::ProcessAccount {
+                    prefix,
+                    parent_state: None,
+                    info: Some(AccountInfo {
+                        code_hash: *EMPTY_KECCAK_HASH,
+                        balance: U256::from(i as u64 + 1),
+                        nonce: 1,
+                    }),
+                    storage,
+                    removed: false,
+                    removed_storage: false,
+                    has_code: false,
+                },
+            );
+        }
+        let step1 = acct_shard
+            .step(&acct_sched, SchedulerPhase::Drain, None)
+            .expect("drain account batch step 1");
+        assert!(step1.still_urgent);
+        assert!(
+            !acct_shard.account_trie_cold.batch_enabled(),
+            "Drain account batch prefetch must not perturb warm account_trie_cold state"
+        );
+        assert_eq!(
+            acct_shard.inbox_carryover.len(),
+            total_accts - 1,
+            "routing slot budget must leave genuine partial carryover after account 0"
+        );
+        assert_eq!(
+            acct_shard.inbox_prefetched_len as usize,
+            acct_shard.inbox_carryover.len(),
+            "inbox_prefetched_len must stay synchronized with nonzero remaining carryover"
+        );
+        // Drain remaining carryover across subsequent steps.
+        while !acct_shard.inbox_carryover.is_empty() {
+            let _ = acct_shard
+                .step(&acct_sched, SchedulerPhase::Drain, None)
+                .expect("drain account batch continuation");
+            assert_eq!(
+                acct_shard.inbox_prefetched_len as usize,
+                acct_shard.inbox_carryover.len()
+            );
+        }
+        assert_eq!(acct_shard.inbox_prefetched_len, 0);
+        assert_eq!(acct_shard.accounts.len(), total_accts);
     }
 }

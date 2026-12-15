@@ -13,10 +13,21 @@ use rustc_hash::{FxHashMap, FxHashSet};
 /// flusher writes it to RocksDB. One per block hash (holds reorg siblings).
 #[derive(Debug, Clone)]
 pub struct BufferedBlock {
-    pub header: BlockHeader,
-    pub body: BlockBody,
+    pub block: Arc<Block>,
     pub number: BlockNumber,
     pub receipts: Vec<Receipt>,
+}
+
+impl BufferedBlock {
+    #[inline]
+    pub fn header(&self) -> &BlockHeader {
+        &self.block.header
+    }
+
+    #[inline]
+    pub fn body(&self) -> &BlockBody {
+        &self.block.body
+    }
 }
 
 /// Compact storage for transaction locations in [`BlockDataBuffer`].
@@ -105,24 +116,26 @@ impl BlockDataBuffer {
         }
     }
 
-    /// Takes ownership of `block` and moves its header/body into the buffer (the
-    /// caller hands ownership over the flush channel and drops it right after, so
-    /// cloning would be pure waste).
+    /// Stages `block` (owned `Block` or shared `Arc<Block>`) into the buffer without cloning its
+    /// header/body, even when background readers (e.g. cancellable early ECDSA recovery or a
+    /// winding-down warmer) still hold an `Arc<Block>` clone.
     ///
     /// Returns `Some((block_hash, newly_inserted_code_hashes))` if the block was inserted,
     /// or `None` if it was already buffered (duplicate guard). The returned metadata lets
     /// callers roll back only newly staged entries if downstream persistence enqueue fails.
     pub fn insert(
         &mut self,
-        block: Block,
+        block: impl Into<Arc<Block>>,
         receipts: Vec<Receipt>,
         codes: Vec<(H256, Code)>,
     ) -> Option<(BlockHash, Vec<H256>)> {
+        let block: Arc<Block> = block.into();
         let hash = block.hash();
         let number = block.header.number;
         if self.by_hash.contains_key(&hash) {
             return None; // duplicate guard
         }
+        self.tx_index.reserve(block.body.transactions.len());
         for (index, tx) in block.body.transactions.iter().enumerate() {
             let loc = (number, hash, index as u64);
             match self.tx_index.entry(tx.hash(&NativeCrypto)) {
@@ -142,12 +155,10 @@ impl BlockDataBuffer {
             }
         }
         self.by_number.entry(number).or_default().push(hash);
-        let Block { header, body } = block;
         self.by_hash.insert(
             hash,
             Arc::new(BufferedBlock {
-                header,
-                body,
+                block,
                 number,
                 receipts,
             }),
@@ -167,7 +178,7 @@ impl BlockDataBuffer {
                         self.by_number.remove(&b.number);
                     }
                 }
-                for tx in b.body.transactions.iter() {
+                for tx in b.body().transactions.iter() {
                     let tx_hash = tx.hash(&NativeCrypto);
                     let empty = self
                         .tx_index
@@ -186,7 +197,7 @@ impl BlockDataBuffer {
     }
 
     pub fn get_header(&self, hash: &BlockHash) -> Option<BlockHeader> {
-        self.by_hash.get(hash).map(|b| b.header.clone())
+        self.by_hash.get(hash).map(|b| b.header().clone())
     }
 
     pub fn get_buffered_block(&self, hash: &BlockHash) -> Option<Arc<BufferedBlock>> {
@@ -194,7 +205,7 @@ impl BlockDataBuffer {
     }
 
     pub fn get_body(&self, hash: &BlockHash) -> Option<BlockBody> {
-        self.by_hash.get(hash).map(|b| b.body.clone())
+        self.by_hash.get(hash).map(|b| b.body().clone())
     }
 
     /// The transaction at `index` of a buffered block's body: `None` if the block
@@ -202,7 +213,7 @@ impl BlockDataBuffer {
     pub fn get_transaction(&self, hash: &BlockHash, index: usize) -> Option<Option<Transaction>> {
         self.by_hash
             .get(hash)
-            .map(|b| b.body.transactions.get(index).cloned())
+            .map(|b| b.body().transactions.get(index).cloned())
     }
 
     pub fn get_number(&self, hash: &BlockHash) -> Option<BlockNumber> {
@@ -281,7 +292,7 @@ impl BlockDataBuffer {
                         self.by_number.remove(&b.number);
                     }
                 }
-                for tx in b.body.transactions.iter() {
+                for tx in b.body().transactions.iter() {
                     let tx_hash = tx.hash(&NativeCrypto);
                     let empty = self
                         .tx_index
@@ -399,5 +410,31 @@ mod tests {
         assert!(buf.get_code(&shared_code).is_some());
         assert_eq!(buf.get_tx_locations(&tx_hash), vec![(5, existing_hash, 0)]);
         assert_eq!(buf.flushed_upto(), 0);
+    }
+
+    #[test]
+    fn insert_accepts_shared_arc_block_without_unwrapping() {
+        let tx = Transaction::LegacyTransaction(LegacyTransaction {
+            nonce: 42,
+            ..Default::default()
+        });
+        let tx_hash = tx.hash(&NativeCrypto);
+        let block = Arc::new(dummy_block(12, 3, vec![tx]));
+        let block_hash = block.hash();
+        let background_clone = Arc::clone(&block);
+
+        let mut buf = BlockDataBuffer::new();
+        // Even while `background_clone` holds a strong reference (e.g. early ECDSA recovery or
+        // winding-down warmer), `insert` stages `Arc<Block>` zero-copy without `Arc::try_unwrap`.
+        let staged = buf
+            .insert(Arc::clone(&block), vec![], vec![])
+            .expect("inserted");
+        assert_eq!(staged.0, block_hash);
+        let buffered = buf.get_buffered_block(&block_hash).expect("buffered");
+        assert!(
+            Arc::ptr_eq(&buffered.block, &background_clone),
+            "BlockDataBuffer must store the shared Arc<Block> without cloning"
+        );
+        assert_eq!(buf.get_tx_locations(&tx_hash), vec![(12, block_hash, 0)]);
     }
 }

@@ -367,6 +367,7 @@ impl PrecompileMoves {
 /// [`is_precompile`], honoring any simulation-only precompile relocations.
 ///
 /// With `moves == None` this is exactly [`is_precompile`] — the consensus path.
+#[inline(always)]
 pub fn is_precompile_with_moves(
     address: &Address,
     fork: Fork,

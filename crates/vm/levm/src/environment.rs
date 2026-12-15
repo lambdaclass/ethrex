@@ -13,6 +13,11 @@ use ethrex_common::seeded_hash::{SeededHashMap, SeededState};
 /// seeded hash map. Covers >99% of Mainnet transactions (reentrancy locks, Uniswap v4
 /// flash-accounting deltas, permit/hook slots) with zero heap allocation and zero hashing.
 pub(crate) const TRANSIENT_INLINE_CAP: usize = 8;
+/// Sentinel indicating the storage previously spilled to `overflow`, but rollback/removal has
+/// emptied `overflow`. `TLOAD` returns zero without probing `overflow`, while `TSTORE` inserts
+/// directly into the already-allocated `overflow` map without repeating the 8-entry inline
+/// migration on repeated spill-and-revert cycles.
+pub(crate) const TRANSIENT_SPILLED_EMPTY: u8 = u8::MAX - 1;
 const TRANSIENT_SPILLED: u8 = u8::MAX;
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -31,8 +36,11 @@ pub(crate) struct TransientInlineEntry {
 #[derive(Debug, Clone)]
 pub struct TransientStorage {
     pub(crate) inline: [TransientInlineEntry; TRANSIENT_INLINE_CAP],
-    /// `0..=TRANSIENT_INLINE_CAP` while inline; `TRANSIENT_SPILLED` (`u8::MAX`) once spilled to
-    /// `overflow` (all live entries live exclusively in `overflow` until `clear()` resets to `0`).
+    /// `0..=TRANSIENT_INLINE_CAP` while inline; `TRANSIENT_SPILLED` (`u8::MAX`) while spilled with
+    /// live entries in `overflow`; `TRANSIENT_SPILLED_EMPTY` (`u8::MAX - 1`) after rollback or
+    /// removal empties `overflow` (so `TLOAD` returns zero directly without `op_tload_lookup`
+    /// while subsequent `TSTORE`s write straight into `overflow` without re-migrating 8 inline
+    /// entries). Reset to `0` on `clear()`.
     pub(crate) inline_len: u8,
     overflow: SeededHashMap<(Address, U256), (U256, u32)>,
 }
@@ -56,7 +64,7 @@ impl TransientStorage {
 
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        if self.inline_len == 0 {
+        if self.inline_len == 0 || self.inline_len == TRANSIENT_SPILLED_EMPTY {
             return true;
         }
         if self.inline_len == TRANSIENT_SPILLED {
@@ -67,7 +75,7 @@ impl TransientStorage {
 
     #[inline(always)]
     pub fn is_inline(&self) -> bool {
-        self.inline_len != TRANSIENT_SPILLED
+        self.inline_len < TRANSIENT_SPILLED_EMPTY
     }
 
     #[inline]
@@ -92,10 +100,10 @@ impl TransientStorage {
     #[inline(always)]
     pub fn get_value(&self, address: &Address, key: &U256) -> U256 {
         let len = self.inline_len;
-        if len == 0 {
+        if len == 0 || len == TRANSIENT_SPILLED_EMPTY {
             return U256::zero();
         }
-        if len != TRANSIENT_SPILLED {
+        if len < TRANSIENT_SPILLED_EMPTY {
             let n = usize::from(len).min(TRANSIENT_INLINE_CAP);
             #[expect(clippy::indexing_slicing, reason = "n <= TRANSIENT_INLINE_CAP")]
             for entry in &self.inline[..n] {
@@ -134,7 +142,7 @@ impl TransientStorage {
         epoch: u32,
     ) -> Option<Option<Option<U256>>> {
         let len = self.inline_len;
-        if len == TRANSIENT_SPILLED {
+        if len >= TRANSIENT_SPILLED_EMPTY {
             return None;
         }
         let n = usize::from(len).min(TRANSIENT_INLINE_CAP);
@@ -191,7 +199,7 @@ impl TransientStorage {
         record_journal: bool,
         epoch: u32,
     ) -> Option<Option<U256>> {
-        if self.inline_len != TRANSIENT_SPILLED {
+        if self.inline_len < TRANSIENT_SPILLED_EMPTY {
             self.spill_inline_to_overflow();
         }
         match self.overflow.entry((address, key)) {
@@ -217,6 +225,7 @@ impl TransientStorage {
                     return None;
                 }
                 vac.insert((value, if record_journal { epoch } else { 0 }));
+                self.inline_len = TRANSIENT_SPILLED;
                 if record_journal { Some(None) } else { None }
             }
         }
@@ -240,7 +249,7 @@ impl TransientStorage {
     /// Restores a key to `value` (with `journal_epoch = 0`) during checkpoint rollback.
     #[inline]
     pub(crate) fn restore_entry(&mut self, key: (Address, U256), prev: Option<U256>) {
-        if self.inline_len != TRANSIENT_SPILLED {
+        if self.inline_len < TRANSIENT_SPILLED_EMPTY {
             let n = usize::from(self.inline_len).min(TRANSIENT_INLINE_CAP);
             match prev {
                 Some(val) => {
@@ -292,9 +301,13 @@ impl TransientStorage {
             match prev {
                 Some(val) => {
                     self.overflow.insert(key, (val, 0));
+                    self.inline_len = TRANSIENT_SPILLED;
                 }
                 None => {
                     self.overflow.remove(&key);
+                    if self.overflow.is_empty() {
+                        self.inline_len = TRANSIENT_SPILLED_EMPTY;
+                    }
                 }
             }
         }
@@ -306,7 +319,7 @@ impl TransientStorage {
         &mut self,
         journal: &mut Vec<((Address, U256), Option<U256>)>,
     ) {
-        if self.inline_len != TRANSIENT_SPILLED {
+        if self.inline_len < TRANSIENT_SPILLED_EMPTY {
             let n = usize::from(self.inline_len).min(TRANSIENT_INLINE_CAP);
             #[expect(clippy::indexing_slicing, reason = "n <= TRANSIENT_INLINE_CAP")]
             for entry in &self.inline[..n] {
@@ -323,7 +336,7 @@ impl TransientStorage {
 
     /// Direct insertion helper (without journaling), primarily for unit tests and inspection.
     pub fn insert(&mut self, key: (Address, U256), value: U256) -> Option<U256> {
-        if self.inline_len != TRANSIENT_SPILLED {
+        if self.inline_len < TRANSIENT_SPILLED_EMPTY {
             let n = usize::from(self.inline_len).min(TRANSIENT_INLINE_CAP);
             #[expect(clippy::indexing_slicing, reason = "n <= TRANSIENT_INLINE_CAP")]
             for entry in &mut self.inline[..n] {
@@ -352,17 +365,23 @@ impl TransientStorage {
             }
             self.spill_inline_to_overflow();
         }
+        self.inline_len = TRANSIENT_SPILLED;
         self.overflow.insert(key, (value, 0)).map(|(v, _)| v)
     }
 
     #[cfg(test)]
     pub(crate) fn is_spilled(&self) -> bool {
-        self.inline_len == TRANSIENT_SPILLED
+        self.inline_len >= TRANSIENT_SPILLED_EMPTY
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_spilled_empty(&self) -> bool {
+        self.inline_len == TRANSIENT_SPILLED_EMPTY
     }
 
     /// Direct removal helper (without journaling), primarily for unit tests.
     pub fn remove(&mut self, key: &(Address, U256)) -> Option<U256> {
-        if self.inline_len != TRANSIENT_SPILLED {
+        if self.inline_len < TRANSIENT_SPILLED_EMPTY {
             let n = usize::from(self.inline_len).min(TRANSIENT_INLINE_CAP);
             #[expect(clippy::indexing_slicing, reason = "i < n <= TRANSIENT_INLINE_CAP")]
             for i in 0..n {
@@ -380,7 +399,11 @@ impl TransientStorage {
             }
             return None;
         }
-        self.overflow.remove(key).map(|(v, _)| v)
+        let removed = self.overflow.remove(key).map(|(v, _)| v);
+        if self.overflow.is_empty() {
+            self.inline_len = TRANSIENT_SPILLED_EMPTY;
+        }
+        removed
     }
 }
 

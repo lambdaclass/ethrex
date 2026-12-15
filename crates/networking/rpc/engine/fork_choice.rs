@@ -15,7 +15,7 @@ use tokio::{
     sync::OwnedMutexGuard,
     time::{Instant, timeout_at},
 };
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     engine::in_flight::{self, InFlightPayloads, InFlightState},
@@ -887,6 +887,36 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
                     syncer.sync_to_head(fork_choice_state.head_block_hash);
                     ForkChoiceResponse::from(PayloadStatus::syncing())
                 }
+                // An ancestor of the head this node does not hold (`UnlinkedHead`: the
+                // walk back to the canonical chain met a header it lacks) is missing data,
+                // not proof the branch is invalid: SYNCING (paris.md,
+                // `engine_forkchoiceUpdatedV1`). No sync is started for it. A sync cycle
+                // publishes its batches without checking whether a later forkchoice update
+                // chose another head, so a cycle toward this head could undo one. Main
+                // answered INVALID here and started none either. A later update to a
+                // head this node does not know starts the sync.
+                InvalidForkChoice::UnlinkedHead => {
+                    ForkChoiceResponse::from(PayloadStatus::syncing())
+                }
+                // The branch's headers are stored and link to the canonical chain, but
+                // bodies needed to replay it are missing: SYNCING, and fetch them, so the
+                // consensus client's retry can replay the branch.
+                InvalidForkChoice::MissingBodies(hashes) => {
+                    syncer.fetch_block_bodies(hashes, fork_choice_state.head_block_hash);
+                    ForkChoiceResponse::from(PayloadStatus::syncing())
+                }
+                // A deep reorg put off for a moment (an execution-witness request was
+                // executing a block): nothing is missing, so no sync; the consensus client
+                // retries.
+                InvalidForkChoice::ReorgDeferred => {
+                    ForkChoiceResponse::from(PayloadStatus::syncing())
+                }
+                // A stored head this node never executed and could not execute now, on a
+                // link whose state is reachable: SYNCING. Main answered VALID on the
+                // reachable root and started no sync, so none is started here either.
+                InvalidForkChoice::UnexecutedHead => {
+                    ForkChoiceResponse::from(PayloadStatus::syncing())
+                }
                 // TODO(#5564): handle arbitrary reorgs
                 InvalidForkChoice::StateNotReachable => {
                     // We can't reach the head's state from our DB (the nearest
@@ -915,13 +945,29 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
                     warn!("Rejecting fork choice update. Reason: {forkchoice_error}");
                     return Err(RpcErr::TooDeepReorg(forkchoice_error.to_string()));
                 }
+                // The head's stored ancestry cannot link (a parent at the wrong height) and
+                // the parent was not validated here: invalid, with no known valid ancestor,
+                // so latestValidHash is null (paris.md, payload validation) rather than this
+                // node's own tip. A validated parent comes as `InvalidAncestor(parent)`.
+                InvalidForkChoice::InvalidHead => ForkChoiceResponse::from(
+                    PayloadStatus::invalid_with_err(&forkchoice_error.to_string()),
+                ),
                 InvalidForkChoice::InvalidAncestor(last_valid_hash) => {
                     ForkChoiceResponse::from(PayloadStatus::invalid_with(
                         last_valid_hash,
                         InvalidForkChoice::InvalidAncestor(last_valid_hash).to_string(),
                     ))
                 }
-                reason => {
+                // A database failure says nothing about the fork choice state. The
+                // execution-apis spec answers errors unrelated to the normal processing
+                // flow of the method with an error object, not INVALID.
+                InvalidForkChoice::StoreError(error) => {
+                    error!("Fork choice update failed on a storage error: {error}");
+                    return Err(RpcErr::Internal(error.to_string()));
+                }
+                reason @ (InvalidForkChoice::InvalidHeadHash
+                | InvalidForkChoice::PreMergeBlock
+                | InvalidForkChoice::Unordered) => {
                     warn!(
                         "Invalid fork choice payload. Reason: {}",
                         reason.to_string()
@@ -2034,6 +2080,13 @@ mod tests {
         );
         let head = block.hash();
         store.add_block(block).await.unwrap();
+        // The block is made up and never executed, so a forkchoice update would not make
+        // it canonical: make it the canonical head directly, as an executed block would be,
+        // and let the update under test confirm it.
+        store
+            .forkchoice_update(vec![(1, head)], 1, head, None, None)
+            .await
+            .unwrap();
         let context = default_context_with_storage(store).await;
         let sender = Address::repeat_byte(0x5e);
         context

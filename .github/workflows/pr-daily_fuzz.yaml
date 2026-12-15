@@ -9,11 +9,24 @@ name: Fuzz
 #   bugs still apply, run the coverage tests, then fuzz each target for 60 s.
 # - Nightly: fuzz each target for 10 min from the corpus the previous nightly run
 #   left, upload any crash, and require every planted bug to be found.
+# - Weekly, from pr-soundness-sync.yaml through workflow_call (`planted_only`): the
+#   planted-bug jobs only.
 on:
+  workflow_call:
+    inputs:
+      planted_only:
+        description: "Run only the planted-bug jobs"
+        type: boolean
+        default: false
   pull_request:
     branches: ["**"]
     paths:
       - "crates/common/rlp/**"
+      - "crates/common/trie/rlp.rs"
+      - "crates/common/trie/node.rs"
+      - "crates/common/trie/node/**"
+      - "crates/common/trie/nibbles.rs"
+      - "crates/common/trie/node_hash.rs"
       - "crates/common/types/**"
       - "crates/networking/p2p/rlpx/**"
       - "fuzz/**"
@@ -116,7 +129,7 @@ jobs:
 
   nightly:
     name: Fuzz ${{ matrix.target }}
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && !inputs.planted_only
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     strategy:
@@ -189,6 +202,9 @@ jobs:
     defaults:
       run:
         working-directory: fuzz
+        # `bash -eo pipefail`: the planted step's `cargo fuzz run ... | tee` must report
+        # the fuzzer's status, not tee's.
+        shell: bash
     steps:
       - name: Checkout sources
         uses: actions/checkout@v6.1.0

@@ -78,12 +78,17 @@ impl<'a> VM<'a> {
                 });
             }
 
-            // Set bytecode to the newly created contract.
+            // Set bytecode to the newly created contract. Keep `current_call_frame.output` intact
+            // across all fallible/unwinding operations (`build_deployed_code`, `update_account_bytecode`,
+            // `gas_used` subtraction) and fall through to move it out only once everything succeeds.
             let contract_address = self.current_call_frame.to;
-            let code_obj = self.db.build_deployed_code(
-                &self.current_call_frame.output.clone().into_bytes(),
-                self.crypto,
-            );
+            let code_obj = match self.current_call_frame.output.as_bytes_ref() {
+                Some(bytes) => self.db.build_deployed_code(bytes, self.crypto),
+                None => {
+                    let deployed_bytes = self.current_call_frame.output.clone().into_bytes();
+                    self.db.build_deployed_code(&deployed_bytes, self.crypto)
+                }
+            };
             self.update_account_bytecode(contract_address, code_obj)?;
         }
 

@@ -1,9 +1,12 @@
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use ethrex_rlp::error::RLPDecodeError;
 use ethrex_trie::{NodeHash, OrderedTrie};
-use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
+use rayon::iter::{
+    IndexedParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator, ParallelIterator,
+};
 use serde::{Deserialize, Serialize};
 
 use ethrex_common::{
@@ -141,7 +144,7 @@ const PAYLOAD_POOL_MAX_THREADS: usize = 8;
 ///
 /// `None` if the pool cannot be built; payloads are then decoded and hashed on the
 /// calling thread.
-fn payload_pool() -> Option<&'static rayon::ThreadPool> {
+pub(crate) fn payload_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let threads =
@@ -241,6 +244,12 @@ impl Drop for TxDecodeScratch {
     }
 }
 
+/// Decoded payload transaction list, transactions root, optional withdrawals root, and exact
+/// summed transaction RLP payload byte length (when it does not overflow `usize`).
+/// Decoded payload transaction list (with structurally verified RLP length), transactions root,
+/// and optional withdrawals root.
+pub(crate) type DecodedPayloadBody = (ethrex_common::VerifiedTxRlpVec, H256, Option<H256>);
+
 /// Decodes a payload's transactions and computes their transactions root (and optional
 /// withdrawals root overlapped on `payload_pool`).
 ///
@@ -252,27 +261,30 @@ impl Drop for TxDecodeScratch {
 fn decode_transactions_and_withdrawals_root(
     encoded_transactions: &[EncodedTransaction],
     withdrawals: Option<&[Withdrawal]>,
-) -> Result<(Vec<Transaction>, H256, Option<H256>), RLPDecodeError> {
+) -> Result<DecodedPayloadBody, RLPDecodeError> {
+    use ethrex_common::{DecodedTransactionRlp, VerifiedTxRlpVec};
+
     let crypto = &ethrex_crypto::NativeCrypto;
     let pool = match payload_pool() {
         Some(pool) if encoded_transactions.len() >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL => pool,
         _ => {
             let trie = OrderedTrie::new(encoded_transactions.len());
-            let mut transactions = Vec::with_capacity(encoded_transactions.len());
+            let mut transactions = VerifiedTxRlpVec::with_capacity(encoded_transactions.len());
             let mut leaf_hashes = Vec::with_capacity(encoded_transactions.len());
             let mut scratch = TxDecodeScratch::take();
             for (index, encoded_tx) in encoded_transactions.iter().enumerate() {
-                let tx = Transaction::decode_canonical_seeded(encoded_tx.0.as_ref(), crypto)?;
+                let raw = encoded_tx.0.as_ref();
+                let decoded_tx = DecodedTransactionRlp::decode_canonical_seeded(raw, crypto)?;
                 let leaf_hash = hash_decoded_transaction_leaf(
                     index,
-                    encoded_tx.0.as_ref(),
-                    &tx,
+                    raw,
+                    decoded_tx.tx(),
                     &trie,
                     &mut scratch.leaf_buf,
                     crypto,
                 );
                 leaf_hashes.push(leaf_hash);
-                transactions.push(tx);
+                transactions.push(decoded_tx);
             }
             let transactions_root = trie.root(&leaf_hashes, crypto);
             let withdrawals_root = withdrawals.map(|w| compute_withdrawals_root(w, crypto));
@@ -280,44 +292,57 @@ fn decode_transactions_and_withdrawals_root(
         }
     };
     let trie = OrderedTrie::new(encoded_transactions.len());
-    let decode_par = || -> Vec<Result<(Transaction, NodeHash), RLPDecodeError>> {
-        encoded_transactions
+    let has_err = AtomicBool::new(false);
+    let decode_par = || -> (Vec<Result<DecodedTransactionRlp, RLPDecodeError>>, Option<H256>) {
+        let mut leaf_hashes = vec![NodeHash::default(); encoded_transactions.len()];
+        let decoded: Vec<Result<DecodedTransactionRlp, RLPDecodeError>> = encoded_transactions
             .par_iter()
+            .zip(leaf_hashes.par_iter_mut())
             .enumerate()
-            .map_init(TxDecodeScratch::take, |scratch, (index, encoded_tx)| {
-                let tx = Transaction::decode_canonical_seeded(encoded_tx.0.as_ref(), crypto)?;
-                let leaf_hash = hash_decoded_transaction_leaf(
-                    index,
-                    encoded_tx.0.as_ref(),
-                    &tx,
-                    &trie,
-                    &mut scratch.leaf_buf,
-                    crypto,
-                );
-                Ok((tx, leaf_hash))
-            })
-            .collect()
+            .map_init(
+                TxDecodeScratch::take,
+                |scratch, (index, (encoded_tx, leaf_slot))| {
+                    let raw = encoded_tx.0.as_ref();
+                    let decoded_tx =
+                        match DecodedTransactionRlp::decode_canonical_seeded(raw, crypto) {
+                            Ok(tx) => tx,
+                            Err(err) => {
+                                has_err.store(true, Ordering::Relaxed);
+                                return Err(err);
+                            }
+                        };
+                    *leaf_slot = hash_decoded_transaction_leaf(
+                        index,
+                        raw,
+                        decoded_tx.tx(),
+                        &trie,
+                        &mut scratch.leaf_buf,
+                        crypto,
+                    );
+                    Ok(decoded_tx)
+                },
+            )
+            .collect();
+        let tx_root = (!has_err.load(Ordering::Relaxed)).then(|| trie.root(&leaf_hashes, crypto));
+        (decoded, tx_root)
     };
-    let (decoded, withdrawals_root) = if let Some(w) = withdrawals.filter(|w| !w.is_empty()) {
-        let (decoded, root) = pool.join(decode_par, || compute_withdrawals_root(w, crypto));
-        (decoded, Some(root))
-    } else {
-        let decoded = pool.install(decode_par);
-        let root = withdrawals.map(|w| compute_withdrawals_root(w, crypto));
-        (decoded, root)
-    };
-    let mut transactions = Vec::with_capacity(decoded.len());
-    let mut leaf_hashes = Vec::with_capacity(decoded.len());
+    let ((decoded, transactions_root), withdrawals_root) =
+        if let Some(w) = withdrawals.filter(|w| !w.is_empty()) {
+            let (decoded_res, root) = pool.join(decode_par, || compute_withdrawals_root(w, crypto));
+            (decoded_res, Some(root))
+        } else {
+            let decoded_res = pool.install(decode_par);
+            let root = withdrawals.map(|w| compute_withdrawals_root(w, crypto));
+            (decoded_res, root)
+        };
+    let mut transactions = VerifiedTxRlpVec::with_capacity(decoded.len());
     for decoded_tx in decoded {
-        let (tx, leaf_hash) = decoded_tx?;
-        transactions.push(tx);
-        leaf_hashes.push(leaf_hash);
+        transactions.push(decoded_tx?);
     }
-    Ok((
-        transactions,
-        trie.root(&leaf_hashes, crypto),
-        withdrawals_root,
-    ))
+    let Some(transactions_root) = transactions_root else {
+        unreachable!("decode_par only skips trie root when a transaction decode error occurred");
+    };
+    Ok((transactions, transactions_root, withdrawals_root))
 }
 
 /// Error produced when hex-decoding and RLP-decoding borrowed transaction strings in a
@@ -538,23 +563,26 @@ pub(crate) fn decode_hex_transactions_with_root(
 ) -> Result<(Vec<Transaction>, H256), TxDecodeError> {
     let (transactions, transactions_root, _) =
         decode_hex_transactions_and_withdrawals_root(hex_transactions, None)?;
-    Ok((transactions, transactions_root))
+    Ok((transactions.into_transactions(), transactions_root))
 }
 
-/// Decodes borrowed hex transaction strings, computes their transactions root, and
-/// concurrently computes `withdrawals_root` via `payload_pool.join(...)` when non-empty
-/// withdrawals are present, reusing per-worker thread-local scratch buffers across Rayon
-/// splits and payloads.
+/// Decodes borrowed hex transaction strings, computes their transactions root, accumulates the
+/// exact RLP payload byte length of all transactions into [`ethrex_common::VerifiedTxRlpVec`]
+/// for O(1) Osaka `MAX_RLP_BLOCK_SIZE` validation, and concurrently computes `withdrawals_root`
+/// via `payload_pool.join(...)` when non-empty withdrawals are present, reusing per-worker
+/// thread-local scratch buffers across Rayon splits and payloads.
 pub(crate) fn decode_hex_transactions_and_withdrawals_root(
     hex_transactions: &[Cow<'_, str>],
     withdrawals: Option<&[Withdrawal]>,
-) -> Result<(Vec<Transaction>, H256, Option<H256>), TxDecodeError> {
+) -> Result<DecodedPayloadBody, TxDecodeError> {
+    use ethrex_common::{DecodedTransactionRlp, VerifiedTxRlpVec};
+
     let crypto = &ethrex_crypto::NativeCrypto;
     let pool = match payload_pool() {
         Some(pool) if hex_transactions.len() >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL => pool,
         _ => {
             let trie = OrderedTrie::new(hex_transactions.len());
-            let mut transactions = Vec::with_capacity(hex_transactions.len());
+            let mut transactions = VerifiedTxRlpVec::with_capacity(hex_transactions.len());
             let mut leaf_hashes = Vec::with_capacity(hex_transactions.len());
             let mut first_rlp_err: Option<RLPDecodeError> = None;
             let mut scratch = TxDecodeScratch::take();
@@ -567,18 +595,21 @@ pub(crate) fn decode_hex_transactions_and_withdrawals_root(
                     // takes precedence over BadRlp (matching serde-before-RLP order).
                     continue;
                 }
-                match Transaction::decode_canonical_seeded(scratch.hex_buf.as_slice(), crypto) {
-                    Ok(tx) => {
+                match DecodedTransactionRlp::decode_canonical_seeded(
+                    scratch.hex_buf.as_slice(),
+                    crypto,
+                ) {
+                    Ok(decoded_tx) => {
                         let leaf_hash = hash_decoded_transaction_leaf(
                             index,
                             scratch.hex_buf.as_slice(),
-                            &tx,
+                            decoded_tx.tx(),
                             &trie,
                             &mut scratch.leaf_buf,
                             crypto,
                         );
                         leaf_hashes.push(leaf_hash);
-                        transactions.push(tx);
+                        transactions.push(decoded_tx);
                     }
                     Err(err) => {
                         first_rlp_err = Some(err);
@@ -598,77 +629,88 @@ pub(crate) fn decode_hex_transactions_and_withdrawals_root(
     };
 
     let trie = OrderedTrie::new(hex_transactions.len());
-    let decode_par = || -> Vec<Result<(Transaction, NodeHash), TxDecodeError>> {
-        hex_transactions
+    let has_bad_hex = AtomicBool::new(false);
+    let has_err = AtomicBool::new(false);
+    let decode_par = || -> (Vec<Result<DecodedTransactionRlp, TxDecodeError>>, Option<H256>) {
+        let mut leaf_hashes = vec![NodeHash::default(); hex_transactions.len()];
+        let decoded: Vec<Result<DecodedTransactionRlp, TxDecodeError>> = hex_transactions
             .par_iter()
+            .zip(leaf_hashes.par_iter_mut())
             .enumerate()
-            .map_init(TxDecodeScratch::take, |scratch, (index, tx_hex)| {
-                serde_utils::decode_hex_into(tx_hex.as_ref(), &mut scratch.hex_buf)
-                    .map_err(|_| TxDecodeError::BadHex)?;
-                let tx = Transaction::decode_canonical_seeded(scratch.hex_buf.as_slice(), crypto)
-                    .map_err(TxDecodeError::BadRlp)?;
-                let leaf_hash = hash_decoded_transaction_leaf(
-                    index,
-                    scratch.hex_buf.as_slice(),
-                    &tx,
-                    &trie,
-                    &mut scratch.leaf_buf,
-                    crypto,
-                );
-                Ok((tx, leaf_hash))
-            })
-            .collect()
+            .map_init(
+                TxDecodeScratch::take,
+                |scratch, (index, (tx_hex, leaf_slot))| {
+                    if serde_utils::decode_hex_into(tx_hex.as_ref(), &mut scratch.hex_buf).is_err()
+                    {
+                        has_bad_hex.store(true, Ordering::Relaxed);
+                        has_err.store(true, Ordering::Relaxed);
+                        return Err(TxDecodeError::BadHex);
+                    }
+                    let decoded_tx = match DecodedTransactionRlp::decode_canonical_seeded(
+                        scratch.hex_buf.as_slice(),
+                        crypto,
+                    ) {
+                        Ok(tx) => tx,
+                        Err(err) => {
+                            has_err.store(true, Ordering::Relaxed);
+                            return Err(TxDecodeError::BadRlp(err));
+                        }
+                    };
+                    *leaf_slot = hash_decoded_transaction_leaf(
+                        index,
+                        scratch.hex_buf.as_slice(),
+                        decoded_tx.tx(),
+                        &trie,
+                        &mut scratch.leaf_buf,
+                        crypto,
+                    );
+                    Ok(decoded_tx)
+                },
+            )
+            .collect();
+        let tx_root = (!has_err.load(Ordering::Relaxed)).then(|| trie.root(&leaf_hashes, crypto));
+        (decoded, tx_root)
     };
 
-    let (decoded, withdrawals_root) = if let Some(w) = withdrawals.filter(|w| !w.is_empty()) {
-        let (decoded, root) = pool.join(decode_par, || compute_withdrawals_root(w, crypto));
-        (decoded, Some(root))
-    } else {
-        let decoded = pool.install(decode_par);
-        let root = withdrawals.map(|w| compute_withdrawals_root(w, crypto));
-        (decoded, root)
-    };
+    let ((decoded, transactions_root), withdrawals_root) =
+        if let Some(w) = withdrawals.filter(|w| !w.is_empty()) {
+            let (decoded_res, root) = pool.join(decode_par, || compute_withdrawals_root(w, crypto));
+            (decoded_res, Some(root))
+        } else {
+            let decoded_res = pool.install(decode_par);
+            let root = withdrawals.map(|w| compute_withdrawals_root(w, crypto));
+            (decoded_res, root)
+        };
 
     // Preserve exact error precedence: any BadHex across the entire payload fails with
     // -32602 (WrongParam("payload")) before any BadRlp reports PayloadStatus::INVALID.
-    if decoded
-        .iter()
-        .any(|res| matches!(res, Err(TxDecodeError::BadHex)))
-    {
+    if has_bad_hex.load(Ordering::Relaxed) {
         return Err(TxDecodeError::BadHex);
     }
 
-    let mut transactions = Vec::with_capacity(decoded.len());
-    let mut leaf_hashes = Vec::with_capacity(decoded.len());
+    let mut transactions = VerifiedTxRlpVec::with_capacity(decoded.len());
     for decoded_tx in decoded {
-        let (tx, leaf_hash) = decoded_tx?;
-        transactions.push(tx);
-        leaf_hashes.push(leaf_hash);
+        transactions.push(decoded_tx?);
     }
-    Ok((
-        transactions,
-        trie.root(&leaf_hashes, crypto),
-        withdrawals_root,
-    ))
+    let Some(transactions_root) = transactions_root else {
+        unreachable!("decode_par only skips trie root when a transaction decode error occurred");
+    };
+    Ok((transactions, transactions_root, withdrawals_root))
 }
 
 impl BorrowedExecutionPayload<'_> {
-    /// Builds a [`Block`] from already-decoded transactions and roots, moving header/body
-    /// fields out without cloning.
-    pub(crate) fn into_block_with_transactions(
+    /// Builds a [`ethrex_common::SizedBlock`] from already-decoded transactions and roots,
+    /// moving header/body fields out without cloning and binding the exact O(1) Osaka RLP
+    /// block length to the resulting immutable `Arc<Block>`.
+    pub(crate) fn into_sized_block_with_transactions(
         self,
-        transactions: Vec<Transaction>,
+        transactions: ethrex_common::VerifiedTxRlpVec,
         transactions_root: H256,
         withdrawals_root: Option<H256>,
         parent_beacon_block_root: Option<H256>,
         requests_hash: Option<H256>,
         block_access_list_hash: Option<H256>,
-    ) -> Block {
-        let body = BlockBody {
-            transactions,
-            ommers: vec![],
-            withdrawals: self.withdrawals,
-        };
+    ) -> ethrex_common::SizedBlock {
         let header = BlockHeader {
             parent_hash: self.parent_hash,
             ommers_hash: *DEFAULT_OMMERS_HASH,
@@ -697,7 +739,12 @@ impl BorrowedExecutionPayload<'_> {
             ..Default::default()
         };
 
-        Block::new(header, body)
+        ethrex_common::SizedBlock::from_decoded_parts(
+            header,
+            transactions,
+            vec![],
+            self.withdrawals,
+        )
     }
 }
 
@@ -716,7 +763,7 @@ impl ExecutionPayload {
                 self.withdrawals.as_deref(),
             )?;
         let body = BlockBody {
-            transactions,
+            transactions: transactions.into_transactions(),
             ommers: vec![],
             withdrawals: self.withdrawals,
         };
@@ -760,16 +807,29 @@ impl ExecutionPayload {
         requests_hash: Option<H256>,
         block_access_list_hash: Option<H256>,
     ) -> Result<Block, RLPDecodeError> {
+        self.to_sized_block(
+            parent_beacon_block_root,
+            requests_hash,
+            block_access_list_hash,
+        )
+        .map(|sized| {
+            std::sync::Arc::try_unwrap(sized.into_block()).unwrap_or_else(|arc| (*arc).clone())
+        })
+    }
+
+    /// Like [`Self::to_block`], returning a [`ethrex_common::SizedBlock`] whose exact RLP byte
+    /// length is bound at decode time from the canonical decoded transaction lengths.
+    pub(crate) fn to_sized_block(
+        &self,
+        parent_beacon_block_root: Option<H256>,
+        requests_hash: Option<H256>,
+        block_access_list_hash: Option<H256>,
+    ) -> Result<ethrex_common::SizedBlock, RLPDecodeError> {
         let (transactions, transactions_root, withdrawals_root) =
             decode_transactions_and_withdrawals_root(
                 &self.transactions,
                 self.withdrawals.as_deref(),
             )?;
-        let body = BlockBody {
-            transactions,
-            ommers: vec![],
-            withdrawals: self.withdrawals.clone(),
-        };
         let header = BlockHeader {
             parent_hash: self.parent_hash,
             ommers_hash: *DEFAULT_OMMERS_HASH,
@@ -798,7 +858,12 @@ impl ExecutionPayload {
             ..Default::default()
         };
 
-        Ok(Block::new(header, body))
+        Ok(ethrex_common::SizedBlock::from_decoded_parts(
+            header,
+            transactions,
+            vec![],
+            self.withdrawals.clone(),
+        ))
     }
 
     pub fn from_block(block: Block, block_access_list: Option<BlockAccessList>) -> Self {
@@ -1429,12 +1494,22 @@ mod test {
                     borrowed.withdrawals.as_deref(),
                 )
                 .unwrap();
-                assert_eq!(txs, serial_txs, "tx_count={tx_count}");
                 assert_eq!(tx_root, expected_tx_root, "tx_count={tx_count}");
                 assert_eq!(w_root, expected_w_root, "tx_count={tx_count}");
 
-                let block_from_borrowed =
-                    borrowed.into_block_with_transactions(txs, tx_root, w_root, None, None, None);
+                let block_from_borrowed = borrowed
+                    .into_sized_block_with_transactions(txs, tx_root, w_root, None, None, None);
+                assert_eq!(
+                    block_from_borrowed.body.transactions, serial_txs,
+                    "tx_count={tx_count}"
+                );
+                assert_eq!(
+                    block_from_borrowed.rlp_size(),
+                    Some(ethrex_rlp::encode::RLPEncode::length(
+                        block_from_borrowed.block().as_ref()
+                    )),
+                    "tx_count={tx_count}"
+                );
                 let block_from_owned = payload.into_block(None, None, None).unwrap();
                 assert_eq!(block_from_borrowed.header.withdrawals_root, expected_w_root);
                 assert_eq!(block_from_owned.header.withdrawals_root, expected_w_root);
@@ -1462,7 +1537,7 @@ mod test {
         let txs_in = vec![Cow::Borrowed(big_hex.as_str())];
         let (decoded_big, big_root, _) =
             decode_hex_transactions_and_withdrawals_root(&txs_in, None).unwrap();
-        assert_eq!(decoded_big, vec![big_tx.clone()]);
+        assert_eq!(decoded_big.into_transactions(), vec![big_tx.clone()]);
         assert_eq!(
             big_root,
             ethrex_common::types::compute_transactions_root(&[big_tx], crypto)

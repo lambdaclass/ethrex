@@ -64,6 +64,7 @@ impl LevmCallTracer {
     }
 
     /// Starts trace call.
+    #[inline(always)]
     pub fn enter(
         &mut self,
         call_type: CallType,
@@ -76,7 +77,20 @@ impl LevmCallTracer {
         if !self.active {
             return Ok(());
         }
+        self.enter_slow(call_type, from, to, value, gas, input)
+    }
 
+    #[cold]
+    #[inline(never)]
+    fn enter_slow(
+        &mut self,
+        call_type: CallType,
+        from: Address,
+        to: Address,
+        value: U256,
+        gas: u64,
+        input: &CallData,
+    ) -> Result<(), VMError> {
         // geth traces STATICCALL with a nil value; every other call type carries one.
         let value = if matches!(call_type, CallType::STATICCALL) {
             None
@@ -121,6 +135,7 @@ impl LevmCallTracer {
     }
 
     /// Exits trace call using the ContextResult.
+    #[inline(always)]
     pub fn exit_context(
         &mut self,
         ctx_result: &ContextResult,
@@ -129,6 +144,16 @@ impl LevmCallTracer {
         if !self.active {
             return Ok(());
         }
+        self.exit_context_slow(ctx_result, is_top_call)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exit_context_slow(
+        &mut self,
+        ctx_result: &ContextResult,
+        is_top_call: bool,
+    ) -> Result<(), InternalError> {
         if is_top_call {
             // After finishing transaction execution clear all logs of callframes that reverted,
             // then assign block-absolute indices to the survivors in emission order.
@@ -185,6 +210,7 @@ impl LevmCallTracer {
     }
 
     /// Exits trace call when CALL or CREATE opcodes return early or in case SELFDESTRUCT is called.
+    #[inline(always)]
     pub fn exit_early(
         &mut self,
         gas_used: u64,
@@ -193,6 +219,16 @@ impl LevmCallTracer {
         if !self.active {
             return Ok(());
         }
+        self.exit_early_slow(gas_used, error)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exit_early_slow(
+        &mut self,
+        gas_used: u64,
+        error: Option<String>,
+    ) -> Result<(), InternalError> {
         // Early-out reasons are internal tokens (e.g. "OutOfFund"); normalize to the
         // geth-compatible error string the callTracer reports.
         let error = error.map(|token| geth_error_from_token(&token));
@@ -201,10 +237,17 @@ impl LevmCallTracer {
 
     /// Registers log when opcode log is executed.
     /// Note: Logs of callframes that reverted will be removed at end of execution.
+    #[inline(always)]
     pub fn log(&mut self, log: &Log) -> Result<(), InternalError> {
         if !self.active || !self.with_log {
             return Ok(());
         }
+        self.log_slow(log)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn log_slow(&mut self, log: &Log) -> Result<(), InternalError> {
         let callframe = self.current_callframe_mut()?;
 
         let log = CallLog {

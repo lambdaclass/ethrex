@@ -3,7 +3,9 @@ use ethrex_common::seeded_hash::{SeededHashMap, SeededHashSet};
 use ethrex_common::{
     Address, Bytes, H256, U256,
     constants::EMPTY_KECCAK_HASH,
-    types::{AccountState, AccountUpdate, ChainConfig, Code, CodeMetadata},
+    types::{
+        AccountState, AccountUpdate, ChainConfig, Code, CodeMetadata, CompactAccountUpdateBatch,
+    },
 };
 use std::sync::{
     Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
@@ -371,6 +373,17 @@ pub trait Database: Send + Sync {
     /// Records state changes the block's execution made, as it sends them to the
     /// merkleizer. Default: dropped.
     fn record_block_writes(&self, _updates: &[AccountUpdate]) {}
+    /// Records compact flat-arena state changes without forcing callers on the default
+    /// non-recording path to materialize per-account `SeededHashMap`s.
+    ///
+    /// Defaults to forwarding through [`Self::record_block_writes`] so custom `Database`
+    /// implementations that only override `record_block_writes` keep receiving callbacks.
+    /// Known non-recording implementations override this as a zero-allocation no-op.
+    fn record_block_writes_compact(&self, batch: &CompactAccountUpdateBatch) {
+        if !batch.is_empty() {
+            self.record_block_writes(&batch.to_account_updates());
+        }
+    }
     /// The bytecode the backing store keeps in memory for `code_hash`, without a disk read.
     /// Default: `None`, for layers that keep none or must see every read.
     fn peek_account_code(&self, _code_hash: H256) -> Option<Code> {
@@ -777,8 +790,12 @@ pub fn code_heap_bytes(code: &Code) -> usize {
             alloc_size_bound(len).saturating_add(BYTES_CONTROL_OVERHEAD)
         }
     };
-    let jumpdests_bytes = alloc_size_bound(ARC_HEADER_BYTES.saturating_add(code.jumpdests().len()));
-    bytecode_bytes.saturating_add(jumpdests_bytes)
+    let lazy_wrapper_bytes = alloc_size_bound(code.lazy_jumpdests_wrapper_bytes());
+    let jumpdests_bytes =
+        alloc_size_bound(ARC_HEADER_BYTES.saturating_add(code.jumpdests_size_bound()));
+    bytecode_bytes
+        .saturating_add(lazy_wrapper_bytes)
+        .saturating_add(jumpdests_bytes)
 }
 
 /// Conservative upper bound on allocator-rounded hashbrown table bytes (entries + control bytes +
@@ -2277,6 +2294,15 @@ impl Database for CachingDatabase {
         }
     }
 
+    fn record_block_writes_compact(&self, batch: &CompactAccountUpdateBatch) {
+        if self.record_writes.load(Ordering::Relaxed)
+            && !batch.is_empty()
+            && let Ok(mut writes) = self.block_writes.lock()
+        {
+            writes.extend(batch.to_account_updates());
+        }
+    }
+
     fn get_account_states_batch(
         &self,
         addresses: &[Address],
@@ -2500,6 +2526,10 @@ impl Database for DirectFlatView {
 
     fn record_block_writes(&self, updates: &[AccountUpdate]) {
         self.cache.record_block_writes(updates);
+    }
+
+    fn record_block_writes_compact(&self, batch: &CompactAccountUpdateBatch) {
+        self.cache.record_block_writes_compact(batch);
     }
 
     fn get_account_states_batch(

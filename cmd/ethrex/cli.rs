@@ -27,7 +27,6 @@ use ethrex_p2p::{
 };
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::{DB_COMMIT_THRESHOLD, Store, error::StoreError, has_valid_db};
-use ethrex_vm::EvmError;
 use tokio_util::sync::CancellationToken;
 use tracing::{Level, error, info, warn};
 
@@ -112,8 +111,9 @@ pub struct Options {
         help = "RocksDB shared block cache size in bytes, the effective ceiling on RocksDB's \
                 resident memory. Defaults to 40% of the memory available to the process \
                 (physical or cgroup limit, whichever is lower), clamped to 512 MiB..=12 GiB \
-                (..=10 GiB when that memory is 8 to 32 GiB; separately, the flat state cache \
-                defaults to 2 GiB on 8..<28 GiB hosts and 4 GiB on >=28 GiB hosts); where no \
+                (..=8.5 GiB when that memory is 8 to 32 GiB; separately, the flat state cache \
+                defaults to 2 GiB on 8..<28 GiB hosts, 3 GiB on 28..=32 GiB hosts, and 4 GiB \
+                on >32 GiB hosts); where no \
                 limit can be detected (no readable /proc, e.g. outside Linux) it defaults to \
                 the 12 GiB ceiling.",
         help_heading = "Storage options",
@@ -1381,7 +1381,8 @@ fn chain_file_sort_key(path: &Path) -> (bool, Option<u64>, PathBuf) {
 /// Whether an import error comes from the database rather than from the blocks being
 /// imported. Such a failure would recur for every remaining file, so a directory
 /// import stops instead of skipping the file. The store errors raised while a block
-/// executes, the missing state of its parent among them, arrive as EVM errors.
+/// executes, the missing state of its parent among them, arrive as EVM errors that
+/// [`ethrex_vm::EvmError::is_local_failure`] classifies as the node's own.
 ///
 /// A missing parent state stops the import on purpose, although it can also be the
 /// state of one old block that is no longer held: the error does not tell the two
@@ -1393,11 +1394,8 @@ fn chain_file_sort_key(path: &Path) -> (bool, Option<u64>, PathBuf) {
 fn is_store_failure(err: &ChainError) -> bool {
     matches!(
         err,
-        ChainError::StoreError(_)
-            | ChainError::TrieError(_)
-            | ChainError::ParentStateNotFound
-            | ChainError::EvmError(EvmError::DB(_))
-    )
+        ChainError::StoreError(_) | ChainError::TrieError(_) | ChainError::ParentStateNotFound
+    ) || matches!(err, ChainError::EvmError(error) if error.is_local_failure())
 }
 
 /// Adds one chain of blocks and makes its last block the canonical head. Returns the

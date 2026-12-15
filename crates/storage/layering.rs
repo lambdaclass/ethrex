@@ -106,17 +106,27 @@ use crate::{
 
 const FALSE_POSITIVE_RATE: f64 = 0.02;
 
+/// Encoded trie node updates for a single trie (`(path, rlp_or_empty_tombstone)`).
+pub type TrieNodeUpdates = Vec<(Nibbles, Vec<u8>)>;
+/// Per-account storage trie updates (`(hashed_account_address, storage_node_updates)`).
+pub type StorageTrieUpdates = Vec<(H256, TrieNodeUpdates)>;
+
 /// Immutable per-layer node table indexed by a compact `hashbrown::HashTable<u32>` keyed with
 /// the owning [`FlatIndex`]'s unmasked [`SeededState`] hash.
 ///
 /// Storing `u32` positions keeps the probe table ~10x smaller than `HashMap<Vec<u8>, Vec<u8>>`
 /// (fitting hot top-layer control bytes and indices in L2), lets lookups hash a key once across
-/// the top layer, [`FlatIndex`], and candidate layers, and moves `entries` out in O(1) on
-/// [`TrieLayerCache::commit`].
+/// the top layer, [`FlatIndex`], and candidate layers, and packs all deduplicated keys into one
+/// contiguous `key_arena` to eliminate per-node key allocations during `apply_trie_phase1` and
+/// eviction (`into_vec` materializes owned key buffers only when a layer commits to disk).
 #[derive(Debug, Clone)]
 struct LayerNodes {
     table: HashTable<u32>,
-    entries: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Single contiguous arena holding all deduplicated node keys for this layer, eliminating
+    /// thousands of per-node `Vec<u8>` heap allocations during `apply_trie_phase1` and frees
+    /// on layer commit/eviction while keeping key probes cache-local.
+    key_arena: Vec<u8>,
+    entries: Vec<(usize, usize, Vec<u8>)>,
 }
 
 impl LayerNodes {
@@ -124,63 +134,176 @@ impl LayerNodes {
     /// empty tombstones) and returns the deduplicated raw seeded hashes for [`FlatIndex`]
     /// indexing. Checked before index publication so an entry-count overflow or unwind never
     /// leaves orphaned index entries.
+    #[cfg(test)]
     fn from_key_values(
         key_values: Vec<(Nibbles, Vec<u8>)>,
         hasher: &SeededState,
     ) -> (Self, Vec<u64>) {
         let len = key_values.len();
+        let total_key_bytes: usize = key_values.iter().map(|(p, _)| p.len()).sum();
         let mut table: HashTable<u32> = HashTable::with_capacity(len);
-        let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(len);
+        let mut key_arena: Vec<u8> = Vec::with_capacity(total_key_bytes);
+        let mut entries: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(len);
         let mut hashes: Vec<u64> = Vec::with_capacity(len);
         for (path, value) in key_values {
-            let key = path.into_vec();
-            let raw_hash = hasher.hash_one(key.as_slice());
-            if let Some(&existing_idx) = table.find(raw_hash, |&idx| {
+            Self::insert_entry(
+                &mut table,
+                &mut key_arena,
+                &mut entries,
+                &mut hashes,
+                path.as_ref(),
+                value,
+                hasher,
+            );
+        }
+        (
+            Self {
+                table,
+                key_arena,
+                entries,
+            },
+            hashes,
+        )
+    }
+
+    /// Direct builder from `(account_updates, storage_updates)` that avoids allocating an
+    /// intermediate `Vec<(Nibbles, Vec<u8>)>` or per-key `Vec<u8>` heap buffers. Preserves
+    /// exact storage-then-account last-write-wins deduplication semantics.
+    fn from_trie_updates(
+        account_updates: TrieNodeUpdates,
+        storage_updates: StorageTrieUpdates,
+        hasher: &SeededState,
+    ) -> (Self, Vec<u64>) {
+        let mut len = account_updates.len();
+        let mut total_key_bytes: usize = account_updates.iter().map(|(p, _)| p.len()).sum();
+        for (_, nodes) in &storage_updates {
+            len = len.saturating_add(nodes.len());
+            for (path, _) in nodes {
+                total_key_bytes =
+                    total_key_bytes.saturating_add(66usize.saturating_add(path.len()));
+            }
+        }
+        let mut table: HashTable<u32> = HashTable::with_capacity(len);
+        let mut key_arena: Vec<u8> = Vec::with_capacity(total_key_bytes);
+        let mut entries: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(len);
+        let mut hashes: Vec<u64> = Vec::with_capacity(len);
+        let mut key_scratch: Vec<u8> = Vec::with_capacity(132);
+        for (account_hash, nodes) in storage_updates {
+            if nodes.is_empty() {
+                continue;
+            }
+            let head = account_leaf_key(&account_hash);
+            let mut prefix = [0u8; 66];
+            prefix[..65].copy_from_slice(&head);
+            prefix[65] = 17;
+            for (path, value) in nodes {
+                key_scratch.clear();
+                key_scratch.extend_from_slice(&prefix);
+                key_scratch.extend_from_slice(path.as_ref());
+                Self::insert_entry(
+                    &mut table,
+                    &mut key_arena,
+                    &mut entries,
+                    &mut hashes,
+                    key_scratch.as_slice(),
+                    value,
+                    hasher,
+                );
+            }
+        }
+        for (path, value) in account_updates {
+            Self::insert_entry(
+                &mut table,
+                &mut key_arena,
+                &mut entries,
+                &mut hashes,
+                path.as_ref(),
+                value,
+                hasher,
+            );
+        }
+        (
+            Self {
+                table,
+                key_arena,
+                entries,
+            },
+            hashes,
+        )
+    }
+
+    #[inline]
+    fn insert_entry(
+        table: &mut HashTable<u32>,
+        key_arena: &mut Vec<u8>,
+        entries: &mut Vec<(usize, usize, Vec<u8>)>,
+        hashes: &mut Vec<u64>,
+        key: &[u8],
+        value: Vec<u8>,
+        hasher: &SeededState,
+    ) {
+        let raw_hash = hasher.hash_one(key);
+        match table.entry(
+            raw_hash,
+            |&idx| {
                 usize::try_from(idx)
                     .ok()
                     .and_then(|i| entries.get(i))
-                    .is_some_and(|(k, _)| k.as_slice() == key.as_slice())
-            }) {
-                if let Ok(i) = usize::try_from(existing_idx)
-                    && let Some((_, slot_val)) = entries.get_mut(i)
-                {
-                    *slot_val = value;
-                }
-                continue;
-            }
-            let pos = u32::try_from(entries.len())
-                .expect("TrieLayer node count exceeds u32::MAX entries");
-            entries.push((key, value));
-            hashes.push(raw_hash);
-            table.insert_unique(raw_hash, pos, |&idx| {
+                    .is_some_and(|&(start, len, _)| &key_arena[start..start + len] == key)
+            },
+            |&idx| {
                 usize::try_from(idx)
                     .ok()
                     .and_then(|i| hashes.get(i).copied())
                     .unwrap_or(0)
-            });
+            },
+        ) {
+            hashbrown::hash_table::Entry::Occupied(occ) => {
+                let existing_idx = *occ.get();
+                if let Ok(i) = usize::try_from(existing_idx)
+                    && let Some((_, _, slot_val)) = entries.get_mut(i)
+                {
+                    *slot_val = value;
+                }
+            }
+            hashbrown::hash_table::Entry::Vacant(vac) => {
+                let pos = u32::try_from(entries.len())
+                    .expect("TrieLayer node count exceeds u32::MAX entries");
+                let key_start = key_arena.len();
+                key_arena.extend_from_slice(key);
+                entries.push((key_start, key.len(), value));
+                hashes.push(raw_hash);
+                vac.insert(pos);
+            }
         }
-        (Self { table, entries }, hashes)
     }
 
     #[inline]
     fn get_with_hash(&self, raw_hash: u64, key: &[u8]) -> Option<&Vec<u8>> {
         let entries = &self.entries;
+        let key_arena = &self.key_arena;
         let &pos = self.table.find(raw_hash, |&idx| {
             usize::try_from(idx)
                 .ok()
                 .and_then(|i| entries.get(i))
-                .is_some_and(|(k, _)| k.as_slice() == key)
+                .is_some_and(|&(start, len, _)| &key_arena[start..start + len] == key)
         })?;
         let idx = usize::try_from(pos).ok()?;
-        entries.get(idx).map(|(_, v)| v)
+        entries.get(idx).map(|(_, _, v)| v)
     }
 
     fn keys(&self) -> impl Iterator<Item = &[u8]> {
-        self.entries.iter().map(|(k, _)| k.as_slice())
+        self.entries
+            .iter()
+            .map(|&(start, len, _)| &self.key_arena[start..start + len])
     }
 
     fn into_vec(self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let key_arena = &self.key_arena;
         self.entries
+            .into_iter()
+            .map(|(start, len, value)| (key_arena[start..start + len].to_vec(), value))
+            .collect()
     }
 }
 
@@ -270,6 +393,56 @@ impl ResolvedChain {
         Self {
             layers: layers.into(),
             cyclic,
+            monotonic,
+            wiped_accounts,
+            min_id,
+            positions,
+        }
+    }
+
+    /// Incrementally prepends a newly inserted non-cyclic `new_layer` onto its already-resolved
+    /// non-cyclic `parent` chain, avoiding an O(depth) HashMap walk on every forward append while
+    /// producing an identical [`ResolvedChain`] to [`Self::new`].
+    fn prepend(new_layer: Arc<TrieLayer>, parent: &Self) -> Self {
+        debug_assert!(!parent.cyclic);
+        let new_id = new_layer.id;
+        let mut layers = Vec::with_capacity(parent.layers.len() + 1);
+        layers.push(new_layer);
+        layers.extend(parent.layers.iter().cloned());
+        let monotonic = parent.monotonic && layers.get(1).is_none_or(|second| new_id > second.id);
+        let wiped_accounts =
+            if parent.wiped_accounts.is_empty() && layers[0].wiped_storages.is_empty() {
+                SeededHashSet::default()
+            } else {
+                let mut set = parent.wiped_accounts.clone();
+                set.extend(layers[0].wiped_storages.iter().copied());
+                set
+            };
+        let min_id = parent.min_id.min(new_id);
+        let max_id = if monotonic {
+            new_id
+        } else {
+            layers.iter().map(|layer| layer.id).max().unwrap_or(0)
+        };
+        let span = max_id.saturating_sub(min_id).saturating_add(1);
+        let table_fits = span <= layers.len().saturating_mul(4).saturating_add(64);
+        let positions = if monotonic && table_fits {
+            let mut positions = vec![NOT_IN_CHAIN; span];
+            for (position, layer) in layers.iter().enumerate() {
+                if let (Some(slot), Ok(position)) = (
+                    positions.get_mut(layer.id - min_id),
+                    u32::try_from(position),
+                ) {
+                    *slot = position;
+                }
+            }
+            positions.into_boxed_slice()
+        } else {
+            Box::default()
+        };
+        Self {
+            layers: layers.into(),
+            cyclic: false,
             monotonic,
             wiped_accounts,
             min_id,
@@ -607,15 +780,15 @@ impl FlatIndex {
     /// Groups precomputed index hashes by shard: shard `s` gets
     /// `grouped[bounds[s]..bounds[s + 1]]`. Runs inline on the caller (persist worker) so
     /// trie-layer publication never depends on the global Rayon pool.
-    fn group_hashes_by_shard(hashes: Vec<u64>) -> (Vec<u64>, Vec<usize>) {
-        let mut bounds = vec![0usize; INDEX_SHARDS + 1];
+    fn group_hashes_by_shard(hashes: Vec<u64>) -> (Vec<u64>, [usize; INDEX_SHARDS + 1]) {
+        let mut bounds = [0usize; INDEX_SHARDS + 1];
         for hash in &hashes {
             bounds[Self::shard_index(*hash) + 1] += 1;
         }
         for shard in 0..INDEX_SHARDS {
             bounds[shard + 1] += bounds[shard];
         }
-        let mut next = bounds.clone();
+        let mut next = bounds;
         let mut grouped = vec![0u64; hashes.len()];
         for hash in hashes {
             let slot = &mut next[Self::shard_index(hash)];
@@ -660,7 +833,10 @@ impl FlatIndex {
     /// Indexes the deduplicated keys of layer `id` from their precomputed raw seeded hashes.
     /// Must run before the layer can be seen.
     fn insert_layer_raw_hashes(&self, id: usize, raw_hashes: Vec<u64>) {
+        #[cfg(test)]
         let index_hashes: Vec<u64> = raw_hashes.into_iter().map(|h| self.mask_hash(h)).collect();
+        #[cfg(not(test))]
+        let index_hashes = raw_hashes;
         self.update_shards_hashed(index_hashes, false, |map, hash| {
             map.entry(hash)
                 .and_modify(|versions| versions.insert(id))
@@ -727,26 +903,70 @@ impl FlatIndex {
     }
 }
 
+/// Maximum number of fully materialized [`ResolvedChain`]s retained across clones and
+/// appends in a [`TrieLayerCache`]. Bounding retained chains to a small constant keeps memory
+/// strictly `O(depth)` (never quadratic `O(depth^2)`) on long uncommitted branches while still
+/// keeping the active tip (and up to a few concurrent fork heads) resolved in O(1).
+const MAX_CACHED_RESOLVED_CHAINS: usize = 4;
+
 /// One layer as held by a [`TrieLayerCache`], plus the chain lookups from its root walk.
 struct LayerEntry {
     layer: Arc<TrieLayer>,
-    /// Resolved on the first lookup from this root, against the `layers` map that holds this
-    /// entry, and valid only while that map is unchanged. `Clone` leaves it empty and every
-    /// in-place change to the map clears it (see [`TrieLayerCache::clear_chains`]), so a chain
-    /// always matches the map it is read from and never keeps alive a layer that map dropped.
+    /// Resolved on the first lookup from this root (or incrementally prepended on forward
+    /// append), against the `layers` map that holds this entry. Every mutation that removes
+    /// layers, changes `overlay`, or inserts an out-of-order parent calls
+    /// [`TrieLayerCache::clear_chains`], so a chain always matches the map it is read from and
+    /// never keeps alive a layer that map dropped.
     chain: OnceLock<Arc<ResolvedChain>>,
     /// Memoized result of whether this layer's ancestry reaches the installed overlay's pivot
-    /// (`Overlay::serves_root()`). Cleared in [`TrieLayerCache::clear_chains`], `set_overlay`,
-    /// and `clear_overlay` so `overlay_serves` is O(1) after the first read per layer.
+    /// (`Overlay::serves_root()`). Preserved on `Clone` and forward appends; cleared in
+    /// [`TrieLayerCache::clear_chains`], `set_overlay`, and `clear_overlay` so `overlay_serves`
+    /// is O(1) after the first read per layer.
     reaches_overlay: OnceLock<bool>,
+}
+
+impl LayerEntry {
+    fn clone_without_chain(&self) -> Self {
+        let reaches_overlay = OnceLock::new();
+        if let Some(&reaches) = self.reaches_overlay.get() {
+            let _ = reaches_overlay.set(reaches);
+        }
+        Self {
+            layer: Arc::clone(&self.layer),
+            chain: OnceLock::new(),
+            reaches_overlay,
+        }
+    }
+
+    fn clone_with_chain(&self, resolved: Arc<ResolvedChain>) -> Self {
+        let chain = OnceLock::new();
+        let _ = chain.set(resolved);
+        let reaches_overlay = OnceLock::new();
+        if let Some(&reaches) = self.reaches_overlay.get() {
+            let _ = reaches_overlay.set(reaches);
+        }
+        Self {
+            layer: Arc::clone(&self.layer),
+            chain,
+            reaches_overlay,
+        }
+    }
 }
 
 impl Clone for LayerEntry {
     fn clone(&self) -> Self {
+        let chain = OnceLock::new();
+        if let Some(resolved) = self.chain.get() {
+            let _ = chain.set(Arc::clone(resolved));
+        }
+        let reaches_overlay = OnceLock::new();
+        if let Some(&reaches) = self.reaches_overlay.get() {
+            let _ = reaches_overlay.set(reaches);
+        }
         Self {
             layer: Arc::clone(&self.layer),
-            chain: OnceLock::new(),
-            reaches_overlay: OnceLock::new(),
+            chain,
+            reaches_overlay,
         }
     }
 }
@@ -937,7 +1157,6 @@ impl PinnedTrieRoot {
 /// walk. `H256::zero()` means "no safe commit point yet", so nothing is flushed and the
 /// on-disk genesis state is never pruned. A [`FlatIndex`] shared by all clones tells lookups
 /// which layers hold a key, and short-circuits those for keys absent from every layer.
-#[derive(Clone)]
 pub struct TrieLayerCache {
     /// Where every key of every layer is, shared with all clones. Also hands out layer ids.
     index: Arc<FlatIndex>,
@@ -964,6 +1183,78 @@ pub struct TrieLayerCache {
     /// Empty in steady state on post-Cancun chains; even when non-empty, unrelated accounts
     /// take the O(1) fast path without walking the layer chain.
     wiped_accounts: SeededHashSet<H256>,
+    /// Number of entries in `layers` whose `chain` `OnceLock` is currently populated.
+    /// Strictly bounded to `<= MAX_CACHED_RESOLVED_CHAINS` at publication, append, and clone
+    /// so retained chain metadata is always `O(depth)` (never quadratic `O(depth^2)`).
+    cached_chain_count: AtomicUsize,
+}
+
+/// Returns `Some(cutoff_id)` when more than [`MAX_CACHED_RESOLVED_CHAINS`] entries currently hold
+/// a materialized [`ResolvedChain`], where `cutoff_id` is the smallest `layer.id` among the
+/// [`MAX_CACHED_RESOLVED_CHAINS`] newest populated entries. Because every layer id is unique,
+/// keeping `entry.layer.id >= cutoff_id` retains at most [`MAX_CACHED_RESOLVED_CHAINS`] chains
+/// with zero heap allocation.
+fn excess_chain_cutoff_id(layers: &FxHashMap<H256, LayerEntry>) -> Option<usize> {
+    let mut top = [0usize; MAX_CACHED_RESOLVED_CHAINS];
+    let mut populated = 0usize;
+    for entry in layers.values() {
+        if entry.chain.get().is_none() {
+            continue;
+        }
+        let id = entry.layer.id;
+        if populated < MAX_CACHED_RESOLVED_CHAINS {
+            top[populated] = id;
+            populated += 1;
+        } else {
+            populated += 1;
+            let mut min_idx = 0;
+            for i in 1..MAX_CACHED_RESOLVED_CHAINS {
+                if top[i] < top[min_idx] {
+                    min_idx = i;
+                }
+            }
+            if id > top[min_idx] {
+                top[min_idx] = id;
+            }
+        }
+    }
+    if populated <= MAX_CACHED_RESOLVED_CHAINS {
+        return None;
+    }
+    top.into_iter().min()
+}
+
+impl Clone for TrieLayerCache {
+    fn clone(&self) -> Self {
+        let cutoff_id = excess_chain_cutoff_id(&self.layers);
+        let mut kept_chains = 0usize;
+        let layers = self
+            .layers
+            .iter()
+            .map(|(&root, entry)| {
+                let can_keep = kept_chains < MAX_CACHED_RESOLVED_CHAINS
+                    && cutoff_id.is_none_or(|cutoff| entry.layer.id >= cutoff);
+                let cloned = if can_keep && let Some(resolved) = entry.chain.get() {
+                    kept_chains += 1;
+                    entry.clone_with_chain(Arc::clone(resolved))
+                } else {
+                    entry.clone_without_chain()
+                };
+                (root, cloned)
+            })
+            .collect();
+        Self {
+            index: Arc::clone(&self.index),
+            commit_threshold: self.commit_threshold,
+            layers,
+            overlay: self.overlay.clone(),
+            safe_commit_root: Arc::clone(&self.safe_commit_root),
+            validated_blocks: self.validated_blocks.clone(),
+            validated_blocks_order: self.validated_blocks_order.clone(),
+            wiped_accounts: self.wiped_accounts.clone(),
+            cached_chain_count: AtomicUsize::new(kept_chains),
+        }
+    }
 }
 
 impl fmt::Debug for TrieLayerCache {
@@ -1001,6 +1292,7 @@ impl TrieLayerCache {
             validated_blocks: Default::default(),
             validated_blocks_order: Default::default(),
             wiped_accounts: SeededHashSet::default(),
+            cached_chain_count: AtomicUsize::new(0),
         }
     }
 
@@ -1172,20 +1464,33 @@ impl TrieLayerCache {
         key: &[u8],
         f: impl FnOnce(&[u8]) -> R,
     ) -> Option<R> {
-        self.find(state_root, key).map(|value| f(value))
+        let entry = self.layers.get(&state_root)?;
+        let raw_hash = self.index.raw_hash(key);
+        // The layer at the root holds every node on the paths its block rewrote, which the
+        // lookups from that root traverse first, so it answers a large share of them, and every
+        // lookup from the root probes it, so its map is likely in cache. Answering those from it
+        // skips the index's reads (the shard, its entry, the ids of a key many layers wrote).
+        // The walk starts at this layer too, so answering from it first returns what the walk
+        // returns.
+        if let Some(value) = entry.layer.nodes.get_with_hash(raw_hash, key) {
+            return Some(f(value));
+        }
+        if let Some(chain) = entry.chain.get() {
+            return find_below_top(&self.index, chain, entry.layer.id, raw_hash, key)
+                .map(|value| f(value));
+        }
+        let chain = self.resolve_or_cache_chain(state_root, entry);
+        find_below_top(&self.index, &chain, entry.layer.id, raw_hash, key).map(|value| f(value))
     }
 
     /// Pins `state_root` against this immutable cache snapshot so repeated lookups (e.g.
     /// across a block's execution and merkleization) skip `layers.get(&state_root)`,
     /// `OnceLock` chain resolution, and `overlay_serves` ancestry checks.
     pub fn pin_root(&self, state_root: H256) -> PinnedTrieRoot {
-        let chain = self.layers.get(&state_root).map(|entry| {
-            Arc::clone(
-                entry
-                    .chain
-                    .get_or_init(|| Arc::new(self.resolve_chain(state_root))),
-            )
-        });
+        let chain = self
+            .layers
+            .get(&state_root)
+            .map(|entry| self.resolve_or_cache_chain(state_root, entry));
         let overlay = self
             .overlay_serves(state_root)
             .then(|| self.overlay.as_ref().map(Arc::clone))
@@ -1197,27 +1502,50 @@ impl TrieLayerCache {
         }
     }
 
-    /// The value of `key` in the newest layer of the chain from `state_root` that holds it.
-    ///
-    /// Returns what walking the chain newest to oldest returns, panicking where that walk
-    /// panics, except that a key no layer can hold is reported missing without a walk: the
-    /// index has no entry for its hash and no layer of the chain is below the watermark.
-    fn find(&self, state_root: H256, key: &[u8]) -> Option<&Vec<u8>> {
-        let entry = self.layers.get(&state_root)?;
-        let raw_hash = self.index.raw_hash(key);
-        // The layer at the root holds every node on the paths its block rewrote, which the
-        // lookups from that root traverse first, so it answers a large share of them, and every
-        // lookup from the root probes it, so its map is likely in cache. Answering those from it
-        // skips the index's reads (the shard, its entry, the ids of a key many layers wrote).
-        // The walk starts at this layer too, so answering from it first returns what the walk
-        // returns.
-        if let Some(value) = entry.layer.nodes.get_with_hash(raw_hash, key) {
-            return Some(value);
+    /// Attempts to reserve one slot within [`MAX_CACHED_RESOLVED_CHAINS`] before publishing a
+    /// newly resolved chain into an entry's `OnceLock`.
+    fn try_reserve_cached_chain_slot(&self) -> bool {
+        let mut current = self.cached_chain_count.load(Ordering::Acquire);
+        while current < MAX_CACHED_RESOLVED_CHAINS {
+            match self.cached_chain_count.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
         }
-        let chain = entry
-            .chain
-            .get_or_init(|| Arc::new(self.resolve_chain(state_root)));
-        find_below_top(&self.index, chain, entry.layer.id, raw_hash, key)
+        false
+    }
+
+    /// Returns `entry`'s resolved chain, caching it in `entry.chain` only while the cache holds
+    /// fewer than [`MAX_CACHED_RESOLVED_CHAINS`] materialized chains. When the budget is already
+    /// full (e.g. concurrent historical-root scans), resolves on demand without retaining the
+    /// chain in `self.layers`, keeping retained metadata strictly `O(depth)`.
+    fn resolve_or_cache_chain(&self, state_root: H256, entry: &LayerEntry) -> Arc<ResolvedChain> {
+        if let Some(chain) = entry.chain.get() {
+            return Arc::clone(chain);
+        }
+        let resolved = Arc::new(self.resolve_chain(state_root));
+        if self.try_reserve_cached_chain_slot() {
+            match entry.chain.set(Arc::clone(&resolved)) {
+                Ok(()) => resolved,
+                Err(_) => {
+                    // Another reader published this exact entry concurrently; refund our slot.
+                    self.cached_chain_count.fetch_sub(1, Ordering::AcqRel);
+                    Arc::clone(
+                        entry
+                            .chain
+                            .get()
+                            .expect("OnceLock set failed because entry was already populated"),
+                    )
+                }
+            }
+        } else {
+            resolved
+        }
     }
 
     /// Collects the layers a lookup from `state_root` visits: the layer at `state_root`, then
@@ -1251,6 +1579,7 @@ impl TrieLayerCache {
             entry.chain.take();
             entry.reaches_overlay.take();
         }
+        *self.cached_chain_count.get_mut() = 0;
     }
 
     /// Determines whether a disk commit should happen by checking whether the safe-commit root
@@ -1350,19 +1679,23 @@ impl TrieLayerCache {
             return self.get_with(state_root, leaf_key, f);
         }
         let entry = self.layers.get(&state_root)?;
-        let chain = entry
-            .chain
-            .get_or_init(|| Arc::new(self.resolve_chain(state_root)));
         let raw_hash = self.index.raw_hash(leaf_key);
-        for layer in chain.layers.iter() {
-            if let Some(value) = layer.nodes.get_with_hash(raw_hash, leaf_key) {
-                return Some(f(value));
+        let search = |chain: &ResolvedChain| {
+            for layer in chain.layers.iter() {
+                if let Some(value) = layer.nodes.get_with_hash(raw_hash, leaf_key) {
+                    return Some(f(value));
+                }
+                if layer.wiped_storages.binary_search(&account_hash).is_ok() {
+                    return Some(f(&[]));
+                }
             }
-            if layer.wiped_storages.binary_search(&account_hash).is_ok() {
-                return Some(f(&[]));
-            }
+            None
+        };
+        if let Some(chain) = entry.chain.get() {
+            return search(chain);
         }
-        None
+        let chain = self.resolve_or_cache_chain(state_root, entry);
+        search(&chain)
     }
 
     /// No-ops if `parent == state_root` (empty block with no state change), or if `state_root`
@@ -1389,6 +1722,7 @@ impl TrieLayerCache {
     /// Like [`Self::put_batch`], also recording hashed account addresses whose storage trie was
     /// wiped in this layer so flat-KV readers observe an immediate wipe barrier and disk commits
     /// delete stale `STORAGE_FLATKEYVALUE` rows.
+    #[cfg(test)]
     pub fn put_batch_with_wipes(
         &mut self,
         parent: H256,
@@ -1396,10 +1730,59 @@ impl TrieLayerCache {
         block_number: BlockNumber,
         block_hash: H256,
         key_values: Vec<(Nibbles, Vec<u8>)>,
+        wiped_storages: Vec<H256>,
+    ) {
+        let has_updates = !key_values.is_empty();
+        self.put_layer_inner(
+            parent,
+            state_root,
+            block_number,
+            block_hash,
+            has_updates,
+            wiped_storages,
+            |hasher| LayerNodes::from_key_values(key_values, hasher),
+        );
+    }
+
+    /// Direct variant of [`Self::put_batch_with_wipes`] consuming `(account_updates, storage_updates)`
+    /// without building an intermediate `Vec<(Nibbles, Vec<u8>)>`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_trie_updates_with_wipes(
+        &mut self,
+        parent: H256,
+        state_root: H256,
+        block_number: BlockNumber,
+        block_hash: H256,
+        account_updates: TrieNodeUpdates,
+        storage_updates: StorageTrieUpdates,
+        wiped_storages: Vec<H256>,
+    ) {
+        let has_updates =
+            !account_updates.is_empty() || storage_updates.iter().any(|(_, n)| !n.is_empty());
+        self.put_layer_inner(
+            parent,
+            state_root,
+            block_number,
+            block_hash,
+            has_updates,
+            wiped_storages,
+            |hasher| LayerNodes::from_trie_updates(account_updates, storage_updates, hasher),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put_layer_inner(
+        &mut self,
+        parent: H256,
+        state_root: H256,
+        block_number: BlockNumber,
+        block_hash: H256,
+        has_updates: bool,
         mut wiped_storages: Vec<H256>,
+        build_nodes: impl FnOnce(&SeededState) -> (LayerNodes, Vec<u64>),
     ) {
         self.record_validated_block(block_hash, state_root);
-        if parent == state_root && key_values.is_empty() && wiped_storages.is_empty() {
+        if parent == state_root && !has_updates && wiped_storages.is_empty() {
             return;
         } else if parent == state_root {
             // L1 always changes the state root (system contracts run even on empty blocks), so
@@ -1416,7 +1799,7 @@ impl TrieLayerCache {
         // Build and deduplicate `LayerNodes` first (computing each key's raw seeded hash once
         // and validating `u32` positions) before publishing to the shared `FlatIndex`. The index
         // still names the layer before any lookup can reach it via `self.layers.insert`.
-        let (nodes, raw_hashes) = LayerNodes::from_key_values(key_values, &self.index.hasher);
+        let (nodes, raw_hashes) = build_nodes(&self.index.hasher);
         let id = self.index.next_layer_id();
         self.index.insert_layer_raw_hashes(id, raw_hashes);
 
@@ -1426,22 +1809,99 @@ impl TrieLayerCache {
             self.wiped_accounts.extend(wiped_storages.iter().copied());
         }
 
-        let entry = TrieLayer {
+        let layer = Arc::new(TrieLayer {
             nodes,
             parent,
             id,
             block_number,
             block_hash,
             wiped_storages,
+        });
+        // An existing entry's chain or `reaches_overlay` can change only if some resident layer
+        // was waiting for `state_root` as its missing parent (out-of-order insertion). On the
+        // normal forward-append path no existing chain is affected: move the parent's resolved
+        // chain forward onto the new child (so linear branches retain only O(depth) metadata,
+        // never O(depth^2)) and cap total cached chains at `MAX_CACHED_RESOLVED_CHAINS`.
+        let has_waiting_child = self
+            .layers
+            .values()
+            .any(|existing| existing.layer.parent == state_root);
+        let (chain, reaches_overlay) = if has_waiting_child {
+            self.clear_chains();
+            (OnceLock::new(), OnceLock::new())
+        } else {
+            let chain = OnceLock::new();
+            let reaches_overlay = OnceLock::new();
+            if let Some(parent_entry) = self.layers.get_mut(&parent) {
+                if let Some(parent_chain) = parent_entry.chain.take() {
+                    let count = self.cached_chain_count.get_mut();
+                    *count = count.saturating_sub(1);
+                    if !parent_chain.cyclic {
+                        let _ = chain.set(Arc::new(ResolvedChain::prepend(
+                            Arc::clone(&layer),
+                            &parent_chain,
+                        )));
+                    }
+                } else {
+                    // Fork off an ancestor whose chain was not cached: resolve the ancestor once
+                    // so the new fork tip starts pre-resolved (bounded below to `<= MAX_CACHED_RESOLVED_CHAINS`).
+                    let parent_chain = self.resolve_chain(parent);
+                    if !parent_chain.cyclic {
+                        let _ = chain.set(Arc::new(ResolvedChain::prepend(
+                            Arc::clone(&layer),
+                            &parent_chain,
+                        )));
+                    }
+                }
+                if let Some(overlay) = &self.overlay {
+                    let pivot = overlay.serves_root();
+                    if parent == pivot {
+                        let _ = reaches_overlay.set(true);
+                    } else if let Some(parent_entry) = self.layers.get(&parent)
+                        && let Some(&reaches) = parent_entry.reaches_overlay.get()
+                    {
+                        let _ = reaches_overlay.set(reaches);
+                    }
+                }
+            } else {
+                // `parent` is not in `self.layers` and `parent != state_root`, so the chain has
+                // length 1 and cannot be cyclic.
+                let _ = chain.set(Arc::new(ResolvedChain::new(
+                    vec![Arc::clone(&layer)],
+                    false,
+                )));
+                if let Some(overlay) = &self.overlay {
+                    let _ = reaches_overlay.set(parent == overlay.serves_root());
+                }
+            }
+            (chain, reaches_overlay)
         };
-        // The new layer can be the missing parent of a layer inserted before it.
-        self.clear_chains();
+        if chain.get().is_some() {
+            // Ensure room for the newly appended tip chain while strictly preserving
+            // `cached_chain_count <= MAX_CACHED_RESOLVED_CHAINS`.
+            if *self.cached_chain_count.get_mut() >= MAX_CACHED_RESOLVED_CHAINS {
+                let oldest_root = self
+                    .layers
+                    .iter()
+                    .filter(|(_, entry)| entry.chain.get().is_some())
+                    .min_by_key(|(_, entry)| entry.layer.id)
+                    .map(|(&root, _)| root);
+                if let Some(oldest_root) = oldest_root
+                    && let Some(oldest_entry) = self.layers.get_mut(&oldest_root)
+                    && oldest_entry.chain.take().is_some()
+                {
+                    let count = self.cached_chain_count.get_mut();
+                    *count = count.saturating_sub(1);
+                }
+            }
+            *self.cached_chain_count.get_mut() += 1;
+        }
         self.layers.insert(
             state_root,
             LayerEntry {
-                layer: Arc::new(entry),
-                chain: OnceLock::new(),
-                reaches_overlay: OnceLock::new(),
+                layer,
+                chain,
+                reaches_overlay,
             },
         );
     }
@@ -3252,6 +3712,160 @@ mod tests {
         );
     }
 
+    /// Forward appends (with RCU `clone()` between every block, mirroring `apply_trie_phase1`)
+    /// must preserve existing `ResolvedChain`s, incrementally prepend the new tip chain, stay
+    /// bit-for-bit equivalent with a full walk across forks/reorgs/wipes, and strictly clear
+    /// chains on commit/evict/out-of-order parent insertion with zero layer leaks.
+    #[test]
+    fn incremental_resolved_chain_matches_walk_across_append_fork_wipe_and_prune() {
+        use super::MAX_CACHED_RESOLVED_CHAINS;
+        let (mut cache, _cell) = cache_with_cell(128, H256::zero());
+        let mut all_roots = Vec::new();
+        let mut all_keys = Vec::new();
+
+        // 1. Linear forward appends with `clone()` between each block (mirroring `apply_trie_phase1`).
+        let mut parent = H256::zero();
+        for i in 1u8..=16 {
+            let root = h256(i);
+            let k = key(i);
+            let mut next = cache.clone();
+            next.put_batch(parent, root, u64::from(i), root, vec![(k.clone(), vec![i])]);
+            // Forward append on a resolved parent must move/prepend the chain onto the new tip
+            // immediately while keeping total retained chains strictly bounded (O(depth), never O(depth^2)).
+            assert!(
+                next.layers[&root].chain.get().is_some(),
+                "forward append at block {i} should incrementally resolve its chain"
+            );
+            let cached_chains = next
+                .layers
+                .values()
+                .filter(|entry| entry.chain.get().is_some())
+                .count();
+            assert!(
+                cached_chains <= MAX_CACHED_RESOLVED_CHAINS,
+                "retained resolved chains ({cached_chains}) must stay <= {MAX_CACHED_RESOLVED_CHAINS}"
+            );
+            all_roots.push(root);
+            all_keys.push(k);
+            assert_matches_walk(&next, &all_roots, &all_keys);
+            cache = next;
+            parent = root;
+        }
+
+        // Reading EVERY historical root (via `pin_root`, `get_with`, and wiped-account
+        // `get_storage_slot_with`) must enforce `MAX_CACHED_RESOLVED_CHAINS` immediately at
+        // publication time — BEFORE any further mutation or `clone()` — so retained chain
+        // metadata is always O(depth).
+        let probe_wiped = H256::from_low_u64_be(0x7777);
+        cache.wiped_accounts.insert(probe_wiped);
+        for &hist_root in &all_roots {
+            let _ = cache.pin_root(hist_root);
+            let _ = cache.get_with(hist_root, key(1).as_ref(), |v| v.to_vec());
+            let _ = cache
+                .get_storage_slot_with(hist_root, probe_wiped, key(1).as_ref(), |v| v.to_vec());
+        }
+        cache.wiped_accounts.remove(&probe_wiped);
+        let retained_before_clone = cache
+            .layers
+            .values()
+            .filter(|entry| entry.chain.get().is_some())
+            .count();
+        assert!(
+            retained_before_clone <= MAX_CACHED_RESOLVED_CHAINS,
+            "retained chains immediately after historical reads ({retained_before_clone}) must stay <= {MAX_CACHED_RESOLVED_CHAINS}"
+        );
+        assert_eq!(
+            retained_before_clone,
+            cache.cached_chain_count.load(Ordering::Acquire),
+            "cached_chain_count must track exact populated chains"
+        );
+
+        let pruned_clone = cache.clone();
+        let clone_cached_chains = pruned_clone
+            .layers
+            .values()
+            .filter(|entry| entry.chain.get().is_some())
+            .count();
+        assert!(
+            clone_cached_chains <= MAX_CACHED_RESOLVED_CHAINS,
+            "cloned cache must retain at most {MAX_CACHED_RESOLVED_CHAINS} chains, got {clone_cached_chains}"
+        );
+        assert_eq!(
+            clone_cached_chains,
+            pruned_clone.cached_chain_count.load(Ordering::Acquire)
+        );
+        assert!(
+            pruned_clone.layers[&h256(16)].chain.get().is_some(),
+            "newest tip chain must survive clone"
+        );
+        assert_matches_walk(&pruned_clone, &all_roots, &all_keys);
+        drop(pruned_clone);
+
+        // 2. Fork/reorg branch off block 8 with a storage wipe on account `wiped_acct`.
+        let fork_parent = h256(8);
+        let fork_a = h256(101);
+        let fork_b = h256(102);
+        let wiped_acct = H256::from_low_u64_be(0x9999);
+        let slot_key = key(200);
+        cache.put_batch_with_wipes(
+            fork_parent,
+            fork_a,
+            9,
+            fork_a,
+            vec![(key(101), vec![101])],
+            vec![wiped_acct],
+        );
+        // Resolve `fork_a` once, then verify forward append to `fork_b` prepends incrementally.
+        let _ = cache.get_with(fork_a, key(101).as_ref(), |v| v.to_vec());
+        assert!(cache.layers[&fork_a].chain.get().is_some());
+        cache.put_batch(fork_a, fork_b, 10, fork_b, vec![(key(102), vec![102])]);
+        assert!(cache.layers[&fork_b].chain.get().is_some());
+        assert!(
+            cache.layers[&fork_a].chain.get().is_none(),
+            "parent chain must be moved onto child to avoid quadratic retention"
+        );
+        all_roots.extend([fork_a, fork_b]);
+        all_keys.extend([key(101), key(102), slot_key.clone()]);
+        assert_matches_walk(&cache, &all_roots, &all_keys);
+
+        // Wiped account barrier must be present on both `fork_a` and its descendant `fork_b`,
+        // and absent on the unaffected canonical tip `h256(16)`.
+        assert_eq!(
+            cache.get_storage_slot_with(fork_b, wiped_acct, slot_key.as_ref(), |v| v.to_vec()),
+            Some(Vec::new()),
+            "descendant of wiping layer must observe empty wipe barrier"
+        );
+        assert_eq!(
+            cache.get_storage_slot_with(h256(16), wiped_acct, slot_key.as_ref(), |v| v.to_vec()),
+            None,
+            "sibling canonical branch must not observe fork's wipe barrier"
+        );
+        let pinned_fork_b = cache.pin_root(fork_b);
+        assert_eq!(
+            pinned_fork_b.get_storage_slot_with(wiped_acct, slot_key.as_ref(), |v| v.to_vec()),
+            Some(Vec::new())
+        );
+
+        // 3. Evicting `fork_a` must drop `fork_a` and `fork_b` and clear stale chains cleanly.
+        let weak_fork_a = Arc::downgrade(&cache.layers[&fork_a].layer);
+        drop(pinned_fork_b);
+        cache.evict_layer(fork_a);
+        assert!(weak_fork_a.upgrade().is_none());
+        assert!(!cache.contains(fork_a));
+        assert!(!cache.contains(fork_b));
+        assert_matches_walk(&cache, &all_roots, &all_keys);
+
+        // 4. Committing block 4 must prune blocks 1..=4 with zero Arc retention in remaining chains.
+        let weak_oldest = Arc::downgrade(&cache.layers[&h256(1)].layer);
+        let committed = cache.commit(h256(4)).expect("commit blocks 1..=4");
+        assert_eq!(committed.len(), 4);
+        assert!(
+            weak_oldest.upgrade().is_none(),
+            "committed layer must not be retained by any cached ResolvedChain"
+        );
+        assert_matches_walk(&cache, &all_roots, &all_keys);
+    }
+
     /// With a deep-reorg overlay installed, layer lookups are unchanged: a layer hit wins over
     /// the overlay, a layer miss falls through to the overlay, and an overlay miss to disk.
     #[test]
@@ -4585,5 +5199,323 @@ mod seeded_map_tests {
         assert!(pin.chain.is_none());
         assert!(pin.overlay_serves());
         pin
+    }
+
+    #[test]
+    fn put_trie_updates_with_wipes_matches_put_batch_with_wipes() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let make_key = |b: u8| Nibbles::from_bytes(&[b; 32]);
+        let acct_a = H256::from_low_u64_be(0xA1);
+        let acct_b = H256::from_low_u64_be(0xB2);
+        let acct_empty = H256::from_low_u64_be(0xC3);
+        let wiped_acct = H256::from_low_u64_be(0xD4);
+        let parent = H256::from_low_u64_be(1);
+        let child = H256::from_low_u64_be(2);
+        let block_hash = H256::from_low_u64_be(3);
+
+        // Long path (> 132 bytes when prefixed with 66-byte storage head) to exercise scratch growth.
+        let long_path = Nibbles::from_hex(vec![7u8; 90]);
+        let dup_path = Nibbles::from_hex(vec![1u8, 2, 3, 4]);
+        let acct_override_key = {
+            let mut buf = super::account_leaf_key(&acct_a).to_vec();
+            buf.push(17);
+            buf.extend_from_slice(&[5u8, 6]);
+            Nibbles::from_hex(buf)
+        };
+
+        let storage_updates = vec![
+            (acct_empty, Vec::new()),
+            (
+                acct_a,
+                vec![
+                    (dup_path.clone(), vec![0x01]),
+                    (dup_path, vec![0x02]), // duplicate within same contract: last-write-wins
+                    (Nibbles::from_hex(vec![5u8, 6]), vec![0x10]), // overridden by account_updates
+                    (long_path, vec![0xEE; 16]),
+                ],
+            ),
+            (
+                acct_b,
+                vec![
+                    (Nibbles::from_hex(vec![9u8]), Vec::new()), // empty tombstone
+                    (Nibbles::from_hex(vec![8u8, 7]), vec![0x77]),
+                ],
+            ),
+        ];
+        let account_updates = vec![
+            (make_key(10), vec![0xAA]),
+            (make_key(10), vec![0xBB]), // duplicate account key: last-write-wins
+            (make_key(11), Vec::new()), // account tombstone
+            (acct_override_key.clone(), vec![0x20]), // account update applied after storage updates
+        ];
+        let wipes = vec![wiped_acct];
+
+        // Build legacy flattened batch via the original storage-then-account ordering.
+        let mut legacy_batch = Vec::new();
+        for (account_hash, nodes) in &storage_updates {
+            let head = super::account_leaf_key(account_hash);
+            for (path, node) in nodes {
+                let mut buf = Vec::with_capacity(66 + path.len());
+                buf.extend_from_slice(&head);
+                buf.push(17);
+                buf.extend_from_slice(path.as_ref());
+                legacy_batch.push((Nibbles::from_hex(buf), node.clone()));
+            }
+        }
+        legacy_batch.extend(account_updates.clone());
+
+        let mut cache_legacy =
+            TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
+        cache_legacy.put_batch_with_wipes(
+            parent,
+            child,
+            1,
+            block_hash,
+            legacy_batch.clone(),
+            wipes.clone(),
+        );
+
+        let mut cache_direct =
+            TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
+        cache_direct.put_trie_updates_with_wipes(
+            parent,
+            child,
+            1,
+            block_hash,
+            account_updates,
+            storage_updates,
+            wipes,
+        );
+
+        let layer_legacy = &cache_legacy.layers.get(&child).expect("legacy layer").layer;
+        let layer_direct = &cache_direct.layers.get(&child).expect("direct layer").layer;
+
+        let legacy_keys: BTreeSet<Vec<u8>> =
+            layer_legacy.nodes.keys().map(|k| k.to_vec()).collect();
+        let direct_keys: BTreeSet<Vec<u8>> =
+            layer_direct.nodes.keys().map(|k| k.to_vec()).collect();
+        assert_eq!(direct_keys, legacy_keys);
+
+        for k in &legacy_keys {
+            assert_eq!(
+                cache_direct.get(child, k.as_slice()),
+                cache_legacy.get(child, k.as_slice())
+            );
+            let direct_raw = cache_direct.index.hasher.hash_one(k.as_slice());
+            let legacy_raw = cache_legacy.index.hasher.hash_one(k.as_slice());
+            assert_eq!(
+                layer_direct.nodes.get_with_hash(direct_raw, k.as_slice()),
+                layer_legacy.nodes.get_with_hash(legacy_raw, k.as_slice()),
+            );
+        }
+        assert_eq!(
+            cache_direct.get(child, make_key(10).as_ref()),
+            Some(vec![0xBB])
+        );
+        assert_eq!(
+            cache_direct.get(child, make_key(11).as_ref()),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            cache_direct.get(child, acct_override_key.as_ref()),
+            Some(vec![0x20])
+        );
+        assert_eq!(layer_direct.wiped_storages, layer_legacy.wiped_storages);
+
+        let direct_map: BTreeMap<Vec<u8>, Vec<u8>> =
+            layer_direct.nodes.clone().into_vec().into_iter().collect();
+        let legacy_map: BTreeMap<Vec<u8>, Vec<u8>> =
+            layer_legacy.nodes.clone().into_vec().into_iter().collect();
+        assert_eq!(direct_map, legacy_map);
+
+        // Verify empty-storage-slice no-op guard when parent == state_root and wipes is empty.
+        let mut cache_noop =
+            TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
+        cache_noop.put_trie_updates_with_wipes(
+            parent,
+            parent,
+            2,
+            H256::from_low_u64_be(4),
+            Vec::new(),
+            vec![(acct_empty, Vec::new())],
+            Vec::new(),
+        );
+        assert!(
+            !cache_noop.layers.contains_key(&parent),
+            "empty storage slices with parent == state_root must not insert an empty layer"
+        );
+    }
+
+    #[test]
+    fn arena_layer_nodes_torture_dedup_tombstones_and_chain_parity() {
+        let hasher = SeededState::default();
+        let make_nibbles = |bytes: &[u8]| Nibbles::from_raw(bytes, false);
+
+        // 1. Empty inputs produce an empty arena and empty hashes.
+        let (empty_nodes, empty_hashes) =
+            LayerNodes::from_trie_updates(Vec::new(), Vec::new(), &hasher);
+        assert!(empty_hashes.is_empty());
+        assert_eq!(empty_nodes.keys().count(), 0);
+        assert!(empty_nodes.into_vec().is_empty());
+
+        // 2. Duplicate storage keys, empty storage lists, tombstones (empty Vec<u8>),
+        //    overwrite tombstone -> value and value -> tombstone, and storage-then-account
+        //    last-write-wins deduplication verified against a reference BTreeMap.
+        let acct1 = H256::from_low_u64_be(0x1111);
+        let acct2 = H256::from_low_u64_be(0x2222);
+        let acct_empty = H256::from_low_u64_be(0x3333);
+
+        let storage_updates: StorageTrieUpdates = vec![
+            (acct_empty, Vec::new()),
+            (
+                acct1,
+                vec![
+                    (make_nibbles(&[1, 2]), vec![0xAA]),
+                    (make_nibbles(&[1, 2]), Vec::new()), // overwrite with tombstone
+                    (make_nibbles(&[3, 4]), Vec::new()), // tombstone first
+                    (make_nibbles(&[3, 4]), vec![0xBB, 0xCC]), // resurrect with value
+                    (make_nibbles(&[5]), vec![0x01]),
+                    (make_nibbles(&[5]), vec![0x02]),
+                ],
+            ),
+            (
+                acct2,
+                (0u8..32)
+                    .map(|i| {
+                        (
+                            make_nibbles(&[i & 0x0F, (i >> 4) & 0x0F]),
+                            vec![i, i ^ 0xFF],
+                        )
+                    })
+                    .collect(),
+            ),
+        ];
+
+        // Also craft an account key that collides verbatim with the already-nibble-encoded
+        // composite storage key `(account_leaf_key(acct1) || [17] || make_nibbles(&[5]))` to
+        // test strict storage-then-account precedence (`account_updates` wins over `storage_updates`).
+        let mut colliding_storage_key = Vec::with_capacity(68);
+        colliding_storage_key.extend_from_slice(&account_leaf_key(&acct1));
+        colliding_storage_key.push(17);
+        colliding_storage_key.extend_from_slice(make_nibbles(&[5]).as_ref());
+
+        let account_updates: TrieNodeUpdates = vec![
+            (make_nibbles(&[0x0A, 0x0B]), vec![0x10]),
+            (make_nibbles(&[0x0A, 0x0B]), vec![0x20, 0x21]),
+            (make_nibbles(&[0x0C]), vec![0x30]),
+            (make_nibbles(&[0x0C]), Vec::new()), // tombstone
+            (Nibbles::from_slice(&colliding_storage_key), vec![0x99]),
+        ];
+
+        // Build reference map with identical storage-then-account last-write-wins order.
+        let mut expected_map: std::collections::BTreeMap<Vec<u8>, Vec<u8>> =
+            std::collections::BTreeMap::new();
+        for (acct, nodes) in &storage_updates {
+            if nodes.is_empty() {
+                continue;
+            }
+            let head = account_leaf_key(acct);
+            for (path, val) in nodes {
+                let mut key = Vec::with_capacity(66 + path.len());
+                key.extend_from_slice(&head);
+                key.push(17);
+                key.extend_from_slice(path.as_ref());
+                expected_map.insert(key, val.clone());
+            }
+        }
+        assert_eq!(
+            expected_map.get(&colliding_storage_key),
+            Some(&vec![0x02]),
+            "fixture must actually collide with the storage composite key"
+        );
+        for (path, val) in &account_updates {
+            expected_map.insert(path.as_ref().to_vec(), val.clone());
+        }
+
+        let (arena_nodes, hashes) =
+            LayerNodes::from_trie_updates(account_updates, storage_updates, &hasher);
+        assert_eq!(hashes.len(), expected_map.len());
+        assert_eq!(arena_nodes.keys().count(), expected_map.len());
+        assert_eq!(
+            arena_nodes.get_with_hash(
+                hasher.hash_one(colliding_storage_key.as_slice()),
+                &colliding_storage_key,
+            ),
+            Some(&vec![0x99]),
+            "account_updates must override colliding storage_updates"
+        );
+        for (key, &raw_hash) in arena_nodes.keys().zip(&hashes) {
+            assert_eq!(raw_hash, hasher.hash_one(key));
+        }
+
+        for (k, expected_val) in &expected_map {
+            let h = hasher.hash_one(k.as_slice());
+            assert_eq!(
+                arena_nodes.get_with_hash(h, k.as_slice()),
+                Some(expected_val)
+            );
+        }
+        // Missing key probe must return None.
+        let missing = vec![0x0F, 0x0E, 0x0D, 0x0C, 0x0B];
+        assert_eq!(
+            arena_nodes.get_with_hash(hasher.hash_one(missing.as_slice()), &missing),
+            None
+        );
+
+        let materialized: std::collections::BTreeMap<Vec<u8>, Vec<u8>> =
+            arena_nodes.clone().into_vec().into_iter().collect();
+        assert_eq!(materialized, expected_map);
+
+        // 3. `ResolvedChain::prepend` must match `ResolvedChain::new` across monotonic,
+        //    wiped-storage, and non-monotonic layer chains.
+        let make_layer = |id: usize, parent: H256, wiped: Vec<H256>| -> Arc<TrieLayer> {
+            Arc::new(TrieLayer {
+                nodes: arena_nodes.clone(),
+                parent,
+                id,
+                block_number: id as u64,
+                block_hash: H256::from_low_u64_be(id as u64),
+                wiped_storages: wiped,
+            })
+        };
+        let l1 = make_layer(1, H256::zero(), Vec::new());
+        let l2 = make_layer(2, H256::from_low_u64_be(1), vec![acct1]);
+        let l3 = make_layer(5, H256::from_low_u64_be(2), vec![acct2]);
+        let l4_non_mono = make_layer(3, H256::from_low_u64_be(5), Vec::new());
+
+        let c1 = ResolvedChain::new(vec![Arc::clone(&l1)], false);
+        let c2_prep = ResolvedChain::prepend(Arc::clone(&l2), &c1);
+        let c2_new = ResolvedChain::new(vec![Arc::clone(&l2), Arc::clone(&l1)], false);
+        assert_eq!(c2_prep.monotonic, c2_new.monotonic);
+        assert_eq!(c2_prep.min_id, c2_new.min_id);
+        assert_eq!(c2_prep.positions, c2_new.positions);
+        assert_eq!(c2_prep.wiped_accounts, c2_new.wiped_accounts);
+
+        let c3_prep = ResolvedChain::prepend(Arc::clone(&l3), &c2_prep);
+        let c3_new = ResolvedChain::new(
+            vec![Arc::clone(&l3), Arc::clone(&l2), Arc::clone(&l1)],
+            false,
+        );
+        assert_eq!(c3_prep.monotonic, c3_new.monotonic);
+        assert_eq!(c3_prep.min_id, c3_new.min_id);
+        assert_eq!(c3_prep.positions, c3_new.positions);
+        assert_eq!(c3_prep.wiped_accounts, c3_new.wiped_accounts);
+
+        let c4_prep = ResolvedChain::prepend(Arc::clone(&l4_non_mono), &c3_prep);
+        let c4_new = ResolvedChain::new(
+            vec![
+                Arc::clone(&l4_non_mono),
+                Arc::clone(&l3),
+                Arc::clone(&l2),
+                Arc::clone(&l1),
+            ],
+            false,
+        );
+        assert!(!c4_prep.monotonic);
+        assert_eq!(c4_prep.monotonic, c4_new.monotonic);
+        assert_eq!(c4_prep.min_id, c4_new.min_id);
+        assert_eq!(c4_prep.positions, c4_new.positions);
+        assert_eq!(c4_prep.wiped_accounts, c4_new.wiped_accounts);
     }
 }

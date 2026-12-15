@@ -52,6 +52,30 @@ impl From<EvmError> for ChainError {
     }
 }
 
+impl ChainError {
+    /// Whether the error proves the block invalid, as opposed to a failure of this node
+    /// (its database, an internal invariant, missing data) that says nothing about the
+    /// block. Only an error for which this holds may get a block recorded as bad, its
+    /// descendants marked as having an invalid ancestor, or answered as `INVALID`.
+    ///
+    /// The match is exhaustive on purpose: a new variant has to be classified here
+    /// before it compiles.
+    pub fn is_invalid_block(&self) -> bool {
+        match self {
+            ChainError::InvalidBlock(_) | ChainError::InvalidTransaction(_) => true,
+            ChainError::EvmError(error) => !error.is_local_failure(),
+            ChainError::ParentNotFound
+            | ChainError::ParentStateNotFound
+            | ChainError::StoreError(_)
+            | ChainError::TrieError(_)
+            | ChainError::RLPDecodeError(_)
+            | ChainError::WitnessGeneration(_)
+            | ChainError::Custom(_)
+            | ChainError::UnknownPayload => false,
+        }
+    }
+}
+
 #[cfg(feature = "metrics")]
 impl ChainError {
     pub fn to_metric(&self) -> &str {
@@ -230,4 +254,46 @@ pub enum InvalidForkChoice {
     // TODO(#5564): handle arbitrary reorgs
     #[error("State root of the new head is not reachable from the database")]
     StateNotReachable,
+    /// The bodies of these side-chain blocks, whose headers are stored, are needed to
+    /// replay the branch and are missing: data to fetch, not a reason to reject it.
+    #[error("Bodies of {} side-chain blocks to replay are missing", ._0.len())]
+    MissingBodies(Vec<H256>),
+    /// A deep reorg was put off for a moment (an execution-witness request was still
+    /// executing a block) and nothing was changed: retry, no data is missing.
+    #[error("The deep reorg was deferred; retry the update")]
+    ReorgDeferred,
+    /// The head is stored, its link to the canonical chain has reachable state, but this
+    /// node has no record of executing the head and could not execute it now. Main took
+    /// the reachable root as proof enough and answered VALID. Answered SYNCING without
+    /// starting a sync, which main would not have started either.
+    #[error("The head was not executed here and cannot be executed now")]
+    UnexecutedHead,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_protocol_violations_prove_a_block_invalid() {
+        let local = [
+            ChainError::from(EvmError::DB("read failed".to_string())),
+            ChainError::from(EvmError::Internal("lock poisoned".to_string())),
+            ChainError::StoreError(StoreError::Custom("read failed".to_string())),
+            ChainError::ParentStateNotFound,
+            ChainError::Custom("execution thread panicked".to_string()),
+        ];
+        for error in local {
+            assert!(!error.is_invalid_block(), "{error:?}");
+        }
+        let invalid = [
+            ChainError::from(EvmError::Transaction("nonce too low".to_string())),
+            ChainError::from(EvmError::Custom("BAL validation failed".to_string())),
+            ChainError::from(EvmError::SystemContractCallFailed(String::new())),
+            ChainError::InvalidBlock(InvalidBlockError::StateRootMismatch),
+        ];
+        for error in invalid {
+            assert!(error.is_invalid_block(), "{error:?}");
+        }
+    }
 }

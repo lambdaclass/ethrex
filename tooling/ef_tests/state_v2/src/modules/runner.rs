@@ -19,7 +19,7 @@ use crate::modules::{
     error::RunnerError,
     report::{add_test_to_report, ensure_reports_dir},
     result_check::{PostCheckResult, check_test_case_results},
-    types::{Env, Test, TestCase, TransactionExpectedException},
+    types::{Env, Test, TestCase, TransactionExpectedException, get_chain_config_from_fork},
     utils::{effective_gas_price, load_initial_state},
 };
 
@@ -80,7 +80,10 @@ pub async fn run_test(
             .expected_exceptions
             .clone()
             .unwrap_or_default();
-        let needs_txbytes_validation = test_case.secret_key.is_none()
+        // A fixture with neither `secretKey` nor `txbytes` names only its `sender`: it runs
+        // unsigned from that sender below, as in `get_tx_from_test_case` and geth.
+        let needs_txbytes_validation = (test_case.secret_key.is_none()
+            && !test_case.tx_bytes.is_empty())
             || expected.iter().any(|e| {
                 matches!(
                     e,
@@ -185,7 +188,12 @@ pub fn get_vm_env_for_test(
     test_env: Env,
     test_case: &TestCase,
 ) -> Result<Environment, RunnerError> {
-    let blob_schedule = EVMConfig::canonical_values(test_case.fork);
+    // The blob schedule comes from the fork's chain config, as block execution
+    // derives it (`EVMConfig::new_from_chain_config`), so forks that inherit a
+    // BPO schedule (Amsterdam inherits BPO2's) get it.
+    let blob_schedule = get_chain_config_from_fork(&test_case.fork)
+        .get_fork_blob_schedule(test_env.current_timestamp.try_into().unwrap_or(u64::MAX))
+        .unwrap_or_else(|| EVMConfig::canonical_values(test_case.fork));
     let config = EVMConfig::new(test_case.fork, blob_schedule);
     let gas_price = effective_gas_price(&test_env, test_case)?;
     let base_blob_fee_per_gas = get_base_fee_per_blob_gas(
@@ -235,12 +243,33 @@ pub fn get_vm_env_for_test(
 pub async fn get_tx_from_test_case(test_case: &TestCase) -> Result<Transaction, RunnerError> {
     // Transaction-validation tests (no `secretKey`) carry the already-signed transaction —
     // including its deliberately invalid signature — only in `tx_bytes`. Decode it directly
-    // instead of rebuilding and re-signing from the `transaction` fields.
-    if test_case.secret_key.is_none() {
+    // instead of rebuilding and re-signing from the `transaction` fields. A fixture with
+    // neither names only its `sender`; like geth, run it unsigned from that sender (the VM
+    // takes the sender from the environment, not from the signature).
+    if test_case.secret_key.is_none() && !test_case.tx_bytes.is_empty() {
         return Transaction::decode_canonical(&test_case.tx_bytes)
             .map_err(|e| RunnerError::Custom(format!("failed to decode txbytes: {e:?}")));
     }
 
+    let mut tx = tx_from_fields(test_case)?;
+    // Sign transaction using sender's private key; signature-validation tests are handled
+    // by `check_signature_only`.
+    let Some(secret_key) = test_case.secret_key else {
+        return Ok(tx);
+    };
+    let sk = SecretKey::from_slice(secret_key.as_bytes())
+        .map_err(|e| RunnerError::Custom(format!("invalid secretKey: {e}")))?;
+    let signer = Signer::Local(LocalSigner::new(sk));
+    tx.sign_inplace(&signer)
+        .await
+        .expect("Signing shouldn't fail");
+    Ok(tx)
+}
+
+/// The unsigned transaction the fixture's `transaction` fields describe, as geth's state-test
+/// runner builds its message from them (it uses `txbytes` only to recover and check the sender).
+/// The VM takes the sender from the environment, so the signature does not affect execution.
+pub fn tx_from_fields(test_case: &TestCase) -> Result<Transaction, RunnerError> {
     let value = test_case.value;
     let data = test_case.data.clone();
     let nonce = test_case.nonce;
@@ -252,7 +281,7 @@ pub async fn get_tx_from_test_case(test_case: &TestCase) -> Result<Transaction, 
         .map(|list_item| (list_item.address, list_item.storage_keys.clone()))
         .collect();
 
-    let mut tx = if let Some(list) = &test_case.authorization_list {
+    let tx = if let Some(list) = &test_case.authorization_list {
         Transaction::EIP7702Transaction(EIP7702Transaction {
             to: match to {
                 TxKind::Call(to) => to,
@@ -338,16 +367,5 @@ pub async fn get_tx_from_test_case(test_case: &TestCase) -> Result<Transaction, 
             ..Default::default()
         })
     };
-
-    // Sign transaction using sender's private key. Callers only reach this for tests that
-    // provide a `secretKey`; signature-validation tests are handled by `check_signature_only`.
-    let secret_key = test_case
-        .secret_key
-        .expect("get_tx_from_test_case requires a secretKey");
-    let sk = SecretKey::from_slice(secret_key.as_bytes()).unwrap();
-    let signer = Signer::Local(LocalSigner::new(sk));
-    tx.sign_inplace(&signer)
-        .await
-        .expect("Signing shouldn't fail");
     Ok(tx)
 }

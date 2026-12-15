@@ -5,7 +5,14 @@ name: Daily differential fuzz of LEVM
 # - `planted` applies each planted-bug patch and requires the quick run, the one the PR checks
 #   run, to fail on it for the reason the patch's `Expect:` line names
 #   (fuzz-diff/planted/check.sh), so the harness is shown to still catch what it is meant to.
+# pr-soundness-sync.yaml also calls `planted` weekly through workflow_call (`planted_only`).
 on:
+  workflow_call:
+    inputs:
+      planted_only:
+        description: "Run only the planted-bug check"
+        type: boolean
+        default: false
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
@@ -29,6 +36,7 @@ env:
 jobs:
   campaign:
     name: Long campaign
+    if: ${{ !inputs.planted_only }}
     runs-on: ubuntu-22.04
     # The run stops starting cases at DIFFFUZZ_SECS, and each case is bounded (PER_CASE in
     # tests/difffuzz_levm.rs), so this is a backstop.

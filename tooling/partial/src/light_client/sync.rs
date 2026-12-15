@@ -852,13 +852,13 @@ pub(crate) mod tests {
         assert!(!progress.optimistic);
         assert_eq!(
             store.optimistic_header.execution_block_hash(),
-            Some(
-                "0x8224f758ac66ea403adaefd8a7aa2dc22a3a4b60dd7abf1ba06c702b935ba33e"
-                    .parse::<H256>()
-                    .unwrap()
-            )
-            .filter(|_| store.optimistic_header.beacon.slot == 11393546)
-            .or(store.optimistic_header.execution_block_hash())
+            (store.optimistic_header.beacon.slot == 11393546)
+                .then_some(
+                    "0x8224f758ac66ea403adaefd8a7aa2dc22a3a4b60dd7abf1ba06c702b935ba33e"
+                        .parse::<H256>()
+                        .unwrap()
+                )
+                .or(store.optimistic_header.execution_block_hash())
         );
         let mut forged = finality.data.clone();
         forged.finality_branch[3][0] ^= 1;

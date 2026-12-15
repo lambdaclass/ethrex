@@ -740,12 +740,61 @@ pub struct PayloadBuildContext {
     pub vm: Evm,
     pub account_updates: Vec<AccountUpdate>,
     pub payload_size: u64,
+    /// Sum of block-encoded RLP lengths (`Transaction::length()`) of all committed
+    /// transactions in `payload.body.transactions`. Updated ONLY after a transaction
+    /// is accepted into the block so rejected transactions never leak into sizing.
+    txs_rlp_payload_len: usize,
+    /// Conservative upper bound on `payload.header.length()` after `finalize_payload`
+    /// populates `gas_used`, `blob_gas_used`, `requests_hash`, `block_access_list_hash`,
+    /// and `burned_fees`.
+    max_finalized_header_len: usize,
+    /// Constant RLP byte length of the fixed body fields (`ommers` + optional `withdrawals`).
+    body_fixed_rlp_len: usize,
+    /// Set if a post-execution VM rollback (`undo_last_tx`) fails, leaving uncommitted
+    /// state mutations in `vm`. Any poisoned context MUST abort immediately and never
+    /// select further transactions or finalize a block.
+    vm_poisoned: bool,
     /// Block Access List for EIP-7928
     pub block_access_list: Option<BlockAccessList>,
     /// Set when building from an explicit transaction list (`testing_buildBlockV1`),
     /// which carries no blob sidecars. Lets the blob path derive blob gas from the
     /// tx's versioned hashes instead of a mempool bundle.
     pub explicit_build: bool,
+}
+
+/// Computes an exact upper bound on `header.length()` after `finalize_payload`
+/// populates all finalized header fields (`gas_used`, `blob_gas_used`, `requests_hash`,
+/// `block_access_list_hash`, `burned_fees`).
+fn max_finalized_header_len(header: &BlockHeader, config: &ChainConfig) -> usize {
+    let mut worst = header.clone();
+    let fork = config.fork(worst.timestamp);
+    // `gas_used` starts at 0 and can grow up to `gas_limit` (RLP u64 length is monotone).
+    worst.gas_used = worst.gas_used.max(worst.gas_limit);
+    // `blob_gas_used` starts at 0 for Cancun+ and can grow up to the fork's max blobs.
+    if fork >= Fork::Cancun || worst.blob_gas_used.is_some() {
+        let max_blob_gas = config
+            .get_fork_blob_schedule(worst.timestamp)
+            .map_or(0, |schedule| {
+                u64::from(schedule.max).saturating_mul(u64::from(GAS_PER_BLOB))
+            });
+        worst.blob_gas_used = Some(worst.blob_gas_used.unwrap_or(0).max(max_blob_gas));
+    }
+    // `requests_hash` is populated in `finalize_payload` for Prague+ (fixed 33 RLP bytes).
+    if fork >= Fork::Prague {
+        worst.requests_hash = Some(H256::zero());
+    }
+    // `block_access_list_hash` is populated in `finalize_payload` for Amsterdam+ (fixed 33 RLP bytes).
+    if fork >= Fork::Amsterdam {
+        worst.block_access_list_hash = Some(H256::zero());
+    }
+    // `burned_fees` is populated in `finalize_payload` for LStar+ (up to 9 RLP bytes).
+    if fork >= Fork::LStar {
+        worst.burned_fees = Some(u64::MAX);
+    }
+    // Note: `state_root`, `transactions_root`, `receipts_root` are fixed-width H256 (33 RLP bytes),
+    // and `logs_bloom` is fixed-width Bloom ([u8; 256], 259 RLP bytes), so their values cannot
+    // change the encoded header length.
+    worst.length()
 }
 
 impl PayloadBuildContext {
@@ -794,12 +843,31 @@ impl PayloadBuildContext {
         }
 
         let is_amsterdam = config.is_amsterdam_activated(payload.header.timestamp);
-        let blobs_bundle_version = if config.is_osaka_activated(payload.header.timestamp) {
+        let blobs_bundle_version = if config.fork(payload.header.timestamp) >= Fork::Osaka {
             1
         } else {
             0
         };
-        let payload_size = payload.length() as u64;
+        let txs_rlp_payload_len: usize = payload
+            .body
+            .transactions
+            .iter()
+            .map(RLPEncode::length)
+            .sum();
+        let max_finalized_header_len = max_finalized_header_len(&payload.header, &config);
+        let body_fixed_rlp_len = payload.body.ommers.length()
+            + payload
+                .body
+                .withdrawals
+                .as_ref()
+                .map_or(0, RLPEncode::length);
+        let payload_size = {
+            let txs_list_len = ethrex_rlp::encode::list_length(txs_rlp_payload_len);
+            let block_payload_len = max_finalized_header_len
+                .saturating_add(txs_list_len)
+                .saturating_add(body_fixed_rlp_len);
+            ethrex_rlp::encode::list_length(block_payload_len) as u64
+        };
         Ok(PayloadBuildContext {
             remaining_gas: payload.header.gas_limit,
             cumulative_gas_spent: 0,
@@ -821,9 +889,33 @@ impl PayloadBuildContext {
             vm,
             account_updates: Vec::new(),
             payload_size,
+            txs_rlp_payload_len,
+            max_finalized_header_len,
+            body_fixed_rlp_len,
+            vm_poisoned: false,
             block_access_list: None,
             explicit_build: false,
         })
+    }
+
+    /// Conservative upper bound on the finalized RLP-encoded block length if a transaction
+    /// with block-encoded RLP length `additional_tx_rlp_len` (`tx.length()`) is appended
+    /// to `payload.body.transactions`.
+    pub fn projected_rlp_block_size(&self, additional_tx_rlp_len: usize) -> u64 {
+        let txs_payload_len = self
+            .txs_rlp_payload_len
+            .saturating_add(additional_tx_rlp_len);
+        let txs_list_len = ethrex_rlp::encode::list_length(txs_payload_len);
+        let block_payload_len = self
+            .max_finalized_header_len
+            .saturating_add(txs_list_len)
+            .saturating_add(self.body_fixed_rlp_len);
+        ethrex_rlp::encode::list_length(block_payload_len) as u64
+    }
+
+    /// Returns `true` if a post-execution VM rollback failed on this context.
+    pub fn is_vm_poisoned(&self) -> bool {
+        self.vm_poisoned
     }
 
     pub fn gas_used(&self) -> u64 {
@@ -2113,8 +2205,13 @@ impl Blockchain {
                     let built_arc = Arc::new(*built);
                     // Pure O(1) candidate swap under the `payloads` registry lock (no mempool
                     // locks or I/O under the mutex so `get_payload` never stalls behind mempool
-                    // contention). Replaced candidate is dropped outside the mutex.
-                    let (published, replaced) = {
+                    // contention). Discarded candidate is dropped outside the mutex.
+                    //
+                    // Monotone `blockValue`: once an entry holds a populated payload, only
+                    // replace it when the new candidate achieves `block_value >= existing`.
+                    // Keep the rebuild loop running when a lower-value candidate is skipped so
+                    // a later, higher-value rebuild can still upgrade the payload.
+                    let (keep_running, discarded) = {
                         let mut guard = self.payloads.lock().await;
                         if let Some((_, PayloadOrTask::Task(task))) =
                             guard.iter_mut().find(|(id, entry)| {
@@ -2127,17 +2224,27 @@ impl Blockchain {
                                 && runtime.clock.now_monotonic() < slot_deadline
                                 && !is_parent_superseded(&self.storage, task.parent_hash)
                             {
-                                let prev = std::mem::replace(&mut task.latest, built_arc);
-                                (true, Some(prev))
+                                if should_replace_candidate(&task.latest, &built_arc) {
+                                    let prev = std::mem::replace(&mut task.latest, built_arc);
+                                    (true, Some(prev))
+                                } else {
+                                    debug!(
+                                        payload_id,
+                                        existing_value = %task.latest.block_value,
+                                        candidate_value = %built_arc.block_value,
+                                        "Keeping higher-value payload candidate over speculative rebuild"
+                                    );
+                                    (true, Some(built_arc))
+                                }
                             } else {
-                                (false, None)
+                                (false, Some(built_arc))
                             }
                         } else {
-                            (false, None)
+                            (false, Some(built_arc))
                         }
                     };
-                    drop(replaced);
-                    if !published {
+                    drop(discarded);
+                    if !keep_running {
                         break;
                     }
                 }
@@ -2268,8 +2375,10 @@ impl Blockchain {
                         self.log_glamsterdam_banner_if_first_amsterdam_block(
                             &current_res.payload.header,
                         );
-                        res = *current_res;
-                        held_result_seq = seq_before;
+                        if should_replace_candidate(&res, &current_res) {
+                            res = *current_res;
+                            held_result_seq = seq_before;
+                        }
                     } else {
                         break;
                     }
@@ -2624,6 +2733,9 @@ impl Blockchain {
             };
             let hash = head.tx.hash(&NativeCrypto);
             if let Err(error) = self.apply_tx_to_payload(head, &mut context) {
+                if context.vm_poisoned {
+                    return Err(error);
+                }
                 rejected.push(T8nRejectedTransaction {
                     index,
                     hash,
@@ -2884,6 +2996,13 @@ impl Blockchain {
         soft_fill_deadline: Option<(&dyn PayloadClock, tokio::time::Instant)>,
         evict_from_mempool: bool,
     ) -> Result<FillTransactionsOutcome, ChainError> {
+        if context.vm_poisoned {
+            return Err(EvmError::Custom(
+                "cannot fill transactions: payload VM state is poisoned after failed rollback"
+                    .to_string(),
+            )
+            .into());
+        }
         let should_stop = || {
             cancel.is_some_and(CancellationToken::is_cancelled)
                 || deadline.is_some_and(|(clock, limit)| clock.now_monotonic() >= limit)
@@ -2967,19 +3086,23 @@ impl Blockchain {
                 continue;
             }
 
-            // Check adding a transaction wouldn't exceed the Osaka block size limit of 10 MiB
-            // if inclusion of the transaction puts the block size over the size limit
-            // we don't add any more txs to the payload.
-            let potential_rlp_block_size =
-                context.payload_size + head_tx.encode_canonical_len() as u64;
-            if context
-                .chain_config()
-                .is_osaka_activated(context.payload.header.timestamp)
-                && potential_rlp_block_size > MAX_RLP_BLOCK_SIZE
+            // EIP-7934: Check that adding this transaction will not exceed the Osaka RLP
+            // block size limit once finalized (accounting for typed-tx RLP wrapping via
+            // `Transaction::length()`, tx-list & outer block RLP length prefixes, and
+            // finalized header fields). Do NOT commit the size until the tx is actually
+            // accepted into `context.payload.body.transactions`, so rejected txs never
+            // leak into `context.payload_size`.
+            if chain_config.fork(context.payload.header.timestamp) >= Fork::Osaka
+                && context.projected_rlp_block_size(head_tx.tx.transaction().length())
+                    > MAX_RLP_BLOCK_SIZE
             {
-                break;
+                debug!(
+                    "Skipping transaction: {}, exceeds max Osaka RLP block size",
+                    head_tx.tx.hash(&NativeCrypto)
+                );
+                txs.pop();
+                continue;
             }
-            context.payload_size = potential_rlp_block_size;
 
             // TODO: maybe fetch hash too when filtering mempool so we don't have to compute it here (we can do this in the same refactor as adding timestamp)
             let tx_hash = head_tx.tx.hash(&NativeCrypto);
@@ -3039,7 +3162,22 @@ impl Blockchain {
 
             match self.apply_tx_to_payload_inner(head_tx, context, evict_from_mempool) {
                 Ok(()) => txs.shift()?,
+                // A failure of this node (a database read) says nothing about the tx, and
+                // it can leave the shared state half applied: a regular tx's sender debit
+                // and nonce increment are not rolled back when execution fails after
+                // preparation. The payload cannot be trusted, so the build stops; the tx
+                // stays pooled.
+                Err(e) if is_local_failure(&e) => {
+                    warn!("Aborting the payload build on a local failure: {e}");
+                    return Err(e);
+                }
                 Err(e) => {
+                    // If a post-execution rollback failed, the VM state has uncommitted
+                    // mutations from an unincluded transaction. Abort the candidate build
+                    // immediately rather than continuing selection on a corrupted VM.
+                    if context.vm_poisoned {
+                        return Err(e);
+                    }
                     // Route cooperative cancellation / deadline expiry around the
                     // transaction-invalid/eviction path.
                     if should_stop() {
@@ -3073,6 +3211,13 @@ impl Blockchain {
         context: &mut PayloadBuildContext,
         transactions: Vec<Transaction>,
     ) -> Result<(), ChainError> {
+        if context.vm_poisoned {
+            return Err(EvmError::Custom(
+                "cannot fill explicit transactions: payload VM state is poisoned after failed rollback"
+                    .to_string(),
+            )
+            .into());
+        }
         let base_fee = context.base_fee_per_gas();
         for tx in transactions {
             // L1 blocks must not contain L2-only transaction types (`FeeToken`
@@ -3124,6 +3269,13 @@ impl Blockchain {
         context: &mut PayloadBuildContext,
         evict_from_mempool: bool,
     ) -> Result<(), ChainError> {
+        if context.vm_poisoned {
+            return Err(EvmError::Custom(
+                "cannot apply transaction: payload VM state is poisoned after failed rollback"
+                    .to_string(),
+            )
+            .into());
+        }
         let tx_hash = head.tx.hash(&NativeCrypto);
 
         // EIP-8037 (Amsterdam+, PR #2703): per-tx 2D inclusion check against
@@ -3184,8 +3336,11 @@ impl Blockchain {
             }
         };
 
+        let tx_rlp_len = head.tx.transaction().length();
         debug!("Adding transaction: {} to payload", tx_hash);
         context.payload.body.transactions.push(head.into());
+        context.txs_rlp_payload_len = context.txs_rlp_payload_len.saturating_add(tx_rlp_len);
+        context.payload_size = context.projected_rlp_block_size(0);
         context.receipts.push(receipt);
         Ok(())
     }
@@ -3216,85 +3371,140 @@ impl Blockchain {
         // Fetch blobs bundle
         let tx_hash = head.tx.hash(&NativeCrypto);
         let max_blob_number_per_block = self.effective_max_blobs(context);
-        // The blob count drives blob-gas accounting. Normally it comes from the
-        // mempool sidecar; for an explicit build (`testing_buildBlockV1`) there is
-        // no sidecar, so derive it from the tx's versioned hashes and leave the
-        // blobs bundle empty (the EVM only needs the hashes, which are in the tx).
-        let (blob_count, bundle) = match self.mempool.get_blobs_bundle(tx_hash)? {
-            Some(stored_bundle) => {
-                // Resolve the bundle: if blobs are elided (eth/72 path), reconstruct
-                // them from the held cells. If reconstruction is impossible (< 64
-                // columns held), drop the tx non-fatally so the builder continues
-                // with other transactions.
-                let blobs_bundle = if stored_bundle.blobs.is_empty() {
-                    match self.mempool.reconstruct_blobs_bundle(tx_hash)? {
-                        Some(full) => {
-                            // Only cache reconstructed bundles back into the shared mempool on
-                            // non-speculative builds; speculative/cancellable builds must not
-                            // mutate or repopulate an evicted blob sidecar in the shared pool.
-                            if evict_from_mempool {
-                                self.mempool.add_blobs_bundle(tx_hash, full.clone())?;
-                            }
-                            full
-                        }
-                        None => {
-                            // Not enough cells to reconstruct; skip this tx non-fatally.
-                            return Err(EvmError::Custom(format!(
-                                "insufficient cells to reconstruct blobs for tx {tx_hash}"
-                            ))
-                            .into());
-                        }
-                    }
-                } else {
-                    stored_bundle
-                };
-                (blobs_bundle.blobs.len(), Some(blobs_bundle))
-            }
-            None if context.explicit_build => ((**head).blob_versioned_hashes().len(), None),
-            None => {
-                // No blob tx should enter the mempool without its blobs bundle so this is an internal error
-                return Err(StoreError::Custom(format!(
-                    "No blobs bundle found for blob tx {tx_hash}"
-                ))
-                .into());
-            }
-        };
-        // A blob sidecar is validated against the fork only at mempool insertion; the fork being
-        // built can differ (e.g. Osaka activated since). A pre-Osaka v0 sidecar (EIP-4844, one
-        // proof per blob) is invalid at Osaka — EIP-7594 requires cell proofs (v1) and there is no
-        // upgrade path — so including it would make getPayloadV5 emit a wrong-format
-        // BlobsBundleV2. That mismatch is deterministic and permanent, so drop the tx from the
-        // pool (like the frame-tx fork gates in `fill_transactions`) rather than skip-and-retry it
-        // every block, where it would also block later nonces from the same sender. Dropping it
-        // also stops other blob reads (P2P pooled-tx serving) from returning the stale sidecar;
-        // the `engine_getBlobsV2/V3` read path is tracked separately (`ethrex-getblobs-v2-legacy-proof`).
-        // The version/Osaka checks are structural (no KZG), so this needs no `c-kzg` feature.
-        // (Explicit builds carry no sidecar, so `bundle` is `None` and this is a no-op.)
-        if let Some(bundle) = &bundle
-            && bundle.version == 0
-            && context
-                .chain_config()
-                .is_osaka_activated(context.payload.header.timestamp)
-        {
-            if evict_from_mempool {
-                self.remove_transaction_from_pool(&tx_hash)?;
-            }
-            return Err(EvmError::Custom(format!(
-                "dropping blob tx {tx_hash}: pre-Osaka (v0) blob sidecar is invalid post-Osaka"
-            ))
-            .into());
-        }
+        let is_osaka = context
+            .chain_config()
+            .fork(context.payload.header.timestamp)
+            >= Fork::Osaka;
         // Count already-included blobs via the accumulated header blob gas:
         // in mempool builds this equals the blobs-bundle length, but explicit
         // builds (`testing_buildBlockV1`, t8n) carry no sidecars, where the
         // bundle length would stay zero and never enforce the block cap.
+        // Check the cheap block blob-count cap BEFORE running expensive KZG
+        // cell recovery, verification, or v1->v0 proof conversion.
         let included_blobs =
             context.payload.header.blob_gas_used.unwrap_or_default() / u64::from(GAS_PER_BLOB);
-        if included_blobs as usize + blob_count > max_blob_number_per_block {
+        let tx_blob_count = (**head).blob_versioned_hashes().len();
+        if included_blobs as usize + tx_blob_count > max_blob_number_per_block {
             return Err(ChainError::InvalidBlock(
                 InvalidBlockError::ExceededMaxBlobGasPerBlock,
             ));
+        }
+
+        // The blob count drives blob-gas accounting. For explicit builds
+        // (`testing_buildBlockV1`, t8n), bypass the mempool completely so local
+        // mempool contents (full, elided, or incompatible sidecars) can never affect
+        // deterministic explicit execution; derive blob gas solely from the tx's
+        // versioned hashes and leave the blobs bundle empty.
+        let (blob_count, bundle) = if context.explicit_build {
+            (tx_blob_count, None)
+        } else {
+            match self.mempool.get_blobs_bundle(tx_hash)? {
+                Some(stored_bundle) => {
+                    // Reject pre-Osaka v0 sidecars post-Osaka structurally before any
+                    // expensive KZG work.
+                    if is_osaka && stored_bundle.version == 0 {
+                        if evict_from_mempool {
+                            self.remove_transaction_from_pool(&tx_hash)?;
+                        }
+                        return Err(EvmError::Custom(format!(
+                            "dropping blob tx {tx_hash}: pre-Osaka (v0) blob sidecar is invalid post-Osaka"
+                        ))
+                        .into());
+                    }
+                    let sidecar_blob_count = if stored_bundle.blobs.is_empty() {
+                        stored_bundle.commitments.len()
+                    } else {
+                        stored_bundle.blobs.len()
+                    };
+                    if sidecar_blob_count != tx_blob_count {
+                        return Err(EvmError::Custom(format!(
+                            "skipping blob tx {tx_hash}: sidecar blob count {sidecar_blob_count} != tx versioned hash count {tx_blob_count}"
+                        ))
+                        .into());
+                    }
+                    // Resolve the bundle: if blobs are elided (eth/72 path), reconstruct
+                    // them from the held cells. If reconstruction is impossible (< 64
+                    // columns held), drop the tx non-fatally so the builder continues
+                    // with other transactions.
+                    let blobs_bundle = if stored_bundle.blobs.is_empty() {
+                        match self.mempool.reconstruct_blobs_bundle(tx_hash)? {
+                            Some(full) => {
+                                // Only cache reconstructed bundles back into the shared mempool on
+                                // non-speculative builds, and only if the tx and matching elided
+                                // sidecar are still present (never resurrecting an evicted entry).
+                                if evict_from_mempool {
+                                    let _ = self.mempool.cache_reconstructed_bundle_if_present(
+                                        tx_hash,
+                                        full.clone(),
+                                    )?;
+                                }
+                                full
+                            }
+                            None => {
+                                // Not enough cells to reconstruct; skip this tx non-fatally.
+                                return Err(EvmError::Custom(format!(
+                                    "insufficient cells to reconstruct blobs for tx {tx_hash}"
+                                ))
+                                .into());
+                            }
+                        }
+                    } else {
+                        stored_bundle
+                    };
+                    (blobs_bundle.blobs.len(), Some(blobs_bundle))
+                }
+                None => {
+                    // No blob tx should enter the mempool without its blobs bundle so this is an internal error
+                    return Err(StoreError::Custom(format!(
+                        "No blobs bundle found for blob tx {tx_hash}"
+                    ))
+                    .into());
+                }
+            }
         };
+        if blob_count != tx_blob_count
+            || included_blobs as usize + blob_count > max_blob_number_per_block
+        {
+            return Err(ChainError::InvalidBlock(
+                InvalidBlockError::ExceededMaxBlobGasPerBlock,
+            ));
+        }
+        // A blob sidecar is validated against the fork only at mempool insertion; the fork being
+        // built can differ (e.g. Osaka activated since). Post-Osaka v0 sidecars were already
+        // dropped above; pre-Osaka (Cancun/Prague) v1 sidecars must be converted to v0 blob proofs.
+        let bundle = match bundle {
+            Some(blobs_bundle) if is_osaka => Some(blobs_bundle),
+            Some(blobs_bundle) => {
+                // Pre-Osaka (Cancun/Prague): `getPayloadV3/V4` must emit `BlobsBundleV1`
+                // (version 0: 1 KZG blob proof per commitment), never EIP-7594 cell proofs.
+                // Mempool admission accepts v1 sidecars pre-Osaka for peer compatibility,
+                // so convert v1 → v0 via KZG here (or fail closed if conversion is unavailable
+                // or fails — without evicting from the mempool, since v1 sidecars are valid
+                // for P2P and post-Osaka).
+                let v0_bundle = if blobs_bundle.version != 0 {
+                    blobs_bundle.to_v0().map_err(|e| {
+                        EvmError::Custom(format!(
+                            "skipping blob tx {tx_hash}: cannot convert v{} sidecar to v0 pre-Osaka: {e}",
+                            blobs_bundle.version
+                        ))
+                    })?
+                } else {
+                    blobs_bundle
+                };
+                Some(v0_bundle)
+            }
+            None => None,
+        };
+        if let Some(blobs_bundle) = &bundle {
+            context
+                .blobs_bundle
+                .validate_append(blobs_bundle)
+                .map_err(|e| {
+                    EvmError::Custom(format!(
+                        "skipping blob tx {tx_hash}: incompatible blobs bundle: {e}"
+                    ))
+                })?;
+        }
         // Apply transaction
         let receipt = apply_plain_transaction(head, context)?;
         // Update context with blob data
@@ -3302,7 +3512,12 @@ impl Blockchain {
         context.payload.header.blob_gas_used =
             Some(prev_blob_gas + (blob_count * GAS_PER_BLOB as usize) as u64);
         if let Some(blobs_bundle) = bundle {
-            context.blobs_bundle += blobs_bundle;
+            context.blobs_bundle.try_append(blobs_bundle).map_err(|e| {
+                context.vm_poisoned = true;
+                EvmError::Custom(format!(
+                    "fatal blobs bundle append failure after tx execution for {tx_hash}: {e}"
+                ))
+            })?;
         }
         Ok(receipt)
     }
@@ -3325,6 +3540,13 @@ impl Blockchain {
     }
 
     pub fn finalize_payload(&self, context: &mut PayloadBuildContext) -> Result<(), ChainError> {
+        if context.vm_poisoned {
+            return Err(EvmError::Custom(
+                "cannot finalize payload: VM state is poisoned after failed tx rollback"
+                    .to_string(),
+            )
+            .into());
+        }
         // Take BAL from VM before getting state transitions (which clears state)
         let block_access_list = context.vm.take_bal();
 
@@ -3405,8 +3627,39 @@ impl Blockchain {
         }
 
         context.payload.header.logs_bloom = bloom_from_logs(&logs, &NativeCrypto);
+        let finalized_rlp_size = context.payload.length();
+        context.payload_size = finalized_rlp_size as u64;
+        if context
+            .chain_config()
+            .fork(context.payload.header.timestamp)
+            >= Fork::Osaka
+            && finalized_rlp_size > MAX_RLP_BLOCK_SIZE as usize
+        {
+            return Err(ChainError::InvalidBlock(
+                InvalidBlockError::MaximumRlpSizeExceeded(
+                    MAX_RLP_BLOCK_SIZE,
+                    finalized_rlp_size as u64,
+                ),
+            ));
+        }
         Ok(())
     }
+}
+
+/// Returns `true` when `candidate` should replace `existing` during speculative
+/// payload updates: always replaces an empty baseline, and otherwise enforces
+/// monotone `block_value` (`candidate.block_value >= existing.block_value`).
+fn should_replace_candidate(existing: &PayloadBuildResult, candidate: &PayloadBuildResult) -> bool {
+    existing.payload.body.transactions.is_empty() || candidate.block_value >= existing.block_value
+}
+
+/// Whether a tx's execution failed because of this node (its database, its machinery)
+/// rather than anything about the tx. Such a failure can leave the shared state half
+/// applied, so it aborts the build and keeps the tx pooled. A `StoreError` is not one:
+/// those come from reads before execution (a blob sidecar a replacement removed, say),
+/// which leave nothing behind, so the tx is skipped as before.
+fn is_local_failure(e: &ChainError) -> bool {
+    matches!(e, ChainError::EvmError(error) if error.is_local_failure())
 }
 
 /// Returns true if `e` represents a transaction nonce mismatch.
@@ -3499,6 +3752,13 @@ pub fn apply_plain_transaction(
     head: &HeadTransaction,
     context: &mut PayloadBuildContext,
 ) -> Result<Receipt, ChainError> {
+    if context.vm_poisoned {
+        return Err(EvmError::Custom(
+            "cannot apply transaction: payload VM state is poisoned after failed rollback"
+                .to_string(),
+        )
+        .into());
+    }
     let (receipt, report) = context.vm.execute_tx(
         &head.tx,
         &context.payload.header,
@@ -3522,8 +3782,15 @@ pub fn apply_plain_transaction(
         // Rollback transaction state before returning error:
         // 1. Undo DB mutations (nonce, balance, storage, etc.)
         // 2. Revert cumulative gas counter inflation
-        // This ensures the next transaction executes against clean state.
-        context.vm.undo_last_tx()?;
+        // If rollback fails, poison the context so the builder aborts immediately
+        // instead of continuing selection on a mutated VM.
+        if let Err(undo_err) = context.vm.undo_last_tx() {
+            context.vm_poisoned = true;
+            return Err(EvmError::Custom(format!(
+                "fatal tx rollback failure after 2D gas overflow: {undo_err}"
+            ))
+            .into());
+        }
         // `cumulative_gas_spent` was bumped inside `execute_tx` above; revert it
         // now that the tx is being rejected. Use `saturating_sub` as a defensive
         // guard — cumulative must always dominate this tx's contribution unless
@@ -3909,6 +4176,26 @@ mod tests {
             !is_nonce_mismatch(&other),
             "is_nonce_mismatch must not match unrelated errors; got: {other}"
         );
+    }
+
+    /// A tx whose execution hit a failed database read aborts the build and stays pooled,
+    /// frame tx or not; one that is invalid, or a store error before execution, does not.
+    #[test]
+    fn local_failures_are_told_from_tx_failures() {
+        use ethrex_levm::errors::{DatabaseError, TxValidationError, VMError};
+        let read_failed: ChainError = EvmError::from(VMError::from(DatabaseError::Custom(
+            "read failed".to_string(),
+        )))
+        .into();
+        assert!(is_local_failure(&read_failed), "{read_failed:?}");
+        // A pre-execution read (a missing blob sidecar) leaves no state behind: skip the
+        // tx, do not abort the build.
+        assert!(!is_local_failure(&ChainError::StoreError(
+            ethrex_storage::error::StoreError::Custom("sidecar missing".to_string())
+        )));
+        let invalid: ChainError =
+            EvmError::from(VMError::from(TxValidationError::InvalidFrameTransaction)).into();
+        assert!(!is_local_failure(&invalid), "{invalid:?}");
     }
 
     #[test]
@@ -6535,6 +6822,989 @@ mod payload_lifecycle_tests {
         let res = blockchain.get_payload(984).await.expect("get_payload 984");
         assert!(res.payload.body.transactions.is_empty());
         release_fill.store(true, AtomicOrd::Release);
+        assert!(
+            blockchain
+                .cancel_and_drain_payload_builds_with_tracker(&tracker, Duration::from_secs(2))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn osaka_eip7934_exact_rlp_block_sizing_at_boundary_passes_pre_execution_validation() {
+        use ethrex_common::{
+            types::{AuthorizationTuple, EIP7702Transaction},
+            validate_block_pre_execution,
+        };
+
+        let mut genesis = load_execution_api_genesis(true, false);
+        genesis.config.osaka_time = Some(0);
+        // High gas limit so calldata gas never caps before MAX_RLP_BLOCK_SIZE (8 MiB),
+        // while keeping each individual tx under Osaka/Amsterdam's 16,777,216 per-tx gas cap
+        // (Amsterdam EIP-7976 floor = 64 gas/byte, so 250 KiB = 16,000,000 gas).
+        genesis.gas_limit = 700_000_000;
+        let chain_id = genesis.config.chain_id;
+
+        // Helper to build a signed EIP-1559 tx with exact calldata size and distinct sender.
+        let make_eip1559_with_data =
+            |nonce: u64, data_len: usize, tip: u64, sig_s: u64| -> (Transaction, Address) {
+                let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                    chain_id,
+                    nonce,
+                    max_priority_fee_per_gas: tip,
+                    max_fee_per_gas: 1_000_000_000_000 + tip,
+                    gas_limit: 16_500_000,
+                    to: TxKind::Call(Address::from_low_u64_be(0xdead)),
+                    value: U256::zero(),
+                    data: Bytes::from(vec![0u8; data_len]),
+                    access_list: Vec::new(),
+                    signature_y_parity: U256::zero(),
+                    signature_r: U256::from(1u64),
+                    signature_s: U256::from(sig_s),
+                    ..Default::default()
+                });
+                let sender = tx.sender(&NativeCrypto).expect("recover sender");
+                (tx, sender)
+            };
+
+        let make_eip7702_with_data =
+            |nonce: u64, data_len: usize, tip: u64, sig_s: u64| -> (Transaction, Address) {
+                let tx = Transaction::EIP7702Transaction(EIP7702Transaction {
+                    chain_id,
+                    nonce,
+                    max_priority_fee_per_gas: tip,
+                    max_fee_per_gas: 1_000_000_000_000 + tip,
+                    gas_limit: 500_000,
+                    to: Address::from_low_u64_be(0xdead),
+                    value: U256::zero(),
+                    data: Bytes::from(vec![0u8; data_len]),
+                    access_list: Vec::new(),
+                    authorization_list: vec![AuthorizationTuple {
+                        chain_id: U256::from(chain_id),
+                        address: Address::from_low_u64_be(0xdead),
+                        nonce: 0,
+                        y_parity: U256::zero(),
+                        r_signature: U256::from(1u64),
+                        s_signature: U256::from(1u64),
+                    }],
+                    signature_y_parity: U256::zero(),
+                    signature_r: U256::from(1u64),
+                    signature_s: U256::from(sig_s),
+                    ..Default::default()
+                });
+                let sender = tx.sender(&NativeCrypto).expect("recover sender");
+                (tx, sender)
+            };
+
+        // Thirty-three 250_000-byte EIP-1559 txs (~8.25 MiB) — each fits comfortably within
+        // Amsterdam's 64 gas/byte EIP-7976 floor (16,000,000 <= 16,500,000 <= 16,777,216) —
+        // plus one filler tx sized right up to the exact MAX_RLP_BLOCK_SIZE boundary and
+        // two EIP-7702 typed txs straddling the boundary.
+        let mut txs_and_senders = Vec::new();
+        for i in 0..33u64 {
+            txs_and_senders.push(make_eip1559_with_data(0, 250_000, 1000 - i, 10 + i));
+        }
+
+        // Set up blockchain with all senders richly funded.
+        let (filler_probe, _) = make_eip1559_with_data(0, 100_000, 500, 100);
+        let (small_7702, small_7702_sender) = make_eip7702_with_data(0, 40, 100, 101);
+        let (overflow_7702, overflow_7702_sender) = make_eip7702_with_data(0, 200, 200, 102);
+
+        let mut funded: Vec<(Address, U256)> = txs_and_senders
+            .iter()
+            .map(|(_, s)| (*s, U256::from(100_000_000_000_000_000_000u128)))
+            .collect();
+        funded.push((
+            small_7702_sender,
+            U256::from(100_000_000_000_000_000_000u128),
+        ));
+        funded.push((
+            overflow_7702_sender,
+            U256::from(100_000_000_000_000_000_000u128),
+        ));
+
+        // Probe exact remaining room using a fresh template so the filler tx lands right
+        // below MAX_RLP_BLOCK_SIZE, leaving room for `small_7702` (~150B) but NOT
+        // `overflow_7702` (~310B). Under the old `encode_canonical_len()` tracker
+        // (which missed typed-tx RLP string wrappers, tx-list/block prefix growth, and
+        // finalized header growth like `block_access_list_hash` + `gas_used`),
+        // `overflow_7702` would be wrongly included and fail `validate_block_pre_execution`.
+        let (probe_bc, probe_store, probe_genesis) =
+            setup_blockchain(genesis.clone(), &funded).await;
+        let probe_args = BuildPayloadArgs {
+            parent: probe_genesis.hash(),
+            timestamp: 12,
+            fee_recipient: Address::from_low_u64_be(0xfeed),
+            random: H256::zero(),
+            withdrawals: Some(vec![]),
+            beacon_root: Some(H256::zero()),
+            slot_number: Some(1),
+            version: 4,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: 700_000_000,
+        };
+        let probe_tpl = create_payload(&probe_args, &probe_store, Bytes::new()).unwrap();
+        let probe_ctx =
+            PayloadBuildContext::new(probe_tpl, &probe_store, &probe_bc.options.r#type).unwrap();
+        let base_txs_len: usize = txs_and_senders.iter().map(|(t, _)| t.length()).sum();
+        let base_room =
+            MAX_RLP_BLOCK_SIZE as usize - probe_ctx.projected_rlp_block_size(base_txs_len) as usize;
+        // Leave exact room for filler tx + `small_7702`, but NOT `overflow_7702`.
+        let filler_overhead = filler_probe.length() - 100_000;
+        let filler_data_len = base_room - small_7702.length() - filler_overhead;
+        let (filler_tx, filler_sender) = make_eip1559_with_data(0, filler_data_len, 500, 100);
+        assert_eq!(
+            probe_ctx
+                .projected_rlp_block_size(base_txs_len + filler_tx.length() + small_7702.length()),
+            MAX_RLP_BLOCK_SIZE,
+            "filler + small_7702 must land on the exact MAX_RLP_BLOCK_SIZE byte boundary"
+        );
+        assert!(
+            probe_ctx.projected_rlp_block_size(
+                base_txs_len + filler_tx.length() + overflow_7702.length()
+            ) > MAX_RLP_BLOCK_SIZE
+        );
+        funded.push((filler_sender, U256::from(100_000_000_000_000_000_000u128)));
+
+        let (blockchain, store, genesis_header) = setup_blockchain(genesis, &funded).await;
+        for (tx, sender) in txs_and_senders {
+            add_pool_tx(&blockchain, tx, sender);
+        }
+        add_pool_tx(&blockchain, filler_tx.clone(), filler_sender);
+        // `overflow_7702` has higher tip (200) than `small_7702` (100), so the builder
+        // considers `overflow_7702` first, skips it because it crosses MAX_RLP_BLOCK_SIZE,
+        // and still includes the smaller `small_7702` that fits!
+        add_pool_tx(&blockchain, overflow_7702.clone(), overflow_7702_sender);
+        add_pool_tx(&blockchain, small_7702.clone(), small_7702_sender);
+
+        let args = BuildPayloadArgs {
+            parent: genesis_header.hash(),
+            timestamp: 12,
+            fee_recipient: Address::from_low_u64_be(0xfeed),
+            random: H256::zero(),
+            withdrawals: Some(vec![]),
+            beacon_root: Some(H256::zero()),
+            slot_number: Some(1),
+            version: 4,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: 700_000_000,
+        };
+        let tpl = create_payload(&args, &store, Bytes::new()).unwrap();
+        let built = blockchain
+            .build_payload(tpl)
+            .expect("Osaka boundary build must succeed");
+
+        // Compare against an independent serialized-bytes oracle (`encode_to_vec().len()`),
+        // not only `Block::length()`.
+        let final_encoded_len = built.payload.encode_to_vec().len();
+        let final_len = built.payload.length();
+        assert_eq!(final_len, final_encoded_len);
+        assert!(
+            final_encoded_len <= MAX_RLP_BLOCK_SIZE as usize,
+            "finalized Osaka block encoded length {final_encoded_len} exceeded MAX_RLP_BLOCK_SIZE ({MAX_RLP_BLOCK_SIZE})"
+        );
+        assert!(
+            MAX_RLP_BLOCK_SIZE as usize - final_encoded_len < overflow_7702.length(),
+            "block should be tightly packed right up to MAX_RLP_BLOCK_SIZE (slack = {})",
+            MAX_RLP_BLOCK_SIZE as usize - final_encoded_len
+        );
+        // 33 big txs + filler + small_7702 = 35 txs (overflow_7702 skipped)
+        assert_eq!(built.payload.body.transactions.len(), 35);
+        assert!(
+            built
+                .payload
+                .body
+                .transactions
+                .iter()
+                .any(|tx| tx.hash(&NativeCrypto) == small_7702.hash(&NativeCrypto)),
+            "smaller typed tx that fits after skipping oversized tx must be included"
+        );
+        assert!(
+            !built
+                .payload
+                .body
+                .transactions
+                .iter()
+                .any(|tx| tx.hash(&NativeCrypto) == overflow_7702.hash(&NativeCrypto)),
+            "boundary-crossing typed tx must be excluded"
+        );
+
+        // Finalized block MUST pass consensus pre-execution validation (including EIP-7934)!
+        validate_block_pre_execution(
+            &built.payload,
+            &genesis_header,
+            &store.get_chain_config(),
+            ELASTICITY_MULTIPLIER,
+        )
+        .expect("built Osaka boundary block must pass validate_block_pre_execution");
+
+        // Independently verify `projected_rlp_block_size` dominates `encode_to_vec().len()`
+        // across EVERY EXACT RLP tx-list prefix threshold: 0B (empty), 55B / 56B,
+        // 255B / 256B, and 65535B / 65536B, with maximum-width finalized header fields.
+        let make_tx_with_exact_rlp_len = |target_len: usize, sig_s: u64| -> Transaction {
+            let probe = make_eip1559_with_data(0, 0, 10, sig_s).0;
+            let base_len = probe.length();
+            let guess = target_len.saturating_sub(base_len);
+            for delta in -8isize..=8isize {
+                let candidate_data_len = (guess as isize + delta).max(0) as usize;
+                let tx = make_eip1559_with_data(0, candidate_data_len, 10, sig_s).0;
+                if tx.length() == target_len {
+                    return tx;
+                }
+            }
+            panic!("could not construct EIP-1559 tx with exact RLP length {target_len}");
+        };
+        let probe_txs: Vec<(usize, Option<Transaction>)> = vec![
+            (0, None),
+            (55, Some(make_tx_with_exact_rlp_len(55, 40))),
+            (56, Some(make_tx_with_exact_rlp_len(56, 41))),
+            (255, Some(make_tx_with_exact_rlp_len(255, 42))),
+            (256, Some(make_tx_with_exact_rlp_len(256, 43))),
+            (65_535, Some(make_tx_with_exact_rlp_len(65_535, 44))),
+            (65_536, Some(make_tx_with_exact_rlp_len(65_536, 45))),
+        ];
+        for (expected_tx_payload_len, maybe_tx) in probe_txs {
+            let mut tpl_probe = create_payload(&args, &store, Bytes::new()).unwrap();
+            let ctx_probe =
+                PayloadBuildContext::new(tpl_probe.clone(), &store, &blockchain.options.r#type)
+                    .unwrap();
+            let additional = maybe_tx.as_ref().map_or(0, RLPEncode::length);
+            let encoded_tx_len = maybe_tx.as_ref().map_or(0, |tx| tx.encode_to_vec().len());
+            assert_eq!(
+                encoded_tx_len, expected_tx_payload_len,
+                "independent serialized tx length must hit exact tx-list payload boundary"
+            );
+            assert_eq!(
+                additional, encoded_tx_len,
+                "Transaction::length() must equal serialized tx.encode_to_vec().len()"
+            );
+            let projected = ctx_probe.projected_rlp_block_size(additional);
+            if let Some(tx) = maybe_tx {
+                tpl_probe.body.transactions.push(tx);
+            }
+            tpl_probe.header.gas_used = tpl_probe.header.gas_limit;
+            let max_blob_gas = store
+                .get_chain_config()
+                .get_fork_blob_schedule(tpl_probe.header.timestamp)
+                .map_or(0, |s| u64::from(s.max) * u64::from(GAS_PER_BLOB));
+            tpl_probe.header.blob_gas_used = Some(max_blob_gas);
+            tpl_probe.header.requests_hash = Some(H256::zero());
+            tpl_probe.header.block_access_list_hash = Some(H256::zero());
+            let actual_serialized = tpl_probe.encode_to_vec().len() as u64;
+            assert_eq!(
+                actual_serialized, projected,
+                "projected size {projected} must exactly match serialized max-header block size {actual_serialized} at tx_payload_len={expected_tx_payload_len}"
+            );
+        }
+
+        // Direct negative test for `finalize_payload` EIP-7934 guard:
+        // a block at `MAX_RLP_BLOCK_SIZE + 1` bytes MUST be rejected with MaximumRlpSizeExceeded,
+        // while a block at exact `MAX_RLP_BLOCK_SIZE` bytes succeeds.
+        let mut exact_ctx = PayloadBuildContext::new(
+            create_payload(&args, &store, Bytes::new()).unwrap(),
+            &store,
+            &blockchain.options.r#type,
+        )
+        .unwrap();
+        let mut oversized_ctx = exact_ctx.clone();
+        // Craft a single tx whose finalized serialized block length lands at exact MAX_RLP_BLOCK_SIZE.
+        let base_final_len = {
+            let mut tmp = exact_ctx.clone();
+            blockchain.finalize_payload(&mut tmp).unwrap();
+            tmp.payload.encode_to_vec().len()
+        };
+        let probe_large = make_eip1559_with_data(0, 1_000_000, 10, 99).0;
+        let large_overhead = probe_large.length() - 1_000_000;
+        // Empty tx list is 1 byte (0xc0); a >65535B tx list has a 4-byte prefix (0xfa + 3B),
+        // and the outer block list prefix grows from 3B (0xf9 + 2B) to 4B (0xfa + 3B) => +4 bytes total.
+        let exact_data_len = MAX_RLP_BLOCK_SIZE as usize - base_final_len - 4 - large_overhead;
+        let exact_tx = make_eip1559_with_data(0, exact_data_len, 10, 99).0;
+        exact_ctx.payload.body.transactions.push(exact_tx);
+        blockchain
+            .finalize_payload(&mut exact_ctx)
+            .expect("finalize_payload must accept block at exact MAX_RLP_BLOCK_SIZE");
+        assert_eq!(
+            exact_ctx.payload.encode_to_vec().len(),
+            MAX_RLP_BLOCK_SIZE as usize
+        );
+
+        let over_tx = make_eip1559_with_data(0, exact_data_len + 1, 10, 99).0;
+        oversized_ctx.payload.body.transactions.push(over_tx);
+        let err = blockchain
+            .finalize_payload(&mut oversized_ctx)
+            .expect_err("finalize_payload must reject block at MAX_RLP_BLOCK_SIZE + 1");
+        assert!(
+            matches!(
+                err,
+                ChainError::InvalidBlock(InvalidBlockError::MaximumRlpSizeExceeded(
+                    limit,
+                    actual
+                )) if limit == MAX_RLP_BLOCK_SIZE && actual == MAX_RLP_BLOCK_SIZE + 1
+            ),
+            "expected MaximumRlpSizeExceeded(MAX_RLP_BLOCK_SIZE, MAX_RLP_BLOCK_SIZE + 1), got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_tx_does_not_leak_payload_size_or_state_observational_invisibility() {
+        let mut genesis = load_execution_api_genesis(true, false);
+        genesis.config.osaka_time = Some(0);
+        genesis.gas_limit = 700_000_000;
+        let chain_id = genesis.config.chain_id;
+
+        let make_tx = |nonce: u64, data_len: usize, tip: u64, gas_limit: u64, sig_s: u64| {
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id,
+                nonce,
+                max_priority_fee_per_gas: tip,
+                max_fee_per_gas: 1_000_000_000_000 + tip,
+                gas_limit,
+                to: TxKind::Call(Address::from_low_u64_be(0xdead)),
+                value: U256::from(1u64),
+                data: Bytes::from(vec![0u8; data_len]),
+                access_list: Vec::new(),
+                signature_y_parity: U256::zero(),
+                signature_r: U256::from(1u64),
+                signature_s: U256::from(sig_s),
+                ..Default::default()
+            });
+            let sender = tx.sender(&NativeCrypto).expect("sender");
+            (tx, sender)
+        };
+
+        // Prefix: 32 large valid txs (~8.0 MiB total) so the block is near MAX_RLP_BLOCK_SIZE.
+        let mut prefix = Vec::new();
+        for i in 0..32u64 {
+            prefix.push(make_tx(0, 250_000, 1_000 - i, 16_500_000, 100 + i));
+        }
+        // Rejected tx: huge ~250 KiB calldata tx with nonce gap (nonce = 5, account nonce = 0)
+        // and higher tip than suffix! If its bytes leaked into `context.payload_size`, the
+        // suffix tx (~250 KiB) would be falsely starved by MAX_RLP_BLOCK_SIZE!
+        let (rejected_tx, rejected_sender) = make_tx(5, 250_000, 500, 16_500_000, 200);
+        // Suffix: valid ~250 KiB tx with lower tip than rejected_tx.
+        let (suffix_tx, suffix_sender) = make_tx(0, 250_000, 100, 16_500_000, 300);
+
+        let mut funded: Vec<(Address, U256)> = prefix
+            .iter()
+            .map(|(_, s)| (*s, U256::from(100_000_000_000_000_000_000u128)))
+            .collect();
+        funded.push((rejected_sender, U256::from(100_000_000_000_000_000_000u128)));
+        funded.push((suffix_sender, U256::from(100_000_000_000_000_000_000u128)));
+
+        let (bc_with_rejected, store_a, gen_a) = setup_blockchain(genesis.clone(), &funded).await;
+        let (bc_clean, store_b, gen_b) = setup_blockchain(genesis, &funded).await;
+
+        for (tx, sender) in &prefix {
+            add_pool_tx(&bc_with_rejected, tx.clone(), *sender);
+            add_pool_tx(&bc_clean, tx.clone(), *sender);
+        }
+        add_pool_tx(&bc_with_rejected, rejected_tx, rejected_sender);
+        add_pool_tx(&bc_with_rejected, suffix_tx.clone(), suffix_sender);
+        add_pool_tx(&bc_clean, suffix_tx, suffix_sender);
+
+        let make_args = |parent| BuildPayloadArgs {
+            parent,
+            timestamp: 12,
+            fee_recipient: Address::from_low_u64_be(0xfeed),
+            random: H256::zero(),
+            withdrawals: Some(vec![]),
+            beacon_root: Some(H256::zero()),
+            slot_number: Some(1),
+            version: 4,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: 700_000_000,
+        };
+        let args_a = make_args(gen_a.hash());
+        let args_b = make_args(gen_b.hash());
+
+        let tpl_a = create_payload(&args_a, &store_a, Bytes::new()).unwrap();
+        let tpl_b = create_payload(&args_b, &store_b, Bytes::new()).unwrap();
+
+        let mut ctx_a =
+            PayloadBuildContext::new(tpl_a, &store_a, &bc_with_rejected.options.r#type).unwrap();
+        let mut ctx_b =
+            PayloadBuildContext::new(tpl_b, &store_b, &bc_clean.options.r#type).unwrap();
+
+        bc_with_rejected
+            .apply_system_operations(&mut ctx_a)
+            .unwrap();
+        bc_clean.apply_system_operations(&mut ctx_b).unwrap();
+        bc_with_rejected.fill_transactions(&mut ctx_a).unwrap();
+        bc_clean.fill_transactions(&mut ctx_b).unwrap();
+
+        // Check `payload_size` immediately after fill_transactions (before finalize_payload)
+        // to prove rejected_tx leaked zero bytes!
+        assert_eq!(ctx_a.payload_size, ctx_b.payload_size);
+        assert_eq!(ctx_a.payload.body.transactions.len(), 33);
+        assert_eq!(ctx_b.payload.body.transactions.len(), 33);
+
+        bc_with_rejected.apply_withdrawals(&mut ctx_a).unwrap();
+        bc_clean.apply_withdrawals(&mut ctx_b).unwrap();
+        bc_with_rejected.extract_requests(&mut ctx_a).unwrap();
+        bc_clean.extract_requests(&mut ctx_b).unwrap();
+        bc_with_rejected.finalize_payload(&mut ctx_a).unwrap();
+        bc_clean.finalize_payload(&mut ctx_b).unwrap();
+
+        assert_eq!(ctx_a.payload_size, ctx_b.payload_size);
+        assert_eq!(ctx_a.payload, ctx_b.payload);
+        assert_eq!(ctx_a.receipts, ctx_b.receipts);
+        assert_eq!(ctx_a.block_access_list, ctx_b.block_access_list);
+        assert_eq!(ctx_a.block_value, ctx_b.block_value);
+        assert_eq!(ctx_a.gas_used(), ctx_b.gas_used());
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "c-kzg")]
+    async fn pre_osaka_payload_converts_v1_cell_proof_sidecar_to_valid_v0_blobs_bundle() {
+        use ethrex_common::{
+            types::{EIP4844Transaction, blobs_bundle::blob_from_bytes},
+            validate_block_pre_execution,
+        };
+
+        // Prague genesis (osaka_time = None -> pre-Osaka).
+        let genesis = load_execution_api_genesis(false, false);
+        assert!(genesis.config.osaka_time.is_none());
+        let chain_id = genesis.config.chain_id;
+
+        let blob_v1 = blob_from_bytes(b"pre-osaka v1 cell proof blob".as_slice().into()).unwrap();
+        let v1_bundle = BlobsBundle::create_from_blobs(&vec![blob_v1], Some(1)).unwrap();
+        assert_eq!(v1_bundle.version, 1);
+        assert_eq!(
+            v1_bundle.proofs.len(),
+            ethrex_common::types::CELLS_PER_EXT_BLOB
+        );
+
+        let blob_v0 = blob_from_bytes(b"pre-osaka v0 blob proof blob".as_slice().into()).unwrap();
+        let v0_bundle = BlobsBundle::create_from_blobs(&vec![blob_v0], Some(0)).unwrap();
+        assert_eq!(v0_bundle.version, 0);
+        assert_eq!(v0_bundle.proofs.len(), 1);
+
+        let tx_v1 = Transaction::EIP4844Transaction(EIP4844Transaction {
+            chain_id,
+            nonce: 0,
+            max_priority_fee_per_gas: 20,
+            max_fee_per_gas: 1_000_000_000_000,
+            gas: 21_000,
+            to: Address::from_low_u64_be(0xdead),
+            value: U256::zero(),
+            data: Bytes::new(),
+            access_list: Vec::new(),
+            max_fee_per_blob_gas: U256::from(1_000_000_000u64),
+            blob_versioned_hashes: v1_bundle.generate_versioned_hashes(),
+            signature_y_parity: U256::zero(),
+            signature_r: U256::from(1u64),
+            signature_s: U256::from(71u64),
+            ..Default::default()
+        });
+        let sender_v1 = tx_v1.sender(&NativeCrypto).expect("sender_v1");
+
+        let tx_v0 = Transaction::EIP4844Transaction(EIP4844Transaction {
+            chain_id,
+            nonce: 0,
+            max_priority_fee_per_gas: 10,
+            max_fee_per_gas: 1_000_000_000_000,
+            gas: 21_000,
+            to: Address::from_low_u64_be(0xdead),
+            value: U256::zero(),
+            data: Bytes::new(),
+            access_list: Vec::new(),
+            max_fee_per_blob_gas: U256::from(1_000_000_000u64),
+            blob_versioned_hashes: v0_bundle.generate_versioned_hashes(),
+            signature_y_parity: U256::zero(),
+            signature_r: U256::from(1u64),
+            signature_s: U256::from(72u64),
+            ..Default::default()
+        });
+        let sender_v0 = tx_v0.sender(&NativeCrypto).expect("sender_v0");
+
+        let (blockchain, store, genesis_header) = setup_blockchain(
+            genesis,
+            &[
+                (sender_v1, U256::from(10_000_000_000_000_000_000u128)),
+                (sender_v0, U256::from(10_000_000_000_000_000_000u128)),
+            ],
+        )
+        .await;
+
+        blockchain
+            .mempool
+            .add_blob_transaction(
+                tx_v1.hash(&NativeCrypto),
+                sender_v1,
+                MempoolTransaction::new(tx_v1.clone(), sender_v1),
+                v1_bundle.clone(),
+                None,
+                None,
+            )
+            .unwrap();
+        blockchain
+            .mempool
+            .add_blob_transaction(
+                tx_v0.hash(&NativeCrypto),
+                sender_v0,
+                MempoolTransaction::new(tx_v0.clone(), sender_v0),
+                v0_bundle.clone(),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let tpl = make_template(&store, genesis_header.hash(), 12, None, Some(vec![]));
+        let built = blockchain
+            .build_payload(tpl)
+            .expect("pre-Osaka Prague build with v1 + v0 blob txs must succeed");
+
+        assert_eq!(built.payload.body.transactions.len(), 2);
+        // BlobsBundleV1 invariant for getPayloadV3/V4: strictly version 0 with 1 valid
+        // KZG blob proof per commitment (never 128 cell proofs or 129 mixed proofs!).
+        assert_eq!(built.blobs_bundle.version, 0);
+        assert_eq!(built.blobs_bundle.blobs.len(), 2);
+        assert_eq!(built.blobs_bundle.commitments.len(), 2);
+        assert_eq!(built.blobs_bundle.proofs.len(), 2);
+        assert!(
+            built.blobs_bundle.verify_kzg_proofs().is_ok(),
+            "built pre-Osaka BlobsBundleV1 proofs must pass KZG blob-proof verification"
+        );
+        validate_block_pre_execution(
+            &built.payload,
+            &genesis_header,
+            &store.get_chain_config(),
+            ELASTICITY_MULTIPLIER,
+        )
+        .expect("pre-Osaka block must pass pre-execution validation");
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "c-kzg")]
+    async fn amsterdam_without_explicit_osaka_time_preserves_v1_cell_proofs() {
+        use ethrex_common::types::{EIP4844Transaction, blobs_bundle::blob_from_bytes};
+
+        // Amsterdam activated with `osaka_time == None`: `config.fork(ts)` resolves to
+        // `Fork::Amsterdam >= Fork::Osaka`, so the builder MUST keep v1 cell proofs
+        // (never downgrading to v0) and enforce Osaka+ rules.
+        let genesis = load_execution_api_genesis(true, false);
+        assert!(genesis.config.osaka_time.is_none());
+        assert!(genesis.config.fork(12) >= Fork::Osaka);
+        let chain_id = genesis.config.chain_id;
+
+        let blob = blob_from_bytes(b"amsterdam v1 cell proofs".as_slice().into()).unwrap();
+        let v1_bundle = BlobsBundle::create_from_blobs(&vec![blob], Some(1)).unwrap();
+        let tx = Transaction::EIP4844Transaction(EIP4844Transaction {
+            chain_id,
+            nonce: 0,
+            max_priority_fee_per_gas: 20,
+            max_fee_per_gas: 1_000_000_000_000,
+            gas: 21_000,
+            to: Address::from_low_u64_be(0xdead),
+            value: U256::zero(),
+            data: Bytes::new(),
+            access_list: Vec::new(),
+            max_fee_per_blob_gas: U256::from(1_000_000_000u64),
+            blob_versioned_hashes: v1_bundle.generate_versioned_hashes(),
+            signature_y_parity: U256::zero(),
+            signature_r: U256::from(1u64),
+            signature_s: U256::from(73u64),
+            ..Default::default()
+        });
+        let sender = tx.sender(&NativeCrypto).expect("sender");
+
+        let (blockchain, store, genesis_header) = setup_blockchain(
+            genesis,
+            &[(sender, U256::from(10_000_000_000_000_000_000u128))],
+        )
+        .await;
+        blockchain
+            .mempool
+            .add_blob_transaction(
+                tx.hash(&NativeCrypto),
+                sender,
+                MempoolTransaction::new(tx, sender),
+                v1_bundle,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let tpl = make_template(&store, genesis_header.hash(), 12, Some(1), Some(vec![]));
+        let built = blockchain
+            .build_payload(tpl)
+            .expect("Amsterdam build must preserve v1 cell proofs");
+        assert_eq!(built.payload.body.transactions.len(), 1);
+        assert_eq!(built.blobs_bundle.version, 1);
+        assert_eq!(
+            built.blobs_bundle.proofs.len(),
+            ethrex_common::types::CELLS_PER_EXT_BLOB
+        );
+        assert!(built.blobs_bundle.verify_kzg_proofs().is_ok());
+    }
+
+    #[tokio::test]
+    async fn explicit_blob_build_ignores_matching_mempool_sidecars() {
+        use ethrex_common::types::{EIP4844Transaction, kzg_commitment_to_versioned_hash};
+
+        let mut genesis = load_execution_api_genesis(true, false);
+        genesis.config.osaka_time = Some(0);
+        let chain_id = genesis.config.chain_id;
+
+        let commitment_full = [1u8; 48];
+        let commitment_elided = [2u8; 48];
+        let tx_full = Transaction::EIP4844Transaction(EIP4844Transaction {
+            chain_id,
+            nonce: 0,
+            max_priority_fee_per_gas: 20,
+            max_fee_per_gas: 1_000_000_000_000,
+            gas: 21_000,
+            to: Address::from_low_u64_be(0xdead),
+            value: U256::zero(),
+            data: Bytes::new(),
+            access_list: Vec::new(),
+            max_fee_per_blob_gas: U256::from(1_000_000_000u64),
+            blob_versioned_hashes: vec![kzg_commitment_to_versioned_hash(&commitment_full)],
+            signature_y_parity: U256::zero(),
+            signature_r: U256::from(1u64),
+            signature_s: U256::from(74u64),
+            ..Default::default()
+        });
+        let sender_full = tx_full.sender(&NativeCrypto).expect("sender_full");
+
+        let tx_elided = Transaction::EIP4844Transaction(EIP4844Transaction {
+            chain_id,
+            nonce: 0,
+            max_priority_fee_per_gas: 20,
+            max_fee_per_gas: 1_000_000_000_000,
+            gas: 21_000,
+            to: Address::from_low_u64_be(0xdead),
+            value: U256::zero(),
+            data: Bytes::new(),
+            access_list: Vec::new(),
+            max_fee_per_blob_gas: U256::from(1_000_000_000u64),
+            blob_versioned_hashes: vec![kzg_commitment_to_versioned_hash(&commitment_elided)],
+            signature_y_parity: U256::zero(),
+            signature_r: U256::from(1u64),
+            signature_s: U256::from(75u64),
+            ..Default::default()
+        });
+        let sender_elided = tx_elided.sender(&NativeCrypto).expect("sender_elided");
+
+        let (blockchain, store, genesis_header) = setup_blockchain(
+            genesis,
+            &[
+                (sender_full, U256::from(10_000_000_000_000_000_000u128)),
+                (sender_elided, U256::from(10_000_000_000_000_000_000u128)),
+            ],
+        )
+        .await;
+
+        // Seed the mempool with:
+        // 1. A matching full v0 (post-Osaka incompatible!) sidecar for `tx_full`
+        // 2. A matching incomplete elided sidecar (0 cells held) for `tx_elided`
+        let full_hash = tx_full.hash(&NativeCrypto);
+        let elided_hash = tx_elided.hash(&NativeCrypto);
+        blockchain
+            .mempool
+            .add_blob_transaction(
+                full_hash,
+                sender_full,
+                MempoolTransaction::new(tx_full.clone(), sender_full),
+                BlobsBundle {
+                    blobs: vec![[0u8; ethrex_common::types::BYTES_PER_BLOB]],
+                    commitments: vec![commitment_full],
+                    proofs: vec![[0u8; 48]],
+                    version: 0,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        blockchain
+            .mempool
+            .add_blob_transaction(
+                elided_hash,
+                sender_elided,
+                MempoolTransaction::new(tx_elided.clone(), sender_elided),
+                BlobsBundle {
+                    blobs: vec![],
+                    commitments: vec![commitment_elided],
+                    proofs: vec![[0u8; 48]; ethrex_common::types::CELLS_PER_EXT_BLOB],
+                    version: 1,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+
+        let tpl = make_template(&store, genesis_header.hash(), 12, Some(1), Some(vec![]));
+        let built = blockchain
+            .build_payload_with_transactions(tpl, vec![tx_full, tx_elided])
+            .expect("explicit build must ignore mempool sidecars and succeed deterministically");
+
+        assert_eq!(built.payload.body.transactions.len(), 2);
+        assert!(
+            built.blobs_bundle.is_empty(),
+            "explicit build must leave blobs_bundle empty even when mempool holds sidecars"
+        );
+        assert_eq!(
+            built.payload.header.blob_gas_used,
+            Some(2 * u64::from(GAS_PER_BLOB))
+        );
+        // Mempool must remain untouched (v0 tx not evicted by explicit build).
+        assert!(blockchain.mempool.contains_tx(full_hash).unwrap());
+        assert!(blockchain.mempool.contains_tx(elided_hash).unwrap());
+    }
+
+    #[tokio::test]
+    async fn amsterdam_failed_undo_last_tx_poisons_context_and_aborts_build() {
+        let mut genesis = load_execution_api_genesis(true, false);
+        genesis.config.osaka_time = Some(0);
+        let chain_id = genesis.config.chain_id;
+
+        let (tx1, sender1) = signed_eip1559_tx(chain_id, 0, 21_000, 100);
+        let tx2 = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id,
+            nonce: 0,
+            max_priority_fee_per_gas: 50,
+            max_fee_per_gas: 1_000_000_000_050,
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::from_low_u64_be(0xbeef)),
+            value: U256::from(1u64),
+            data: Bytes::new(),
+            access_list: Vec::new(),
+            signature_y_parity: U256::zero(),
+            signature_r: U256::from(1u64),
+            signature_s: U256::from(2u64),
+            ..Default::default()
+        });
+        let sender2 = tx2.sender(&NativeCrypto).expect("sender2");
+
+        let (blockchain, store, genesis_header) = setup_blockchain(
+            genesis,
+            &[
+                (sender1, U256::from(10_000_000_000_000_000_000u128)),
+                (sender2, U256::from(10_000_000_000_000_000_000u128)),
+            ],
+        )
+        .await;
+        let tx1_hash = tx1.hash(&NativeCrypto);
+        add_pool_tx(&blockchain, tx1.clone(), sender1);
+        add_pool_tx(&blockchain, tx2.clone(), sender2);
+
+        let tpl = make_template(&store, genesis_header.hash(), 12, Some(1), Some(vec![]));
+
+        // Real L1 `undo_last_tx()` failure after post-execution 2D gas overflow
+        // (L1 executes without BackupHook so `undo_last_tx()` returns Err) MUST poison
+        // the context, abort immediately, and refuse to select further txs or finalize.
+        let mut poisoned_ctx =
+            PayloadBuildContext::new(tpl, &store, &blockchain.options.r#type).unwrap();
+        blockchain
+            .apply_system_operations(&mut poisoned_ctx)
+            .unwrap();
+        poisoned_ctx.block_regular_gas_used = poisoned_ctx.payload.header.gas_limit - 1;
+
+        let head1 = HeadTransaction {
+            tx: MempoolTransaction::new(tx1, sender1),
+            tip: U256::from(100u64),
+        };
+        let err = apply_plain_transaction(&head1, &mut poisoned_ctx).unwrap_err();
+        assert!(
+            err.to_string().contains("fatal tx rollback failure"),
+            "expected fatal rollback failure error, got: {err}"
+        );
+        assert!(poisoned_ctx.is_vm_poisoned());
+        assert!(poisoned_ctx.payload.body.transactions.is_empty());
+
+        // Subsequent `fill_transactions`, `apply_tx_to_payload`, and `finalize_payload` MUST
+        // all fail closed on the poisoned context without touching tx2 or sealing a block —
+        // even when the mempool is empty!
+        assert!(blockchain.fill_transactions(&mut poisoned_ctx).is_err());
+        let empty_bc = Arc::new(Blockchain::default_with_store(store));
+        assert!(empty_bc.fill_transactions(&mut poisoned_ctx).is_err());
+        let head2 = HeadTransaction {
+            tx: MempoolTransaction::new(tx2, sender2),
+            tip: U256::from(50u64),
+        };
+        assert!(
+            blockchain
+                .apply_tx_to_payload(head2, &mut poisoned_ctx)
+                .is_err()
+        );
+        assert!(blockchain.finalize_payload(&mut poisoned_ctx).is_err());
+        assert!(poisoned_ctx.payload.body.transactions.is_empty());
+        assert!(
+            blockchain.mempool.contains_tx(tx1_hash).unwrap(),
+            "tx1 must not be evicted on rollback failure"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speculative_rebuild_preserves_monotone_block_value_and_keeps_upgrading() {
+        let genesis = load_execution_api_genesis(false, false);
+        let chain_id = genesis.config.chain_id;
+        let (tx0, sender0) = signed_eip1559_tx(chain_id, 0, 21_000, 100);
+        let (tx1, sender1) = signed_eip1559_tx(chain_id, 1, 21_000, 100);
+        let (tx2, sender2) = signed_eip1559_tx(chain_id, 2, 21_000, 100);
+
+        let (blockchain, store, genesis_header) = setup_blockchain(
+            genesis,
+            &[
+                (sender0, U256::from(10_000_000_000_000_000_000u128)),
+                (sender1, U256::from(10_000_000_000_000_000_000u128)),
+                (sender2, U256::from(10_000_000_000_000_000_000u128)),
+            ],
+        )
+        .await;
+
+        // Pre-seed tx0 so the initial populated candidate has block_value = 21_000 * 100 = 2_100_000.
+        add_pool_tx(&blockchain, tx0, sender0);
+
+        struct ReleaseFlagOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseFlagOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, AtomicOrd::Release);
+            }
+        }
+
+        let clock = Arc::new(FakePayloadClock::new(0));
+        let tracker = new_test_tracker();
+        let spec_calls = Arc::new(AtomicUsize::new(0));
+        let spec_calls_hook = Arc::clone(&spec_calls);
+        let call1_done = Arc::new(tokio::sync::Notify::new());
+        let call1_done_hook = Arc::clone(&call1_done);
+        let call2_entered = Arc::new(tokio::sync::Notify::new());
+        let call2_entered_hook = Arc::clone(&call2_entered);
+        let release_call2 = Arc::new(AtomicBool::new(false));
+        let _release_call2_guard = ReleaseFlagOnDrop(Arc::clone(&release_call2));
+        let release_call2_hook = Arc::clone(&release_call2);
+
+        let runtime = PayloadBuildRuntime {
+            clock: Arc::clone(&clock) as Arc<dyn PayloadClock>,
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: Duration::from_secs(1),
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: None,
+            speculative_hook: Some(Arc::new(move |bc, blk, cancel, deadline| {
+                let n = spec_calls_hook.fetch_add(1, AtomicOrd::SeqCst) + 1;
+                if n == 2 {
+                    // Entering rebuild #2 proves rebuild #1's publication decision
+                    // inside `run_speculative_rebuilds` has strictly completed. Pause
+                    // in a cancellation-aware loop so the test can deterministically
+                    // inspect `task.latest` before rebuild #2 publishes without risking
+                    // a deadlock if an assertion fails.
+                    call2_entered_hook.notify_one();
+                    while !release_call2_hook.load(AtomicOrd::Acquire) && !cancel.is_cancelled() {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    if cancel.is_cancelled() {
+                        return Ok(SpeculativeBuildOutcome::Cancelled);
+                    }
+                }
+                let mut res =
+                    match bc.build_payload_speculative_with_deadline(blk, cancel, deadline)? {
+                        SpeculativeBuildOutcome::Built(built) => *built,
+                        SpeculativeBuildOutcome::Cancelled => {
+                            return Ok(SpeculativeBuildOutcome::Cancelled);
+                        }
+                    };
+                if n == 1 {
+                    // Simulate a speculative rebuild with strictly LOWER block_value.
+                    res.block_value = U256::from(1u64);
+                    call1_done_hook.notify_one();
+                } else {
+                    // Simulate a subsequent speculative rebuild with strictly HIGHER block_value.
+                    res.block_value = U256::from(99_999_999u64);
+                }
+                Ok(SpeculativeBuildOutcome::Built(Box::new(res)))
+            })),
+        };
+
+        let tpl = make_template(&store, genesis_header.hash(), 12, None, Some(vec![]));
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(tpl, 985, runtime)
+            .await
+            .expect("initiate_payload_build");
+
+        let initial_value = {
+            let guard = blockchain.payloads.lock().await;
+            guard
+                .iter()
+                .find_map(|(id, e)| {
+                    if *id == 985
+                        && let PayloadOrTask::Task(t) = e
+                    {
+                        Some(t.latest.block_value)
+                    } else {
+                        None
+                    }
+                })
+                .expect("payload 985 registered")
+        };
+        assert_eq!(initial_value, U256::from(2_100_000u64));
+
+        // Trigger speculative rebuild #1 (which returns lower block_value = 1).
+        add_pool_tx(&blockchain, tx1, sender1);
+        tokio::time::timeout(Duration::from_secs(3), call1_done.notified())
+            .await
+            .expect("speculative rebuild #1 ran");
+
+        // Advance past rebuild_interval and add tx2 so `run_speculative_rebuilds`
+        // finishes rebuild #1's publication decision and enters rebuild #2.
+        clock.advance(Duration::from_secs(2));
+        add_pool_tx(&blockchain, tx2, sender2);
+        tokio::time::timeout(Duration::from_secs(3), call2_entered.notified())
+            .await
+            .expect("speculative rebuild #2 must enter after rebuild #1 publication completes");
+
+        // Deterministically inspect `task.latest` AFTER rebuild #1's publication finished
+        // and BEFORE rebuild #2 returns. Release the worker unconditionally before asserting.
+        let value_after_lower = {
+            let guard = blockchain.payloads.lock().await;
+            guard
+                .iter()
+                .find_map(|(id, e)| {
+                    if *id == 985
+                        && let PayloadOrTask::Task(t) = e
+                    {
+                        Some(t.latest.block_value)
+                    } else {
+                        None
+                    }
+                })
+                .expect("payload 985 still registered")
+        };
+        release_call2.store(true, AtomicOrd::Release);
+        assert_eq!(
+            value_after_lower, initial_value,
+            "lower-value speculative rebuild must NEVER downgrade retained block_value"
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let val = {
+                    let guard = blockchain.payloads.lock().await;
+                    guard.iter().find_map(|(id, e)| {
+                        if *id == 985
+                            && let PayloadOrTask::Task(t) = e
+                        {
+                            Some(t.latest.block_value)
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if val == Some(U256::from(99_999_999u64)) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("higher-value speculative rebuild #2 must upgrade retained block_value");
+
+        let final_payload = blockchain.get_payload(985).await.expect("get_payload 985");
+        assert_eq!(final_payload.block_value, U256::from(99_999_999u64));
+        assert_eq!(spec_calls.load(AtomicOrd::SeqCst), 2);
         assert!(
             blockchain
                 .cancel_and_drain_payload_builds_with_tracker(&tracker, Duration::from_secs(2))

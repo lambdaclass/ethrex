@@ -61,7 +61,7 @@ use crate::{
 };
 use bytes::Bytes;
 use ethrex_common::{
-    H256, U256,
+    U256,
     constants::EMPTY_KECCAK_HASH,
     types::{AccountInfo, BYTECODE_PADDING, Fork, Log},
     utils::{u256_from_big_endian_const, u256_to_h256},
@@ -1215,7 +1215,6 @@ def_binop_u256!(op_sar, gas_cost::SAR as i64, |shift_amount, slot| {
     store_u256(slot, res);
 });
 
-#[cold]
 extern "rust-preserve-none" fn op_addmod(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -1241,7 +1240,6 @@ extern "rust-preserve-none" fn op_addmod(
     }
 }
 
-#[cold]
 extern "rust-preserve-none" fn op_mulmod(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -1266,17 +1264,8 @@ extern "rust-preserve-none" fn op_mulmod(
                 // `is_native_keccak` is cached from the sealed inherent `(dyn Crypto)::is_native_keccak256()`
                 // pointer-identity check, which returns `true` ONLY for the process-wide
                 // `NativeCrypto` singleton (no custom provider override is possible). Call
-                // `NativeCrypto::mulmod256` directly without vtable indirection.
-                let a_bytes = multiplicand.to_big_endian();
-                let b_bytes = multiplier.to_big_endian();
-                let m_bytes = modulus.to_big_endian();
-                let result_bytes = ethrex_crypto::Crypto::mulmod256(
-                    &ethrex_crypto::NativeCrypto,
-                    &a_bytes,
-                    &b_bytes,
-                    &m_bytes,
-                );
-                out.0 = U256::from_big_endian(&result_bytes);
+                // `u256_div::mul_mod` directly on limbs without big-endian byte round-trips.
+                out.0 = u256_div::mul_mod(multiplicand, multiplier, modulus);
             } else {
                 // Custom Crypto providers may touch a retained Memory clone or unwind: bail to
                 // the cold path so exact pre-opcode registers are spilled and `tco_cache` is
@@ -4485,6 +4474,10 @@ extern "rust-preserve-none" fn op_tload(
                 store_u64(top, 0);
                 dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
             }
+            if inline_len == crate::environment::TRANSIENT_SPILLED_EMPTY {
+                store_u64(top, 0);
+                dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
+            }
             become op_tload_lookup(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
         }
     }
@@ -4622,7 +4615,9 @@ extern "rust-preserve-none" fn op_tstore(
 #[inline(never)]
 unsafe fn push_log_in_bounds(
     vm: *mut VM<'_>,
-    topics: &[H256],
+    stack_end: *mut U256,
+    sp_bytes: isize,
+    num_topics: usize,
     data_ptr: *const u8,
     data_len: usize,
 ) {
@@ -4632,9 +4627,16 @@ unsafe fn push_log_in_bounds(
         } else {
             Bytes::copy_from_slice(core::slice::from_raw_parts(data_ptr, data_len))
         };
+        let mut topics = Vec::with_capacity(num_topics);
+        for i in 0..num_topics {
+            topics.push(u256_to_h256(*slot_ptr(
+                stack_end,
+                sp_bytes + ((2 + i) as isize) * WORD_BYTES,
+            )));
+        }
         let log = Log {
             address: *addr_of!((*vm).current_call_frame.to),
-            topics: topics.to_vec(),
+            topics,
             data,
         };
         (*addr_of_mut!((*vm).substate)).add_log(log);
@@ -4661,14 +4663,7 @@ extern "rust-preserve-none" fn op_log<const N: usize>(
                     (gas_cost::LOGN_STATIC + (N as u64) * gas_cost::LOGN_DYNAMIC_BASE) as i64;
                 if len_u256.is_zero() {
                     if gas_rem >= base_cost {
-                        let mut topics = [H256::zero(); N];
-                        for (i, topic) in topics.iter_mut().enumerate() {
-                            *topic = u256_to_h256(*slot_ptr(
-                                stack_end,
-                                sp_bytes + ((2 + i) as isize) * WORD_BYTES,
-                            ));
-                        }
-                        push_log_in_bounds(vm, &topics, core::ptr::null(), 0);
+                        push_log_in_bounds(vm, stack_end, sp_bytes, N, core::ptr::null(), 0);
                         dispatch_next!(
                             vm,
                             code_ptr,
@@ -4695,16 +4690,11 @@ extern "rust-preserve-none" fn op_log<const N: usize>(
                     {
                         let cost = base_cost + (len * gas_cost::LOGN_DYNAMIC_BYTE_BASE) as i64;
                         if gas_rem >= cost {
-                            let mut topics = [H256::zero(); N];
-                            for (i, topic) in topics.iter_mut().enumerate() {
-                                *topic = u256_to_h256(*slot_ptr(
-                                    stack_end,
-                                    sp_bytes + ((2 + i) as isize) * WORD_BYTES,
-                                ));
-                            }
                             push_log_in_bounds(
                                 vm,
-                                &topics,
+                                stack_end,
+                                sp_bytes,
+                                N,
                                 mem.cached_base.add(off_usize),
                                 len_usize,
                             );
@@ -4977,6 +4967,8 @@ impl VM<'_> {
     /// Tail-call threaded fast dispatch loop for non-traced, non-validating, non-debug
     /// Shanghai+ execution.
     pub(crate) fn run_dispatch_tco(&mut self) -> Result<ContextResult, VMError> {
+        #[cfg(test)]
+        test_probe::record(|p| p.runs += 1);
         let mut error = OnceCell::<VMError>::new();
         let opcode_table = self.opcode_table;
         let cancel_mode = if self.cancel_check.is_some() {
@@ -4989,6 +4981,8 @@ impl VM<'_> {
             CANCEL_NONE
         };
         let tco_table = select_tco_table(self.env.config.fork, cancel_mode);
+        let cold_sload_cost = gas_cost::cold_storage_access_cost(self.env.config.fork) as i64;
+        let warm_extcodesize_cost = gas_cost::extcodesize(false, self.env.config.fork)? as i64;
         self.tco_cache.is_native_keccak = self.crypto.is_native_keccak256();
         self.tco_cache.clear_pointers();
 
@@ -5012,12 +5006,11 @@ impl VM<'_> {
                 .len()
                 .saturating_sub(BYTECODE_PADDING)
                 .div_ceil(8);
-            let warm_extcodesize_cost = gas_cost::extcodesize(false, self.env.config.fork)? as i64;
             self.tco_cache.enter_chain(
                 self.db,
                 &jumpdests[..jumpdests.len().min(max_jd_bytes)],
                 self.tx_epoch,
-                gas_cost::cold_storage_access_cost(self.env.config.fork) as i64,
+                cold_sload_cost,
                 warm_extcodesize_cost,
                 self.substate.has_access_list_slots,
             );
@@ -5033,6 +5026,8 @@ impl VM<'_> {
             }
             let chain_guard = TcoChainCleanupGuard(self);
             let vm_ptr: *mut VM<'_> = chain_guard.0;
+            #[cfg(test)]
+            test_probe::record(|p| p.chains += 1);
             let exit = unsafe {
                 let frame_ptr = addr_of_mut!((*vm_ptr).current_call_frame);
                 init_calldata_cache(
@@ -5090,6 +5085,10 @@ impl VM<'_> {
                             .dispatch_buf()
                             .get_unchecked(pc_of_op)
                     };
+                    #[cfg(test)]
+                    test_probe::record(|p| {
+                        p.slow_ops[usize::from(raw_op >> 6)] |= 1 << (raw_op & 63)
+                    });
                     opcode_table[usize::from(raw_op)].call(self, &mut error)
                 }
             };
@@ -5110,6 +5109,41 @@ impl VM<'_> {
             let mut result = result;
             self.handle_return(&mut result)?;
         }
+    }
+}
+
+/// Test-only counters of what `run_dispatch_tco` did on this thread, so tests that go
+/// through `VM::execute` can prove the tail-call interpreter ran rather than infer it.
+#[cfg(test)]
+pub(crate) mod test_probe {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct TcoProbe {
+        /// Calls to `run_dispatch_tco`.
+        pub runs: u64,
+        /// Handler chains it entered: one per entry, plus one per re-entry after a slow op,
+        /// a frame transition or a callback hands control back to the driver loop.
+        pub chains: u64,
+        /// Bit set of the opcodes a TCO handler handed to the opcode table (a slow op).
+        pub slow_ops: [u64; 4],
+    }
+
+    thread_local! {
+        static PROBE: Cell<TcoProbe> = Cell::new(TcoProbe::default());
+    }
+
+    pub(crate) fn record(f: impl FnOnce(&mut TcoProbe)) {
+        PROBE.with(|cell| {
+            let mut p = cell.get();
+            f(&mut p);
+            cell.set(p);
+        });
+    }
+
+    /// Returns the counters and resets them.
+    pub(crate) fn take() -> TcoProbe {
+        PROBE.with(|cell| cell.replace(TcoProbe::default()))
     }
 }
 
@@ -10165,7 +10199,7 @@ mod tests {
             let hb_slot = Arc::new(AtomicU64::new(7u64 << 32));
             let hb_cb = hb_slot.clone();
             let call_idx = Arc::new(AtomicUsize::new(0));
-            let idx_cb = call_idx.clone();
+            let idx_cb = call_idx;
             let sampled_jumps = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
             let jumps_cb = sampled_jumps.clone();
             let mut db = GeneralizedDatabase::new(Arc::new(HookedBlockHashDb {
@@ -11901,10 +11935,7 @@ mod tests {
                 let len = bc.len();
                 if suffix.len() == 6 && suffix[2] == 0x60 {
                     bc[len - 5] = (dest & 0xFF) as u8;
-                } else if suffix.len() == 7 {
-                    bc[len - 6] = ((dest >> 8) & 0xFF) as u8;
-                    bc[len - 5] = (dest & 0xFF) as u8;
-                } else if suffix.len() == 6 {
+                } else if suffix.len() == 7 || suffix.len() == 6 {
                     bc[len - 6] = ((dest >> 8) & 0xFF) as u8;
                     bc[len - 5] = (dest & 0xFF) as u8;
                 }
@@ -12310,9 +12341,11 @@ mod tests {
         }
     }
 
+    type RichAccountEntry = (u64, U256, Option<Code>, BTreeMap<H256, U256>);
+
     struct RichEnvDb {
         sender: Address,
-        accounts: BTreeMap<Address, (u64, U256, Option<Code>, BTreeMap<H256, U256>)>,
+        accounts: BTreeMap<Address, RichAccountEntry>,
     }
 
     impl Database for RichEnvDb {
@@ -12386,8 +12419,9 @@ mod tests {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_rich_three_way(
-        accounts: &BTreeMap<Address, (u64, U256, Option<Code>, BTreeMap<H256, U256>)>,
+        accounts: &BTreeMap<Address, RichAccountEntry>,
         target: Address,
         fork: Fork,
         gas_limit: u64,
@@ -13090,7 +13124,7 @@ mod tests {
                     // SELFBALANCE
                     4 => bc.push(0x47),
                     // BALANCE / EXTCODESIZE / EXTCODEHASH on self, origin, precompile, callee, eoa_nonempty, eoa_empty
-                    5 | 6 | 7 => {
+                    5..=7 => {
                         match rng.range(6) {
                             0 => bc.push(0x30),                             // ADDRESS (self)
                             1 => bc.push(0x32),                             // ORIGIN (warm)
@@ -13103,7 +13137,7 @@ mod tests {
                         bc.push(q);
                     }
                     // 4-slot + 5th-slot SLOAD/SSTORE
-                    8 | 9 | 10 => {
+                    8..=10 => {
                         let slot = rng.range(6) as u8;
                         if rng.range(2) == 0 {
                             bc.extend_from_slice(&[0x60, slot, 0x54]);

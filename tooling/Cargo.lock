@@ -3436,6 +3436,7 @@ version = "4.0.0"
 dependencies = [
  "bytes",
  "clap 4.6.0",
+ "ef_tests-statev2",
  "ethrex-blockchain",
  "ethrex-common 33.0.0",
  "ethrex-crypto",
@@ -3885,6 +3886,7 @@ dependencies = [
  "ethrex-rlp 33.0.0",
  "ethrex-trie 33.0.0",
  "fastbloom",
+ "hashbrown 0.16.1",
  "indexmap 2.14.0",
  "lru 0.16.3",
  "rayon",

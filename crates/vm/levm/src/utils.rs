@@ -155,10 +155,14 @@ pub fn get_base_fee_per_blob_gas(
 
 /// Gets the max blob gas cost for a transaction that a user is
 /// willing to pay.
+#[inline]
 pub fn get_max_blob_gas_price(
     tx_blob_hashes: &[H256],
     tx_max_fee_per_blob_gas: Option<U256>,
 ) -> Result<U256, VMError> {
+    if tx_blob_hashes.is_empty() {
+        return Ok(U256::zero());
+    }
     let blobhash_amount: u64 = tx_blob_hashes
         .len()
         .try_into()
@@ -176,10 +180,14 @@ pub fn get_max_blob_gas_price(
     Ok(max_blob_gas_cost)
 }
 /// Calculate the actual blob gas cost.
+#[inline]
 pub fn calculate_blob_gas_cost(
     tx_blob_hashes: &[H256],
     base_blob_fee_per_gas: U256,
 ) -> Result<U256, VMError> {
+    if tx_blob_hashes.is_empty() {
+        return Ok(U256::zero());
+    }
     let blobhash_amount: u64 = tx_blob_hashes
         .len()
         .try_into()
@@ -765,7 +773,25 @@ pub(crate) fn eip7702_get_code_opt(
     address: Address,
     fork: Fork,
 ) -> Result<(bool, u64, Address, Option<Code>), VMError> {
-    let (bytecode, delegation) = eip7702_peek_delegation(db, accrued_substate, address, fork)?;
+    eip7702_get_code_opt_with_code_hash(db, accrued_substate, address, fork, None)
+}
+
+/// Like [`eip7702_get_code_opt`], accepting an optional pre-fetched `code_hash` for `address`
+/// (when the caller already loaded `address` in the same step, e.g. `transfer_value` on a
+/// nonzero-value tx) to skip a redundant `db.get_account(address)` lookup.
+pub(crate) fn eip7702_get_code_opt_with_code_hash(
+    db: &mut GeneralizedDatabase,
+    accrued_substate: &mut Substate,
+    address: Address,
+    fork: Fork,
+    prefetched_code_hash: Option<H256>,
+) -> Result<(bool, u64, Address, Option<Code>), VMError> {
+    let (bytecode, delegation) = match prefetched_code_hash {
+        Some(code_hash) => {
+            eip7702_peek_delegation_with_code_hash(db, accrued_substate, code_hash, fork)?
+        }
+        None => eip7702_peek_delegation(db, accrued_substate, address, fork)?,
+    };
     let Some((auth_address, access_cost)) = delegation else {
         return Ok((false, 0, address, bytecode));
     };
@@ -815,6 +841,19 @@ pub fn eip7702_peek_delegation(
         return Ok((None, None));
     }
     let code_hash = account.info.code_hash;
+    eip7702_peek_delegation_with_code_hash(db, substate, code_hash, fork)
+}
+
+#[inline]
+fn eip7702_peek_delegation_with_code_hash(
+    db: &mut GeneralizedDatabase,
+    substate: &Substate,
+    code_hash: H256,
+    fork: Fork,
+) -> Result<PeekedCode, VMError> {
+    if code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH {
+        return Ok((None, None));
+    }
     let bytecode = db.get_code(code_hash)?;
     if !code_has_delegation(bytecode.code())? {
         return Ok((
@@ -854,6 +893,100 @@ pub struct IntrinsicGas {
     /// `gas_cost::tx_calldata` over `current_call_frame.calldata`. Reused by the
     /// pre-Amsterdam floor check (same byte string, same point in execution).
     pub calldata_cost: u64,
+}
+
+/// Field-splitting implementation of [`VM::add_intrinsic_gas`] so `DefaultHook::prepare_execution`
+/// can deduct intrinsic gas without dropping its disjoint
+/// [`crate::db::gen_db::LoadedAccountSplit`] borrow on `vm.db`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "disjoint field borrow helper avoiding redundant sender HashMap lookup"
+)]
+#[inline]
+pub(crate) fn add_intrinsic_gas_fields(
+    current_call_frame: &mut crate::call_frame::CallFrame,
+    env: &Environment,
+    tx: &Transaction,
+    state_gas_used: &mut i64,
+    intrinsic_state_gas: &mut u64,
+    state_gas_reservoir: &mut u64,
+    state_gas_reservoir_initial: &mut u64,
+    state_gas_storage_set: u64,
+    intrinsic: &IntrinsicGas,
+) -> Result<(), VMError> {
+    // Intrinsic gas is the gas consumed by the transaction before the execution of the opcodes. Section 6.2 in the Yellow Paper.
+    let regular_gas = intrinsic.regular;
+    let state_gas = intrinsic.state;
+
+    let total_gas = regular_gas.checked_add(state_gas).ok_or(OutOfGas)?;
+
+    current_call_frame
+        .increase_consumed_gas(total_gas)
+        .map_err(|_| TxValidationError::IntrinsicGasTooLow)?;
+
+    // state_gas_used is i64; intrinsic state gas is bounded by tx gas limit (< i64::MAX).
+    *state_gas_used = state_gas_used
+        .checked_add(i64::try_from(state_gas).map_err(|_| InternalError::Overflow)?)
+        .ok_or(InternalError::Overflow)?;
+    // Remember the intrinsic split so we can leave it in state_gas_used on top-level
+    // error (matches EELS `tx_env.intrinsic_state_gas`, which is kept separate from
+    // `tx_output.state_gas_used` and never refunded).
+    debug_assert_eq!(*intrinsic_state_gas, 0, "intrinsic_state_gas set twice");
+    *intrinsic_state_gas = state_gas;
+
+    // EIP-8037 (Amsterdam+): compute state gas reservoir from excess gas_limit.
+    // execution_gas = what remains after all intrinsic gas; regular_gas_budget = how much
+    // regular execution gas is allowed (capped at TX_MAX_GAS_LIMIT_AMSTERDAM); the difference becomes
+    // the reservoir for drawing state gas without consuming regular gas_remaining.
+    if env.config.fork >= Fork::Amsterdam {
+        if env.is_system_call {
+            // EIP-8037: system
+            // transactions get a dedicated state-gas reservoir of
+            // `state_gas_storage_set * SYSTEM_MAX_SSTORES_PER_CALL` ON TOP of
+            // the full SYS_CALL_GAS_LIMIT regular budget — so SSTORE-heavy
+            // system contracts (EIP-2935, EIP-4788) cannot OOG on state-gas
+            // growth alone. Skip the regular reservoir computation so we don't
+            // pre-consume `gas_remaining`; EELS sets `intrinsic_regular_gas=0`
+            // and `gas=SYSTEM_TRANSACTION_GAS` for the message
+            // (amsterdam/fork.py::process_unchecked_system_transaction).
+            let sys_reservoir = state_gas_storage_set.saturating_mul(SYSTEM_MAX_SSTORES_PER_CALL);
+            *state_gas_reservoir = sys_reservoir;
+            *state_gas_reservoir_initial = sys_reservoir;
+        } else {
+            let gas_limit = tx.gas_limit();
+            let execution_gas = gas_limit.saturating_sub(total_gas);
+            let regular_gas_budget = TX_MAX_GAS_LIMIT_AMSTERDAM.saturating_sub(regular_gas);
+            // A simulation that lifted the cap (eth_call, debug_traceCall) spends its
+            // whole gas limit on execution and funds no reservoir, as geth does.
+            let gas_left = if env.disable_execution_gas_cap {
+                execution_gas
+            } else {
+                regular_gas_budget.min(execution_gas)
+            };
+            let reservoir = execution_gas.saturating_sub(gas_left);
+            if reservoir > 0 {
+                // Pre-consume reservoir from gas_remaining so GAS opcode returns <= TX_MAX_GAS_LIMIT_AMSTERDAM
+                let reservoir_i64 =
+                    i64::try_from(reservoir).map_err(|_| InternalError::Overflow)?;
+                current_call_frame.gas_remaining = current_call_frame
+                    .gas_remaining
+                    .checked_sub(reservoir_i64)
+                    .ok_or(InternalError::Overflow)?;
+                *state_gas_reservoir = reservoir;
+            }
+            // Capture initial reservoir for block-dimensional regular gas computation.
+            *state_gas_reservoir_initial = reservoir;
+        }
+
+        // EIP-8037: seed the top frame's state-gas entry baseline to the post-intrinsic
+        // value of `state_gas_used` (the intrinsic state gas was already added above).
+        // A top-level revert/halt refill (`refill_frame_state_gas`) then rolls back only
+        // the execution portion and preserves the intrinsic state gas (which EELS keeps
+        // separate as `tx_env.intrinsic_state_gas` and never refunds).
+        current_call_frame.state_gas_used_at_entry = *state_gas_used;
+    }
+
+    Ok(())
 }
 
 impl<'a> VM<'a> {
@@ -1078,7 +1211,7 @@ impl<'a> VM<'a> {
 
             // 9. Increase the nonce of authority by one.
             self.increment_account_nonce(authority_address)
-                .map_err(|_| TxValidationError::NonceIsMax)?;
+                .map_err(|e| e.unless_database(TxValidationError::NonceIsMax))?;
         }
 
         // Pre-Amsterdam legacy refund channel (Amsterdam+ leaves `refunded_gas` at 0).
@@ -1109,84 +1242,17 @@ impl<'a> VM<'a> {
     }
 
     pub fn add_intrinsic_gas(&mut self, intrinsic: &IntrinsicGas) -> Result<(), VMError> {
-        // Intrinsic gas is the gas consumed by the transaction before the execution of the opcodes. Section 6.2 in the Yellow Paper.
-
-        let regular_gas = intrinsic.regular;
-        let state_gas = intrinsic.state;
-
-        let total_gas = regular_gas.checked_add(state_gas).ok_or(OutOfGas)?;
-
-        self.current_call_frame
-            .increase_consumed_gas(total_gas)
-            .map_err(|_| TxValidationError::IntrinsicGasTooLow)?;
-
-        // state_gas_used is i64; intrinsic state gas is bounded by tx gas limit (< i64::MAX).
-        self.state_gas_used = self
-            .state_gas_used
-            .checked_add(i64::try_from(state_gas).map_err(|_| InternalError::Overflow)?)
-            .ok_or(InternalError::Overflow)?;
-        // Remember the intrinsic split so we can leave it in state_gas_used on top-level
-        // error (matches EELS `tx_env.intrinsic_state_gas`, which is kept separate from
-        // `tx_output.state_gas_used` and never refunded).
-        debug_assert_eq!(self.intrinsic_state_gas, 0, "intrinsic_state_gas set twice");
-        self.intrinsic_state_gas = state_gas;
-
-        // EIP-8037 (Amsterdam+): compute state gas reservoir from excess gas_limit.
-        // execution_gas = what remains after all intrinsic gas; regular_gas_budget = how much
-        // regular execution gas is allowed (capped at TX_MAX_GAS_LIMIT_AMSTERDAM); the difference becomes
-        // the reservoir for drawing state gas without consuming regular gas_remaining.
-        if self.env.config.fork >= Fork::Amsterdam {
-            if self.env.is_system_call {
-                // EIP-8037: system
-                // transactions get a dedicated state-gas reservoir of
-                // `state_gas_storage_set * SYSTEM_MAX_SSTORES_PER_CALL` ON TOP of
-                // the full SYS_CALL_GAS_LIMIT regular budget — so SSTORE-heavy
-                // system contracts (EIP-2935, EIP-4788) cannot OOG on state-gas
-                // growth alone. Skip the regular reservoir computation so we don't
-                // pre-consume `gas_remaining`; EELS sets `intrinsic_regular_gas=0`
-                // and `gas=SYSTEM_TRANSACTION_GAS` for the message
-                // (amsterdam/fork.py::process_unchecked_system_transaction).
-                let sys_reservoir = self
-                    .state_gas_storage_set
-                    .saturating_mul(SYSTEM_MAX_SSTORES_PER_CALL);
-                self.state_gas_reservoir = sys_reservoir;
-                self.state_gas_reservoir_initial = sys_reservoir;
-            } else {
-                let gas_limit = self.tx.gas_limit();
-                let execution_gas = gas_limit.saturating_sub(total_gas);
-                let regular_gas_budget = TX_MAX_GAS_LIMIT_AMSTERDAM.saturating_sub(regular_gas);
-                // A simulation that lifted the cap (eth_call, debug_traceCall) spends its
-                // whole gas limit on execution and funds no reservoir, as geth does.
-                let gas_left = if self.env.disable_execution_gas_cap {
-                    execution_gas
-                } else {
-                    regular_gas_budget.min(execution_gas)
-                };
-                let reservoir = execution_gas.saturating_sub(gas_left);
-                if reservoir > 0 {
-                    // Pre-consume reservoir from gas_remaining so GAS opcode returns <= TX_MAX_GAS_LIMIT_AMSTERDAM
-                    let reservoir_i64 =
-                        i64::try_from(reservoir).map_err(|_| InternalError::Overflow)?;
-                    self.current_call_frame.gas_remaining = self
-                        .current_call_frame
-                        .gas_remaining
-                        .checked_sub(reservoir_i64)
-                        .ok_or(InternalError::Overflow)?;
-                    self.state_gas_reservoir = reservoir;
-                }
-                // Capture initial reservoir for block-dimensional regular gas computation.
-                self.state_gas_reservoir_initial = reservoir;
-            }
-
-            // EIP-8037: seed the top frame's state-gas entry baseline to the post-intrinsic
-            // value of `state_gas_used` (the intrinsic state gas was already added above).
-            // A top-level revert/halt refill (`refill_frame_state_gas`) then rolls back only
-            // the execution portion and preserves the intrinsic state gas (which EELS keeps
-            // separate as `tx_env.intrinsic_state_gas` and never refunds).
-            self.current_call_frame.state_gas_used_at_entry = self.state_gas_used;
-        }
-
-        Ok(())
+        add_intrinsic_gas_fields(
+            &mut self.current_call_frame,
+            &self.env,
+            self.tx,
+            &mut self.state_gas_used,
+            &mut self.intrinsic_state_gas,
+            &mut self.state_gas_reservoir,
+            &mut self.state_gas_reservoir_initial,
+            self.state_gas_storage_set,
+            intrinsic,
+        )
     }
 
     // ==================== Gas related functions =======================
@@ -1194,147 +1260,164 @@ impl<'a> VM<'a> {
     /// For Amsterdam+, state_gas is the EIP-8037 state portion.
     /// For pre-Amsterdam, state_gas is always 0.
     pub fn get_intrinsic_gas(&self) -> Result<IntrinsicGas, VMError> {
-        // Intrinsic Gas = Calldata cost + Create cost + Base cost + Access list cost
-        let mut regular_gas: u64 = 0;
-        // Amsterdam+ intrinsic state gas is 0 (CREATE/value NEW_ACCOUNT and all EIP-7702
-        // auth state charges are levied in the atomic prepare region). Pre-Amsterdam has
-        // no state dimension. Kept as a named binding for the `IntrinsicGas` result.
-        let state_gas: u64 = 0;
-        let fork = self.env.config.fork;
+        get_intrinsic_gas_fields(&self.current_call_frame, &self.env, self.tx)
+    }
+}
 
-        // Calldata Cost
-        // 4 gas for each zero byte in the transaction data 16 gas for each non-zero byte in the transaction.
-        let calldata_cost = self
-            .current_call_frame
+/// Field-splitting implementation of [`VM::get_intrinsic_gas`] so `DefaultHook::prepare_execution`
+/// can compute intrinsic gas while holding a disjoint [`crate::db::gen_db::LoadedAccountSplit`]
+/// borrow on `vm.db`.
+#[inline]
+pub(crate) fn get_intrinsic_gas_fields(
+    current_call_frame: &crate::call_frame::CallFrame,
+    env: &Environment,
+    tx: &Transaction,
+) -> Result<IntrinsicGas, VMError> {
+    // Intrinsic Gas = Calldata cost + Create cost + Base cost + Access list cost
+    let mut regular_gas: u64 = 0;
+    // Amsterdam+ intrinsic state gas is 0 (CREATE/value NEW_ACCOUNT and all EIP-7702
+    // auth state charges are levied in the atomic prepare region). Pre-Amsterdam has
+    // no state dimension. Kept as a named binding for the `IntrinsicGas` result.
+    let state_gas: u64 = 0;
+    let fork = env.config.fork;
+
+    // Calldata Cost
+    // 4 gas for each zero byte in the transaction data 16 gas for each non-zero byte in the transaction.
+    let calldata_cost = if current_call_frame.calldata.is_empty() {
+        0
+    } else {
+        current_call_frame
             .calldata
-            .with_slice(gas_cost::tx_calldata)??;
+            .with_slice(gas_cost::tx_calldata)??
+    };
 
-        regular_gas = regular_gas.checked_add(calldata_cost).ok_or(OutOfGas)?;
+    regular_gas = regular_gas.checked_add(calldata_cost).ok_or(OutOfGas)?;
 
-        let is_create = self.is_create()?;
+    let is_create = current_call_frame.is_create;
 
-        if fork >= Fork::Amsterdam {
-            // EIP-2780 (merged EIPs#11645): resource-based intrinsic gas.
-            // The flat 21000 base is decomposed into a sender base + recipient
-            // access charge + value-transfer charge. These tx-level sender/to
-            // charges are ALWAYS the cold rate; access lists do NOT warm
-            // tx-level accounts. Because the intrinsic uses fixed constants
-            // (not substate warmth), the cold rate is applied automatically.
-            let sender = self.env.origin;
-            let to = self.tx.to();
+    if fork >= Fork::Amsterdam {
+        // EIP-2780 (merged EIPs#11645): resource-based intrinsic gas.
+        // The flat 21000 base is decomposed into a sender base + recipient
+        // access charge + value-transfer charge. These tx-level sender/to
+        // charges are ALWAYS the cold rate; access lists do NOT warm
+        // tx-level accounts. Because the intrinsic uses fixed constants
+        // (not substate warmth), the cold rate is applied automatically.
+        let sender = env.origin;
+        let to = tx.to();
 
-            // Sender base: always TX_BASE_COST_AMSTERDAM (12000).
-            regular_gas = regular_gas
-                .checked_add(tx_base_cost(fork))
-                .ok_or(OutOfGas)?;
+        // Sender base: always TX_BASE_COST_AMSTERDAM (12000).
+        regular_gas = regular_gas
+            .checked_add(tx_base_cost(fork))
+            .ok_or(OutOfGas)?;
 
-            // tx.to + tx.value recipient charge (EELS `calculate_intrinsic_cost`
-            // items 2-3), shared with `intrinsic_gas_dimensions` and the
-            // calldata-floor anchor via `recipient_regular_gas`.
-            regular_gas = regular_gas
-                .checked_add(gas_cost::recipient_regular_gas(
-                    &to,
-                    self.tx.value(),
-                    sender,
-                    fork,
-                ))
-                .ok_or(OutOfGas)?;
+        // tx.to + tx.value recipient charge (EELS `calculate_intrinsic_cost`
+        // items 2-3), shared with `intrinsic_gas_dimensions` and the
+        // calldata-floor anchor via `recipient_regular_gas`.
+        regular_gas = regular_gas
+            .checked_add(gas_cost::recipient_regular_gas(
+                &to,
+                tx.value(),
+                sender,
+                fork,
+            ))
+            .ok_or(OutOfGas)?;
 
-            // Contract-creation: NEW_ACCOUNT state gas is charged in-region by
-            // `prepare_execution` (EELS `prepare_dispatch` create branch), not
-            // at intrinsic time. Amsterdam+ create intrinsic state is 0.
-        } else {
-            // Base Cost
-            regular_gas = regular_gas.checked_add(TX_BASE_COST).ok_or(OutOfGas)?;
+        // Contract-creation: NEW_ACCOUNT state gas is charged in-region by
+        // `prepare_execution` (EELS `prepare_dispatch` create branch), not
+        // at intrinsic time. Amsterdam+ create intrinsic state is 0.
+    } else {
+        // Base Cost
+        regular_gas = regular_gas.checked_add(TX_BASE_COST).ok_or(OutOfGas)?;
 
-            // Create Cost
-            if is_create {
-                // https://eips.ethereum.org/EIPS/eip-2#specification
-                regular_gas = regular_gas.checked_add(CREATE_BASE_COST).ok_or(OutOfGas)?;
-            }
+        // Create Cost
+        if is_create {
+            // https://eips.ethereum.org/EIPS/eip-2#specification
+            regular_gas = regular_gas.checked_add(CREATE_BASE_COST).ok_or(OutOfGas)?;
         }
-
-        // EIP-3860 init code words (Shanghai+), unchanged by EIP-2780.
-        if is_create && fork >= Fork::Shanghai {
-            let number_of_words = &self.current_call_frame.calldata.len().div_ceil(WORD_SIZE);
-            let double_number_of_words: u64 = number_of_words
-                .checked_mul(2)
-                .ok_or(OutOfGas)?
-                .try_into()
-                .map_err(|_| InternalError::TypeConversion)?;
-
-            regular_gas = regular_gas
-                .checked_add(double_number_of_words)
-                .ok_or(OutOfGas)?;
-        }
-
-        // Access List Cost
-        let mut access_lists_cost: u64 = 0;
-        for (_, keys) in self.tx.access_list() {
-            access_lists_cost = access_lists_cost
-                .checked_add(gas_cost::access_list_address_cost(fork))
-                .ok_or(OutOfGas)?;
-            for _ in keys {
-                access_lists_cost = access_lists_cost
-                    .checked_add(gas_cost::access_list_storage_key_cost(fork))
-                    .ok_or(OutOfGas)?;
-            }
-        }
-
-        // EIP-7981 (Amsterdam+): access-list data bytes also contribute to the regular arm.
-        // access_list_cost += floor_tokens_in_access_list * total_cost_floor_per_token
-        // = access_list_bytes * STANDARD_TOKEN_COST * total_cost_floor_per_token
-        // Effective: +1280 per address, +2048 per storage key.
-        if fork >= Fork::Amsterdam {
-            let al_floor_tokens = floor_tokens_in_access_list(self.tx.access_list());
-            let al_data_cost = al_floor_tokens
-                .checked_mul(total_cost_floor_per_token(fork))
-                .ok_or(InternalError::Overflow)?;
-            access_lists_cost = access_lists_cost
-                .checked_add(al_data_cost)
-                .ok_or(InternalError::Overflow)?;
-        }
-
-        regular_gas = regular_gas.checked_add(access_lists_cost).ok_or(OutOfGas)?;
-
-        // Authorization List Cost
-        // `unwrap_or_default` will return an empty vec when the `authorization_list` field is None.
-        // If the vec is empty, the len will be 0, thus the authorization_list_cost is 0.
-        let amount_of_auth_tuples: u64 = match self.tx.authorization_list() {
-            None => 0,
-            Some(list) => list
-                .len()
-                .try_into()
-                .map_err(|_| InternalError::TypeConversion)?,
-        };
-
-        if fork >= Fork::Amsterdam {
-            // EIP-8038 (EELS `calculate_intrinsic_cost`): the per-auth intrinsic regular
-            // charge is only `REGULAR_PER_AUTH_BASE_COST` (`PER_AUTH_BASE_COST_AMSTERDAM`,
-            // 7816). The ACCOUNT_WRITE (regular) and NEW_ACCOUNT / AUTH_BASE (state)
-            // charges are state-dependent and levied in-region by
-            // `eip7702_set_access_code` (EELS `set_delegation`), not at intrinsic time.
-            // Amsterdam auth intrinsic state is 0.
-            let regular_auth_cost = PER_AUTH_BASE_COST_AMSTERDAM
-                .checked_mul(amount_of_auth_tuples)
-                .ok_or(InternalError::Overflow)?;
-            regular_gas = regular_gas.checked_add(regular_auth_cost).ok_or(OutOfGas)?;
-        } else {
-            let authorization_list_cost = PER_EMPTY_ACCOUNT_COST
-                .checked_mul(amount_of_auth_tuples)
-                .ok_or(InternalError::Overflow)?;
-            regular_gas = regular_gas
-                .checked_add(authorization_list_cost)
-                .ok_or(OutOfGas)?;
-        }
-
-        Ok(IntrinsicGas {
-            regular: regular_gas,
-            state: state_gas,
-            calldata_cost,
-        })
     }
 
+    // EIP-3860 init code words (Shanghai+), unchanged by EIP-2780.
+    if is_create && fork >= Fork::Shanghai {
+        let number_of_words = &current_call_frame.calldata.len().div_ceil(WORD_SIZE);
+        let double_number_of_words: u64 = number_of_words
+            .checked_mul(2)
+            .ok_or(OutOfGas)?
+            .try_into()
+            .map_err(|_| InternalError::TypeConversion)?;
+
+        regular_gas = regular_gas
+            .checked_add(double_number_of_words)
+            .ok_or(OutOfGas)?;
+    }
+
+    // Access List Cost
+    let mut access_lists_cost: u64 = 0;
+    for (_, keys) in tx.access_list() {
+        access_lists_cost = access_lists_cost
+            .checked_add(gas_cost::access_list_address_cost(fork))
+            .ok_or(OutOfGas)?;
+        for _ in keys {
+            access_lists_cost = access_lists_cost
+                .checked_add(gas_cost::access_list_storage_key_cost(fork))
+                .ok_or(OutOfGas)?;
+        }
+    }
+
+    // EIP-7981 (Amsterdam+): access-list data bytes also contribute to the regular arm.
+    // access_list_cost += floor_tokens_in_access_list * total_cost_floor_per_token
+    // = access_list_bytes * STANDARD_TOKEN_COST * total_cost_floor_per_token
+    // Effective: +1280 per address, +2048 per storage key.
+    if fork >= Fork::Amsterdam {
+        let al_floor_tokens = floor_tokens_in_access_list(tx.access_list());
+        let al_data_cost = al_floor_tokens
+            .checked_mul(total_cost_floor_per_token(fork))
+            .ok_or(InternalError::Overflow)?;
+        access_lists_cost = access_lists_cost
+            .checked_add(al_data_cost)
+            .ok_or(InternalError::Overflow)?;
+    }
+
+    regular_gas = regular_gas.checked_add(access_lists_cost).ok_or(OutOfGas)?;
+
+    // Authorization List Cost
+    // `unwrap_or_default` will return an empty vec when the `authorization_list` field is None.
+    // If the vec is empty, the len will be 0, thus the authorization_list_cost is 0.
+    let amount_of_auth_tuples: u64 = match tx.authorization_list() {
+        None => 0,
+        Some(list) => list
+            .len()
+            .try_into()
+            .map_err(|_| InternalError::TypeConversion)?,
+    };
+
+    if fork >= Fork::Amsterdam {
+        // EIP-8038 (EELS `calculate_intrinsic_cost`): the per-auth intrinsic regular
+        // charge is only `REGULAR_PER_AUTH_BASE_COST` (`PER_AUTH_BASE_COST_AMSTERDAM`,
+        // 7816). The ACCOUNT_WRITE (regular) and NEW_ACCOUNT / AUTH_BASE (state)
+        // charges are state-dependent and levied in-region by
+        // `eip7702_set_access_code` (EELS `set_delegation`), not at intrinsic time.
+        // Amsterdam auth intrinsic state is 0.
+        let regular_auth_cost = PER_AUTH_BASE_COST_AMSTERDAM
+            .checked_mul(amount_of_auth_tuples)
+            .ok_or(InternalError::Overflow)?;
+        regular_gas = regular_gas.checked_add(regular_auth_cost).ok_or(OutOfGas)?;
+    } else {
+        let authorization_list_cost = PER_EMPTY_ACCOUNT_COST
+            .checked_mul(amount_of_auth_tuples)
+            .ok_or(InternalError::Overflow)?;
+        regular_gas = regular_gas
+            .checked_add(authorization_list_cost)
+            .ok_or(OutOfGas)?;
+    }
+
+    Ok(IntrinsicGas {
+        regular: regular_gas,
+        state: state_gas,
+        calldata_cost,
+    })
+}
+
+impl<'a> VM<'a> {
     /// Calculates the minimum gas to be consumed in the transaction.
     pub fn get_min_gas_used(&self) -> Result<u64, VMError> {
         if let Some(cached) = self.cached_min_gas_used {

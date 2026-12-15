@@ -980,9 +980,23 @@ impl RLPEncode for Transaction {
         match self {
             Transaction::LegacyTransaction(t) => t.encode(buf),
             _ => {
-                self.with_canonical_bytes(|canonical| {
-                    <[u8] as RLPEncode>::encode(canonical, buf);
-                });
+                // Encode directly from the transaction's immutable fields rather than the
+                // caller-writable `cached_canonical` cell so `RLPEncode::encode` and
+                // `RLPEncode::length` always agree bit-for-bit.
+                // Non-legacy EIP-2718 canonical bytes always have length >= 2 (1-byte type
+                // prefix + RLP list), so the single-byte < 0x80 shortcut never applies.
+                let canonical_len = self.encode_canonical_len();
+                debug_assert!(canonical_len >= 2);
+                if canonical_len < 56 {
+                    buf.put_u8(ethrex_rlp::constants::RLP_NULL + canonical_len as u8);
+                } else {
+                    let bytes = canonical_len.to_be_bytes();
+                    let start = (canonical_len.leading_zeros() / 8) as usize;
+                    let len_of_len = bytes.len() - start;
+                    buf.put_u8(0xb7 + len_of_len as u8);
+                    buf.put_slice(&bytes[start..]);
+                }
+                self.encode_canonical(buf);
             }
         }
     }
@@ -991,10 +1005,10 @@ impl RLPEncode for Transaction {
         match self {
             Transaction::LegacyTransaction(t) => t.length(),
             _ => {
-                let canonical_len = self
-                    .cached_canonical_cell()
-                    .and_then(|cell| cell.get().map(Vec::len))
-                    .unwrap_or_else(|| self.encode_canonical_len());
+                // Always compute canonical length from the immutable transaction fields rather
+                // than the caller-writable `cached_canonical` cell so `RLPEncode::length` is a
+                // pure function of the transaction's fields.
+                let canonical_len = self.encode_canonical_len();
                 // Non-legacy EIP-2718 canonical bytes always have length >= 2 (1-byte type prefix
                 // + RLP list), so `bytes_length` never takes the single-byte <= 0x7f shortcut.
                 ethrex_rlp::encode::bytes_length(canonical_len, 0x80)
@@ -6272,6 +6286,50 @@ mod tests {
     fn test_eip1559_simple_transfer_size() {
         let tx = Transaction::EIP1559Transaction(EIP1559Transaction::default());
         assert_eq!(tx.encode_to_vec().len(), EIP1559_DEFAULT_SERIALIZED_LENGTH);
+    }
+
+    #[test]
+    fn rlp_encode_and_length_ignore_stale_cached_canonical_bytes() {
+        use crate::types::BlockBody;
+
+        let eip1559 = EIP1559Transaction {
+            chain_id: 1,
+            nonce: 7,
+            max_priority_fee_per_gas: 1_000_000_000,
+            max_fee_per_gas: 30_000_000_000,
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::repeat_byte(0x42)),
+            value: U256::from(12345),
+            data: Bytes::from(vec![0xab; 100]),
+            signature_r: U256::from(1),
+            signature_s: U256::from(2),
+            ..Default::default()
+        };
+        // Populate `cached_canonical` with deliberately stale bytes of a completely different length.
+        let _ = eip1559.cached_canonical.set(vec![0xff; 999]);
+        let tx = Transaction::EIP1559Transaction(eip1559);
+
+        let encoded = tx.encode_to_vec();
+        assert_eq!(
+            encoded.len(),
+            tx.length(),
+            "encoded byte length must always equal RLPEncode::length even with stale cached_canonical"
+        );
+        let decoded = Transaction::decode(&encoded).expect("transaction RLP decodes cleanly");
+        assert_eq!(decoded, tx);
+
+        // Verify `Vec<Transaction>` inside `BlockBody` encodes valid RLP with matching list length
+        // and round-trips cleanly.
+        let body = BlockBody {
+            transactions: vec![tx],
+            ommers: vec![],
+            withdrawals: Some(vec![]),
+        };
+        let encoded_body = body.encode_to_vec();
+        assert_eq!(encoded_body.len(), body.length());
+        let decoded_body =
+            BlockBody::decode(&encoded_body).expect("block body RLP round-trips cleanly");
+        assert_eq!(decoded_body, body);
     }
 
     // ── Frame Transaction (EIP-8141) tests ──
