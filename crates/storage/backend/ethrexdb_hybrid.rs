@@ -3864,7 +3864,7 @@ impl InlineMerkleV2Session for EthrexDbV2Session<'_> {
         if std::env::var_os("ETHREXDB_M28_TELEMETRY").is_some() {
             let t = &receipt.session_telemetry;
             eprintln!(
-                "[M28_TELEM] blk={} b={}/{} bp={} stor={}/{} sn={} prom={} drop={} sup={} cvar_us={} parent_us={} v4w_us={} v4p_us={} v4w_k={} coloc_us={} coloc_k={} stor_m_us={} stor_p_us={} state_m_us={} pub_us={}",
+                "[M28_TELEM] blk={} b={}/{} bp={} stor={}/{} sn={} stor_d2_hits={} stor_d3_splits={} prom={} drop={} sup={} cvar_us={} parent_us={} v4w_us={} v4p_us={} v4w_k={} coloc_us={} coloc_k={} stor_m_us={} stor_p_us={} state_m_us={} pub_us={}",
                 self.block_number,
                 t.b_ready,
                 t.b_total,
@@ -3872,6 +3872,8 @@ impl InlineMerkleV2Session for EthrexDbV2Session<'_> {
                 t.stor_ready,
                 t.stor_total,
                 t.stor_nibble_hits,
+                t.stor_d2_hits,
+                t.stor_d3_splits,
                 t.spec_promoted,
                 t.spec_dropped,
                 t.spec_superseded,
