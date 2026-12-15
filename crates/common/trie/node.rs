@@ -583,7 +583,7 @@ impl NodeRef {
                     .map(|(choice, child)| {
                         let mut local = Vec::new();
                         if matches!(child, NodeRef::Node(_, h) if h.get().is_none()) {
-                            child.commit_subtrie_simd(
+                            child.commit_subtrie_simd::<true>(
                                 path.append_new(choice as u8),
                                 &mut local,
                                 crypto,
@@ -605,7 +605,18 @@ impl NodeRef {
             }
         }
 
-        self.commit_subtrie_simd(path, acc, crypto)
+        self.commit_subtrie_simd::<true>(path, acc, crypto)
+    }
+
+    /// Encode the reconstructed portion of a snap range. The storage writer
+    /// only needs trie nodes. Flat key/value rows are generated after healing.
+    pub(crate) fn commit_range_nodes(
+        &mut self,
+        acc: &mut Vec<(Nibbles, Vec<u8>)>,
+        crypto: &(impl Crypto + ?Sized),
+    ) -> NodeHash {
+        self.ensure_unique_dirty();
+        self.commit_subtrie_simd::<false>(Nibbles::default(), acc, crypto)
     }
 
     #[allow(
@@ -613,7 +624,7 @@ impl NodeRef {
         clippy::as_conversions,
         clippy::indexing_slicing
     )]
-    fn commit_subtrie_simd(
+    fn commit_subtrie_simd<const FLAT_ROWS: bool>(
         &self,
         root_path: Nibbles,
         acc: &mut Vec<(Nibbles, Vec<u8>)>,
@@ -632,7 +643,9 @@ impl NodeRef {
             let mut buf = Vec::with_capacity(128);
             root_node.encode_into_vec(&mut buf);
             let h = *root_hash.get_or_init(|| NodeHash::from_encoded(&buf, crypto));
-            acc.push((root_path.concat(&leaf.partial), leaf.value.clone()));
+            if FLAT_ROWS {
+                acc.push((root_path.concat(&leaf.partial), leaf.value.clone()));
+            }
             acc.push((root_path, buf));
             return h;
         }
@@ -679,7 +692,13 @@ impl NodeRef {
             collected.push((depth, node_path, node, hash_lock));
         }
 
-        Self::commit_collected_nodes_simd(collected, max_depth, &depth_counts, acc, crypto);
+        Self::commit_collected_nodes_simd::<FLAT_ROWS>(
+            collected,
+            max_depth,
+            &depth_counts,
+            acc,
+            crypto,
+        );
         root_hash.get().copied().unwrap_or_default()
     }
 
@@ -838,12 +857,12 @@ impl NodeRef {
                 depth_counts[depth] += 1;
             }
         }
-        Self::commit_collected_nodes_simd(collected, max_depth, &depth_counts, acc, crypto);
+        Self::commit_collected_nodes_simd::<true>(collected, max_depth, &depth_counts, acc, crypto);
         done
     }
 
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-    fn commit_collected_nodes_simd(
+    fn commit_collected_nodes_simd<const FLAT_ROWS: bool>(
         mut collected: Vec<(usize, Nibbles, &Node, &OnceLock<NodeHash>)>,
         max_depth: usize,
         depth_counts: &[usize; 66],
@@ -859,7 +878,7 @@ impl NodeRef {
                 let mut buf = Vec::new();
                 node.encode_into_vec(&mut buf);
                 let _ = hash_lock.set(NodeHash::from_encoded(&buf, crypto));
-                if let Node::Leaf(leaf) = node {
+                if FLAT_ROWS && let Node::Leaf(leaf) = node {
                     acc.push((node_path.concat(&leaf.partial), leaf.value.clone()));
                 }
                 acc.push((node_path, buf));
@@ -939,7 +958,7 @@ impl NodeRef {
                 for (j, &cidx) in chunk.iter().enumerate() {
                     let (_, node_path, node, _) = &mut collected[cidx];
                     let node_path = core::mem::take(node_path);
-                    if let Node::Leaf(leaf) = *node {
+                    if FLAT_ROWS && let Node::Leaf(leaf) = *node {
                         acc.push((node_path.concat(&leaf.partial), leaf.value.clone()));
                     }
                     acc.push((node_path, core::mem::take(&mut encoded[j])));

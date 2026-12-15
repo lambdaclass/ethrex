@@ -16,7 +16,7 @@ use ethrex_storage::{DB_COMMIT_THRESHOLD, Store};
 use tokio::sync::RwLock;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::peer_handler::{BlockRequestOrder, HeaderFetchOutcome, PeerHandler};
 use crate::snap::constants::{
@@ -111,11 +111,25 @@ async fn request_bodies_with_retry(
 /// before its state was computed; see `apply_fork_choice`) are NOT resume points: building
 /// on them fails forever with `state root missing`, so full sync must keep and re-execute
 /// them rather than skip them as "already canonical".
+fn has_executable_block_state(store: &Store, header: &BlockHeader) -> Result<bool, SyncError> {
+    if store.is_inline_merkle_v2() {
+        Ok(
+            store.inline_merkle_v2_can_extend_block(
+                header.number,
+                header.hash(),
+                header.state_root,
+            ),
+        )
+    } else {
+        Ok(store.can_extend_state_root(header.state_root)?)
+    }
+}
+
 pub fn is_resume_point(store: &Store, header: &BlockHeader) -> Result<bool, SyncError> {
     let hash = header.hash();
     Ok(!store.try_is_block_stashed_accepted(hash)?
         && store.is_canonical_sync(hash)?
-        && store.can_extend_state_root(header.state_root)?)
+        && has_executable_block_state(store, header)?)
 }
 
 /// Whether the forkchoice head is already executed locally: its header is known, it is
@@ -139,10 +153,12 @@ pub fn sync_head_executed(store: &Store, sync_head: H256) -> Result<bool, SyncEr
     // A reachable state root alone does not show this block was executed: a header can
     // claim a root another block produced. Require that the block is canonical or was
     // executed here, as the engine API does, and that its state root is extendable.
-    Ok(
-        store.is_block_validated(header.number, sync_head, header.state_root)?
-            && store.can_extend_state_root(header.state_root)?,
-    )
+    let has_state = if store.is_inline_merkle_v2() {
+        store.has_block_state(&header)?
+    } else {
+        store.can_extend_state_root(header.state_root)?
+    };
+    Ok(store.is_block_validated(header.number, sync_head, header.state_root)? && has_state)
 }
 
 /// Hash-verified variant of [`sync_head_executed`] used by internal sync/recovery paths:
@@ -159,7 +175,11 @@ pub(crate) fn sync_head_executed_verified(
     if !store.is_block_validated(header.number, sync_head, header.state_root)? {
         return Ok(false);
     }
-    Ok(store.can_extend_state_root(header.state_root)?)
+    if store.is_inline_merkle_v2() {
+        Ok(store.has_block_state(&header)?)
+    } else {
+        Ok(store.can_extend_state_root(header.state_root)?)
+    }
 }
 
 /// Index of the first resume point in a single newest->oldest header batch, or `None` if the
@@ -1103,7 +1123,7 @@ pub(crate) async fn sync_cycle_full_with_target(
     // indefinitely, never reporting synced and answering every newPayload with SYNCING.
     if !pending_blocks.is_empty() && store.is_canonical_sync(sync_head)? {
         let parent_has_state = match store.get_block_header_by_hash(sync_head)? {
-            Some(parent) => store.can_extend_state_root(parent.state_root)?,
+            Some(parent) => has_executable_block_state(&store, &parent)?,
             None => false,
         };
         if parent_has_state {
@@ -1353,7 +1373,7 @@ pub(crate) async fn sync_cycle_full_with_target(
             }
             let resume_parent_number = start_block_number.saturating_sub(1);
             let resume_parent_has_state = match store.get_block_header(resume_parent_number)? {
-                Some(parent) => store.can_extend_state_root(parent.state_root)?,
+                Some(parent) => has_executable_block_state(&store, &parent)?,
                 None => false,
             };
             if !resume_parent_has_state {
@@ -1786,7 +1806,7 @@ pub(crate) async fn sync_cycle_full_with_target(
     if let Some(oldest_pending) = pending_blocks.first() {
         let parent_has_state =
             match store.get_block_header_by_hash(oldest_pending.header.parent_hash)? {
-                Some(parent) => store.can_extend_state_root(parent.state_root)?,
+                Some(parent) => has_executable_block_state(&store, &parent)?,
                 None => false,
             };
         if !parent_has_state {
@@ -2129,7 +2149,16 @@ async fn publish_synced_batch(
     }
     // Revalidate under `fcu_lock` that the executed tip's state is still reachable (an
     // aborted concurrent deep reorg can reset `trie_cache` without bumping `fcu_epoch`).
-    if !store.can_extend_state_root(last_block_state_root)? {
+    let state_reachable = if store.is_inline_merkle_v2() {
+        store.inline_merkle_v2_can_extend_block(
+            last_block_number,
+            last_block_hash,
+            last_block_state_root,
+        )
+    } else {
+        store.can_extend_state_root(last_block_state_root)?
+    };
+    if !state_reachable {
         warn!(
             last_block_number,
             last_block_hash = %format!("{last_block_hash:#x}"),
@@ -2278,7 +2307,6 @@ async fn add_blocks_in_batch(
             vec![None; blocks.len()]
         }
     };
-
     // Execute and publish in chunks bounded by `DB_COMMIT_THRESHOLD` while suppressing
     // speculative depth commits during execution. That guarantees:
     // 1. No unvalidated or losing speculative branch can ever promote to disk or prune
@@ -2286,12 +2314,124 @@ async fn add_blocks_in_batch(
     // 2. In-memory trie-layer depth stays bounded by `DB_COMMIT_THRESHOLD` across large
     //    sync batches because each validated chunk is drained and published canonically
     //    (triggering canonical safe-root disk commits) before the next chunk runs.
-    let chunk_cap = DB_COMMIT_THRESHOLD.max(1);
+    // On Format v2 inline-Merkle (`EthrexDB`), further bound each speculative execution chunk
+    // strictly within the available unsealed headroom (`rollback_window - fcu_lag`) so
+    // consecutive full-sync chunks never stall waiting for an FCU checkpoint and a failed chunk
+    // can never seal its canonical rollback target.
+    let chunk_cap = if store.is_inline_merkle_v2() {
+        let rollback_window = store.inline_merkle_v2_rollback_window();
+        let fcu_lag = store.inline_merkle_v2_fcu_checkpoint_lag() as usize;
+        rollback_window
+            .saturating_sub(fcu_lag)
+            .clamp(1, 64)
+            .min(DB_COMMIT_THRESHOLD.max(1))
+    } else {
+        DB_COMMIT_THRESHOLD.max(1)
+    };
+    let block_parents: Vec<u64> = blocks
+        .iter()
+        .map(|b| b.header.number.saturating_sub(1))
+        .collect();
     let mut blocks_iter = blocks.into_iter();
     let mut bals_iter = bals.into_iter();
+    let mut offset = 0usize;
     while blocks_iter.len() > 0 {
-        let chunk_blocks: Vec<Block> = blocks_iter.by_ref().take(chunk_cap).collect();
-        let chunk_bals: Vec<Option<BlockAccessList>> = bals_iter.by_ref().take(chunk_cap).collect();
+        let take = if store.is_inline_merkle_v2() {
+            let rollback_window = store.inline_merkle_v2_rollback_window();
+            let mut available =
+                rollback_window.saturating_sub(store.inline_merkle_v2_unsealed_depth());
+            if available == 0 {
+                // Step 1: reclaim any unnecessary speculative suffix above the canonical head
+                // FIRST so we never advance a durable checkpoint past a competing branch's fork
+                // point when speculative blocks alone are occupying the rollback window.
+                {
+                    let _fcu_guard = store.lock_fcu().await;
+                    let _v2_guard = store.lock_v2_branch_mutation()?;
+                    let canon_num = store.get_latest_block_number()?;
+                    if let Some(canon_hash) = store.get_canonical_block_hash_sync(canon_num)?
+                        && let Some(canon_hdr) = store.get_block_header_by_hash(canon_hash)?
+                        && store.inline_merkle_v2_head_block()
+                            != Some((canon_num, canon_hash, canon_hdr.state_root))
+                        && store.inline_merkle_v2_can_extend_block(
+                            canon_num,
+                            canon_hash,
+                            canon_hdr.state_root,
+                        )
+                    {
+                        warn!(
+                            canon_num,
+                            canon_hash = %canon_hash,
+                            unsealed_depth = store.inline_merkle_v2_unsealed_depth(),
+                            "Reclaiming speculative EthrexDB v2 suffix back to canonical head to free rollback window capacity"
+                        );
+                        store.rollback_inline_merkle_v2_to_block(
+                            canon_num,
+                            canon_hash,
+                            canon_hdr.state_root,
+                        )?;
+                    }
+                }
+                available = rollback_window.saturating_sub(store.inline_merkle_v2_unsealed_depth());
+                // Step 2: if still exhausted, advance an eligible canonical checkpoint strictly
+                // bounded by the incoming branch's lowest required parent height so FullSync
+                // never seals away the fork point needed by the incoming blocks.
+                if available == 0 {
+                    let canon_num = store.get_latest_block_number()?;
+                    let required_parent = block_parents[offset..]
+                        .iter()
+                        .copied()
+                        .min()
+                        .unwrap_or(canon_num);
+                    let flushed_limit = store
+                        .read_flushed_upto_opt()?
+                        .map_or(canon_num, |f| canon_num.min(f))
+                        .min(required_parent);
+                    let fcu_lag = store.inline_merkle_v2_fcu_checkpoint_lag();
+                    // Compare against the actual DURABLE head (not `sealed_rollback_floor`) so a
+                    // previously failed checkpoint that sealed the ring prefix without advancing
+                    // durability is cleanly retried at the same target to free rollback capacity.
+                    let durable_num = store
+                        .inline_merkle_v2_durable_head_block()
+                        .map(|(n, _, _)| n)
+                        .unwrap_or(0);
+                    let preferred = flushed_limit.saturating_sub(fcu_lag);
+                    let ckpt_num = if preferred > durable_num {
+                        preferred
+                    } else {
+                        flushed_limit
+                    };
+                    if ckpt_num > durable_num
+                        && let Some(ckpt_hash) = store.get_canonical_block_hash_sync(ckpt_num)?
+                        && let Err(err) = store.checkpoint_inline_merkle_v2_through(ckpt_hash)
+                    {
+                        warn!(
+                            ckpt_num,
+                            ckpt_hash = %ckpt_hash,
+                            durable_num,
+                            error = %err,
+                            "FullSync checkpoint retry to free EthrexDB rollback capacity failed"
+                        );
+                    }
+                    available =
+                        rollback_window.saturating_sub(store.inline_merkle_v2_unsealed_depth());
+                }
+                if available == 0 {
+                    warn!(
+                        rollback_window,
+                        unsealed_depth = store.inline_merkle_v2_unsealed_depth(),
+                        "EthrexDB v2 rollback window exhausted with no eligible canonical checkpoint or speculative suffix to reclaim; escalating to StateUnrecoverable"
+                    );
+                    drop(watcher);
+                    return Err(SyncError::StateUnrecoverable);
+                }
+            }
+            available.min(chunk_cap).min(blocks_iter.len())
+        } else {
+            chunk_cap.min(blocks_iter.len())
+        };
+        let chunk_blocks: Vec<Block> = blocks_iter.by_ref().take(take).collect();
+        let chunk_last_header = chunk_blocks.last().map(|b| b.header.clone());
+        let chunk_bals: Vec<Option<BlockAccessList>> = bals_iter.by_ref().take(take).collect();
         let is_final_chunk = final_batch && blocks_iter.len() == 0;
 
         let chunk_numbers_and_hashes = chunk_blocks
@@ -2342,6 +2482,9 @@ async fn add_blocks_in_batch(
             return Ok(BatchPublishOutcome::Stale);
         }
 
+        let chunk_prev_v2_head = store.inline_merkle_v2_head_block();
+        let chunk_v2_gen = store.inline_merkle_v2_generation();
+
         // Suppress depth-based disk commits for the entire duration of chunk execution AND
         // persist-worker drain; `run_blocks_pipeline` clones this guard into `spawn_blocking`
         // so cancellation of the async future can never release suppression early.
@@ -2378,6 +2521,14 @@ async fn add_blocks_in_batch(
                 .wait_for_persistence_idle_since(persist_err_epoch)
                 .await;
             drop(suppression_guard);
+            restore_fullsync_chunk_v2_head(
+                &store,
+                &blockchain,
+                chunk_v2_gen,
+                chunk_prev_v2_head,
+                &chunk_numbers_and_hashes,
+            )
+            .await;
             if superseded_cancellation {
                 drain_res?;
                 return Ok(BatchPublishOutcome::Stale);
@@ -2418,24 +2569,110 @@ async fn add_blocks_in_batch(
             .wait_for_persistence_idle_since(persist_err_epoch)
             .await;
         drop(suppression_guard);
-        drain_res?;
+        if let Err(err) = drain_res {
+            restore_fullsync_chunk_v2_head(
+                &store,
+                &blockchain,
+                chunk_v2_gen,
+                chunk_prev_v2_head,
+                &chunk_numbers_and_hashes,
+            )
+            .await;
+            drop(watcher);
+            return Err(err.into());
+        }
 
-        let publish_outcome = publish_synced_batch(
+        if store.is_inline_merkle_v2()
+            && let Some(ref last_hdr) = chunk_last_header
+        {
+            // A competing FullSync chunk validates via non-publishing preview (single block) or
+            // restores the prior canonical head after staging (multi-block) until canonical FCU
+            // selects the chunk. Materialize exact `chunk_last_hash` under `v2_branch_lock`
+            // immediately before publishing canonical metadata.
+            let reconcile_res = {
+                let _v2_guard = store.lock_v2_branch_mutation()?;
+                if !store.inline_merkle_v2_can_extend_block(
+                    chunk_last_number,
+                    chunk_last_hash,
+                    last_hdr.state_root,
+                ) {
+                    blockchain.reconcile_v2_state_to_block(last_hdr)
+                } else {
+                    Ok(())
+                }
+            };
+            if let Err(err) = reconcile_res {
+                restore_fullsync_chunk_v2_head(
+                    &store,
+                    &blockchain,
+                    chunk_v2_gen,
+                    chunk_prev_v2_head,
+                    &chunk_numbers_and_hashes,
+                )
+                .await;
+                drop(watcher);
+                return Err(err.into());
+            }
+        }
+
+        let publish_res = publish_synced_batch(
             &store,
             Some(peers),
             &batch_target,
             chunk_first_number,
             chunk_first_parent_hash,
-            chunk_numbers_and_hashes,
+            chunk_numbers_and_hashes.clone(),
             chunk_last_number,
             chunk_last_hash,
             chunk_last_state_root,
             blockchain.options.max_reorg_depth,
         )
-        .await?;
-        if publish_outcome == BatchPublishOutcome::Stale {
-            drop(watcher);
-            return Ok(BatchPublishOutcome::Stale);
+        .await;
+        match publish_res {
+            Ok(BatchPublishOutcome::Published) => {
+                offset = offset.saturating_add(take);
+            }
+            Ok(BatchPublishOutcome::Stale) => {
+                restore_fullsync_chunk_v2_head(
+                    &store,
+                    &blockchain,
+                    chunk_v2_gen,
+                    chunk_prev_v2_head,
+                    &chunk_numbers_and_hashes,
+                )
+                .await;
+                drop(watcher);
+                return Ok(BatchPublishOutcome::Stale);
+            }
+            Err(err) => {
+                // Only restore the previous EthrexDB head if RocksDB positively proves FCU did NOT
+                // commit `chunk_last_hash` as canonical. Abort rollback on lookup error so we never
+                // revert behind a potentially committed canonical head.
+                let committed = match store.get_canonical_block_hash_sync(chunk_last_number) {
+                    Ok(hash_opt) => hash_opt == Some(chunk_last_hash),
+                    Err(lookup_err) => {
+                        error!(
+                            chunk_last_number,
+                            chunk_last_hash = %chunk_last_hash,
+                            error = %lookup_err,
+                            "Storage error verifying canonical commit after FullSync FCU failure; skipping EthrexDB rollback"
+                        );
+                        true
+                    }
+                };
+                if !committed {
+                    restore_fullsync_chunk_v2_head(
+                        &store,
+                        &blockchain,
+                        chunk_v2_gen,
+                        chunk_prev_v2_head,
+                        &chunk_numbers_and_hashes,
+                    )
+                    .await;
+                }
+                drop(watcher);
+                return Err(err);
+            }
         }
     }
     drop(watcher);
@@ -2456,6 +2693,148 @@ async fn add_blocks_in_batch(
         last_block_hash
     );
     Ok(BatchPublishOutcome::Published)
+}
+
+/// Safely restores EthrexDB's active head after a failed FullSync chunk while strictly respecting
+/// concurrent Engine API FCU canonicalization (`fcu_lock -> v2_branch_lock`, matching
+/// `fork_choice.rs`). Never rolls back a now-canonical head or past a newer canonical head.
+async fn restore_fullsync_chunk_v2_head(
+    store: &Store,
+    blockchain: &Blockchain,
+    chunk_v2_gen: u64,
+    prev_head: Option<(u64, H256, H256)>,
+    chunk_slice: &[(u64, H256)],
+) {
+    if !store.is_inline_merkle_v2() {
+        return;
+    }
+    let _fcu_guard = store.lock_fcu().await;
+    let Ok(_v2_guard) = store.lock_v2_branch_mutation() else {
+        return;
+    };
+    if store.inline_merkle_v2_generation() != chunk_v2_gen {
+        return;
+    }
+    let Some((prev_num, prev_hash, prev_root)) = prev_head else {
+        return;
+    };
+    let Some((cur_num, cur_hash, cur_root)) = store.inline_merkle_v2_head_block() else {
+        return;
+    };
+    if (cur_num, cur_hash, cur_root) == (prev_num, prev_hash, prev_root) {
+        return;
+    }
+    if !chunk_slice
+        .iter()
+        .any(|&(n, h)| n == cur_num && h == cur_hash)
+    {
+        return;
+    }
+    let canon_latest = match store.get_latest_block_number() {
+        Ok(n) => Some(n),
+        Err(err) => {
+            error!(
+                error = %err,
+                "Failed to read latest canonical block number during FullSync chunk rollback; aborting rollback to avoid displacing canonical state"
+            );
+            return;
+        }
+    };
+    let cur_is_canonical = match store.get_canonical_block_hash_sync(cur_num) {
+        Ok(hash_opt) => {
+            canon_latest.is_some_and(|latest| cur_num <= latest) && hash_opt == Some(cur_hash)
+        }
+        Err(err) => {
+            error!(
+                cur_num,
+                cur_hash = %cur_hash,
+                error = %err,
+                "Failed to read canonical block hash during FullSync chunk rollback; aborting rollback to avoid displacing canonical state"
+            );
+            return;
+        }
+    };
+    if cur_is_canonical {
+        return;
+    }
+    let canon_hdr = match canon_latest {
+        Some(latest) => match store.get_canonical_block_hash_sync(latest) {
+            Ok(Some(h)) => match store.get_block_header_by_hash(h) {
+                Ok(hdr) => hdr,
+                Err(err) => {
+                    error!(
+                        latest,
+                        canon_hash = %h,
+                        error = %err,
+                        "Failed to read canonical header during FullSync chunk rollback; aborting rollback"
+                    );
+                    return;
+                }
+            },
+            Ok(None) => None,
+            Err(err) => {
+                error!(
+                    latest,
+                    error = %err,
+                    "Failed to read latest canonical hash during FullSync chunk rollback; aborting rollback"
+                );
+                return;
+            }
+        },
+        None => None,
+    };
+    // Prefer restoring the current canonical head whenever canonical advanced OR reorged onto an
+    // equal-height competing branch (`canon.number >= prev_num && canon.hash() != prev_hash`) so
+    // failed FullSync rollback can NEVER displace a concurrently canonicalized branch.
+    let restored = if let Some(ref canon) = canon_hdr
+        && (canon.number > prev_num || (canon.number == prev_num && canon.hash() != prev_hash))
+    {
+        blockchain
+            .reconcile_v2_state_to_block(canon)
+            .map_err(|e| e.to_string())
+    } else if prev_hash != H256::zero() {
+        match store.get_block_header_by_hash(prev_hash) {
+            Ok(Some(prev_header)) => blockchain
+                .reconcile_v2_state_to_block(&prev_header)
+                .map_err(|e| e.to_string()),
+            Ok(None) => store
+                .rollback_inline_merkle_v2_to_block(prev_num, prev_hash, prev_root)
+                .map_err(|e| e.to_string()),
+            Err(err) => {
+                error!(
+                    prev_num,
+                    prev_hash = %prev_hash,
+                    error = %err,
+                    "Failed to read previous header during FullSync chunk rollback; aborting rollback"
+                );
+                return;
+            }
+        }
+    } else {
+        store
+            .rollback_inline_merkle_v2_to_block(prev_num, prev_hash, prev_root)
+            .map_err(|e| e.to_string())
+    };
+    if let Err(rb_err) = restored {
+        warn!(
+            prev_num,
+            prev_hash = %prev_hash,
+            error = %rb_err,
+            "Failed to restore EthrexDB v2 head after FullSync chunk failure; falling back to canonical head"
+        );
+        if let Some(canon) = canon_hdr
+            && store.inline_merkle_v2_head_block()
+                != Some((canon.number, canon.hash(), canon.state_root))
+            && let Err(canon_err) = blockchain.reconcile_v2_state_to_block(&canon)
+        {
+            warn!(
+                canon_num = canon.number,
+                canon_hash = %canon.hash(),
+                error = %canon_err,
+                "Failed to restore canonical EthrexDB v2 head after FullSync chunk failure"
+            );
+        }
+    }
 }
 
 /// Executes the given blocks and stores them.

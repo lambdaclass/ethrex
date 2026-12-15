@@ -2935,6 +2935,13 @@ impl RocksDBBackend {
         Self::open_inner(path, block_cache_size, false)
     }
 
+    #[cfg(feature = "ethrexdb")]
+    pub(crate) fn sync_wal(&self) -> Result<(), StoreError> {
+        self.db
+            .flush_wal(true)
+            .map_err(|e| StoreError::Custom(format!("RocksDB flush_wal failed: {e}")))
+    }
+
     #[cfg(test)]
     pub(crate) fn open_with_stats_for_test(
         path: impl AsRef<Path>,

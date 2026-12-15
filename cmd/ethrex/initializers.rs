@@ -255,15 +255,26 @@ pub async fn init_store(datadir: impl AsRef<Path>, genesis: Genesis) -> Result<S
     init_store_with_config(datadir, genesis, StoreConfig::default()).await
 }
 
+/// Opens a Store with the supplied [`StoreConfig`] and explicit storage backend override, then
+/// loads the initial state.
+pub async fn init_store_with_config_and_backend(
+    datadir: impl AsRef<Path>,
+    genesis: Genesis,
+    config: StoreConfig,
+    backend_override: Option<&str>,
+) -> Result<Store, StoreError> {
+    let mut store = open_store_with_backend(datadir.as_ref(), backend_override, config)?;
+    store.add_initial_state(genesis).await?;
+    Ok(store)
+}
+
 /// Opens a Store with the supplied [`StoreConfig`] and loads the initial state.
 pub async fn init_store_with_config(
     datadir: impl AsRef<Path>,
     genesis: Genesis,
     config: StoreConfig,
 ) -> Result<Store, StoreError> {
-    let mut store = open_store_with_config(datadir.as_ref(), config)?;
-    store.add_initial_state(genesis).await?;
-    Ok(store)
+    init_store_with_config_and_backend(datadir, genesis, config, None).await
 }
 
 /// Like [`init_store`], but trusts a pre-existing datadir's genesis instead of
@@ -275,6 +286,19 @@ pub async fn init_store_skip_validation(
     init_store_skip_validation_with_config(datadir, genesis, StoreConfig::default()).await
 }
 
+/// Like [`init_store_with_config_and_backend`], but trusts a pre-existing datadir's genesis
+/// instead of validating it against `genesis`.
+pub async fn init_store_skip_validation_with_config_and_backend(
+    datadir: impl AsRef<Path>,
+    genesis: Genesis,
+    config: StoreConfig,
+    backend_override: Option<&str>,
+) -> Result<Store, StoreError> {
+    let mut store = open_store_with_backend(datadir.as_ref(), backend_override, config)?;
+    store.add_initial_state_skip_validation(genesis).await?;
+    Ok(store)
+}
+
 /// Like [`init_store_with_config`], but trusts a pre-existing datadir's genesis
 /// instead of validating it against `genesis`.
 pub async fn init_store_skip_validation_with_config(
@@ -282,14 +306,12 @@ pub async fn init_store_skip_validation_with_config(
     genesis: Genesis,
     config: StoreConfig,
 ) -> Result<Store, StoreError> {
-    let mut store = open_store_with_config(datadir.as_ref(), config)?;
-    store.add_initial_state_skip_validation(genesis).await?;
-    Ok(store)
+    init_store_skip_validation_with_config_and_backend(datadir, genesis, config, None).await
 }
 
 /// Initializes a pre-existing Store with default tunables. See [`load_store_with_config`].
 pub async fn load_store(datadir: &Path) -> Result<Store, StoreError> {
-    load_store_with_config(datadir, StoreConfig::default()).await
+    load_store_with_config_and_backend(datadir, StoreConfig::default(), None).await
 }
 
 /// Initializes a pre-existing Store, applying the supplied [`StoreConfig`].
@@ -297,7 +319,16 @@ pub async fn load_store_with_config(
     datadir: &Path,
     config: StoreConfig,
 ) -> Result<Store, StoreError> {
-    let store = open_store_with_config(datadir, config)?;
+    load_store_with_config_and_backend(datadir, config, None).await
+}
+
+/// Initializes a pre-existing Store with an explicit storage backend override and [`StoreConfig`].
+pub async fn load_store_with_config_and_backend(
+    datadir: &Path,
+    config: StoreConfig,
+    backend_override: Option<&str>,
+) -> Result<Store, StoreError> {
+    let store = open_store_with_backend(datadir, backend_override, config)?;
     store.load_initial_state().await?;
     Ok(store)
 }
@@ -310,12 +341,52 @@ pub fn open_store(datadir: &Path) -> Result<Store, StoreError> {
 
 /// Opens a pre-existing Store or creates a new one, applying the supplied [`StoreConfig`].
 pub fn open_store_with_config(datadir: &Path, config: StoreConfig) -> Result<Store, StoreError> {
+    open_store_with_backend(datadir, None, config)
+}
+
+/// Opens a pre-existing Store or creates a new one with an explicit optional storage backend
+/// override (`"rocksdb"` or `"ethrexdb"`), falling back to `ETHREX_STORAGE_BACKEND`.
+pub fn open_store_with_backend(
+    datadir: &Path,
+    backend_override: Option<&str>,
+    config: StoreConfig,
+) -> Result<Store, StoreError> {
     if is_memory_datadir(datadir) {
         Store::new_with_config(datadir, EngineType::InMemory, config)
     } else {
-        #[cfg(feature = "rocksdb")]
-        let engine_type = EngineType::RocksDB;
-        Store::new_with_config(datadir, engine_type, config)
+        let env_backend = std::env::var("ETHREX_STORAGE_BACKEND").ok();
+        let requested_raw = backend_override
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                env_backend
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+            });
+        let requested_backend =
+            crate::labs_self_heal::normalize_storage_backend_name(requested_raw)?;
+        match requested_backend {
+            "ethrexdb" => {
+                #[cfg(feature = "ethrexdb")]
+                {
+                    Store::new_with_config(datadir, EngineType::EthrexDbHybrid, config)
+                }
+                #[cfg(not(feature = "ethrexdb"))]
+                {
+                    Err(StoreError::Custom(
+                        "ETHREX_STORAGE_BACKEND=ethrexdb requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
+                            .to_string(),
+                    ))
+                }
+            }
+            "rocksdb" => {
+                #[cfg(feature = "rocksdb")]
+                let engine_type = EngineType::RocksDB;
+                Store::new_with_config(datadir, engine_type, config)
+            }
+            _ => unreachable!("normalize_storage_backend_name only yields rocksdb or ethrexdb"),
+        }
     }
 }
 
@@ -885,11 +956,13 @@ async fn set_sync_block(store: &Store) {
     }
 }
 
+#[allow(clippy::type_complexity)]
 pub async fn init_l1(
     opts: Options,
     log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
 ) -> eyre::Result<(
     PathBuf,
+    Option<crate::labs_self_heal::DatadirLock>,
     CancellationToken,
     CancellationToken,
     PeerTable,
@@ -903,16 +976,44 @@ pub async fn init_l1(
 
     raise_fd_limit()?;
 
-    migrate_datadir_if_needed(&opts.datadir, &datadir, &network, opts.no_migrate);
-
-    if !is_memory_datadir(&datadir) {
-        init_datadir(&datadir);
+    // Serialize any base->network datadir migration under an exclusive lock on `opts.datadir`
+    // BEFORE creating the network subdirectory `datadir` (creating `datadir` first would make
+    // `migrate_datadir_if_needed` skip migrating an existing unsuffixed database).
+    if !is_memory_datadir(&datadir) && opts.datadir != datadir && opts.datadir.exists() {
+        let _base_migration_lock = crate::labs_self_heal::DatadirLock::try_acquire(&opts.datadir)?;
+        migrate_datadir_if_needed(&opts.datadir, &datadir, &network, opts.no_migrate);
     }
+
+    // Acquire an OS-enforced, lifetime-scoped datadir lock on the effective datadir BEFORE any
+    // destructive recovery or DB open so overlapping startups or concurrent CLI tools can never
+    // mutate or wipe files underneath a live process.
+    let datadir_lock = if !is_memory_datadir(&datadir) {
+        init_datadir(&datadir);
+        Some(crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?)
+    } else {
+        None
+    };
 
     let genesis = network.get_genesis()?;
     display_chain_initialization(&genesis);
     debug!("Preloading KZG trusted setup");
     ethrex_crypto::kzg::warm_up_trusted_setup();
+
+    let requested_backend =
+        crate::labs_self_heal::normalize_storage_backend_name(Some(opts.storage_backend.as_str()))?;
+    let requested_epoch = crate::labs_self_heal::requested_data_epoch_from_env();
+    let auto_reset_on_mismatch = crate::labs_self_heal::auto_reset_on_mismatch_enabled();
+    let auto_reset_on_corrupt = crate::labs_self_heal::auto_reset_on_corrupt_enabled();
+    let max_boot_failures = crate::labs_self_heal::max_boot_failures_from_env();
+
+    if let Some(ref lock) = datadir_lock {
+        crate::labs_self_heal::prepare_datadir_for_backend_and_epoch(
+            lock,
+            requested_backend,
+            requested_epoch.as_deref(),
+            auto_reset_on_mismatch,
+        )?;
+    }
 
     // An explicit size skips memory detection entirely; the default path runs
     // it once and logs the derivation.
@@ -923,12 +1024,42 @@ pub async fn init_l1(
             .map(StoreConfig::with_rocksdb_block_cache_size)
             .unwrap_or_default()
     };
-    let store_result = if opts.skip_genesis_validation {
-        init_store_skip_validation_with_config(&datadir, genesis, store_config).await
-    } else {
-        init_store_with_config(&datadir, genesis, store_config).await
+    let open_l1_store = |genesis_arg: Genesis, cfg_arg: StoreConfig| {
+        let datadir = datadir.clone();
+        let skip_genesis = opts.skip_genesis_validation;
+        async move {
+            if skip_genesis {
+                init_store_skip_validation_with_config_and_backend(
+                    &datadir,
+                    genesis_arg,
+                    cfg_arg,
+                    Some(requested_backend),
+                )
+                .await
+            } else {
+                init_store_with_config_and_backend(
+                    &datadir,
+                    genesis_arg,
+                    cfg_arg,
+                    Some(requested_backend),
+                )
+                .await
+            }
+        }
     };
-    let store = match store_result {
+    let mut store_result = open_l1_store(genesis.clone(), store_config).await;
+    if let Err(ref err) = store_result
+        && crate::labs_self_heal::maybe_reset_on_corrupt_open_error(
+            err,
+            datadir_lock.as_ref(),
+            auto_reset_on_corrupt,
+            requested_backend,
+            requested_epoch.as_deref(),
+        )?
+    {
+        store_result = open_l1_store(genesis.clone(), store_config).await;
+    }
+    let mut store = match store_result {
         Ok(store) => store,
         // Written by a newer ethrex. The data is intact and needs no resync; the
         // fix is the binary, not the database. `removedb` is only mentioned as the
@@ -956,10 +1087,42 @@ pub async fn init_l1(
         Err(error) => return Err(eyre::eyre!("Failed to create Store: {error}")),
     };
 
-    if opts.syncmode == SyncMode::Full && !store.is_snap_recovery_in_progress()? {
-        store.generate_flatkeyvalue()?;
+    // Validate cross-DB genesis compatibility BEFORE evaluating the crash-loop circuit breaker
+    // so a protected genesis mismatch between RocksDB and EthrexDB can NEVER trigger automatic
+    // database deletion.
+    if store.is_inline_merkle_v2() {
+        store.verify_v2_genesis_compatibility()?;
     }
 
+    // Only AFTER store open + schema + chain-config + cross-DB genesis validation succeed,
+    // evaluate the crash-loop circuit breaker (so repeated downgrade or wrong-network boots can
+    // NEVER increment the counter or wipe the DB).
+    if let Some(ref lock) = datadir_lock
+        && let Some((prior_failures, threshold)) =
+            crate::labs_self_heal::crash_loop_threshold_reached(
+                &datadir,
+                auto_reset_on_corrupt,
+                max_boot_failures,
+            )
+    {
+        drop(store);
+        crate::labs_self_heal::execute_crash_loop_reset(
+            lock,
+            requested_backend,
+            requested_epoch.as_deref(),
+            prior_failures,
+            threshold,
+        )?;
+        store = open_l1_store(genesis, store_config)
+            .await
+            .map_err(|error| {
+                eyre::eyre!("Failed to reopen Store after crash-loop reset: {error}")
+            })?;
+    }
+
+    // Complete non-DB configuration/resource initialization (`set_sync_block`, `Blockchain::new`,
+    // thread-pool & mempool allocation) BEFORE arming `record_in_flight_boot` so invalid test
+    // env vars or resource/config panics can never increment the crash-loop counter.
     #[cfg(feature = "sync-test")]
     set_sync_block(&store).await;
 
@@ -988,7 +1151,100 @@ pub async fn init_l1(
         },
     );
 
-    regenerate_head_state(&store, &blockchain).await?;
+    // Read the snap-recovery marker UNCONDITIONALLY BEFORE arming `record_in_flight_boot` so an
+    // operational DB read error here (in either Full or Snap mode) can never increment the
+    // crash-loop counter without protected restoration, and reuse the result during regeneration.
+    let snap_recovery_in_progress = store.is_snap_recovery_in_progress()?;
+    let should_generate_fkv = opts.syncmode == SyncMode::Full && !snap_recovery_in_progress;
+
+    // Record this validated boot in flight strictly right before genuine DB recovery work
+    // (`generate_flatkeyvalue` + `regenerate_head_state`).
+    let mut prior_boot_state = crate::labs_self_heal::BootFailureState::default();
+    if let Some(ref lock) = datadir_lock {
+        prior_boot_state = crate::labs_self_heal::read_boot_failure_state(&datadir);
+        crate::labs_self_heal::record_in_flight_boot(
+            lock,
+            auto_reset_on_corrupt,
+            max_boot_failures,
+        )?;
+    }
+
+    if should_generate_fkv && let Err(err) = store.generate_flatkeyvalue() {
+        let report: eyre::Report = err.into();
+        if let Some(ref lock) = datadir_lock
+            && auto_reset_on_corrupt
+            && crate::labs_self_heal::is_protected_startup_error(&report)
+        {
+            crate::labs_self_heal::restore_boot_failure_state(lock, &prior_boot_state);
+        }
+        return Err(report);
+    }
+
+    let reconcile_started = std::time::Instant::now();
+    if let Err(err) =
+        regenerate_head_state_with_recovery_status(&store, &blockchain, snap_recovery_in_progress)
+            .await
+    {
+        // If head regeneration/checkpointing failed with a protected error (cross-DB chain
+        // incompatibility, disk full / ENOSPC, read-only FS, permissions, locks, OOM), restore
+        // the prior boot-failure counter so transient operational failures never trigger a DB wipe.
+        if let Some(ref lock) = datadir_lock
+            && auto_reset_on_corrupt
+            && crate::labs_self_heal::is_protected_startup_error(&err)
+        {
+            crate::labs_self_heal::restore_boot_failure_state(lock, &prior_boot_state);
+        }
+        return Err(err);
+    }
+    let reconcile_duration_ms = reconcile_started.elapsed().as_millis() as u64;
+    let canonical_head = store.get_latest_block_number().unwrap_or(0);
+    let durable_head = store
+        .inline_merkle_v2_durable_head_block()
+        .map(|(n, _, _)| n)
+        .unwrap_or(canonical_head);
+    let boot_failures = if is_memory_datadir(&datadir) {
+        0
+    } else {
+        crate::labs_self_heal::read_boot_failure_state(&datadir).consecutive_failures
+    };
+    info!(
+        version = %get_client_version_string(),
+        storage_backend = requested_backend,
+        format = if store.is_inline_merkle_v2() { "ethrexdb-v6" } else { "rocksdb" },
+        data_epoch = ?requested_epoch,
+        canonical_head,
+        durable_head,
+        lag_blocks = canonical_head.saturating_sub(durable_head),
+        reconcile_duration_ms,
+        boot_failures,
+        auto_reset_on_mismatch,
+        auto_reset_on_corrupt,
+        "Storage initialized and reconciled"
+    );
+
+    // RAII unwind/error guard covering post-recovery configuration, listener binding, JWT, and
+    // networking setup: if ANY of those steps returns an error OR panics (e.g. invalid
+    // `ETHREX_HTTP_PORT`, P2P/WS port, or JWT permissions), `Drop` restores `prior_boot_state`
+    // so operator configuration mistakes can never accumulate toward a destructive DB wipe.
+    struct BootConfigGuard<'a> {
+        lock: Option<&'a crate::labs_self_heal::DatadirLock>,
+        prior: crate::labs_self_heal::BootFailureState,
+        armed: bool,
+    }
+    impl Drop for BootConfigGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed
+                && let Some(lock) = self.lock
+            {
+                crate::labs_self_heal::restore_boot_failure_state(lock, &self.prior);
+            }
+        }
+    }
+    let mut boot_config_guard = BootConfigGuard {
+        lock: datadir_lock.as_ref(),
+        prior: prior_boot_state,
+        armed: auto_reset_on_corrupt,
+    };
 
     if !is_memory_datadir(&datadir) {
         blockchain.configure_warm_start(datadir.clone());
@@ -1033,6 +1289,11 @@ pub async fn init_l1(
 
     let peer_handler = PeerHandler::new(peer_table.clone(), initiator);
 
+    // Subscribe to canonical FCU commits BEFORE starting RPC/networking so an early committed FCU
+    // can never be swallowed into `initial_epoch` before the health monitor spawns.
+    let mut canonical_rx = store.canonical_commit_changes();
+    let initial_commit_epoch = *canonical_rx.borrow();
+
     // Track Auth-RPC shutdown completion independently of public HTTP/WS servers so
     // `server_shutdown` waits for Auth-RPC connection/classifier drain without being
     // delayed by a stalled public HTTP client before flushing the database.
@@ -1074,8 +1335,48 @@ pub async fn init_l1(
         info!("P2P is disabled");
     }
 
+    // All startup configuration, listeners, JWT, and networking succeeded; disarm the config
+    // rollback guard so only runtime crashes before healthy steady-state count toward recovery.
+    boot_config_guard.armed = false;
+    drop(boot_config_guard);
+
+    // Clear the boot-failure crash-loop counter once the node stays healthy for 60s OR completes
+    // a real canonical FCU commit (strictly observing committed canonical epoch advancement
+    // captured before RPC/P2P startup, never sync-request or diagnostic notifications).
+    if !is_memory_datadir(&datadir) && auto_reset_on_corrupt {
+        let health_datadir = datadir.clone();
+        let health_cancel = cancel_token.clone();
+        tracker.spawn(async move {
+            if *canonical_rx.borrow() > initial_commit_epoch {
+                crate::labs_self_heal::clear_boot_failures(&health_datadir);
+                return;
+            }
+            let sleep_60s = tokio::time::sleep(std::time::Duration::from_secs(60));
+            tokio::pin!(sleep_60s);
+            loop {
+                tokio::select! {
+                    _ = health_cancel.cancelled() => break,
+                    _ = &mut sleep_60s => {
+                        crate::labs_self_heal::clear_boot_failures(&health_datadir);
+                        break;
+                    }
+                    res = canonical_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        if *canonical_rx.borrow() > initial_commit_epoch {
+                            crate::labs_self_heal::clear_boot_failures(&health_datadir);
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     Ok((
         datadir.clone(),
+        datadir_lock,
         cancel_token,
         authrpc_done,
         peer_handler.peer_table,
@@ -1176,10 +1477,16 @@ pub fn migrate_datadir_if_needed(
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
 
-        // Build the list of (src, dest) pairs, skipping the network subdir itself.
+        // Build the list of (src, dest) pairs, skipping the network subdir itself and any active
+        // base datadir lock file.
         let moves: Vec<_> = entries
             .iter()
-            .filter(|entry| entry.file_name().to_string_lossy() != network_dir_name)
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                name_str != network_dir_name
+                    && name_str != crate::labs_self_heal::DATADIR_LOCK_FILENAME
+            })
             .map(|entry| (entry.path(), network_datadir.join(entry.file_name())))
             .collect();
 
@@ -1221,6 +1528,105 @@ pub async fn regenerate_head_state(
     store: &Store,
     blockchain: &Arc<Blockchain>,
 ) -> eyre::Result<()> {
+    let snap_recovery_in_progress = store.is_snap_recovery_in_progress()?;
+    regenerate_head_state_with_recovery_status(store, blockchain, snap_recovery_in_progress).await
+}
+
+async fn regenerate_head_state_with_recovery_status(
+    store: &Store,
+    blockchain: &Arc<Blockchain>,
+    snap_recovery_in_progress: bool,
+) -> eyre::Result<()> {
+    regenerate_head_state_inner(store, blockchain, snap_recovery_in_progress).await?;
+
+    // Run optional final EthrexDB durable verification on EVERY successful startup path
+    // (`InSync`, `Rewound`, already-current, replay, or replay-fallback) so zero-lag graceful
+    // restarts never silently bypass `ETHREX_VERIFY_V2_FINAL=1`.
+    if store.is_inline_merkle_v2()
+        && std::env::var("ETHREX_VERIFY_V2_FINAL")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+    {
+        let durable_head = store.inline_merkle_v2_durable_head_block();
+        let exec_head = store.inline_merkle_v2_head_block();
+        let verified_root = store.verify_inline_merkle_v2()?;
+        if let Some(root) = verified_root {
+            info!(
+                durable_block = durable_head.map(|(n, _, _)| n),
+                durable_hash = ?durable_head.map(|(_, h, _)| h),
+                durable_state_root = %format!("{root:#x}"),
+                exec_block = exec_head.map(|(n, _, _)| n),
+                exec_state_root = ?exec_head.map(|(_, _, r)| r),
+                "[VERIFY_V2_FINAL] PASS durable_state_root={root:#x}"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+async fn regenerate_head_state_inner(
+    store: &Store,
+    blockchain: &Arc<Blockchain>,
+    snap_recovery_in_progress: bool,
+) -> eyre::Result<()> {
+    // Startup Two-DB Head Reconciler for EthrexDB Format v6: compare RocksDB's canonical head
+    // against EthrexDB's durable checkpoint before walking state. Automatically rewinds RocksDB
+    // canonical/safe/finalized pointers to EthrexDB's exact durable block on SIGKILL missing-body
+    // gaps, fork mismatches, or when `ETHREX_STARTUP_REWIND_TO_DURABLE=1` is set.
+    if store.is_inline_merkle_v2() {
+        let reconcile_t0 = std::time::Instant::now();
+        let force_rewind = std::env::var("ETHREX_STARTUP_REWIND_TO_DURABLE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"));
+        let outcome = store.reconcile_v2_head_on_startup(force_rewind)?;
+        let duration_ms = reconcile_t0.elapsed().as_millis() as u64;
+        match outcome {
+            ethrex_storage::V2StartupReconcileOutcome::InSync {
+                block_number,
+                block_hash,
+            } => {
+                info!(
+                    outcome = "in_sync",
+                    block_number,
+                    block_hash = %block_hash,
+                    duration_ms,
+                    "EthrexDB startup head reconciliation complete"
+                );
+                return Ok(());
+            }
+            ethrex_storage::V2StartupReconcileOutcome::Rewound {
+                from_latest,
+                to_number,
+                to_hash,
+            } => {
+                warn!(
+                    outcome = "rewound",
+                    from_latest,
+                    to_number,
+                    to_hash = %to_hash,
+                    duration_ms,
+                    "EthrexDB startup head reconciliation rewound RocksDB to durable head"
+                );
+                return Ok(());
+            }
+            ethrex_storage::V2StartupReconcileOutcome::ReplayableLag {
+                durable_number,
+                rocks_latest,
+            } => {
+                info!(
+                    outcome = "replayable_lag",
+                    durable_number,
+                    rocks_latest,
+                    lag_blocks = rocks_latest.saturating_sub(durable_number),
+                    duration_ms,
+                    "EthrexDB durable head lags RocksDB; replaying canonical blocks"
+                );
+            }
+            ethrex_storage::V2StartupReconcileOutcome::NotApplicable => {}
+        }
+    }
+
     // Precondition: the store was opened via `add_initial_state`/`load_initial_state`,
     // which clamp `LatestBlockNumber` to `flushed_upto`. All blocks up to
     // `head_block_number` are therefore on disk; callers that skip that clamp
@@ -1228,7 +1634,7 @@ pub async fn regenerate_head_state(
     let head_block_number = store.get_latest_block_number()?;
     debug!("regenerate_head_state head clamped to durable block {head_block_number}");
 
-    if store.is_snap_recovery_in_progress()? {
+    if snap_recovery_in_progress {
         warn!(
             head_block_number,
             "Interrupted Snap state recovery detected on disk; deferring state regeneration so SnapSync can resume cleanly"
@@ -1286,8 +1692,8 @@ pub async fn regenerate_head_state(
 
     let mut current_last_header = last_header;
 
-    // Find the last block with a known state root
-    while !store.has_state_root(current_last_header.state_root)? {
+    // Find the last block with a known exact block state (avoids equal-state-root aliasing on v2/v6).
+    while !store.has_block_state(&current_last_header)? {
         if current_last_header.number == 0 {
             return Err(eyre::eyre!(
                 "Unknown state found in DB. Please run `ethrex removedb` and restart node"
@@ -1315,8 +1721,43 @@ pub async fn regenerate_head_state(
 
     info!("Regenerating state from block {last_state_number} to {head_block_number}");
 
-    // Re-apply blocks from the last known state root to the head block
+    // Re-apply blocks from the last known state root to the head block.
+    // On Format v2 inline-Merkle storage, bound unsealed replay depth by the configured rollback
+    // window (`ETHREXDB_RING_CAPACITY`) so restarting with a smaller ring capacity than the prior
+    // checkpoint lag can still replay all already-canonical blocks without exhausting the ring.
+    let v2_max_unsealed = if store.is_inline_merkle_v2() {
+        store
+            .inline_merkle_v2_rollback_window()
+            .saturating_sub(1)
+            .max(1)
+    } else {
+        usize::MAX
+    };
     for i in (last_state_number + 1)..=head_block_number {
+        if store.is_inline_merkle_v2() && store.inline_merkle_v2_unsealed_depth() >= v2_max_unsealed
+        {
+            // Every block up to `i - 1` is already durably canonical in RocksDB and materialized
+            // in EthrexDB; advance EthrexDB's durable checkpoint to free rollback headroom while
+            // keeping as much of the configured lag as fits in `v2_max_unsealed`.
+            let prev_num = i.saturating_sub(1);
+            let keep_unsealed = store
+                .inline_merkle_v2_fcu_checkpoint_lag()
+                .min(v2_max_unsealed.saturating_sub(1) as u64);
+            let floor = store.inline_merkle_v2_rollback_floor().unwrap_or(0);
+            let candidate_num = prev_num.saturating_sub(keep_unsealed);
+            let ckpt_num = if candidate_num > floor {
+                candidate_num
+            } else {
+                prev_num
+            };
+            let ckpt_hash = store
+                .get_canonical_block_hash_sync(ckpt_num)?
+                .ok_or_else(|| {
+                    eyre::eyre!("Canonical hash for block {ckpt_num} missing during recovery")
+                })?;
+            store.checkpoint_inline_merkle_v2_through(ckpt_hash)?;
+        }
+
         debug!("Re-applying block {i} to regenerate state");
 
         let mut block = store
@@ -1331,11 +1772,21 @@ pub async fn regenerate_head_state(
         // Single canonical chain: commit by depth so the in-memory trie-layer
         // backlog stays bounded (~DB_COMMIT_THRESHOLD) instead of growing with the
         // regeneration gap and OOMing on a large gap.
-        blockchain.add_block_pipeline_bounded(block, None, DB_COMMIT_THRESHOLD)?;
+        if let Err(err) = blockchain.add_block_pipeline_bounded(block, None, DB_COMMIT_THRESHOLD) {
+            if store.is_inline_merkle_v2() {
+                warn!(
+                    block_number = i,
+                    error = %err,
+                    "EthrexDB startup replay failed; rewinding RocksDB canonical pointers to EthrexDB durable head so the CL can replay cleanly"
+                );
+                store.reconcile_v2_head_on_startup(true)?;
+                return Ok(());
+            }
+            return Err(err.into());
+        }
     }
 
     info!("Finished regenerating state");
-
     Ok(())
 }
 

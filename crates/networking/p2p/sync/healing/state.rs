@@ -29,8 +29,9 @@ use crate::{
     rlpx::p2p::SNAP1_ONLY_CAPABILITIES,
     snap::{
         SnapError,
+        client::request_state_trienodes_tuned,
         constants::{HEALING_QUEUE_SOFT_LIMIT, NODE_BATCH_SIZE, SHOW_PROGRESS_INTERVAL_DURATION},
-        request_state_trienodes,
+        telemetry::SNAP_TELEMETRY,
     },
     sync::{AccountStorageRoots, SyncError, code_collector::CodeHashCollector},
     utils::current_unix_time,
@@ -68,6 +69,8 @@ impl Ord for DepthOrderedMetadata {
     }
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub async fn heal_state_trie_wrap(
     state_root: H256,
     store: Store,
@@ -76,6 +79,30 @@ pub async fn heal_state_trie_wrap(
     global_leafs_healed: &mut u64,
     storage_accounts: &mut AccountStorageRoots,
     code_hash_collector: &mut CodeHashCollector,
+) -> Result<bool, SyncError> {
+    heal_state_trie_wrap_with_barrier(
+        state_root,
+        store,
+        peers,
+        staleness_timestamp,
+        global_leafs_healed,
+        storage_accounts,
+        code_hash_collector,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn heal_state_trie_wrap_with_barrier(
+    state_root: H256,
+    store: Store,
+    peers: &PeerHandler,
+    staleness_timestamp: u64,
+    global_leafs_healed: &mut u64,
+    storage_accounts: &mut AccountStorageRoots,
+    code_hash_collector: &mut CodeHashCollector,
+    cycle_barrier: Option<std::sync::Arc<tokio::sync::RwLock<()>>>,
 ) -> Result<bool, SyncError> {
     let mut healing_done = false;
     METRICS.current_step.set(CurrentStepValue::HealingState);
@@ -90,6 +117,7 @@ pub async fn heal_state_trie_wrap(
             HashMap::new(),
             storage_accounts,
             code_hash_collector,
+            cycle_barrier.clone(),
         )
         .await?;
         if current_unix_time() > staleness_timestamp {
@@ -119,6 +147,7 @@ async fn heal_state_trie(
     mut healing_queue: StateHealingQueue,
     storage_accounts: &mut AccountStorageRoots,
     code_hash_collector: &mut CodeHashCollector,
+    cycle_barrier: Option<std::sync::Arc<tokio::sync::RwLock<()>>>,
 ) -> Result<bool, SyncError> {
     // Add the current state trie root to the pending paths. `paths` is a
     // max-heap by depth so the dispatcher always pops the deepest pending
@@ -147,10 +176,12 @@ async fn heal_state_trie(
     let mut db_joinset = tokio::task::JoinSet::new();
 
     // channel to send the tasks to the peers
-    let (task_sender, mut task_receiver) =
-        tokio::sync::mpsc::channel::<(H256, Result<Vec<Node>, SnapError>, Vec<RequestMetadata>)>(
-            1000,
-        );
+    let (task_sender, mut task_receiver) = tokio::sync::mpsc::channel::<(
+        H256,
+        Result<(Vec<Node>, u64), SnapError>,
+        Duration,
+        Vec<RequestMetadata>,
+    )>(1000);
     // Contains both nodes and their corresponding paths to heal
     let mut nodes_to_heal = Vec::new();
 
@@ -203,11 +234,11 @@ async fn heal_state_trie(
         if res.is_err() {
             empty_try_recv += 1;
         }
-        if let Ok((peer_id, response, batch)) = res {
+        if let Ok((peer_id, response, rtt, batch)) = res {
             inflight_tasks -= 1;
             match response {
                 // If the peers responded with nodes, add them to the nodes_to_heal vector
-                Ok(nodes) => {
+                Ok((nodes, verified_bytes)) => {
                     for (node, meta) in nodes.iter().zip(batch.iter()) {
                         if let Node::Leaf(node) = node {
                             let account = AccountState::decode(&node.value)?;
@@ -220,12 +251,25 @@ async fn heal_state_trie(
                                 code_hash_collector.flush_if_needed().await?;
                             }
 
-                            storage_accounts.healed_accounts.insert(account_hash);
-                            let old_value = storage_accounts
-                                .accounts_with_storage_root
-                                .get_mut(&account_hash);
-                            if let Some((old_root, _)) = old_value {
-                                *old_root = None;
+                            if account.storage_root == EMPTY_TRIE_HASH {
+                                // P0-2 / P1-4: Emptied contract must be removed from pending
+                                // storage ranges so range download never loops on EMPTY_TRIE_HASH.
+                                storage_accounts.mark_empty_storage(account_hash);
+                            } else if storage_accounts
+                                .is_verified_for_root(account_hash, account.storage_root)
+                            {
+                                storage_accounts.record_reused_storage();
+                            } else {
+                                storage_accounts
+                                    .verified_storage_roots
+                                    .remove(&account_hash);
+                                storage_accounts.healed_accounts.insert(account_hash);
+                                let old_value = storage_accounts
+                                    .accounts_with_storage_root
+                                    .get_mut(&account_hash);
+                                if let Some((old_root, _)) = old_value {
+                                    *old_root = None;
+                                }
                             }
                         }
                     }
@@ -239,13 +283,30 @@ async fn heal_state_trie(
                         .count() as u64;
                     nodes_to_heal.push((nodes, batch));
                     downloads_success += 1;
+                    peers.snap_scheduler.record_success(
+                        peer_id,
+                        verified_bytes,
+                        rtt,
+                        Instant::now(),
+                    );
+                    SNAP_TELEMETRY.record_verified_network_bytes(verified_bytes);
                     peers.peer_table.record_success(peer_id)?;
                 }
                 // If the peers failed to respond, reschedule the task by adding the batch to the paths vector
-                Err(_) => {
+                Err(err) => {
                     paths.extend(batch.into_iter().map(DepthOrderedMetadata));
                     downloads_fail += 1;
-                    peers.peer_table.record_failure(peer_id)?;
+                    if matches!(err, SnapError::InvalidHash) {
+                        peers
+                            .snap_scheduler
+                            .record_invalid_proof(peer_id, Instant::now());
+                        peers.peer_table.record_critical_failure(peer_id)?;
+                    } else {
+                        peers
+                            .snap_scheduler
+                            .record_timeout_or_empty(peer_id, rtt, Instant::now());
+                        peers.peer_table.record_failure(peer_id)?;
+                    }
                 }
             }
         }
@@ -280,9 +341,8 @@ async fn heal_state_trie(
                             .unwrap_or_default(),
                         longest_path_seen,
                     );
-                    let Some((peer_id, connection, permit)) = peers
-                        .peer_table
-                        .get_best_peer(SNAP1_ONLY_CAPABILITIES.to_vec())
+                    let Some((peer_id, connection, permit, tuning, sched_guard)) = peers
+                        .select_snap_peer(&SNAP1_ONLY_CAPABILITIES)
                         .await
                         .inspect_err(|err| {
                             debug!(err=?err, "Error requesting a peer to perform state healing")
@@ -307,7 +367,9 @@ async fn heal_state_trie(
                         }
 
                         // Sleep a bit to avoid busy polling
+                        let wait_start = Instant::now();
                         tokio::time::sleep(Duration::from_millis(10)).await;
+                        SNAP_TELEMETRY.record_wait_peer(wait_start.elapsed());
                         continue;
                     };
 
@@ -315,12 +377,21 @@ async fn heal_state_trie(
                     inflight_tasks += 1;
 
                     tokio::spawn(async move {
+                        let started = Instant::now();
                         // TODO: check errors to determine whether the current block is stale
-                        let response =
-                            request_state_trienodes(connection, permit, state_root, batch.clone())
-                                .await;
+                        let response = request_state_trienodes_tuned(
+                            connection,
+                            permit,
+                            state_root,
+                            batch.clone(),
+                            tuning.response_bytes,
+                            tuning.timeout,
+                        )
+                        .await;
+                        drop(sched_guard);
+                        let rtt = started.elapsed();
                         // TODO: add error handling
-                        tx.send((peer_id, response, batch)).await.inspect_err(
+                        tx.send((peer_id, response, rtt, batch)).await.inspect_err(
                             |err| debug!(error=?err, "Failed to send state trie nodes response"),
                         )
                     });
@@ -358,7 +429,12 @@ async fn heal_state_trie(
             {
                 result??;
             }
+            let write_guard = match &cycle_barrier {
+                Some(b) => Some(b.clone().read_owned().await),
+                None => None,
+            };
             db_joinset.spawn_blocking(move || -> Result<(), SyncError> {
+                let _guard = write_guard;
                 let mut encoded_to_write = BTreeMap::new();
                 for (path, node) in to_write {
                     for i in 0..path.len() {
@@ -369,7 +445,9 @@ async fn heal_state_trie(
                 let trie_db = store.open_direct_state_trie(EMPTY_TRIE_HASH)?;
                 let db = trie_db.db();
                 // PERF: use put_batch_no_alloc (note that it needs to remove nodes too)
+                let write_start = Instant::now();
                 db.put_batch(encoded_to_write.into_iter().collect())?;
+                SNAP_TELEMETRY.record_disk_write(write_start.elapsed());
                 Ok(())
             });
         }

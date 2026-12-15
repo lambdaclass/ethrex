@@ -16,13 +16,18 @@
 //! the pivot moves.
 
 use ethrex_common::{
-    H256,
+    H256, U256,
     constants::EMPTY_TRIE_HASH,
     types::{AccountState, BlockHeader},
 };
 use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
-use ethrex_storage::{Store, store::StorageUpdates};
+use ethrex_storage::{
+    Store,
+    api::{BulkAccountIter, BulkSlotIter, FlatStateSlotOpener},
+    error::StoreError,
+    store::StorageUpdates,
+};
 use ethrex_trie::trie_sorted::trie_from_sorted_accounts_wrap;
 use tracing::{debug, info};
 
@@ -40,6 +45,111 @@ pub async fn reconstruct_and_verify(
     flat: &FlatState,
     pivot: &BlockHeader,
 ) -> Result<(), SyncError> {
+    reconstruct_and_verify_with_mode(store, flat, pivot, false, None).await
+}
+
+/// Off-line stage and verify `flat` into an EthrexDB Format v6 staged pivot handle WITHOUT
+/// mutating live `ethrexdb.dat`, holding the snap-cycle barrier for `datadir` across blocking
+/// reconstruction. Activate under `Store::lock_fcu` via `store.activate_staged_inline_merkle_v2_pivot`.
+pub(crate) async fn reconstruct_and_stage_ethrexdb_pivot(
+    store: &Store,
+    flat: &FlatState,
+    pivot: &BlockHeader,
+    datadir: &std::path::Path,
+) -> Result<Box<dyn ethrex_storage::api::StagedInlineMerkleV2Pivot>, SyncError> {
+    let cycle_guard = super::super::snap_cycle_barrier(datadir).read_owned().await;
+    let store = store.clone();
+    let flat = flat.clone();
+    let pivot = pivot.clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = cycle_guard;
+        struct FlatStateOpener<'a>(&'a FlatState);
+
+        impl FlatStateSlotOpener for FlatStateOpener<'_> {
+            fn open_slots<'a>(
+                &'a self,
+                account_hash: H256,
+            ) -> Result<BulkSlotIter<'a>, StoreError> {
+                let iter = self.0.iter_slots(account_hash).map(|entry| {
+                    let (slot_hash, raw) = entry.map_err(|e| StoreError::Custom(e.to_string()))?;
+                    let val = U256::decode(&raw).map_err(StoreError::RLPDecode)?;
+                    Ok((slot_hash, val))
+                });
+                Ok(Box::new(iter))
+            }
+        }
+
+        let accounts: BulkAccountIter<'_> = Box::new(flat.iter_accounts().map(|entry| {
+            let (account_hash, encoded) = entry.map_err(|e| StoreError::Custom(e.to_string()))?;
+            let account = AccountState::decode(&encoded).map_err(StoreError::RLPDecode)?;
+            Ok((account_hash, account))
+        }));
+        let opener = FlatStateOpener(&flat);
+
+        let staged = match store.stage_inline_merkle_v2_pivot(
+            pivot.number,
+            pivot.hash(),
+            Some(pivot.state_root),
+            true,
+            accounts,
+            &opener,
+        ) {
+            Ok(handle) => handle,
+            Err(StoreError::StateRootMismatch(roots)) => {
+                return Err(SyncError::StateRootMismatch(roots.0, roots.1));
+            }
+            Err(err) => return Err(SyncError::Store(err)),
+        };
+        let state_root = staged.computed_root();
+        if state_root != pivot.state_root {
+            return Err(SyncError::StateRootMismatch(pivot.state_root, state_root));
+        }
+        info!(
+            block = pivot.number,
+            root = %state_root,
+            "snap/2 EthrexDB v6 staged reconstruction matches the pivot state root"
+        );
+        Ok(staged)
+    })
+    .await?
+}
+
+/// Like [`reconstruct_and_verify`], but on inline-Merkle v2 retains the durable
+/// pivot-installation manifest and previous database backup until the caller
+/// finishes RocksDB canonical activation and calls `complete_pivot_installation`,
+/// and holds the snap-cycle barrier for `datadir` across blocking reconstruction
+/// so cancellation can never race subsequent scratch cleanup.
+pub(crate) async fn reconstruct_and_verify_staged_pivot(
+    store: &Store,
+    flat: &FlatState,
+    pivot: &BlockHeader,
+    datadir: &std::path::Path,
+) -> Result<(), SyncError> {
+    reconstruct_and_verify_with_mode(store, flat, pivot, true, Some(datadir)).await
+}
+
+async fn reconstruct_and_verify_with_mode(
+    store: &Store,
+    flat: &FlatState,
+    pivot: &BlockHeader,
+    staged_pivot: bool,
+    datadir: Option<&std::path::Path>,
+) -> Result<(), SyncError> {
+    if store.is_inline_merkle_v2() {
+        let _cycle_guard = match datadir {
+            Some(dir) => Some(super::super::snap_cycle_barrier(dir).read_owned().await),
+            None => None,
+        };
+        let store = store.clone();
+        let flat = flat.clone();
+        let pivot = pivot.clone();
+        return tokio::task::spawn_blocking(move || {
+            let _guard = _cycle_guard;
+            reconstruct_and_verify_inline_merkle_v2(&store, &flat, &pivot, staged_pivot)
+        })
+        .await?;
+    }
+
     let storage_roots = build_storage_tries(store, flat).await?;
     let state_root = build_state_trie(store, flat, &storage_roots)?;
 
@@ -50,6 +160,72 @@ pub async fn reconstruct_and_verify(
         block = pivot.number,
         root = %state_root,
         "snap/2 reconstruction matches the pivot state root"
+    );
+    Ok(())
+}
+
+/// Stream `flat` directly into an inline-Merkle v2 backend (`ethrexdb` Format v6)
+/// with strictly bounded memory, staging verification, and atomic activation.
+fn reconstruct_and_verify_inline_merkle_v2(
+    store: &Store,
+    flat: &FlatState,
+    pivot: &BlockHeader,
+    staged_pivot: bool,
+) -> Result<(), SyncError> {
+    struct FlatStateOpener<'a>(&'a FlatState);
+
+    impl FlatStateSlotOpener for FlatStateOpener<'_> {
+        fn open_slots<'a>(&'a self, account_hash: H256) -> Result<BulkSlotIter<'a>, StoreError> {
+            let iter = self.0.iter_slots(account_hash).map(|entry| {
+                let (slot_hash, raw) = entry.map_err(|e| StoreError::Custom(e.to_string()))?;
+                let val = U256::decode(&raw).map_err(StoreError::RLPDecode)?;
+                Ok((slot_hash, val))
+            });
+            Ok(Box::new(iter))
+        }
+    }
+
+    let accounts: BulkAccountIter<'_> = Box::new(flat.iter_accounts().map(|entry| {
+        let (account_hash, encoded) = entry.map_err(|e| StoreError::Custom(e.to_string()))?;
+        let account = AccountState::decode(&encoded).map_err(StoreError::RLPDecode)?;
+        Ok((account_hash, account))
+    }));
+    let opener = FlatStateOpener(flat);
+
+    let load_res = if staged_pivot {
+        store.bulk_load_inline_merkle_v2_staged_pivot(
+            pivot.number,
+            pivot.hash(),
+            Some(pivot.state_root),
+            true,
+            accounts,
+            &opener,
+        )
+    } else {
+        store.bulk_load_inline_merkle_v2(
+            pivot.number,
+            pivot.hash(),
+            Some(pivot.state_root),
+            true,
+            accounts,
+            &opener,
+        )
+    };
+    let state_root = match load_res {
+        Ok(root) => root,
+        Err(StoreError::StateRootMismatch(roots)) => {
+            return Err(SyncError::StateRootMismatch(roots.0, roots.1));
+        }
+        Err(err) => return Err(SyncError::Store(err)),
+    };
+
+    if state_root != pivot.state_root {
+        return Err(SyncError::StateRootMismatch(pivot.state_root, state_root));
+    }
+    info!(
+        block = pivot.number,
+        root = %state_root,
+        "snap/2 inline-Merkle v2 reconstruction matches the pivot state root"
     );
     Ok(())
 }
@@ -92,7 +268,10 @@ async fn build_storage_tries(
 
         // Take enough slots to tell the two builders apart without materializing
         // a large contract, which is exactly the case the bulk path exists for.
-        let head: Vec<(H256, Vec<u8>)> = slots.by_ref().take(BULK_STORAGE_TRIE_SLOTS).collect();
+        let mut head: Vec<(H256, Vec<u8>)> = Vec::new();
+        for entry in slots.by_ref().take(BULK_STORAGE_TRIE_SLOTS) {
+            head.push(entry?);
+        }
         if head.is_empty() {
             // No slots means an empty storage trie, whatever root the account
             // was served with. A non-empty served root is either storage the
@@ -112,7 +291,11 @@ async fn build_storage_tries(
             for (slot_hash, value) in head {
                 trie.insert(slot_hash.0.to_vec(), value)?;
             }
-            let (storage_root, changes) = trie.collect_changes_since_last_hash(&NativeCrypto);
+            // These tries have fewer than BULK_STORAGE_TRIE_SLOTS leaves.
+            // Dispatching a parallel root commit for every small contract can
+            // cost more than hashing its children on this thread.
+            let (storage_root, changes) =
+                trie.collect_changes_since_last_hash_sequential(&NativeCrypto);
             pending_nodes += changes.len();
             pending.push((account_hash, changes));
             if pending_nodes >= STORAGE_WRITE_BATCH_NODES {
@@ -124,10 +307,25 @@ async fn build_storage_tries(
             storage_root
         } else {
             // The bulk builder writes through the trie's own db, so these nodes
-            // never join the batch above.
-            let mut sorted = head.into_iter().chain(slots);
-            trie_from_sorted_accounts_wrap(trie.db(), &mut sorted)
-                .map_err(SyncError::TrieGenerationError)?
+            // never join the batch above. Surface any underlying iterator error
+            // after consuming the stream.
+            let mut slot_failure: Option<SyncError> = None;
+            let mut sorted = head
+                .into_iter()
+                .chain(slots.filter_map(|entry| match entry {
+                    Ok(pair) => Some(pair),
+                    Err(err) => {
+                        slot_failure.get_or_insert(err);
+                        None
+                    }
+                }));
+            let root = trie_from_sorted_accounts_wrap(trie.db(), &mut sorted)
+                .map_err(SyncError::TrieGenerationError)?;
+            drop(sorted);
+            if let Some(err) = slot_failure {
+                return Err(err);
+            }
+            root
         };
 
         storage_roots.insert(account_hash, storage_root);

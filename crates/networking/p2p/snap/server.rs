@@ -83,6 +83,13 @@ pub async fn process_account_range_request_bounded(
     cancel: &CancellationToken,
 ) -> Result<AccountRange, SnapError> {
     run_snap_blocking(limiter, cancel, move |cancel| {
+        if store.is_inline_merkle_v2() {
+            return Ok(AccountRange {
+                id: request.id,
+                accounts: vec![],
+                proof: vec![],
+            });
+        }
         // `responseBytes` is a soft limit chosen by the requester; clamp it to our server
         // maximum so a peer cannot request an unbounded walk of the whole state trie
         // (a single such request buffers every account into memory before replying — OOM).
@@ -148,6 +155,13 @@ pub async fn process_storage_ranges_request_bounded(
     cancel: &CancellationToken,
 ) -> Result<StorageRanges, SnapError> {
     run_snap_blocking(limiter, cancel, move |cancel| {
+        if store.is_inline_merkle_v2() {
+            return Ok(StorageRanges {
+                id: request.id,
+                slots: vec![],
+                proof: vec![],
+            });
+        }
         // Same soft-limit clamp as the account-range handler: bound the attacker-supplied
         // budget so a peer cannot walk a contract's entire storage trie into memory.
         let byte_budget = request.response_bytes.min(MAX_RESPONSE_BYTES);
@@ -341,7 +355,7 @@ pub async fn process_trie_nodes_request_bounded(
         // Tracked across pathsets and applied *before* the lookup so an oversized pathset can't
         // blow past it in a single call.
         let mut remaining_lookups = MAX_SERVE_LOOKUPS;
-        if request.paths.is_empty() {
+        if request.paths.is_empty() || store.is_inline_merkle_v2() {
             return Ok(TrieNodes {
                 id: request.id,
                 nodes,

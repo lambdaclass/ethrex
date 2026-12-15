@@ -249,6 +249,12 @@ impl BlockDataBuffer {
         self.flushed_upto = self.flushed_upto.max(n);
     }
 
+    /// Lower or reset the buffered flush watermark directly (used only on startup rewind /
+    /// re-anchoring so a subsequent flush never rewrites a stale pre-rewind height back to disk).
+    pub fn reset_flushed_upto(&mut self, n: BlockNumber) {
+        self.flushed_upto = n;
+    }
+
     /// All unflushed blocks, ascending by number (deterministic flush order).
     pub fn flushable(&self) -> Vec<Arc<BufferedBlock>> {
         let mut out: Vec<Arc<BufferedBlock>> = self

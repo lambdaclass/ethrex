@@ -77,17 +77,15 @@ pub use self::nibbles::Nibbles;
 pub use self::ordered::OrderedTrie;
 #[cfg(feature = "std")]
 pub use self::threadpool::ThreadPool;
-pub use self::verify_range::verify_range;
+pub use self::verify_range::{verify_complete_range, verify_range, verify_range_with_nodes};
 pub use self::{
     node::{Node, NodeRef, OnceLock},
     node_hash::NodeHash,
 };
 
 pub use self::error::{ExtensionNodeErrorData, InconsistentTreeError, TrieError};
-use self::{
-    node::{BranchNode, ExtensionNode, LeafNode},
-    trie_iter::TrieIterator,
-};
+use self::node::{BranchNode, ExtensionNode, LeafNode};
+pub use self::trie_iter::TrieIterator;
 
 use ethrex_rlp::decode::RLPDecode;
 

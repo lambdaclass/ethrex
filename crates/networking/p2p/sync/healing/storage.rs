@@ -8,11 +8,12 @@ use crate::{
     },
     snap::{
         RequestStorageTrieNodesError,
+        client::request_storage_trienodes_with_timeout,
         constants::{
-            HEALING_QUEUE_SOFT_LIMIT, MAX_IN_FLIGHT_REQUESTS, MAX_RESPONSE_BYTES,
-            SHOW_PROGRESS_INTERVAL_DURATION, STORAGE_BATCH_SIZE,
+            HEALING_QUEUE_SOFT_LIMIT, MAX_IN_FLIGHT_REQUESTS, SHOW_PROGRESS_INTERVAL_DURATION,
+            STORAGE_BATCH_SIZE,
         },
-        request_storage_trienodes,
+        telemetry::SNAP_TELEMETRY,
     },
     sync::{AccountStorageRoots, SyncError},
     utils::current_unix_time,
@@ -67,6 +68,7 @@ pub type StorageHealingQueue = HashMap<StorageHealingQueueKey, StorageHealingQue
 pub struct InflightRequest {
     requests: Vec<NodeRequest>,
     peer_id: H256,
+    started_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -164,9 +166,10 @@ impl Ord for DepthOrderedRequest {
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::as_conversions,
-    clippy::expect_used
+    clippy::expect_used,
+    clippy::too_many_arguments
 )]
-pub async fn heal_storage_trie(
+pub async fn heal_storage_trie_with_barrier(
     state_root: H256,
     storage_accounts: &AccountStorageRoots,
     peers: &mut PeerHandler,
@@ -174,6 +177,7 @@ pub async fn heal_storage_trie(
     healing_queue: StorageHealingQueue,
     staleness_timestamp: u64,
     global_leafs_healed: &mut u64,
+    cycle_barrier: Option<std::sync::Arc<tokio::sync::RwLock<()>>>,
 ) -> Result<bool, SyncError> {
     METRICS.current_step.set(CurrentStepValue::HealingStorage);
     let download_queue = get_initial_downloads(&store, state_root, storage_accounts);
@@ -263,14 +267,23 @@ pub async fn heal_storage_trie(
             let to_write: Vec<_> = nodes_to_write.drain().collect();
             let store = state.store.clone();
             // NOTE: we keep only a single task in the background to avoid out of order deletes
-            if !db_joinset.is_empty() {
-                db_joinset.join_next().await;
+            if let Some(result) = db_joinset.join_next().await {
+                result??;
             }
-            db_joinset.spawn_blocking(move || {
+            let write_guard = match &cycle_barrier {
+                Some(b) => Some(b.clone().read_owned().await),
+                None => None,
+            };
+            db_joinset.spawn_blocking(move || -> Result<(), SyncError> {
+                let _guard = write_guard;
                 let mut encoded_to_write = vec![];
+                let mut persisted_leaves: u64 = 0;
                 for (hashed_account, nodes) in to_write {
                     let mut account_nodes = vec![];
                     for (path, node) in nodes {
+                        if matches!(node, Node::Leaf(_)) {
+                            persisted_leaves += 1;
+                        }
                         for i in 0..path.len() {
                             account_nodes.push((path.slice(0, i), vec![]));
                         }
@@ -279,18 +292,27 @@ pub async fn heal_storage_trie(
                     encoded_to_write.push((hashed_account, account_nodes));
                 }
                 // PERF: use put_batch_no_alloc? (it needs to remove parent nodes too)
-                spawned_rt::tasks::block_on(store.write_storage_trie_nodes_batch(encoded_to_write))
-                    .expect("db write failed");
+                let write_start = Instant::now();
+                spawned_rt::tasks::block_on(
+                    store.write_storage_trie_nodes_batch(encoded_to_write),
+                )?;
+                SNAP_TELEMETRY.record_disk_write(write_start.elapsed());
+                SNAP_TELEMETRY.record_persisted_slots(persisted_leaves);
+                Ok(())
             });
         }
 
         if is_done {
-            db_joinset.join_all().await;
+            while let Some(result) = db_joinset.join_next().await {
+                result??;
+            }
             return Ok(true);
         }
 
         if is_stale {
-            db_joinset.join_all().await;
+            while let Some(result) = db_joinset.join_next().await {
+                result??;
+            }
             state.healing_queue = HashMap::new();
             return Ok(false);
         }
@@ -379,6 +401,11 @@ pub async fn heal_storage_trie(
                         .into_iter()
                         .map(DepthOrderedRequest),
                 );
+                peers.snap_scheduler.record_timeout_or_empty(
+                    peer_id,
+                    inflight_request.started_at.elapsed(),
+                    Instant::now(),
+                );
                 peers.peer_table.record_failure(peer_id)?;
             }
         }
@@ -399,9 +426,8 @@ async fn ask_peers_for_nodes(
     logged_no_free_peers_count: &mut u32,
 ) {
     if (requests.len() as u32) < MAX_IN_FLIGHT_REQUESTS && !download_queue.is_empty() {
-        let Some((peer_id, connection, permit)) = peers
-            .peer_table
-            .get_best_peer(SNAP1_ONLY_CAPABILITIES.to_vec())
+        let Some((peer_id, connection, permit, tuning, sched_guard)) = peers
+            .select_snap_peer(&SNAP1_ONLY_CAPABILITIES)
             .await
             .inspect_err(|err| debug!(?err, "Error requesting a peer to perform storage healing"))
             .unwrap_or(None)
@@ -413,13 +439,18 @@ async fn ask_peers_for_nodes(
             }
             *logged_no_free_peers_count -= 1;
             // Sleep for a bit to avoid busy polling
+            let wait_start = Instant::now();
             tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+            SNAP_TELEMETRY.record_wait_peer(wait_start.elapsed());
             return;
         };
-        // Pop the deepest STORAGE_BATCH_SIZE items from the heap.
+        // Pop the deepest adaptive batch of items from the heap, capped at STORAGE_BATCH_SIZE
+        // (300 -> at most 600 path entries) so we stay safely below the 1,024 server lookup cap
+        // and never trigger pathset truncation.
+        let batch_size = tuning.storage_batch_size.min(STORAGE_BATCH_SIZE);
         let mut download_chunk: Vec<NodeRequest> =
-            Vec::with_capacity(STORAGE_BATCH_SIZE.min(download_queue.len()));
-        for _ in 0..STORAGE_BATCH_SIZE {
+            Vec::with_capacity(batch_size.min(download_queue.len()));
+        for _ in 0..batch_size {
             match download_queue.pop() {
                 Some(DepthOrderedRequest(req)) => download_chunk.push(req),
                 None => break,
@@ -432,20 +463,24 @@ async fn ask_peers_for_nodes(
             InflightRequest {
                 requests: inflight_requests_data,
                 peer_id,
+                started_at: Instant::now(),
             },
         );
         let gtn = GetTrieNodes {
             id: req_id,
             root_hash: state_root,
             paths,
-            bytes: MAX_RESPONSE_BYTES,
+            bytes: tuning.response_bytes,
         };
 
         let tx = task_sender.clone();
 
         requests_task_joinset.spawn(async move {
             let req_id = gtn.id;
-            let response = request_storage_trienodes(connection, permit, gtn).await;
+            let response =
+                request_storage_trienodes_with_timeout(connection, permit, gtn, tuning.timeout)
+                    .await;
+            drop(sched_guard);
             // TODO: add error handling
             tx.try_send(response).inspect_err(
                 |err| debug!(error=?err, "Failed to send state trie nodes response"),
@@ -507,9 +542,13 @@ async fn zip_requeue_node_responses_score_peer(
         return Ok(None);
     };
 
+    let rtt = request.started_at.elapsed();
     let nodes_size = trie_nodes.nodes.len();
     if nodes_size == 0 {
         *failed_downloads += 1;
+        peer_handler
+            .snap_scheduler
+            .record_timeout_or_empty(request.peer_id, rtt, Instant::now());
         peer_handler.peer_table.record_failure(request.peer_id)?;
 
         download_queue.extend(request.requests.into_iter().map(DepthOrderedRequest));
@@ -524,12 +563,19 @@ async fn zip_requeue_node_responses_score_peer(
             "Peer responded with more trie nodes than requested"
         );
         *failed_downloads += 1;
-        peer_handler.peer_table.record_failure(request.peer_id)?;
+        peer_handler
+            .snap_scheduler
+            .record_invalid_proof(request.peer_id, Instant::now());
+        peer_handler
+            .peer_table
+            .record_critical_failure(request.peer_id)?;
         download_queue.extend(request.requests.into_iter().map(DepthOrderedRequest));
         return Ok(None);
     }
 
-    if let Ok(nodes) = request
+    let verified_bytes = u64::try_from(trie_nodes.nodes.length()).unwrap_or(u64::MAX);
+    let verify_start = Instant::now();
+    let decoded = request
         .requests
         .iter()
         .zip(trie_nodes.nodes.clone())
@@ -559,8 +605,10 @@ async fn zip_requeue_node_responses_score_peer(
                 })
             }
         })
-        .collect::<Result<Vec<NodeResponse>, RLPDecodeError>>()
-    {
+        .collect::<Result<Vec<NodeResponse>, RLPDecodeError>>();
+    SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
+
+    if let Ok(nodes) = decoded {
         if request.requests.len() > nodes_size {
             download_queue.extend(
                 request
@@ -571,11 +619,23 @@ async fn zip_requeue_node_responses_score_peer(
             );
         }
         *succesful_downloads += 1;
+        peer_handler.snap_scheduler.record_success(
+            request.peer_id,
+            verified_bytes,
+            rtt,
+            Instant::now(),
+        );
+        SNAP_TELEMETRY.record_verified_network_bytes(verified_bytes);
         peer_handler.peer_table.record_success(request.peer_id)?;
         Ok(Some(nodes))
     } else {
         *failed_downloads += 1;
-        peer_handler.peer_table.record_failure(request.peer_id)?;
+        peer_handler
+            .snap_scheduler
+            .record_invalid_proof(request.peer_id, Instant::now());
+        peer_handler
+            .peer_table
+            .record_critical_failure(request.peer_id)?;
         download_queue.extend(request.requests.into_iter().map(DepthOrderedRequest));
         Ok(None)
     }

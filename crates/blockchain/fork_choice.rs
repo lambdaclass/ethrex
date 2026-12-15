@@ -52,6 +52,17 @@ async fn compute_reorg_ceiling(
     latest: u64,
     max_reorg_depth: Option<u64>,
 ) -> Result<u64, InvalidForkChoice> {
+    if store.is_inline_merkle_v2() {
+        // Hybrid EthrexDB Format v6 does not write the legacy reverse-diff journal; physical
+        // reorg capability is strictly bounded by EthrexDB's actual rollback floor
+        // (`max(durable_head, in_flight_ckpt_floor)`).
+        let floor = store.inline_merkle_v2_rollback_floor().unwrap_or(latest);
+        let physical = latest.saturating_sub(floor);
+        return Ok(match max_reorg_depth {
+            Some(d) => physical.min(d),
+            None => physical,
+        });
+    }
     // Layer-cache reach: every retained in-memory diff-layer can be unwound directly.
     let retention = store.reorg_retention()?;
 
@@ -219,7 +230,11 @@ async fn apply_fork_choice_with_hook(
             && head.number < latest
             && head.number <= stored_finalized
             && head_is_canonical
-            && store.has_state_root_memoized(head.state_root)?
+            && if store.is_inline_merkle_v2() {
+                store.has_block_state(&head)?
+            } else {
+                store.has_state_root_memoized(head.state_root)?
+            }
         {
             // Validate supplied finalized and safe pointers against the canonical ancestor
             // chain (0..=head.number) BEFORE taking the finalized-ancestor shortcut or
@@ -369,34 +384,7 @@ async fn apply_fork_choice_with_hook(
         None
     };
 
-    // 1. Verify post-state reachability for BOTH `link_header` AND `head` (when their state roots
-    //    differ on a multi-block shallow reorg `C1 -> C2`, checking only `C1` could otherwise
-    //    publish `C2` with an unreachable post-state!). On steady-state single-block FCUs
-    //    `head.state_root == link_header.state_root` short-circuits in one comparison.
-    let state_ready = if require_extendable_link {
-        store.can_extend_state_root(link_header.state_root)?
-            && (head.state_root == link_header.state_root
-                || store.can_extend_state_root(head.state_root)?)
-    } else {
-        store.has_state_root_memoized(link_header.state_root)?
-            && (head.state_root == link_header.state_root
-                || store.has_state_root_memoized(head.state_root)?)
-    };
-    if !state_ready {
-        warn!(
-            link_block=%link_block_hash,
-            link_number=%link_header.number,
-            head_number=%head.number,
-            "FCU head state not reachable from DB state. Starting sync toward head. This is expected if the consensus client is currently syncing."
-        );
-        return Err(InvalidForkChoice::StateNotReachable);
-    }
-
-    // 2. Check for stashed ACCEPTED blocks or an unexecuted non-canonical Engine API head:
-    //    - A stashed block must always route through `reorg_apply_deep` (`StateNotReachable`).
-    //    - On the Engine API path (`require_extendable_link && !head_is_canonical`), an unstashed
-    //      head with no execution record in the layer cache routes through direct replay
-    //      (`UnexecutedHead`, see #7792), which checks `missing_bodies` first.
+    // Check for stashed ACCEPTED blocks upfront via fallible lookup.
     let mut any_stashed_early = store.try_is_block_stashed_accepted(head_hash)?
         || store.try_is_block_stashed_accepted(link_block_hash)?;
     if !any_stashed_early {
@@ -407,6 +395,102 @@ async fn apply_fork_choice_with_hook(
             }
         }
     }
+    // On the Engine API path a head that is not yet canonical must also have been executed here.
+    let unexecuted_head = !any_stashed_early
+        && require_extendable_link
+        && !head_is_canonical
+        && if store.is_inline_merkle_v2() {
+            !store.is_block_validated(head.number, head_hash, head.state_root)?
+        } else {
+            !store.is_block_state_in_layer_cache(head.state_root, head_hash)?
+        };
+
+    // 1. Verify post-state reachability for BOTH `link_header` AND `head` (and on Format v2
+    //    inline-Merkle, serialize reconciliation and exact-block reachability checks under
+    //    `v2_branch_lock`, recording any displacement so a failed persistence restores prior v2).
+    let (state_ready, v2_reconcile_undo) = {
+        let _v2_branch_guard = store.lock_v2_branch_mutation()?;
+        let mut reconcile_undo: Option<(u64, (u64, H256, H256))> = None;
+        if !any_stashed_early
+            && !unexecuted_head
+            && store.is_inline_merkle_v2()
+            && let Some(blockchain) = before_commit
+            && !store.inline_merkle_v2_can_extend_block(head.number, head_hash, head.state_root)
+            && store.is_block_validated(head.number, head_hash, head.state_root)?
+        {
+            let latest_num = store.get_latest_block_number()?;
+            let canon_hdr = match store.get_canonical_block_hash_sync(latest_num)? {
+                Some(h) => store.get_block_header_by_hash(h)?,
+                None => None,
+            };
+            let can_safely_displace = match &canon_hdr {
+                Some(canon) if canon.hash() != head_hash => {
+                    store.can_restore_canonical_after_displacement(canon, &head)?
+                }
+                _ => true,
+            };
+            if can_safely_displace {
+                let v2_gen_before = store.inline_merkle_v2_generation();
+                let prev_v2_head = store.inline_merkle_v2_head_block();
+                match blockchain.reconcile_v2_state_to_block(&head) {
+                    Ok(()) => {
+                        if let Some(prev) = prev_v2_head
+                            && prev != (head.number, head_hash, head.state_root)
+                        {
+                            reconcile_undo = Some((v2_gen_before, prev));
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            head_block = %head_hash,
+                            head_number = head.number,
+                            error = %err,
+                            "Failed to reconcile EthrexDB v2 branch to forkchoice target head"
+                        );
+                        if let Some(canon) = canon_hdr.as_ref()
+                            && !store.inline_merkle_v2_can_extend_block(
+                                canon.number,
+                                canon.hash(),
+                                canon.state_root,
+                            )
+                            && let Err(restore_err) = blockchain.reconcile_v2_state_to_block(canon)
+                        {
+                            warn!(
+                                canon_num = canon.number,
+                                canon_hash = %canon.hash(),
+                                error = %restore_err,
+                                "Failed to restore canonical EthrexDB v2 head after failed forkchoice reconciliation"
+                            );
+                        }
+                    }
+                }
+            } else {
+                warn!(
+                    head_block = %head_hash,
+                    head_number = head.number,
+                    "Refusing EthrexDB v2 FCU displacement because existing canonical head is not provably restorable on persistence failure"
+                );
+            }
+        }
+        let ready = if store.is_inline_merkle_v2() {
+            if any_stashed_early || unexecuted_head {
+                false
+            } else if require_extendable_link {
+                store.inline_merkle_v2_can_extend_block(head.number, head_hash, head.state_root)
+            } else {
+                store.inline_merkle_v2_has_block(head.number, head_hash, head.state_root)
+            }
+        } else if require_extendable_link {
+            store.can_extend_state_root(link_header.state_root)?
+                && (head.state_root == link_header.state_root
+                    || store.can_extend_state_root(head.state_root)?)
+        } else {
+            store.has_state_root_memoized(link_header.state_root)?
+                && (head.state_root == link_header.state_root
+                    || store.has_state_root_memoized(head.state_root)?)
+        };
+        (ready, reconcile_undo)
+    };
     if any_stashed_early {
         warn!(
             link_block=%link_block_hash,
@@ -416,9 +500,13 @@ async fn apply_fork_choice_with_hook(
         );
         return Err(InvalidForkChoice::StateNotReachable);
     }
-    if require_extendable_link
-        && !head_is_canonical
-        && !store.is_block_state_in_layer_cache(head.state_root, head_hash)?
+    // A head that only lacks the record of its execution, on a link whose state is reachable,
+    // routes through direct replay (`UnexecutedHead`, see #7792) without starting a sync on both
+    // RocksDB and EthrexDB v2.
+    if unexecuted_head
+        && store.can_extend_state_root(link_header.state_root)?
+        && (head.state_root == link_header.state_root
+            || store.can_extend_state_root(head.state_root)?)
     {
         info!(
             %head_hash,
@@ -426,6 +514,15 @@ async fn apply_fork_choice_with_hook(
             "FCU head not executed here; executing its branch"
         );
         return Err(InvalidForkChoice::UnexecutedHead);
+    }
+    if !state_ready {
+        warn!(
+            link_block=%link_block_hash,
+            link_number=%link_header.number,
+            head_number=%head.number,
+            "FCU head state not reachable from DB state. Starting sync toward head. This is expected if the consensus client is currently syncing."
+        );
+        return Err(InvalidForkChoice::StateNotReachable);
     }
 
     // 3. On the Engine API path (`require_extendable_link && !head_is_canonical`), check body
@@ -506,6 +603,119 @@ async fn apply_fork_choice_with_hook(
             (before_commit, saved_maintenance)
         {
             blockchain.restore_fcu_pool_maintenance_if_unchanged(generation, prev_work);
+        }
+        if let (Some(blockchain), Some((v2_gen_before, (prev_num, prev_hash, _prev_root)))) =
+            (before_commit, v2_reconcile_undo)
+            && prev_hash != H256::zero()
+        {
+            // Only undo EthrexDB reconciliation when RocksDB positively proves it did NOT commit
+            // `head_hash` as durable canonical head (post-commit errors or unreadable durable-head
+            // status must NOT revert EthrexDB behind a potentially committed canonical head).
+            let safe_to_undo = match store.durable_canonical_head_hash().await {
+                Ok(committed) => committed != Some(head_hash),
+                Err(read_err) => {
+                    error!(
+                        head_block = %head_hash,
+                        prev_num,
+                        prev_hash = %prev_hash,
+                        error = %read_err,
+                        "Storage error reading durable canonical head after failed FCU; skipping EthrexDB v2 undo to avoid reverting a committed head"
+                    );
+                    false
+                }
+            };
+            if safe_to_undo
+                && let Ok(_v2_branch_guard) = store.lock_v2_branch_mutation()
+                && store.inline_merkle_v2_generation() == v2_gen_before
+                && store.inline_merkle_v2_head_block()
+                    == Some((head.number, head_hash, head.state_root))
+            {
+                // Try restoring `prev_v2_head` first; if that speculative descendant was evicted
+                // from the bounded validation registry, fall back to the canonical head whose
+                // restorability was proven by `can_restore_canonical_after_displacement`.
+                let prev_restored = match store.get_block_header_by_hash(prev_hash) {
+                    Ok(Some(prev_header)) => blockchain
+                        .reconcile_v2_state_to_block(&prev_header)
+                        .inspect_err(|err| {
+                            warn!(
+                                prev_num,
+                                prev_hash = %prev_hash,
+                                error = %err,
+                                "Failed to restore previous EthrexDB v2 head after failed forkchoice persistence"
+                            );
+                        })
+                        .is_ok(),
+                    Ok(None) => false,
+                    Err(lookup_err) => {
+                        error!(
+                            prev_num,
+                            prev_hash = %prev_hash,
+                            error = %lookup_err,
+                            "Storage error reading previous EthrexDB v2 header during FCU rollback"
+                        );
+                        false
+                    }
+                };
+                if !prev_restored {
+                    let canon_fallback = match store.get_latest_block_number() {
+                        Ok(n) => match store.get_canonical_block_hash_sync(n) {
+                            Ok(Some(h)) => match store.get_block_header_by_hash(h) {
+                                Ok(hdr) => hdr,
+                                Err(lookup_err) => {
+                                    error!(
+                                        canon_num = n,
+                                        canon_hash = %h,
+                                        error = %lookup_err,
+                                        "Storage error reading canonical header during FCU rollback"
+                                    );
+                                    None
+                                }
+                            },
+                            Ok(None) => None,
+                            Err(lookup_err) => {
+                                error!(
+                                    canon_num = n,
+                                    error = %lookup_err,
+                                    "Storage error reading canonical hash during FCU rollback"
+                                );
+                                None
+                            }
+                        },
+                        Err(lookup_err) => {
+                            error!(
+                                error = %lookup_err,
+                                "Storage error reading latest canonical height during FCU rollback"
+                            );
+                            None
+                        }
+                    };
+                    if let Some(canon_hdr) = canon_fallback {
+                        if let Err(restore_err) = blockchain.reconcile_v2_state_to_block(&canon_hdr)
+                        {
+                            warn!(
+                                prev_num,
+                                prev_hash = %prev_hash,
+                                canon_num = canon_hdr.number,
+                                canon_hash = %canon_hdr.hash(),
+                                error = %restore_err,
+                                "Failed to restore previous or canonical EthrexDB v2 head after failed forkchoice persistence"
+                            );
+                        }
+                    } else {
+                        warn!(
+                            prev_num,
+                            prev_hash = %prev_hash,
+                            "Failed to restore previous EthrexDB v2 head after failed forkchoice persistence (no canonical fallback header)"
+                        );
+                    }
+                }
+            }
+        }
+        if matches!(
+            &err,
+            StoreError::Custom(msg) if msg.starts_with("ethrexdb v2 FCU state unreachable:")
+        ) {
+            return Err(InvalidForkChoice::StateNotReachable);
         }
         return Err(err.into());
     }
@@ -1113,7 +1323,25 @@ async fn reorg_apply_deep(
         let pivot_extendable = if !head_is_canonical {
             match store.get_canonical_block_hash_sync(pivot_number)? {
                 Some(pivot_hash) => match store.get_block_header_by_hash(pivot_hash)? {
-                    Some(pivot_header) => store.can_extend_state_root(pivot_header.state_root)?,
+                    Some(pivot_header) => {
+                        let extendable = store.can_extend_block_state(&pivot_header)?;
+                        if extendable && store.is_inline_merkle_v2() {
+                            let latest_num = store.get_latest_block_number()?;
+                            let canon_hdr = match store.get_canonical_block_hash_sync(latest_num)? {
+                                Some(h) => store.get_block_header_by_hash(h)?,
+                                None => None,
+                            };
+                            match canon_hdr {
+                                Some(canon_hdr) => store.can_restore_canonical_after_displacement(
+                                    &canon_hdr,
+                                    &pivot_header,
+                                )?,
+                                None => true,
+                            }
+                        } else {
+                            extendable
+                        }
+                    }
                     None => false,
                 },
                 None => false,
@@ -1136,8 +1364,110 @@ async fn reorg_apply_deep(
                 "replaying an unexecuted branch directly from an extendable pivot"
             );
             let persist_err_epoch = store.persistence_error_epoch();
+            let v2_stashed_undo = if store.is_inline_merkle_v2() {
+                let _v2_guard = store.lock_v2_branch_mutation()?;
+                let v2_gen_before = store.inline_merkle_v2_generation();
+                store
+                    .inline_merkle_v2_head_block()
+                    .map(|prev| (v2_gen_before, prev))
+            } else {
+                None
+            };
+            let stashed_branch_hashes: Vec<H256> = store
+                .get_canonical_block_hash_sync(pivot_number)?
+                .into_iter()
+                .chain(replay_iter.iter().map(|&(_, h)| h))
+                .collect();
+            let restore_v2_stashed_branch = |undo: Option<(u64, (u64, H256, H256))>| {
+                if let Some((v2_gen_before, (prev_num, prev_hash, prev_root))) = undo
+                    && prev_hash != H256::zero()
+                    && let Ok(_v2_guard) = store.lock_v2_branch_mutation()
+                    && store.inline_merkle_v2_generation() == v2_gen_before
+                    && let Some(cur_head) = store.inline_merkle_v2_head_block()
+                    && cur_head != (prev_num, prev_hash, prev_root)
+                    && stashed_branch_hashes.contains(&cur_head.1)
+                {
+                    let prev_restored = match store.get_block_header_by_hash(prev_hash) {
+                        Ok(Some(prev_header)) => blockchain
+                            .reconcile_v2_state_to_block(&prev_header)
+                            .inspect_err(|err| {
+                                warn!(
+                                    prev_num,
+                                    prev_hash = %prev_hash,
+                                    error = %err,
+                                    "Failed to restore previous EthrexDB v2 head after failed stashed-branch replay"
+                                );
+                            })
+                            .is_ok(),
+                        Ok(None) => false,
+                        Err(lookup_err) => {
+                            error!(
+                                prev_num,
+                                prev_hash = %prev_hash,
+                                error = %lookup_err,
+                                "Storage error reading previous EthrexDB v2 header during stashed-branch rollback"
+                            );
+                            false
+                        }
+                    };
+                    if !prev_restored {
+                        let canon_fallback = match store.get_latest_block_number() {
+                            Ok(n) => match store.get_canonical_block_hash_sync(n) {
+                                Ok(Some(h)) => match store.get_block_header_by_hash(h) {
+                                    Ok(hdr) => hdr,
+                                    Err(lookup_err) => {
+                                        error!(
+                                            canon_num = n,
+                                            canon_hash = %h,
+                                            error = %lookup_err,
+                                            "Storage error reading canonical header during stashed-branch rollback"
+                                        );
+                                        None
+                                    }
+                                },
+                                Ok(None) => None,
+                                Err(lookup_err) => {
+                                    error!(
+                                        canon_num = n,
+                                        error = %lookup_err,
+                                        "Storage error reading canonical hash during stashed-branch rollback"
+                                    );
+                                    None
+                                }
+                            },
+                            Err(lookup_err) => {
+                                error!(
+                                    error = %lookup_err,
+                                    "Storage error reading latest canonical height during stashed-branch rollback"
+                                );
+                                None
+                            }
+                        };
+                        if let Some(canon_hdr) = canon_fallback {
+                            if let Err(restore_err) =
+                                blockchain.reconcile_v2_state_to_block(&canon_hdr)
+                            {
+                                warn!(
+                                    prev_num,
+                                    prev_hash = %prev_hash,
+                                    canon_num = canon_hdr.number,
+                                    canon_hash = %canon_hdr.hash(),
+                                    error = %restore_err,
+                                    "Failed to restore previous or canonical EthrexDB v2 head after failed stashed-branch replay"
+                                );
+                            }
+                        } else {
+                            warn!(
+                                prev_num,
+                                prev_hash = %prev_hash,
+                                "Failed to restore previous EthrexDB v2 head after failed stashed-branch replay (no canonical fallback header)"
+                            );
+                        }
+                    }
+                }
+            };
             let handle = tokio::runtime::Handle::current();
-            std::thread::scope(|scope| {
+            if let Err(err) = std::thread::scope(|scope| {
                 std::thread::Builder::new()
                     .name("side-branch-replay".to_string())
                     .stack_size(DEEP_REORG_REPLAY_STACK_SIZE)
@@ -1152,12 +1482,47 @@ async fn reorg_apply_deep(
                     })?
                     .join()
                     .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-            })?;
+            }) {
+                restore_v2_stashed_branch(v2_stashed_undo);
+                return Err(err);
+            }
             // Drain replay-submitted asynchronous persistence (and verify no deferred error
             // occurred since `persist_err_epoch`) BEFORE committing canonical mappings.
-            store
+            if let Err(err) = store
                 .wait_for_persistence_idle_since(persist_err_epoch)
-                .await?;
+                .await
+            {
+                restore_v2_stashed_branch(v2_stashed_undo);
+                return Err(err.into());
+            }
+
+            if store.is_inline_merkle_v2() {
+                // Single-block competing sibling replay validates via non-publishing `begin_branch`
+                // preview without displacing the active EthrexDB head; materialize exact `head`
+                // before publishing canonical metadata.
+                let reconcile_res = {
+                    let _v2_guard = store.lock_v2_branch_mutation()?;
+                    if !store.inline_merkle_v2_can_extend_block(
+                        head.number,
+                        head_hash,
+                        head.state_root,
+                    ) {
+                        blockchain.reconcile_v2_state_to_block(&head)
+                    } else {
+                        Ok(())
+                    }
+                };
+                if let Err(err) = reconcile_res {
+                    warn!(
+                        head_block = %head_hash,
+                        head_number = head.number,
+                        error = %err,
+                        "Failed to materialize EthrexDB v2 head after stashed-branch replay"
+                    );
+                    restore_v2_stashed_branch(v2_stashed_undo);
+                    return Err(InvalidForkChoice::StateNotReachable);
+                }
+            }
 
             // A payload already in flight when this pass claimed the reorg slot can still
             // commit while the replay runs and move the disk past the pivot. Publish the
@@ -1166,18 +1531,31 @@ async fn reorg_apply_deep(
             // is put off (SYNCING, no sync): the replay itself succeeded, which on
             // main published the head without a sync, and the retry takes the path that
             // now applies.
-            if !store.can_extend_state_root(head.state_root)? {
+            if !store.can_extend_block_state(&head)? {
                 warn!(%head_hash, "side-branch: head state unreachable after direct replay");
+                restore_v2_stashed_branch(v2_stashed_undo);
                 return Err(InvalidForkChoice::ReorgDeferred);
             }
 
             let safe_res = if !safe_hash.is_zero() {
-                store.get_block_header_by_hash(safe_hash)?
+                match store.get_block_header_by_hash(safe_hash) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        restore_v2_stashed_branch(v2_stashed_undo);
+                        return Err(err.into());
+                    }
+                }
             } else {
                 None
             };
             let finalized_res = if !finalized_hash.is_zero() {
-                store.get_block_header_by_hash(finalized_hash)?
+                match store.get_block_header_by_hash(finalized_hash) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        restore_v2_stashed_branch(v2_stashed_undo);
+                        return Err(err.into());
+                    }
+                }
             } else {
                 None
             };
@@ -1197,6 +1575,26 @@ async fn reorg_apply_deep(
             {
                 if let Some(prev_work) = saved_pending {
                     blockchain.restore_fcu_pool_maintenance_if_unchanged(saved_gen, prev_work);
+                }
+                let safe_to_undo = match store.durable_canonical_head_hash().await {
+                    Ok(committed) => committed != Some(head_hash),
+                    Err(read_err) => {
+                        error!(
+                            head_block = %head_hash,
+                            error = %read_err,
+                            "Storage error reading durable canonical head after failed stashed-branch FCU; skipping EthrexDB v2 undo"
+                        );
+                        false
+                    }
+                };
+                if safe_to_undo {
+                    restore_v2_stashed_branch(v2_stashed_undo);
+                }
+                if matches!(
+                    &err,
+                    StoreError::Custom(msg) if msg.starts_with("ethrexdb v2 FCU state unreachable:")
+                ) {
+                    return Err(InvalidForkChoice::StateNotReachable);
                 }
                 return Err(err.into());
             }

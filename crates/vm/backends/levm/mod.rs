@@ -6672,17 +6672,15 @@ pub(crate) fn timed_store_read<T>(read: impl FnOnce() -> T) -> T {
             position,
             slow_reads,
             posted,
-        }) => {
-            if cold && !posted.get() {
-                let n = slow_reads.get().saturating_add(1);
-                slow_reads.set(n);
-                if n == READ_AHEAD_AFTER_COLD_READS {
-                    posted.set(true);
-                    read_ahead.post_wave1(*position);
-                }
+        }) if cold && !posted.get() => {
+            let n = slow_reads.get().saturating_add(1);
+            slow_reads.set(n);
+            if n == READ_AHEAD_AFTER_COLD_READS {
+                posted.set(true);
+                read_ahead.post_wave1(*position);
             }
         }
-        None => {}
+        Some(ReadAheadWatcher::Wave1 { .. }) | None => {}
     });
     value
 }
@@ -11551,6 +11549,14 @@ pub trait WarmWritesSink: Sync {
     fn remaining_budget(&self) -> (usize, usize) {
         (usize::MAX, usize::MAX)
     }
+
+    /// Whether this sink should remain active on warm `<= 16`-CPU hosts (e.g. `ethrexdb` Format v2
+    /// Wave-1 pre-merkle prefetch whose per-unit submit cost is ~40 ns off Core 0, unlike RocksDB
+    /// trie-node BFS). Defaults to `false` so RocksDB `SpeculativeTrieBatch` keeps its exact
+    /// upstream `cold || fast_cpus >= 24` gate.
+    fn always_active(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(feature = "rayon")]
@@ -13935,10 +13941,35 @@ impl LEVM {
             }
 
             let remaining_txs = n_txs.saturating_sub(tx_idx + 1);
-            let flush_threshold = if remaining_txs <= 16 { 4 } else { 8 };
+            let tight_stream = {
+                #[cfg(feature = "ethrexdb")]
+                {
+                    static TIGHT_STREAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    *TIGHT_STREAM.get_or_init(|| {
+                        if let Ok(v) = std::env::var("ETHREXDB_TIGHT_STREAM") {
+                            return matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON");
+                        }
+                        std::env::var("ETHREX_STORAGE_BACKEND")
+                            .ok()
+                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("ethrexdb"))
+                    })
+                }
+                #[cfg(not(feature = "ethrexdb"))]
+                {
+                    false
+                }
+            };
+            let flush_threshold = if tight_stream {
+                if remaining_txs <= 16 { 0 } else { 1 }
+            } else if remaining_txs <= 16 {
+                4
+            } else {
+                8
+            };
             gas_since_last_flush = gas_since_last_flush.saturating_add(report.gas_used);
 
-            let queue_idle = queue_length.load(Ordering::Relaxed) == 0;
+            let qlen = queue_length.load(Ordering::Relaxed);
+            let queue_idle = if tight_stream { qlen <= 2 } else { qlen == 0 };
             let dirty_slots = db.pending_dirty_storage_len();
             if should_flush_streaming_transitions(
                 queue_idle,
@@ -16324,8 +16355,9 @@ impl LEVM {
         }
         let cold = store_reads_are_cold();
         let fast_cpus = ethrex_common::utils::effective_fast_cpus();
-        let writes =
-            writes.filter(|_| (discovery && cold) || warm_store_trie_prefetch_enabled(fast_cpus));
+        let writes = writes.filter(|w| {
+            w.always_active() || (discovery && cold) || warm_store_trie_prefetch_enabled(fast_cpus)
+        });
         let block_chain_config = store.get_chain_config()?;
         let block_chain_id = block_chain_config.chain_id;
         let block_fork = block_chain_config.fork(block.header.timestamp);

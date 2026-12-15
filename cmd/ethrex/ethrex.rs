@@ -70,6 +70,7 @@ async fn server_shutdown(
     store: &Store,
     blockchain: &Blockchain,
     p2p_context: &ethrex_p2p::network::P2PContext,
+    clean_user_shutdown: bool,
 ) {
     info!("Server shut down started...");
     let shutdown_started = std::time::Instant::now();
@@ -134,10 +135,34 @@ async fn server_shutdown(
     } else {
         false
     };
+    let canonical_head = store.get_latest_block_number().unwrap_or(0);
+    let durable_head = store
+        .inline_merkle_v2_durable_head_block()
+        .map(|(n, _, _)| n)
+        .unwrap_or(canonical_head);
+    info!(
+        version = %get_client_version(),
+        backend = if store.is_inline_merkle_v2() { "ethrexdb" } else { "rocksdb" },
+        payload_drained,
+        snap_drained,
+        warm_start_drained,
+        store_shutdown_ok,
+        canonical_head,
+        durable_head,
+        lag_blocks = canonical_head.saturating_sub(durable_head),
+        shutdown_duration_ms = shutdown_started.elapsed().as_millis() as u64,
+        "Graceful shutdown storage drain/flush summary"
+    );
     // Best-effort keys-only warm-start checkpoint *after* database durability succeeds,
     // strictly bounded by the remaining shutdown grace budget (capped at 2s) and coordinated
     // via an atomic commit-state handoff so a timed-out write never renames after exit.
     if store_shutdown_ok && !is_memory_datadir(datadir) {
+        // Only clear crash-loop failure evidence on a clean user-initiated stop (SIGINT/SIGTERM)
+        // when no fatal subsystem failure has been recorded (prevents a `tokio::select!` race
+        // between a simultaneous fatal cancellation and SIGTERM from erasing crash-loop evidence).
+        if clean_user_shutdown && ethrex::initializers::fatal_shutdown_cause().is_none() {
+            ethrex::labs_self_heal::clear_boot_failures(datadir);
+        }
         let total_grace = ethrex_rpc::AUTHRPC_MAX_SHUTDOWN_TIMEOUT + Duration::from_secs(5);
         let remaining = total_grace
             .saturating_sub(shutdown_started.elapsed())
@@ -380,6 +405,7 @@ async fn async_main(
 
     let (
         datadir,
+        _datadir_lock,
         cancel_token,
         authrpc_done,
         peer_table,
@@ -395,14 +421,14 @@ async fn async_main(
 
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store, &blockchain, &p2p_context).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store, &blockchain, &p2p_context, true).await;
         }
         _ = signal_terminate.recv() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store, &blockchain, &p2p_context).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store, &blockchain, &p2p_context, true).await;
         }
         // A fatal subsystem (e.g. the RPC server) cancels the token to abort the node.
         _ = cancel_token.cancelled() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store, &blockchain, &p2p_context).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store, &blockchain, &p2p_context, false).await;
         }
     }
 

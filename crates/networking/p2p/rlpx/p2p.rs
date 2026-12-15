@@ -48,6 +48,29 @@ pub const fn advertised_snap_capabilities(needs_trie_nodes: bool) -> &'static [C
     }
 }
 
+/// Returns the snap capabilities to advertise in `Hello` given the active storage backend.
+///
+/// Format v2/v6 inline-Merkle (`EthrexDB`) nodes do not yet serve native v6 snap ranges/nodes;
+/// they negotiate snap capabilities ONLY while actively state-syncing (`state_sync_active == true`,
+/// offering `snap/1` pre-Amsterdam when `needs_trie_nodes == true` and `snap/1 + snap/2`
+/// post-Amsterdam when `needs_trie_nodes == false`), and withhold snap capabilities once synced so
+/// peers do not issue state-range or trie-node requests that the hybrid backend cannot fulfill.
+pub const fn advertised_snap_capabilities_for_store(
+    state_sync_active: bool,
+    needs_trie_nodes: bool,
+    is_inline_merkle_v2: bool,
+) -> &'static [Capability] {
+    if is_inline_merkle_v2 {
+        if state_sync_active {
+            advertised_snap_capabilities(needs_trie_nodes)
+        } else {
+            &[]
+        }
+    } else {
+        advertised_snap_capabilities(needs_trie_nodes)
+    }
+}
+
 #[cfg(test)]
 mod capability_tests {
     use super::*;
@@ -64,6 +87,27 @@ mod capability_tests {
         let advertised = advertised_snap_capabilities(false);
         assert!(advertised.contains(&Capability::snap(1)));
         assert!(advertised.contains(&Capability::snap(2)));
+    }
+
+    #[test]
+    fn ethrexdb_hybrid_node_withholds_snap_when_synced_and_offers_snap_while_syncing() {
+        // Synced EthrexDB withholds snap/* completely.
+        assert!(advertised_snap_capabilities_for_store(false, false, true).is_empty());
+        // Pre-Amsterdam active EthrexDB snap sync advertises snap/1 only.
+        assert_eq!(
+            advertised_snap_capabilities_for_store(true, true, true),
+            &SNAP1_ONLY_CAPABILITIES
+        );
+        // Post-Amsterdam active EthrexDB snap sync advertises snap/1 + snap/2!
+        assert_eq!(
+            advertised_snap_capabilities_for_store(true, false, true),
+            &SUPPORTED_SNAP_CAPABILITIES
+        );
+        // RocksDB behavior unchanged.
+        assert_eq!(
+            advertised_snap_capabilities_for_store(false, false, false),
+            &SUPPORTED_SNAP_CAPABILITIES
+        );
     }
 }
 

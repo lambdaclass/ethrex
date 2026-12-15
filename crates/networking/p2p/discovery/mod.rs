@@ -18,6 +18,8 @@ pub mod fuzzing;
 pub mod ip_predictor;
 pub mod lookup;
 pub mod server;
+#[cfg(feature = "ethrexdb")]
+pub(crate) mod snap_dns;
 
 pub use ip_predictor::IpPredictor;
 pub use server::{DiscoveryServer, DiscoveryServerError, is_discv4_packet};
