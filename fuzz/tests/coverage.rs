@@ -352,10 +352,14 @@ mod rpc {
         let answer = |method: &str| {
             let http = harness.http(request_body(method, "[]"));
             let (auth, _) = harness.authrpc(request_body(method, "[]"), false);
+            harness.mark_dirty();
+            // With the body-budget permit, as on the live port: the raw-JSON
+            // `engine_newPayload` path.
+            let (auth_raw, _) = harness.authrpc(request_body(method, "[]"), true);
             // A call may change the state (`[]` params are mostly rejected, but not
             // always): start the next one afresh.
             harness.mark_dirty();
-            [http, auth]
+            [http, auth, auth_raw]
         };
         let not_found = |response: &serde_json::Value| {
             response["error"]["message"]

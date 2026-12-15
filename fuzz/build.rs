@@ -101,6 +101,7 @@ fn main() {
     );
     methods.sort();
     methods.dedup();
+    check_every_method_literal_is_listed(&source, &methods);
 
     let mut out = String::from(
         "/// Every JSON-RPC method the node's router serves, read from \
@@ -138,4 +139,63 @@ fn router_name(line: &str) -> Option<(&str, bool)> {
         name,
         name.starts_with("map_") && name.contains("_requests") && !port_router,
     ))
+}
+
+/// Method-like string literals in the router's code (tests aside) that are not methods it
+/// serves over HTTP or Auth-RPC, each with the reason.
+const NOT_METHODS: &[(&str, &str)] = &[
+    (
+        "engine_newPayload",
+        "a prefix the router matches the versions by",
+    ),
+    (
+        "engine_forkchoiceUpdated",
+        "a prefix the router matches the versions by",
+    ),
+    (
+        "eth_sendTransaction",
+        "listed as order-sensitive in batches, not served",
+    ),
+    ("eth_subscribe", "WebSocket only"),
+    ("eth_unsubscribe", "WebSocket only"),
+    ("eth_subscription", "the WebSocket notification method"),
+];
+
+/// Every string literal in the router's non-test code that looks like a method name
+/// (`<namespace>_<name>`) must be in the table or in [`NOT_METHODS`]: a method dispatched in
+/// a shape this reader does not parse (a `matches!`, a `match` on `as_ref()`) then fails
+/// the build instead of going unseeded.
+fn check_every_method_literal_is_listed(source: &str, methods: &[String]) {
+    const NAMESPACES: &[&str] = &[
+        "eth", "engine", "debug", "admin", "net", "web3", "txpool", "mempool", "testing", "ethrex",
+    ];
+    let code = source
+        .split_once("#[cfg(test)]\nmod tests {")
+        .map_or(source, |(code, _)| code);
+    let mut unlisted = Vec::new();
+    for (i, literal) in code.split('"').enumerate() {
+        // Odd pieces are the insides of string literals (good enough for this file).
+        if i % 2 == 0 {
+            continue;
+        }
+        let Some((namespace, name)) = literal.split_once('_') else {
+            continue;
+        };
+        let method_like = NAMESPACES.contains(&namespace)
+            && !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric());
+        if method_like
+            && !methods.iter().any(|method| method == literal)
+            && !NOT_METHODS.iter().any(|(name, _)| name == &literal)
+        {
+            unlisted.push(literal.to_string());
+        }
+    }
+    unlisted.sort();
+    unlisted.dedup();
+    assert!(
+        unlisted.is_empty(),
+        "{ROUTER}: {unlisted:?} look like methods but are not in the method table: \
+         teach fuzz/build.rs how they are dispatched, or add them to NOT_METHODS with a reason"
+    );
 }

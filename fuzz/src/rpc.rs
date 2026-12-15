@@ -367,6 +367,8 @@ impl RpcHarness {
     /// is actors that run as long as the runtime does, so a new one on every reset would
     /// pile up until the fuzzer runs out of memory. The sync manager is new, as an Engine
     /// request may have started a sync cycle on the old one; its tasks stop with `cancel`.
+    /// A sync cycle already running ends on its own (with no peers, after its retries),
+    /// over the old store: it does not touch the new context's state.
     async fn context_over(
         chain: &[Block],
         previous: Option<&RpcApiContext>,
@@ -414,6 +416,11 @@ impl RpcHarness {
     pub fn context(&self) -> RpcApiContext {
         if self.dirty.swap(false, Ordering::SeqCst) {
             let previous = with_fresh_caches(&self.lock());
+            // The new sync manager starts from the peer handler's last forkchoice head,
+            // which an earlier input may have set.
+            if let Some(peer_handler) = &previous.peer_handler {
+                *self.runtime.block_on(peer_handler.latest_fcu_head.lock()) = H256::zero();
+            }
             let cancel = CancellationToken::new();
             let fresh = self.runtime.block_on(Self::context_over(
                 &self.chain,
@@ -714,14 +721,15 @@ pub fn raw_transaction(harness: &RpcHarness, data: &[u8]) -> Option<RawTxOutcome
         rpc_response = Some(response);
     }
     let request = SendRawTransactionRequest::decode_canonical(bytes).ok()?;
-    // The canonical encodings of what was decoded: its network form, and for a blob
-    // transaction without a sidecar also the bare transaction, which the decoder takes
-    // too. A privileged L2 transaction has no network form: its envelope is the type
-    // byte and the transaction.
+    // The canonical encodings of what was decoded, built from its type, not the input's
+    // type byte: its network form, and for a blob transaction without a sidecar also the
+    // bare transaction, which the decoder takes too (both decode to an unversioned
+    // wrapper with no blobs). A privileged L2 transaction has no network form: its
+    // envelope is the type byte and the transaction.
     let mut canonical = Vec::new();
     match &request {
         SendRawTransactionRequest::PrivilegedL2(tx) => {
-            let mut envelope = vec![*bytes.first()?];
+            let mut envelope = vec![TxType::Privileged as u8];
             tx.encode(&mut envelope);
             canonical.push(envelope);
         }
@@ -731,7 +739,7 @@ pub fn raw_transaction(harness: &RpcHarness, data: &[u8]) -> Option<RawTxOutcome
         && wrapped.wrapper_version.is_none()
         && wrapped.blobs_bundle.blobs.is_empty()
     {
-        let mut bare = vec![*bytes.first()?];
+        let mut bare = vec![TxType::EIP4844 as u8];
         wrapped.tx.encode(&mut bare);
         canonical.push(bare);
     }
