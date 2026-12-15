@@ -48,6 +48,7 @@ pub struct Packet {
 }
 
 impl Packet {
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(encoded_packet: &[u8]) -> Result<Packet, PacketDecodeErr> {
         // the packet structure is
         // hash || signature || packet-type || packet-data
@@ -227,6 +228,7 @@ impl Message {
 /// followed by `body` (`packet-type || packet-data`): fills the signature, over
 /// `keccak256(body)`, into the reserved bytes, then writes the hash over all of `data` and
 /// `data` itself. [`Packet::decode`] checks both.
+#[allow(clippy::as_conversions, clippy::indexing_slicing)]
 pub(crate) fn seal_packet(data: &mut [u8], signer: &SecretKey, buf: &mut dyn BufMut) {
     let signature_size = 65_usize;
     let digest: [u8; 32] = keccak_hash(&data[signature_size..]);

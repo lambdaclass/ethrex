@@ -150,6 +150,11 @@ impl Decoder for RLPxCodec {
 
     type Error = PeerConnectionError;
 
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::indexing_slicing
+    )]
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
         let mac_aes_cipher = Aes256Enc::new_from_slice(&self.mac_key.0)?;
 
@@ -315,6 +320,7 @@ impl Decoder for RLPxCodec {
 impl Encoder<rlpx::Message> for RLPxCodec {
     type Error = PeerConnectionError;
 
+    #[allow(clippy::as_conversions)]
     fn encode(&mut self, message: rlpx::Message, buffer: &mut BytesMut) -> Result<(), Self::Error> {
         if let Some(id) = message.routed_request_id() {
             self.awaited_responses.insert(id);

@@ -75,6 +75,7 @@ const STORAGE_WRITE_BATCH_NODES: usize = 20_000;
 ///
 /// Single-threaded across accounts, unlike the snap/1 storage insert which fans
 /// out across a thread pool.
+#[allow(clippy::arithmetic_side_effects)]
 async fn build_storage_tries(
     store: &Store,
     flat: &FlatState,

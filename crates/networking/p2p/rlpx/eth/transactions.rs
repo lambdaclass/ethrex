@@ -126,6 +126,7 @@ pub struct BroadcastTxView<'a> {
 }
 
 impl<'a> BroadcastTxView<'a> {
+    #[allow(clippy::as_conversions)]
     pub fn from_tx(tx: &'a Transaction) -> Self {
         let tx_type = tx.tx_type() as u8;
         let hash = tx.hash(&NativeCrypto);
@@ -330,6 +331,7 @@ pub(crate) fn decode_announced_txs(
 }
 
 /// Number of items in the RLP list `rlp`, walking their headers without decoding them.
+#[allow(clippy::arithmetic_side_effects)]
 fn rlp_list_len(rlp: &[u8]) -> Result<usize, RLPDecodeError> {
     let (is_list, mut items, _) = decode_rlp_item(rlp)?;
     if !is_list {
@@ -396,6 +398,7 @@ impl GetPooledTransactions {
     /// Answers the request from the pool. With `elide_blobs`, blob transactions are measured
     /// as an eth/72 answer carries them, without their blobs, so the response limit applies to
     /// what is actually sent.
+    #[allow(clippy::expect_used)]
     pub fn handle(
         &self,
         blockchain: &Blockchain,
@@ -408,6 +411,7 @@ impl GetPooledTransactions {
 
     /// Cooperative-cancellation variant of [`Self::handle`] used by the P2P serving limiter.
     /// Returns `Ok(None)` if `cancel` is triggered before completion.
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn handle_cancellable(
         &self,
         blockchain: &Blockchain,
@@ -500,6 +504,7 @@ impl PooledTransactions {
 
     /// Validates that the received TXs match the request, returning each one's hash with its
     /// size as delivered.
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     pub fn validate_requested(
         &self,
         requested: &NewPooledTransactionHashes,
@@ -656,6 +661,7 @@ pub struct PooledHandleOutcome {
 ///   transaction enters `add_blob_transaction_to_pool` (keeping KZG verification independent).
 /// - Exact `TryInto<Transaction>` conversion error position (e.g. `FeeTokenTransaction`) and
 ///   same-nonce / cumulative-balance ordering across categories are preserved.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) async fn handle_pooled_transactions_bounded(
     mut pooled_transactions: Vec<P2PTransaction>,
     node: &Node,

@@ -123,6 +123,7 @@ impl DiscoveryServer {
         Ok(())
     }
 
+    #[allow(clippy::expect_used)]
     pub(crate) async fn discv4_lookup(&mut self) -> Result<(), DiscoveryServerError> {
         if self.discv4.is_none() {
             return Ok(());
@@ -187,6 +188,7 @@ impl DiscoveryServer {
         self.advance_v4_lookup().await
     }
 
+    #[allow(clippy::expect_used)]
     async fn advance_v4_lookup(&mut self) -> Result<(), DiscoveryServerError> {
         let discv4 = match &mut self.discv4 {
             Some(s) => s,
@@ -559,6 +561,7 @@ impl DiscoveryServer {
         )?)
     }
 
+    #[allow(clippy::expect_used, clippy::indexing_slicing)]
     async fn discv4_send_else_dispose(
         &mut self,
         message: Message,

@@ -83,6 +83,7 @@ pub fn compress_pubkey(pk: H512) -> Option<PublicKey> {
     PublicKey::from_slice(&full_pk).ok()
 }
 
+#[allow(clippy::arithmetic_side_effects)]
 pub fn snappy_compress(encoded_data: Vec<u8>) -> Result<Vec<u8>, RLPEncodeError> {
     let mut snappy_encoder = SnappyEncoder::new();
     let mut msg_data = vec![0; max_compress_len(encoded_data.len()) + 1];
@@ -138,6 +139,7 @@ pub fn snappy_decompress_bounded(
 ///
 /// Raw snappy is a varint of the decompressed length followed by elements, each a literal run
 /// or a copy of earlier output. Elements are decoded in order until `len` bytes are out.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn snappy_decompress_prefix(data: &[u8], len: usize) -> Result<Vec<u8>, RLPDecodeError> {
     fn malformed(what: &str) -> RLPDecodeError {
         RLPDecodeError::InvalidCompression(format!("snappy block: {what}"))

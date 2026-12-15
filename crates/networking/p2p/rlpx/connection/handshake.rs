@@ -361,6 +361,7 @@ pub(crate) async fn receive_ack<S: AsyncRead + std::marker::Unpin>(
     })
 }
 
+#[allow(clippy::as_conversions, clippy::indexing_slicing)]
 async fn receive_handshake_msg<S: AsyncRead + std::marker::Unpin>(
     mut stream: S,
 ) -> Result<Vec<u8>, PeerConnectionError> {
@@ -543,6 +544,7 @@ fn encrypt_message(
 
 /// [`encrypt_message`] with its random inputs (padding length, per-message key and IV) given,
 /// so the fuzz harness can build deterministic handshake messages.
+#[allow(clippy::arithmetic_side_effects)]
 pub(crate) fn encrypt_message_with(
     remote_static_pubkey: &PublicKey,
     mut encoded_msg: Vec<u8>,

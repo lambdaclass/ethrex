@@ -31,6 +31,7 @@ use crate::{
     utils::{node_id, public_key_from_signing_key},
 };
 
+#[allow(clippy::expect_used)]
 fn key(byte: u8) -> SecretKey {
     SecretKey::from_byte_array(&[byte; 32]).expect("valid secret key")
 }
@@ -108,6 +109,7 @@ macro_rules! discv5_variants {
 
 discv5_variants!(Ping, Pong, FindNode, Nodes, TalkReq, TalkRes, Ticket);
 
+#[allow(clippy::arithmetic_side_effects)]
 fn endpoint(port: u16) -> Endpoint {
     Endpoint {
         ip: [10, 0, 0, 1].into(),
@@ -117,6 +119,7 @@ fn endpoint(port: u16) -> Endpoint {
 }
 
 /// A validly signed record with every entry the node decodes into a typed field.
+#[allow(clippy::expect_used)]
 pub fn sample_record(signer: &SecretKey) -> NodeRecord {
     let pairs = NodeRecordPairs {
         ip: Some([10, 0, 0, 1].into()),
@@ -163,6 +166,7 @@ pub fn discv4_body(message: &v4::Message) -> Vec<u8> {
 }
 
 /// One well-formed message of every discv5 variant, built with the node's own types.
+#[allow(clippy::expect_used)]
 pub fn discv5_sample_messages() -> Vec<v5::Message> {
     let req_id = bytes::Bytes::from_static(&[1, 2, 3, 4]);
     vec![
@@ -258,6 +262,7 @@ impl Default for Discv5Harness {
 }
 
 impl Discv5Harness {
+    #[allow(clippy::expect_used)]
     pub fn new() -> Self {
         let local_key = key(41);
         let peer_key = key(42);
@@ -347,6 +352,7 @@ impl Discv5Harness {
     /// The peer's handshake answering the node's challenge: a valid id-signature, the
     /// peer's ephemeral key, `record` as the authdata's record bytes (any bytes), and
     /// `plaintext` sealed under the keys the handshake establishes.
+    #[allow(clippy::as_conversions)]
     pub fn seal_handshake(
         &self,
         nonce: [u8; 12],

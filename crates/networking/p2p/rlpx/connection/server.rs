@@ -273,6 +273,7 @@ impl PeerConnection {
             .map_err(|err| PeerConnectionError::InternalError(err.to_string()))
     }
 
+    #[allow(clippy::expect_used)]
     pub async fn outgoing_request(
         &mut self,
         message: Message,
@@ -1386,6 +1387,7 @@ async fn send_all_pooled_tx_hashes(
     Ok(())
 }
 
+#[allow(clippy::arithmetic_side_effects)]
 async fn send_block_range_update(state: &mut Established) -> Result<(), PeerConnectionError> {
     // BlockRangeUpdate was introduced in eth/69
     if state
@@ -1402,6 +1404,7 @@ async fn send_block_range_update(state: &mut Established) -> Result<(), PeerConn
     Ok(())
 }
 
+#[allow(clippy::arithmetic_side_effects)]
 fn should_send_block_range_update(state: &Established) -> Result<bool, PeerConnectionError> {
     let latest_block = state.storage.get_latest_block_number()?;
     Ok(latest_block < state.last_block_range_update_block
@@ -1951,6 +1954,7 @@ where
 /// announced sizes: an eth/72 answer carries blob transactions without their blobs, and
 /// nothing checks a blob transaction's announced size against what it delivers. An empty
 /// answer to a non-empty request is short.
+#[allow(clippy::arithmetic_side_effects)]
 fn is_short_tx_answer(requested_hashes: &[H256], delivered: &HashMap<H256, usize>) -> bool {
     let mut delivered_count = 0usize;
     let mut delivered_bytes = 0usize;
@@ -1983,6 +1987,7 @@ fn forget_delivered_alternates(state: &Established, delivered: HashMap<H256, usi
 /// announcers, since the delivered ones are not processed either, and the peer is disconnected.
 /// The peer's score is left alone: it ranks peers for sync, which transaction gossip says
 /// nothing about.
+#[allow(clippy::arithmetic_side_effects)]
 async fn account_tx_answer(
     state: &mut Established,
     requested_hashes: &[H256],
@@ -2047,6 +2052,11 @@ async fn account_tx_answer(
     ))
 }
 
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 async fn handle_incoming_message(
     state: &mut Established,
     message: Message,
@@ -3253,6 +3263,7 @@ fn receipt_wire_len_estimate(receipt: &Receipt, include_bloom: bool) -> usize {
 ///   always serving at least one block and preserving empty slots (`vec![]`, 1 byte `0xc0`)
 ///   for blocks with no receipts or unknown hashes.
 /// - Checks `cancel` before every hash and on every receipt scanned.
+#[allow(clippy::indexing_slicing)]
 pub(crate) fn fetch_receipts_bounded_sync(
     id: u64,
     block_hashes: &[H256],
@@ -3325,6 +3336,7 @@ pub(crate) fn fetch_receipts_bounded_sync(
 /// `RLP([id, last_block_incomplete, RLP([RLP(block_0), ...])])` against
 /// [`SOFT_RESPONSE_LIMIT`] during the receipt scan itself so trailing receipts of large
 /// blocks are never decoded unnecessarily.
+#[allow(clippy::indexing_slicing)]
 pub(crate) fn fetch_receipts_70_bounded_sync(
     id: u64,
     first_block_receipt_index: u64,
@@ -3434,6 +3446,11 @@ pub fn build_block_access_lists_response(
 }
 
 /// Cooperatively cancellable `eth/71` `GetBlockAccessLists` response builder.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 pub(crate) fn build_block_access_lists_response_cancellable(
     id: u64,
     block_hashes: &[H256],
@@ -3520,6 +3537,11 @@ pub fn build_snap2_bal_response(
 }
 
 /// Cooperatively cancellable `snap/2` `GetBlockAccessLists` response builder.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 pub(crate) fn build_snap2_bal_response_cancellable(
     req: Snap2GetBlockAccessLists,
     storage: &ethrex_storage::Store,
@@ -3853,6 +3875,7 @@ fn queue_retried_request(state: &mut Established, announcement: &NewPooledTransa
 /// Drains the pending transaction request buffer and sends batched
 /// GetPooledTransactions requests, respecting the 256-hash-per-request
 /// limit from the devp2p ETH spec.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 async fn flush_pending_tx_requests(state: &mut Established) -> Result<(), PeerConnectionError> {
     if state.pending_tx_requests.is_empty() {
         return Ok(());
@@ -3956,6 +3979,7 @@ async fn flush_pending_tx_requests(state: &mut Established) -> Result<(), PeerCo
 /// announcer claimed. When hashes are chunked across multiple requests, each
 /// chunk's mask is the union of only the masks relevant to the hashes in that
 /// chunk (not a global OR across all announcements).
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 async fn flush_pending_tx_requests_72(state: &mut Established) -> Result<(), PeerConnectionError> {
     if state.pending_tx_requests_72.is_empty() {
         return Ok(());
@@ -4101,6 +4125,7 @@ async fn flush_pending_tx_requests_72(state: &mut Established) -> Result<(), Pee
 /// EIP-8070: flush buffered cell requests as batched GetCells messages.
 /// Mirrors flush_pending_tx_requests_72 but sends GetCells instead of
 /// GetPooledTransactions.
+#[allow(clippy::indexing_slicing)]
 async fn flush_pending_cell_requests(state: &mut Established) -> Result<(), PeerConnectionError> {
     if state.pending_cell_requests.is_empty() {
         return Ok(());
@@ -4161,6 +4186,7 @@ async fn flush_pending_cell_requests(state: &mut Established) -> Result<(), Peer
 /// - `MAX_FULL_BLOB_EXPANSIONS_PER_GET_CELLS` (16 full-blob KZG expansions per request).
 ///
 /// Always emits at least one hash per chunk so every entry makes forward progress.
+#[allow(clippy::arithmetic_side_effects)]
 fn pack_cell_request_chunks(entries: &[(H256, u128, usize)]) -> Vec<(Vec<H256>, u128)> {
     let mut chunks = Vec::new();
     let mut cur_hashes: Vec<H256> = Vec::new();

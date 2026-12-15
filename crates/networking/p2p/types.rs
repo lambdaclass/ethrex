@@ -202,6 +202,7 @@ impl Node {
             .unwrap_or("unknown")
     }
 
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn from_enode_url(enode: &str) -> Result<Self, NodeError> {
         // Split on the separators instead of slicing at fixed offsets: the input comes from
         // the CLI and from `admin_addPeer`, and short or non-ASCII strings must be rejected
@@ -242,6 +243,7 @@ impl Node {
         Ok(Self::new(ip, udp_port, port, public_key))
     }
 
+    #[allow(clippy::indexing_slicing)]
     pub fn from_enr_url(enr: &str) -> Result<Self, NodeError> {
         let base64_decoded = ethrex_common::base64::decode(&enr.as_bytes()[4..]);
         let record = NodeRecord::decode(&base64_decoded).map_err(NodeError::from)?;
@@ -627,6 +629,7 @@ impl NodeRecord {
     /// carries the entries [`Self::from_node`] knows how to derive, so anything
     /// the caller added separately is silently lost, and stitching the lost
     /// entries back on afterwards bumps `seq` a second time.
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn edit<F>(&mut self, signer: &SecretKey, apply_edit: F) -> Result<(), NodeError>
     where
         F: FnOnce(&mut NodeRecordPairs),

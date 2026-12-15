@@ -27,6 +27,11 @@ use crate::{Nibbles, NodeHash, NodeRef};
 // result stored in the `OnceLock` — but this only happens in native storage paths
 // where `NativeCrypto` is the correct provider.
 impl RLPEncode for BranchNode {
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::indexing_slicing
+    )]
     fn encode(&self, buf: &mut dyn bytes::BufMut) {
         // Resolve each child's hash once: the length pass and the encode pass
         // both needed it, so a 16-choice branch was paying 32 resolutions.
@@ -57,6 +62,11 @@ impl RLPEncode for BranchNode {
 }
 
 #[inline]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 fn rlp_bytes_encoded_len(bytes: &[u8]) -> usize {
     let len = bytes.len();
     if len == 1 && bytes[0] < 0x80 {
@@ -70,6 +80,11 @@ fn rlp_bytes_encoded_len(bytes: &[u8]) -> usize {
 }
 
 #[inline]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 fn push_rlp_list_header(payload_len: usize, buf: &mut Vec<u8>) {
     if payload_len < 56 {
         buf.push(0xc0 + payload_len as u8);
@@ -83,6 +98,11 @@ fn push_rlp_list_header(payload_len: usize, buf: &mut Vec<u8>) {
 }
 
 #[inline]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 fn push_rlp_bytes(bytes: &[u8], buf: &mut Vec<u8>) {
     let len = bytes.len();
     if len == 1 && bytes[0] < 0x80 {
@@ -101,6 +121,7 @@ fn push_rlp_bytes(bytes: &[u8], buf: &mut Vec<u8>) {
 }
 
 #[inline]
+#[allow(clippy::as_conversions, clippy::indexing_slicing)]
 fn push_node_hash(hash: &NodeHash, buf: &mut Vec<u8>) {
     match hash {
         NodeHash::Hashed(h) => {
@@ -116,6 +137,7 @@ impl BranchNode {
     /// Concrete-typed sibling of `<Self as RLPEncode>::encode`, appending into a
     /// `Vec<u8>` directly without `&mut dyn BufMut` vtable calls.
     #[inline]
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn encode_into_vec(&self, buf: &mut Vec<u8>) {
         let hashes: [&NodeHash; 16] =
             array::from_fn(|i| self.choices[i].compute_hash_ref(&NativeCrypto));
@@ -137,6 +159,7 @@ impl BranchNode {
 impl ExtensionNode {
     /// Zero-allocation monomorphic RLP encoding into `buf`.
     #[inline]
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn encode_into_vec(&self, buf: &mut Vec<u8>) {
         let child_hash = self.child.compute_hash_ref(&NativeCrypto);
         let child_len = RLPEncode::length(child_hash);
@@ -158,6 +181,7 @@ impl ExtensionNode {
 
 /// Zero-allocation monomorphic RLP encoding of a leaf `(partial, value)` directly into `buf`.
 #[inline]
+#[allow(clippy::arithmetic_side_effects)]
 pub(crate) fn encode_leaf_into_vec(partial: &Nibbles, value: &[u8], buf: &mut Vec<u8>) {
     let mut stack_compact = [0u8; 34];
     let heap_compact;
@@ -239,6 +263,7 @@ impl RLPEncode for Node {
 }
 
 impl RLPDecode for Node {
+    #[allow(clippy::indexing_slicing)]
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
         let (is_list, payload, remaining) = decode_rlp_item(rlp)?;
         if !is_list {
@@ -333,6 +358,7 @@ impl RLPDecode for Node {
 }
 
 #[inline(always)]
+#[allow(clippy::indexing_slicing)]
 fn take_rlp_item_fast(data: &[u8]) -> Result<(&[u8], &[u8]), RLPDecodeError> {
     match data.first().copied() {
         Some(RLP_NULL) => Ok((&data[..1], &data[1..])),
@@ -342,6 +368,7 @@ fn take_rlp_item_fast(data: &[u8]) -> Result<(&[u8], &[u8]), RLPDecodeError> {
 }
 
 #[inline(always)]
+#[allow(clippy::indexing_slicing)]
 fn decode_child_fast(rlp: &[u8]) -> Result<NodeHash, RLPDecodeError> {
     if rlp == [RLP_NULL] {
         return Ok(NodeHash::default());

@@ -18,6 +18,7 @@ use crate::{
 
 /// Verifies that the key value range belongs to the trie with the given root given the edge proofs for the range
 /// Also returns true if there is more state to be fetched (aka if there are more keys to the right of the given range)
+#[allow(clippy::indexing_slicing, clippy::unwrap_used)]
 pub fn verify_range(
     root: H256,
     left_bound: &H256,
@@ -185,6 +186,7 @@ struct ProofProcessingResult {
     num_right_references: usize,
 }
 
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 fn process_proof_nodes(
     raw_proof: &[Vec<u8>],
     root: NodeHash,

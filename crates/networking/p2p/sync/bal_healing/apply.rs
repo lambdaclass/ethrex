@@ -176,6 +176,7 @@ pub fn apply_bal(
 }
 
 /// Write a `Code` entry to the store synchronously.
+#[allow(clippy::as_conversions)]
 pub(crate) fn store_code_sync(store: &Store, code: Code) -> Result<(), SyncError> {
     let hash_key_bytes = code.hash.0.to_vec();
     let buf = encode_code(&code);

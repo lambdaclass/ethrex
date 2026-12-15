@@ -126,6 +126,17 @@ The layout is what [OSS-Fuzz] expects from a Rust project (a cargo-fuzz crate, s
 corpora and dictionaries). `fuzz/oss-fuzz/` holds a draft of the `projects/ethrex`
 entry (`project.yaml`, `Dockerfile`, `build.sh`); nothing has been submitted.
 
+### Panic lints
+
+`ethrex-rlp`, `ethrex-trie` and `ethrex-p2p` take LEVM's panic-relevant clippy lints
+(`indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used`, `panic`,
+`as_conversions`; see their `Cargo.toml`), since they decode what peers send. Tests and
+benchmarks are exempt. Code that predates the lints, the RLP, discovery, RLPx and snappy
+decoders included, keeps its code under an `#[allow(clippy::...)]` on its function, so
+adding the lints changed no generated code. Those attributes are the backlog: a change
+that rewrites such a function to pass the lints should drop its `#[allow]` (and show, for
+a decoder on the hot path, that it is no slower), and new code should not need one.
+
 [cargo-fuzz]: https://github.com/rust-fuzz/cargo-fuzz
 [rustup]: https://rustup.rs
 [OSS-Fuzz]: https://google.github.io/oss-fuzz/
