@@ -1103,15 +1103,14 @@ async fn download_account_ranges_inner(
         pivot_epoch: u64,
         _budget_permit: tokio::sync::OwnedSemaphorePermit,
     }
-    // P1-1: Every decoded `AccountRange` is hard-capped at ingress by `rlpx/snap/codec.rs`
-    // (`CODEC_MAX_ACCOUNTS_PER_RESP = 32,768` with bounded `reserve_exact` + `1 MiB` proof ->
-    // `<= 5.4 MiB < 6.0 MiB` peak decoded per message, even BEFORE `shrink_to_fit()`; `<= 12.0 MiB`
-    // for simultaneous primary + hedge). Reserving exact worst-case `192 × 64 KiB = 12 MiB` per
-    // worker against `6,144 × 64 KiB = 384 MiB` mathematically prevents decoded account memory
-    // (including peak transient capacity and proof) from ever exceeding 384 MiB!
+    // P1-2: Every `AccountRange::decode` pre-counts elements and calls `reserve_exact` once (zero
+    // reallocations!). Peak memory INCLUDING the live `1.5 MiB` decompressed buffer during decode
+    // is `1.5 + 4.25 + 1.125 = 6.875 MiB <= 8.0 MiB` per message (`<= 16.0 MiB` for simultaneous
+    // primary + hedge). Reserving `256 × 64 KiB = 16 MiB` per worker against `8,192 × 64 KiB =
+    // 512 MiB` mathematically caps peak decoding + retained memory across all 32 workers!
     const MAX_INFLIGHT_ACCOUNT_WORKERS: usize = 32;
-    const ACCOUNT_RESPONSE_BUDGET_PERMITS: usize = 6_144; // 384 MiB in 64 KiB units
-    const ACCOUNT_WORKER_WORST_CASE_PERMITS: u32 = 192; // 12 MiB exact primary + hedge ceiling
+    const ACCOUNT_RESPONSE_BUDGET_PERMITS: usize = 8_192; // 512 MiB in 64 KiB units
+    const ACCOUNT_WORKER_WORST_CASE_PERMITS: u32 = 256; // 16 MiB exact primary + hedge peak
     const MAX_ABNORMAL_ACCOUNT_WORKER_FAILURES: usize = 16;
     let response_budget =
         std::sync::Arc::new(tokio::sync::Semaphore::new(ACCOUNT_RESPONSE_BUDGET_PERMITS));

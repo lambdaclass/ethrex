@@ -1284,17 +1284,15 @@ pub async fn partition_healed_storage_for_bulk_redownload(
             timed_out |= shard_timed_out;
             for acct in empty_or_missing {
                 storage_accounts.healed_accounts.remove(&acct);
-                storage_accounts.incomplete_bulk_accounts.remove(&acct);
-                if storage_accounts
+                let had_verified = storage_accounts
                     .verified_storage_roots
                     .try_remove(&acct)
                     .map_err(|e| SyncError::FileSystem(format!("verified roots remove: {e}")))?
-                    .is_some()
-                {
+                    .is_some();
+                storage_accounts.retire_terminal_account_flags(&acct);
+                if had_verified {
                     storage_accounts.mark_persisted_storage(acct);
                 }
-                storage_accounts.clear_delta_heal_eligible(&acct);
-                storage_accounts.clear_post_heal_deferred(&acct);
                 pruned_empty_or_missing = pruned_empty_or_missing.saturating_add(1);
                 processed = processed.saturating_add(1);
                 if processed.is_multiple_of(ASYNC_YIELD_CADENCE) {
@@ -1303,7 +1301,7 @@ pub async fn partition_healed_storage_for_bulk_redownload(
             }
             for acct in reused {
                 storage_accounts.healed_accounts.remove(&acct);
-                storage_accounts.incomplete_bulk_accounts.remove(&acct);
+                storage_accounts.retire_terminal_account_flags(&acct);
                 storage_accounts.record_reused_storage();
                 timings.storage_accounts_reused = timings.storage_accounts_reused.saturating_add(1);
                 reused_verified = reused_verified.saturating_add(1);
@@ -1363,17 +1361,15 @@ pub async fn partition_healed_storage_for_bulk_redownload(
                 .await?;
             for acct in empty_or_missing {
                 storage_accounts.healed_accounts.remove(&acct);
-                storage_accounts.incomplete_bulk_accounts.remove(&acct);
-                if storage_accounts
+                let had_verified = storage_accounts
                     .verified_storage_roots
                     .try_remove(&acct)
                     .map_err(|e| SyncError::FileSystem(format!("verified roots remove: {e}")))?
-                    .is_some()
-                {
+                    .is_some();
+                storage_accounts.retire_terminal_account_flags(&acct);
+                if had_verified {
                     storage_accounts.mark_persisted_storage(acct);
                 }
-                storage_accounts.clear_delta_heal_eligible(&acct);
-                storage_accounts.clear_post_heal_deferred(&acct);
                 pruned_empty_or_missing = pruned_empty_or_missing.saturating_add(1);
                 processed = processed.saturating_add(1);
                 if processed.is_multiple_of(ASYNC_YIELD_CADENCE) {
@@ -1382,7 +1378,7 @@ pub async fn partition_healed_storage_for_bulk_redownload(
             }
             for acct in reused {
                 storage_accounts.healed_accounts.remove(&acct);
-                storage_accounts.incomplete_bulk_accounts.remove(&acct);
+                storage_accounts.retire_terminal_account_flags(&acct);
                 storage_accounts.record_reused_storage();
                 timings.storage_accounts_reused = timings.storage_accounts_reused.saturating_add(1);
                 reused_verified = reused_verified.saturating_add(1);

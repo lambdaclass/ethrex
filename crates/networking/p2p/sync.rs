@@ -922,6 +922,7 @@ impl HealedAccountsOverflow {
         post_heal_deferred_count: &mut usize,
         verified_roots: &verified_roots::VerifiedStorageRoots,
         ram_cap: usize,
+        deferred_cap: usize,
     ) -> std::io::Result<usize> {
         self.check_healthy()?;
         if let Some(mut writer) = self.writer.take() {
@@ -956,6 +957,7 @@ impl HealedAccountsOverflow {
         // can never grow temporary staging memory beyond `ram_cap`.
         let mut staged: rustc_hash::FxHashMap<H256, u8> = rustc_hash::FxHashMap::default();
         let mut new_staged_count = 0usize;
+        let mut staged_deferred_count = 0usize;
         let mut remaining = 0usize;
         let mut rec = [0u8; HEALED_OVERFLOW_RECORD_BYTES];
 
@@ -971,17 +973,73 @@ impl HealedAccountsOverflow {
             let (hash_bytes, flag_slice) = rec.split_at(32);
             let acct = H256::from_slice(hash_bytes);
             let flags = flag_slice.first().copied().unwrap_or(0);
+            let is_deferred_rec = (flags & FLAG_POST_HEAL_DEFERRED) != 0;
+            let ram_has_deferred = account_flags
+                .get(&acct)
+                .is_some_and(|&f| (f & FLAG_POST_HEAL_DEFERRED) != 0);
             if let Some(existing) = staged.get_mut(&acct) {
+                let adds_deferred = is_deferred_rec
+                    && !ram_has_deferred
+                    && (*existing & FLAG_POST_HEAL_DEFERRED) == 0;
+                if adds_deferred
+                    && post_heal_deferred_count.saturating_add(staged_deferred_count)
+                        >= deferred_cap
+                {
+                    let w = if let Some(existing_w) = tmp_writer.as_mut() {
+                        existing_w
+                    } else {
+                        let f = std::fs::File::create(&tmp_path).inspect_err(|err| {
+                            self.io_error = Some(format!("create healed overflow tmp: {err}"));
+                        })?;
+                        tmp_writer.insert(std::io::BufWriter::with_capacity(64 * 1024, f))
+                    };
+                    if let Err(err) = w.write_all(&rec) {
+                        drop(tmp_writer);
+                        let _ = std::fs::remove_file(&tmp_path);
+                        self.io_error = Some(format!("write healed overflow tmp: {err}"));
+                        return Err(err);
+                    }
+                    remaining = remaining.saturating_add(1);
+                    continue;
+                }
+                if adds_deferred {
+                    staged_deferred_count = staged_deferred_count.saturating_add(1);
+                }
                 *existing = merge_account_flags(*existing, flags);
                 continue;
             }
+            let adds_deferred = is_deferred_rec && !ram_has_deferred;
+            let deferred_fits = !adds_deferred
+                || post_heal_deferred_count.saturating_add(staged_deferred_count) < deferred_cap;
             if healed_accounts.contains(&acct) {
-                if flags != 0 {
+                if flags != 0 && deferred_fits {
+                    if adds_deferred {
+                        staged_deferred_count = staged_deferred_count.saturating_add(1);
+                    }
                     staged.insert(acct, flags);
+                } else if flags != 0 {
+                    let w = if let Some(existing_w) = tmp_writer.as_mut() {
+                        existing_w
+                    } else {
+                        let f = std::fs::File::create(&tmp_path).inspect_err(|err| {
+                            self.io_error = Some(format!("create healed overflow tmp: {err}"));
+                        })?;
+                        tmp_writer.insert(std::io::BufWriter::with_capacity(64 * 1024, f))
+                    };
+                    if let Err(err) = w.write_all(&rec) {
+                        drop(tmp_writer);
+                        let _ = std::fs::remove_file(&tmp_path);
+                        self.io_error = Some(format!("write healed overflow tmp: {err}"));
+                        return Err(err);
+                    }
+                    remaining = remaining.saturating_add(1);
                 }
                 continue;
             }
-            if healed_accounts.len().saturating_add(new_staged_count) < ram_cap {
+            if healed_accounts.len().saturating_add(new_staged_count) < ram_cap && deferred_fits {
+                if adds_deferred {
+                    staged_deferred_count = staged_deferred_count.saturating_add(1);
+                }
                 staged.insert(acct, flags);
                 new_staged_count = new_staged_count.saturating_add(1);
             } else {
@@ -1025,20 +1083,35 @@ impl HealedAccountsOverflow {
         }
         drop(reader);
 
-        // P2-3: Resolve fallible verified-root membership BEFORE replacing/removing the original
-        // overflow file or mutating live collections so any verified-root I/O failure is atomic!
-        let mut already_verified: rustc_hash::FxHashSet<H256> = rustc_hash::FxHashSet::default();
+        // P2-3 + P2-4: Resolve fallible verified-root membership via sorted shard-batched
+        // sequential merge-scans (ONE 64 KiB BufReader pass per shard instead of 1M random 16 KiB
+        // point reads!) BEFORE replacing/removing the original overflow file or mutating state!
+        let mut by_shard: [Vec<H256>; crate::sync::flat_staging::SHARD_COUNT] = Default::default();
         for &acct in staged.keys() {
-            match verified_roots.try_get(&acct) {
-                Ok(Some(_)) => {
-                    already_verified.insert(acct);
+            let s = crate::sync::flat_staging::shard_for_account(acct);
+            if let Some(bucket) = by_shard.get_mut(s) {
+                bucket.push(acct);
+            }
+        }
+        let mut already_verified: rustc_hash::FxHashSet<H256> = rustc_hash::FxHashSet::default();
+        for (shard_idx, mut keys) in by_shard.into_iter().enumerate() {
+            if keys.is_empty() {
+                continue;
+            }
+            keys.sort_unstable();
+            match verified_roots.try_lookup_sorted_shard_keys(shard_idx, &keys) {
+                Ok(matches) => {
+                    for (acct, root_opt) in keys.into_iter().zip(matches) {
+                        if root_opt.is_some() {
+                            already_verified.insert(acct);
+                        }
+                    }
                 }
-                Ok(None) => {}
                 Err(err) => {
                     drop(tmp_writer);
                     let _ = std::fs::remove_file(&tmp_path);
                     self.io_error = Some(format!(
-                        "verify root membership during overflow refill: {err}"
+                        "verify root shard {shard_idx} membership during overflow refill: {err}"
                     ));
                     return Err(err);
                 }
@@ -1419,7 +1492,9 @@ impl AccountStorageRoots {
     }
 
     /// Stream spilled overflow `(account_hash, flags)` records back into `healed_accounts`,
-    /// `incomplete_bulk_accounts`, and `account_flags` up to `MAX_HEALED_ACCOUNTS_RAM`.
+    /// `incomplete_bulk_accounts`, and `account_flags` up to `MAX_HEALED_ACCOUNTS_RAM` while
+    /// strictly enforcing `MAX_POST_HEAL_DEFERRED_ACCOUNTS` (`250,000`) on in-RAM deferred entries
+    /// (P2-3).
     pub fn refill_healed_accounts_from_overflow(&mut self) -> std::io::Result<usize> {
         self.healed_overflow.refill_into(
             &mut self.healed_accounts,
@@ -1429,6 +1504,7 @@ impl AccountStorageRoots {
             &mut self.post_heal_deferred_count,
             &self.verified_storage_roots,
             MAX_HEALED_ACCOUNTS_RAM,
+            crate::sync::storage_ingest::MAX_POST_HEAL_DEFERRED_ACCOUNTS,
         )
     }
 
@@ -1543,16 +1619,11 @@ impl AccountStorageRoots {
     pub fn remove_deleted_account_with_cleared(&mut self, account_hash: H256, slots_cleared: bool) {
         self.accounts_with_storage_root.remove(&account_hash);
         self.healed_accounts.remove(&account_hash);
-        self.incomplete_bulk_accounts.remove(&account_hash);
         let had_verified = self.verified_storage_roots.remove(&account_hash).is_some();
-        if slots_cleared {
-            self.clear_persisted_storage(&account_hash);
-        } else if had_verified {
+        self.retire_terminal_account_flags(&account_hash);
+        if !slots_cleared && had_verified {
             self.mark_persisted_storage(account_hash);
         }
-        self.clear_delta_heal_eligible(&account_hash);
-        self.clear_post_heal_deferred(&account_hash);
-        self.clear_cross_pivot_retry(&account_hash);
     }
 
     /// Remove tracking for an account deleted during state healing.
@@ -1566,16 +1637,11 @@ impl AccountStorageRoots {
     /// inserting untouched ahead-of-cursor accounts into `healed_accounts` (P1-3).
     pub fn mark_empty_storage_with_cleared(&mut self, account_hash: H256, slots_cleared: bool) {
         self.accounts_with_storage_root.remove(&account_hash);
-        self.incomplete_bulk_accounts.remove(&account_hash);
         let had_verified = self.verified_storage_roots.remove(&account_hash).is_some();
-        if slots_cleared {
-            self.clear_persisted_storage(&account_hash);
-        } else if had_verified {
+        self.retire_terminal_account_flags(&account_hash);
+        if !slots_cleared && had_verified {
             self.mark_persisted_storage(account_hash);
         }
-        self.clear_delta_heal_eligible(&account_hash);
-        self.clear_post_heal_deferred(&account_hash);
-        self.clear_cross_pivot_retry(&account_hash);
         let allow_empty_ahead_skip = self
             .initial_bulk_cursor
             .is_some_and(|(_, _, allow_empty)| allow_empty);
@@ -1877,6 +1943,7 @@ mod healed_overflow_tests {
                 &mut deferred_count,
                 &verified,
                 4,
+                100,
             )
             .expect("refill 1");
         assert_eq!(loaded1, 4);
@@ -1896,6 +1963,7 @@ mod healed_overflow_tests {
                 &mut deferred_count,
                 &verified,
                 4,
+                100,
             )
             .expect("refill 2");
         assert_eq!(loaded2, 4);
@@ -1911,6 +1979,7 @@ mod healed_overflow_tests {
                 &mut deferred_count,
                 &verified,
                 4,
+                100,
             )
             .expect("refill 3");
         assert_eq!(loaded3, 2);
@@ -1960,6 +2029,7 @@ mod healed_overflow_tests {
                 &mut deferred,
                 &verified,
                 4,
+                100,
             )
             .expect_err("missing overflow file must error");
         assert_eq!(err1.kind(), std::io::ErrorKind::NotFound);
@@ -1995,6 +2065,7 @@ mod healed_overflow_tests {
                 &mut deferred,
                 &verified,
                 4,
+                100,
             )
             .expect_err("truncated overflow file must error");
         assert_eq!(err2.kind(), std::io::ErrorKind::UnexpectedEof);

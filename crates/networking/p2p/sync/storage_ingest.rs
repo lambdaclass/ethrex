@@ -1100,16 +1100,16 @@ pub(crate) const MAX_BULK_HEALED_CAP: usize = 1_000_000;
 /// verified contracts never degenerates into repeated single-account shard seeks.
 const MIN_CURSOR_RAW_SCAN_CHUNK: usize = 16_384;
 
-/// Decoupled in-flight network worker cap + codec-enforced worst-case decoded response budget:
-/// `rlpx/snap/codec.rs` caps every decoded `StorageRanges` to `65,536` slots with bounded
-/// `reserve_exact` + `2,048` outer lists + `1 MiB` proof (`<= 5.2 MiB < 6.0 MiB` peak decoded per
-/// message, even BEFORE `shrink_to_fit()`; `<= 12.0 MiB` for simultaneous primary + hedge).
-/// Charging exact worst-case `192 × 64 KiB = 12 MiB` per worker against `12,288 × 64 KiB =
-/// 768 MiB` supports `64` concurrent workers (`3M+ slots/s`) while making it mathematically
-/// impossible to exceed `768 MiB` even at peak transient capacity (P1-1).
-const MAX_INFLIGHT_STORAGE_WORKERS: usize = 64;
-const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 12_288; // 12,288 * 64 KiB = 768 MiB exact ceiling
-const STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 192; // 12 MiB exact primary + hedge ceiling
+/// Decoupled in-flight network worker cap + codec-enforced peak decoding & response budget:
+/// `rlpx/snap/codec.rs` pre-counts every `StorageRanges` and calls `reserve_exact` once (zero
+/// reallocations!). Peak memory INCLUDING the live `2.5 MiB` decompressed buffer during decode is
+/// `2.5 + 4.0 + 0.05 + 1.125 = 7.675 MiB <= 8.0 MiB` per message (`<= 16.0 MiB` for simultaneous
+/// primary + hedge). Charging exact peak `256 × 64 KiB = 16 MiB` per worker against
+/// `12,288 × 64 KiB = 768 MiB` supports `48` concurrent workers (`2.5M+ slots/s`) while
+/// mathematically bounding peak decoding + retained memory (P1-2).
+const MAX_INFLIGHT_STORAGE_WORKERS: usize = 48;
+const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 12_288; // 12,288 * 64 KiB = 768 MiB exact peak
+const STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 256; // 16 MiB exact primary + hedge peak
 
 /// Bounded cross-window cache of cryptographically verified small shared proxy storage tries.
 /// Pre-allocates a fixed `16_384`-entry table (~1.53 MiB buckets + control bytes) and caps
@@ -3389,8 +3389,9 @@ async fn request_flat_storage_worker(
 /// while spare peers saturate storage downloads once `>= 16` peers connect.
 #[inline]
 pub(crate) fn early_storage_inflight_cap(snap_peers: usize) -> usize {
-    // Cap early unhedged workers at 32 (`32 × 6 MiB <= 192 MiB` codec-enforced peak, P1-1).
-    const MAX_EARLY_INFLIGHT: usize = 32;
+    // Cap early unhedged workers at 24 (`24 × 8 MiB <= 192 MiB` exact peak including live
+    // decompressed buffer, P1-2).
+    const MAX_EARLY_INFLIGHT: usize = 24;
     if snap_peers == 0 {
         0
     } else if snap_peers < 4 {
@@ -4282,8 +4283,8 @@ mod tests {
         assert_eq!(early_storage_inflight_cap(3), 1);
         assert_eq!(early_storage_inflight_cap(7), 7);
         assert_eq!(early_storage_inflight_cap(10), 10);
-        assert_eq!(early_storage_inflight_cap(16), 32);
-        assert_eq!(early_storage_inflight_cap(64), 32);
+        assert_eq!(early_storage_inflight_cap(16), 24);
+        assert_eq!(early_storage_inflight_cap(64), 24);
 
         let root_a = keccak(b"root-a");
         let root_b = keccak(b"root-b");

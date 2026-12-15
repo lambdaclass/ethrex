@@ -2936,6 +2936,13 @@ async fn run_mid_bulk_healing_flush(
     };
     let spill_target = ram_excess.max(deferred_excess);
     if spill_target > 0 {
+        // P2-2: Conservatively preserve partially consumed heavy-escalation budgets (`count >= 1`)
+        // in `account_flags` BEFORE spilling so spill/refill cycles can never reset escalation limits.
+        for (&acct, &count) in heavy_escalation_count.iter() {
+            if count >= 1 && storage_accounts.healed_accounts.contains(&acct) {
+                storage_accounts.mark_heavy_exhausted(acct);
+            }
+        }
         let spilled = storage_accounts
             .spill_healed_accounts_batch(spill_target)
             .map_err(|e| SyncError::FileSystem(format!("spill saturated healed accounts: {e}")))?;
@@ -2955,7 +2962,8 @@ async fn run_mid_bulk_healing_flush(
         heavy_escalation_count,
         escalated_on_current_pivot,
     );
-    Ok((drained, went_stale))
+    // P2-4: Recheck pivot freshness after refill/spill disk work before returning.
+    Ok((drained, went_stale || block_is_stale(pivot_header)))
 }
 
 /// Direct EthrexDB Snap/1 sync pipeline:
@@ -3732,6 +3740,11 @@ async fn snap1_ethrexdb_direct_sync(
             };
             let spill_target = ram_excess.max(deferred_excess);
             if spill_target > 0 {
+                for (&acct, &count) in &heavy_escalation_count {
+                    if count >= 1 && storage_accounts.healed_accounts.contains(&acct) {
+                        storage_accounts.mark_heavy_exhausted(acct);
+                    }
+                }
                 if let Err(err) = storage_accounts.spill_healed_accounts_batch(spill_target) {
                     let _ = bg_codes.cancel_and_drain().await;
                     return Err(SyncError::FileSystem(format!(
@@ -4128,6 +4141,15 @@ async fn snap1_ethrexdb_direct_sync(
             if !state_done {
                 continue;
             }
+            // P1-3: Prune retired/deleted accounts from recovery bookkeeping right after state
+            // healing (before any early `continue` in bulk partition/retry!).
+            prune_recovery_bookkeeping(
+                &storage_accounts,
+                &mut bulk_redownload_attempts,
+                &mut bulk_exhausted,
+                &mut heavy_escalation_count,
+                &mut escalated_on_current_pivot,
+            );
             if storage_accounts.has_healed_overflow()
                 && storage_accounts.healed_accounts.len() < crate::sync::MAX_HEALED_ACCOUNTS_RAM / 2
                 && let Err(err) = storage_accounts.refill_healed_accounts_from_overflow()
@@ -4364,6 +4386,16 @@ async fn snap1_ethrexdb_direct_sync(
                     }
                 }
 
+                // P1-3: Prune completed/retired accounts from recovery bookkeeping BEFORE any
+                // early `continue` on pivot expiration, partition timeout, or retryable waves!
+                prune_recovery_bookkeeping(
+                    &storage_accounts,
+                    &mut bulk_redownload_attempts,
+                    &mut bulk_exhausted,
+                    &mut heavy_escalation_count,
+                    &mut escalated_on_current_pivot,
+                );
+
                 if round_stats.pivot_went_stale
                     || block_is_stale(pivot_header)
                     || partition.timed_out
@@ -4373,6 +4405,13 @@ async fn snap1_ethrexdb_direct_sync(
                     continue;
                 }
             } else {
+                prune_recovery_bookkeeping(
+                    &storage_accounts,
+                    &mut bulk_redownload_attempts,
+                    &mut bulk_exhausted,
+                    &mut heavy_escalation_count,
+                    &mut escalated_on_current_pivot,
+                );
                 if partition.pruned_empty_or_missing > 0 || partition.reused_verified > 0 {
                     info!(
                         delta_heal_contracts = storage_accounts.healed_accounts.len(),

@@ -15,30 +15,44 @@ use crate::rlpx::{
 
 /// Upper bounds on decompressed `AccountRange` (1.5 MiB, 1.5× the 1 MiB request cap) and
 /// `StorageRanges` (2.5 MiB, 1.25× the 2 MiB max request cap) RLP payloads. Combined with
-/// bounded exact-capacity growth below (never doubling past `CODEC_MAX_*`), this establishes a
-/// strict per-message decoded RAM ceiling (`<= 6.0 MiB` peak even before `shrink_to_fit()`)
-/// enforced at ingress before downstream queues (P1-1).
+/// zero-reallocation pre-counting below (single `reserve_exact(exact_count)` allocation per
+/// container — zero doubling/reallocation spikes!), this establishes strict peak decoding ceilings
+/// INCLUDING the live decompressed buffer:
+/// - `AccountRange`: `1.5 MiB` decompressed + `4.25 MiB` (`32,768 × 136 B`) + `1.125 MiB` proof
+///   = `6.875 MiB <= 8.0 MiB` peak during decode (`<= 5.375 MiB` retained after decode).
+/// - `StorageRanges`: `2.5 MiB` decompressed + `4.0 MiB` (`65,536 × 64 B`) + `0.05 MiB` lists +
+///   `1.125 MiB` proof = `7.675 MiB <= 8.0 MiB` peak during decode (`<= 5.175 MiB` retained).
 const MAX_ACCOUNT_RANGE_DECOMPRESSED_LEN: usize = 1_572_864;
 const MAX_STORAGE_RANGES_DECOMPRESSED_LEN: usize = 2_621_440;
 
-/// Streaming codec bounds enforced element-by-element DURING RLP decoding (with bounded
-/// `reserve_exact` growth so `Vec` capacity never overshoots these ceilings, P1-1):
-/// - `32,768` accounts × `136 B` = `4.25 MiB` + `1 MiB` proof + metadata `<= 5.4 MiB < 6.0 MiB`
-///   (outgoing `GetAccountRange.response_bytes` is capped at `1 MiB`, yielding `<= ~26,900`
-///   compact slim accounts, well below `32,768`).
-/// - `65,536` slots × `64 B` = `4.0 MiB` + `2,048` lists + `1 MiB` proof `<= 5.2 MiB < 6.0 MiB`.
+/// Streaming codec bounds enforced during zero-allocation pre-scan BEFORE allocating any output
+/// `Vec` container (P1-1 + P1-2).
 pub(crate) const CODEC_MAX_ACCOUNTS_PER_RESP: usize = 32_768;
 pub(crate) const CODEC_MAX_STORAGE_SLOTS_PER_RESP: usize = 65_536;
 pub(crate) const CODEC_MAX_STORAGE_LISTS_PER_RESP: usize = 2_048;
 pub(crate) const CODEC_MAX_PROOF_ELEMENTS: usize = 4_096;
 pub(crate) const CODEC_MAX_PROOF_BYTES: usize = 1024 * 1024;
 
-#[inline]
-fn grow_bounded_vec<T>(vec: &mut Vec<T>, max_items: usize) {
-    if vec.len() == vec.capacity() && vec.capacity() < max_items {
-        let next_cap = vec.capacity().saturating_mul(2).clamp(256, max_items);
-        vec.reserve_exact(next_cap.saturating_sub(vec.len()));
+/// Zero-allocation pre-scan counting RLP list elements up to `max_items`.
+fn count_bounded_rlp_items(
+    list_rlp: &[u8],
+    field_name: &str,
+    max_items: usize,
+) -> Result<usize, RLPDecodeError> {
+    let mut sub = Decoder::new(list_rlp)?;
+    let mut count = 0usize;
+    while !sub.is_done() {
+        if count >= max_items {
+            return Err(RLPDecodeError::Custom(format!(
+                "field '{field_name}' exceeded maximum {max_items} elements"
+            )));
+        }
+        let (_, next_sub) = sub.get_encoded_item_ref()?;
+        count = count.saturating_add(1);
+        sub = next_sub;
     }
+    sub.finish()?;
+    Ok(count)
 }
 
 fn decode_bounded_list<'a, T: RLPDecode>(
@@ -47,21 +61,16 @@ fn decode_bounded_list<'a, T: RLPDecode>(
     max_items: usize,
 ) -> Result<(Vec<T>, Decoder<'a>), RLPDecodeError> {
     let (list_rlp, rest_decoder) = decoder.get_encoded_item_ref()?;
-    let mut sub = Decoder::new(list_rlp)?;
+    let exact_count = count_bounded_rlp_items(list_rlp, field_name, max_items)?;
     let mut out = Vec::new();
+    out.reserve_exact(exact_count);
+    let mut sub = Decoder::new(list_rlp)?;
     while !sub.is_done() {
-        if out.len() >= max_items {
-            return Err(RLPDecodeError::Custom(format!(
-                "field '{field_name}' exceeded maximum {max_items} elements"
-            )));
-        }
         let (item, next_sub) = sub.decode_field::<T>(field_name)?;
-        grow_bounded_vec(&mut out, max_items);
         out.push(item);
         sub = next_sub;
     }
     sub.finish()?;
-    out.shrink_to_fit();
     Ok((out, rest_decoder))
 }
 
@@ -71,17 +80,18 @@ fn decode_bounded_proof(
     max_total_bytes: usize,
 ) -> Result<(Vec<Bytes>, Decoder<'_>), RLPDecodeError> {
     let (list_rlp, rest_decoder) = decoder.get_encoded_item_ref()?;
-    let mut sub = Decoder::new(list_rlp)?;
-    let mut out = Vec::new();
+    // Zero-allocation pre-pass validating BOTH element count AND cumulative borrowed byte length
+    // BEFORE allocating `out` or any owned `Bytes` (P1-2 + P2-3).
+    let mut scan = Decoder::new(list_rlp)?;
+    let mut exact_count = 0usize;
     let mut total_bytes = 0usize;
-    while !sub.is_done() {
-        if out.len() >= max_items {
+    while !scan.is_done() {
+        if exact_count >= max_items {
             return Err(RLPDecodeError::Custom(format!(
                 "field 'proof' exceeded maximum {max_items} elements"
             )));
         }
-        // P2-3: Inspect the borrowed RLP byte slice length BEFORE allocating an owned `Bytes`.
-        let (encoded_elem, next_sub) = sub.get_encoded_item_ref()?;
+        let (encoded_elem, next_scan) = scan.get_encoded_item_ref()?;
         let (borrowed, trailing) = ethrex_rlp::decode::decode_bytes(encoded_elem)?;
         if !trailing.is_empty() {
             return Err(RLPDecodeError::MalformedData);
@@ -92,12 +102,21 @@ fn decode_bounded_proof(
                 "field 'proof' exceeded maximum {max_total_bytes} bytes"
             )));
         }
-        grow_bounded_vec(&mut out, max_items);
+        exact_count = exact_count.saturating_add(1);
+        scan = next_scan;
+    }
+    scan.finish()?;
+
+    let mut out = Vec::new();
+    out.reserve_exact(exact_count);
+    let mut sub = Decoder::new(list_rlp)?;
+    while !sub.is_done() {
+        let (encoded_elem, next_sub) = sub.get_encoded_item_ref()?;
+        let (borrowed, _) = ethrex_rlp::decode::decode_bytes(encoded_elem)?;
         out.push(Bytes::copy_from_slice(borrowed));
         sub = next_sub;
     }
     sub.finish()?;
-    out.shrink_to_fit();
     Ok((out, rest_decoder))
 }
 
@@ -107,39 +126,48 @@ fn decode_bounded_storage_slots(
     max_total_slots: usize,
 ) -> Result<(Vec<Vec<StorageSlot>>, Decoder<'_>), RLPDecodeError> {
     let (outer_rlp, rest_decoder) = decoder.get_encoded_item_ref()?;
-    let mut outer = Decoder::new(outer_rlp)?;
-    let mut out = Vec::new();
+    // Zero-allocation pre-pass validating outer list count + exact cumulative slot count BEFORE
+    // allocating any outer or inner `Vec` (eliminates reallocation spikes and clamp bugs, P1-1 + P1-2).
+    let mut outer_scan = Decoder::new(outer_rlp)?;
+    let mut exact_outer_count = 0usize;
     let mut total_slots = 0usize;
-    while !outer.is_done() {
-        if out.len() >= max_lists {
+    while !outer_scan.is_done() {
+        if exact_outer_count >= max_lists {
             return Err(RLPDecodeError::Custom(format!(
                 "field 'slots' exceeded maximum {max_lists} outer lists"
             )));
         }
+        let (inner_rlp, next_outer) = outer_scan.get_encoded_item_ref()?;
+        let inner_count = count_bounded_rlp_items(
+            inner_rlp,
+            "slots",
+            max_total_slots.saturating_sub(total_slots),
+        )?;
+        total_slots = total_slots.saturating_add(inner_count);
+        exact_outer_count = exact_outer_count.saturating_add(1);
+        outer_scan = next_outer;
+    }
+    outer_scan.finish()?;
+
+    let mut out = Vec::new();
+    out.reserve_exact(exact_outer_count);
+    let mut outer = Decoder::new(outer_rlp)?;
+    while !outer.is_done() {
         let (inner_rlp, next_outer) = outer.get_encoded_item_ref()?;
-        let mut inner = Decoder::new(inner_rlp)?;
+        let inner_count = count_bounded_rlp_items(inner_rlp, "slots", max_total_slots)?;
         let mut acct_slots = Vec::new();
-        let remaining_slot_cap = max_total_slots.saturating_sub(total_slots);
+        acct_slots.reserve_exact(inner_count);
+        let mut inner = Decoder::new(inner_rlp)?;
         while !inner.is_done() {
-            if total_slots >= max_total_slots {
-                return Err(RLPDecodeError::Custom(format!(
-                    "field 'slots' exceeded maximum {max_total_slots} total slots"
-                )));
-            }
             let (slot, next_inner) = inner.decode_field::<StorageSlot>("slot")?;
-            grow_bounded_vec(&mut acct_slots, remaining_slot_cap);
             acct_slots.push(slot);
-            total_slots = total_slots.saturating_add(1);
             inner = next_inner;
         }
         inner.finish()?;
-        acct_slots.shrink_to_fit();
-        grow_bounded_vec(&mut out, max_lists);
         out.push(acct_slots);
         outer = next_outer;
     }
     outer.finish()?;
-    out.shrink_to_fit();
     Ok((out, rest_decoder))
 }
 use bytes::{BufMut, Bytes};
@@ -702,5 +730,36 @@ mod decode_tests {
         assert_eq!(decoded.id, 3);
         assert_eq!(decoded.slots.len(), 1);
         assert_eq!(decoded.proof.len(), 1);
+        assert_eq!(decoded.slots.capacity(), 1);
+
+        // 4. P1-1 regression: second contract list with remaining_slot_cap in 1..255 MUST decode
+        //    cleanly without panicking (exact capacity reserved, zero reallocations)!
+        let mut near_cap_sr = Vec::new();
+        let first_list: Vec<StorageSlot> = (0..(CODEC_MAX_STORAGE_SLOTS_PER_RESP - 10))
+            .map(|i| StorageSlot {
+                hash: H256::from_low_u64_be(u64::try_from(i).unwrap_or(0)),
+                data: U256::from(1),
+            })
+            .collect();
+        let second_list: Vec<StorageSlot> = (0..10u64)
+            .map(|i| StorageSlot {
+                hash: H256::from_low_u64_be(i.saturating_add(100_000)),
+                data: U256::from(2),
+            })
+            .collect();
+        Encoder::new(&mut near_cap_sr)
+            .encode_field(&4u64)
+            .encode_field(&vec![first_list, second_list])
+            .encode_field(&Vec::<Bytes>::new())
+            .finish();
+        let decoded_near = StorageRanges::decode(&snappy_compress(near_cap_sr).expect("compress"))
+            .expect("near-cap StorageRanges with remaining=10 must succeed");
+        assert_eq!(decoded_near.slots.len(), 2);
+        assert_eq!(
+            decoded_near.slots.first().map(Vec::len),
+            Some(CODEC_MAX_STORAGE_SLOTS_PER_RESP - 10)
+        );
+        assert_eq!(decoded_near.slots.get(1).map(Vec::len), Some(10));
+        assert_eq!(decoded_near.slots.get(1).map(Vec::capacity), Some(10));
     }
 }
