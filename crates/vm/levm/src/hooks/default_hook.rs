@@ -469,8 +469,9 @@ impl Hook for DefaultHook {
             ctx_result.gas_used = ctx_result.gas_used.saturating_sub(vm.state_gas_reservoir);
         }
 
-        // Save pre-refund gas for EIP-7778 block accounting
+        // Save pre-refund gas for EIP-7778 block accounting and speculative discovery yield gates.
         let gas_used_pre_refund = ctx_result.gas_used;
+        vm.pre_floor_gas_used = Some(gas_used_pre_refund);
 
         // Note: compute_gas_refunded caps at gas_used / MAX_REFUND_QUOTIENT, where
         // gas_used already has the reservoir subtracted (line above). This matches

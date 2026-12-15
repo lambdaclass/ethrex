@@ -4683,6 +4683,48 @@ impl Blockchain {
         self.merkle_pool.get().is_some()
     }
 
+    /// Eagerly pre-warms execution, cryptographic, thread-pool, coordinator, and disk-store
+    /// runtime state at node startup so the very first `engine_newPayload` or block import avoids
+    /// cold-start lazy initialization spikes.
+    ///
+    /// Strictly read-only on storage and idempotent. Mirrors [`Self::preinitialize_merkle_pool`]'s
+    /// fail-fast boot contract (panicking at startup if OS merkle-pool creation or thread-affinity
+    /// restoration fails rather than mid-`newPayload`). Not called from [`Self::new`] so
+    /// lightweight in-memory unit tests remain fast.
+    pub fn warm_up_for_execution(&self) {
+        Self::ensure_vm_persistent_worker_hook();
+        ethrex_crypto::warm_up_runtime();
+        ethrex_common::types::warm_up_signer_cache();
+        ethrex_vm::warm_up_execution_runtime();
+        self.preinitialize_merkle_pool();
+        let _ = PersistentCoordinator::get_or_spawn(
+            &self.merkle_coord,
+            "merkle-coord",
+            run_merkle_coord_job,
+        );
+        #[cfg(feature = "rayon")]
+        let _ = PersistentCoordinator::get_or_spawn(
+            &self.warmer_coord,
+            "warmer-coord",
+            run_warmer_coord_job,
+        );
+        let _ = drop_queue();
+        self.warm_up_head_storage();
+    }
+
+    /// Best-effort, strictly read-only warm-up of disk-backed head metadata, top account-trie
+    /// levels, and L1 system contracts. Safe to re-invoke after `regenerate_head_state` adopts a
+    /// recovered head root.
+    pub fn warm_up_head_storage(&self) {
+        let system_accounts = [
+            ethrex_vm::system_contracts::BEACON_ROOTS_ADDRESS.address,
+            ethrex_vm::system_contracts::HISTORY_STORAGE_ADDRESS.address,
+            ethrex_vm::system_contracts::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS.address,
+            ethrex_vm::system_contracts::CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS.address,
+        ];
+        self.storage.warm_up_runtime(&system_accounts);
+    }
+
     fn ensure_vm_persistent_worker_hook() {
         ethrex_vm::set_persistent_worker_start_hook(|| {
             ethrex_storage::read_batches_on_this_thread();
@@ -30708,5 +30750,26 @@ mod fcu_pool_maintenance_tests {
         }
         assert_eq!(acct_shard.inbox_prefetched_len, 0);
         assert_eq!(acct_shard.accounts.len(), total_accts);
+    }
+
+    #[test]
+    fn warm_up_for_execution_initializes_pools_and_coordinators_idempotently() {
+        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        let blockchain = Blockchain::new(store, BlockchainOptions::default());
+        assert!(!blockchain.merkle_pool_initialized());
+        assert!(blockchain.merkle_coord.get().is_none());
+        #[cfg(feature = "rayon")]
+        assert!(blockchain.warmer_coord.get().is_none());
+
+        blockchain.warm_up_for_execution();
+        assert!(blockchain.merkle_pool_initialized());
+        assert!(blockchain.merkle_coord.get().is_some());
+        #[cfg(feature = "rayon")]
+        assert!(blockchain.warmer_coord.get().is_some());
+
+        // Calling a second time must be a fast, panic-free no-op.
+        blockchain.warm_up_for_execution();
+        assert!(blockchain.merkle_pool_initialized());
+        assert!(blockchain.merkle_coord.get().is_some());
     }
 }

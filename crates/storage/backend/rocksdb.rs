@@ -1298,6 +1298,20 @@ fn batched_read_opts_no_cache() -> &'static ReadOptions {
 /// `rocksdb_writeoptions_t` allocation + free.
 static DEFAULT_WRITE_OPTS: LazyLock<WriteOptions> = LazyLock::new(WriteOptions::default);
 
+/// Eagerly initializes process-wide RocksDB `ReadOptions`/`WriteOptions` statics so the first
+/// `engine_newPayload` incurs zero lazy option allocation stalls without eagerly spawning the
+/// fallback `rocksdb-read` pool (registered persistent pools run batched reads inline).
+pub(crate) fn warm_up_runtime() {
+    std::hint::black_box(&*DEFAULT_READ_OPTS);
+    std::hint::black_box(&*DEFAULT_READ_OPTS_NO_CACHE);
+    std::hint::black_box(&*DEFAULT_WRITE_OPTS);
+    #[cfg(feature = "rocksdb-io-uring")]
+    {
+        std::hint::black_box(&*BATCHED_READ_OPTS);
+        std::hint::black_box(&*BATCHED_READ_OPTS_NO_CACHE);
+    }
+}
+
 /// Column families pre-resolved at DB open time, ordered with the hottest state/trie tables first.
 const CACHED_TABLES: [&str; 22] = [
     STORAGE_FLATKEYVALUE,

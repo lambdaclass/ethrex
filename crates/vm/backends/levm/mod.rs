@@ -5233,6 +5233,34 @@ const MAX_DISCOVERY_ROUND_RERUNS: usize = 4;
 #[cfg(feature = "rayon")]
 const DISCOVERY_RETRY_SKIP_MISSES: usize = 32;
 
+/// Cumulative gas a single [`ReadAhead::discovery_round`] may spend before skipping additional
+/// synthetic retries (alternate slot answers and callable-stub reruns). Early-revert guard checks
+/// fail after tens to hundreds of thousands of gas and keep the full retry ladder; heavy reruns
+/// that already burned millions of gas stop multiplying gas burn 3x-4x within one round.
+#[cfg(feature = "rayon")]
+const DISCOVERY_ROUND_RETRY_MAX_GAS: u64 = 4_000_000;
+
+/// Minimum gas a discovery round must burn before the gas-per-key yield gate can stop further
+/// rounds. Cheap early-revert guard checks stay below this floor and keep their follow-up rounds
+/// (up to [`FAILED_LOW_YIELD_ROUNDS`]) to step past guards into cold state behind them.
+#[cfg(feature = "rayon")]
+const DISCOVERY_YIELD_GATE_MIN_ROUND_GAS: u64 = 1_500_000;
+
+/// Maximum gas per newly discovered key above which an expensive discovery round (at least
+/// [`DISCOVERY_YIELD_GATE_MIN_ROUND_GAS`]) or cumulative multi-round discovery (at least
+/// [`DISCOVERY_ROUND_RETRY_MAX_GAS`]) ends early instead of spinning on a compute-heavy or
+/// already-warm reverting transaction. Genuine cold-state discovery typically spends 20k-200k
+/// gas/key, whereas low-yield spin storms burn millions of gas per key.
+#[cfg(feature = "rayon")]
+const DISCOVERY_MAX_GAS_PER_KEY: u64 = 500_000;
+
+/// Maximum top-level `InvalidOpcode` halts per transaction whose forfeited `gas_limit` is excluded
+/// from CPU-burn yield gates. Allows the synthetic `1 -> NONZERO_SLOT_ANSWER` retry for packed
+/// storage fields (where `InvalidOpcode` fires on division-by-zero in the first few opcodes) while
+/// still stopping repeated expensive `InvalidOpcode` halts from amplifying retries or rounds.
+#[cfg(feature = "rayon")]
+const MAX_UNMETERED_INVALID_HALTS: usize = 2;
+
 /// Bytecode a discovery view runs for an account it lacks once a round answers missing accounts
 /// as callable stubs ([`MissingAccount::CallableStub`]): `mstore(0, 1); return(0, 32)`. It
 /// returns one 32-byte word holding 1, so a caller that requires the callee to have code, or
@@ -5302,14 +5330,11 @@ const NO_POSITION: usize = usize::MAX;
 /// Gas Core 0's read-aheads of one block may use between them, as a multiple of the block's gas
 /// limit, and at least [`MIN_READ_AHEAD_GAS`]. Kept apart from Wave-1's discovery gas so a cold
 /// block cannot starve in-flight read-ahead. Every rerun reserves its transaction's whole gas
-/// limit, so a budget of one block's worth runs out after the first few heavy transactions of a
-/// block full of them, leaving the rest to read cold state one key at a time; three blocks'
-/// worth covers a couple of reruns of each heavy transaction a block can hold. The reruns run on
-/// the read-ahead threads and stop when execution passes their transaction, so the budget only
-/// bounds how much of that work a block can ask for. Wave 1's read-aheads keep one block's
-/// worth of their own.
+/// limit and refunds unused gas, so two blocks' worth still covers back-to-back heavy cold
+/// transactions while bounding worst-case Tier-3 gas burn on a block. Wave 1's read-aheads keep
+/// one block's worth of their own.
 #[cfg(feature = "rayon")]
-const READ_AHEAD_GAS_PER_BLOCK_GAS: u64 = 3;
+const READ_AHEAD_GAS_PER_BLOCK_GAS: u64 = 2;
 
 /// Least gas the read-aheads of a block may use, so a block with a low gas limit can still read
 /// ahead for one heavy transaction.
@@ -5422,6 +5447,25 @@ pub fn set_persistent_worker_start_hook(_hook: fn()) -> bool {
     false
 }
 
+/// Eagerly initializes process-wide LEVM execution and warming runtime structures (CPU topology,
+/// secp256k1 order constants, persistent warming thread pools, streaming receipts hasher thread,
+/// and callable-stub bytecode hash) at node startup so the first `engine_newPayload` incurs zero
+/// lazy pool-creation or static initialization stalls.
+///
+/// Idempotent and panic-free. Call after [`set_persistent_worker_start_hook`] has been installed.
+pub fn warm_up_execution_runtime() {
+    std::hint::black_box(ethrex_common::utils::effective_fast_cpus());
+    std::hint::black_box(&*ethrex_levm::constants::SECP256K1_ORDER);
+    std::hint::black_box(&*ethrex_levm::constants::SECP256K1_ORDER_OVER2);
+    #[cfg(feature = "rayon")]
+    {
+        std::hint::black_box(read_ahead_pool());
+        std::hint::black_box(wave2_rewarm_pool());
+        std::hint::black_box(receipts_hasher_queue());
+        std::hint::black_box(&*CALLABLE_STUB);
+    }
+}
+
 #[cfg(feature = "rayon")]
 fn build_read_ahead_pool_with_hook(
     hook: Option<fn()>,
@@ -5517,6 +5561,11 @@ pub(crate) struct ReadAhead {
     upfront_reruns_left: AtomicUsize,
     /// Positions of the transactions being discovered up front.
     upfront_positions: Mutex<Vec<usize>>,
+    /// Per-position count of top-level `InvalidOpcode` halts exempted from CPU-burn yield gates,
+    /// shared across up-front, Wave-1, Core-0, and chained discovery paths so a transaction gets
+    /// at most [`MAX_UNMETERED_INVALID_HALTS`] exemptions block-wide. Locked only on the rare
+    /// `InvalidOpcode` halt path.
+    unmetered_invalid_halts: Mutex<SeededHashMap<usize, usize>>,
     /// Wakes the read-ahead threads when a transaction is posted or execution finishes.
     wake_lock: Mutex<()>,
     wake: Condvar,
@@ -5727,28 +5776,38 @@ enum UpfrontOutcome {
     Overtaken,
 }
 
+/// Returns `true` when `gas_used` burned at least `min_gas` and exceeded
+/// [`DISCOVERY_MAX_GAS_PER_KEY`] gas per discovered key.
+#[cfg(feature = "rayon")]
+fn discovery_yield_too_low(found: usize, gas_used: u64, min_gas: u64) -> bool {
+    if gas_used < min_gas {
+        return false;
+    }
+    let found_u64 = u64::try_from(found).unwrap_or(u64::MAX);
+    gas_used > found_u64.saturating_mul(DISCOVERY_MAX_GAS_PER_KEY)
+}
+
 /// Whether a discovery, up front or reading ahead of execution, runs another round after its
-/// `round`th (from 0) found `found` new keys, all of which the key and slot budgets granted or
-/// not. The first round's keys are often the accounts and bytecodes a transaction needs before it
-/// reaches its storage, or the one or two guard slots it checks first, so the discovery goes on
-/// whatever that round found; a later round that finds fewer than
-/// [`READ_AHEAD_MIN_ROUND_MISSES`] new keys ends it, unless every rerun of that round failed.
-///
-/// A rerun that fails after finding a few new keys has stopped at a check on a value it had to
-/// make up, such as a stored owner compared with the caller, which no constant answer passes:
-/// fetching those keys lets the next round get past it, where the rest of the transaction's
-/// reads are. A round that succeeded with few new keys means the transaction's state is mostly
-/// in memory. `failed_low_yield_rounds` counts the rounds that continued this way; at most
-/// [`FAILED_LOW_YIELD_ROUNDS`] do.
+/// `round`th (from 0) found `found` new keys while spending `round_gas_used` gas, all of which
+/// the key and slot budgets granted or not. An expensive low-yield round (spending at least
+/// [`DISCOVERY_YIELD_GATE_MIN_ROUND_GAS`] at more than [`DISCOVERY_MAX_GAS_PER_KEY`] gas/key)
+/// ends discovery immediately instead of spinning on a compute-heavy or already-warm reverting
+/// transaction. Cheap early-revert guard checks stay below that gas floor: the first round goes
+/// on whatever it found, and later failed low-yield rounds continue up to
+/// [`FAILED_LOW_YIELD_ROUNDS`] times.
 #[cfg(feature = "rayon")]
 fn discovery_round_continues(
     round: usize,
     found: usize,
+    round_gas_used: u64,
     all_granted: bool,
     every_rerun_failed: bool,
     failed_low_yield_rounds: &mut usize,
 ) -> bool {
     if !all_granted {
+        return false;
+    }
+    if discovery_yield_too_low(found, round_gas_used, DISCOVERY_YIELD_GATE_MIN_ROUND_GAS) {
         return false;
     }
     if round == 0 || found >= READ_AHEAD_MIN_ROUND_MISSES {
@@ -5895,6 +5954,7 @@ impl ReadAhead {
             wave1_gas_left: AtomicU64::new(0),
             upfront_reruns_left: AtomicUsize::new(HEAVY_UPFRONT_DISCOVERY_RERUNS),
             upfront_positions: Mutex::new(Vec::new()),
+            unmetered_invalid_halts: Mutex::new(SeededHashMap::default()),
             wake_lock: Mutex::new(()),
             wake: Condvar::new(),
             created: std::time::Instant::now(),
@@ -5909,7 +5969,7 @@ impl ReadAhead {
     }
 
     /// Gives Core-0 and Wave-1 read-aheads their separate bounded gas budgets:
-    /// Core 0 gets `max(3x block_gas_limit, 30M)`; Wave 1 gets an independent `max(1x, 30M)`, so
+    /// Core 0 gets `max(2x block_gas_limit, 30M)`; Wave 1 gets an independent `max(1x, 30M)`, so
     /// the heavy transactions of two senders' groups warming at once can all be read ahead for.
     fn set_gas(&self, block_gas_limit: u64) {
         let core0 = block_gas_limit
@@ -6356,6 +6416,43 @@ impl ReadAhead {
         }
     }
 
+    /// Consumes one unmetered `InvalidOpcode` exemption for `position`, returning `true` while
+    /// the block-wide per-position count stays within [`MAX_UNMETERED_INVALID_HALTS`].
+    fn take_unmetered_invalid_halt(&self, position: usize) -> bool {
+        let mut counts = self
+            .unmetered_invalid_halts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = counts.entry(position).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry <= MAX_UNMETERED_INVALID_HALTS
+    }
+
+    /// Computes execution work gas counted toward CPU-burn yield gates: uses the VM's pre-floor
+    /// gas consumption (`intrinsic + execution`, falling back to `rerun_gas_used` when unavailable)
+    /// minus `tx_intrinsic_gas`, except that up to [`MAX_UNMETERED_INVALID_HALTS`] top-level
+    /// `InvalidOpcode` halts per block position that actually encountered at least one synthetic
+    /// missing storage slot (`missed_slot`) count `0` work gas.
+    #[allow(clippy::too_many_arguments)]
+    fn rerun_work_gas_used(
+        &self,
+        position: usize,
+        report: &RerunReport,
+        gas_limit: u64,
+        pre_floor_gas_used: Option<u64>,
+        tx_intrinsic_gas: u64,
+        missed_slot: bool,
+        is_frame_tx: bool,
+    ) -> u64 {
+        if missed_slot && halted_on_invalid(report) && self.take_unmetered_invalid_halt(position) {
+            return 0;
+        }
+        pre_floor_gas_used
+            .unwrap_or_else(|| rerun_gas_used(report, gas_limit, pre_floor_gas_used, is_frame_tx))
+            .min(gas_limit)
+            .saturating_sub(tx_intrinsic_gas)
+    }
+
     /// Runs one discovery round for a transaction with `gas_limit` sent by `sender`: `rerun`
     /// runs the transaction over the view it is given, which answers what the block's cache lacks
     /// instead of reading it, and returns its report. The keys found are charged to the
@@ -6399,9 +6496,13 @@ impl ReadAhead {
         &self,
         is_wave1: bool,
         gas: RerunBudget<'_>,
+        position: usize,
         gas_limit: u64,
+        tx_intrinsic_gas: u64,
+        is_frame_tx: bool,
         sender: Address,
         seen: &WarmMisses,
+        round_work_gas: &mut u64,
         view_base: &dyn Fn() -> Arc<dyn Database>,
         rerun: &mut dyn FnMut(Arc<DiscoveryDb>) -> RerunReport,
         stopped: &dyn Fn() -> bool,
@@ -6440,24 +6541,40 @@ impl ReadAhead {
             }
             let view = Arc::new(DiscoveryDb::answering_missing_slots(view_base(), answer));
             let report = rerun(view.clone());
-            charge.settle(rerun_gas_used(&report, gas_limit));
+            let pre_floor = view.pre_floor_gas_used();
+            let used = rerun_gas_used(&report, gas_limit, pre_floor, is_frame_tx);
+            charge.settle(used);
+            let found = view.take_misses();
+            let missed_slot = !found.slots.is_empty();
+            *round_work_gas = round_work_gas.saturating_add(self.rerun_work_gas_used(
+                position,
+                &report,
+                gas_limit,
+                pre_floor,
+                tx_intrinsic_gas,
+                missed_slot,
+                is_frame_tx,
+            ));
             if stopped() {
                 return None;
             }
-            let found = view.take_misses();
             round.every_rerun_failed &= rerun_failed(&report);
             missed_account |= missed_a_callee(&found, sender, self.coinbase.get().copied());
-            let missed_slot = !found.slots.is_empty();
             round.misses.extend(found);
             if round.misses.unseen_len(seen) >= DISCOVERY_RETRY_SKIP_MISSES {
                 return Some(round);
+            }
+            if *round_work_gas >= DISCOVERY_ROUND_RETRY_MAX_GAS {
+                break;
             }
             match next_slot_answer(answer, &report) {
                 Some(next) if missed_slot => answer = next,
                 _ => break,
             }
         }
-        if !(round.every_rerun_failed && missed_account) {
+        if !(round.every_rerun_failed && missed_account)
+            || *round_work_gas >= DISCOVERY_ROUND_RETRY_MAX_GAS
+        {
             return Some(round);
         }
         if stopped() {
@@ -6478,21 +6595,37 @@ impl ReadAhead {
                 .with_callable_stubs(sender),
         );
         let report = rerun(view.clone());
-        charge.settle(rerun_gas_used(&report, gas_limit));
+        let pre_floor = view.pre_floor_gas_used();
+        let used = rerun_gas_used(&report, gas_limit, pre_floor, is_frame_tx);
+        charge.settle(used);
+        let found = view.take_misses();
+        let missed_slot = !found.slots.is_empty();
+        *round_work_gas = round_work_gas.saturating_add(self.rerun_work_gas_used(
+            position,
+            &report,
+            gas_limit,
+            pre_floor,
+            tx_intrinsic_gas,
+            missed_slot,
+            is_frame_tx,
+        ));
         if stopped() {
             return None;
         }
         round.every_rerun_failed &= rerun_failed(&report);
-        round.misses.extend(view.take_misses());
+        round.misses.extend(found);
         Some(round)
     }
 
-    /// Reads ahead for one transaction with `gas_limit` sent by `sender` on the `is_wave1` lane:
-    /// runs up to `max_rounds` discovery rounds ([`Self::discovery_round`]), each charged to the
-    /// lane's budgets, and fetches the keys each finds through `fetch_store`, until a round finds
-    /// nothing new, [`discovery_round_continues`] ends it or `stopped` holds. Returns `(found,
-    /// started)` where `found` is how many new keys the rounds found (granted or not) and
-    /// `started` is whether at least one discovery round actually ran on this lane.
+    /// Reads ahead for one transaction at `position` with `gas_limit` sent by `sender` on the
+    /// `is_wave1` lane: runs up to `max_rounds` discovery rounds ([`Self::discovery_round`]), each
+    /// charged to the lane's budgets, and fetches the keys each finds through `fetch_store`, until
+    /// a round finds nothing new, [`discovery_round_continues`] ends it, cumulative multi-round
+    /// yield falls below the gas-per-key floor, or `stopped` holds.
+    ///
+    /// Returns [`ReadAheadRoundsOutcome`] separating settled `work_gas` (including any cancelled
+    /// round's settled reruns) from `completed_round` (whether at least one discovery round
+    /// completed cleanly without being preempted before reaching fetch/zero-miss settlement).
     ///
     /// Keys an earlier round found are missing again only when their fetch failed or the cache
     /// did not keep them: fetching them again would not warm them, and counting them would keep
@@ -6502,42 +6635,53 @@ impl ReadAhead {
         &self,
         is_wave1: bool,
         max_rounds: usize,
+        position: usize,
         gas_limit: u64,
+        tx_intrinsic_gas: u64,
+        is_frame_tx: bool,
         sender: Address,
         view_base: &dyn Fn() -> Arc<dyn Database>,
         rerun: &mut dyn FnMut(Arc<DiscoveryDb>) -> RerunReport,
         fetch_store: &Arc<dyn Database>,
         stopped: &(dyn Fn() -> bool + Sync),
-    ) -> (usize, bool) {
+    ) -> ReadAheadRoundsOutcome {
         let stats = &self.stats;
         let mut seen = WarmMisses::default();
         let mut found_total = 0;
-        let mut started = false;
+        let mut tx_gas_used = 0u64;
+        let mut completed_round = false;
         let mut failed_low_yield_rounds = 0;
         for round in 0..max_rounds {
             if stopped() {
                 break;
             }
-            let Some(DiscoveryRound {
-                mut misses,
-                every_rerun_failed,
-            }) = self.discovery_round(
+            let mut round_work_gas = 0u64;
+            let outcome = self.discovery_round(
                 is_wave1,
                 self.lane_gas(is_wave1),
+                position,
                 gas_limit,
+                tx_intrinsic_gas,
+                is_frame_tx,
                 sender,
                 &seen,
+                &mut round_work_gas,
                 view_base,
                 rerun,
                 stopped,
-            )
+            );
+            tx_gas_used = tx_gas_used.saturating_add(round_work_gas);
+            let Some(DiscoveryRound {
+                mut misses,
+                every_rerun_failed,
+            }) = outcome
             else {
                 break;
             };
-            started = true;
             misses.retain_unseen(&mut seen);
             let found = misses.len();
             if found == 0 {
+                completed_round = true;
                 break;
             }
             if stopped() {
@@ -6558,25 +6702,31 @@ impl ReadAhead {
                 usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX),
             );
             self.refund(is_wave1, unattempted.slots, unattempted.keys);
-            add_stat(
-                &stats.slots,
-                granted_slots.saturating_sub(unattempted.slots),
-            );
-            add_stat(
-                &stats.accounts,
-                granted_accounts.saturating_sub(unattempted.accounts),
-            );
+            let attempted_slots = granted_slots.saturating_sub(unattempted.slots);
+            let attempted_accounts = granted_accounts.saturating_sub(unattempted.accounts);
+            if attempted_slots > 0 || attempted_accounts > 0 {
+                completed_round = true;
+            }
+            add_stat(&stats.slots, attempted_slots);
+            add_stat(&stats.accounts, attempted_accounts);
             if !discovery_round_continues(
                 round,
                 found,
+                round_work_gas,
                 all_granted,
                 every_rerun_failed,
                 &mut failed_low_yield_rounds,
-            ) {
+            ) || (round > 0
+                && discovery_yield_too_low(found_total, tx_gas_used, DISCOVERY_ROUND_RETRY_MAX_GAS))
+            {
                 break;
             }
         }
-        (found_total, started)
+        ReadAheadRoundsOutcome {
+            found: found_total,
+            work_gas: tx_gas_used,
+            completed_round,
+        }
     }
 
     fn summary(&self) -> String {
@@ -7763,6 +7913,13 @@ impl WarmedTxs {
                         .capacity()
                         .saturating_mul(core::mem::size_of::<usize>()),
                 ))?
+                .checked_add(ethrex_levm::db::hash_map_table_bytes::<usize, usize>(
+                    self.read_ahead
+                        .unmetered_invalid_halts
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .capacity(),
+                ))?
                 .checked_add(alloc_size_bound(
                     self.unhinted_seeded_views
                         .lock()
@@ -8557,14 +8714,15 @@ impl WarmedTxs {
 
     /// After a read-ahead found the transaction at `position` of `txs` cold, discovers its
     /// sender's next heavy transactions ([`chain_lookahead_candidates`]) one at a time with
-    /// `discover`, which is given each one's position and when to stop and returns whether
-    /// discovery actually started on this lane. A transaction already warmed or being warmed,
-    /// executed or being executed, being discovered up front, or claimed by another read-ahead is
-    /// skipped; each one is claimed before calling `discover`, and its claim is released if
-    /// `discover` returns `false`. The read-ahead on the `is_wave1` lane leaves the rest as soon
-    /// as `stopped` holds or a post it should serve arrives ([`ReadAhead::chain_preempted`]), and
-    /// each transaction's discovery stops then too, or once execution reaches that transaction.
-    /// Returns how many started discovery.
+    /// `discover`, which is given each one's position and when to stop and returns a [`ChainStep`]
+    /// (`NotStarted` to release the claim, `Continue` to keep the claim and proceed, or
+    /// `StopChain` to keep the claim and end lookahead after a low-yield follow-up). A transaction
+    /// already warmed or being warmed, executed or being executed, being discovered up front, or
+    /// claimed by another read-ahead is skipped; each one is claimed before calling `discover`.
+    /// The read-ahead on the `is_wave1` lane leaves the rest as soon as `stopped` holds or a post
+    /// it should serve arrives ([`ReadAhead::chain_preempted`]), and each transaction's discovery
+    /// stops then too, or once execution reaches that transaction. Returns how many started
+    /// discovery.
     ///
     /// The claim only keeps two read-aheads from discovering the same transaction this way: a
     /// read-ahead posted for it later still runs.
@@ -8575,7 +8733,7 @@ impl WarmedTxs {
         position: usize,
         is_wave1: bool,
         stopped: &(dyn Fn() -> bool + Sync),
-        discover: &mut dyn FnMut(usize, &(dyn Fn() -> bool + Sync)) -> bool,
+        discover: &mut dyn FnMut(usize, &(dyn Fn() -> bool + Sync)) -> ChainStep,
     ) -> usize {
         let Some(&(_, sender)) = txs.get(position) else {
             return 0;
@@ -8614,9 +8772,19 @@ impl WarmedTxs {
                 keep: false,
             };
             let next_stopped = || preempted() || read_ahead.is_core0_active_or_past(next);
-            if discover(next, &next_stopped) {
-                claim_guard.keep = true;
-                discovered += 1;
+            match discover(next, &next_stopped) {
+                ChainStep::NotStarted => {}
+                ChainStep::Continue => {
+                    claim_guard.keep = true;
+                    discovered += 1;
+                }
+                ChainStep::StopChain { keep_claim } => {
+                    if keep_claim {
+                        claim_guard.keep = true;
+                        discovered += 1;
+                    }
+                    break;
+                }
             }
         }
         add_stat(&read_ahead.stats.chain_txs, discovered);
@@ -9444,15 +9612,75 @@ type HeavyTxRerun<'a> = dyn FnMut(Arc<DiscoveryDb>, &(dyn Fn() -> bool + Sync)) 
 /// limit, or its whole limit when it did not finish. Before Amsterdam a report's `gas_used` is
 /// net of refunds, so the refunds the rerun accrued are added back to what it spent: a refund,
 /// such as clearing a slot a retry answered as non-zero, never returns budget to the lane.
+///
+/// For EIP-8141 [`Transaction::FrameTransaction`], `report.gas_refunded` records unused frame gas
+/// rather than EIP-3529 storage refunds, so successful frame reruns settle against the max of
+/// `report.gas_used` (post-refund with calldata floor) and `pre_floor_gas_used` (pre-refund)
+/// without adding unused frame gas back onto the lane budget.
 #[cfg(feature = "rayon")]
-fn rerun_gas_used(report: &RerunReport, gas_limit: u64) -> u64 {
+fn rerun_gas_used(
+    report: &RerunReport,
+    gas_limit: u64,
+    pre_floor_gas_used: Option<u64>,
+    is_frame_tx: bool,
+) -> u64 {
     match report {
+        Ok(Ok(report)) if is_frame_tx => report
+            .gas_used
+            .max(pre_floor_gas_used.unwrap_or(report.gas_used))
+            .min(gas_limit),
         Ok(Ok(report)) => report
             .gas_used
             .max(report.gas_spent.saturating_add(report.gas_refunded))
             .min(gas_limit),
         _ => gas_limit,
     }
+}
+
+/// Outcome of [`ReadAhead::read_ahead_rounds`] for one transaction.
+#[cfg(feature = "rayon")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadAheadRoundsOutcome {
+    /// Total new keys found across completed rounds (granted or not).
+    found: usize,
+    /// Total execution work gas spent across all settled reruns (including any cancelled round).
+    work_gas: u64,
+    /// Whether at least one discovery round completed cleanly (confirmed zero misses or attempted
+    /// at least one key fetch) rather than being refused or preempted before any fetch occurred.
+    completed_round: bool,
+}
+
+/// Transaction intrinsic gas (excluding the Prague+ EIP-7623/7976 calldata floor) subtracted from
+/// the VM's pre-floor gas consumption when estimating actual EVM execution work for discovery
+/// yield gates.
+#[cfg(feature = "rayon")]
+fn discovery_tx_intrinsic_gas(
+    tx: &Transaction,
+    sender: Address,
+    fork: ethrex_common::types::Fork,
+    block_gas_limit: u64,
+) -> u64 {
+    if let Transaction::FrameTransaction(frame_tx) = tx {
+        return frame_tx
+            .mandatory_gas()
+            .saturating_add(frame_tx.data_cost());
+    }
+    ethrex_levm::utils::intrinsic_gas_dimensions(tx, sender, fork, block_gas_limit)
+        .map(|(regular, state)| regular.saturating_add(state))
+        .unwrap_or(0)
+}
+
+/// Outcome of discovering one chained follow-up transaction in [`WarmedTxs::read_ahead_chain`].
+#[cfg(feature = "rayon")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChainStep {
+    /// No discovery round completed before cancellation/budget-refusal: release claim.
+    NotStarted,
+    /// At least one round completed with healthy yield: keep claim and continue chaining.
+    Continue,
+    /// Discovery ran with low yield: stop chaining further follow-ups, keeping the claim only when
+    /// at least one round completed cleanly (`keep_claim`).
+    StopChain { keep_claim: bool },
 }
 
 /// Whether a rerun's report ends with `InvalidOpcode` at the top level: the `INVALID` instruction
@@ -9581,6 +9809,9 @@ struct DiscoveryDb {
     /// cache, the store's bytecode cache), as evidence that the store is warm. A key fetched
     /// earlier in the same block into such a cache counts too.
     observed_reads: AtomicUsize,
+    /// Pre-refund, pre-EIP-7623-floor gas consumed by the discovery rerun (`u64::MAX` = unset),
+    /// recorded by [`LEVM::run_tx_in_block_for_discovery`].
+    pre_floor_gas_used: AtomicU64,
 }
 
 #[cfg(feature = "rayon")]
@@ -9593,7 +9824,17 @@ impl DiscoveryDb {
             missing_account: MissingAccount::Absent,
             answered_synthetic: AtomicBool::new(false),
             observed_reads: AtomicUsize::new(0),
+            pre_floor_gas_used: AtomicU64::new(u64::MAX),
         }
+    }
+
+    fn record_pre_floor_gas(&self, gas: u64) {
+        self.pre_floor_gas_used.store(gas, Ordering::Release);
+    }
+
+    fn pre_floor_gas_used(&self) -> Option<u64> {
+        let gas = self.pre_floor_gas_used.load(Ordering::Acquire);
+        (gas != u64::MAX).then_some(gas)
     }
 
     /// A view answering the storage slots the cache lacks with `missing_slot`. Once it has
@@ -16578,10 +16819,23 @@ impl LEVM {
                         ) = if upfront {
                             let mut upfront_captured: Option<WarmedTx> = None;
                             let mut upfront_attempt = 0usize;
+                            let tx_intrinsic_gas = unit
+                                .txs
+                                .first()
+                                .map(|tx| {
+                                    discovery_tx_intrinsic_gas(
+                                        tx,
+                                        unit.sender,
+                                        evm_config.fork,
+                                        block.header.gas_limit,
+                                    )
+                                })
+                                .unwrap_or(0);
                             let outcome = Self::discover_heavy_tx_up_front(
                                 results,
                                 unit,
                                 rounds,
+                                tx_intrinsic_gas,
                                 store_ref,
                                 &discovery_gas,
                                 &|| aborted() || results.passed(unit),
@@ -16603,7 +16857,7 @@ impl LEVM {
                                             coinbase_balance(&mut db, block.header.coinbase).ok();
                                         if !view.answered_synthetic.load(Ordering::Acquire) {
                                             db.tx_reads = Some(TxReads::default());
-                                            let res = Self::run_tx_in_block_with_cancel(
+                                            let res = Self::run_tx_in_block_for_discovery(
                                                 unit.txs[0],
                                                 unit.sender,
                                                 &block.header,
@@ -16618,6 +16872,7 @@ impl LEVM {
                                                 chain_id,
                                                 None,
                                                 Some(stopped),
+                                                &view,
                                             );
                                             if !view.answered_synthetic.load(Ordering::Acquire) {
                                                 if let Ok(Ok(report)) = res {
@@ -16679,12 +16934,12 @@ impl LEVM {
                                             // block): rerun unchecked on a fresh DB over `view` to
                                             // discover downstream keys (never captured).
                                             db = GeneralizedDatabase::new(WarmingStore::wrap(
-                                                view,
+                                                view.clone(),
                                                 Some(results),
                                             ));
                                         }
                                     }
-                                    Self::run_tx_in_block_with_cancel(
+                                    Self::run_tx_in_block_for_discovery(
                                         unit.txs[0],
                                         unit.sender,
                                         &block.header,
@@ -16699,6 +16954,7 @@ impl LEVM {
                                         chain_id,
                                         None,
                                         Some(stopped),
+                                        &view,
                                     )
                                 },
                             );
@@ -18176,6 +18432,7 @@ impl LEVM {
         results: &WarmedTxs,
         unit: &WarmUnit<'_>,
         rounds: usize,
+        tx_intrinsic_gas: u64,
         store: &Arc<dyn Database>,
         discovery_gas: &DiscoveryGas,
         stopped: &(dyn Fn() -> bool + Sync),
@@ -18204,27 +18461,38 @@ impl LEVM {
         // cache did not keep them: fetching them again would not warm them, and counting them
         // would keep a discovery going on keys it cannot warm.
         let mut seen = WarmMisses::default();
+        let mut found_total = 0usize;
+        let mut tx_gas_used = 0u64;
         let mut failed_low_yield_rounds = 0;
         for round in 0..rounds {
             if overtaken() {
                 return UpfrontOutcome::Overtaken;
             }
-            let Some(DiscoveryRound {
-                mut misses,
-                every_rerun_failed,
-            }) = read_ahead.discovery_round(
+            let mut round_work_gas = 0u64;
+            let outcome = read_ahead.discovery_round(
                 true,
                 RerunBudget::Upfront {
                     read_ahead,
                     gas: discovery_gas,
                 },
+                position,
                 gas_limit,
+                tx_intrinsic_gas,
+                unit.txs
+                    .first()
+                    .is_some_and(|tx| matches!(tx, Transaction::FrameTransaction(_))),
                 unit.sender,
                 &seen,
+                &mut round_work_gas,
                 &view_base,
                 &mut round_rerun,
                 &overtaken,
-            )
+            );
+            tx_gas_used = tx_gas_used.saturating_add(round_work_gas);
+            let Some(DiscoveryRound {
+                mut misses,
+                every_rerun_failed,
+            }) = outcome
             else {
                 return finish();
             };
@@ -18233,6 +18501,7 @@ impl LEVM {
             if found == 0 {
                 return finish();
             }
+            found_total += found;
             let (misses, all_granted) = read_ahead.grant(true, misses);
             read_ahead
                 .stats
@@ -18246,10 +18515,13 @@ impl LEVM {
             if !discovery_round_continues(
                 round,
                 found,
+                round_work_gas,
                 all_granted,
                 every_rerun_failed,
                 &mut failed_low_yield_rounds,
-            ) {
+            ) || (round > 0
+                && discovery_yield_too_low(found_total, tx_gas_used, DISCOVERY_ROUND_RETRY_MAX_GAS))
+            {
                 return finish();
             }
         }
@@ -18351,9 +18623,12 @@ impl LEVM {
                                 at: usize,
                                 view: Arc<DiscoveryDb>,
                                 cancel: &(dyn Fn() -> bool + Sync)| {
-                let mut db =
-                    GeneralizedDatabase::new(WarmingStore::until_executed(view, results, at));
-                Self::run_tx_in_block_with_cancel(
+                let mut db = GeneralizedDatabase::new(WarmingStore::until_executed(
+                    view.clone(),
+                    results,
+                    at,
+                ));
+                Self::run_tx_in_block_for_discovery(
                     tx,
                     sender,
                     header,
@@ -18368,22 +18643,35 @@ impl LEVM {
                     chain_id,
                     None,
                     Some(cancel),
+                    &view,
                 )
             };
-            let (found, _) = read_ahead.read_ahead_rounds(
+            let tx_intrinsic_gas =
+                discovery_tx_intrinsic_gas(tx, sender, evm_config.fork, header.gas_limit);
+            let tx_outcome = read_ahead.read_ahead_rounds(
                 is_wave1,
                 max_rounds,
+                position,
                 tx.gas_limit(),
+                tx_intrinsic_gas,
+                matches!(tx, Transaction::FrameTransaction(_)),
                 sender,
                 &view_base,
                 &mut |view: Arc<DiscoveryDb>| rerun_tx(tx, position, view, &ra_stopped),
                 &WarmingStore::until_executed(store.clone(), results, position),
                 &ra_stopped,
             );
-            // The transaction was cold: its sender's next heavy transactions likely are too, and
-            // each will wait for the one before it. Discover them now, on the same lane's budgets,
-            // even when execution or the warmer has just finished this one.
-            if found < READ_AHEAD_MIN_ROUND_MISSES {
+            // The transaction was cold with healthy key yield: its sender's next heavy
+            // transactions likely are too, and each will wait for the one before it. Discover
+            // them now, on the same lane's budgets, even when execution or the warmer has just
+            // finished this one. Skip chaining when the triggering tx was a low-yield gas burner.
+            if tx_outcome.found < READ_AHEAD_MIN_ROUND_MISSES
+                || discovery_yield_too_low(
+                    tx_outcome.found,
+                    tx_outcome.work_gas,
+                    DISCOVERY_YIELD_GATE_MIN_ROUND_GAS,
+                )
+            {
                 return;
             }
             results.read_ahead_chain(
@@ -18393,19 +18681,40 @@ impl LEVM {
                 &stopped,
                 &mut |next: usize, next_stopped: &(dyn Fn() -> bool + Sync)| {
                     let Some(&(next_tx, _)) = txs_with_sender.get(next) else {
-                        return false;
+                        return ChainStep::NotStarted;
                     };
-                    let (_, started) = read_ahead.read_ahead_rounds(
+                    let next_intrinsic_gas = discovery_tx_intrinsic_gas(
+                        next_tx,
+                        sender,
+                        evm_config.fork,
+                        header.gas_limit,
+                    );
+                    let next_outcome = read_ahead.read_ahead_rounds(
                         is_wave1,
                         CHAIN_LOOKAHEAD_ROUNDS,
+                        next,
                         next_tx.gas_limit(),
+                        next_intrinsic_gas,
+                        matches!(next_tx, Transaction::FrameTransaction(_)),
                         sender,
                         &view_base,
                         &mut |view: Arc<DiscoveryDb>| rerun_tx(next_tx, next, view, next_stopped),
                         &WarmingStore::until_executed(store.clone(), results, next),
                         next_stopped,
                     );
-                    started
+                    if discovery_yield_too_low(
+                        next_outcome.found,
+                        next_outcome.work_gas,
+                        DISCOVERY_YIELD_GATE_MIN_ROUND_GAS,
+                    ) {
+                        ChainStep::StopChain {
+                            keep_claim: next_outcome.completed_round,
+                        }
+                    } else if !next_outcome.completed_round {
+                        ChainStep::NotStarted
+                    } else {
+                        ChainStep::Continue
+                    }
                 },
             );
         };
@@ -18880,10 +19189,23 @@ impl LEVM {
             if upfront && let Some(block) = block_results {
                 let mut upfront_captured: Option<WarmedTx> = None;
                 let mut upfront_attempt = 0usize;
+                let tx_intrinsic_gas = unit
+                    .txs
+                    .first()
+                    .map(|tx| {
+                        discovery_tx_intrinsic_gas(
+                            tx,
+                            unit.sender,
+                            evm_config.fork,
+                            header.gas_limit,
+                        )
+                    })
+                    .unwrap_or(0);
                 let outcome = Self::discover_heavy_tx_up_front(
                     block,
                     unit,
                     passes,
+                    tx_intrinsic_gas,
                     store,
                     discovery_gas,
                     &|| stopped() || passed(unit),
@@ -18903,7 +19225,7 @@ impl LEVM {
                             let cb_before = coinbase_balance(&mut db, header.coinbase).ok();
                             if !view.answered_synthetic.load(Ordering::Acquire) {
                                 db.tx_reads = Some(TxReads::default());
-                                let res = Self::run_tx_in_block_with_cancel(
+                                let res = Self::run_tx_in_block_for_discovery(
                                     unit.txs[0],
                                     unit.sender,
                                     header,
@@ -18918,6 +19240,7 @@ impl LEVM {
                                     chain_id,
                                     None,
                                     Some(stopped),
+                                    &view,
                                 );
                                 if !view.answered_synthetic.load(Ordering::Acquire) {
                                     if let Ok(Ok(report)) = res {
@@ -18974,12 +19297,12 @@ impl LEVM {
                                     }
                                 }
                                 db = GeneralizedDatabase::new(WarmingStore::wrap(
-                                    view,
+                                    view.clone(),
                                     block_results,
                                 ));
                             }
                         }
-                        Self::run_tx_in_block_with_cancel(
+                        Self::run_tx_in_block_for_discovery(
                             unit.txs[0],
                             unit.sender,
                             header,
@@ -18994,6 +19317,7 @@ impl LEVM {
                             chain_id,
                             None,
                             Some(stopped),
+                            &view,
                         )
                     },
                 );
@@ -20437,7 +20761,52 @@ impl LEVM {
             stateless_validator,
             cancel_check,
             None,
+            None,
         )
+    }
+
+    #[cfg(feature = "rayon")]
+    #[allow(clippy::too_many_arguments)]
+    fn run_tx_in_block_for_discovery(
+        tx: &Transaction,
+        tx_sender: Address,
+        block_header: &BlockHeader,
+        db: &mut GeneralizedDatabase,
+        vm_type: VMType,
+        base_blob_fee_per_gas: U256,
+        scratch: &mut VmScratch,
+        disable_balance_check: bool,
+        disable_nonce_check: bool,
+        crypto: &dyn Crypto,
+        config: EVMConfig,
+        chain_id: u64,
+        stateless_validator: Option<&dyn StatelessValidator>,
+        cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
+        view: &DiscoveryDb,
+    ) -> Result<Result<ExecutionReport, VMError>, EvmError> {
+        let mut pre_floor_gas_used = None;
+        let result = Self::run_tx_in_block_inner(
+            tx,
+            tx_sender,
+            block_header,
+            db,
+            vm_type,
+            base_blob_fee_per_gas,
+            scratch,
+            disable_balance_check,
+            disable_nonce_check,
+            crypto,
+            config,
+            chain_id,
+            stateless_validator,
+            cancel_check,
+            None,
+            Some(&mut pre_floor_gas_used),
+        );
+        if let Some(gas) = pre_floor_gas_used {
+            view.record_pre_floor_gas(gas);
+        }
+        result
     }
 
     #[cfg(feature = "rayon")]
@@ -20474,6 +20843,7 @@ impl LEVM {
             stateless_validator,
             None,
             Some(cancel_atomic),
+            None,
         )
     }
 
@@ -20494,6 +20864,7 @@ impl LEVM {
         stateless_validator: Option<&dyn StatelessValidator>,
         cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
         cancel_atomic: Option<AtomicCancel<'_>>,
+        pre_floor_gas_out: Option<&mut Option<u64>>,
     ) -> Result<Result<ExecutionReport, VMError>, EvmError> {
         let mut env = Self::setup_env_with_config(
             tx,
@@ -20523,6 +20894,9 @@ impl LEVM {
         vm.cancel_atomic = cancel_atomic;
         vm.speculative = cancel_check.is_some() || cancel_atomic.is_some();
         let result = vm.execute_fresh();
+        if let Some(out) = pre_floor_gas_out {
+            *out = vm.pre_floor_gas_used;
+        }
         // Runs on both success and error paths (execute_fresh borrowed `vm` mutably and left it intact).
         vm.reclaim_into_scratch(scratch);
         Ok(result)
@@ -28335,8 +28709,8 @@ mod read_ahead_retry_tests {
         let mut charged = Vec::new();
         let mut rerun = |view: Arc<DiscoveryDb>| {
             let answer = view.missing_slot;
-            let mut db = GeneralizedDatabase::new(view);
-            let report = LEVM::run_tx_in_block_with_cancel(
+            let mut db = GeneralizedDatabase::new(view.clone());
+            let report = LEVM::run_tx_in_block_for_discovery(
                 tx,
                 SENDER,
                 &header(),
@@ -28351,22 +28725,34 @@ mod read_ahead_retry_tests {
                 1,
                 None,
                 None,
+                &view,
             );
             let gas = match &report {
                 Ok(Ok(r)) => Some((r.gas_used, r.gas_spent, r.gas_refunded)),
                 _ => None,
             };
-            charged.push((rerun_gas_used(&report, tx.gas_limit()), gas, answer));
+            let pre_floor = view.pre_floor_gas_used();
+            let is_frame_tx = matches!(tx, Transaction::FrameTransaction(_));
+            charged.push((
+                rerun_gas_used(&report, tx.gas_limit(), pre_floor, is_frame_tx),
+                gas,
+                answer,
+            ));
             report
         };
         let empty_seen = WarmMisses::default();
+        let mut round_work_gas = 0;
         let misses = read_ahead
             .discovery_round(
                 false,
                 read_ahead.lane_gas(false),
+                0,
                 tx.gas_limit(),
+                0,
+                matches!(tx, Transaction::FrameTransaction(_)),
                 SENDER,
                 &empty_seen,
+                &mut round_work_gas,
                 &|| cache.clone(),
                 &mut rerun,
                 stopped,
@@ -28482,12 +28868,12 @@ mod read_ahead_retry_tests {
         assert_eq!(stat(&read_ahead.stats.gas_used), 14 * 8_000_000);
     }
 
-    /// A block's read-ahead budgets SHALL stay bounded: Core 0's at three times the block's gas
+    /// A block's read-ahead budgets SHALL stay bounded: Core 0's at two times the block's gas
     /// limit and Wave 1's at one block's, after which every reservation is refused; below the
     /// floor, each lane gets 30M. Wave 1 SHALL have as many triggers as Core 0, and half its
     /// slots and keys.
     #[test]
-    fn read_ahead_gas_is_three_blocks_for_core0_and_one_block_for_wave1() {
+    fn read_ahead_gas_is_two_blocks_for_core0_and_one_block_for_wave1() {
         let read_ahead = ReadAhead::new(Arc::new(CommittedOverlay::default()));
         read_ahead.set_gas(0);
         assert_eq!(read_ahead.gas_left.load(Ordering::Relaxed), 30_000_000);
@@ -28508,7 +28894,7 @@ mod read_ahead_retry_tests {
             MAX_READ_AHEAD_KEYS / 2
         );
         read_ahead.set_gas(60_000_000);
-        for (is_wave1, budget) in [(false, 180_000_000), (true, 60_000_000)] {
+        for (is_wave1, budget) in [(false, 120_000_000), (true, 60_000_000)] {
             let mut reserved = 0;
             while let Some(charge) = read_ahead.take_gas(is_wave1, 10_000_000) {
                 charge.settle(10_000_000);
@@ -28980,20 +29366,23 @@ mod read_ahead_retry_tests {
         let config = EVMConfig::new_from_chain_config(&chain_config(), &header());
         let discovery_gas = DiscoveryGas::new(30_000_000);
         let mut completed = Vec::new();
+        let tx_intrinsic_gas =
+            discovery_tx_intrinsic_gas(tx, SENDER, config.fork, header().gas_limit);
         let outcome = LEVM::discover_heavy_tx_up_front(
             results,
             &unit,
             HEAVY_UPFRONT_DISCOVERY_ROUNDS,
+            tx_intrinsic_gas,
             cache,
             &discovery_gas,
             &|| false,
             &mut |view: Arc<DiscoveryDb>, stopped: &(dyn Fn() -> bool + Sync)| {
                 before_rerun();
-                let report = LEVM::run_tx_in_block_with_cancel(
+                let report = LEVM::run_tx_in_block_for_discovery(
                     tx,
                     SENDER,
                     &header(),
-                    &mut GeneralizedDatabase::new(view),
+                    &mut GeneralizedDatabase::new(view.clone()),
                     VMType::L1,
                     U256::zero(),
                     &mut VmScratch::new(),
@@ -29004,6 +29393,7 @@ mod read_ahead_retry_tests {
                     1,
                     None,
                     Some(stopped),
+                    &view,
                 );
                 completed.push(matches!(report, Ok(Ok(_))));
                 report
@@ -29089,6 +29479,7 @@ mod read_ahead_retry_tests {
         assert!(discovery_round_continues(
             0,
             1,
+            100_000,
             true,
             false,
             &mut failed_low_yield
@@ -29096,6 +29487,7 @@ mod read_ahead_retry_tests {
         assert!(!discovery_round_continues(
             1,
             READ_AHEAD_MIN_ROUND_MISSES - 1,
+            100_000,
             true,
             false,
             &mut failed_low_yield
@@ -29103,6 +29495,7 @@ mod read_ahead_retry_tests {
         assert!(discovery_round_continues(
             1,
             READ_AHEAD_MIN_ROUND_MISSES,
+            100_000,
             true,
             false,
             &mut failed_low_yield
@@ -29110,6 +29503,7 @@ mod read_ahead_retry_tests {
         assert!(!discovery_round_continues(
             0,
             1_000,
+            100_000,
             false,
             true,
             &mut failed_low_yield
@@ -29124,7 +29518,7 @@ mod read_ahead_retry_tests {
         let mut failed_low_yield = 0;
         for round in 1..=FAILED_LOW_YIELD_ROUNDS {
             assert!(
-                discovery_round_continues(round, 1, true, true, &mut failed_low_yield),
+                discovery_round_continues(round, 1, 100_000, true, true, &mut failed_low_yield),
                 "failed low-yield round {round}"
             );
         }
@@ -29132,6 +29526,7 @@ mod read_ahead_retry_tests {
         assert!(!discovery_round_continues(
             FAILED_LOW_YIELD_ROUNDS + 1,
             1,
+            100_000,
             true,
             true,
             &mut failed_low_yield
@@ -29139,11 +29534,819 @@ mod read_ahead_retry_tests {
         assert!(discovery_round_continues(
             FAILED_LOW_YIELD_ROUNDS + 1,
             READ_AHEAD_MIN_ROUND_MISSES,
+            100_000,
             true,
             true,
             &mut failed_low_yield
         ));
-        assert!(!discovery_round_continues(1, 1, false, true, &mut 0));
+        assert!(!discovery_round_continues(
+            1, 1, 100_000, false, true, &mut 0
+        ));
+    }
+
+    /// An expensive low-yield round SHALL abort discovery immediately (even on round 0 or when
+    /// every rerun failed), whereas cheap guard checks and genuinely high-yield cold rounds SHALL
+    /// continue.
+    #[test]
+    fn discovery_yield_gate_aborts_high_gas_low_yield_and_preserves_high_yield() {
+        let mut failed_low_yield = 0;
+        // Expensive round 0 discovering only 2 keys (4M gas = 2M gas/key > 500k) MUST stop.
+        assert!(!discovery_round_continues(
+            0,
+            2,
+            4_000_000,
+            true,
+            true,
+            &mut failed_low_yield
+        ));
+        // Expensive follow-up round discovering 4 keys at 3M gas (750k gas/key > 500k) MUST stop.
+        assert!(!discovery_round_continues(
+            1,
+            4,
+            3_000_000,
+            true,
+            true,
+            &mut failed_low_yield
+        ));
+        // Genuine high-yield cold round: 20 keys for 4M gas (200k gas/key <= 500k) MUST continue.
+        assert!(discovery_round_continues(
+            1,
+            20,
+            4_000_000,
+            true,
+            true,
+            &mut failed_low_yield
+        ));
+        // Cheap guard check below floor: 1 key for 400k gas MUST continue.
+        assert!(discovery_round_continues(
+            0,
+            1,
+            400_000,
+            true,
+            true,
+            &mut failed_low_yield
+        ));
+        assert!(discovery_round_continues(
+            1,
+            1,
+            400_000,
+            true,
+            true,
+            &mut failed_low_yield
+        ));
+        assert_eq!(failed_low_yield, 1);
+    }
+
+    /// A heavy discovery rerun that already burns at least [`DISCOVERY_ROUND_RETRY_MAX_GAS`] SHALL
+    /// skip further synthetic slot retries and the callable-stub rerun, and [`read_ahead_rounds`]
+    /// SHALL abort after round 0 on a low-yield spin storm instead of burning multiple rounds.
+    #[test]
+    fn discovery_round_and_read_ahead_abort_low_yield_gas_spin_storm() {
+        let ra = ReadAhead::new(Arc::new(CommittedOverlay::default()));
+        ra.set_gas(60_000_000);
+        let base_store = cache(GUARDED);
+        let reruns = AtomicUsize::new(0);
+        let outcome = ra.read_ahead_rounds(
+            false,
+            MAX_READ_AHEAD_ROUNDS,
+            0,
+            15_000_000,
+            0,
+            false,
+            SENDER,
+            &|| base_store.clone(),
+            &mut |view| {
+                let n = reruns.fetch_add(1, Ordering::Relaxed);
+                // Discover 1 new callee + 1 new slot each attempt, but burn 6M gas and revert.
+                let _ = view.get_account_state(Address::from_low_u64_be(0x9000 + n as u64));
+                let _ = view.get_storage_value(GUARDED, H256::from_low_u64_be(0x9000 + n as u64));
+                Ok(Ok(ExecutionReport {
+                    result: TxResult::Revert(VMError::RevertOpcode),
+                    gas_used: 6_000_000,
+                    gas_spent: 6_000_000,
+                    gas_refunded: 0,
+                    state_gas_used: 0,
+                    output: Bytes::new(),
+                    logs: Vec::new(),
+                    payer_address: None,
+                    frame_results: None,
+                }))
+            },
+            &base_store,
+            &|| false,
+        );
+        assert!(outcome.completed_round);
+        assert_eq!(outcome.found, 2, "only round 0's 1 account + 1 slot");
+        assert_eq!(
+            reruns.load(Ordering::Relaxed),
+            1,
+            "retry ladder and callable-stub rerun MUST be skipped once round gas >= 4M"
+        );
+        assert_eq!(outcome.work_gas, 6_000_000);
+        assert_eq!(stat(&ra.stats.rounds), 1);
+        assert_eq!(stat(&ra.stats.retries), 0);
+        assert_eq!(stat(&ra.stats.stub_reruns), 0);
+        assert_eq!(stat(&ra.stats.gas_used), 6_000_000);
+    }
+
+    /// Repeated expensive `InvalidOpcode` halts beyond [`MAX_UNMETERED_INVALID_HALTS`] SHALL
+    /// count full execution work gas and suppress callable-stub / follow-up round amplification,
+    /// AND an `InvalidOpcode` halt with ZERO missing storage slots SHALL receive zero exemptions.
+    #[test]
+    fn repeated_invalid_opcode_halts_are_bounded_by_work_gas_cap() {
+        let ra = ReadAhead::new(Arc::new(CommittedOverlay::default()));
+        ra.set_gas(60_000_000);
+        let base_store = cache(GUARDED);
+        let reruns = AtomicUsize::new(0);
+        let outcome = ra.read_ahead_rounds(
+            false,
+            MAX_READ_AHEAD_ROUNDS,
+            7,
+            10_000_000,
+            0,
+            false,
+            SENDER,
+            &|| base_store.clone(),
+            &mut |view| {
+                let n = reruns.fetch_add(1, Ordering::Relaxed);
+                let _ = view.get_account_state(Address::from_low_u64_be(0x9100 + n as u64));
+                let _ = view.get_storage_value(GUARDED, H256::from_low_u64_be(0x9100 + n as u64));
+                Ok(Ok(ExecutionReport {
+                    result: TxResult::Revert(
+                        ethrex_levm::errors::ExceptionalHalt::InvalidOpcode.into(),
+                    ),
+                    gas_used: 10_000_000,
+                    gas_spent: 10_000_000,
+                    gas_refunded: 0,
+                    state_gas_used: 0,
+                    output: Bytes::new(),
+                    logs: Vec::new(),
+                    payer_address: None,
+                    frame_results: None,
+                }))
+            },
+            &base_store,
+            &|| false,
+        );
+        assert!(outcome.completed_round);
+        assert!(outcome.found > 0);
+        assert_eq!(
+            reruns.load(Ordering::Relaxed),
+            MAX_UNMETERED_INVALID_HALTS + 1,
+            "third InvalidOpcode halt MUST count work gas and skip stub + further rounds"
+        );
+        assert_eq!(stat(&ra.stats.rounds), 1);
+        assert_eq!(stat(&ra.stats.stub_reruns), 0);
+        assert_eq!(outcome.work_gas, 10_000_000);
+
+        // A second discovery invocation on the same block position (e.g., Wave 1 followed by
+        // Core 0) shares the per-position exemption cap and gets zero fresh exemptions.
+        let reruns2 = AtomicUsize::new(0);
+        let outcome2 = ra.read_ahead_rounds(
+            true,
+            MAX_WAVE1_READ_AHEAD_ROUNDS,
+            7,
+            10_000_000,
+            0,
+            false,
+            SENDER,
+            &|| base_store.clone(),
+            &mut |view| {
+                let n = reruns2.fetch_add(1, Ordering::Relaxed);
+                let _ = view.get_account_state(Address::from_low_u64_be(0x9180 + n as u64));
+                let _ = view.get_storage_value(GUARDED, H256::from_low_u64_be(0x9180 + n as u64));
+                Ok(Ok(ExecutionReport {
+                    result: TxResult::Revert(
+                        ethrex_levm::errors::ExceptionalHalt::InvalidOpcode.into(),
+                    ),
+                    gas_used: 10_000_000,
+                    gas_spent: 10_000_000,
+                    gas_refunded: 0,
+                    state_gas_used: 0,
+                    output: Bytes::new(),
+                    logs: Vec::new(),
+                    payer_address: None,
+                    frame_results: None,
+                }))
+            },
+            &base_store,
+            &|| false,
+        );
+        assert!(outcome2.completed_round);
+        assert_eq!(
+            reruns2.load(Ordering::Relaxed),
+            1,
+            "second path on same position must NOT receive fresh InvalidOpcode exemptions"
+        );
+        assert_eq!(outcome2.work_gas, 10_000_000);
+
+        // A cached/zero-slot-miss tx ending in `InvalidOpcode` MUST receive ZERO exemptions so a
+        // chained follow-up burning millions of gas with 0 misses immediately trips the yield gate.
+        let zero_miss_outcome = ra.read_ahead_rounds(
+            false,
+            CHAIN_LOOKAHEAD_ROUNDS,
+            8,
+            10_000_000,
+            0,
+            false,
+            SENDER,
+            &|| base_store.clone(),
+            &mut |_| {
+                Ok(Ok(ExecutionReport {
+                    result: TxResult::Revert(
+                        ethrex_levm::errors::ExceptionalHalt::InvalidOpcode.into(),
+                    ),
+                    gas_used: 10_000_000,
+                    gas_spent: 10_000_000,
+                    gas_refunded: 0,
+                    state_gas_used: 0,
+                    output: Bytes::new(),
+                    logs: Vec::new(),
+                    payer_address: None,
+                    frame_results: None,
+                }))
+            },
+            &base_store,
+            &|| false,
+        );
+        assert!(zero_miss_outcome.completed_round);
+        assert_eq!(zero_miss_outcome.found, 0);
+        assert_eq!(
+            zero_miss_outcome.work_gas, 10_000_000,
+            "zero-slot-miss InvalidOpcode MUST NOT be exempted"
+        );
+        assert!(discovery_yield_too_low(
+            zero_miss_outcome.found,
+            zero_miss_outcome.work_gas,
+            DISCOVERY_YIELD_GATE_MIN_ROUND_GAS,
+        ));
+
+        // Deferred-drop memory accounting MUST include `unmetered_invalid_halts` capacity.
+        let results = WarmedTxs::new(16);
+        let bytes_before = results.fixed_table_bytes().expect("fixed_table_bytes");
+        for pos in 0..64 {
+            let _ = results.read_ahead.take_unmetered_invalid_halt(pos);
+        }
+        let bytes_after = results.fixed_table_bytes().expect("fixed_table_bytes");
+        assert!(
+            bytes_after > bytes_before,
+            "fixed_table_bytes must account for unmetered_invalid_halts table growth ({bytes_before} -> {bytes_after})"
+        );
+    }
+
+    /// Work gas spent by a round that is overtaken immediately after settling MUST still be
+    /// included in `read_ahead_rounds`'s returned `work_gas`, while first-round preemption before
+    /// any fetch MUST report `completed_round == false` so chain claims are released for cross-lane
+    /// reclamation even when the chain itself stops on low yield.
+    #[test]
+    fn cancelled_round_preserves_settled_work_gas_for_chain_gate() {
+        let ra = ReadAhead::new(Arc::new(CommittedOverlay::default()));
+        ra.set_gas(60_000_000);
+        let base_store = cache(GUARDED);
+        let overtaken = AtomicBool::new(false);
+        let calls = AtomicUsize::new(0);
+        let outcome = ra.read_ahead_rounds(
+            false,
+            MAX_READ_AHEAD_ROUNDS,
+            1,
+            10_000_000,
+            0,
+            false,
+            SENDER,
+            &|| base_store.clone(),
+            &mut |view| {
+                let n = calls.fetch_add(1, Ordering::Relaxed);
+                if n == 0 {
+                    for i in 0..4u64 {
+                        let _ = view.get_storage_value(GUARDED, H256::from_low_u64_be(0x9200 + i));
+                    }
+                    Ok(Ok(ExecutionReport {
+                        result: TxResult::Success,
+                        gas_used: 100_000,
+                        gas_spent: 100_000,
+                        gas_refunded: 0,
+                        state_gas_used: 0,
+                        output: Bytes::new(),
+                        logs: Vec::new(),
+                        payer_address: None,
+                        frame_results: None,
+                    }))
+                } else {
+                    // Simulate execution overtaking right as this expensive rerun completes.
+                    overtaken.store(true, Ordering::Release);
+                    Ok(Ok(ExecutionReport {
+                        result: TxResult::Revert(VMError::RevertOpcode),
+                        gas_used: 6_000_000,
+                        gas_spent: 6_000_000,
+                        gas_refunded: 0,
+                        state_gas_used: 0,
+                        output: Bytes::new(),
+                        logs: Vec::new(),
+                        payer_address: None,
+                        frame_results: None,
+                    }))
+                }
+            },
+            &base_store,
+            &|| overtaken.load(Ordering::Acquire),
+        );
+        assert!(outcome.completed_round);
+        assert_eq!(outcome.found, 4);
+        assert_eq!(outcome.work_gas, 6_100_000);
+        assert!(discovery_yield_too_low(
+            outcome.found,
+            outcome.work_gas,
+            DISCOVERY_YIELD_GATE_MIN_ROUND_GAS
+        ));
+
+        // First-round cancellation: rerun starts, burns 6M gas, and is overtaken before returning
+        // `Some`. `completed_round` MUST be `false` (no fetch happened -> claim must be released),
+        // while `work_gas` MUST preserve the 6M gas so chaining still stops on low yield.
+        let overtaken_first = AtomicBool::new(false);
+        let outcome0 = ra.read_ahead_rounds(
+            false,
+            CHAIN_LOOKAHEAD_ROUNDS,
+            2,
+            10_000_000,
+            0,
+            false,
+            SENDER,
+            &|| base_store.clone(),
+            &mut |_| {
+                overtaken_first.store(true, Ordering::Release);
+                Ok(Ok(ExecutionReport {
+                    result: TxResult::Revert(VMError::RevertOpcode),
+                    gas_used: 6_000_000,
+                    gas_spent: 6_000_000,
+                    gas_refunded: 0,
+                    state_gas_used: 0,
+                    output: Bytes::new(),
+                    logs: Vec::new(),
+                    payer_address: None,
+                    frame_results: None,
+                }))
+            },
+            &base_store,
+            &|| overtaken_first.load(Ordering::Acquire),
+        );
+        assert!(
+            !outcome0.completed_round,
+            "first-round preemption before fetch must report completed_round = false"
+        );
+        assert_eq!(outcome0.found, 0);
+        assert_eq!(outcome0.work_gas, 6_000_000);
+        assert!(discovery_yield_too_low(
+            outcome0.found,
+            outcome0.work_gas,
+            DISCOVERY_YIELD_GATE_MIN_ROUND_GAS
+        ));
+
+        // Deterministic pre-fetch cancellation window: `stopped` flips true right after
+        // `stats.rounds` increments (before `fetch_misses` attempts any key). All granted keys are
+        // refunded and `completed_round` MUST remain `false` so chained discovery releases its
+        // claim for cross-lane reclamation.
+        let ra_prefetch = ReadAhead::new(Arc::new(CommittedOverlay::default()));
+        ra_prefetch.set_gas(60_000_000);
+        let pre_fetch_stopped = || stat(&ra_prefetch.stats.rounds) >= 1;
+        let pre_fetch_outcome = ra_prefetch.read_ahead_rounds(
+            true,
+            CHAIN_LOOKAHEAD_ROUNDS,
+            3,
+            5_000_000,
+            0,
+            false,
+            SENDER,
+            &|| base_store.clone(),
+            &mut |view| {
+                let _ = view.get_storage_value(GUARDED, H256::from_low_u64_be(0x9300));
+                Ok(Ok(ExecutionReport {
+                    result: TxResult::Success,
+                    gas_used: 50_000,
+                    gas_spent: 50_000,
+                    gas_refunded: 0,
+                    state_gas_used: 0,
+                    output: Bytes::new(),
+                    logs: Vec::new(),
+                    payer_address: None,
+                    frame_results: None,
+                }))
+            },
+            &base_store,
+            &pre_fetch_stopped,
+        );
+        assert_eq!(stat(&ra_prefetch.stats.rounds), 1);
+        assert_eq!(stat(&ra_prefetch.stats.slots), 0);
+        assert_eq!(stat(&ra_prefetch.stats.accounts), 0);
+        assert!(
+            !pre_fetch_outcome.completed_round,
+            "pre-fetch cancellation with zero attempted keys MUST leave completed_round = false"
+        );
+        assert_eq!(pre_fetch_outcome.work_gas, 50_000);
+    }
+
+    /// Real-VM EIP-7623 regression: under the SAME Prague 200KB calldata floor (`~8.02M` billed
+    /// gas, `~3.22M` intrinsic gas), pre-floor execution metering MUST allow a cheap early guard
+    /// revert (`~10k` exec gas) to continue past the guard while STILL tripping the yield gate
+    /// for an expensive execution (`> 4M` exec gas) beneath that exact same calldata floor.
+    #[test]
+    fn large_calldata_eip7623_floor_separates_cheap_guard_and_expensive_exec() {
+        let mut prague_cfg = chain_config();
+        prague_cfg.prague_time = Some(0);
+        let hdr = header();
+        let evm_cfg = EVMConfig::new_from_chain_config(&prague_cfg, &hdr);
+        assert_eq!(evm_cfg.fork, ethrex_common::types::Fork::Prague);
+
+        // 200,000 nonzero calldata bytes: intrinsic ~3.221M, EIP-7623 floor ~8.021M.
+        let big_calldata = Bytes::from(vec![0xaa; 200_000]);
+        let make_tx = |to: Address| {
+            Transaction::EIP1559Transaction(ethrex_common::types::EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 2_000_000_000,
+                gas_limit: 12_000_000,
+                to: TxKind::Call(to),
+                value: U256::zero(),
+                data: big_calldata.clone(),
+                access_list: Vec::new(),
+                signature_y_parity: U256::zero(),
+                signature_r: U256::one(),
+                signature_s: U256::one(),
+                ..Default::default()
+            })
+        };
+
+        // 1. Cheap guard contract (`CONFIG_GUARD`) with 200KB calldata: billed gas hits the
+        //    8.021M EIP-7623 floor, but pre-floor exec work is tiny (~10k), so round 0 MUST
+        //    continue and round 1 MUST discover all slots behind the guard.
+        let guard_tx = make_tx(CONFIG_GUARD);
+        let guard_intrinsic =
+            discovery_tx_intrinsic_gas(&guard_tx, SENDER, evm_cfg.fork, hdr.gas_limit);
+        let guard_floor =
+            ethrex_levm::utils::intrinsic_gas_floor(&guard_tx, SENDER, evm_cfg.fork).unwrap();
+        assert!(guard_intrinsic > 3_200_000 && guard_floor > 8_000_000);
+
+        let ra = ReadAhead::new(Arc::new(CommittedOverlay::default()));
+        ra.set_gas(60_000_000);
+        let guard_cache = cache(CONFIG_GUARD);
+        let guard_outcome = ra.read_ahead_rounds(
+            false,
+            MAX_READ_AHEAD_ROUNDS,
+            0,
+            guard_tx.gas_limit(),
+            guard_intrinsic,
+            false,
+            SENDER,
+            &|| guard_cache.clone(),
+            &mut |view| {
+                LEVM::run_tx_in_block_for_discovery(
+                    &guard_tx,
+                    SENDER,
+                    &hdr,
+                    &mut GeneralizedDatabase::new(view.clone()),
+                    VMType::L1,
+                    U256::zero(),
+                    &mut VmScratch::new(),
+                    true,
+                    true,
+                    &NativeCrypto,
+                    evm_cfg,
+                    1,
+                    None,
+                    None,
+                    &view,
+                )
+            },
+            &guard_cache,
+            &|| false,
+        );
+        assert!(guard_outcome.completed_round);
+        assert_eq!(guard_outcome.found, 1 + ITEMS as usize);
+        assert_eq!(stat(&ra.stats.rounds), 2);
+        assert!(
+            guard_outcome.work_gas < 1_000_000,
+            "cheap guard work gas must exclude 8M calldata floor, got {}",
+            guard_outcome.work_gas
+        );
+
+        // 2. Expensive burn-then-revert contract beneath the SAME 8.021M EIP-7623 floor:
+        //    reads 1 cold slot then loops 112,500 times (~4.502M exec gas at 40 gas/iter) before
+        //    reverting (pre-floor ~7.723M < 8.021M floor, so billed `report.gas_used` equals the
+        //    exact 8.021M floor!). Pre-floor metering MUST observe ~4.5M work gas (between 4M and
+        //    4.8M) and abort retries + follow-up rounds!
+        let burn_addr = Address::from_low_u64_be(0xdead_beef);
+        let burn_code = Bytes::from_static(&[
+            0x5f, // 0x00: PUSH0
+            0x54, // 0x01: SLOAD (1 cold miss)
+            0x50, // 0x02: POP
+            0x62, 0x01, 0xb7, 0x74, // 0x03..0x06: PUSH3 112_500 (~4.502M gas at 40 gas/iter)
+            0x5b, // 0x07: JUMPDEST
+            0x80, // 0x08: DUP1
+            0x15, // 0x09: ISZERO
+            0x60, 0x14, // 0x0a..0x0b: PUSH1 0x14
+            0x57, // 0x0c: JUMPI
+            0x60, 0x01, // 0x0d..0x0e: PUSH1 1
+            0x90, // 0x0f: SWAP1
+            0x03, // 0x10: SUB
+            0x60, 0x07, // 0x11..0x12: PUSH1 0x07
+            0x56, // 0x13: JUMP
+            0x5b, // 0x14: JUMPDEST
+            0x5f, // 0x15: PUSH0
+            0x5f, // 0x16: PUSH0
+            0xfd, // 0x17: REVERT
+        ]);
+        struct BurnStore {
+            addr: Address,
+            code: Code,
+        }
+        impl Database for BurnStore {
+            fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+                if address == self.addr {
+                    Ok(AccountState {
+                        nonce: 1,
+                        balance: U256::zero(),
+                        storage_root: *EMPTY_TRIE_HASH,
+                        code_hash: self.code.hash,
+                    })
+                } else {
+                    Store.get_account_state(address)
+                }
+            }
+            fn get_storage_value(
+                &self,
+                address: Address,
+                key: H256,
+            ) -> Result<U256, DatabaseError> {
+                Store.get_storage_value(address, key)
+            }
+            fn get_block_hash(&self, number: u64) -> Result<H256, DatabaseError> {
+                Store.get_block_hash(number)
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Store.get_chain_config()
+            }
+            fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+                if code_hash == self.code.hash {
+                    Ok(self.code.clone())
+                } else {
+                    Store.get_account_code(code_hash)
+                }
+            }
+            fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                if code_hash == self.code.hash {
+                    Ok(CodeMetadata {
+                        length: self.code.len() as u64,
+                    })
+                } else {
+                    Store.get_code_metadata(code_hash)
+                }
+            }
+        }
+        let burn_code_obj = Code::from_bytecode(burn_code, &NativeCrypto);
+        let burn_backing = Arc::new(BurnStore {
+            addr: burn_addr,
+            code: burn_code_obj,
+        });
+        let burn_cache = cache_over(burn_backing, burn_addr, false);
+        let burn_tx = make_tx(burn_addr);
+        let ra2 = ReadAhead::new(Arc::new(CommittedOverlay::default()));
+        ra2.set_gas(60_000_000);
+        let burn_reruns = AtomicUsize::new(0);
+        let burn_pre_floor = AtomicU64::new(0);
+        let burn_billed = AtomicU64::new(0);
+        let burn_outcome = ra2.read_ahead_rounds(
+            false,
+            MAX_READ_AHEAD_ROUNDS,
+            1,
+            burn_tx.gas_limit(),
+            guard_intrinsic,
+            false,
+            SENDER,
+            &|| burn_cache.clone(),
+            &mut |view| {
+                burn_reruns.fetch_add(1, Ordering::Relaxed);
+                let report = LEVM::run_tx_in_block_for_discovery(
+                    &burn_tx,
+                    SENDER,
+                    &hdr,
+                    &mut GeneralizedDatabase::new(view.clone()),
+                    VMType::L1,
+                    U256::zero(),
+                    &mut VmScratch::new(),
+                    true,
+                    true,
+                    &NativeCrypto,
+                    evm_cfg,
+                    1,
+                    None,
+                    None,
+                    &view,
+                );
+                if let Some(pf) = view.pre_floor_gas_used() {
+                    burn_pre_floor.store(pf, Ordering::Relaxed);
+                }
+                if let Ok(Ok(ref r)) = report {
+                    burn_billed.store(r.gas_used, Ordering::Relaxed);
+                }
+                report
+            },
+            &burn_cache,
+            &|| false,
+        );
+        assert!(burn_outcome.completed_round);
+        assert_eq!(burn_outcome.found, 1);
+        let pf = burn_pre_floor.load(Ordering::Relaxed);
+        let billed = burn_billed.load(Ordering::Relaxed);
+        assert!(
+            pf > guard_intrinsic && pf < guard_floor,
+            "pre-floor gas ({pf}) MUST sit strictly beneath calldata floor ({guard_floor})"
+        );
+        assert_eq!(
+            billed, guard_floor,
+            "billed gas MUST equal the EIP-7623 calldata floor"
+        );
+        assert!(
+            (DISCOVERY_ROUND_RETRY_MAX_GAS..4_800_000).contains(&burn_outcome.work_gas),
+            "4.5M exec beneath 8M calldata floor MUST report 4M..4.8M work gas, got {}",
+            burn_outcome.work_gas
+        );
+        assert_eq!(
+            burn_reruns.load(Ordering::Relaxed),
+            1,
+            "4.5M exec beneath 8M calldata floor MUST skip retry ladder and stop after round 0"
+        );
+        assert_eq!(stat(&ra2.stats.retries), 0);
+        assert_eq!(stat(&ra2.stats.rounds), 1);
+    }
+
+    /// EIP-8141 frame-transaction lane settlement MUST charge actual pre-refund / post-floor gas
+    /// rather than adding unused frame gas (`report.gas_refunded`) back onto the lane budget, while
+    /// still charging the full reservation on cancellation or error.
+    #[test]
+    fn eip8141_frame_tx_lane_settlement_excludes_unused_frame_gas() {
+        let ra = ReadAhead::new(Arc::new(CommittedOverlay::default()));
+        ra.set_gas(60_000_000);
+        let before = ra.gas_left.load(Ordering::Relaxed);
+        let base_store = cache(GUARDED);
+        let outcome = ra.read_ahead_rounds(
+            false,
+            1,
+            0,
+            15_000_000,
+            15_000,
+            true,
+            SENDER,
+            &|| base_store.clone(),
+            &mut |view| {
+                // Report represents a 15M-limit frame tx that used 300k gas pre-refund (250k
+                // after storage refund), with 14.7M unused frame gas in `gas_refunded`.
+                view.record_pre_floor_gas(300_000);
+                let _ = view.get_storage_value(GUARDED, H256::from_low_u64_be(0x1111));
+                Ok(Ok(ExecutionReport {
+                    result: TxResult::Success,
+                    gas_used: 250_000,
+                    gas_spent: 250_000,
+                    gas_refunded: 14_750_000,
+                    state_gas_used: 0,
+                    output: Bytes::new(),
+                    logs: Vec::new(),
+                    payer_address: Some(SENDER),
+                    frame_results: None,
+                }))
+            },
+            &base_store,
+            &|| false,
+        );
+        assert!(outcome.completed_round);
+        assert_eq!(outcome.found, 1);
+        assert_eq!(outcome.work_gas, 285_000);
+        assert_eq!(
+            before - ra.gas_left.load(Ordering::Relaxed),
+            300_000,
+            "lane budget must settle 300k pre-refund gas, not 15M declared frame gas limit"
+        );
+        // Cancellation/error on a frame tx MUST still charge the full 15M reservation.
+        let cancelled: RerunReport = Err(EvmError::Custom("cancelled".to_owned()));
+        assert_eq!(
+            rerun_gas_used(&cancelled, 15_000_000, None, true),
+            15_000_000
+        );
+    }
+
+    /// Amsterdam L2 transactions above the regular gas cap carry an EIP-8037 state-gas reservoir;
+    /// discovery pre-floor metering MUST exclude unspent reservoir for both non-privileged and
+    /// privileged L2 transactions so cheap early guards are not mistaken for heavy CPU burners.
+    #[test]
+    fn amsterdam_l2_pre_floor_excludes_unused_state_gas_reservoir() {
+        let mut amsterdam_cfg = chain_config();
+        amsterdam_cfg.prague_time = Some(0);
+        amsterdam_cfg.osaka_time = Some(0);
+        amsterdam_cfg.amsterdam_time = Some(0);
+        let hdr = header();
+        let evm_cfg = EVMConfig::new_from_chain_config(&amsterdam_cfg, &hdr);
+        assert_eq!(evm_cfg.fork, ethrex_common::types::Fork::Amsterdam);
+
+        let guard_cache = cache(CONFIG_GUARD);
+        let l2_type = VMType::L2(FeeConfig::default());
+
+        // 1. Non-privileged L2 tx with 25M gas limit (~8.22M unused state-gas reservoir).
+        let non_priv = Transaction::EIP1559Transaction(ethrex_common::types::EIP1559Transaction {
+            chain_id: 1,
+            nonce: 0,
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: 2_000_000_000,
+            gas_limit: 25_000_000,
+            to: TxKind::Call(CONFIG_GUARD),
+            value: U256::zero(),
+            data: Bytes::new(),
+            access_list: Vec::new(),
+            signature_y_parity: U256::zero(),
+            signature_r: U256::one(),
+            signature_s: U256::one(),
+            ..Default::default()
+        });
+        let non_priv_intrinsic =
+            discovery_tx_intrinsic_gas(&non_priv, SENDER, evm_cfg.fork, hdr.gas_limit);
+        let view1 = Arc::new(DiscoveryDb::answering_missing_slots(
+            guard_cache.clone(),
+            U256::one(),
+        ));
+        let _ = LEVM::run_tx_in_block_for_discovery(
+            &non_priv,
+            SENDER,
+            &hdr,
+            &mut GeneralizedDatabase::new(view1.clone()),
+            l2_type,
+            U256::zero(),
+            &mut VmScratch::new(),
+            true,
+            true,
+            &NativeCrypto,
+            evm_cfg,
+            1,
+            None,
+            None,
+            &view1,
+        );
+        let pf1 = view1
+            .pre_floor_gas_used()
+            .expect("non-privileged L2 tx must populate pre_floor_gas_used");
+        assert!(
+            pf1.saturating_sub(non_priv_intrinsic) < 500_000,
+            "non-privileged Amsterdam L2 guard work gas must exclude unused reservoir, got pre_floor={pf1} intrinsic={non_priv_intrinsic}"
+        );
+
+        // 2. Privileged L2 tx with 25M gas limit.
+        let priv_tx =
+            Transaction::PrivilegedL2Transaction(ethrex_common::types::PrivilegedL2Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 0,
+                max_fee_per_gas: 0,
+                gas_limit: 25_000_000,
+                to: TxKind::Call(CONFIG_GUARD),
+                value: U256::zero(),
+                data: Bytes::new(),
+                access_list: Vec::new(),
+                from: SENDER,
+                ..Default::default()
+            });
+        let priv_intrinsic =
+            discovery_tx_intrinsic_gas(&priv_tx, SENDER, evm_cfg.fork, hdr.gas_limit);
+        let view2 = Arc::new(DiscoveryDb::answering_missing_slots(
+            guard_cache.clone(),
+            U256::one(),
+        ));
+        let _ = LEVM::run_tx_in_block_for_discovery(
+            &priv_tx,
+            SENDER,
+            &hdr,
+            &mut GeneralizedDatabase::new(view2.clone()),
+            l2_type,
+            U256::zero(),
+            &mut VmScratch::new(),
+            true,
+            true,
+            &NativeCrypto,
+            evm_cfg,
+            1,
+            None,
+            None,
+            &view2,
+        );
+        let pf2 = view2
+            .pre_floor_gas_used()
+            .expect("privileged L2 tx must populate pre_floor_gas_used");
+        assert!(
+            pf2.saturating_sub(priv_intrinsic) < 500_000,
+            "privileged Amsterdam L2 guard work gas must exclude unused reservoir, got pre_floor={pf2} intrinsic={priv_intrinsic}"
+        );
+    }
+
+    #[test]
+    fn warm_up_execution_runtime_is_idempotent() {
+        warm_up_execution_runtime();
+        warm_up_execution_runtime();
     }
 
     /// Reads ahead for `tx` over `cache` on Core 0's lane the way a read-ahead thread does, for at
@@ -29157,11 +30360,11 @@ mod read_ahead_retry_tests {
     ) -> usize {
         let config = EVMConfig::new_from_chain_config(&chain_config(), &header());
         let mut rerun = |view: Arc<DiscoveryDb>| {
-            LEVM::run_tx_in_block_with_cancel(
+            LEVM::run_tx_in_block_for_discovery(
                 tx,
                 SENDER,
                 &header(),
-                &mut GeneralizedDatabase::new(view),
+                &mut GeneralizedDatabase::new(view.clone()),
                 VMType::L1,
                 U256::zero(),
                 &mut VmScratch::new(),
@@ -29172,20 +30375,26 @@ mod read_ahead_retry_tests {
                 1,
                 None,
                 None,
+                &view,
             )
         };
+        let tx_intrinsic_gas =
+            discovery_tx_intrinsic_gas(tx, SENDER, config.fork, header().gas_limit);
         read_ahead
             .read_ahead_rounds(
                 false,
                 max_rounds,
+                0,
                 tx.gas_limit(),
+                tx_intrinsic_gas,
+                matches!(tx, Transaction::FrameTransaction(_)),
                 SENDER,
                 &|| cache.clone(),
                 &mut rerun,
                 cache,
                 stopped,
             )
-            .0
+            .found
     }
 
     /// A read-ahead whose first round finds only the guard slot a transaction checks against a
@@ -29424,14 +30633,14 @@ mod read_ahead_retry_tests {
         let count = results.read_ahead_chain(&txs, 0, false, &|| false, &mut |next, stop| {
             assert!(!stop());
             discovered.push(next);
-            true
+            ChainStep::Continue
         });
         assert_eq!(discovered, vec![1, 3, 5, 6, 7]);
         assert_eq!(count, 5);
         let mut again = Vec::new();
         results.read_ahead_chain(&txs, 1, false, &|| false, &mut |next, _| {
             again.push(next);
-            true
+            ChainStep::Continue
         });
         assert_eq!(again, vec![8, 9, 10, 11, 12], "claimed ones skipped");
         assert_eq!(stat(&results.read_ahead.stats.chain_txs), 10);
@@ -29439,9 +30648,58 @@ mod read_ahead_retry_tests {
         let mut stopped = Vec::new();
         results.read_ahead_chain(&txs, 10, false, &|| true, &mut |next, _| {
             stopped.push(next);
-            true
+            ChainStep::Continue
         });
         assert!(stopped.is_empty(), "the block ended");
+    }
+
+    /// When a chained follow-up transaction returns [`ChainStep::StopChain`] (low yield), chain
+    /// lookahead SHALL stop immediately without discovering further follow-ups, keeping the claim
+    /// when `keep_claim` is true and releasing it when `keep_claim` is false (e.g. preempted
+    /// before any round fetched keys).
+    #[test]
+    fn a_read_ahead_chain_stops_on_low_yield_follow_up_and_keeps_its_claim() {
+        let heavy = call(PACKED_LOOP, 3_850_000);
+        let txs: Vec<(&Transaction, Address)> = (0..8).map(|_| (&heavy, SENDER)).collect();
+        let results = WarmedTxs::new(txs.len());
+
+        let mut visited = Vec::new();
+        let count = results.read_ahead_chain(&txs, 0, false, &|| false, &mut |next, _| {
+            visited.push(next);
+            if next == 2 {
+                ChainStep::StopChain { keep_claim: true }
+            } else {
+                ChainStep::Continue
+            }
+        });
+        assert_eq!(visited, vec![1, 2]);
+        assert_eq!(count, 2);
+        assert!(results.chain_claimed(1));
+        assert!(
+            results.chain_claimed(2),
+            "completed stopped tx keeps its claim"
+        );
+        assert!(
+            !results.chain_claimed(3),
+            "later follow-ups stay unclaimed after StopChain"
+        );
+
+        // Preempted first-round stop (`keep_claim: false`): stops the chain AND releases the claim
+        // so another lane (e.g. Core 0) can still claim and discover that position.
+        let results2 = WarmedTxs::new(txs.len());
+        let count2 = results2.read_ahead_chain(&txs, 0, true, &|| false, &mut |next, _| {
+            if next == 1 {
+                ChainStep::StopChain { keep_claim: false }
+            } else {
+                ChainStep::Continue
+            }
+        });
+        assert_eq!(count2, 0);
+        assert!(
+            !results2.chain_claimed(1),
+            "preempted first-round StopChain must release its claim for cross-lane reclamation"
+        );
+        assert!(!results2.chain_claimed(2));
     }
 
     /// When a lane cannot start discovery (e.g. exhausted budget), chain claims SHALL be released
@@ -29452,7 +30710,8 @@ mod read_ahead_retry_tests {
         let txs: Vec<(&Transaction, Address)> = (0..8).map(|_| (&heavy, SENDER)).collect();
         let results = WarmedTxs::new(txs.len());
 
-        let count = results.read_ahead_chain(&txs, 0, true, &|| false, &mut |_, _| false);
+        let count =
+            results.read_ahead_chain(&txs, 0, true, &|| false, &mut |_, _| ChainStep::NotStarted);
         assert_eq!(count, 0);
         assert_eq!(stat(&results.read_ahead.stats.chain_txs), 0);
         for pos in 1..=5 {
@@ -29472,7 +30731,7 @@ mod read_ahead_retry_tests {
         let mut core0_discovered = Vec::new();
         let count = results.read_ahead_chain(&txs, 0, false, &|| false, &mut |next, _| {
             core0_discovered.push(next);
-            true
+            ChainStep::Continue
         });
         assert_eq!(core0_discovered, vec![1, 2, 3, 4, 5]);
         assert_eq!(count, 5);
@@ -29598,7 +30857,7 @@ mod read_ahead_retry_tests {
                 read_ahead.count_store_read(true, true, true);
             }
             assert!(stop(), "execution posted transaction 7");
-            true
+            ChainStep::Continue
         });
         assert_eq!(discovered, vec![1]);
         assert!(results.chain_claimed(1));
@@ -29611,7 +30870,7 @@ mod read_ahead_retry_tests {
             discovered.push(next);
             read_ahead.post_wave1(6);
             assert!(stop(), "Wave 1 posted transaction 6");
-            true
+            ChainStep::Continue
         });
         assert_eq!(discovered, vec![1]);
 
@@ -29621,7 +30880,7 @@ mod read_ahead_retry_tests {
         results.read_ahead_chain(&txs, 0, false, &|| false, &mut |next, stop| {
             assert!(!stop());
             discovered.push(next);
-            true
+            ChainStep::Continue
         });
         assert_eq!(discovered, vec![1, 2, 3, 4, 5]);
 
@@ -29633,7 +30892,7 @@ mod read_ahead_retry_tests {
                 read_ahead.arm(1);
             }
             stops.push((next, stop()));
-            true
+            ChainStep::Continue
         });
         assert_eq!(
             stops,
@@ -33234,13 +34493,18 @@ mod read_ahead_retry_tests {
         let base_store = cache(GUARDED);
         let empty_seen = WarmMisses::default();
         let reruns = AtomicUsize::new(0);
+        let mut round_work_gas = 0;
         let round = ra
             .discovery_round(
                 false,
                 ra.lane_gas(false),
+                0,
                 5_000_000,
+                0,
+                false,
                 SENDER,
                 &empty_seen,
+                &mut round_work_gas,
                 &|| base_store.clone(),
                 &mut |view| {
                     reruns.fetch_add(1, Ordering::Relaxed);
@@ -33285,13 +34549,18 @@ mod read_ahead_retry_tests {
         }
         assert_eq!(round.misses.unseen_len(&already_seen), 0);
         let reruns2 = AtomicUsize::new(0);
+        let mut round_work_gas2 = 0;
         let _ = ra
             .discovery_round(
                 false,
                 ra.lane_gas(false),
+                0,
                 5_000_000,
+                0,
+                false,
                 SENDER,
                 &already_seen,
+                &mut round_work_gas2,
                 &|| base_store.clone(),
                 &mut |view| {
                     reruns2.fetch_add(1, Ordering::Relaxed);

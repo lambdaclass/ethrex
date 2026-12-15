@@ -1470,6 +1470,10 @@ pub struct VM<'a> {
     /// demand execution (keeps EIP-7702 authority cache insertions in the bounded probationary
     /// tier so speculative runs cannot evict demand-verified authorities).
     pub speculative: bool,
+    /// Pre-refund, pre-EIP-7623-floor gas consumed by the transaction (`intrinsic + execution`),
+    /// populated by `DefaultHook::finalize_execution` so speculative discovery yield gates can
+    /// separate actual EVM execution work from calldata gas floors without touching the hot loop.
+    pub pre_floor_gas_used: Option<u64>,
 
     /// Whether the top-level call-frame backup must be PRESERVED (deep-cloned) on the
     /// revert / invalid-tx paths because a `BackupHook` will read it in `finalize_execution`
@@ -2067,6 +2071,7 @@ impl<'a> VM<'a> {
             cancel_check: None,
             cancel_atomic: None,
             speculative: false,
+            pre_floor_gas_used: None,
             preserve_top_level_backup,
             root_revert_refunded_gas: None,
             state_gas_used: 0,
@@ -3726,6 +3731,7 @@ impl<'a> VM<'a> {
         // used before refunds. The EIP-7623 calldata floor then applies to the frame
         // and signature data: the mandatory costs are always charged, and the data
         // cost is floored against what execution actually consumed.
+        self.pre_floor_gas_used = Some(total_gas_used);
         let mandatory_gas = frame_tx.mandatory_gas();
         let applied_refund = self
             .substate
@@ -6741,6 +6747,7 @@ impl<'a> VM<'a> {
             cancel_check: None,
             cancel_atomic: None,
             speculative: false,
+            pre_floor_gas_used: None,
             #[cfg(all(
                 feature = "nightly-tco",
                 not(feature = "perf_opcode_timings"),

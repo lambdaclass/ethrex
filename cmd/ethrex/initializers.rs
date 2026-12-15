@@ -1151,6 +1151,8 @@ pub async fn init_l1(
         },
     );
 
+    blockchain.warm_up_for_execution();
+
     // Read the snap-recovery marker UNCONDITIONALLY BEFORE arming `record_in_flight_boot` so an
     // operational DB read error here (in either Full or Snap mode) can never increment the
     // crash-loop counter without protected restoration, and reuse the result during regeneration.
@@ -1245,6 +1247,10 @@ pub async fn init_l1(
         prior: prior_boot_state,
         armed: auto_reset_on_corrupt,
     };
+
+    // Re-warm head storage in case recovery adopted a committed head whose state root was not
+    // yet active before `regenerate_head_state_with_recovery_status`.
+    blockchain.warm_up_head_storage();
 
     if !is_memory_datadir(&datadir) {
         blockchain.configure_warm_start(datadir.clone());

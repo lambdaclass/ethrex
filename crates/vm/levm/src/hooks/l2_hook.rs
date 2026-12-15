@@ -88,6 +88,12 @@ impl Hook for L2Hook {
         ctx_result: &mut ContextResult,
     ) -> Result<(), crate::errors::VMError> {
         if vm.env.is_privileged {
+            let pre_floor = if vm.env.config.fork >= ethrex_common::types::Fork::Amsterdam {
+                ctx_result.gas_used.saturating_sub(vm.state_gas_reservoir)
+            } else {
+                ctx_result.gas_used
+            };
+            vm.pre_floor_gas_used = Some(pre_floor);
             if !ctx_result.is_success() && vm.env.origin != COMMON_BRIDGE_L2_ADDRESS {
                 default_hook::undo_value_transfer(vm)?;
             }
@@ -132,6 +138,12 @@ fn finalize_non_privileged_execution(
         .gas_used
         .checked_sub(l1_gas)
         .ok_or(InternalError::Underflow)?;
+    let discovery_pre_floor = if vm.env.config.fork >= ethrex_common::types::Fork::Amsterdam {
+        execution_gas_pre_refund.saturating_sub(vm.state_gas_reservoir)
+    } else {
+        execution_gas_pre_refund
+    };
+    vm.pre_floor_gas_used = Some(discovery_pre_floor);
 
     // Refund cap based on execution gas only (EIP-3529)
     let gas_refunded: u64 = vm

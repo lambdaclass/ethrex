@@ -1446,6 +1446,7 @@ async fn import_blocks_with_backend_and_lock(
     )
     .await?;
     let blockchain = init_blockchain(store.clone(), blockchain_opts);
+    blockchain.warm_up_for_execution();
     // Re-execute any blocks above the last committed state root so the in-memory diff
     // layers are populated before this import appends. They are dropped whenever an
     // earlier import or node run exits, and the next block's parent state would
@@ -1453,6 +1454,7 @@ async fn import_blocks_with_backend_and_lock(
     crate::initializers::regenerate_head_state(&store, &blockchain)
         .await
         .map_err(|e| ChainError::Custom(format!("regenerate_head_state failed: {e}")))?;
+    blockchain.warm_up_head_storage();
 
     let path_metadata = metadata(path)
         .map_err(|e| ChainError::Custom(format!("failed to read path {path}: {e}")))?;
@@ -2214,7 +2216,9 @@ async fn import_blocks_bench_with_store_config_and_backend_and_lock(
         init_store_with_config_and_backend(datadir, genesis, store_config, Some(effective_backend))
             .await?;
     let blockchain = init_blockchain(store.clone(), blockchain_opts);
+    blockchain.warm_up_for_execution();
     regenerate_head_state(&store, &blockchain).await.unwrap();
+    blockchain.warm_up_head_storage();
     let path_metadata =
         metadata(path).unwrap_or_else(|e| panic!("failed to stat path {path:?}: {e}"));
 
