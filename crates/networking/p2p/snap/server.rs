@@ -32,6 +32,11 @@ use super::proof_to_encodable;
 /// `STORAGE_BATCH_SIZE` = 300), and snap responses may be partial, so an honest peer whose
 /// request exceeds the cap simply re-requests the remainder. 1024 is in line with geth's
 /// per-request lookup caps, taken here as a reference point.
+///
+/// `GetStorageRanges` is the exception to partial replies: its reply must be empty if any
+/// requested account is missing, which takes a lookup of each one, so a request for more
+/// accounts than the cap gets an empty reply instead of a prefix that vouches for accounts
+/// nobody looked up.
 pub const MAX_SERVE_LOOKUPS: usize = 1024;
 
 /// Shared FIFO concurrency limiter and graceful-shutdown drainer for snap serving
@@ -169,13 +174,6 @@ pub async fn process_storage_ranges_request_bounded(
         let mut slots = vec![];
         let mut proof = vec![];
         let mut bytes_used = 0;
-        if request.account_hashes.is_empty() {
-            return Ok(StorageRanges {
-                id: request.id,
-                slots,
-                proof,
-            });
-        }
         // Without the state of the root, or of any requested account, the reply is empty
         // (snap/1).
         let empty_reply = || StorageRanges {
@@ -183,6 +181,12 @@ pub async fn process_storage_ranges_request_bounded(
             slots: vec![],
             proof: vec![],
         };
+        // Each account costs a state lookup, and an all-miss `account_hashes` list returns
+        // nothing, so the byte budget alone wouldn't bound the walk. A request over the cap is
+        // not served up to it: a missing account past the cap must empty the reply too.
+        if request.account_hashes.is_empty() || request.account_hashes.len() > MAX_SERVE_LOOKUPS {
+            return Ok(empty_reply());
+        }
         let trie_ctx = match store.open_snap_range_read_context(request.root_hash) {
             Ok(ctx) => ctx,
             Err(StoreError::StateUnavailable(_)) => return Ok(empty_reply()),
@@ -198,10 +202,7 @@ pub async fn process_storage_ranges_request_bounded(
             (H256::zero(), H256::repeat_byte(0xff))
         };
 
-        // Cap the number of accounts probed per request (`MAX_SERVE_LOOKUPS`): each opens a
-        // storage trie, and an all-miss `account_hashes` list returns nothing, so the byte
-        // budget alone wouldn't bound the walk. Partial responses are protocol-legal.
-        let mut accounts = request.account_hashes.iter().take(MAX_SERVE_LOOKUPS);
+        let mut accounts = request.account_hashes.iter();
         // The i-th slot list answers the i-th requested account, so the reply never skips an
         // account. An account without storage has an empty list while no slot is served yet
         // (an empty reply would say the state is missing), and ends the reply after one.
@@ -1471,6 +1472,41 @@ mod storage_ranges_tests {
                 )
                 .await;
             assert!(response.slots.is_empty());
+            assert!(response.proof.is_empty());
+        }
+    }
+
+    /// A request for more accounts than the lookup cap gets an empty reply: an account past
+    /// the cap is never looked up, so a prefix of the reply could hide that it is missing. A
+    /// request at the cap is served, and a missing account in its last position empties the
+    /// reply.
+    #[tokio::test]
+    async fn a_missing_account_past_the_lookup_cap_empties_the_reply() {
+        let state = state().await;
+        let (_, three) = state.storage(state.three_slots);
+        let at_the_cap = vec![state.three_slots; MAX_SERVE_LOOKUPS];
+        let mut missing_at_the_cap = at_the_cap.clone();
+        missing_at_the_cap[MAX_SERVE_LOOKUPS - 1] = state.missing;
+        let past_the_cap = |account| [at_the_cap.as_slice(), &[account]].concat();
+
+        // The budget ends the reply at the first account.
+        let first_account_only = 3 * 64;
+        for (accounts, lists) in [
+            (at_the_cap.clone(), 1),
+            (missing_at_the_cap, 0),
+            (past_the_cap(state.missing), 0),
+            (past_the_cap(state.two_slots), 0),
+        ] {
+            let response = state
+                .storage_ranges(
+                    accounts,
+                    H256::zero(),
+                    H256::repeat_byte(0xff),
+                    first_account_only,
+                )
+                .await;
+            assert_eq!(response.slots.len(), lists);
+            assert!(response.slots.iter().all(|slots| served(slots) == three));
             assert!(response.proof.is_empty());
         }
     }
