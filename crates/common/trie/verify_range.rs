@@ -261,9 +261,9 @@ impl RangeProof<'_> {
 /// all node references contained within those proofs except the ones that are contained between
 /// `hash_a` and `hash_b` lexicographically.
 ///
-/// Also returns the number of references strictly to the right of the bounds. If the right bound
-/// is unbounded (aka. not provided), all nodes to the right (inclusive) of the left bound will
-/// be counted. Leaf nodes are not counted (the leaf nodes within the proof do not count).
+/// Also returns the number of references strictly to the right of the bounds. If there is no right
+/// bound, the left bound takes its place, so every node to the right of the left bound is counted.
+/// A leaf of the proof is placed by its whole key, the path to it and then its own suffix.
 struct ProofProcessingResult {
     external_references: Vec<(Nibbles, NodeHash)>,
     left_value: Vec<u8>,
@@ -300,12 +300,18 @@ fn process_proof_nodes(
     //   1. Nodes that fall within bounds will be filtered out.
     //   2. Nodes for which we have the proof will push themselves into the queue.
     //   3. Nodes for which we do not have the proof are treated as external references.
-    let mut stack = VecDeque::from_iter([(
-        Nibbles::default(),
-        proof.get_node(root)?.ok_or(TrieError::Verify(format!(
-            "root node missing from proof: {root:?}"
-        )))?,
-    )]);
+    let root_node = proof.get_node(root)?.ok_or(TrieError::Verify(format!(
+        "root node missing from proof: {root:?}"
+    )))?;
+    // A root that is a leaf has no parent that visits it, so its key is placed here.
+    let root_path = node_path(Nibbles::default(), &root_node);
+    if matches!(root_node, Node::Leaf(_))
+        && bounds.0.compare_prefix(&root_path).is_lt()
+        && bounds.1.compare_prefix(&root_path).is_lt()
+    {
+        num_right_references += 1;
+    }
+    let mut stack = VecDeque::from_iter([(root_path, root_node)]);
     while let Some((mut current_path, current_node)) = stack.pop_front() {
         let value = match current_node {
             Node::Branch(node) => {
@@ -368,30 +374,45 @@ fn process_proof_nodes(
     Ok(result)
 }
 
+/// The path of `node`, reached at `partial_path`, as far as the node alone tells it. The path to
+/// a leaf can be a prefix of a bound, which leaves open the side of the bound its key is on, so
+/// the suffix of the leaf is part of it.
+fn node_path(mut partial_path: Nibbles, node: &Node) -> Nibbles {
+    if let Node::Leaf(leaf) = node {
+        partial_path.extend(&leaf.partial);
+    }
+    partial_path
+}
+
 fn visit_child_node(
     stack: &mut VecDeque<(Nibbles, Node)>,
     external_refs: &mut Vec<(Nibbles, NodeHash)>,
     proof: &RangeProof,
     (left_bound, right_bound): &(Nibbles, Nibbles),
     first_key: Option<&Nibbles>,
-    mut partial_path: Nibbles,
+    partial_path: Nibbles,
     child: NodeRef,
 ) -> Result<usize, TrieError> {
-    let cmp_l = left_bound.compare_prefix(&partial_path);
-    let cmp_r = right_bound.compare_prefix(&partial_path);
-
-    // We don't process nodes that lie inside bounds
-    // left_bound < partial_path < right_bound
-    if cmp_l.is_lt() && cmp_r.is_gt() {
-        return Ok(0);
-    }
     let NodeRef::Hash(hash) = child else {
         // This is unreachable because the nodes have just been decoded, therefore only
         // having hash references.
         unreachable!()
     };
+    let node = proof.get_node(hash)?;
+    let path = match &node {
+        Some(node) => node_path(partial_path.clone(), node),
+        None => partial_path.clone(),
+    };
+    let cmp_l = left_bound.compare_prefix(&path);
+    let cmp_r = right_bound.compare_prefix(&path);
 
-    match proof.get_node(hash)? {
+    // We don't process nodes that lie inside bounds
+    // left_bound < path < right_bound
+    if cmp_l.is_lt() && cmp_r.is_gt() {
+        return Ok(0);
+    }
+
+    match node {
         Some(node) => {
             // Handle proofs of absences in the left bound.
             //
@@ -415,15 +436,11 @@ fn visit_child_node(
                 // the entire subtree as an external reference.
                 external_refs.push((partial_path, hash));
             } else {
-                // Append implicit leaf extension when pushing leaves.
-                if let Node::Leaf(node) = &node {
-                    partial_path.extend(&node.partial);
-                }
-                if right_bound.compare_prefix(&partial_path).is_lt() {
-                    external_refs.push((partial_path.clone(), hash));
+                if cmp_r.is_lt() {
+                    external_refs.push((path.clone(), hash));
                 }
 
-                stack.push_back((partial_path, node));
+                stack.push_back((path, node));
             }
         }
         None => {
@@ -435,7 +452,7 @@ fn visit_child_node(
         }
     }
 
-    // left_bound < partial_path && right_bound < partial_path
+    // left_bound < path && right_bound < path
     let n_right_references = if cmp_l.is_lt() && cmp_r.is_lt() { 1 } else { 0 };
 
     Ok(n_right_references)
@@ -518,5 +535,119 @@ mod complete_tests {
         assert!(verify_complete_range(root, &[key], &[vec![1], vec![2]]).is_err());
         assert!(verify_complete_range(root, &[key], &[vec![]]).is_err());
         assert!(verify_complete_range(H256::zero(), &[key], &[vec![1]]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The key whose first nibbles are `head` and whose other nibbles are zero.
+    fn key(head: &str) -> H256 {
+        format!("{head:0<64}").parse().unwrap()
+    }
+
+    /// Verifies a reply with the keys `served`, from `origin` on, for the trie that holds
+    /// `stored`, with the proof an honest peer sends: the paths to the origin and to the last
+    /// key served.
+    fn verify(stored: &[&str], origin: &str, served: &[&str]) -> Result<bool, TrieError> {
+        let value = |key: &H256| [key.as_bytes(), &[0xab; 8]].concat();
+        let mut trie = Trie::new_temp();
+        for head in stored {
+            let key = key(head);
+            trie.insert(key.0.to_vec(), value(&key)).unwrap();
+        }
+        let root = trie.hash(&NativeCrypto).unwrap();
+        let keys: Vec<H256> = served.iter().map(|head| key(head)).collect();
+        let values: Vec<ValueRLP> = keys.iter().map(value).collect();
+        let origin = key(origin);
+        let mut proof = trie.get_proof(origin.as_bytes()).unwrap();
+        if let Some(last) = keys.last() {
+            proof.extend(trie.get_proof(last.as_bytes()).unwrap());
+        }
+        verify_range(root, &origin, &keys, &values, &proof)
+    }
+
+    fn assert_empty_tail_rejected(stored: &[&str], origin: &str) {
+        let result = verify(stored, origin, &[]);
+        assert!(
+            matches!(&result, Err(TrieError::Verify(reason))
+                if reason.contains("no keys returned")
+                    || reason.contains("a key at or after the requested start")),
+            "{stored:?} from {origin}: {result:?}"
+        );
+    }
+
+    fn assert_empty_tail_accepted(stored: &[&str], origin: &str) {
+        let result = verify(stored, origin, &[]);
+        assert!(
+            matches!(result, Ok(false)),
+            "{stored:?} from {origin}: {result:?}"
+        );
+    }
+
+    /// The root of a trie with one key is a leaf, which holds the whole key as its suffix. An
+    /// empty range is proven only when that key is before the origin.
+    #[test]
+    fn an_empty_tail_of_a_single_leaf_trie_needs_its_key_before_the_origin() {
+        for origin in ["0", "1", "4f", "5", "501"] {
+            assert_empty_tail_rejected(&["501"], origin);
+        }
+        for origin in ["502", "51", "6", "f"] {
+            assert_empty_tail_accepted(&["501"], origin);
+        }
+    }
+
+    /// The path to a leaf under a branch can be a prefix of the origin, so only the suffix of
+    /// the leaf tells whether its key is before the origin.
+    #[test]
+    fn an_empty_tail_under_a_branch_needs_the_whole_leaf_key_before_the_origin() {
+        // The root is a branch, and the leaf is its last child.
+        for origin in ["5", "50", "57", "58"] {
+            assert_empty_tail_rejected(&["1", "58"], origin);
+        }
+        for origin in ["581", "59", "5f", "6"] {
+            assert_empty_tail_accepted(&["1", "58"], origin);
+        }
+        // The root is an extension, and the branch under it holds the leaf.
+        for origin in ["ab5", "ab57", "ab58"] {
+            assert_empty_tail_rejected(&["ab1", "ab58"], origin);
+        }
+        for origin in ["ab581", "ab59", "ab6", "ac"] {
+            assert_empty_tail_accepted(&["ab1", "ab58"], origin);
+        }
+    }
+
+    /// A key past the origin that is not on the path to it also leaves the range occupied:
+    /// another child of a branch, or what an extension leads to.
+    #[test]
+    fn an_empty_tail_is_rejected_for_a_key_off_the_path_to_the_origin() {
+        assert_empty_tail_rejected(&["1", "58", "9"], "5f");
+        assert_empty_tail_rejected(&["58", "59"], "1");
+        assert_empty_tail_rejected(&["1", "5a1", "5a2"], "59");
+        assert_empty_tail_accepted(&["1", "5a1", "5a2"], "5b");
+    }
+
+    /// A range served with keys cannot leave out a leaf between the origin and its first key,
+    /// even when the path to that leaf is a prefix of the origin. A leaf before the origin is
+    /// not part of the range.
+    #[test]
+    fn a_range_that_omits_the_leaf_after_the_origin_is_rejected() {
+        let result = verify(&["1f", "2"], "11", &["2"]);
+        assert!(matches!(result, Err(TrieError::Verify(_))), "{result:?}");
+        assert!(matches!(
+            verify(&["1f", "2"], "11", &["1f", "2"]),
+            Ok(false)
+        ));
+        assert!(matches!(verify(&["11", "2"], "1f", &["2"]), Ok(false)));
+        assert!(matches!(verify(&["11", "2", "3"], "1f", &["2"]), Ok(true)));
+    }
+
+    /// The only key of a trie is served from any origin up to it, the key itself included.
+    #[test]
+    fn the_key_of_a_single_leaf_trie_is_served_from_its_own_hash() {
+        for origin in ["0", "50", "501"] {
+            assert!(matches!(verify(&["501"], origin, &["501"]), Ok(false)));
+        }
     }
 }

@@ -4426,8 +4426,10 @@ mod storage_range_tail_tests {
             connection::server::{ConnectionId, tx_announcement_tests::session},
             initiator::RLPxInitiator,
             p2p::Capability,
+            snap::StorageSlot,
         },
         snap::process_storage_ranges_request,
+        sync::calculate_staleness_timestamp,
         types::{NetworkConfig, Node},
         utils::current_unix_time,
     };
@@ -4443,7 +4445,7 @@ mod storage_range_tail_tests {
     use tokio::sync::Semaphore;
     use tokio_util::task::TaskTracker;
 
-    /// A state with one account holding four storage slots.
+    /// A state with one account holding storage.
     struct State {
         store: Store,
         root: H256,
@@ -4453,14 +4455,15 @@ mod storage_range_tail_tests {
         slots: Vec<H256>,
     }
 
-    async fn state() -> State {
+    /// A state whose account holds `slots` storage slots.
+    async fn state(slots: u64) -> State {
         let address = Address::from_low_u64_be(0x1001);
         let genesis = Genesis {
             alloc: [(
                 address,
                 GenesisAccount {
                     code: Bytes::new(),
-                    storage: (1..=4u64)
+                    storage: (1..=slots)
                         .map(|key| (U256::from(key), U256::from(key * 100)))
                         .collect(),
                     balance: U256::one(),
@@ -4503,6 +4506,10 @@ mod storage_range_tail_tests {
         H256::from_uint(&(U256::from_big_endian(&hash.0) + 1))
     }
 
+    fn before(hash: H256) -> H256 {
+        H256::from_uint(&(U256::from_big_endian(&hash.0) - 1))
+    }
+
     /// What a download of one pending interval left behind.
     struct Download {
         roots: AccountStorageRoots,
@@ -4518,6 +4525,18 @@ mod storage_range_tail_tests {
     async fn download_interval(
         state: &State,
         start: H256,
+        alter: impl Fn(usize, &mut StorageRanges) + Send + 'static,
+    ) -> Download {
+        download_interval_until(state, start, current_unix_time(), usize::MAX, alter).await
+    }
+
+    /// [`download_interval`] under a pivot of `pivot_timestamp`, which ends the download once
+    /// it is stale, from a peer that answers the first `answers` requests only.
+    async fn download_interval_until(
+        state: &State,
+        start: H256,
+        pivot_timestamp: u64,
+        answers: usize,
         alter: impl Fn(usize, &mut StorageRanges) + Send + 'static,
     ) -> Download {
         let (session_state, mut outbound) = session(68);
@@ -4570,6 +4589,9 @@ mod storage_range_tail_tests {
                 let RLPxMessage::GetStorageRanges(request) = item.message else {
                     continue;
                 };
+                if answered.load(Ordering::Relaxed) == answers {
+                    continue;
+                }
                 let mut reply = process_storage_ranges_request(request, server_store.clone())
                     .await
                     .expect("storage ranges");
@@ -4588,7 +4610,7 @@ mod storage_range_tail_tests {
         );
         let mut pivot = BlockHeader {
             state_root: state.root,
-            timestamp: current_unix_time(),
+            timestamp: pivot_timestamp,
             ..Default::default()
         };
         let snapshots = tempfile::tempdir().expect("tempdir");
@@ -4623,7 +4645,7 @@ mod storage_range_tail_tests {
     /// and the peer is credited for its answer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_interval_past_the_last_slot_completes_on_its_proof() {
-        let state = state().await;
+        let state = state(4).await;
         let download = download_interval(&state, after(state.slots[3]), |_, reply| {
             assert!(reply.slots.is_empty());
             assert!(!reply.proof.is_empty());
@@ -4635,11 +4657,45 @@ mod storage_range_tail_tests {
         assert_eq!(download.peer_score, 1);
     }
 
+    /// An empty reply whose proof holds a slot of the interval does not complete it, though the
+    /// path to that slot is a prefix of the interval's start: the interval stays pending as it
+    /// was, and the peer is not credited. With one slot the storage root is that slot's leaf;
+    /// with four, the leaf is under a branch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interval_stays_pending_when_the_proof_of_an_empty_reply_holds_a_slot() {
+        // Long enough for the first reply to be handled before the pivot is stale.
+        let seconds_left = 3;
+        let single = state(1).await;
+        let several = state(4).await;
+        let pivot_timestamp = current_unix_time() + seconds_left - calculate_staleness_timestamp(0);
+        let refused = async |state: &State, emptied: Vec<Vec<StorageSlot>>| {
+            let start = before(*state.slots.last().expect("slot"));
+            let download =
+                download_interval_until(state, start, pivot_timestamp, 1, move |_, reply| {
+                    assert_eq!(reply.slots.len(), 1);
+                    assert_eq!(reply.slots[0].len(), 1);
+                    assert!(!reply.proof.is_empty());
+                    reply.slots = emptied.clone();
+                })
+                .await;
+            assert_eq!(download.requests, 1);
+            let (_, pending) = &download.roots.accounts_with_storage_root[&state.account];
+            assert_eq!(pending, &vec![(start, HASH_MAX)]);
+            assert!(download.peer_score < 0);
+        };
+        tokio::join!(
+            refused(&single, vec![]),
+            refused(&single, vec![vec![]]),
+            refused(&several, vec![]),
+            refused(&several, vec![vec![]]),
+        );
+    }
+
     /// An empty slot list is believed only with a proof that no slot is left: one without a
     /// proof leaves the interval to be requested again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_empty_slot_list_without_its_proof_is_requested_again() {
-        let state = state().await;
+        let state = state(4).await;
         let download = download_interval(&state, after(state.slots[1]), |index, reply| {
             assert_eq!(reply.slots.len(), 1);
             assert_eq!(reply.slots[0].len(), 2);
