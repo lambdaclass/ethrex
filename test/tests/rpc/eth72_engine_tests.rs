@@ -451,17 +451,13 @@ async fn blobs_v4_missing_stored_and_no_blob_returns_null_cell() {
         .add_blobs_bundle(tx_hash, bundle)
         .unwrap();
 
-    // No stored cells, blob is elided — expect null cell.
-    let request = blobs_v4_request(vec![hashes[0]], 1); // column 0 only
-    let result = request.handle(context.clone()).await.unwrap();
-    let arr = result.as_array().unwrap();
-    // The hash resolved, so we get Some(BlobCellsAndProofsV1) with a null cell.
-    let entry = &arr[0];
-    if !entry.is_null() {
-        let blob_cells = entry["blob_cells"].as_array().unwrap();
-        assert!(blob_cells[0].is_null());
+    // No stored cells and no blob to derive them from: there is nothing to serve at any column,
+    // so the blob itself is missing, whatever the mask selects.
+    for mask in [0, 1, u128::MAX] {
+        let request = blobs_v4_request(vec![hashes[0]], mask);
+        let result = request.handle(context.clone()).await.unwrap();
+        assert_eq!(result, json!([null]), "mask {mask:#x}");
     }
-    // else: blob_idx=0 is out of bounds for empty blobs slice → None entry, also acceptable.
 }
 
 /// `engine_getBlobsV4` params that must be refused with -32602, and what is wrong with them.

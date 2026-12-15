@@ -555,8 +555,13 @@ fn derive_blob_cells(_bundle: &BlobsBundle, _blob_idx: usize) -> Option<Vec<[u8;
     None
 }
 
-/// The cells and proofs of one blob at the columns `mask` selects, or `None` when its bundle
-/// has no cell proofs.
+/// The cells and proofs of one blob at the columns `mask` selects, or `None` when the blob is
+/// unavailable.
+///
+/// A column can be served when both its cell and its proof are at hand, and a blob is available
+/// when at least one of its columns can be served. That holds for the blob as a whole, whatever
+/// `mask` selects: an available blob none of whose requested columns can be served is an entry
+/// with `null` cells, and an empty mask still tells an available blob from a missing one.
 fn blob_cells_and_proofs(
     mempool: &Mempool,
     tx_hash: H256,
@@ -564,64 +569,48 @@ fn blob_cells_and_proofs(
     bundle: &BlobsBundle,
     mask: u128,
 ) -> Option<BlobCellsAndProofsV1> {
-    // Cell proofs only exist in the cell-proof wrapper (version != 0,
-    // Osaka). A version-0 bundle cannot supply per-cell proofs, so
-    // return null rather than fabricating a zero proof.
+    // Cell proofs only exist in the cell-proof wrapper (version != 0, Osaka). A version-0
+    // bundle cannot supply per-cell proofs.
     if bundle.version == 0 {
         return None;
     }
+    let proof_of = |col: usize| bundle.proofs.get(blob_idx * CELLS_PER_EXT_BLOB + col);
 
-    // Compact matrices: only the mask-selected columns, ascending, so
-    // `blob_cells[k]` is the k-th requested column (amsterdam.md
-    // getBlobsV4 §1). Cell and proof stay in lock-step so the caller can
-    // verify each cell against its positionally-aligned proof.
-    let requested: Vec<usize> = (0..CELLS_PER_EXT_BLOB)
-        .filter(|col| (mask >> col) & 1 == 1)
-        .collect();
-    let mut cells: Vec<Option<Bytes>> = Vec::with_capacity(requested.len());
-    let mut proofs: Vec<Option<Proof>> = Vec::with_capacity(requested.len());
+    // Cells sampled from peers are served as-is. Whatever is missing is derived from the full
+    // blob; that extends all 128 columns at once, so it runs at most once per blob and only on
+    // the first miss.
+    let mut derived_cells: Option<Option<Vec<[u8; BYTES_PER_CELL]>>> = None;
+    let requested_columns = (0..CELLS_PER_EXT_BLOB).filter(|col| (mask >> col) & 1 == 1);
+    let (blob_cells, proofs): (Vec<_>, Vec<_>) = requested_columns
+        .map(|col| {
+            // A cell without a verifiable proof is useless to the caller, so both are `null`
+            // unless both are there.
+            let proof = *proof_of(col)?;
+            let cell = match mempool.get_cell(tx_hash, blob_idx, col) {
+                Some(cell) => Bytes::copy_from_slice(cell.as_ref()),
+                None => derived_cells
+                    .get_or_insert_with(|| derive_blob_cells(bundle, blob_idx))
+                    .as_ref()?
+                    .get(col)
+                    .map(|cell| Bytes::copy_from_slice(cell))?,
+            };
+            Some((cell, proof))
+        })
+        .map(Option::unzip)
+        .unzip();
 
-    // Cells sampled from peers are served as-is. Whatever is missing is
-    // derived from the full blob; that extends all 128 columns at once, so
-    // it runs at most once per blob and only on the first miss.
-    let mut derived_cells: Option<Vec<[u8; BYTES_PER_CELL]>> = None;
-    let mut derivation_attempted = false;
-
-    for col in requested {
-        // Cell: prefer stored (verified), then derived from the full blob.
-        let cell_opt = if let Some(cell) = mempool.get_cell(tx_hash, blob_idx, col) {
-            Some(Bytes::copy_from_slice(cell.as_ref()))
-        } else {
-            if !derivation_attempted {
-                derivation_attempted = true;
-                derived_cells = derive_blob_cells(bundle, blob_idx);
-            }
-            derived_cells
-                .as_ref()
-                .and_then(|all| all.get(col))
-                .map(|cell| Bytes::copy_from_slice(cell.as_ref()))
-        };
-        // Only emit a cell when we also have its sidecar proof; a cell
-        // without a verifiable proof is useless to the caller, so emit
-        // null for both rather than pairing a cell with no proof (or a
-        // proof with no cell).
-        let proof_idx = blob_idx * CELLS_PER_EXT_BLOB + col;
-        match (cell_opt, bundle.proofs.get(proof_idx)) {
-            (Some(cell), Some(&proof)) => {
-                cells.push(Some(cell));
-                proofs.push(Some(proof));
-            }
-            _ => {
-                cells.push(None);
-                proofs.push(None);
-            }
-        }
-    }
-
-    Some(BlobCellsAndProofsV1 {
-        blob_cells: cells,
-        proofs,
-    })
+    // Cells derive from any full blob, since the pool validates blobs before it holds them, so
+    // an answer that needed no derivation does not run one only to learn whether it works.
+    let derivable = match &derived_cells {
+        Some(cells) => cells.is_some(),
+        None => cfg!(feature = "c-kzg") && bundle.blobs.get(blob_idx).is_some(),
+    };
+    let available = blob_cells.iter().any(Option::is_some)
+        || (0..CELLS_PER_EXT_BLOB).any(|col| {
+            proof_of(col).is_some()
+                && (derivable || mempool.get_cell(tx_hash, blob_idx, col).is_some())
+        });
+    available.then_some(BlobCellsAndProofsV1 { blob_cells, proofs })
 }
 
 /// Request body for `engine_getBlobsV4`.
@@ -1037,21 +1026,35 @@ mod tests {
     /// mempool keeps these tests independent of the `c-kzg` feature: the handler
     /// serves stored cells before it derives any.
     fn seed_cells(context: &TestContext, tx_hash: H256, blob_count: usize, columns: &[usize]) {
-        let cells = (0..blob_count)
-            .flat_map(|blob| {
-                columns.iter().map(move |&col| {
-                    let mut cell = Box::new([0u8; BYTES_PER_CELL]);
-                    cell[0] = blob as u8;
-                    cell[1] = col as u8;
-                    (blob, col, cell)
-                })
-            })
+        for blob in 0..blob_count {
+            seed_blob_cells(context, tx_hash, blob_count, blob, columns);
+        }
+    }
+
+    /// [`seed_cells`] for a single blob of the transaction.
+    fn seed_blob_cells(
+        context: &TestContext,
+        tx_hash: H256,
+        blob_count: usize,
+        blob: usize,
+        columns: &[usize],
+    ) {
+        let cells = columns
+            .iter()
+            .map(|&col| (blob, col, Box::new(tagged_cell(blob, col))))
             .collect();
         context
             .blockchain
             .mempool
             .store_cells(tx_hash, blob_count, cells)
             .unwrap();
+    }
+
+    fn tagged_cell(blob: usize, col: usize) -> [u8; BYTES_PER_CELL] {
+        let mut cell = [0u8; BYTES_PER_CELL];
+        cell[0] = blob as u8;
+        cell[1] = col as u8;
+        cell
     }
 
     fn hex_opt_array(value: &Value) -> Vec<Option<Vec<u8>>> {
@@ -1128,11 +1131,13 @@ mod tests {
     async fn blobs_v4_returns_empty_matrices_for_empty_mask() {
         let context = context_with_chain_config(true).await;
         let (bundle, hashes) = sample_bundle_tagged(1);
+        let tx_hash = H256::from_low_u64_be(1);
         context
             .blockchain
             .mempool
-            .add_blobs_bundle(H256::from_low_u64_be(1), bundle)
+            .add_blobs_bundle(tx_hash, bundle)
             .unwrap();
+        seed_cells(&context, tx_hash, 1, &[9]);
 
         let result = BlobsV4Request {
             versioned_blob_hashes: vec![hashes[0]],
@@ -1373,6 +1378,17 @@ mod tests {
         hashes
     }
 
+    /// Masks that select nothing, the first and last columns, and everything.
+    fn boundary_masks() -> [u128; 5] {
+        [
+            0,
+            mask_of(&[0]),
+            mask_of(&[127]),
+            mask_of(&[0, 127]),
+            u128::MAX,
+        ]
+    }
+
     #[tokio::test]
     async fn blobs_v4_entry_has_the_field_names_of_the_spec() {
         let context = context_with_chain_config(true).await;
@@ -1384,6 +1400,254 @@ mod tests {
         let entry = result[0].as_object().expect("blob is available");
         let keys: Vec<_> = entry.keys().map(String::as_str).collect();
         assert_eq!(keys, ["blob_cells", "proofs"]);
+    }
+
+    #[tokio::test]
+    async fn blobs_v4_serves_exactly_the_columns_of_the_mask() {
+        let context = context_with_chain_config(true).await;
+        let tx_hash = H256::from_low_u64_be(1);
+        let hashes = add_elided_bundle(&context, tx_hash, 1);
+        let all: Vec<usize> = (0..CELLS_PER_EXT_BLOB).collect();
+        seed_cells(&context, tx_hash, 1, &all);
+
+        // The columns around the edges of the bitarray's bytes and of its two halves.
+        for columns in [
+            [].as_slice(),
+            &[0],
+            &[7],
+            &[8],
+            &[63],
+            &[64],
+            &[127],
+            &[0, 7, 8, 63, 64, 127],
+            &[1, 2, 30, 65, 126],
+            &all,
+        ] {
+            let result = blobs_v4(&context, &hashes, mask_of(columns)).await;
+            let (cells, proofs) = v4_entry(&result, 0).expect("blob is available");
+            let expected_cells: Vec<_> = columns
+                .iter()
+                .map(|&col| Some(tagged_cell(0, col).to_vec()))
+                .collect();
+            assert_eq!(cells, expected_cells, "cells of columns {columns:?}");
+            let expected_proofs: Vec<_> = columns
+                .iter()
+                .map(|&col| {
+                    let mut proof = vec![0u8; 48];
+                    proof[1] = col as u8;
+                    Some(proof)
+                })
+                .collect();
+            assert_eq!(proofs, expected_proofs, "proofs of columns {columns:?}");
+        }
+    }
+
+    /// The mask selects what an entry carries, never whether there is one.
+    #[tokio::test]
+    async fn blobs_v4_availability_does_not_depend_on_the_mask() {
+        let context = context_with_chain_config(true).await;
+        let without_cells = H256::from_low_u64_be(1);
+        let missing = add_elided_bundle(&context, without_cells, 1);
+        for mask in boundary_masks() {
+            assert_eq!(
+                blobs_v4(&context, &missing, mask).await,
+                serde_json::json!([null]),
+                "mask {mask:#x}"
+            );
+        }
+
+        // One held cell, outside of every mask but the full one.
+        seed_cells(&context, without_cells, 1, &[100]);
+        for mask in boundary_masks() {
+            let result = blobs_v4(&context, &missing, mask).await;
+            let (cells, proofs) = v4_entry(&result, 0).expect("blob is available");
+            assert_eq!(cells.len(), mask.count_ones() as usize);
+            assert_eq!(proofs.len(), mask.count_ones() as usize);
+            let served = usize::from(mask == u128::MAX);
+            assert_eq!(cells.iter().flatten().count(), served, "mask {mask:#x}");
+            assert_eq!(proofs.iter().flatten().count(), served, "mask {mask:#x}");
+        }
+        assert_eq!(
+            blobs_v4(&context, &missing, 0).await,
+            serde_json::json!([{"blob_cells": [], "proofs": []}])
+        );
+        assert_eq!(
+            blobs_v4(&context, &missing, mask_of(&[0])).await,
+            serde_json::json!([{"blob_cells": [null], "proofs": [null]}])
+        );
+    }
+
+    #[tokio::test]
+    async fn blobs_v4_judges_each_blob_of_a_transaction_on_its_own() {
+        let context = context_with_chain_config(true).await;
+        let tx_hash = H256::from_low_u64_be(1);
+        let hashes = add_elided_bundle(&context, tx_hash, 2);
+        seed_blob_cells(&context, tx_hash, 2, 1, &[5]);
+
+        for mask in [0, mask_of(&[5]), mask_of(&[6]), u128::MAX] {
+            let result = blobs_v4(&context, &hashes, mask).await;
+            assert_eq!(result.as_array().unwrap().len(), 2);
+            assert!(v4_entry(&result, 0).is_none(), "mask {mask:#x}");
+            let (cells, _) = v4_entry(&result, 1).expect("second blob is available");
+            assert_eq!(cells.len(), mask.count_ones() as usize);
+        }
+        let result = blobs_v4(&context, &hashes, mask_of(&[5])).await;
+        let (cells, _) = v4_entry(&result, 1).unwrap();
+        assert_eq!(cells, [Some(tagged_cell(1, 5).to_vec())]);
+    }
+
+    #[tokio::test]
+    async fn blobs_v4_answers_repeated_hashes_in_request_order() {
+        let context = context_with_chain_config(true).await;
+        let tx_hash = H256::from_low_u64_be(1);
+        let hashes = add_elided_bundle(&context, tx_hash, 2);
+        seed_cells(&context, tx_hash, 2, &[5]);
+        let unknown = H256::from_low_u64_be(999);
+
+        let request = [hashes[1], hashes[0], unknown, hashes[1], hashes[0], unknown];
+        let result = blobs_v4(&context, &request, mask_of(&[5])).await;
+        let blobs: Vec<_> = (0..request.len())
+            .map(|index| {
+                let (cells, _) = v4_entry(&result, index)?;
+                cells[0].as_ref().map(|cell| cell[0])
+            })
+            .collect();
+        assert_eq!(
+            blobs,
+            [Some(1), Some(0), None, Some(1), Some(0), None],
+            "each entry answers the hash at its position"
+        );
+    }
+
+    /// A cell counts only together with its proof, both for serving it and for the blob being
+    /// available.
+    #[tokio::test]
+    async fn blobs_v4_does_not_serve_a_cell_without_its_proof() {
+        let context = context_with_chain_config(true).await;
+        let tx_hash = H256::from_low_u64_be(1);
+        let (mut bundle, hashes) = sample_bundle_elided(1);
+        bundle.proofs.truncate(64);
+        context
+            .blockchain
+            .mempool
+            .add_blobs_bundle(tx_hash, bundle)
+            .unwrap();
+
+        seed_cells(&context, tx_hash, 1, &[64]);
+        for mask in [0, mask_of(&[64]), u128::MAX] {
+            assert_eq!(
+                blobs_v4(&context, &hashes, mask).await,
+                serde_json::json!([null]),
+                "mask {mask:#x}"
+            );
+        }
+
+        seed_cells(&context, tx_hash, 1, &[63]);
+        let result = blobs_v4(&context, &hashes, mask_of(&[63, 64])).await;
+        let (cells, proofs) = v4_entry(&result, 0).expect("column 63 has a cell and a proof");
+        assert_eq!(cells, [Some(tagged_cell(0, 63).to_vec()), None]);
+        assert!(proofs[0].is_some());
+        assert!(proofs[1].is_none());
+    }
+
+    /// Without KZG support the cells of a full blob cannot be derived, so the blob is available
+    /// only through stored cells.
+    #[cfg(not(feature = "c-kzg"))]
+    #[tokio::test]
+    async fn blobs_v4_full_blob_needs_stored_cells_without_kzg() {
+        let context = context_with_chain_config(true).await;
+        let (bundle, hashes) = sample_bundle_tagged(1);
+        let tx_hash = H256::from_low_u64_be(1);
+        context
+            .blockchain
+            .mempool
+            .add_blobs_bundle(tx_hash, bundle)
+            .unwrap();
+        for mask in boundary_masks() {
+            assert_eq!(
+                blobs_v4(&context, &hashes, mask).await,
+                serde_json::json!([null]),
+                "mask {mask:#x}"
+            );
+        }
+
+        seed_cells(&context, tx_hash, 1, &[100]);
+        for mask in boundary_masks() {
+            let result = blobs_v4(&context, &hashes, mask).await;
+            assert!(v4_entry(&result, 0).is_some(), "mask {mask:#x}");
+        }
+    }
+
+    #[cfg(feature = "c-kzg")]
+    #[tokio::test]
+    async fn blobs_v4_full_blob_is_available_for_every_mask() {
+        let context = context_with_chain_config(true).await;
+        let (bundle, hashes) = sample_bundle_tagged(1);
+        context
+            .blockchain
+            .mempool
+            .add_blobs_bundle(H256::from_low_u64_be(1), bundle)
+            .unwrap();
+        for mask in boundary_masks() {
+            let result = blobs_v4(&context, &hashes, mask).await;
+            let (cells, proofs) = v4_entry(&result, 0).expect("blob is available");
+            assert_eq!(cells.len(), mask.count_ones() as usize);
+            assert!(cells.iter().all(Option::is_some), "mask {mask:#x}");
+            assert!(proofs.iter().all(Option::is_some), "mask {mask:#x}");
+        }
+    }
+
+    #[cfg(feature = "c-kzg")]
+    #[tokio::test]
+    async fn blobs_v4_prefers_stored_cells_over_derived_ones() {
+        let context = context_with_chain_config(true).await;
+        let (bundle, hashes) = sample_bundle_tagged(1);
+        let tx_hash = H256::from_low_u64_be(1);
+        context
+            .blockchain
+            .mempool
+            .add_blobs_bundle(tx_hash, bundle.clone())
+            .unwrap();
+        seed_cells(&context, tx_hash, 1, &[3]);
+
+        let derived = ethrex_crypto::kzg::compute_cells(&bundle.blobs[0]).unwrap();
+        let result = blobs_v4(&context, &hashes, mask_of(&[2, 3, 4])).await;
+        let (cells, _) = v4_entry(&result, 0).expect("blob is available");
+        assert_eq!(
+            cells,
+            [
+                Some(derived[2].to_vec()),
+                Some(tagged_cell(0, 3).to_vec()),
+                Some(derived[4].to_vec()),
+            ]
+        );
+    }
+
+    /// A blob whose cells cannot be derived is worth what its stored cells are.
+    #[cfg(feature = "c-kzg")]
+    #[tokio::test]
+    async fn blobs_v4_failed_derivation_leaves_only_the_stored_cells() {
+        let context = context_with_chain_config(true).await;
+        let (mut bundle, hashes) = sample_bundle_tagged(1);
+        // Not a sequence of field elements, so KZG rejects it.
+        bundle.blobs[0] = [0xff; BYTES_PER_BLOB];
+        assert!(ethrex_crypto::kzg::compute_cells(&bundle.blobs[0]).is_err());
+        let tx_hash = H256::from_low_u64_be(1);
+        context
+            .blockchain
+            .mempool
+            .add_blobs_bundle(tx_hash, bundle)
+            .unwrap();
+        let mask = mask_of(&[3, 4]);
+        assert_eq!(
+            blobs_v4(&context, &hashes, mask).await,
+            serde_json::json!([null])
+        );
+
+        seed_cells(&context, tx_hash, 1, &[3]);
+        let result = blobs_v4(&context, &hashes, mask).await;
+        let (cells, _) = v4_entry(&result, 0).expect("column 3 is held");
+        assert_eq!(cells, [Some(tagged_cell(0, 3).to_vec()), None]);
     }
 
     /// The size of the request is checked before whether the node can serve it.
