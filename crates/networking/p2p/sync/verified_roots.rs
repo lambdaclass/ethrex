@@ -21,17 +21,16 @@ use tracing::warn;
 /// Number of prefix shards (`acct.0[0] >> 4`), matching `SnapFlatStaging::SHARD_COUNT`.
 pub const VERIFIED_ROOT_SHARDS: usize = 16;
 
-/// Per-shard hot-entry cap before auto-spilling when a spill directory is attached.
-/// `100_000` fits inside a `2^17` hashbrown bucket table (`131_072 * 7/8 = 114_688`, ~8.25 MiB),
-/// guaranteeing no shard ever allocates a `2^18` table.
+/// Per-shard hot-operation cap before auto-spilling when a spill directory is attached.
+/// `100_000` total hot mutations (inserts + removals) is strictly below a `2^17` hashbrown
+/// table's resize threshold (`131_072 * 7/8 = 114_688`, ~8.25 MiB), guaranteeing NO shard can
+/// ever allocate a `2^18` table even under arbitrary insertion/removal churn (`16 × 8.25 MiB =
+/// 132 MiB` absolute upper bound across all 16 shards!).
 const MAX_HOT_ENTRIES_PER_SHARD: usize = 100_000;
 
-/// Global hot-entry and allocated-capacity ceilings across all 16 shards.
-/// Enforcing both entry count (`1_200_000`) and summed `HashMap::capacity()` (`1_600_000`,
-/// `~1.83M` buckets × 66 B ≈ `115 MiB` + `<= 8 MiB` spill scratch) guarantees total hot
-/// allocation stays strictly below `150 MiB` under any adversarial shard distribution.
+/// Global hot-operation ceiling across all 16 shards (`<= 1_200_000` active mutations across 16
+/// shards -> strictly `<= 132 MiB` worst-case bucket tables + `<= 8 MiB` spill scratch < 150 MiB).
 const MAX_TOTAL_HOT_ENTRIES: usize = 1_200_000;
-const MAX_TOTAL_HOT_CAPACITY: usize = 1_600_000;
 
 /// Sparse index stride: 1 key per 256 sorted 64-byte records (16 KiB read blocks).
 /// For 30M contracts across 16 shards, total sparse-index RAM is `~3.75 MiB`.
@@ -184,6 +183,10 @@ impl SpilledShard {
 struct VerifiedShard {
     /// Hot overlay: `Some(root)` = live entry overriding disk, `None` = tombstone suppressing disk.
     hot: FxHashMap<H256, Option<H256>>,
+    /// Total mutations (inserts + physical removals) applied to `hot` since the last spill/reset.
+    /// Bounding `hot_ops < 114_688` mathematically prevents hashbrown from ever growing past a
+    /// `2^17`-bucket table even under adversarial insert/remove tombstone churn (P2-1).
+    hot_ops: usize,
     spilled: Option<SpilledShard>,
     next_gen: u64,
 }
@@ -201,6 +204,7 @@ impl VerifiedShard {
 
     fn clear(&mut self) {
         self.hot = FxHashMap::default();
+        self.hot_ops = 0;
         self.spilled = None;
     }
 }
@@ -214,7 +218,6 @@ pub struct VerifiedStorageRoots {
     instance_id: u64,
     max_hot_per_shard: usize,
     max_total_hot: usize,
-    max_total_hot_capacity: usize,
     /// Latched on any disk read/spill I/O failure observed through non-fallible convenience
     /// methods so callers calling [`Self::check_healthy`] abort immediately instead of silently
     /// treating I/O failures as missing roots or corrupting checkpoints.
@@ -237,7 +240,6 @@ impl VerifiedStorageRoots {
             instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             max_hot_per_shard: MAX_HOT_ENTRIES_PER_SHARD,
             max_total_hot: MAX_TOTAL_HOT_ENTRIES,
-            max_total_hot_capacity: MAX_TOTAL_HOT_CAPACITY,
             io_error: Mutex::new(None),
         }
     }
@@ -291,8 +293,8 @@ impl VerifiedStorageRoots {
     }
 
     #[inline]
-    pub fn total_hot_capacity(&self) -> usize {
-        self.shards.iter().map(|s| s.hot.capacity()).sum()
+    fn total_hot_ops(&self) -> usize {
+        self.shards.iter().map(|s| s.hot_ops).sum()
     }
 
     /// Fallible point lookup that propagates spilled-shard I/O errors instead of masking them.
@@ -322,47 +324,46 @@ impl VerifiedStorageRoots {
         self.try_get(acct).ok().flatten()
     }
 
-    /// Enforce per-shard and global hot overlay caps across both insertions and tombstones.
+    /// Enforce per-shard and global hot-mutation caps across insertions, overrides, and removals.
     fn enforce_hot_limits(&mut self, touched_shard: usize) -> io::Result<()> {
         if self.spill_dir.is_none() {
             return Ok(());
         }
-        let shard_over = self
-            .shards
-            .get(touched_shard)
-            .is_some_and(|s| s.hot.len() >= self.max_hot_per_shard);
+        let shard_over = self.shards.get(touched_shard).is_some_and(|s| {
+            s.hot.len() >= self.max_hot_per_shard || s.hot_ops >= self.max_hot_per_shard
+        });
         if shard_over {
-            self.spill_shard(touched_shard)?;
+            self.reset_or_spill_shard(touched_shard)?;
         }
         while self.total_hot_entries() >= self.max_total_hot
-            || self.total_hot_capacity() >= self.max_total_hot_capacity
+            || self.total_hot_ops() >= self.max_total_hot
         {
-            let Some((largest_idx, largest_cap)) = self
+            let Some((largest_idx, largest_weight)) = self
                 .shards
                 .iter()
                 .enumerate()
-                .map(|(i, s)| (i, s.hot.capacity().max(s.hot.len())))
-                .max_by_key(|&(_, cap)| cap)
+                .map(|(i, s)| (i, s.hot_ops.max(s.hot.len())))
+                .max_by_key(|&(_, w)| w)
             else {
                 break;
             };
-            if largest_cap == 0 {
+            if largest_weight == 0 {
                 break;
             }
-            if self
-                .shards
-                .get(largest_idx)
-                .is_some_and(|s| s.hot.is_empty())
-            {
-                // Empty hot map with retained capacity: free table immediately.
-                if let Some(shard) = self.shards.get_mut(largest_idx) {
-                    shard.hot = FxHashMap::default();
-                }
-                continue;
-            }
-            self.spill_shard(largest_idx)?;
+            self.reset_or_spill_shard(largest_idx)?;
         }
         Ok(())
+    }
+
+    fn reset_or_spill_shard(&mut self, shard_idx: usize) -> io::Result<()> {
+        if self.shards.get(shard_idx).is_some_and(|s| s.hot.is_empty()) {
+            if let Some(shard) = self.shards.get_mut(shard_idx) {
+                shard.hot = FxHashMap::default();
+                shard.hot_ops = 0;
+            }
+            return Ok(());
+        }
+        self.spill_shard(shard_idx)
     }
 
     /// Fallible insertion that enforces per-shard and global hot-memory bounds and preserves
@@ -378,6 +379,7 @@ impl VerifiedStorageRoots {
         };
         if let Some(shard) = self.shards.get_mut(idx) {
             shard.hot.insert(acct, Some(root));
+            shard.hot_ops = shard.hot_ops.saturating_add(1);
         }
         if prev.is_none() {
             self.len = self.len.saturating_add(1);
@@ -401,13 +403,19 @@ impl VerifiedStorageRoots {
         let idx = verified_shard_for_account(*acct);
         let has_spilled = self.shards.get(idx).is_some_and(|s| s.spilled.is_some());
         if !has_spilled {
-            let prev = self
-                .shards
-                .get_mut(idx)
-                .and_then(|s| s.hot.remove(acct))
-                .flatten();
+            let prev = self.shards.get_mut(idx).and_then(|s| {
+                let p = s.hot.remove(acct).flatten();
+                if p.is_some() {
+                    s.hot_ops = s.hot_ops.saturating_add(1);
+                }
+                p
+            });
             if prev.is_some() {
                 self.len = self.len.saturating_sub(1);
+                if let Err(err) = self.enforce_hot_limits(idx) {
+                    self.latch_io_error("verified roots auto-spill on unspilled remove", &err);
+                    return Err(err);
+                }
             }
             return Ok(prev);
         }
@@ -420,6 +428,7 @@ impl VerifiedStorageRoots {
             Ok(Some(prev_val)) => {
                 if let Some(shard) = self.shards.get_mut(idx) {
                     shard.hot.insert(*acct, None);
+                    shard.hot_ops = shard.hot_ops.saturating_add(1);
                 }
                 self.len = self.len.saturating_sub(1);
                 if let Err(err) = self.enforce_hot_limits(idx) {
@@ -602,6 +611,7 @@ impl VerifiedStorageRoots {
             shard.next_gen = generation;
             shard.spilled = None;
             shard.hot = FxHashMap::default();
+            shard.hot_ops = 0;
         } else {
             let read_file = File::open(&out_path)?;
             // Commit point: every fallible step succeeded. Disarm guard and install new generation
@@ -615,6 +625,7 @@ impl VerifiedStorageRoots {
                 sparse_index,
             });
             shard.hot = FxHashMap::default();
+            shard.hot_ops = 0;
         }
         Ok(())
     }

@@ -3121,6 +3121,7 @@ async fn snap1_ethrexdb_direct_sync(
     )> = None;
 
     let mut disk_cursor = StagingPendingStorageCursor::new();
+    let mut mid_bulk_heal_start_group = 0usize;
     let mut storage_attempts = 0u64;
     let mut consecutive_no_progress_rounds = 0u32;
     let mut downloaded_storage_accounts = 0u64;
@@ -3417,18 +3418,31 @@ async fn snap1_ethrexdb_direct_sync(
                                     // window streams it directly with zero extra memory!
                                     refreshed_roots = refreshed_roots.saturating_add(1);
                                 } else {
-                                    let keep_existing_ivs = storage_accounts
+                                    let already_pending = storage_accounts
                                         .accounts_with_storage_root
-                                        .get(&acct)
-                                        .is_some_and(|(old_root, ivs)| {
-                                            *old_root == Some(new_root) && !ivs.is_empty()
-                                        });
-                                    if !keep_existing_ivs {
-                                        storage_accounts
+                                        .contains_key(&acct);
+                                    if !already_pending
+                                        && storage_accounts.accounts_with_storage_root.len()
+                                            >= crate::sync::storage_ingest::SLIDING_WINDOW_MAX_ACCOUNTS
+                                    {
+                                        // P1-2: Enforce the 500k pending-map ceiling during
+                                        // reconciliation too; keep overflow in `healed_accounts`
+                                        // for bounded post-heal / recovery-flush processing.
+                                        storage_accounts.healed_accounts.insert(acct);
+                                    } else {
+                                        let keep_existing_ivs = storage_accounts
                                             .accounts_with_storage_root
-                                            .insert(acct, (Some(new_root), Vec::new()));
+                                            .get(&acct)
+                                            .is_some_and(|(old_root, ivs)| {
+                                                *old_root == Some(new_root) && !ivs.is_empty()
+                                            });
+                                        if !keep_existing_ivs {
+                                            storage_accounts
+                                                .accounts_with_storage_root
+                                                .insert(acct, (Some(new_root), Vec::new()));
+                                        }
+                                        refreshed_roots = refreshed_roots.saturating_add(1);
                                     }
-                                    refreshed_roots = refreshed_roots.saturating_add(1);
                                 }
                             }
                         }
@@ -3466,17 +3480,36 @@ async fn snap1_ethrexdb_direct_sync(
             && storage_attempts >= MAX_STORAGE_RANGE_REQUEST_ATTEMPTS
             && pending_accounts <= MAX_PENDING_ACCOUNTS_FOR_HEALING_FALLBACK
         {
-            warn!(
-                pending_accounts,
-                attempts = storage_attempts,
-                "Remaining flat storage accounts exceeded attempt cap; handing off to flat storage healing"
-            );
-            for &acc_hash in storage_accounts.accounts_with_storage_root.keys() {
+            let heal_headroom = crate::sync::storage_ingest::MAX_BULK_HEALED_CAP
+                .saturating_sub(storage_accounts.healed_accounts.len());
+            if heal_headroom >= pending_accounts {
+                warn!(
+                    pending_accounts,
+                    attempts = storage_attempts,
+                    "Remaining flat storage accounts exceeded attempt cap; handing off to flat storage healing"
+                );
+                for &acc_hash in storage_accounts.accounts_with_storage_root.keys() {
+                    storage_accounts.healed_accounts.insert(acc_hash);
+                    storage_accounts.incomplete_bulk_accounts.insert(acc_hash);
+                }
+                storage_accounts.accounts_with_storage_root.clear();
+                break;
+            }
+            // P1-3: Recovery set is at capacity; drain up to `heal_headroom` and fall through so
+            // the recovery flush drains `healed_accounts` before completing the handoff.
+            let to_move: Vec<H256> = storage_accounts
+                .accounts_with_storage_root
+                .keys()
+                .take(heal_headroom)
+                .copied()
+                .collect();
+            for acc_hash in to_move {
+                storage_accounts
+                    .accounts_with_storage_root
+                    .remove(&acc_hash);
                 storage_accounts.healed_accounts.insert(acc_hash);
                 storage_accounts.incomplete_bulk_accounts.insert(acc_hash);
             }
-            storage_accounts.accounts_with_storage_root.clear();
-            break;
         }
 
         let replace_existing = has_resumed_manifest
@@ -3538,13 +3571,88 @@ async fn snap1_ethrexdb_direct_sync(
                     return Err(err);
                 }
                 last_round_pivot_went_stale = round_stats.pivot_went_stale;
+                let mut flush_drained_healed = false;
+                // P1-1: If `healed_accounts` reached `MAX_BULK_HEALED_CAP` while unscanned
+                // contracts remain on disk, run a bounded `heal_flat_storage` drain right now so
+                // recovery pressure never stalls `disk_cursor`!
+                if round_stats.needs_healing_flush && !storage_accounts.healed_accounts.is_empty() {
+                    let before_healed = storage_accounts.healed_accounts.len();
+                    info!(
+                        healed_accounts = before_healed,
+                        pivot = pivot_header.number,
+                        "Recovery set saturated during sliding-window bulk storage; running bounded mid-bulk healing drain"
+                    );
+                    let empty_exhausted: HashSet<H256> = HashSet::new();
+                    let heal_res = heal_flat_storage(
+                        pivot_header.state_root,
+                        &staging,
+                        &mut storage_accounts,
+                        &empty_exhausted,
+                        &mut mid_bulk_heal_start_group,
+                        peers,
+                        calculate_staleness_timestamp(pivot_header.timestamp),
+                        &mut global_storage_leafs_healed,
+                        &mut heal_timings,
+                    )
+                    .await;
+                    match heal_res {
+                        Ok(FlatStorageHealOutcome::Complete) => {
+                            flush_drained_healed =
+                                storage_accounts.healed_accounts.len() < before_healed;
+                        }
+                        Ok(FlatStorageHealOutcome::Stale { escalated }) => {
+                            if !escalated.is_empty()
+                                && let Err(err) = clear_escalated_storage_accounts(
+                                    &staging,
+                                    escalated,
+                                    &mut heal_timings,
+                                )
+                                .await
+                            {
+                                let _ = bg_codes.cancel_and_drain().await;
+                                return Err(err);
+                            }
+                            flush_drained_healed =
+                                storage_accounts.healed_accounts.len() < before_healed;
+                            last_round_pivot_went_stale = true;
+                        }
+                        Ok(FlatStorageHealOutcome::EscalatedHeavy(escalated)) => {
+                            if !escalated.is_empty()
+                                && let Err(err) = clear_escalated_storage_accounts(
+                                    &staging,
+                                    escalated.clone(),
+                                    &mut heal_timings,
+                                )
+                                .await
+                            {
+                                let _ = bg_codes.cancel_and_drain().await;
+                                return Err(err);
+                            }
+                            let headroom = crate::sync::storage_ingest::SLIDING_WINDOW_MAX_ACCOUNTS
+                                .saturating_sub(storage_accounts.accounts_with_storage_root.len());
+                            for acct in escalated.into_iter().take(headroom) {
+                                storage_accounts.healed_accounts.remove(&acct);
+                                storage_accounts
+                                    .accounts_with_storage_root
+                                    .insert(acct, (None, Vec::new()));
+                            }
+                            flush_drained_healed =
+                                storage_accounts.healed_accounts.len() < before_healed;
+                        }
+                        Err(err) => {
+                            let _ = bg_codes.cancel_and_drain().await;
+                            return Err(err);
+                        }
+                    }
+                }
                 let cursor_advanced = disk_cursor.position() != cursor_before;
-                // P1-2: Count durable work (slots, completed/reused accounts, or disk cursor
-                // advancement) as progress — NEVER repeated deferrals of the same memory cohort!
+                // P1-2: Count durable work (slots, completed/reused accounts, disk cursor
+                // advancement, or recovery-flush drain) as progress — NEVER repeated deferrals!
                 let made_progress = round_stats.slots_downloaded > 0
                     || round_stats.accounts_completed > 0
                     || round_stats.accounts_reused > 0
-                    || cursor_advanced;
+                    || cursor_advanced
+                    || flush_drained_healed;
                 if made_progress {
                     consecutive_no_progress_rounds = 0;
                 } else {
