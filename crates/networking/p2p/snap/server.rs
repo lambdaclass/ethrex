@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
-use ethrex_storage::Store;
+use ethrex_storage::{Store, error::StoreError};
 use tokio_util::sync::CancellationToken;
 
 use crate::rlpx::serving_limiter::{BlockingRunError, BlockingServingLimiter};
@@ -88,7 +88,20 @@ pub async fn process_account_range_request_bounded(
         let byte_budget = request.response_bytes.min(MAX_RESPONSE_BYTES);
         let mut accounts = vec![];
         let mut bytes_used = 0;
-        let trie_ctx = store.open_snap_range_read_context(request.root_hash)?;
+        let trie_ctx = match store.open_snap_range_read_context(request.root_hash) {
+            Ok(ctx) => ctx,
+            // Per the Snap/1 specification, when the requested state root is unavailable
+            // locally, reply with an empty account range and empty proof carrying the
+            // original request ID rather than leaving the peer's request unanswered.
+            Err(StoreError::StateUnavailable(_)) => {
+                return Ok(AccountRange {
+                    id: request.id,
+                    accounts: vec![],
+                    proof: vec![],
+                });
+            }
+            Err(err) => return Err(err.into()),
+        };
         for (hash, account) in trie_ctx.iter_accounts_from(request.starting_hash)? {
             if cancel.is_cancelled() {
                 return Err(SnapError::Cancelled);
@@ -146,7 +159,19 @@ pub async fn process_storage_ranges_request_bounded(
                 proof,
             });
         }
-        let trie_ctx = store.open_snap_range_read_context(request.root_hash)?;
+        let trie_ctx = match store.open_snap_range_read_context(request.root_hash) {
+            Ok(ctx) => ctx,
+            // Per the Snap/1 specification, reply with an empty storage range and empty
+            // proof when the requested state root is unavailable locally.
+            Err(StoreError::StateUnavailable(_)) => {
+                return Ok(StorageRanges {
+                    id: request.id,
+                    slots: vec![],
+                    proof: vec![],
+                });
+            }
+            Err(err) => return Err(err.into()),
+        };
 
         // Cap the number of accounts probed per request (`MAX_SERVE_LOOKUPS`): each opens a
         // storage trie, and an all-miss `account_hashes` list returns nothing, so the byte
@@ -994,5 +1019,48 @@ mod tests {
         assert!(saw_cancel.load(Ordering::SeqCst));
         assert_eq!(limiter.available_permits(), 1);
         assert_eq!(limiter.active_jobs(), 0);
+    }
+
+    #[tokio::test]
+    async fn unavailable_root_returns_empty_snap_range_responses() {
+        let mut store = Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
+        store
+            .add_initial_state(ethrex_common::types::Genesis::default())
+            .await
+            .unwrap();
+        let missing_root = H256::repeat_byte(0xde);
+
+        let acct_resp = process_account_range_request(
+            GetAccountRange {
+                id: 77,
+                root_hash: missing_root,
+                starting_hash: H256::zero(),
+                limit_hash: H256::repeat_byte(0xff),
+                response_bytes: 1024,
+            },
+            store.clone(),
+        )
+        .await
+        .expect("unavailable root must return empty AccountRange per Snap/1 spec");
+        assert_eq!(acct_resp.id, 77);
+        assert!(acct_resp.accounts.is_empty());
+        assert!(acct_resp.proof.is_empty());
+
+        let stor_resp = process_storage_ranges_request(
+            GetStorageRanges {
+                id: 88,
+                root_hash: missing_root,
+                account_hashes: vec![H256::repeat_byte(0x11)],
+                starting_hash: H256::zero(),
+                limit_hash: H256::repeat_byte(0xff),
+                response_bytes: 1024,
+            },
+            store,
+        )
+        .await
+        .expect("unavailable root must return empty StorageRanges per Snap/1 spec");
+        assert_eq!(stor_resp.id, 88);
+        assert!(stor_resp.slots.is_empty());
+        assert!(stor_resp.proof.is_empty());
     }
 }

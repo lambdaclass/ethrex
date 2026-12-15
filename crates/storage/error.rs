@@ -1,6 +1,14 @@
+use ethrex_common::H256;
 use ethrex_rlp::error::RLPDecodeError;
 use ethrex_trie::TrieError;
 use thiserror::Error;
+
+/// Details for [`StoreError::StateUnavailable`], boxed to avoid growing `StoreError` / `ChainError`.
+#[derive(Debug)]
+pub struct StateUnavailableError {
+    pub state_root: H256,
+    pub reason: String,
+}
 
 // TODO improve errors
 #[derive(Debug, Error)]
@@ -12,6 +20,8 @@ pub enum StoreError {
     RocksdbError(#[from] rocksdb::Error),
     #[error("{0}")]
     Custom(String),
+    #[error("cannot read state {:#x}: {}", .0.state_root, .0.reason)]
+    StateUnavailable(Box<StateUnavailableError>),
     #[error(transparent)]
     RLPDecode(#[from] RLPDecodeError),
     #[error(transparent)]
@@ -52,4 +62,13 @@ pub enum StoreError {
     IncompatibleDBVersion { found: u64, expected: u64 },
     #[error("Migration from v{from} to v{to} failed: {reason}")]
     MigrationFailed { from: u64, to: u64, reason: String },
+}
+
+impl StoreError {
+    pub fn state_unavailable(state_root: H256, reason: impl Into<String>) -> Self {
+        Self::StateUnavailable(Box::new(StateUnavailableError {
+            state_root,
+            reason: reason.into(),
+        }))
+    }
 }
