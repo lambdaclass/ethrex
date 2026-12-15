@@ -28,6 +28,7 @@ use ethrex_p2p::{
     },
     types::Node,
 };
+use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_rpc::test_utils::{call_http, default_context_with_storage};
 use ethrex_storage::{EngineType, Store};
 use secp256k1::SecretKey;
@@ -113,6 +114,47 @@ fn wrapped(tx: &EIP4844Transaction, blobs_bundle: BlobsBundle) -> P2PTransaction
         wrapper_version: Some(blobs_bundle.version),
         blobs_bundle,
     })
+}
+
+/// `tx` as a peer sends it without a sidecar: the signed transaction alone, whose decoder
+/// gives it an empty bundle.
+fn bare(tx: &EIP4844Transaction) -> P2PTransaction {
+    let canonical = Transaction::EIP4844Transaction(tx.clone()).encode_canonical_to_vec();
+    let decoded = P2PTransaction::decode(&Bytes::from(canonical).encode_to_vec()).unwrap();
+    assert!(matches!(
+        &decoded,
+        P2PTransaction::EIP4844TransactionWithBlobs(wrapped)
+            if wrapped.tx == *tx && wrapped.blobs_bundle.is_empty()
+    ));
+    decoded
+}
+
+/// `bundle` with each structural fault the sidecar checks look for besides the blobs
+/// themselves, and the error each one is refused with.
+fn malformed(bundle: &BlobsBundle) -> [(BlobsBundle, BlobsBundleError); 4] {
+    let with = |change: fn(&mut BlobsBundle)| {
+        let mut bundle = bundle.clone();
+        change(&mut bundle);
+        bundle
+    };
+    [
+        (
+            with(|bundle| bundle.version = 0),
+            BlobsBundleError::InvalidBlobVersionForFork,
+        ),
+        (
+            with(|bundle| bundle.proofs.truncate(bundle.proofs.len() - 1)),
+            BlobsBundleError::BlobsBundleWrongLen,
+        ),
+        (
+            with(|bundle| bundle.commitments.push(bundle.commitments[0])),
+            BlobsBundleError::BlobsBundleWrongLen,
+        ),
+        (
+            with(|bundle| bundle.commitments[0][47] ^= 1),
+            BlobsBundleError::BlobVersionedHashesError,
+        ),
+    ]
 }
 
 fn limiter() -> TxAdmissionLimiter {
@@ -326,6 +368,68 @@ async fn a_pooled_blob_transaction_is_rejected_in_the_wrong_sidecar_form() {
 
     assert_admitted(deliver_eth72(&blockchain, vec![wrapped(&tx, elided(&bundle))]).await);
     assert_eq!(kept(), elided(&bundle));
+}
+
+/// A blob transaction the pool already holds SHALL still be held to the structure of its
+/// sidecar through `eth_sendRawTransaction`: a full wrapper with the wrong version or
+/// mismatched counts or commitments is rejected with the error a new transaction gets, not
+/// answered as known, and the bundle in the pool stays as it was.
+#[tokio::test]
+async fn a_pooled_blob_transaction_is_rejected_with_a_malformed_full_wrapper() {
+    let (store, chain_id) = osaka_store().await;
+    let context = default_context_with_storage(store).await;
+    let bundle = full_v1_bundle();
+    let tx = signed_blob_tx(chain_id, &bundle).await;
+    let hash = hash_of(&tx);
+    let send = |blobs_bundle: BlobsBundle| {
+        let raw = hex::encode(wrapped(&tx, blobs_bundle).encode_canonical_to_vec());
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["0x{raw}"],"id":1}}"#
+        )
+    };
+    let response = call_http(&context, send(bundle.clone())).await;
+    assert_eq!(response["result"], format!("{hash:#x}"), "{response}");
+
+    for (malformed, error) in malformed(&bundle) {
+        let response = call_http(&context, send(malformed)).await;
+        assert!(response.get("result").is_none(), "{error}: {response}");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(&error.to_string())),
+            "{error}: {response}"
+        );
+        let kept = context.blockchain.mempool.get_blobs_bundle(hash).unwrap();
+        assert_eq!(kept.as_ref(), Some(&bundle), "{error}");
+    }
+}
+
+/// So SHALL it over eth/72, for the signed transaction sent without any sidecar and for an
+/// elided sidecar that is malformed.
+#[tokio::test]
+async fn a_pooled_blob_transaction_is_rejected_over_eth72_with_a_missing_or_malformed_sidecar() {
+    let (store, chain_id) = osaka_store().await;
+    let blockchain = Arc::new(Blockchain::default_with_store(store));
+    let bundle = elided(&full_v1_bundle());
+    let tx = signed_blob_tx(chain_id, &bundle).await;
+    let hash = hash_of(&tx);
+    assert_admitted(deliver_eth72(&blockchain, vec![wrapped(&tx, bundle.clone())]).await);
+
+    let without_sidecar = [(bare(&tx), BlobsBundleError::BlobBundleEmptyError)];
+    let with_a_malformed_one =
+        malformed(&bundle).map(|(malformed, error)| (wrapped(&tx, malformed), error));
+    for (delivered, error) in without_sidecar.into_iter().chain(with_a_malformed_one) {
+        let outcome = deliver_eth72(&blockchain, vec![delivered]).await;
+        assert!(
+            matches!(
+                &outcome,
+                Err(MempoolError::BlobsBundleError(got)) if got.to_string() == error.to_string()
+            ),
+            "{error}: {outcome:?}"
+        );
+        let kept = blockchain.mempool.get_blobs_bundle(hash).unwrap();
+        assert_eq!(kept.as_ref(), Some(&bundle), "{error}");
+    }
 }
 
 /// A valid elided version-1 bundle on an Osaka chain SHALL be admitted over eth/72, the pool
