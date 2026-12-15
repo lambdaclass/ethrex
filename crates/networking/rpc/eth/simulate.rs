@@ -319,11 +319,16 @@ fn block_state_calls_to_specs(
     let mut prev_number = base_header.number;
     let mut prev_timestamp = base_header.timestamp;
     for entry in entries {
-        let number = entry
+        let number = match entry
             .block_overrides
             .as_ref()
             .and_then(|overrides| overrides.number)
-            .unwrap_or(prev_number + 1);
+        {
+            Some(number) => number,
+            None => prev_number
+                .checked_add(1)
+                .ok_or_else(|| invalid_params("block number overflow".to_string()))?,
+        };
         if number <= prev_number {
             return Err(simulation_error_to_rpc(
                 SimulationError::BlockNumberNotAscending {
@@ -336,7 +341,9 @@ fn block_state_calls_to_specs(
             return Err(simulation_error_to_rpc(SimulationError::TooManyBlocks));
         }
         for _ in (prev_number + 1)..number {
-            prev_timestamp += 12;
+            prev_timestamp = prev_timestamp
+                .checked_add(12)
+                .ok_or_else(|| invalid_params("block timestamp overflow".to_string()))?;
         }
         let time_override = entry
             .block_overrides
@@ -354,7 +361,9 @@ fn block_state_calls_to_specs(
                 }
                 time
             }
-            None => prev_timestamp + 12,
+            None => prev_timestamp
+                .checked_add(12)
+                .ok_or_else(|| invalid_params("block timestamp overflow".to_string()))?,
         };
         prev_number = number;
         prev_timestamp = timestamp;
@@ -899,6 +908,50 @@ mod tests {
         assert!(set.blob_base_fee_per_gas.is_some());
         assert_eq!(set.withdrawals.as_deref(), Some(&[][..]));
         assert!(!set.is_empty());
+    }
+
+    #[test]
+    fn block_state_calls_to_specs_rejects_timestamp_overflow_with_invalid_params() {
+        let base_header = BlockHeader {
+            number: 1,
+            timestamp: 1_000,
+            ..Default::default()
+        };
+        let chain_config = ChainConfig::default();
+
+        // Block 1 sets time = u64::MAX - 5, block 2 omits time (+12 overflows u64).
+        let req = parse(vec![json!({
+            "blockStateCalls": [
+                {"blockOverrides": {"time": format!("{:#x}", u64::MAX - 5)}},
+                {}
+            ]
+        })])
+        .unwrap();
+        let err = block_state_calls_to_specs(
+            req.payload.block_state_calls,
+            &base_header,
+            &chain_config,
+            VMType::L1,
+        )
+        .unwrap_err();
+        assert_eq!(error_code(err), -32602);
+
+        // Gap-block overflow: block 1 sets time = u64::MAX - 5, block 2 jumps to number 4.
+        let req = parse(vec![json!({
+            "blockStateCalls": [
+                {"blockOverrides": {"time": format!("{:#x}", u64::MAX - 5)}},
+                {"blockOverrides": {"number": "0x4", "time": format!("{:#x}", u64::MAX)}}
+            ]
+        })])
+        .unwrap();
+        let err = block_state_calls_to_specs(
+            req.payload.block_state_calls,
+            &base_header,
+            &chain_config,
+            VMType::L1,
+        )
+        .unwrap_err();
+        assert_eq!(error_code(err), -32602);
     }
 }
 

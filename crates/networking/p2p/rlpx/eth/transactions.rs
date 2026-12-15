@@ -53,6 +53,12 @@ pub(crate) const MAX_POOLED_TRANSACTIONS_BYTES: usize = 4 * 1024 * 1024;
 /// re-requests whatever it still needs.
 pub(crate) const MAX_POOLED_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Maximum number of transaction hashes probed per `GetPooledTransactions` request, matching
+/// ethrex's own request batch cap and go-ethereum's `maxTxRetrievals` (256). Bounds both
+/// mempool read-lock churn and `seen` set allocation when a peer sends an oversized all-miss
+/// request; partial responses are protocol-legal.
+pub const MAX_POOLED_TX_LOOKUPS: usize = 256;
+
 // https://github.com/ethereum/devp2p/blob/master/caps/eth.md#transactions-0x02
 // Broadcast message
 #[derive(Debug, Clone)]
@@ -395,11 +401,27 @@ impl GetPooledTransactions {
         blockchain: &Blockchain,
         elide_blobs: bool,
     ) -> Result<PooledTransactions, StoreError> {
-        // TODO(#1615): get transactions in batch instead of iterating over them.
+        let cancel = CancellationToken::new();
+        self.handle_cancellable(blockchain, elide_blobs, &cancel)
+            .map(|opt| opt.expect("uncancelled token cannot cancel"))
+    }
+
+    /// Cooperative-cancellation variant of [`Self::handle`] used by the P2P serving limiter.
+    /// Returns `Ok(None)` if `cancel` is triggered before completion.
+    pub fn handle_cancellable(
+        &self,
+        blockchain: &Blockchain,
+        elide_blobs: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Option<PooledTransactions>, StoreError> {
         let mut pooled_transactions = Vec::new();
-        let mut seen = HashSet::with_capacity(self.transaction_hashes.len());
+        let lookup_limit = self.transaction_hashes.len().min(MAX_POOLED_TX_LOOKUPS);
+        let mut seen = HashSet::with_capacity(lookup_limit);
         let mut bytes_used = 0usize;
-        for hash in &self.transaction_hashes {
+        for hash in self.transaction_hashes.iter().take(MAX_POOLED_TX_LOOKUPS) {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
             // Serve each requested hash at most once: a peer padding the request with duplicates
             // must not amplify the response or force repeated mempool lookups (the lookup is
             // skipped for a repeat, so an all-duplicate request costs one probe, not N).
@@ -409,7 +431,7 @@ impl GetPooledTransactions {
             // As per the spec, skipping unavailable transactions is perfectly acceptable,
             // for example if a transaction was taken out of the mempool due to payload
             // building after being advertised.
-            let Ok(tx) = blockchain.get_p2p_transaction_by_hash(hash) else {
+            let Some(tx) = blockchain.find_p2p_transaction_by_hash(hash)? else {
                 continue;
             };
             // Cap the response size (geth `softResponseLimit`): stop before a tx would push the
@@ -428,10 +450,10 @@ impl GetPooledTransactions {
             pooled_transactions.push(tx);
         }
 
-        Ok(PooledTransactions {
+        Ok(Some(PooledTransactions {
             id: self.id,
             pooled_transactions,
-        })
+        }))
     }
 }
 
@@ -1104,5 +1126,77 @@ mod tests {
             .expect("requested handled");
         assert!(requested_outcome.overloaded.is_empty());
         assert!(requested_outcome.aborted.is_none());
+    }
+
+    #[test]
+    fn get_pooled_transactions_caps_lookups_at_max_pooled_tx_lookups() {
+        use ethrex_common::{Address, types::MempoolTransaction};
+        use ethrex_storage::{EngineType, Store};
+
+        let store = Store::new("memory", EngineType::InMemory).expect("store");
+        let blockchain = Blockchain::default_with_store(store);
+
+        // Insert 300 distinct transactions into the mempool.
+        let mut real_hashes = Vec::with_capacity(300);
+        for i in 0..300u64 {
+            let sender = Address::from_low_u64_be(i + 1);
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                nonce: i,
+                ..Default::default()
+            });
+            let hash = tx.hash(&NativeCrypto);
+            blockchain
+                .mempool
+                .add_transaction(
+                    hash,
+                    sender,
+                    MempoolTransaction::new(tx, sender),
+                    None,
+                    None,
+                )
+                .expect("insert tx");
+            real_hashes.push(hash);
+        }
+
+        // Case 1: 256 missing hashes followed by a real hash at index 256 (plus 1,743 more misses
+        // for 2,000 total). Lookups must stop after MAX_POOLED_TX_LOOKUPS (256), so the real tx
+        // at index 256 is never probed or returned.
+        let mut hashes = (0..MAX_POOLED_TX_LOOKUPS)
+            .map(|i| H256::from_low_u64_be(0x10_0000 + i as u64))
+            .collect::<Vec<_>>();
+        hashes.push(real_hashes[0]);
+        hashes.extend(
+            (0..(2000 - hashes.len())).map(|i| H256::from_low_u64_be(0x20_0000 + i as u64)),
+        );
+        assert_eq!(hashes.len(), 2000);
+
+        let response = GetPooledTransactions::new(42, hashes)
+            .handle(&blockchain, false)
+            .expect("handle");
+        assert_eq!(response.id, 42);
+        assert!(
+            response.pooled_transactions.is_empty(),
+            "tx past index MAX_POOLED_TX_LOOKUPS must not be looked up"
+        );
+
+        // Case 2: Requesting all 300 real txs returns at most MAX_POOLED_TX_LOOKUPS (256),
+        // preserving exact request order for the first 256 hashes.
+        let response = GetPooledTransactions::new(43, real_hashes.clone())
+            .handle(&blockchain, false)
+            .expect("handle");
+        let returned_hashes: Vec<H256> = response
+            .pooled_transactions
+            .iter()
+            .map(P2PTransaction::compute_hash)
+            .collect();
+        assert_eq!(returned_hashes, real_hashes[..MAX_POOLED_TX_LOOKUPS]);
+
+        // Case 3: Cooperative cancellation aborts immediately without probing.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let cancelled = GetPooledTransactions::new(44, real_hashes)
+            .handle_cancellable(&blockchain, false, &cancel)
+            .expect("handle_cancellable");
+        assert!(cancelled.is_none());
     }
 }

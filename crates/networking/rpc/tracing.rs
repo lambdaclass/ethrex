@@ -44,8 +44,12 @@ use ethrex_storage::error::StoreError;
 
 /// Default max amount of blocks to re-excute if it is not given
 const DEFAULT_REEXEC: u32 = 128;
+/// Hard ceiling on caller-supplied `reexec` blocks.
+const MAX_TRACE_REEXEC: u64 = 1024;
 /// Default max amount of time to spend tracing a transaction (doesn't take into account state rebuild time)
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Hard server ceiling on caller-supplied tracing timeouts.
+const MAX_TRACE_TIMEOUT: Duration = Duration::from_secs(60);
 /// The error a trace that runs out of time answers with.
 const TRACING_TIMEOUT: &str = "Tracing Timeout";
 
@@ -106,7 +110,37 @@ struct TraceConfig {
     #[serde(default, with = "serde_utils::duration::opt")]
     timeout: Option<Duration>,
     #[serde(default)]
-    reexec: Option<u32>,
+    reexec: Option<u64>,
+}
+
+impl TraceConfig {
+    /// Rejects caller-supplied `reexec` values above [`MAX_TRACE_REEXEC`] and clamps
+    /// `timeout` to [`MAX_TRACE_TIMEOUT`].
+    fn validate_and_clamp(&mut self) -> Result<(), RpcErr> {
+        if let Some(reexec) = self.reexec
+            && reexec > MAX_TRACE_REEXEC
+        {
+            return Err(RpcErr::BadParams(format!(
+                "reexec exceeds maximum allowed value ({MAX_TRACE_REEXEC})"
+            )));
+        }
+        if let Some(timeout) = &mut self.timeout {
+            *timeout = (*timeout).min(MAX_TRACE_TIMEOUT);
+        }
+        Ok(())
+    }
+
+    fn effective_reexec(&self) -> u32 {
+        self.reexec
+            .map(|r| r.min(MAX_TRACE_REEXEC) as u32)
+            .unwrap_or(DEFAULT_REEXEC)
+    }
+
+    fn effective_timeout(&self) -> Duration {
+        self.timeout
+            .unwrap_or(DEFAULT_TIMEOUT)
+            .min(MAX_TRACE_TIMEOUT)
+    }
 }
 
 /// The tracer variant to use for a debug trace request.
@@ -185,11 +219,12 @@ impl RpcHandler for TraceTransactionRequest {
         if params.len() != 1 && params.len() != 2 {
             return Err(RpcErr::BadParams("Expected 1 or 2 params".to_owned()));
         };
-        let trace_config = if params.len() == 2 {
+        let mut trace_config: TraceConfig = if params.len() == 2 {
             serde_json::from_str(params[1].get())?
         } else {
             TraceConfig::default()
         };
+        trace_config.validate_and_clamp()?;
 
         Ok(TraceTransactionRequest {
             tx_hash: serde_json::from_str(params[0].get())?,
@@ -201,8 +236,8 @@ impl RpcHandler for TraceTransactionRequest {
         &self,
         context: crate::rpc::RpcApiContext,
     ) -> Result<serde_json::Value, crate::utils::RpcErr> {
-        let reexec = self.trace_config.reexec.unwrap_or(DEFAULT_REEXEC);
-        let timeout = self.trace_config.timeout.unwrap_or(DEFAULT_TIMEOUT);
+        let reexec = self.trace_config.effective_reexec();
+        let timeout = self.trace_config.effective_timeout();
         match self.trace_config.tracer {
             TracerType::CallTracer => {
                 // Parse tracer config now that we know the type
@@ -315,8 +350,8 @@ impl RawRpcHandler for TraceTransactionRequest {
         if let Some(trace) = cache.cached_transaction_trace(&key) {
             return Ok(RpcOutput::Raw(trace));
         }
-        let reexec = self.trace_config.reexec.unwrap_or(DEFAULT_REEXEC);
-        let timeout = self.trace_config.timeout.unwrap_or(DEFAULT_TIMEOUT);
+        let reexec = self.trace_config.effective_reexec();
+        let timeout = self.trace_config.effective_timeout();
         let deadline = deadline(started, timeout);
         // Box the inner trace future so `cache.transaction_trace` / `SingleFlight` does not
         // multiply this large debug state machine across its nested `async` frames.
@@ -439,11 +474,12 @@ impl RpcHandler for TraceBlockByNumberRequest {
         if params.len() != 1 && params.len() != 2 {
             return Err(RpcErr::BadParams("Expected 1 or 2 params".to_owned()));
         };
-        let trace_config = if params.len() == 2 {
+        let mut trace_config: TraceConfig = if params.len() == 2 {
             serde_json::from_str(params[1].get())?
         } else {
             TraceConfig::default()
         };
+        trace_config.validate_and_clamp()?;
 
         let block = BlockIdentifier::parse_param(&params[0], 0)?;
 
@@ -507,11 +543,12 @@ impl RpcHandler for TraceBlockByHashRequest {
         if params.len() != 1 && params.len() != 2 {
             return Err(RpcErr::BadParams("Expected 1 or 2 params".to_owned()));
         };
-        let trace_config = if params.len() == 2 {
+        let mut trace_config: TraceConfig = if params.len() == 2 {
             serde_json::from_str(params[1].get())?
         } else {
             TraceConfig::default()
         };
+        trace_config.validate_and_clamp()?;
 
         Ok(TraceBlockByHashRequest {
             block_hash: serde_json::from_str(params[0].get())?,
@@ -714,8 +751,8 @@ async fn trace_block_now(
     context: RpcApiContext,
 ) -> Result<BlockTraceOutput, RpcErr> {
     let started = Instant::now();
-    let reexec = trace_config.reexec.unwrap_or(DEFAULT_REEXEC);
-    let timeout = trace_config.timeout.unwrap_or(DEFAULT_TIMEOUT);
+    let reexec = trace_config.effective_reexec();
+    let timeout = trace_config.effective_timeout();
     let tracer = BlockTracer::from_config(trace_config)?;
     trace_block(
         block,
@@ -750,8 +787,8 @@ async fn cached_block_trace(
     if let Some(trace) = cache.cached_trace(&key) {
         return Ok(RpcOutput::Raw(trace));
     }
-    let reexec = trace_config.reexec.unwrap_or(DEFAULT_REEXEC);
-    let timeout = trace_config.timeout.unwrap_or(DEFAULT_TIMEOUT);
+    let reexec = trace_config.effective_reexec();
+    let timeout = trace_config.effective_timeout();
     let deadline = deadline(started, timeout);
     // Box the inner trace future so `cache.block_trace` / `SingleFlight` does not multiply
     // this large debug state machine across its nested `async` frames (avoiding 2 MiB debug
@@ -1069,8 +1106,8 @@ impl RawRpcHandler for TraceCallRequest {
             Some(block)
         };
         let tracer = BlockTracer::from_config(&self.trace_config.base)?;
-        let reexec = self.trace_config.base.reexec.unwrap_or(DEFAULT_REEXEC);
-        let timeout = self.trace_config.base.timeout.unwrap_or(DEFAULT_TIMEOUT);
+        let reexec = self.trace_config.base.effective_reexec();
+        let timeout = self.trace_config.base.effective_timeout();
         let deadline = deadline(started, timeout);
         let remaining = || deadline.saturating_duration_since(Instant::now());
         let class = if on_stored_state {
@@ -1223,6 +1260,7 @@ impl RpcHandler for TraceCallRequest {
             Some(value) if value.get() != "null" => serde_json::from_str(value.get())?,
             _ => TraceCallConfig::default(),
         };
+        trace_config.base.validate_and_clamp()?;
 
         // Positional params 4 and 5 are an ethrex extension kept for backwards
         // compatibility. The geth-shaped nested fields win when both are present.
@@ -1273,8 +1311,8 @@ impl RpcHandler for TraceCallRequest {
                 )));
             }
         }
-        let reexec = self.trace_config.base.reexec.unwrap_or(DEFAULT_REEXEC);
-        let timeout = self.trace_config.base.timeout.unwrap_or(DEFAULT_TIMEOUT);
+        let reexec = self.trace_config.base.effective_reexec();
+        let timeout = self.trace_config.base.effective_timeout();
 
         // geth's two override sets. Built once here and handed to whichever tracer runs;
         // `Default` (no overrides) keeps the common path free of the extra storage reads.
@@ -2353,5 +2391,83 @@ mod tests {
         let context = context_without_p2p(store);
         let req = request("debug_traceTransaction", json!([format!("{hash:#x}"), {}]));
         assert!(assert_matches_tree(&req, &context).await.is_some());
+    }
+
+    #[test]
+    fn trace_config_clamps_timeout_and_rejects_oversized_reexec() {
+        let tx_hash = format!("{:#x}", H256::from_low_u64_be(1));
+        let block_hash = format!("{:#x}", H256::from_low_u64_be(2));
+
+        // Oversized timeout ("8760h") must be clamped to <= MAX_TRACE_TIMEOUT across all
+        // debug_trace* request types.
+        let req = TraceTransactionRequest::parse(&crate::test_utils::raw_params(&Some(vec![
+            json!(tx_hash),
+            json!({"timeout": "8760h"}),
+        ])))
+        .expect("oversized timeout should clamp rather than error");
+        assert_eq!(req.trace_config.effective_timeout(), MAX_TRACE_TIMEOUT);
+        assert_eq!(req.trace_config.timeout, Some(MAX_TRACE_TIMEOUT));
+
+        let req = TraceBlockByNumberRequest::parse(&crate::test_utils::raw_params(&Some(vec![
+            json!("0x1"),
+            json!({"timeout": "8760h"}),
+        ])))
+        .expect("block by number timeout clamps");
+        assert_eq!(req.trace_config.effective_timeout(), MAX_TRACE_TIMEOUT);
+
+        let req = TraceBlockByHashRequest::parse(&crate::test_utils::raw_params(&Some(vec![
+            json!(block_hash),
+            json!({"timeout": "8760h"}),
+        ])))
+        .expect("block by hash timeout clamps");
+        assert_eq!(req.trace_config.effective_timeout(), MAX_TRACE_TIMEOUT);
+
+        let req = TraceCallRequest::parse(&crate::test_utils::raw_params(&Some(vec![
+            json!({}),
+            json!("latest"),
+            json!({"timeout": "8760h"}),
+        ])))
+        .expect("trace call timeout clamps");
+        assert_eq!(req.trace_config.base.effective_timeout(), MAX_TRACE_TIMEOUT);
+
+        // `reexec` at ceiling is accepted; `reexec` above ceiling (including u32::MAX) is rejected.
+        let ok = TraceTransactionRequest::parse(&crate::test_utils::raw_params(&Some(vec![
+            json!(tx_hash),
+            json!({"reexec": MAX_TRACE_REEXEC}),
+        ])))
+        .expect("reexec at ceiling should succeed");
+        assert_eq!(ok.trace_config.effective_reexec(), MAX_TRACE_REEXEC as u32);
+
+        for bad_reexec in [MAX_TRACE_REEXEC + 1, u64::from(u32::MAX)] {
+            assert!(matches!(
+                TraceTransactionRequest::parse(&crate::test_utils::raw_params(&Some(vec![
+                    json!(tx_hash),
+                    json!({"reexec": bad_reexec}),
+                ]))),
+                Err(RpcErr::BadParams(_))
+            ));
+            assert!(matches!(
+                TraceBlockByNumberRequest::parse(&crate::test_utils::raw_params(&Some(vec![
+                    json!("0x1"),
+                    json!({"reexec": bad_reexec}),
+                ]))),
+                Err(RpcErr::BadParams(_))
+            ));
+            assert!(matches!(
+                TraceBlockByHashRequest::parse(&crate::test_utils::raw_params(&Some(vec![
+                    json!(block_hash),
+                    json!({"reexec": bad_reexec}),
+                ]))),
+                Err(RpcErr::BadParams(_))
+            ));
+            assert!(matches!(
+                TraceCallRequest::parse(&crate::test_utils::raw_params(&Some(vec![
+                    json!({}),
+                    json!("latest"),
+                    json!({"reexec": bad_reexec}),
+                ]))),
+                Err(RpcErr::BadParams(_))
+            ));
+        }
     }
 }

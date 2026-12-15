@@ -2493,13 +2493,27 @@ async fn handle_incoming_message(
                 }
             }
         }
-        Message::GetPooledTransactions(msg) => {
+        Message::GetPooledTransactions(msg) if peer_supports_eth => {
             // eth/72: respond with PooledTransactions72 (elided blob payload).
             let is_eth72 = state
                 .negotiated_eth_capability
                 .as_ref()
                 .is_some_and(|cap| cap.version == 72);
-            let response = msg.handle(&state.blockchain, is_eth72)?;
+            let blockchain = state.blockchain.clone();
+            let response = state
+                .eth_serving_limiter
+                .run_blocking(&state.connection_closed, move |cancel| {
+                    match msg.handle_cancellable(&blockchain, is_eth72, cancel) {
+                        Ok(Some(response)) => Ok(response),
+                        Ok(None) => Err(BlockingRunError::Cancelled),
+                        Err(err) => Err(BlockingRunError::Work(err)),
+                    }
+                })
+                .await
+                .map_err(|e| map_eth_serving_err(e, &state.connection_closed))?;
+            if state.connection_closed.is_cancelled() {
+                return Err(PeerConnectionError::Disconnected);
+            }
             let batch_size = response.pooled_transactions.len() as u64;
             // Leech detection: disconnect peers that drain transactions but never contribute any.
             if state.txs_sent_to_peer + batch_size > LEECH_TX_SENT_THRESHOLD

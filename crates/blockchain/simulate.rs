@@ -179,7 +179,12 @@ fn sanitize_blocks(
     let mut prev_number = base.number;
     let mut prev_timestamp = base.timestamp;
     for spec in specs {
-        let number = spec.overrides.number.unwrap_or_else(|| prev_number + 1);
+        let number = match spec.overrides.number {
+            Some(number) => number,
+            None => prev_number.checked_add(1).ok_or_else(|| {
+                SimulationError::InvalidParams("block number overflow".to_string())
+            })?,
+        };
         if number <= prev_number {
             return Err(SimulationError::BlockNumberNotAscending {
                 given: number,
@@ -191,7 +196,11 @@ fn sanitize_blocks(
         }
         // Fill the gap with empty blocks.
         for gap_number in (prev_number + 1)..number {
-            let timestamp = prev_timestamp + SIMULATED_BLOCK_TIME;
+            let timestamp = prev_timestamp
+                .checked_add(SIMULATED_BLOCK_TIME)
+                .ok_or_else(|| {
+                    SimulationError::InvalidParams("block timestamp overflow".to_string())
+                })?;
             out.push(SanitizedBlock {
                 spec: SimulationBlockSpec::default(),
                 number: gap_number,
@@ -209,7 +218,11 @@ fn sanitize_blocks(
                 }
                 time
             }
-            None => prev_timestamp + SIMULATED_BLOCK_TIME,
+            None => prev_timestamp
+                .checked_add(SIMULATED_BLOCK_TIME)
+                .ok_or_else(|| {
+                    SimulationError::InvalidParams("block timestamp overflow".to_string())
+                })?,
         };
         prev_number = number;
         prev_timestamp = timestamp;
@@ -1428,6 +1441,62 @@ mod state_root_tests {
             SimulatedStateRoots::open(&store, H256::repeat_byte(0x42))
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn sanitize_blocks_rejects_timestamp_overflow_instead_of_panicking() {
+        let base = BlockHeader {
+            number: 1,
+            timestamp: 1_000,
+            ..Default::default()
+        };
+
+        // Direct step overflow: block 1 sets time near u64::MAX, block 2 omits time (+12).
+        let direct_err = sanitize_blocks(
+            &base,
+            vec![
+                SimulationBlockSpec {
+                    overrides: SimBlockOverrides {
+                        time: Some(u64::MAX - 5),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                SimulationBlockSpec::default(),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(direct_err, SimulationError::InvalidParams(_)),
+            "expected InvalidParams on direct timestamp overflow, got {direct_err:?}"
+        );
+
+        // Gap-block step overflow: block 1 sets time near u64::MAX, block 2 jumps number by 2.
+        let gap_err = sanitize_blocks(
+            &base,
+            vec![
+                SimulationBlockSpec {
+                    overrides: SimBlockOverrides {
+                        time: Some(u64::MAX - 5),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                SimulationBlockSpec {
+                    overrides: SimBlockOverrides {
+                        number: Some(4),
+                        time: Some(u64::MAX),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(gap_err, SimulationError::InvalidParams(_)),
+            "expected InvalidParams on gap timestamp overflow, got {gap_err:?}"
         );
     }
 }
