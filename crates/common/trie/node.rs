@@ -78,6 +78,7 @@ impl<T> OnceLock<T> {
     }
 
     #[inline]
+    #[allow(clippy::panic)]
     fn try_init<E>(&self, f: impl FnOnce() -> Result<T, E>) -> Result<&T, E> {
         let val = f()?;
         // `f` may have initialized this same cell (reentrant init) and handed out a
