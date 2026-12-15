@@ -390,9 +390,15 @@ impl RpcHarness {
             None => dummy_peer_handler(store.clone()).await,
         };
         let mut context = context_without_p2p(store).into_detached();
-        context.syncer = Some(Arc::new(
-            dummy_sync_manager_with(peer_handler.clone(), cancel).await,
-        ));
+        // A manager whose sync cycle is still running (an Engine request for an unknown
+        // head starts one, which with no peers ends only after its retries) is kept: a new
+        // one per reset would leave one such cycle, with its store, behind per input.
+        context.syncer = match previous.and_then(|previous| previous.syncer.clone()) {
+            Some(syncer) if syncer.is_syncing() => Some(syncer),
+            _ => Some(Arc::new(
+                dummy_sync_manager_with(peer_handler.clone(), cancel).await,
+            )),
+        };
         context.peer_handler = Some(peer_handler);
         context.rpc_gas_cap = FUZZ_RPC_GAS_CAP;
         context
@@ -427,9 +433,15 @@ impl RpcHarness {
                 Some(&previous),
                 cancel.clone(),
             ));
+            let kept_syncer = match (&previous.syncer, &fresh.syncer) {
+                (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+                _ => false,
+            };
             *self.lock() = fresh;
-            // The old sync manager's tasks.
-            std::mem::replace(&mut *self.lock_cancel(), cancel).cancel();
+            // The old sync manager's tasks, unless it was kept.
+            if !kept_syncer {
+                std::mem::replace(&mut *self.lock_cancel(), cancel).cancel();
+            }
         }
         with_fresh_caches(&self.lock())
     }

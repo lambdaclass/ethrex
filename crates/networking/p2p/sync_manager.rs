@@ -657,6 +657,13 @@ impl SyncManager {
         self.syncer.try_lock().is_err()
     }
 
+    /// Whether a sync cycle is running, for the fuzz harness, which reuses a manager
+    /// whose cycle has not ended instead of leaving the cycle behind.
+    #[cfg(feature = "fuzzing")]
+    pub fn is_syncing(&self) -> bool {
+        self.is_active()
+    }
+
     /// Attempts to sync to the last received fcu head
     /// Will do nothing if the syncer is already involved in a sync process
     /// If the sync process would require multiple sync cycles (such as snap sync), starts all required sync cycles until the sync is complete
