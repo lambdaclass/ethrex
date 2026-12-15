@@ -114,11 +114,7 @@ unsafe fn expand_bytes_to_nibbles_x86_64(bytes: &[u8], output: *mut u8) {
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-#[allow(
-    clippy::arithmetic_side_effects,
-    clippy::indexing_slicing,
-    clippy::as_conversions
-)]
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 #[target_feature(enable = "neon")]
 #[allow(unsafe_code)]
 #[inline]
@@ -258,11 +254,7 @@ unsafe fn pack_nibble_pairs_x86_64(nibbles: &[u8], output: *mut u8) {
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-#[allow(
-    clippy::arithmetic_side_effects,
-    clippy::indexing_slicing,
-    clippy::as_conversions
-)]
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 #[target_feature(enable = "neon")]
 #[allow(unsafe_code)]
 #[inline]
@@ -382,11 +374,7 @@ unsafe fn count_common_prefix_x86_64(a: &[u8], b: &[u8]) -> usize {
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-#[allow(
-    clippy::arithmetic_side_effects,
-    clippy::indexing_slicing,
-    clippy::as_conversions
-)]
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 #[target_feature(enable = "neon")]
 #[allow(unsafe_code)]
 #[inline]
