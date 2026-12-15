@@ -5636,10 +5636,12 @@ fn load_manifest(root: &Path) -> Result<ManifestLoadOutcome, SyncError> {
                 "truncated verified entry".into(),
             ));
         }
-        verified_storage_roots.insert(
-            H256::from_slice(&pair64[..32]),
-            H256::from_slice(&pair64[32..64]),
-        );
+        verified_storage_roots
+            .try_insert(
+                H256::from_slice(&pair64[..32]),
+                H256::from_slice(&pair64[32..64]),
+            )
+            .map_err(|e| io_err(format!("spill verified storage roots on resume: {e}")))?;
     }
 
     let mut end = [0u8; 8];

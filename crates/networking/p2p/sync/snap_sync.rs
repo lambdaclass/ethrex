@@ -2844,10 +2844,11 @@ async fn snap1_ethrexdb_direct_sync(
         }
         let _cancel_resume_guard = CancelResumeOnDrop(cancel_resume.clone());
         let cancel_resume_worker = cancel_resume.clone();
-        let scan_handle =
-            tokio::task::spawn_blocking(move || -> Result<ResumedLists, SyncError> {
+        let scan_handle = tokio::task::spawn_blocking(
+            move || -> Result<ResumedLists, SyncError> {
                 let _guard = resume_guard;
                 const RESUME_CODE_CHUNK: usize = 4_096;
+                const RESUME_VERIFY_BATCH: usize = 16_384;
                 type ShardScanOut = Result<(u64, u64), SyncError>;
                 let mut shard_results: Vec<ShardScanOut> = Vec::with_capacity(SHARD_COUNT);
                 for wave_start in (0..SHARD_COUNT).step_by(MAX_PARALLEL_ACCOUNT_SCAN_SHARDS) {
@@ -2861,6 +2862,34 @@ async fn snap1_ethrexdb_direct_sync(
                             let mut shard_reused = 0u64;
                             let mut code_chunk = Vec::with_capacity(RESUME_CODE_CHUNK);
                             let mut recent_codes = HashSet::with_capacity(RESUME_CODE_CHUNK * 2);
+                            let mut verify_chunk: Vec<(H256, H256)> =
+                                Vec::with_capacity(RESUME_VERIFY_BATCH);
+                            let flush_verify_chunk =
+                                |chunk: &mut Vec<(H256, H256)>,
+                                 pending: &mut u64,
+                                 reused: &mut u64|
+                                 -> Result<(), SyncError> {
+                                    if chunk.is_empty() {
+                                        return Ok(());
+                                    }
+                                    let matches = verified_roots_map
+                                        .try_lookup_sorted_shard_batch(shard, chunk)
+                                        .map_err(|e| {
+                                            SyncError::FileSystem(format!(
+                                                "resumed verified roots batch read shard {shard}: {e}"
+                                            ))
+                                        })?;
+                                    for ((_, storage_root), matched) in
+                                        chunk.drain(..).zip(matches)
+                                    {
+                                        if matched == Some(storage_root) {
+                                            *reused = reused.saturating_add(1);
+                                        } else {
+                                            *pending = pending.saturating_add(1);
+                                        }
+                                    }
+                                    Ok(())
+                                };
                             for (scanned, entry) in
                                 staging_scan.iter_account_shard_all(shard)?.enumerate()
                             {
@@ -2871,11 +2900,13 @@ async fn snap1_ethrexdb_direct_sync(
                                 }
                                 let (acct_hash, acct) = entry?;
                                 if acct.storage_root != *EMPTY_TRIE_HASH {
-                                    if verified_roots_map.get(&acct_hash) == Some(acct.storage_root)
-                                    {
-                                        shard_reused = shard_reused.saturating_add(1);
-                                    } else {
-                                        shard_pending = shard_pending.saturating_add(1);
+                                    verify_chunk.push((acct_hash, acct.storage_root));
+                                    if verify_chunk.len() >= RESUME_VERIFY_BATCH {
+                                        flush_verify_chunk(
+                                            &mut verify_chunk,
+                                            &mut shard_pending,
+                                            &mut shard_reused,
+                                        )?;
                                     }
                                 }
                                 if acct.code_hash != *EMPTY_KECCAK_HASH {
@@ -2898,6 +2929,11 @@ async fn snap1_ethrexdb_direct_sync(
                                     }
                                 }
                             }
+                            flush_verify_chunk(
+                                &mut verify_chunk,
+                                &mut shard_pending,
+                                &mut shard_reused,
+                            )?;
                             if !code_chunk.is_empty()
                                 && !cancel_resume_worker.load(Ordering::Acquire)
                             {
@@ -2920,7 +2956,8 @@ async fn snap1_ethrexdb_direct_sync(
                     reused = reused.saturating_add(shard_reused);
                 }
                 Ok((verified_roots_map, pending, reused))
-            });
+            },
+        );
 
         while let Some(chunk) = code_rx.recv().await {
             for code_hash in chunk {
@@ -3223,28 +3260,35 @@ async fn snap1_ethrexdb_direct_sync(
             let mutated_previously_verified =
                 std::mem::take(&mut storage_accounts.invalidated_verified_accounts);
             bg_codes.try_push(code_hash_collector.drain_buffer_hints());
+            if let Err(err) = storage_accounts.verified_storage_roots.check_healthy() {
+                let _ = bg_codes.cancel_and_drain().await;
+                return Err(SyncError::FileSystem(format!(
+                    "verified storage roots I/O error during state heal: {err}"
+                )));
+            }
 
             if state_done {
                 const MAX_RECONCILE_CHUNK: usize = 65_536;
-                let mut pending_healed = std::mem::take(&mut storage_accounts.healed_accounts);
-                let mut keep_healed: HashSet<H256> = HashSet::new();
+                // Linear O(N) chunked drain (eliminates O(N^2) `retain()` scans and checks pivot
+                // staleness between chunks — P2-3).
+                let mut pending_iter =
+                    std::mem::take(&mut storage_accounts.healed_accounts).into_iter();
+                let mut reconcile_complete = true;
                 let mut refreshed_roots = 0usize;
                 let mut reused_early = 0usize;
                 let mut deferred_delta_heal = 0usize;
                 let mut pruned_empty = 0usize;
-                while !pending_healed.is_empty() {
-                    let mut chunk: Vec<H256> =
-                        Vec::with_capacity(pending_healed.len().min(MAX_RECONCILE_CHUNK));
-                    let mut drained = 0usize;
-                    pending_healed.retain(|&acct| {
-                        if drained < MAX_RECONCILE_CHUNK {
-                            chunk.push(acct);
-                            drained = drained.saturating_add(1);
-                            false
-                        } else {
-                            true
-                        }
-                    });
+                loop {
+                    if block_is_stale(pivot_header) {
+                        storage_accounts.healed_accounts.extend(pending_iter);
+                        reconcile_complete = false;
+                        break;
+                    }
+                    let chunk: Vec<H256> =
+                        pending_iter.by_ref().take(MAX_RECONCILE_CHUNK).collect();
+                    if chunk.is_empty() {
+                        break;
+                    }
                     let staging_lookup = staging.clone();
                     let lookup_guard = snap_cycle_barrier(datadir).read_owned().await;
                     let resolved_res = tokio::task::spawn_blocking(move || {
@@ -3281,14 +3325,12 @@ async fn snap1_ethrexdb_direct_sync(
                     let resolved = match resolved_res {
                         Ok(Ok(v)) => v,
                         Ok(Err(err)) => {
-                            storage_accounts.healed_accounts.extend(keep_healed);
-                            storage_accounts.healed_accounts.extend(pending_healed);
+                            storage_accounts.healed_accounts.extend(pending_iter);
                             let _ = bg_codes.cancel_and_drain().await;
                             return Err(err);
                         }
                         Err(join_err) => {
-                            storage_accounts.healed_accounts.extend(keep_healed);
-                            storage_accounts.healed_accounts.extend(pending_healed);
+                            storage_accounts.healed_accounts.extend(pending_iter);
                             let _ = bg_codes.cancel_and_drain().await;
                             return Err(SyncError::from(join_err));
                         }
@@ -3297,58 +3339,71 @@ async fn snap1_ethrexdb_direct_sync(
                         match new_root_opt {
                             None => {
                                 storage_accounts.accounts_with_storage_root.remove(&acct);
-                                if storage_accounts
-                                    .verified_storage_roots
-                                    .remove(&acct)
-                                    .is_some()
-                                {
-                                    storage_accounts.persisted_storage_accounts.insert(acct);
+                                match storage_accounts.verified_storage_roots.try_remove(&acct) {
+                                    Ok(Some(_)) => {
+                                        storage_accounts.mark_persisted_storage(acct);
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        storage_accounts.healed_accounts.extend(pending_iter);
+                                        let _ = bg_codes.cancel_and_drain().await;
+                                        return Err(SyncError::FileSystem(format!(
+                                            "verified storage roots remove during reconcile: {err}"
+                                        )));
+                                    }
                                 }
-                                storage_accounts.delta_heal_eligible_accounts.remove(&acct);
-                                storage_accounts.post_heal_deferred_accounts.remove(&acct);
+                                storage_accounts.clear_delta_heal_eligible(&acct);
+                                storage_accounts.clear_post_heal_deferred(&acct);
+                                storage_accounts.clear_cross_pivot_retry(&acct);
                                 if !has_resumed_manifest
                                     && !storage_touched_accounts.contains(&acct)
-                                    && !storage_accounts.persisted_storage_accounts.contains(&acct)
+                                    && !storage_accounts.is_persisted_storage(&acct)
                                     && !disk_cursor.has_passed(acct)
                                 {
                                     pruned_empty = pruned_empty.saturating_add(1);
                                 } else {
-                                    keep_healed.insert(acct);
+                                    storage_accounts.healed_accounts.insert(acct);
                                 }
                             }
                             Some(new_root) => {
-                                if storage_accounts.verified_storage_roots.get(&acct)
-                                    == Some(new_root)
+                                let verified_match = match storage_accounts
+                                    .verified_storage_roots
+                                    .try_get(&acct)
                                 {
+                                    Ok(v) => v == Some(new_root),
+                                    Err(err) => {
+                                        storage_accounts.healed_accounts.extend(pending_iter);
+                                        let _ = bg_codes.cancel_and_drain().await;
+                                        return Err(SyncError::FileSystem(format!(
+                                            "verified storage roots read during reconcile: {err}"
+                                        )));
+                                    }
+                                };
+                                if verified_match {
                                     storage_accounts.accounts_with_storage_root.remove(&acct);
-                                    storage_accounts.delta_heal_eligible_accounts.remove(&acct);
-                                    storage_accounts.post_heal_deferred_accounts.remove(&acct);
+                                    storage_accounts.clear_delta_heal_eligible(&acct);
+                                    storage_accounts.clear_post_heal_deferred(&acct);
+                                    storage_accounts.clear_cross_pivot_retry(&acct);
                                     reused_early = reused_early.saturating_add(1);
-                                } else if storage_accounts
-                                    .post_heal_deferred_accounts
-                                    .contains(&acct)
-                                {
+                                } else if storage_accounts.is_post_heal_deferred(&acct) {
                                     // P1-2: Explicitly transferred to post-heal recovery (e.g.
                                     // no-progress fallback or repeated fresh-pivot stale deferral);
                                     // never re-admit into initial bulk so `disk_cursor` advances.
                                     storage_accounts.accounts_with_storage_root.remove(&acct);
-                                    keep_healed.insert(acct);
+                                    storage_accounts.healed_accounts.insert(acct);
                                 } else if !storage_accounts.incomplete_bulk_accounts.contains(&acct)
                                     && (mutated_previously_verified.contains(&acct)
-                                        || storage_accounts
-                                            .delta_heal_eligible_accounts
-                                            .contains(&acct))
+                                        || storage_accounts.is_delta_heal_eligible(&acct))
                                 {
-                                    // P1-1: Contract already has a complete verified storage
-                                    // download on disk from an earlier pivot (P0 -> P1 -> P2 -> ...)
-                                    // and mutated across pivots: keep it in `healed_accounts` and
-                                    // `delta_heal_eligible_accounts` + `persisted_storage_accounts`
-                                    // so it routes to delta-healing and NEVER qualifies as
-                                    // clean-empty across subsequent pivot rotations!
+                                    // P1-1 + P1-5: Contract already has a complete storage base on
+                                    // disk (previously verified at P0 -> P1 -> P2 or completed
+                                    // dirty multi-interval): keep it in `healed_accounts` with
+                                    // `delta_heal_eligible` + `persisted_storage` flags so it
+                                    // routes to delta healing and NEVER qualifies as clean-empty!
                                     storage_accounts.accounts_with_storage_root.remove(&acct);
-                                    storage_accounts.persisted_storage_accounts.insert(acct);
-                                    storage_accounts.delta_heal_eligible_accounts.insert(acct);
-                                    keep_healed.insert(acct);
+                                    storage_accounts.mark_persisted_storage(acct);
+                                    storage_accounts.mark_delta_heal_eligible(acct);
+                                    storage_accounts.healed_accounts.insert(acct);
                                     deferred_delta_heal = deferred_delta_heal.saturating_add(1);
                                 } else if !disk_cursor.has_passed(acct)
                                     && !storage_accounts
@@ -3379,8 +3434,9 @@ async fn snap1_ethrexdb_direct_sync(
                         }
                     }
                 }
-                storage_accounts.healed_accounts.extend(keep_healed);
-                roots_fresh_for_current_pivot = true;
+                if reconcile_complete {
+                    roots_fresh_for_current_pivot = true;
+                }
                 info!(
                     pivot = pivot_header.number,
                     elapsed_ms =
@@ -3426,7 +3482,7 @@ async fn snap1_ethrexdb_direct_sync(
         let replace_existing = has_resumed_manifest
             || pivot_refreshed
             || !storage_touched_accounts.is_empty()
-            || !storage_accounts.persisted_storage_accounts.is_empty()
+            || storage_accounts.has_any_persisted_storage()
             || !storage_accounts.verified_storage_roots.is_empty();
         let deferral_mode = if roots_fresh_for_current_pivot {
             if pivot_refreshed {
@@ -3496,21 +3552,50 @@ async fn snap1_ethrexdb_direct_sync(
                         consecutive_no_progress_rounds.saturating_add(1);
                     if consecutive_no_progress_rounds >= 2 {
                         if !storage_accounts.accounts_with_storage_root.is_empty() {
-                            warn!(
-                                pending_accounts =
-                                    storage_accounts.accounts_with_storage_root.len(),
-                                disk_cursor_exhausted = disk_cursor.is_exhausted(),
-                                consecutive_no_progress_rounds,
-                                "Flat storage download made zero progress across consecutive rounds; transferring active pending accounts permanently to post-heal recovery"
-                            );
-                            let drained =
-                                std::mem::take(&mut storage_accounts.accounts_with_storage_root);
-                            for (acc_hash, _) in drained {
-                                storage_accounts.healed_accounts.insert(acc_hash);
-                                storage_accounts.incomplete_bulk_accounts.insert(acc_hash);
-                                storage_accounts
-                                    .post_heal_deferred_accounts
-                                    .insert(acc_hash);
+                            let defer_budget =
+                                crate::sync::storage_ingest::MAX_POST_HEAL_DEFERRED_ACCOUNTS
+                                    .saturating_sub(storage_accounts.post_heal_deferred_count);
+                            if defer_budget > 0 || disk_cursor.is_exhausted() {
+                                warn!(
+                                    pending_accounts =
+                                        storage_accounts.accounts_with_storage_root.len(),
+                                    defer_budget,
+                                    disk_cursor_exhausted = disk_cursor.is_exhausted(),
+                                    consecutive_no_progress_rounds,
+                                    "Flat storage download made zero progress across consecutive rounds; transferring active pending accounts permanently to post-heal recovery"
+                                );
+                                let to_drain: Vec<H256> = if disk_cursor.is_exhausted() {
+                                    storage_accounts
+                                        .accounts_with_storage_root
+                                        .keys()
+                                        .copied()
+                                        .collect()
+                                } else {
+                                    storage_accounts
+                                        .accounts_with_storage_root
+                                        .keys()
+                                        .take(defer_budget)
+                                        .copied()
+                                        .collect()
+                                };
+                                for acc_hash in to_drain {
+                                    storage_accounts
+                                        .accounts_with_storage_root
+                                        .remove(&acc_hash);
+                                    storage_accounts.healed_accounts.insert(acc_hash);
+                                    storage_accounts.incomplete_bulk_accounts.insert(acc_hash);
+                                    storage_accounts.mark_post_heal_deferred(acc_hash);
+                                }
+                            } else {
+                                // P1-4: Post-heal deferral cap reached under sustained global peer
+                                // outage; hold active pending accounts bounded in memory while
+                                // refreshing pivot instead of draining millions from `disk_cursor`.
+                                warn!(
+                                    pending_accounts =
+                                        storage_accounts.accounts_with_storage_root.len(),
+                                    post_heal_deferred = storage_accounts.post_heal_deferred_count,
+                                    "Sustained zero-progress rounds hit post-heal deferral cap; waiting for healthy peers before advancing disk cursor"
+                                );
                             }
                         }
                         if disk_cursor.is_exhausted() {
@@ -4003,9 +4088,7 @@ async fn snap1_ethrexdb_direct_sync(
     // + 256-bucket EthrexDB v6 bulk build begin.
     storage_accounts.verified_storage_roots =
         crate::sync::verified_roots::VerifiedStorageRoots::new();
-    storage_accounts.delta_heal_eligible_accounts = HashSet::new();
-    storage_accounts.persisted_storage_accounts = HashSet::new();
-    storage_accounts.post_heal_deferred_accounts = HashSet::new();
+    storage_accounts.clear_auxiliary_flags();
 
     // Crash-atomic pivot installation ordering (identical guarantees to `b22e5bfc`):
     // 1. P0-3 + P1-7: Cancel any in-flight speculative bytecode fetches, discard speculative spill

@@ -1207,7 +1207,10 @@ pub async fn partition_healed_storage_for_bulk_redownload(
             if idx > 0 && idx.is_multiple_of(ASYNC_YIELD_CADENCE) {
                 tokio::task::yield_now().await;
             }
-            let verified_root = storage_accounts.verified_storage_roots.get(&acct);
+            let verified_root = storage_accounts
+                .verified_storage_roots
+                .try_get(&acct)
+                .map_err(|e| SyncError::FileSystem(format!("verified roots lookup: {e}")))?;
             let is_incomplete_bulk = storage_accounts.incomplete_bulk_accounts.contains(&acct);
             let is_exhausted = bulk_exhausted.contains(&acct);
             if let Some(bucket) = per_shard.get_mut(shard_for_account(acct)) {
@@ -1284,13 +1287,14 @@ pub async fn partition_healed_storage_for_bulk_redownload(
                 storage_accounts.incomplete_bulk_accounts.remove(&acct);
                 if storage_accounts
                     .verified_storage_roots
-                    .remove(&acct)
+                    .try_remove(&acct)
+                    .map_err(|e| SyncError::FileSystem(format!("verified roots remove: {e}")))?
                     .is_some()
                 {
-                    storage_accounts.persisted_storage_accounts.insert(acct);
+                    storage_accounts.mark_persisted_storage(acct);
                 }
-                storage_accounts.delta_heal_eligible_accounts.remove(&acct);
-                storage_accounts.post_heal_deferred_accounts.remove(&acct);
+                storage_accounts.clear_delta_heal_eligible(&acct);
+                storage_accounts.clear_post_heal_deferred(&acct);
                 pruned_empty_or_missing = pruned_empty_or_missing.saturating_add(1);
                 processed = processed.saturating_add(1);
                 if processed.is_multiple_of(ASYNC_YIELD_CADENCE) {
@@ -1344,7 +1348,10 @@ pub async fn partition_healed_storage_for_bulk_redownload(
                     sub_truncated = true;
                     break;
                 }
-                let verified_root = storage_accounts.verified_storage_roots.get(&acct);
+                let verified_root = storage_accounts
+                    .verified_storage_roots
+                    .try_get(&acct)
+                    .map_err(|e| SyncError::FileSystem(format!("verified roots lookup: {e}")))?;
                 let is_incomplete_bulk = storage_accounts.incomplete_bulk_accounts.contains(&acct);
                 let is_exhausted = bulk_exhausted.contains(&acct);
                 sub_candidates.push((acct, verified_root, is_incomplete_bulk, is_exhausted));
@@ -1359,13 +1366,14 @@ pub async fn partition_healed_storage_for_bulk_redownload(
                 storage_accounts.incomplete_bulk_accounts.remove(&acct);
                 if storage_accounts
                     .verified_storage_roots
-                    .remove(&acct)
+                    .try_remove(&acct)
+                    .map_err(|e| SyncError::FileSystem(format!("verified roots remove: {e}")))?
                     .is_some()
                 {
-                    storage_accounts.persisted_storage_accounts.insert(acct);
+                    storage_accounts.mark_persisted_storage(acct);
                 }
-                storage_accounts.delta_heal_eligible_accounts.remove(&acct);
-                storage_accounts.post_heal_deferred_accounts.remove(&acct);
+                storage_accounts.clear_delta_heal_eligible(&acct);
+                storage_accounts.clear_post_heal_deferred(&acct);
                 pruned_empty_or_missing = pruned_empty_or_missing.saturating_add(1);
                 processed = processed.saturating_add(1);
                 if processed.is_multiple_of(ASYNC_YIELD_CADENCE) {
@@ -1969,8 +1977,12 @@ pub async fn heal_flat_storage(
                             {
                                 continue;
                             }
-                            let verified_root =
-                                storage_accounts.verified_storage_roots.get(&account_hash);
+                            let verified_root = storage_accounts
+                                .verified_storage_roots
+                                .try_get(&account_hash)
+                                .map_err(|e| {
+                                    SyncError::FileSystem(format!("verified roots lookup: {e}"))
+                                })?;
                             cands.push((account_hash, verified_root));
                         }
                         raw_group.push(cands);
@@ -2837,12 +2849,15 @@ async fn heal_flat_storage_wave(
                         storage_accounts.incomplete_bulk_accounts.insert(acct);
                         if storage_accounts
                             .verified_storage_roots
-                            .remove(&acct)
+                            .try_remove(&acct)
+                            .map_err(|e| {
+                                SyncError::FileSystem(format!("verified roots remove: {e}"))
+                            })?
                             .is_some()
                         {
-                            storage_accounts.persisted_storage_accounts.insert(acct);
+                            storage_accounts.mark_persisted_storage(acct);
                         }
-                        storage_accounts.delta_heal_eligible_accounts.remove(&acct);
+                        storage_accounts.clear_delta_heal_eligible(&acct);
                         newly_evicted = true;
                         info!(
                             account = %acct,

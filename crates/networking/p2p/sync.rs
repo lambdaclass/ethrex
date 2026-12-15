@@ -826,23 +826,128 @@ pub struct AccountStorageRoots {
     /// instead of re-downloading all their slots via bulk `GetStorageRanges`, while keeping
     /// `verified_storage_roots` live for `remove_deleted_account` and `is_verified_for_root`.
     pub invalidated_verified_accounts: HashSet<H256>,
-    /// Accounts that previously completed full storage verification on disk and were later
-    /// invalidated across a pivot rotation before delta healing finished. Persists across
-    /// arbitrary subsequent pivot rotations (P0 -> P1 -> P2 -> ...) until storage reconciliation
-    /// completes so mutated contracts stay routed to delta healing instead of re-entering bulk.
-    pub delta_heal_eligible_accounts: HashSet<H256>,
-    /// Accounts known to have had verified storage persisted on disk before being invalidated or
-    /// mismatched across a pivot rotation. Permanently disqualifies these accounts from
-    /// clean-empty multi-interval promotion so stale slots from earlier pivots can never survive.
-    pub persisted_storage_accounts: HashSet<H256>,
-    /// Accounts explicitly transferred out of the initial bulk storage loop to post-heal recovery
-    /// (e.g., via no-progress fallback or repeated fresh-pivot stale-root deferral). Excluded from
-    /// mid-storage re-admission into `accounts_with_storage_root` so a stalled cohort can never
-    /// starve the disk-backed sliding-window cursor.
-    pub post_heal_deferred_accounts: HashSet<H256>,
+    /// Compact per-account bitflags packing:
+    /// - bit 0 (`0x01`): `delta_heal_eligible` (complete storage base on disk; route to delta heal
+    ///   across arbitrary P0 -> P1 -> P2 rotations instead of bulk re-download),
+    /// - bit 1 (`0x02`): `persisted_storage` (previously verified on disk; permanently disqualifies
+    ///   from clean-empty multi-interval promotion),
+    /// - bit 2 (`0x04`): `post_heal_deferred` (explicitly transferred out of initial bulk to
+    ///   post-heal recovery; bounded to `<= 250_000` accounts),
+    /// - bits 3..=4 (`0x18`): bounded cross-pivot retry counter (`0..=3`) for interrupted memory
+    ///   downloads so perpetually mutating mega-contracts cannot starve `disk_cursor`.
+    pub account_flags: rustc_hash::FxHashMap<H256, u8>,
+    /// Exact count of entries with `FLAG_POST_HEAL_DEFERRED` set.
+    pub post_heal_deferred_count: usize,
+    /// Exact count of entries with `FLAG_PERSISTED_STORAGE` set.
+    pub persisted_storage_count: usize,
 }
 
+const FLAG_DELTA_HEAL_ELIGIBLE: u8 = 0x01;
+const FLAG_PERSISTED_STORAGE: u8 = 0x02;
+const FLAG_POST_HEAL_DEFERRED: u8 = 0x04;
+const FLAG_RETRY_SHIFT: u8 = 3;
+const FLAG_RETRY_MASK: u8 = 0x18;
+
 impl AccountStorageRoots {
+    #[inline]
+    pub fn is_delta_heal_eligible(&self, account_hash: &H256) -> bool {
+        self.account_flags
+            .get(account_hash)
+            .is_some_and(|&f| (f & FLAG_DELTA_HEAL_ELIGIBLE) != 0)
+    }
+
+    #[inline]
+    pub fn mark_delta_heal_eligible(&mut self, account_hash: H256) {
+        let entry = self.account_flags.entry(account_hash).or_insert(0);
+        *entry |= FLAG_DELTA_HEAL_ELIGIBLE;
+    }
+
+    #[inline]
+    pub fn clear_delta_heal_eligible(&mut self, account_hash: &H256) {
+        if let Some(flags) = self.account_flags.get_mut(account_hash) {
+            *flags &= !FLAG_DELTA_HEAL_ELIGIBLE;
+            if *flags == 0 {
+                self.account_flags.remove(account_hash);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_persisted_storage(&self, account_hash: &H256) -> bool {
+        self.account_flags
+            .get(account_hash)
+            .is_some_and(|&f| (f & FLAG_PERSISTED_STORAGE) != 0)
+    }
+
+    #[inline]
+    pub fn has_any_persisted_storage(&self) -> bool {
+        self.persisted_storage_count > 0
+    }
+
+    #[inline]
+    pub fn mark_persisted_storage(&mut self, account_hash: H256) {
+        let entry = self.account_flags.entry(account_hash).or_insert(0);
+        if (*entry & FLAG_PERSISTED_STORAGE) == 0 {
+            *entry |= FLAG_PERSISTED_STORAGE;
+            self.persisted_storage_count = self.persisted_storage_count.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    pub fn is_post_heal_deferred(&self, account_hash: &H256) -> bool {
+        self.account_flags
+            .get(account_hash)
+            .is_some_and(|&f| (f & FLAG_POST_HEAL_DEFERRED) != 0)
+    }
+
+    #[inline]
+    pub fn mark_post_heal_deferred(&mut self, account_hash: H256) {
+        let entry = self.account_flags.entry(account_hash).or_insert(0);
+        if (*entry & FLAG_POST_HEAL_DEFERRED) == 0 {
+            *entry |= FLAG_POST_HEAL_DEFERRED;
+            self.post_heal_deferred_count = self.post_heal_deferred_count.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    pub fn clear_post_heal_deferred(&mut self, account_hash: &H256) {
+        if let Some(flags) = self.account_flags.get_mut(account_hash) {
+            if (*flags & FLAG_POST_HEAL_DEFERRED) != 0 {
+                *flags &= !FLAG_POST_HEAL_DEFERRED;
+                self.post_heal_deferred_count = self.post_heal_deferred_count.saturating_sub(1);
+            }
+            if *flags == 0 {
+                self.account_flags.remove(account_hash);
+            }
+        }
+    }
+
+    /// Increment the bounded cross-pivot retry counter (`0..=3`) and return the updated value.
+    #[inline]
+    pub fn increment_cross_pivot_retry(&mut self, account_hash: H256) -> u8 {
+        let entry = self.account_flags.entry(account_hash).or_insert(0);
+        let cur = (*entry & FLAG_RETRY_MASK) >> FLAG_RETRY_SHIFT;
+        let next = cur.saturating_add(1).min(3);
+        *entry = (*entry & !FLAG_RETRY_MASK) | (next << FLAG_RETRY_SHIFT);
+        next
+    }
+
+    #[inline]
+    pub fn clear_cross_pivot_retry(&mut self, account_hash: &H256) {
+        if let Some(flags) = self.account_flags.get_mut(account_hash) {
+            *flags &= !FLAG_RETRY_MASK;
+            if *flags == 0 {
+                self.account_flags.remove(account_hash);
+            }
+        }
+    }
+
+    pub fn clear_auxiliary_flags(&mut self) {
+        self.account_flags = rustc_hash::FxHashMap::default();
+        self.post_heal_deferred_count = 0;
+        self.persisted_storage_count = 0;
+    }
+
     /// Returns `true` if `account_hash` already has verified storage matching `storage_root`.
     #[inline]
     pub fn is_verified_for_root(&self, account_hash: H256, storage_root: H256) -> bool {
@@ -854,8 +959,9 @@ impl AccountStorageRoots {
     pub fn record_verified_storage_root(&mut self, account_hash: H256, storage_root: H256) {
         self.incomplete_bulk_accounts.remove(&account_hash);
         self.invalidated_verified_accounts.remove(&account_hash);
-        self.delta_heal_eligible_accounts.remove(&account_hash);
-        self.post_heal_deferred_accounts.remove(&account_hash);
+        self.clear_delta_heal_eligible(&account_hash);
+        self.clear_post_heal_deferred(&account_hash);
+        self.clear_cross_pivot_retry(&account_hash);
         self.verified_storage_roots
             .insert(account_hash, storage_root);
     }
@@ -872,11 +978,12 @@ impl AccountStorageRoots {
         self.healed_accounts.remove(&account_hash);
         self.incomplete_bulk_accounts.remove(&account_hash);
         if self.verified_storage_roots.remove(&account_hash).is_some() {
-            self.persisted_storage_accounts.insert(account_hash);
+            self.mark_persisted_storage(account_hash);
         }
         self.invalidated_verified_accounts.remove(&account_hash);
-        self.delta_heal_eligible_accounts.remove(&account_hash);
-        self.post_heal_deferred_accounts.remove(&account_hash);
+        self.clear_delta_heal_eligible(&account_hash);
+        self.clear_post_heal_deferred(&account_hash);
+        self.clear_cross_pivot_retry(&account_hash);
     }
 
     /// Mark an account whose healed `storage_root` is now empty.
@@ -884,11 +991,12 @@ impl AccountStorageRoots {
         self.accounts_with_storage_root.remove(&account_hash);
         self.incomplete_bulk_accounts.remove(&account_hash);
         if self.verified_storage_roots.remove(&account_hash).is_some() {
-            self.persisted_storage_accounts.insert(account_hash);
+            self.mark_persisted_storage(account_hash);
         }
         self.invalidated_verified_accounts.remove(&account_hash);
-        self.delta_heal_eligible_accounts.remove(&account_hash);
-        self.post_heal_deferred_accounts.remove(&account_hash);
+        self.clear_delta_heal_eligible(&account_hash);
+        self.clear_post_heal_deferred(&account_hash);
+        self.clear_cross_pivot_retry(&account_hash);
         // P0-1: Keep `account_hash` tracked in `healed_accounts` instead of dropping it: if a
         // later pivot restores an identical prior leaf on disk (which trie state healing skips
         // re-visiting), storage healing still verifies it; while still empty/absent, storage
@@ -900,16 +1008,18 @@ impl AccountStorageRoots {
     pub fn mark_account_storage_changed(&mut self, account_hash: H256, new_root: H256) {
         let had_verified_storage = self.verified_storage_roots.remove(&account_hash).is_some();
         if had_verified_storage {
-            self.persisted_storage_accounts.insert(account_hash);
+            self.mark_persisted_storage(account_hash);
             if !self.incomplete_bulk_accounts.contains(&account_hash) {
                 self.invalidated_verified_accounts.insert(account_hash);
-                self.delta_heal_eligible_accounts.insert(account_hash);
+                self.mark_delta_heal_eligible(account_hash);
             }
         }
         if let Some((known_root, intervals)) =
             self.accounts_with_storage_root.get_mut(&account_hash)
         {
-            if *known_root == Some(new_root) && intervals.is_empty() {
+            // P1-6: Preserve valid partial storage intervals whenever `storage_root` is unchanged
+            // (e.g., an account's balance or nonce changed without touching storage).
+            if *known_root == Some(new_root) {
                 return;
             }
             // Refresh the pending bulk target root; if partial intervals were already

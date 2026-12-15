@@ -6778,21 +6778,50 @@ async fn three_pivot_p0_single_p1_delete_p2_multi_interval_blocks_clean_empty_an
     let p1_root = keccak(b"pivot-p1-root");
     roots.mark_account_storage_changed(contract_hash, p1_root);
     assert!(roots.invalidated_verified_accounts.contains(&contract_hash));
-    assert!(roots.delta_heal_eligible_accounts.contains(&contract_hash));
-    assert!(roots.persisted_storage_accounts.contains(&contract_hash));
+    assert!(roots.is_delta_heal_eligible(&contract_hash));
+    assert!(roots.is_persisted_storage(&contract_hash));
     assert!(!roots.verified_storage_roots.contains_key(&contract_hash));
-    // P1 reconciliation drains `invalidated_verified_accounts`, leaving `delta_heal_eligible_accounts`
-    // and `persisted_storage_accounts` intact across P1 -> P2!
+    // P1 reconciliation drains `invalidated_verified_accounts`, leaving `delta_heal_eligible`
+    // and `persisted_storage` flags intact across P1 -> P2!
     let _ = std::mem::take(&mut roots.invalidated_verified_accounts);
-    assert!(roots.delta_heal_eligible_accounts.contains(&contract_hash));
-    assert!(roots.persisted_storage_accounts.contains(&contract_hash));
+    assert!(roots.is_delta_heal_eligible(&contract_hash));
+    assert!(roots.is_persisted_storage(&contract_hash));
 
-    // 3. Pivot P2: `deleted_slot_key` stays deleted, plus slot 3 is added (multi-interval bulk!).
+    // P1-6 check: unchanged `storage_root` (e.g. balance/nonce change) preserves partial intervals.
+    let probe_acct = keccak(b"probe-unchanged-root");
+    let probe_root = keccak(b"probe-root");
+    roots.accounts_with_storage_root.insert(
+        probe_acct,
+        (
+            Some(probe_root),
+            vec![(H256::zero(), H256::repeat_byte(0x7f))],
+        ),
+    );
+    roots.mark_account_storage_changed(probe_acct, probe_root);
+    assert_eq!(
+        roots
+            .accounts_with_storage_root
+            .get(&probe_acct)
+            .map(|(_, ivs)| ivs.len()),
+        Some(1),
+        "unchanged storage_root MUST preserve valid partial intervals"
+    );
+    roots.accounts_with_storage_root.remove(&probe_acct);
+
+    // 3. Pivot P2: `deleted_slot_key` stays deleted, and contract grows to 9,500 full-32B slots
+    //    (~646 KiB RLP > 512 KiB `DEFAULT_ADAPTIVE_RESPONSE_BYTES`) so a genuine ZERO-START
+    //    bulk download (`intervals = Vec::new()`, `started_from_zero == true`) naturally splits
+    //    into multiple partial intervals under `CleanEmptyScope::All`!
+    const P2_MULTI_INTERVAL_SLOTS: u64 = 9_500;
     let mut alloc_p2: BTreeMap<Address, GenesisAccount> = BTreeMap::new();
     let mut storage_p2: BTreeMap<U256, U256> = BTreeMap::new();
-    storage_p2.insert(U256::from(1), U256::from(11));
-    storage_p2.insert(U256::from(2), U256::from(222));
-    storage_p2.insert(U256::from(3), U256::from(333));
+    for i in 1u64..=P2_MULTI_INTERVAL_SLOTS {
+        if U256::from(i) == deleted_slot_key {
+            continue;
+        }
+        let val = U256::from_big_endian(&keccak((0x50_0000u64 + i).to_be_bytes()).0);
+        storage_p2.insert(U256::from(i), val);
+    }
     alloc_p2.insert(
         contract_addr,
         GenesisAccount {
@@ -6861,28 +6890,15 @@ async fn three_pivot_p0_single_p1_delete_p2_multi_interval_blocks_clean_empty_an
     .expect("connect p2");
     let mut peers_p2 = PeerHandler::new(client_p2.table.clone(), initiator_p2);
 
-    // Even if forced into multi-interval bulk download under `CleanEmptyScope::All` (two explicit
-    // intervals covering [0..mid] and [mid+1..MAX], so `replace_existing_slots` is NOT triggered),
-    // `persisted_storage_accounts` MUST block clean-empty promotion and keep A in `healed_accounts`!
-    let mid = {
-        let mut b = [0u8; 32];
-        b[0] = 0x80;
-        H256::from(b)
-    };
-    let mid_minus_1 = {
-        let mut b = [0xffu8; 32];
-        b[0] = 0x7f;
-        H256::from(b)
-    };
+    // Start from ZERO (`intervals = Vec::new()`, `started_from_zero == true`) under
+    // `CleanEmptyScope::All`! Because 9,500 slots exceed the 512 KiB soft limit, the download
+    // naturally splits into multiple partial intervals; ONLY our `persisted_storage` provenance
+    // guard stops clean-empty promotion (proving P1-1 + P2-9)!
     roots.healed_accounts.remove(&contract_hash);
-    roots.accounts_with_storage_root.insert(
-        contract_hash,
-        (
-            Some(acct_p2.storage_root),
-            vec![(H256::zero(), mid_minus_1), (mid, H256::repeat_byte(0xff))],
-        ),
-    );
-    let _ = stream_storage_ranges_flat(
+    roots
+        .accounts_with_storage_root
+        .insert(contract_hash, (Some(acct_p2.storage_root), Vec::new()));
+    let stats_p2 = stream_storage_ranges_flat(
         &mut peers_p2,
         &mut roots,
         &pivot_p2.header,
@@ -6894,9 +6910,17 @@ async fn three_pivot_p0_single_p1_delete_p2_multi_interval_blocks_clean_empty_an
     .await
     .expect("p2 multi-interval bulk");
 
+    assert_eq!(
+        stats_p2.clean_multi_interval_verified, 0,
+        "previously persisted contract MUST NOT be clean-empty promoted on zero-start multi-interval split"
+    );
     assert!(
         roots.healed_accounts.contains(&contract_hash),
-        "previously persisted contract MUST stay in healed_accounts after multi-interval download"
+        "previously persisted contract MUST stay in healed_accounts after zero-start multi-interval split"
+    );
+    assert!(
+        roots.is_delta_heal_eligible(&contract_hash),
+        "P1-5: completed dirty multi-interval contract must be marked delta_heal_eligible across subsequent pivots"
     );
     assert!(
         !roots.verified_storage_roots.contains_key(&contract_hash),
