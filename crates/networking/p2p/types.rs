@@ -252,7 +252,14 @@ impl Node {
         Node::from_enr(&record)
     }
 
+    /// Builds the node a record describes. Fails unless the record's signature verifies, so
+    /// the endpoint is one the owner of the public key announced.
     pub fn from_enr(record: &NodeRecord) -> Result<Self, NodeError> {
+        if !record.verify_signature() {
+            return Err(NodeError::SignatureError(
+                "record is not signed under the \"v4\" identity scheme".into(),
+            ));
+        }
         let pairs = record.pairs();
         let public_key = pairs.secp256k1.ok_or(NodeError::MissingField(
             "public key not found in record".into(),
@@ -678,9 +685,14 @@ impl NodeRecord {
     }
 
     /// Verifies the ENR signature using the embedded public key.
-    /// Returns true if the signature is valid, false otherwise.
+    /// Returns true if the record uses the "v4" identity scheme and its signature is valid,
+    /// false otherwise: the rules checked here are the ones of that scheme, and a record that
+    /// names another one is not signed under them.
     pub fn verify_signature(&self) -> bool {
         let pairs = self.pairs();
+        if pairs.id.as_deref() != Some("v4") {
+            return false;
+        }
         let Some(pubkey_bytes) = pairs.secp256k1 else {
             return false;
         };
@@ -1164,6 +1176,58 @@ mod tests {
                 NodeRecord::decode(&record.encode_to_vec()).is_err(),
                 "{value:02x?}"
             );
+        }
+    }
+
+    #[test]
+    fn verify_signature_requires_the_v4_identity_scheme() {
+        let without_endpoint = NodeRecordPairs::default();
+        for pairs in [endpoint_pairs(), without_endpoint] {
+            assert!(sign_unchecked(Some("v4"), pairs.clone()).verify_signature());
+            for id in [Some("v5"), Some("V4"), Some(""), None] {
+                assert!(
+                    !sign_unchecked(id, pairs.clone()).verify_signature(),
+                    "{id:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_node_is_built_only_from_a_record_signed_under_v4() {
+        let signed = sign_unchecked(Some("v4"), endpoint_pairs());
+        let node = Node::from_enr(&signed).unwrap();
+        assert_eq!(node.ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!((node.tcp_port, node.udp_port), (30303, 30303));
+        assert_eq!(
+            Node::from_enr_url(&signed.enr_url().unwrap()).unwrap(),
+            node
+        );
+
+        let unsigned = NodeRecord::new(H512::zero(), signed.seq, signed.pairs().clone());
+        let tampered = NodeRecord::new(signed.signature, signed.seq + 1, signed.pairs().clone());
+        let other_key = NodeRecordPairs {
+            secp256k1: sign_unchecked(Some("v4"), endpoint_pairs())
+                .pairs()
+                .secp256k1,
+            ..signed.pairs().clone()
+        };
+        let signed_by_another = NodeRecord::new(signed.signature, signed.seq, other_key);
+        let other_scheme = sign_unchecked(Some("v5"), endpoint_pairs());
+        for record in [unsigned, tampered, signed_by_another, other_scheme] {
+            // Decoding stays structural: it does not look at the signature.
+            assert_eq!(
+                NodeRecord::decode(&record.encode_to_vec()).as_ref(),
+                Ok(&record)
+            );
+            assert!(matches!(
+                Node::from_enr(&record),
+                Err(NodeError::SignatureError(_))
+            ));
+            assert!(matches!(
+                Node::from_enr_url(&record.enr_url().unwrap()),
+                Err(NodeError::SignatureError(_))
+            ));
         }
     }
 }
