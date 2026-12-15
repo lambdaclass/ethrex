@@ -105,7 +105,8 @@ requires = ["inputs_reach_success_and_failure_of_every_precompile"]
 # records, JSON-RPC requests and raw transactions. `covers` is the decoding code they
 # check, the part of pr-daily_fuzz.yaml's path filter a change to which should come with
 # a harness change (the RPC router, whose methods the seeds must reach, the request and
-# transaction decoders, and the handler the RPC planted patch mutates). The filter also
+# transaction and Engine payload decoders, the discovery packet check, and the handler
+# the RPC planted patch mutates). The filter also
 # runs the fuzz CI, coverage tests included, on the rest of what the targets execute and
 # what the harnesses are built from (the RPC handlers, blockchain, sync and peer code,
 # fixtures, bootnodes), which needs no harness change of its own.
@@ -119,13 +120,16 @@ covers = [
     "crates/common/serde_utils.rs",
     "crates/common/types/**",
     "crates/networking/p2p/discovery/codec.rs",
+    "crates/networking/p2p/discovery/server.rs",
     "crates/networking/p2p/discv4/**",
     "crates/networking/p2p/discv5/**",
     "crates/networking/p2p/peer_filter.rs",
     "crates/networking/p2p/rlpx/**",
     "crates/networking/p2p/types.rs",
     "crates/networking/rpc/rpc.rs",
+    "crates/networking/rpc/engine/payload.rs",
     "crates/networking/rpc/eth/account.rs",
+    "crates/networking/rpc/types/payload.rs",
     "crates/networking/rpc/types/transaction.rs",
 ]
 harness = [
@@ -284,13 +288,6 @@ pr-daily_cargo_deny.yaml checks every lockfile change in the same PR; a new lock
 it does not list is a docs/developers/ci/cargo_deny.md decision, not drift."""
 
 # --- Open PRs: add each entry when its PR merges -------------------------------------
-#
-# TODO(#7779, split out of #7750): cargo-fuzz for discovery, ENR, JSON-RPC
-#   and raw transactions. Extend [harness.fuzz-decoders]: covers +=
-#   crates/networking/p2p/discovery/**, crates/networking/p2p/discv4/**,
-#   crates/networking/p2p/discv5/**, crates/networking/rpc/rpc.rs; harness +=
-#   crates/networking/p2p/discovery/fuzzing.rs; its new planted patches go in
-#   pr-daily_fuzz.yaml's planted matrix.
 #
 # Held open, so not entered: #7735 (ethrex-evm statetest for goevmlab), #7734
 # (deterministic simulation tests), #7754 (deep-reorg marker follow-up).
