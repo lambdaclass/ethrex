@@ -262,6 +262,12 @@ pub enum InvalidForkChoice {
     /// executing a block) and nothing was changed: retry, no data is missing.
     #[error("The deep reorg was deferred; retry the update")]
     ReorgDeferred,
+    /// The head is stored, its link to the canonical chain has reachable state, but this
+    /// node has no record of executing the head and could not execute it now. Main took
+    /// the reachable root as proof enough and answered VALID. Answered SYNCING without
+    /// starting a sync, which main would not have started either.
+    #[error("The head was not executed here and cannot be executed now")]
+    UnexecutedHead,
 }
 
 #[cfg(test)]

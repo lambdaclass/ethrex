@@ -676,7 +676,8 @@ async fn execution_witness_by_hash_refuses_an_invalid_block_on_a_validated_paren
 
 /// A forkchoice update to a head whose parent header this node does not hold cannot link
 /// the head to the canonical chain. That is missing data, not an invalid branch: SYNCING,
-/// not INVALID with our own head as the latest valid hash.
+/// not INVALID with our own head as the latest valid hash. No sync cycle is started for
+/// it, since one could publish over a later forkchoice update.
 #[tokio::test]
 async fn forkchoice_to_a_head_with_a_missing_ancestor_is_syncing() {
     let (built_1, block_2, _) = blocks_1_and_2().await;
@@ -697,6 +698,35 @@ async fn forkchoice_to_a_head_with_a_missing_ancestor_is_syncing() {
     let status = forkchoice_updated(&ctx, block_2.hash()).await;
     assert_eq!(status["status"], "SYNCING", "{status}");
     assert!(!is_canonical(&store, &block_2));
+    assert_eq!(
+        ctx.syncer
+            .as_ref()
+            .expect("a sync manager")
+            .get_last_fcu_head(),
+        H256::zero(),
+        "no sync is started for it"
+    );
+
+    // An unknown finalized hash (with no safe block) does not mask the missing data.
+    let request: ethrex_rpc::utils::RpcRequest = serde_json::from_value(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "engine_forkchoiceUpdatedV3",
+        "params": [
+            {
+                "headBlockHash": format!("{:#x}", block_2.hash()),
+                "safeBlockHash": format!("{:#x}", H256::zero()),
+                "finalizedBlockHash": format!("{:#x}", H256::repeat_byte(0x5a)),
+            },
+            null,
+        ],
+    }))
+    .expect("valid FCU request");
+    let response =
+        ethrex_rpc::engine::fork_choice::ForkChoiceUpdatedV3::call(&request, ctx.clone())
+            .await
+            .expect("forkchoiceUpdated answers, not -38002");
+    assert_eq!(response["payloadStatus"]["status"], "SYNCING", "{response}");
 }
 
 /// The witness fallback validates the body against the header too: a block whose
@@ -1229,4 +1259,35 @@ async fn a_head_descending_from_a_different_genesis_is_invalid() {
         "{status}"
     );
     assert!(!is_canonical(&store, &block));
+}
+
+/// A stored, never-executed child of our head claiming a reachable state root, when our
+/// head's own state is gone so the child cannot be executed now. Main took the reachable
+/// root as proof and answered VALID; it is answered SYNCING, not made canonical, and no
+/// sync is started, which main would not have started either.
+#[tokio::test]
+async fn an_unexecuted_head_that_cannot_be_executed_now_is_syncing_without_a_sync() {
+    let (built_1, block_2, _) = blocks_1_and_2().await;
+    let block_1 = built_1.payload.clone();
+    let store = store_with_unexecuted_block_1(&block_1, true).await;
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    let claimant = with_state_root(block_2, genesis.state_root);
+    store
+        .add_block(claimant.clone())
+        .await
+        .expect("store the block");
+    assert!(store.has_state_root(claimant.header.state_root).unwrap());
+
+    let ctx = default_context_with_storage(store.clone()).await;
+    let status = forkchoice_updated(&ctx, claimant.hash()).await;
+    assert_eq!(status["status"], "SYNCING", "{status}");
+    assert!(!is_canonical(&store, &claimant));
+    assert_eq!(
+        ctx.syncer
+            .as_ref()
+            .expect("a sync manager")
+            .get_last_fcu_head(),
+        H256::zero(),
+        "no sync is started for it"
+    );
 }

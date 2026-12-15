@@ -247,6 +247,16 @@ async fn apply_fork_choice_with_hook(
         }
     }
 
+    // Without a safe block, an unknown finalized hash is not dropped: it is answered like a
+    // known finalized block off the head's chain, at the same point (`-38002`, paris.md,
+    // engine_forkchoiceUpdatedV1). A head whose ancestry is missing or cannot link has
+    // already been answered above. (With a safe block, `check_order` answered it.)
+    if !finalized_hash.is_zero() && safe_hash.is_zero() && finalized_res.is_none() {
+        return Err(InvalidForkChoice::ElementNotFound(
+            ForkChoiceElement::Finalized,
+        ));
+    }
+
     // Check that finalized and safe blocks are part of the new canonical chain: a canonical
     // block counts only at or below the shared ancestor, since every height above it is
     // replaced by the new branch.
@@ -304,17 +314,28 @@ async fn apply_fork_choice_with_hook(
     // state, which is how the parent's own execution is established. The head is known
     // not canonical and, once `any_stashed` is false, not stashed, so only the record of
     // its execution is left to check.
-    let state_and_blocks_ready = if any_stashed
-        || (require_extendable_link
-            && !head_is_canonical
-            && !store.is_block_state_in_layer_cache(head.state_root, head_hash)?)
-    {
+    let unexecuted_head = !any_stashed
+        && require_extendable_link
+        && !head_is_canonical
+        && !store.is_block_state_in_layer_cache(head.state_root, head_hash)?;
+    let state_and_blocks_ready = if any_stashed || unexecuted_head {
         false
     } else if require_extendable_link {
         store.can_extend_state_root(link_header.state_root)?
     } else {
         store.has_state_root_memoized(link_header.state_root)?
     };
+    // A head that only lacks the record of its execution, on a link whose state is
+    // reachable, is one main accepted. It goes to the replay like any other, but if the
+    // replay cannot execute it, it is not a reason to sync (see `UnexecutedHead`).
+    if unexecuted_head && store.can_extend_state_root(link_header.state_root)? {
+        info!(
+            %head_hash,
+            head_number = head.number,
+            "FCU head not executed here; executing its branch"
+        );
+        return Err(InvalidForkChoice::UnexecutedHead);
+    }
     if !state_and_blocks_ready {
         warn!(
             link_block=%link_block_hash,
@@ -611,9 +632,31 @@ pub async fn apply_fork_choice_with_deep_reorg_given_head(
                 safe_hash,
                 finalized_hash,
                 max_reorg_depth,
+                false,
             )
             .await
         }
+        // A head main would have accepted on its reachable root: execute its branch, and
+        // if no state to execute it on can be recovered, answer that, not a reason to sync.
+        // Only the direct replay is tried: the journal overlay path would drop the current
+        // chain's in-memory layers if the branch turns out invalid, which main, never
+        // executing it, did not do. Any outcome that would start a sync is answered as
+        // `UnexecutedHead` instead.
+        Err(InvalidForkChoice::UnexecutedHead) => match reorg_apply_deep(
+            blockchain,
+            head_hash,
+            safe_hash,
+            finalized_hash,
+            max_reorg_depth,
+            true,
+        )
+        .await
+        {
+            Err(InvalidForkChoice::StateNotReachable | InvalidForkChoice::Syncing) => {
+                Err(InvalidForkChoice::UnexecutedHead)
+            }
+            other => other,
+        },
         Err(e) => Err(e),
     }
 }
@@ -639,6 +682,7 @@ async fn reorg_apply_deep(
     safe_hash: H256,
     finalized_hash: H256,
     max_reorg_depth: Option<u64>,
+    direct_only: bool,
 ) -> Result<BlockHeader, InvalidForkChoice> {
     // Atomically claim the reorg slot. If another FCU is already mid-apply, the
     // test-and-set fails and we short-circuit to SYNCING rather than racing on
@@ -819,11 +863,14 @@ async fn reorg_apply_deep(
 
             // A payload already in flight when this pass claimed the reorg slot can still
             // commit while the replay runs and move the disk past the pivot. Publish the
-            // head only if its state is still reachable; otherwise nothing changes and the
-            // caller syncs.
+            // head only if its state is still reachable. Otherwise nothing is published to
+            // forkchoice (the replayed blocks and their state stay staged), and the update
+            // is put off (SYNCING, no sync): the replay itself succeeded, which on
+            // main published the head without a sync, and the retry takes the path that
+            // now applies.
             if !store.can_extend_state_root(head.state_root)? {
                 warn!(%head_hash, "side-branch: head state unreachable after direct replay");
-                return Err(InvalidForkChoice::StateNotReachable);
+                return Err(InvalidForkChoice::ReorgDeferred);
             }
 
             let safe_res = if !safe_hash.is_zero() {
@@ -872,6 +919,11 @@ async fn reorg_apply_deep(
             edge = ?edge_opt,
             to_block, "deep-reorg path entered but pivot is above cache edge"
         );
+        return Err(InvalidForkChoice::StateNotReachable);
+    }
+    // `direct_only`: the caller takes the branch only if it can be executed without a
+    // journal overlay (see `apply_fork_choice_with_deep_reorg_given_head`).
+    if direct_only {
         return Err(InvalidForkChoice::StateNotReachable);
     }
     debug_assert!(

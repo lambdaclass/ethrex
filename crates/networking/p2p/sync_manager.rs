@@ -2,7 +2,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -46,9 +46,6 @@ const NEWPAYLOAD_HEAL_POLL: Duration = Duration::from_millis(500);
 /// immediately, so initial sync and catch-up latency are unaffected.
 const RECENT_TIP_MAX_AGE_SECS: u64 = 30;
 
-/// How many blocks whose bodies a fetch did not get [`SyncManager`] remembers.
-const MAX_FAILED_BODY_FETCHES: usize = 4096;
-
 /// Abstraction to interact with the active sync process without disturbing it
 #[derive(Debug)]
 pub struct SyncManager {
@@ -71,9 +68,8 @@ pub struct SyncManager {
     peers: PeerHandler,
     /// Set while a [`Self::fetch_block_bodies`] fetch runs, so at most one does.
     body_fetch_in_flight: Arc<AtomicBool>,
-    /// Blocks whose bodies a [`Self::fetch_block_bodies`] fetch did not get from peers.
-    /// The next forkchoice update that still needs one of them starts a sync instead.
-    failed_body_fetch: Arc<std::sync::Mutex<std::collections::HashSet<H256>>>,
+    /// How many [`Self::fetch_block_bodies`] fetches have started.
+    body_fetches_started: Arc<AtomicU64>,
 }
 
 impl SyncManager {
@@ -190,7 +186,7 @@ impl SyncManager {
             runtime: tokio::runtime::Handle::current(),
             peers: body_peers,
             body_fetch_in_flight: Arc::new(AtomicBool::new(false)),
-            failed_body_fetch: Arc::default(),
+            body_fetches_started: Arc::default(),
         };
         // If the node was in the middle of a sync and then re-started we must resume syncing
         // Otherwise we will incorreclty assume the node is already synced and work on invalid state
@@ -217,77 +213,39 @@ impl SyncManager {
     /// point reachable only through the state journal is not. At most one fetch runs at a
     /// time.
     ///
-    /// Called from the forkchoice handler, which forkchoice updates go through one at a
-    /// time. If an earlier fetch did not get one of these bodies from peers, this update
-    /// starts a sync cycle toward `head` instead, as for any state this node cannot reach,
-    /// whichever head the earlier fetch was for (a later head on the same branch needs the
-    /// same body). The fetch never starts a sync itself: by the time it ends, a later
-    /// update may have chosen another head.
+    /// A fetch that does not get every body never starts a sync: a sync cycle could not get
+    /// these bodies, and by the time the fetch ends a later forkchoice update may have
+    /// chosen another head. The next update that still needs them fetches them again.
     pub fn fetch_block_bodies(self: &Arc<Self>, hashes: Vec<H256>, head: H256) {
-        let failed_before = {
-            let mut failed = self
-                .failed_body_fetch
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let any = hashes.iter().any(|hash| failed.contains(hash));
-            if any {
-                for hash in &hashes {
-                    failed.remove(hash);
-                }
-            }
-            any
-        };
-        if failed_before {
-            self.sync_to_head(head);
-            return;
-        }
         if self.body_fetch_in_flight.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.body_fetches_started.fetch_add(1, Ordering::Relaxed);
         let manager = Arc::clone(self);
         self.runtime.spawn(async move {
-            let fetched = fetch_and_store_bodies(&manager.peers, &manager.store, &hashes).await;
-            let complete = match fetched {
-                Ok(true) => {
-                    info!(
-                        bodies = hashes.len(),
-                        "Fetched the missing side-chain block bodies"
-                    );
-                    true
-                }
-                Ok(false) => {
-                    warn!("Peers did not serve every missing side-chain block body");
-                    false
-                }
-                Err(error) => {
-                    warn!(%error, "Fetching missing side-chain block bodies failed");
-                    false
-                }
-            };
-            if !complete {
-                let mut still_missing = Vec::new();
-                for hash in &hashes {
-                    if !matches!(
-                        manager.store.get_block_body_by_hash(*hash).await,
-                        Ok(Some(_))
-                    ) {
-                        still_missing.push(*hash);
-                    }
-                }
-                let mut failed = manager
-                    .failed_body_fetch
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // Entries for branches the consensus layer abandoned are never consumed:
-                // bound the set (forgetting one only costs a refetch before the sync).
-                if failed.len() + still_missing.len() > MAX_FAILED_BODY_FETCHES {
-                    failed.clear();
-                }
-                // One of a fetch's missing bodies is enough for the next update to sync.
-                failed.extend(still_missing.into_iter().take(MAX_FAILED_BODY_FETCHES));
+            match fetch_and_store_bodies(&manager.peers, &manager.store, &hashes).await {
+                Ok(true) => info!(
+                    bodies = hashes.len(),
+                    %head,
+                    "Fetched the missing side-chain block bodies"
+                ),
+                Ok(false) => warn!(
+                    %head,
+                    "Peers did not serve every missing side-chain block body; the next forkchoice update fetches again"
+                ),
+                Err(error) => warn!(
+                    %error,
+                    %head,
+                    "Fetching missing side-chain block bodies failed; the next forkchoice update fetches again"
+                ),
             }
             manager.body_fetch_in_flight.store(false, Ordering::Release);
         });
+    }
+
+    /// How many [`Self::fetch_block_bodies`] fetches have started.
+    pub fn body_fetches_started(&self) -> u64 {
+        self.body_fetches_started.load(Ordering::Relaxed)
     }
 
     /// Whether a [`Self::fetch_block_bodies`] fetch is running.

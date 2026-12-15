@@ -882,13 +882,20 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
                         )),
                     ));
                 }
-                // An ancestor of the head this node does not hold (`UnlinkedHead`: the
-                // walk back to the canonical chain met a header it lacks) is missing data,
-                // not proof the branch is invalid: SYNCING, as for an unknown head
-                // (paris.md, `engine_forkchoiceUpdatedV1`).
-                InvalidForkChoice::Syncing | InvalidForkChoice::UnlinkedHead => {
+                InvalidForkChoice::Syncing => {
                     // Start sync
                     syncer.sync_to_head(fork_choice_state.head_block_hash);
+                    ForkChoiceResponse::from(PayloadStatus::syncing())
+                }
+                // An ancestor of the head this node does not hold (`UnlinkedHead`: the
+                // walk back to the canonical chain met a header it lacks) is missing data,
+                // not proof the branch is invalid: SYNCING (paris.md,
+                // `engine_forkchoiceUpdatedV1`). No sync is started for it. A sync cycle
+                // publishes its batches without checking whether a later forkchoice update
+                // chose another head, so a cycle toward this head could undo one. Main
+                // answered INVALID here and started none either. A later update to a
+                // head this node does not know starts the sync.
+                InvalidForkChoice::UnlinkedHead => {
                     ForkChoiceResponse::from(PayloadStatus::syncing())
                 }
                 // The branch's headers are stored and link to the canonical chain, but
@@ -902,6 +909,12 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
                 // executing a block): nothing is missing, so no sync; the consensus client
                 // retries.
                 InvalidForkChoice::ReorgDeferred => {
+                    ForkChoiceResponse::from(PayloadStatus::syncing())
+                }
+                // A stored head this node never executed and could not execute now, on a
+                // link whose state is reachable: SYNCING. Main answered VALID on the
+                // reachable root and started no sync, so none is started here either.
+                InvalidForkChoice::UnexecutedHead => {
                     ForkChoiceResponse::from(PayloadStatus::syncing())
                 }
                 // TODO(#5564): handle arbitrary reorgs

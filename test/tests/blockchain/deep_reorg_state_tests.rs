@@ -234,8 +234,9 @@ async fn canonical_head_with_evicted_state_becomes_readable() {
 /// A deep reorg onto a branch whose blocks this node holds only in part, a body missing
 /// on the way to the head, is missing data: the forkchoice update must come back as
 /// `MissingBodies` naming the block (answered SYNCING, the bodies fetched from peers), not
-/// `UnlinkedHead` (answered INVALID, which tells the consensus client to drop a branch
-/// that may be valid). The aborted replay must also leave the store as it was: chain A is
+/// `UnlinkedHead`, which main answered INVALID (telling the consensus client to drop a
+/// branch that may be valid) and which is about missing headers, not bodies. The aborted
+/// replay must also leave the store as it was: chain A is
 /// still canonical and its head's state still readable. Once the body is stored, the
 /// retry replays the branch.
 #[tokio::test]
@@ -463,23 +464,8 @@ async fn a_deferred_deep_reorg_answers_syncing_without_starting_a_sync() {
     assert_eq!(status["status"], "VALID", "{status}");
 }
 
-/// Through the Engine API, a deep reorg missing a side-chain body answers SYNCING and
-/// fetches the body from peers, without starting a sync. When the fetch fails (here no
-/// peer is connected), an update to another head that succeeds meanwhile is not undone:
-/// the failed fetch starts no sync toward the old head. Only the next update to that
-/// head does.
-#[tokio::test]
-async fn a_failed_body_fetch_starts_a_sync_only_on_the_next_update_to_its_head() {
-    let (store, _dir) = setup_store().await;
-    let (head_a, chain_b, _builder, _builder_dir) =
-        chain_b_on_a_store_with_chain_a(&store, true).await;
-    let head_b = chain_b.last().unwrap();
-    let context = ethrex_rpc::test_utils::default_context_with_storage(store.clone()).await;
-    let syncer = context.syncer.clone().expect("a sync manager");
-
-    let status = forkchoice_updated(&context, head_b.hash()).await;
-    assert_eq!(status["status"], "SYNCING", "{status}");
-    assert_eq!(sync_target(&context), H256::zero(), "no sync was started");
+/// Waits for the running body fetch, if any, to end.
+async fn wait_for_body_fetch(syncer: &ethrex_p2p::sync_manager::SyncManager) {
     tokio::time::timeout(std::time::Duration::from_secs(60), async {
         while syncer.is_fetching_block_bodies() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -487,31 +473,18 @@ async fn a_failed_body_fetch_starts_a_sync_only_on_the_next_update_to_its_head()
     })
     .await
     .expect("the fetch ends");
-
-    let status = forkchoice_updated(&context, head_a.hash()).await;
-    assert_eq!(status["status"], "VALID", "{status}");
-    assert_eq!(
-        sync_target(&context),
-        H256::zero(),
-        "the failed fetch started no sync"
-    );
-
-    let status = forkchoice_updated(&context, head_b.hash()).await;
-    assert_eq!(status["status"], "SYNCING", "{status}");
-    assert_eq!(
-        sync_target(&context),
-        head_b.hash(),
-        "the next update to the fetch's head syncs toward it"
-    );
 }
 
-/// A failed body fetch is remembered by the bodies it did not get, not by the head it
-/// was for: an update to a later head on the same branch, which needs the same body,
-/// starts the sync instead of fetching again (and again, as the head advances).
+/// Through the Engine API, a deep reorg missing a side-chain body answers SYNCING and
+/// fetches the body from peers. A fetch that fails (here no peer is connected) never
+/// starts a sync: a sync cycle could not get the body either, and by the time the fetch
+/// ends a later update may have chosen another head. The next update
+/// that still needs the body fetches it again, whether for the same head or a later
+/// one on the branch.
 #[tokio::test]
-async fn a_failed_body_fetch_makes_a_later_head_on_the_branch_sync() {
+async fn a_failed_body_fetch_never_starts_a_sync_and_the_next_update_fetches_again() {
     let (store, _dir) = setup_store().await;
-    let (_head_a, chain_b, _builder, _builder_dir) =
+    let (head_a, chain_b, _builder, _builder_dir) =
         chain_b_on_a_store_with_chain_a(&store, true).await;
     let head_b = chain_b.last().unwrap();
     let earlier = &chain_b[chain_b.len() - 2];
@@ -520,24 +493,27 @@ async fn a_failed_body_fetch_makes_a_later_head_on_the_branch_sync() {
 
     let status = forkchoice_updated(&context, earlier.hash()).await;
     assert_eq!(status["status"], "SYNCING", "{status}");
-    tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        while syncer.is_fetching_block_bodies() {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the fetch ends");
+    assert_eq!(syncer.body_fetches_started(), 1);
+    wait_for_body_fetch(&syncer).await;
     assert_eq!(
         sync_target(&context),
         H256::zero(),
         "the failed fetch started no sync"
     );
 
-    let status = forkchoice_updated(&context, head_b.hash()).await;
-    assert_eq!(status["status"], "SYNCING", "{status}");
-    assert_eq!(
-        sync_target(&context),
-        head_b.hash(),
-        "the later head needs the same body, so it syncs"
-    );
+    let status = forkchoice_updated(&context, head_a.hash()).await;
+    assert_eq!(status["status"], "VALID", "{status}");
+    assert_eq!(sync_target(&context), H256::zero(), "no sync was started");
+
+    for (round, head) in [earlier, head_b].into_iter().enumerate() {
+        let status = forkchoice_updated(&context, head.hash()).await;
+        assert_eq!(status["status"], "SYNCING", "{status}");
+        assert_eq!(
+            syncer.body_fetches_started(),
+            2 + round as u64,
+            "fetched again"
+        );
+        wait_for_body_fetch(&syncer).await;
+        assert_eq!(sync_target(&context), H256::zero(), "still no sync");
+    }
 }
