@@ -5168,7 +5168,7 @@ impl VM<'_> {
                 self.tx_epoch,
                 cold_sload_cost,
                 warm_extcodesize_cost,
-                self.substate.has_access_list_slots,
+                &self.substate,
             );
 
             // Invalidate all per-TCO-chain raw pointers on both normal exit and panic unwind
@@ -13003,6 +13003,111 @@ mod tests {
                         "expected success at {exec_gas} for {fork:?}"
                     );
                 }
+            }
+        }
+    }
+
+    /// `BALANCE`, `EXTCODESIZE` and `EXTCODEHASH` of an account already loaded answer a warm
+    /// address without the handlers that record accesses. While accesses are kept for an
+    /// access list they must record it all the same: a precompile-range address that a state
+    /// override made an ordinary account, and the coinbase. The list must be the one the
+    /// traced dispatch builds, and the gas must not change.
+    #[test]
+    fn tco_warm_account_queries_record_kept_accesses_of_resident_accounts() {
+        let target = Address::from_low_u64_be(0x3001);
+        let sender = Address::from_low_u64_be(0x1001);
+        let coinbase = Address::from_low_u64_be(0xc01b);
+        let overridden = Address::from_low_u64_be(0x02);
+        let precompile = Address::from_low_u64_be(0x03);
+
+        for query in [0x31, 0x3B, 0x3F] {
+            let code = make_code(&[
+                0x60, 0x02, query, 0x50, // query(0x02), overridden
+                0x60, 0x03, query, 0x50, // query(0x03), still a precompile
+                0x41, query, 0x50, // query(COINBASE)
+                0x30, query, 0x50, // query(ADDRESS)
+                0x00,
+            ]);
+            let accounts: BTreeMap<_, RichAccountEntry> = [
+                (target, (1, U256::from(5), Some(code), BTreeMap::new())),
+                (overridden, (0, U256::one(), None, BTreeMap::new())),
+                (precompile, (0, U256::one(), None, BTreeMap::new())),
+                (coinbase, (0, U256::one(), None, BTreeMap::new())),
+            ]
+            .into_iter()
+            .collect();
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                max_fee_per_gas: 1,
+                gas_limit: 100_000,
+                to: TxKind::Call(target),
+                ..Default::default()
+            });
+
+            for fork in [Fork::Shanghai, Fork::Osaka, Fork::Amsterdam] {
+                let run = |keep: bool, traced: bool| {
+                    let mut db = GeneralizedDatabase::new(Arc::new(RichEnvDb {
+                        sender,
+                        accounts: accounts.clone(),
+                    }));
+                    db.precompile_moves = Some(Arc::new(
+                        crate::precompiles::PrecompileMoves::from_parts([], [overridden]),
+                    ));
+                    for address in [overridden, precompile, coinbase] {
+                        db.get_account(address).unwrap();
+                    }
+                    let mut env = Environment {
+                        origin: sender,
+                        coinbase,
+                        gas_limit: 100_000,
+                        block_gas_limit: 30_000_000,
+                        chain_id: U256::from(1),
+                        base_fee_per_gas: U256::from(1),
+                        tx_max_fee_per_gas: Some(U256::from(1)),
+                        gas_price: U256::from(1),
+                        ..Default::default()
+                    };
+                    env.config.fork = fork;
+                    let mut vm = VM::new(
+                        env,
+                        &mut db,
+                        &tx,
+                        crate::tracing::LevmCallTracer::disabled(),
+                        VMType::L1,
+                        ethrex_crypto::native_crypto(),
+                        None,
+                    )
+                    .unwrap();
+                    if keep {
+                        vm.keep_accesses_for_access_list();
+                    }
+                    vm.opcode_tracer.active = traced;
+                    vm.opcode_tracer.cfg.disable_storage = traced;
+                    let report = vm.execute().unwrap();
+                    assert!(matches!(report.result, crate::errors::TxResult::Success));
+                    let listed: Vec<Address> = vm
+                        .make_access_list()
+                        .into_iter()
+                        .map(|entry| {
+                            assert!(entry.storage_keys.is_empty());
+                            entry.address
+                        })
+                        .collect();
+                    (listed, report.gas_used)
+                };
+
+                let (listed, gas_used) = run(true, false);
+                assert_eq!(listed, [overridden, coinbase], "{fork:?} {query:#x}");
+                assert_eq!(
+                    (listed, gas_used),
+                    run(true, true),
+                    "traced {fork:?} {query:#x}"
+                );
+                assert_eq!(
+                    (Vec::new(), gas_used),
+                    run(false, false),
+                    "not kept {fork:?} {query:#x}"
+                );
             }
         }
     }

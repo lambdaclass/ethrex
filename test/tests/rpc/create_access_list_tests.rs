@@ -1,9 +1,9 @@
 //! `eth_createAccessList` lists every address and storage slot the call accessed, those a
-//! reverted call or a failed transaction accessed included, leaving out an address warm from
-//! the start of the transaction (sender, recipient, precompiles and, from Shanghai, the
-//! coinbase) unless it has a storage key. The precompiles are those the call runs with: a
-//! state override that moves a precompile makes its new address one, and the address it
-//! overrides an ordinary account.
+//! reverted call or a failed transaction accessed included, leaving out the sender, the
+//! recipient and the precompiles unless they have a storage key. The coinbase is listed like
+//! any other account, though it is warm from the start of the transaction from Shanghai on.
+//! The precompiles are those the call runs with: a state override that moves a precompile
+//! makes its new address one, and the address it overrides an ordinary account.
 
 use bytes::Bytes;
 use ethrex_common::types::{Genesis, GenesisAccount};
@@ -57,11 +57,18 @@ const CALLS_REVERTER: Address = Address::repeat_byte(0xa2);
 const REVERTER: Address = Address::repeat_byte(0xc1);
 /// Reads its slot 9, then reverts: called directly, the transaction fails.
 const REVERTS: Address = Address::repeat_byte(0xa3);
-/// Touches only addresses warm from the start: the sender, itself, a precompile, the
-/// coinbase.
+/// Touches only the sender, itself and precompiles.
 const TOUCHES_WARM: Address = Address::repeat_byte(0xa4);
 /// `TOUCHES_WARM`, reading its own slot 5 too.
 const TOUCHES_WARM_AND_SLOT: Address = Address::repeat_byte(0xa5);
+/// Reads the balance of the coinbase, then stops.
+const READS_COINBASE: Address = Address::repeat_byte(0xa8);
+/// Calls `COINBASE`, then stops.
+const CALLS_COINBASE: Address = Address::repeat_byte(0xa9);
+/// Pushes the coinbase address without accessing the account, then stops.
+const NAMES_COINBASE: Address = Address::repeat_byte(0xaa);
+/// An EOA that delegates to `COINBASE` (EIP-7702).
+const DELEGATES_TO_COINBASE: Address = Address::repeat_byte(0xab);
 /// Reads the balance of `BALANCE_TARGET` only.
 const READS_ONE_BALANCE: Address = Address::repeat_byte(0xa6);
 /// Reaches `IDENTITY_MOVED_TO` and the precompiles `0x04` and `0x03` by `STATICCALL`, and
@@ -128,7 +135,6 @@ fn touches_warm() -> Vec<u8> {
         balance_of(SENDER),
         OWN_BALANCE.to_vec(),
         balance_of(Address::from_low_u64_be(4)),
-        COINBASE_BALANCE.to_vec(),
         static_call(Address::from_low_u64_be(2)),
     ]
     .concat()
@@ -157,6 +163,17 @@ async fn store_with_contracts(genesis: &str) -> Store {
         (
             TOUCHES_WARM_AND_SLOT,
             [touches_warm(), sload(5), STOP.to_vec()].concat(),
+        ),
+        (
+            READS_COINBASE,
+            [COINBASE_BALANCE.to_vec(), STOP.to_vec()].concat(),
+        ),
+        (CALLS_COINBASE, [call(COINBASE), STOP.to_vec()].concat()),
+        // COINBASE POP STOP
+        (NAMES_COINBASE, vec![0x41, 0x50, 0x00]),
+        (
+            DELEGATES_TO_COINBASE,
+            [&[0xef, 0x01, 0x00][..], COINBASE.as_bytes()].concat(),
         ),
         (
             READS_ONE_BALANCE,
@@ -272,10 +289,43 @@ async fn create_access_list_keeps_the_accesses_of_a_failed_transaction() {
     assert_eq!(result["accessList"], json!([entry(REVERTS, &[9])]));
 }
 
-/// The sender, the recipient, a precompile and the coinbase are warm from the start, so
-/// none is listed without a storage key; the recipient is listed for the slot it read.
+/// The coinbase SHALL be listed when the call accesses it, by `BALANCE`, by `CALL` or as
+/// what the recipient delegates to, and SHALL NOT be when the call only names it or never
+/// does. It is warm from the start (EIP-3651), but only the sender, the recipient and the
+/// precompiles are left out (execution-apis, `eth_createAccessList`), and the gas reported is
+/// that of the call with the entry.
 #[tokio::test]
-async fn create_access_list_leaves_out_addresses_warm_from_the_start() {
+async fn create_access_list_lists_the_coinbase_only_when_the_call_accesses_it() {
+    let amsterdam = include_str!("../../../fixtures/genesis/l1-bal.json");
+    for (genesis, sender) in [(TEST_GENESIS, SENDER), (amsterdam, AMSTERDAM_SENDER)] {
+        for (to, expected) in [
+            (READS_COINBASE, json!([entry(COINBASE, &[])])),
+            (CALLS_COINBASE, json!([entry(COINBASE, &[])])),
+            (DELEGATES_TO_COINBASE, json!([entry(COINBASE, &[])])),
+            (NAMES_COINBASE, json!([])),
+            (READS_ONE_BALANCE, json!([entry(BALANCE_TARGET, &[])])),
+        ] {
+            let result = create_access_list_on(
+                store_with_contracts(genesis).await,
+                call_from(sender, to),
+                None,
+            )
+            .await;
+            assert!(result.get("error").is_none(), "{to:#x}: {result}");
+            assert_eq!(result["accessList"], expected, "{to:#x}");
+        }
+    }
+
+    // On Osaka: 21000 intrinsic, 2400 for the listed account, `COINBASE` (2), a warm
+    // `BALANCE` (100) and `POP` (2).
+    let result = create_access_list(READS_COINBASE).await;
+    assert_eq!(result["gasUsed"], json!(format!("{:#x}", 23_504)));
+}
+
+/// The sender, the recipient and a precompile are not listed without a storage key; the
+/// recipient is listed for the slot it read.
+#[tokio::test]
+async fn create_access_list_leaves_out_the_sender_the_recipient_and_precompiles() {
     let result = create_access_list(TOUCHES_WARM).await;
     assert!(result.get("error").is_none(), "{result}");
     assert_eq!(result["accessList"], json!([]));
