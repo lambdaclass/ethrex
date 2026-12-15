@@ -2315,6 +2315,12 @@ pub struct Blockchain {
     /// pass clears it. Managed via [`enter_reorg`](Self::enter_reorg) which
     /// returns a [`ReorgGuard`] RAII that clears the flag on drop.
     reorg_in_progress: AtomicBool,
+    /// Work outside the Engine API that writes block state (the execution-witness RPC's
+    /// fallback execution) holds this shared, through [`Self::try_hold_off_deep_reorgs`];
+    /// a deep-reorg apply pass holds it exclusively before it swaps the layer cache, so
+    /// such work never straddles the swap. Unlike the reorg slot it does not make the
+    /// Engine API short-circuit to SYNCING.
+    deep_reorg_gate: Arc<tokio::sync::RwLock<()>>,
     /// Configuration options for blockchain behavior.
     pub options: BlockchainOptions,
     /// Cache of recently built payloads.
@@ -3796,6 +3802,12 @@ impl Drop for ReorgGuard<'_> {
     }
 }
 
+/// Returned by [`Blockchain::try_hold_off_deep_reorgs`]: while it lives, no deep-reorg apply
+/// pass swaps the layer cache.
+pub struct DeepReorgHold {
+    _guard: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
 /// Default min-tip floor (wei). Matches geth's mempool `PriceLimit = 1 wei`.
 /// Effectively just rejects zero-tip transactions at admission.
 pub const DEFAULT_MIN_TIP_WEI: u64 = 1;
@@ -4292,6 +4304,7 @@ impl Blockchain {
             is_synced: AtomicBool::new(false),
             snap_syncing: AtomicBool::new(false),
             reorg_in_progress: AtomicBool::new(false),
+            deep_reorg_gate: Arc::default(),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options: blockchain_opts,
             merkle_pool: Arc::new(OnceLock::new()),
@@ -4332,6 +4345,7 @@ impl Blockchain {
             is_synced: AtomicBool::new(false),
             snap_syncing: AtomicBool::new(false),
             reorg_in_progress: AtomicBool::new(false),
+            deep_reorg_gate: Arc::default(),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options,
             merkle_pool: Arc::new(OnceLock::new()),
@@ -4393,6 +4407,7 @@ impl Blockchain {
             is_synced: AtomicBool::new(false),
             snap_syncing: AtomicBool::new(false),
             reorg_in_progress: AtomicBool::new(false),
+            deep_reorg_gate: Arc::default(),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options,
             merkle_pool: Arc::new(OnceLock::new()),
@@ -4714,6 +4729,34 @@ impl Blockchain {
                 self.storage.set_journal_pruning_paused(true);
                 ReorgGuard { blockchain: self }
             })
+    }
+
+    /// Holds off deep-reorg apply passes while the returned guard lives, for work that
+    /// writes block state outside the Engine API. `None` while a pass is in flight: the
+    /// caller should refuse and let the request be retried. A pass that starts while the
+    /// guard lives waits for it, for a bounded time, before swapping the layer cache.
+    pub fn try_hold_off_deep_reorgs(&self) -> Option<DeepReorgHold> {
+        if self.is_reorg_in_progress() {
+            return None;
+        }
+        self.deep_reorg_gate
+            .clone()
+            .try_read_owned()
+            .ok()
+            .map(|guard| DeepReorgHold { _guard: guard })
+    }
+
+    /// Waits for every [`DeepReorgHold`] to drop, and keeps new ones from being taken
+    /// while the returned guard lives. Taken by a deep-reorg apply pass after it claims
+    /// the reorg slot.
+    pub async fn exclude_deep_reorg_holds(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.deep_reorg_gate.clone().write_owned().await
+    }
+
+    /// Like [`Self::exclude_deep_reorg_holds`], without waiting: `None` while a
+    /// [`DeepReorgHold`] lives.
+    pub fn try_exclude_deep_reorg_holds(&self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        self.deep_reorg_gate.clone().try_write_owned().ok()
     }
 
     /// Executes a block withing a new vm instance and state

@@ -722,3 +722,49 @@ async fn apply_custody_update_contraction_sets_and_retains_cells() {
         before
     );
 }
+
+/// An unknown finalized hash against a known head is an invalid forkchoice state
+/// (`-38002`, paris.md engine_forkchoiceUpdatedV1) also when the safe hash is zero: it is
+/// checked against the head instead of being dropped, and the head is not published.
+#[tokio::test]
+async fn an_unknown_finalized_hash_with_no_safe_block_is_an_invalid_forkchoice_state() {
+    let store = test_store().await;
+    let genesis_header = store.get_block_header(0).unwrap().unwrap();
+    let block_1 = new_block(&store, &genesis_header).await;
+    Blockchain::default_with_store(store.clone())
+        .add_block(block_1.clone())
+        .unwrap();
+    let context = default_context_with_storage(store.clone()).await;
+
+    let err = ForkChoiceUpdatedV3::call(
+        &fcu_v3_request(block_1.hash(), H256::zero(), H256::repeat_byte(0x5a)),
+        context.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, RpcErr::InvalidForkChoiceState(_)),
+        "unexpected error: {err:?}"
+    );
+    assert_ne!(
+        store.get_canonical_block_hash_sync(1).unwrap(),
+        Some(block_1.hash()),
+        "the head must not be published"
+    );
+
+    // A known finalized block above the head is off the head's chain: still `-38002`.
+    let block_2 = new_block(&store, &block_1.header).await;
+    Blockchain::default_with_store(store.clone())
+        .add_block(block_2.clone())
+        .unwrap();
+    let err = ForkChoiceUpdatedV3::call(
+        &fcu_v3_request(block_1.hash(), H256::zero(), block_2.hash()),
+        context.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, RpcErr::InvalidForkChoiceState(_)),
+        "unexpected error: {err:?}"
+    );
+}

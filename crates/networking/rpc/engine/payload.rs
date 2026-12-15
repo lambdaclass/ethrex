@@ -3327,8 +3327,9 @@ async fn payload_status_for_existing_block(
 }
 
 /// Returns `Ok(Some(encoded_witness))` for an already-known block (serving a cached witness or
-/// generating one), or `Ok(None)` when a cache miss cannot be regenerated because the parent's
-/// state root is unavailable/pruned (callers translate `Ok(None)` to `PayloadStatus::syncing()`).
+/// generating one), or `Ok(None)` when a cache miss cannot be regenerated now: the parent's
+/// state root is unavailable/pruned, or a deep reorg is being applied (callers translate
+/// `Ok(None)` to `PayloadStatus::syncing()`).
 /// Storage/decode failures always propagate as `Err(RpcErr::Internal(..))`.
 async fn witness_for_existing_block_or_syncing(
     block: &Block,
@@ -3355,6 +3356,13 @@ async fn witness_for_existing_block_or_syncing(
         return Ok(None);
     }
 
+    // Regenerating the witness executes the block and writes its state, which must not
+    // cross a deep reorg's layer-cache swap, the journal edge it reads, or a direct branch
+    // replay: hold deep reorgs off for as long as it runs, and answer SYNCING (the
+    // consensus client retries) while a reorg pass is in flight.
+    let Some(_deep_reorgs_held_off) = blockchain.try_hold_off_deep_reorgs() else {
+        return Ok(None);
+    };
     match blockchain
         .generate_witness_for_blocks(std::slice::from_ref(block))
         .await

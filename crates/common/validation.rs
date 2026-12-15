@@ -292,6 +292,23 @@ fn validate_block_pre_execution_inner(
     // Verify initial header validity against parent
     validate_block_header(&block.header, parent_header, elasticity_multiplier)?;
 
+    // EIP-4895: a Shanghai+ header commits to withdrawals, an earlier one does not. The
+    // engine API's payload versions enforce this for payloads, but a block can also reach
+    // execution without one (a body synced from peers, a forkchoice replay, an execution
+    // witness request), and the body check accepts an absent root with an absent list.
+    match (
+        chain_config.is_shanghai_activated(block.header.timestamp),
+        block.header.withdrawals_root.is_some(),
+    ) {
+        (true, false) => {
+            return Err(crate::types::InvalidBlockHeaderError::WithdrawalsRootNotPresent.into());
+        }
+        (false, true) => {
+            return Err(crate::types::InvalidBlockHeaderError::WithdrawalsRootPresent.into());
+        }
+        _ => {}
+    }
+
     if chain_config.is_osaka_activated(block.header.timestamp) {
         let block_rlp_size = match precomputed_rlp_size {
             BoundRlpSize::Exact(size) => {

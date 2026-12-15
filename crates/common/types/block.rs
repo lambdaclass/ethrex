@@ -1096,6 +1096,10 @@ pub enum InvalidBlockHeaderError {
     SlotNumberNotPresent,
     #[error("Slot number is present")]
     SlotNumberPresent,
+    #[error("Withdrawals root not present")]
+    WithdrawalsRootNotPresent,
+    #[error("Withdrawals root is present")]
+    WithdrawalsRootPresent,
     #[error("Burned fees is present")]
     BurnedFeesPresent,
 }

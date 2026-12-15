@@ -2,7 +2,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -20,7 +20,7 @@ use tracing::{info, warn};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
-    peer_handler::PeerHandler,
+    peer_handler::{MAX_BLOCK_BODIES_TO_REQUEST, PeerHandler},
     sync::{
         BackfillConfig, HistoryChain, SyncDiagnostics, SyncMode, Syncer,
         reconcile_history_bounds_when_synced, run_history_backfill, sync_head_executed,
@@ -64,6 +64,12 @@ pub struct SyncManager {
     /// The runtime the manager was created on. Sync cycles are spawned there whatever
     /// runtime the forkchoice update that starts them is served on.
     runtime: tokio::runtime::Handle,
+    /// Peers to fetch missing side-chain block bodies from ([`Self::fetch_block_bodies`]).
+    peers: PeerHandler,
+    /// Set while a [`Self::fetch_block_bodies`] fetch runs, so at most one does.
+    body_fetch_in_flight: Arc<AtomicBool>,
+    /// How many [`Self::fetch_block_bodies`] fetches have started.
+    body_fetches_started: Arc<AtomicU64>,
 }
 
 impl SyncManager {
@@ -87,6 +93,7 @@ impl SyncManager {
         // Clone the shared handles the optional backfill task needs before
         // `peer_handler`/`cancel_token`/`blockchain` are moved into the Syncer below.
         let backfill_peers = peer_handler.clone();
+        let body_peers = peer_handler.clone();
         let backfill_cancel = cancel_token.clone();
         let backfill_blockchain = blockchain.clone();
 
@@ -177,6 +184,9 @@ impl SyncManager {
             store: store.clone(),
             diagnostics,
             runtime: tokio::runtime::Handle::current(),
+            peers: body_peers,
+            body_fetch_in_flight: Arc::new(AtomicBool::new(false)),
+            body_fetches_started: Arc::default(),
         };
         // If the node was in the middle of a sync and then re-started we must resume syncing
         // Otherwise we will incorreclty assume the node is already synced and work on invalid state
@@ -194,6 +204,53 @@ impl SyncManager {
         if !self.is_active() {
             self.start_sync();
         }
+    }
+
+    /// Fetches from peers, in the background, the bodies of `hashes` (blocks whose headers
+    /// are stored) and stores them, so that a forkchoice update to `head` that needs them to
+    /// replay a side branch succeeds when the consensus client retries it. A sync cycle
+    /// cannot do this: it resumes only from a block whose state it can read, which a branch
+    /// point reachable only through the state journal is not. At most one fetch runs at a
+    /// time.
+    ///
+    /// A fetch that does not get every body never starts a sync: a sync cycle could not get
+    /// these bodies, and by the time the fetch ends a later forkchoice update may have
+    /// chosen another head. The next update that still needs them fetches them again.
+    pub fn fetch_block_bodies(self: &Arc<Self>, hashes: Vec<H256>, head: H256) {
+        if self.body_fetch_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.body_fetches_started.fetch_add(1, Ordering::Relaxed);
+        let manager = Arc::clone(self);
+        self.runtime.spawn(async move {
+            match fetch_and_store_bodies(&manager.peers, &manager.store, &hashes).await {
+                Ok(true) => info!(
+                    bodies = hashes.len(),
+                    %head,
+                    "Fetched the missing side-chain block bodies"
+                ),
+                Ok(false) => warn!(
+                    %head,
+                    "Peers did not serve every missing side-chain block body; the next forkchoice update fetches again"
+                ),
+                Err(error) => warn!(
+                    %error,
+                    %head,
+                    "Fetching missing side-chain block bodies failed; the next forkchoice update fetches again"
+                ),
+            }
+            manager.body_fetch_in_flight.store(false, Ordering::Release);
+        });
+    }
+
+    /// How many [`Self::fetch_block_bodies`] fetches have started.
+    pub fn body_fetches_started(&self) -> u64 {
+        self.body_fetches_started.load(Ordering::Relaxed)
+    }
+
+    /// Whether a [`Self::fetch_block_bodies`] fetch is running.
+    pub fn is_fetching_block_bodies(&self) -> bool {
+        self.body_fetch_in_flight.load(Ordering::Acquire)
     }
 
     /// Returns the syncer's current syncmode (either snap or full)
@@ -418,6 +475,41 @@ pub(crate) fn state_sync_needs_trie_nodes(
     now: u64,
 ) -> bool {
     snap_enabled && !chain_config.is_amsterdam_activated(now)
+}
+
+/// Fetches the bodies of `hashes` from peers, each checked against its stored header,
+/// and stores them. `Ok(false)` when a header is not stored or peers did not serve
+/// every body.
+async fn fetch_and_store_bodies(
+    peers: &PeerHandler,
+    store: &Store,
+    hashes: &[H256],
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let mut headers = Vec::with_capacity(hashes.len());
+    for hash in hashes {
+        match store.get_block_header_by_hash(*hash)? {
+            Some(header) => headers.push(header),
+            None => return Ok(false),
+        }
+    }
+    let mut peers = peers.clone();
+    let mut remaining = headers.as_slice();
+    while !remaining.is_empty() {
+        let chunk = &remaining[..remaining.len().min(MAX_BLOCK_BODIES_TO_REQUEST)];
+        // Bodies come back validated against their headers, as a leading run.
+        let Some(bodies) = peers.request_block_bodies(chunk).await? else {
+            return Ok(false);
+        };
+        if bodies.is_empty() {
+            return Ok(false);
+        }
+        let served = bodies.len();
+        for (header, body) in chunk.iter().zip(bodies) {
+            store.add_block_body(header.hash(), body).await?;
+        }
+        remaining = &remaining[served..];
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

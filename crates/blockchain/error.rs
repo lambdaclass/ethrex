@@ -254,6 +254,20 @@ pub enum InvalidForkChoice {
     // TODO(#5564): handle arbitrary reorgs
     #[error("State root of the new head is not reachable from the database")]
     StateNotReachable,
+    /// The bodies of these side-chain blocks, whose headers are stored, are needed to
+    /// replay the branch and are missing: data to fetch, not a reason to reject it.
+    #[error("Bodies of {} side-chain blocks to replay are missing", ._0.len())]
+    MissingBodies(Vec<H256>),
+    /// A deep reorg was put off for a moment (an execution-witness request was still
+    /// executing a block) and nothing was changed: retry, no data is missing.
+    #[error("The deep reorg was deferred; retry the update")]
+    ReorgDeferred,
+    /// The head is stored, its link to the canonical chain has reachable state, but this
+    /// node has no record of executing the head and could not execute it now. Main took
+    /// the reachable root as proof enough and answered VALID. Answered SYNCING without
+    /// starting a sync, which main would not have started either.
+    #[error("The head was not executed here and cannot be executed now")]
+    UnexecutedHead,
 }
 
 #[cfg(test)]
