@@ -248,7 +248,7 @@ async fn assert_serial_equiv_optimized(
         opt_chain.options.bal_parallel_exec_enabled = true;
         opt_chain.options.bal_parallel_trie_enabled = true;
         let fallback = opt_chain
-            .add_block_pipeline_bal(block.clone(), bal.map(Arc::new))
+            .add_block_pipeline_bal(block.clone(), bal.clone().map(Arc::new))
             .unwrap_or_else(|e| panic!("optimized add_block_pipeline_bal failed: {e}"));
         assert!(
             fallback.is_none(),
@@ -294,9 +294,33 @@ async fn assert_serial_equiv_optimized(
     assert_eq!(opt_snap.accounts, serial_snap.accounts);
     assert_eq!(opt_snap.storage, serial_snap.storage);
     if use_parallel_bal {
-        assert!(
-            opt_snap.persisted_bal.is_some(),
-            "Amsterdam parallel BAL path must persist strict-ordered BAL!"
+        let supplied_bal = bal
+            .as_ref()
+            .unwrap_or_else(|| panic!("use_parallel_bal requires supplied BAL"));
+        let serial_generated_bal = serial_chain
+            .generate_bal_for_block(block)
+            .unwrap_or_else(|e| panic!("serial generate_bal_for_block failed: {e}"))
+            .unwrap_or_else(|| panic!("serial Amsterdam block must generate a BAL"));
+        serial_generated_bal
+            .validate_ordering()
+            .unwrap_or_else(|e| panic!("serial-generated BAL ordering invalid: {e}"));
+        let optimized_persisted_bal = opt_snap.persisted_bal.as_ref().unwrap_or_else(|| {
+            panic!("Amsterdam parallel BAL path must persist strict-ordered BAL!")
+        });
+        assert_eq!(
+            serial_generated_bal, *supplied_bal,
+            "serial-generated BAL diverged from builder-supplied BAL"
+        );
+        assert_eq!(
+            *optimized_persisted_bal, serial_generated_bal,
+            "optimized-persisted BAL diverged from serial-generated BAL"
+        );
+        assert_eq!(
+            Some(ethrex_common::utils::keccak(
+                optimized_persisted_bal.encode_to_vec()
+            )),
+            block.header.block_access_list_hash,
+            "persisted BAL RLP hash mismatch against block header"
         );
     } else {
         assert_eq!(opt_snap.persisted_bal, serial_snap.persisted_bal);
@@ -306,17 +330,30 @@ async fn assert_serial_equiv_optimized(
 
 #[tokio::test]
 async fn block_stm_same_sender_nonce_chains_and_interleaved_transfers_equiv() {
-    let senders: Vec<TestAccount> = (0..6).map(test_account_u32).collect();
+    let mut senders: Vec<TestAccount> = (0..6).map(test_account_u32).collect();
+    // Dedicated singleton sender for a >10M-gas heavy tx so upfront discovery capture is
+    // genuinely exercised end-to-end (unsplit singleton with gas_limit > HEAVY_UPFRONT_DISCOVERY_GAS).
+    let heavy_singleton = test_account_u32(777);
+    senders.push(heavy_singleton.clone());
     let genesis = build_adversarial_genesis("fixtures/genesis/execution-api.json", &senders);
     let chain_id = genesis.config.chain_id;
 
-    // 48 transactions spanning both head (0..32) and tail (32..48):
-    // 6 senders × 8 sequential txs each, interleaved round-robin so same-sender nonce chains
-    // cross head/tail split boundaries and interact on shared storage & ETH transfers.
+    // 49 transactions spanning both head (0..32) and tail (32..49):
+    // 6 senders × 8 sequential txs each + 1 dedicated >10M-gas singleton at position 1.
     let mut nonces = [0u64; 6];
-    let mut txs = Vec::with_capacity(48);
+    let mut txs = Vec::with_capacity(49);
     for round in 0..8usize {
         for s_idx in 0..6usize {
+            if round == 0 && s_idx == 1 {
+                txs.push(heavy_singleton.sign_eip1559(
+                    chain_id,
+                    0,
+                    STORAGE_RW_ADDR,
+                    U256::zero(),
+                    encode_storage_rw_call(0, 999, 0x1234),
+                    12_000_000,
+                ));
+            }
             let n = nonces[s_idx];
             nonces[s_idx] += 1;
             let tx = match (round + s_idx) % 3 {
@@ -337,12 +374,7 @@ async fn block_stm_same_sender_nonce_chains_and_interleaved_transfers_equiv() {
                     STORAGE_RW_ADDR,
                     U256::zero(),
                     encode_storage_rw_call(1, (s_idx as u64) + 10, (round as u64) + 1),
-                    // Give tx #1 a >10M gas limit so upfront discovery capture is exercised live!
-                    if round == 0 && s_idx == 1 {
-                        12_000_000
-                    } else {
-                        200_000
-                    },
+                    200_000,
                 ),
                 _ => senders[s_idx].sign_eip1559(
                     chain_id,
@@ -358,11 +390,11 @@ async fn block_stm_same_sender_nonce_chains_and_interleaved_transfers_equiv() {
     }
 
     let (block, _) = build_single_block(&genesis, txs, None).await;
-    assert_eq!(block.body.transactions.len(), 48);
+    assert_eq!(block.body.transactions.len(), 49);
 
     let mut watched_accounts: Vec<Address> = senders.iter().map(|a| a.address).collect();
     watched_accounts.extend([FEE_RECIPIENT, STORAGE_RW_ADDR]);
-    let mut watched_slots = vec![(STORAGE_RW_ADDR, 0)];
+    let mut watched_slots = vec![(STORAGE_RW_ADDR, 0), (STORAGE_RW_ADDR, 999)];
     for s in 0..6u64 {
         watched_slots.push((STORAGE_RW_ADDR, s + 10));
     }
@@ -376,14 +408,24 @@ async fn block_stm_same_sender_nonce_chains_and_interleaved_transfers_equiv() {
         false,
     )
     .await;
-    assert_eq!(opt_snap.receipts.len(), 48);
+    assert_eq!(opt_snap.receipts.len(), 49);
     assert!(opt_snap.receipts.iter().all(|r| r.succeeded));
-    for s in &senders {
+    for s in &senders[..6] {
         assert_eq!(
             opt_snap.accounts[&s.address].as_ref().map(|a| a.nonce),
             Some(8)
         );
     }
+    assert_eq!(
+        opt_snap.accounts[&heavy_singleton.address]
+            .as_ref()
+            .map(|a| a.nonce),
+        Some(1)
+    );
+    assert_eq!(
+        opt_snap.storage[&(STORAGE_RW_ADDR, H256::from_low_u64_be(999))],
+        Some(U256::from(0x1234u64))
+    );
     assert_eq!(
         opt_snap.storage[&(STORAGE_RW_ADDR, H256::from_low_u64_be(0))],
         Some(U256::from(16u64))

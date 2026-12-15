@@ -3059,20 +3059,62 @@ impl WarmedTx {
         coinbase: Address,
         check_committed: bool,
     ) -> (bool, bool, bool) {
+        self.is_stale_unified_with_cancel(
+            spec_index,
+            overlay,
+            log,
+            cur_cid,
+            committed_through,
+            consumer_pos,
+            consumer_sender,
+            coinbase,
+            check_committed,
+            None,
+        )
+    }
+
+    #[cfg(feature = "rayon")]
+    #[allow(clippy::too_many_arguments)]
+    fn is_stale_unified_with_cancel(
+        &self,
+        spec_index: &SpeculativeSlotIndex,
+        overlay: &CommittedOverlay,
+        log: &OverlayLog,
+        cur_cid: usize,
+        committed_through: usize,
+        consumer_pos: usize,
+        consumer_sender: Address,
+        coinbase: Address,
+        check_committed: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> (bool, bool, bool) {
         let has_spec =
             spec_index.is_enabled() && consumer_pos > committed_through && spec_index.has_writes();
         let check_clears = cur_cid > 0 && overlay.has_clears.load(Ordering::Acquire);
         let mut stale_committed = false;
         let mut stale_effective = false;
         let mut masked_committed = false;
+        let mut checked_slots = 0usize;
 
         for (address, slots) in self.slot_reads.iter() {
+            if let Some(flag) = cancel
+                && flag.load(Ordering::Relaxed)
+            {
+                return (false, false, false);
+            }
             let cleared = if check_clears {
                 log.latest_clear(address, cur_cid)
             } else {
                 None
             };
             for &(key, before) in slots {
+                checked_slots += 1;
+                if checked_slots.is_multiple_of(16)
+                    && let Some(flag) = cancel
+                    && flag.load(Ordering::Relaxed)
+                {
+                    return (false, false, false);
+                }
                 // 1. Resolve the exact effective value the VM would read through
                 //    `SpeculativeForwardDb` over `OverlayDb`:
                 //    cleared account => committed view only;
@@ -7096,12 +7138,6 @@ struct WarmedSlot {
     #[cfg(feature = "rayon")]
     in_flight: bool,
     #[cfg(feature = "rayon")]
-    in_flight_started_at: Option<std::time::Instant>,
-    #[cfg(feature = "rayon")]
-    in_flight_is_wave2: bool,
-    #[cfg(feature = "rayon")]
-    in_flight_snap_cid: usize,
-    #[cfg(feature = "rayon")]
     generation: u32,
     #[cfg(feature = "rayon")]
     checked_commit_snap: u64,
@@ -7132,10 +7168,8 @@ struct WarmedSlot {
 #[derive(Default)]
 struct WarmedSlotEntry {
     slot: Mutex<WarmedSlot>,
-    #[cfg(any(feature = "rayon", test))]
+    #[cfg(test)]
     cvar: Condvar,
-    #[cfg(feature = "rayon")]
-    core0_waiting: AtomicBool,
     #[cfg(feature = "rayon")]
     checked_commit_snap: std::sync::atomic::AtomicU64,
     #[cfg(feature = "rayon")]
@@ -7151,6 +7185,11 @@ struct WarmedSlotEntry {
     /// immediately via [`AtomicCancel`].
     #[cfg(feature = "rayon")]
     published: AtomicBool,
+    /// Raised by Core 0 when it arrives at a published slot whose mutex is currently held by a
+    /// Wave-2 staleness scan, causing `is_stale_unified_with_cancel()` to abort within ~16 slots
+    /// and release `slot` immediately.
+    #[cfg(feature = "rayon")]
+    core0_arrived: AtomicBool,
     /// Lock-free mirror of `WarmedSlot::claimed_by_core0` set by Core 0 on any consume, reject, or
     /// `WouldBlock` miss so racing installers never install an orphaned capture or mark Wave 2
     /// ready even when Core 0 skipped acquiring `slot`.
@@ -7207,12 +7246,9 @@ impl<'a> InFlightGuard<'a> {
                 return;
             }
             slot.in_flight = false;
-            slot.in_flight_started_at = None;
-            slot.in_flight_is_wave2 = false;
-            slot.in_flight_snap_cid = 0;
             entry.in_flight.store(false, Ordering::Release);
             let aborted = abort.is_some_and(|flag| flag.load(Ordering::Acquire));
-            let core0_claimed =
+            let mut core0_claimed =
                 slot.claimed_by_core0 || entry.claimed_by_core0.load(Ordering::Acquire);
             if core0_claimed {
                 slot.claimed_by_core0 = true;
@@ -7223,22 +7259,29 @@ impl<'a> InFlightGuard<'a> {
                 && let Some(mut warmed) = warmed
             {
                 let pub_gen = self.results.spec_index.advance_producer_gen(self.position);
-                warmed.spec_pub_gen = pub_gen;
-                if pub_gen != 0 && !warmed.slots.is_empty() {
-                    publish_spec = Some((pub_gen, warmed.sender, Arc::clone(&warmed.slots)));
+                if pub_gen == 0 {
+                    // Core 0 closed this producer concurrently while we held `slot`: reject
+                    // installation so no orphaned capture is left behind.
+                    core0_claimed = true;
+                    slot.claimed_by_core0 = true;
+                } else {
+                    warmed.spec_pub_gen = pub_gen;
+                    if !warmed.slots.is_empty() {
+                        publish_spec = Some((pub_gen, warmed.sender, Arc::clone(&warmed.slots)));
+                    }
+                    replaced_tx = slot.tx.replace(warmed);
+                    entry.published.store(true, Ordering::Release);
+                    slot.spec_masked_commit = false;
+                    slot.needs_overlay_warm = false;
                 }
-                replaced_tx = slot.tx.replace(warmed);
-                entry.published.store(true, Ordering::Release);
-                slot.spec_masked_commit = false;
-                slot.needs_overlay_warm = false;
             }
             let ready = !core0_claimed
+                && !entry.claimed_by_core0.load(Ordering::Acquire)
                 && (slot.tx.is_some() || slot.needs_overlay_warm)
                 && slot.rewarm_count < MAX_CONFLICT_REWARMS;
             entry.ready_for_wave2.store(ready, Ordering::Release);
-            if cfg!(test) || entry.core0_waiting.load(Ordering::Acquire) {
-                entry.cvar.notify_all();
-            }
+            #[cfg(test)]
+            entry.cvar.notify_all();
         }
         // Retract any replaced capture (kept alive during a spec-only Wave-2 refresh) and publish
         // the new capture's speculative writes strictly outside `entry.slot`.
@@ -7266,16 +7309,18 @@ impl Drop for InFlightGuard<'_> {
             let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
             if slot.generation == self.generation {
                 slot.in_flight = false;
-                slot.in_flight_started_at = None;
-                slot.in_flight_is_wave2 = false;
-                slot.in_flight_snap_cid = 0;
                 entry.in_flight.store(false, Ordering::Release);
-                let ready = (slot.tx.is_some() || slot.needs_overlay_warm)
+                let core0_claimed =
+                    slot.claimed_by_core0 || entry.claimed_by_core0.load(Ordering::Acquire);
+                if core0_claimed {
+                    slot.claimed_by_core0 = true;
+                }
+                let ready = !core0_claimed
+                    && (slot.tx.is_some() || slot.needs_overlay_warm)
                     && slot.rewarm_count < MAX_CONFLICT_REWARMS;
                 entry.ready_for_wave2.store(ready, Ordering::Release);
-                if cfg!(test) || entry.core0_waiting.load(Ordering::Acquire) {
-                    entry.cvar.notify_all();
-                }
+                #[cfg(test)]
+                entry.cvar.notify_all();
             } else {
                 #[cfg(test)]
                 self.results
@@ -8591,7 +8636,15 @@ impl WarmedTxs {
     #[cfg(feature = "rayon")]
     fn mark_needs_overlay_warm(&self, position: usize) {
         if let Some(entry) = self.slots.get(position) {
+            if entry.claimed_by_core0.load(Ordering::Acquire) {
+                return;
+            }
             let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot.claimed_by_core0 || entry.claimed_by_core0.load(Ordering::Acquire) {
+                slot.claimed_by_core0 = true;
+                entry.ready_for_wave2.store(false, Ordering::Release);
+                return;
+            }
             slot.needs_overlay_warm = true;
             if !slot.in_flight && slot.rewarm_count < MAX_CONFLICT_REWARMS {
                 entry.ready_for_wave2.store(true, Ordering::Release);
@@ -8639,19 +8692,20 @@ impl WarmedTxs {
         abort_flag: Option<&AtomicBool>,
     ) -> Option<InFlightGuard<'_>> {
         let entry = self.slots.get(position)?;
+        if entry.claimed_by_core0.load(Ordering::Acquire) {
+            return None;
+        }
         let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.in_flight
             || slot.tx.is_some()
             || slot.claimed_by_core0
+            || entry.claimed_by_core0.load(Ordering::Acquire)
             || abort_flag.is_some_and(|flag| flag.load(Ordering::Acquire))
         {
             return None;
         }
         slot.generation = slot.generation.wrapping_add(1);
         slot.in_flight = true;
-        slot.in_flight_started_at = Some(std::time::Instant::now());
-        slot.in_flight_is_wave2 = false;
-        slot.in_flight_snap_cid = self.overlay.commit_id.load(Ordering::Acquire);
         entry.in_flight.store(true, Ordering::Release);
         entry.ready_for_wave2.store(false, Ordering::Release);
         #[cfg(test)]
@@ -8677,16 +8731,18 @@ impl WarmedTxs {
             if slot.in_flight {
                 slot.generation = slot.generation.wrapping_add(1);
                 slot.in_flight = false;
-                slot.in_flight_started_at = None;
-                slot.in_flight_is_wave2 = false;
-                slot.in_flight_snap_cid = 0;
                 entry.in_flight.store(false, Ordering::Release);
-                let ready = (slot.tx.is_some() || slot.needs_overlay_warm)
+                let core0_claimed =
+                    slot.claimed_by_core0 || entry.claimed_by_core0.load(Ordering::Acquire);
+                if core0_claimed {
+                    slot.claimed_by_core0 = true;
+                }
+                let ready = !core0_claimed
+                    && (slot.tx.is_some() || slot.needs_overlay_warm)
                     && slot.rewarm_count < MAX_CONFLICT_REWARMS;
                 entry.ready_for_wave2.store(ready, Ordering::Release);
-                if cfg!(test) || entry.core0_waiting.load(Ordering::Acquire) {
-                    entry.cvar.notify_all();
-                }
+                #[cfg(test)]
+                entry.cvar.notify_all();
                 return true;
             }
         }
@@ -8857,9 +8913,6 @@ impl WarmedTxs {
             entry.checked_spec_ver.store(spec_ver, Ordering::Release);
             slot.generation = slot.generation.wrapping_add(1);
             slot.in_flight = true;
-            slot.in_flight_started_at = Some(std::time::Instant::now());
-            slot.in_flight_is_wave2 = true;
-            slot.in_flight_snap_cid = cid;
             entry.in_flight.store(true, Ordering::Release);
             slot.rewarm_count = slot.rewarm_count.saturating_add(1);
             entry.ready_for_wave2.store(false, Ordering::Release);
@@ -8874,7 +8927,7 @@ impl WarmedTxs {
         let check_committed = commit_advanced || slot.spec_masked_commit;
         let (stale_committed, stale_any, masked_committed) =
             slot.tx.as_ref().map_or((false, false, false), |w| {
-                w.is_stale_unified(
+                w.is_stale_unified_with_cancel(
                     &self.spec_index,
                     &self.overlay,
                     &log,
@@ -8884,9 +8937,15 @@ impl WarmedTxs {
                     tx_sender,
                     coinbase,
                     check_committed,
+                    Some(&entry.core0_arrived),
                 )
             });
         drop(log);
+        if entry.core0_arrived.load(Ordering::Acquire)
+            || entry.claimed_by_core0.load(Ordering::Acquire)
+        {
+            return None;
+        }
         slot.checked_commit_snap = commit_snap;
         slot.checked_spec_ver = spec_ver;
         slot.spec_masked_commit = if stale_committed {
@@ -8913,9 +8972,6 @@ impl WarmedTxs {
         };
         slot.generation = slot.generation.wrapping_add(1);
         slot.in_flight = true;
-        slot.in_flight_started_at = Some(std::time::Instant::now());
-        slot.in_flight_is_wave2 = true;
-        slot.in_flight_snap_cid = cid;
         entry.in_flight.store(true, Ordering::Release);
         slot.rewarm_count = slot.rewarm_count.saturating_add(1);
         entry.ready_for_wave2.store(false, Ordering::Release);
@@ -8959,18 +9015,23 @@ impl WarmedTxs {
                 return;
             }
             let pub_gen = self.spec_index.advance_producer_gen(position);
+            if pub_gen == 0 {
+                // Core 0 closed this producer concurrently: reject installation cleanly.
+                slot.claimed_by_core0 = true;
+                entry.ready_for_wave2.store(false, Ordering::Release);
+                return;
+            }
             warmed.spec_pub_gen = pub_gen;
-            if pub_gen != 0 && !warmed.slots.is_empty() {
+            if !warmed.slots.is_empty() {
                 publish_spec = Some((pub_gen, warmed.sender, Arc::clone(&warmed.slots)));
             }
             slot.tx = Some(warmed);
             entry.published.store(true, Ordering::Release);
-            entry
-                .ready_for_wave2
-                .store(slot.rewarm_count < MAX_CONFLICT_REWARMS, Ordering::Release);
-            if cfg!(test) || entry.core0_waiting.load(Ordering::Acquire) {
-                entry.cvar.notify_all();
-            }
+            let ready = !entry.claimed_by_core0.load(Ordering::Acquire)
+                && slot.rewarm_count < MAX_CONFLICT_REWARMS;
+            entry.ready_for_wave2.store(ready, Ordering::Release);
+            #[cfg(test)]
+            entry.cvar.notify_all();
         }
         if let Some((pub_gen, sender, slots)) = publish_spec {
             self.publish_speculative_slots(position, pub_gen, sender, &slots);
@@ -9032,35 +9093,52 @@ impl WarmedTxs {
         taken
     }
 
-    /// Non-blocking bounded `try_lock` helper for Core 0 so canonical execution never stalls
-    /// behind an unbounded Wave-2 `is_stale_unified()` scan while still absorbing tiny ~20 ns
-    /// `put()`/`finish()` handoffs.
+    /// Non-blocking bounded `try_lock` helper for Core 0.
+    ///
+    /// Fast path (uncontended): single `try_lock()` with zero clock reads.
+    /// Contended path when `allow_cooperative_spin == true` (a published capture is ready):
+    /// raises `entry.core0_arrived` so any concurrent `is_stale_unified_with_cancel()` scan
+    /// aborts within ~16 slots (~100 ns) and releases `entry.slot`, then spins `try_lock()`
+    /// up to a strict `5 µs` cap so Core 0 NEVER blocks behind a descheduled worker while
+    /// avoiding `WouldBlock` reuse losses on ready captures.
     #[cfg(feature = "rayon")]
     #[inline]
     fn try_lock_slot_bounded(
         entry: &WarmedSlotEntry,
+        allow_cooperative_spin: bool,
     ) -> Option<std::sync::MutexGuard<'_, WarmedSlot>> {
-        const MAX_TRY_SPINS: usize = 4;
-        for attempt in 0..MAX_TRY_SPINS {
-            match entry.slot.try_lock() {
-                Ok(guard) => return Some(guard),
-                Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    if attempt + 1 < MAX_TRY_SPINS {
-                        std::hint::spin_loop();
-                    }
+        match entry.slot.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if !allow_cooperative_spin {
+            return None;
+        }
+        entry.core0_arrived.store(true, Ordering::Release);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_micros(5);
+        loop {
+            for _ in 0..8 {
+                std::hint::spin_loop();
+                match entry.slot.try_lock() {
+                    Ok(guard) => return Some(guard),
+                    Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) => {}
                 }
             }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
         }
-        None
     }
 
-    /// Block-STM Core-0 consume entry point (strictly non-blocking on both in-flight warmers and
-    /// contended Wave-2 read-set scans).
+    /// Block-STM Core-0 consume entry point (strictly bounded, never blocking on in-flight warmers
+    /// or descheduled Wave-2 workers).
     ///
     /// Returns `(warmed_tx, has_in_flight_wave2)`:
-    /// - Uses a bounded non-blocking `try_lock` (never blocking Core 0 behind a long Wave-2
-    ///   `is_stale_unified()` scan and never sleeping on an in-flight warmer).
+    /// - Fast path acquires `entry.slot` with a single `try_lock()`. When a published capture is
+    ///   contended with a Wave-2 staleness scan, signals `entry.core0_arrived` (aborting the scan
+    ///   within ~16 slots) and retries `try_lock()` within a hard `5 µs` cap.
     /// - When a completed `WarmedTx` is present alongside an active Wave-2 refresh (`slot.in_flight`),
     ///   returns the existing capture with `has_in_flight_wave2 = true` without closing the slot so
     ///   Core 0 can opportunistically pick up the Wave-2 replacement if it lands during `holds()`.
@@ -9072,7 +9150,8 @@ impl WarmedTxs {
             self.spec_index.close_producer(position);
             return (None, false);
         };
-        let Some(mut slot) = Self::try_lock_slot_bounded(entry) else {
+        let published = entry.published.load(Ordering::Acquire);
+        let Some(mut slot) = Self::try_lock_slot_bounded(entry, published) else {
             entry.claimed_by_core0.store(true, Ordering::Release);
             entry.ready_for_wave2.store(false, Ordering::Release);
             self.spec_index.close_producer(position);
@@ -9096,9 +9175,13 @@ impl WarmedTxs {
     }
 
     /// Finalizes Core-0 ownership after an earlier capture passed `holds()` while a spec-only
-    /// Wave-2 refresh was still in flight, closing the producer generation before retracting any
-    /// replacement that landed during `holds()` so a delayed `publish_speculative_slots(G2)` can
-    /// never resurrect discarded speculative writes.
+    /// Wave-2 refresh was still in flight.
+    ///
+    /// Strictly lock-free with respect to `SpeculativeSlotIndex` shards: when a replacement landed
+    /// during `holds()` (or `entry.slot` is contended), calls `close_producer(position)` which
+    /// atomically retires the replacement generation logically (preventing both reads and delayed
+    /// `publish_speculative_slots(G2)` resurrection) without acquiring any blocking shard write
+    /// locks on Core 0; physical entry cleanup is left to generation-aware pruning.
     #[cfg(feature = "rayon")]
     fn confirm_claimed_after_holds(&self, position: usize) {
         let mut stale_replacement: Option<WarmedTx> = None;
@@ -9106,7 +9189,7 @@ impl WarmedTxs {
         if let Some(entry) = self.slots.get(position) {
             entry.claimed_by_core0.store(true, Ordering::Release);
             entry.ready_for_wave2.store(false, Ordering::Release);
-            if let Some(mut slot) = Self::try_lock_slot_bounded(entry) {
+            if let Some(mut slot) = Self::try_lock_slot_bounded(entry, false) {
                 slot.claimed_by_core0 = true;
                 stale_replacement = slot.tx.take();
                 if stale_replacement.is_some() {
@@ -9119,13 +9202,7 @@ impl WarmedTxs {
         if must_close_producer {
             self.spec_index.close_producer(position);
         }
-        if let Some(old) = stale_replacement {
-            if old.spec_pub_gen != 0 && !old.slots.is_empty() {
-                self.spec_index
-                    .retract(position, old.spec_pub_gen, &old.slots);
-            }
-            drop(old);
-        }
+        drop(stale_replacement);
     }
 
     /// After an earlier capture failed `holds()` while a Wave-2 refresh was already in flight,
@@ -9136,7 +9213,7 @@ impl WarmedTxs {
         let entry = self.slots.get(position)?;
         entry.claimed_by_core0.store(true, Ordering::Release);
         entry.ready_for_wave2.store(false, Ordering::Release);
-        let Some(mut slot) = Self::try_lock_slot_bounded(entry) else {
+        let Some(mut slot) = Self::try_lock_slot_bounded(entry, false) else {
             self.spec_index.close_producer(position);
             return None;
         };
@@ -16199,7 +16276,9 @@ impl LEVM {
         let results = results.filter(|_| crypto.is_native_crypto());
         let should_stop = || {
             cancelled.load(Ordering::Relaxed)
-                || results.is_some_and(|r| r.overlay.done.load(Ordering::Acquire))
+                || results.is_some_and(|r| {
+                    r.overlay.done.load(Ordering::Acquire) || r.circuit_breaker.is_tripped()
+                })
         };
         // Head and prelaunched tail units can discover or post before full sender recovery.
         if let Some(results) = results {
@@ -16402,7 +16481,12 @@ impl LEVM {
                     // already holds.
                     let unit_atomic_cancel = AtomicCancel {
                         primary: &results.overlay.done,
-                        extra: [Some(cancelled), Some(&head_abort), extra_abort_ref],
+                        extra: [
+                            Some(cancelled),
+                            Some(&head_abort),
+                            extra_abort_ref
+                                .or(Some(results.circuit_breaker.circuit_tripped_flag())),
+                        ],
                         cutoff: upfront.then(|| {
                             results
                                 .read_ahead
@@ -16582,6 +16666,15 @@ impl LEVM {
                                             &mut visited,
                                             &aborted,
                                         );
+                                        if !captured.coinbase_credit.is_zero()
+                                            && !aborted()
+                                            && writes.remaining_budget().1 > 0
+                                        {
+                                            writes.on_event(WarmWritesEvent::Batch {
+                                                slots: Vec::new(),
+                                                accounts: vec![block.header.coinbase],
+                                            });
+                                        }
                                     }
                                     results.put(unit.first_position(), captured);
                                     return;
@@ -18457,7 +18550,11 @@ impl LEVM {
             // transaction, even inside a loop over state it already holds.
             let run_atomic_cancel = AtomicCancel {
                 primary: block_results.map_or(cancelled, |r| &r.overlay.done),
-                extra: [block_results.map(|_| cancelled), Some(local_abort), None],
+                extra: [
+                    block_results.map(|_| cancelled),
+                    Some(local_abort),
+                    block_results.map(|r| r.circuit_breaker.circuit_tripped_flag()),
+                ],
                 cutoff: upfront
                     .then(|| {
                         block_results.map(|block| {
@@ -18866,6 +18963,15 @@ impl LEVM {
                         {
                             let mut visited = 0usize;
                             captured.stream_dirty_trie_keys_to_sink(writes, &mut visited, &stopped);
+                            if !captured.coinbase_credit.is_zero()
+                                && !stopped()
+                                && writes.remaining_budget().1 > 0
+                            {
+                                writes.on_event(WarmWritesEvent::Batch {
+                                    slots: Vec::new(),
+                                    accounts: vec![header.coinbase],
+                                });
+                            }
                         }
                         r.put(unit.first_position(), captured);
                         return;
@@ -19353,6 +19459,10 @@ impl LEVM {
                             header.coinbase,
                             max_rewarms,
                         ) {
+                            if stopped() || results.circuit_breaker.is_reexec_tripped() {
+                                drop(guard);
+                                return;
+                            }
                             did_work = true;
                             let base_overlay: Arc<dyn Database> = if cur_cid > 0 {
                                 Arc::new(OverlayDb::new(
@@ -19408,7 +19518,11 @@ impl LEVM {
                                 );
                             let wave2_atomic_cancel = AtomicCancel {
                                 primary: &results.overlay.done,
-                                extra: [Some(cancelled), Some(local_abort), None],
+                                extra: [
+                                    Some(cancelled),
+                                    Some(local_abort),
+                                    Some(results.circuit_breaker.reexec_tripped_flag()),
+                                ],
                                 cutoff: use_cutoff
                                     .then(|| results.read_ahead.atomic_position_cutoff(pos)),
                                 progress: None,
@@ -24678,7 +24792,6 @@ mod reuse_tests {
         {
             let mut s = slots5.slots[2].slot.lock().unwrap();
             s.in_flight = true;
-            s.in_flight_is_wave2 = true;
         }
         let (taken_g1, has_in_flight) = slots5.take_canonical_or_wait(2);
         assert!(has_in_flight);
@@ -24721,6 +24834,54 @@ mod reuse_tests {
             ),
             None,
             "delayed publish_speculative_slots(G2) after confirm_claimed_after_holds must never resurrect discarded writes"
+        );
+
+        // Non-blocking shard lock regression: `confirm_claimed_after_holds` MUST complete
+        // without blocking even while a concurrent worker holds the replacement slot's shard
+        // write lock (logical generation retirement via `close_producer` suffices).
+        let slots6 = WarmedTxs::new(6);
+        let mut orig6 = warmed();
+        orig6.sender = Address::from_low_u64_be(0xCAFE);
+        orig6.slots = Arc::from([SlotWrite {
+            address: contract,
+            key: slot_key,
+            before: U256::zero(),
+            after: written_val,
+        }]);
+        slots6.put(2, orig6);
+        {
+            let mut s = slots6.slots[2].slot.lock().unwrap();
+            s.in_flight = true;
+        }
+        let (taken6, has_if6) = slots6.take_canonical_or_wait(2);
+        assert!(taken6.is_some() && has_if6);
+        let repl_gen6 = slots6.spec_index.advance_producer_gen(2);
+        {
+            let mut s = slots6.slots[2].slot.lock().unwrap();
+            let mut repl6 = warmed();
+            repl6.sender = Address::from_low_u64_be(0xCAFE);
+            repl6.slots = Arc::clone(&g2_slots);
+            repl6.spec_pub_gen = repl_gen6;
+            s.in_flight = false;
+            s.tx = Some(repl6);
+        }
+        // Hold the exact shard write lock for `(contract, slot_key)` on the SAME thread:
+        // any synchronous shard write-lock acquisition inside `confirm_claimed_after_holds`
+        // would immediately deadlock!
+        let shard_idx = spec_slot_shard_idx(contract, slot_key);
+        let _held_shard = slots6.spec_index.shards[shard_idx].write().unwrap();
+        slots6.confirm_claimed_after_holds(2);
+        assert!(slots6.spec_index.is_producer_closed(2));
+        drop(_held_shard);
+        assert_eq!(
+            slots6.spec_index.latest_before(
+                contract,
+                slot_key,
+                2,
+                3,
+                Address::from_low_u64_be(0xDEAD),
+            ),
+            None,
         );
     }
 

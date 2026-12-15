@@ -5,32 +5,40 @@
 //! sequential consensus equivalence: every speculative result is still validated against the
 //! exact committed prefix `0..i-1` before applying to canonical state.
 
+#[cfg(feature = "rayon")]
 use ethrex_common::Address;
-use ethrex_common::types::Transaction;
-use ethrex_common::types::block_access_list::BlockAccessList;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
 #[cfg(feature = "rayon")]
 use ethrex_common::seeded_hash::SeededHashMap;
+#[cfg(feature = "rayon")]
+use ethrex_common::types::Transaction;
+#[cfg(feature = "rayon")]
+use ethrex_common::types::block_access_list::BlockAccessList;
+#[cfg(feature = "rayon")]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Minimum total validated captures before Level-1 re-speculation throttling (`reexec_tripped`)
 /// can halt Wave 2, `SpeculativeSlotIndex`, and Core-0 overlay publishing on conflict storms.
+#[cfg(feature = "rayon")]
 pub(crate) const REEXEC_BREAKER_MIN_SAMPLES: usize = 48;
 
 /// Minimum total validated captures before Level-2 full-block fallback (`circuit_tripped`) can
 /// also halt Wave-1 speculative warming on hostile ~100%-conflict DoS blocks (Codex `6.3`
 /// anti-DoS guardrail). Requiring `holds_passed <= 2` across `>= 64` samples (`>= 96.9%` conflict
 /// rate) guarantees mixed Mainnet blocks (30–60% reuse) never lose independent Wave-1 hits.
+#[cfg(feature = "rayon")]
 pub(crate) const CIRCUIT_BREAKER_MIN_SAMPLES: usize = 64;
 
 /// Maximum `holds_passed` allowed for Level-2 full-block Wave-1 shutdown at
 /// [`CIRCUIT_BREAKER_MIN_SAMPLES`].
+#[cfg(feature = "rayon")]
 pub(crate) const CIRCUIT_BREAKER_MAX_HITS: usize = 2;
 
 /// Minimum total speculative-forwarded captures before `SpeculativeSlotIndex` can be throttled.
+#[cfg(feature = "rayon")]
 pub(crate) const SPEC_FWD_THROTTLE_MIN_SAMPLES: usize = 16;
 
 /// Minimum total Wave-2 rewarmed captures before Wave-2 throttling activates.
+#[cfg(feature = "rayon")]
 pub(crate) const WAVE2_THROTTLE_MIN_SAMPLES: usize = 32;
 
 /// Lock-free per-block conflict circuit breaker shared between Core 0 and all speculative warmer
@@ -47,6 +55,7 @@ pub(crate) const WAVE2_THROTTLE_MIN_SAMPLES: usize = 32;
 /// - Level-2 (`circuit_tripped`) trips on genuinely hostile ~100%-conflict DoS blocks (`>= 64`
 ///   samples with `<= 2` total hits, i.e. `>= 96.9%` conflict rate), cleanly halting Wave-1
 ///   speculative warming as well so worst-case blocks stay near `1.0×` sequential Core-0 speed.
+#[cfg(feature = "rayon")]
 #[derive(Default)]
 pub(crate) struct ConflictCircuitBreaker {
     holds_passed: AtomicUsize,
@@ -64,6 +73,7 @@ pub(crate) struct ConflictCircuitBreaker {
 
 /// Action signals returned by [`ConflictCircuitBreaker::record_outcome`] so the caller can
 /// immediately disable `SpeculativeSlotIndex` or wake sleeping workers on state transitions.
+#[cfg(feature = "rayon")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CircuitBreakerTransition {
     pub newly_reexec_tripped: bool,
@@ -72,7 +82,21 @@ pub(crate) struct CircuitBreakerTransition {
     pub newly_throttled_wave2: bool,
 }
 
+#[cfg(feature = "rayon")]
 impl ConflictCircuitBreaker {
+    /// Raw atomic flag for Level-1 (`reexec_tripped`) so Wave-2 `AtomicCancel` can abort
+    /// active re-executions immediately when Level 1 trips.
+    #[inline]
+    pub(crate) fn reexec_tripped_flag(&self) -> &AtomicBool {
+        &self.reexec_tripped
+    }
+
+    /// Raw atomic flag for Level-2 (`circuit_tripped`) so Wave-1 `AtomicCancel` can abort
+    /// active speculative executions immediately when Level 2 trips.
+    #[inline]
+    pub(crate) fn circuit_tripped_flag(&self) -> &AtomicBool {
+        &self.circuit_tripped
+    }
     /// Level-1 trip: halts Wave 2, `SpeculativeSlotIndex`, and Core-0 overlay publishing on
     /// high-conflict storms while keeping 1× Wave-1 reuse active for independent transactions.
     #[inline]
@@ -411,7 +435,7 @@ impl BlockExecutionPlan {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rayon"))]
 mod tests {
     use super::*;
     use ethrex_common::U256;
@@ -650,27 +674,31 @@ mod tests {
         assert_eq!(wave0, vec![1, 0]);
         assert_eq!(wave1, vec![2, 3]);
 
-        // Coinbase balance changes (e.g., direct ETH transfer followed by coinbase spend) MUST be
-        // conservatively preserved in the unseeded write-dependency DAG.
-        bal.add_account_changes(AccountChanges {
+        // Two otherwise independent transactions connected ONLY by coinbase balance changes
+        // (e.g., direct ETH transfer to coinbase followed by a coinbase-originated spend) MUST
+        // form 2 unseeded dependency waves and 1 seeded wave.
+        let mut cb_only_bal = BlockAccessList::default();
+        cb_only_bal.add_account_changes(AccountChanges {
             address: coinbase,
             balance_changes: vec![
                 BalanceChange {
-                    block_access_index: 2,
-                    post_balance: U256::from(200u64),
+                    block_access_index: 1,
+                    post_balance: U256::from(500u64),
                 },
                 BalanceChange {
-                    block_access_index: 4,
-                    post_balance: U256::from(100u64),
+                    block_access_index: 2,
+                    post_balance: U256::from(300u64),
                 },
             ],
             ..Default::default()
         });
-        let cb_dep_plan = BlockExecutionPlan::plan_from_bal(&bal, &gas, coinbase, false);
-        // tx 1 -> tx 3 edge still fits in 2 waves (tx 1 in wave 0, tx 3 in wave 1), while seeded
-        // BAL execution stays 1 wave.
-        assert_eq!(cb_dep_plan.waves.len(), 2);
-        let seeded_with_cb = BlockExecutionPlan::plan_from_bal(&bal, &gas, coinbase, true);
-        assert_eq!(seeded_with_cb.waves.len(), 1);
+        let cb_only_unseeded =
+            BlockExecutionPlan::plan_from_bal(&cb_only_bal, &[100_000, 100_000], coinbase, false);
+        assert_eq!(cb_only_unseeded.waves.len(), 2);
+        assert_eq!(cb_only_unseeded.waves[0][0].tx_indices, vec![0]);
+        assert_eq!(cb_only_unseeded.waves[1][0].tx_indices, vec![1]);
+        let cb_only_seeded =
+            BlockExecutionPlan::plan_from_bal(&cb_only_bal, &[100_000, 100_000], coinbase, true);
+        assert_eq!(cb_only_seeded.waves.len(), 1);
     }
 }
