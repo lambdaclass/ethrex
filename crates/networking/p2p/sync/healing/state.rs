@@ -105,7 +105,11 @@ pub async fn heal_state_trie_wrap(
 /// Returns true if healing was fully completed or false if we need to resume healing on the next sync cycle
 /// This method also stores modified storage roots in the db for heal_storage_trie
 /// Note: downloaders only gets updated when heal_state_trie, once per snap cycle
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::too_many_arguments
+)]
 async fn heal_state_trie(
     state_root: H256,
     store: Store,
@@ -436,6 +440,7 @@ fn heal_state_batch(
     Ok(batch)
 }
 
+#[allow(clippy::arithmetic_side_effects)]
 fn commit_node(
     node: Node,
     path: &Nibbles,
@@ -469,6 +474,7 @@ fn commit_node(
 }
 
 /// Returns the partial paths to the node's children if they are not already part of the trie state
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub fn node_pending_children(
     node: &Node,
     path: &Nibbles,

@@ -330,6 +330,7 @@ impl TxAdmissionLimiter {
 
     /// Synchronously attempts to reserve queue capacity for an unsolicited detached
     /// `Message::Transactions` batch from `peer_id` BEFORE spawning any async task.
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn try_reserve_detached(
         &self,
         peer_id: H256,
@@ -382,6 +383,7 @@ impl TxAdmissionLimiter {
     /// Synchronously attempts to reserve queue capacity for a requested
     /// `PooledTransactions{,72}` regular-tx run. Uses the full queue budget (including the
     /// headroom reserved away from unsolicited detached broadcasts).
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn try_reserve_pooled(
         &self,
         batch_bytes: usize,
@@ -417,6 +419,7 @@ impl TxAdmissionLimiter {
     /// unwinds on panic) and are released immediately if Tokio fails to spawn a blocking worker.
     /// Once spawned, awaits worker exit so callers observe terminal progress and never race with
     /// an in-flight transaction admission.
+    #[allow(clippy::arithmetic_side_effects)]
     pub async fn run_quantum<T, F>(
         &self,
         reservation: &TxAdmissionReservation,

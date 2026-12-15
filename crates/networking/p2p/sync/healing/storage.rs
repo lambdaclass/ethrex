@@ -161,6 +161,11 @@ impl Ord for DepthOrderedRequest {
 /// - When a node is downloaded:
 ///    - if it has no missing children, we store it in the db
 ///    - if the node has missing children, we store it in our healing_queue, which is preserved between calls
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::expect_used
+)]
 pub async fn heal_storage_trie(
     state_root: H256,
     storage_accounts: &AccountStorageRoots,
@@ -381,6 +386,7 @@ pub async fn heal_storage_trie(
 }
 
 /// it grabs N peers to ask for data
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 async fn ask_peers_for_nodes(
     download_queue: &mut BinaryHeap<DepthOrderedRequest>,
     requests: &mut HashMap<u64, InflightRequest>,
@@ -480,6 +486,7 @@ fn create_node_requests(node_requests: Vec<NodeRequest>) -> (Vec<Vec<Bytes>>, Ve
     (result, inflight_request)
 }
 
+#[allow(clippy::arithmetic_side_effects)]
 async fn zip_requeue_node_responses_score_peer(
     requests: &mut HashMap<u64, InflightRequest>,
     peer_handler: &mut PeerHandler,
@@ -574,7 +581,7 @@ async fn zip_requeue_node_responses_score_peer(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)]
 fn process_node_responses(
     node_processing_queue: &mut Vec<NodeResponse>,
     download_queue: &mut BinaryHeap<DepthOrderedRequest>,
@@ -641,6 +648,7 @@ fn process_node_responses(
     Ok(())
 }
 
+#[allow(clippy::expect_used)]
 fn get_initial_downloads(
     store: &Store,
     state_root: H256,
@@ -676,6 +684,7 @@ fn get_initial_downloads(
 
 /// Returns the full paths to the node's missing children and grandchildren
 /// and the number of direct missing children
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub fn determine_pending_children(
     node_response: &NodeResponse,
     store: &Store,
@@ -754,6 +763,7 @@ pub fn determine_pending_children(
     Ok((paths, count))
 }
 
+#[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
 fn commit_node(
     node: &NodeResponse,
     healing_queue: &mut StorageHealingQueue,

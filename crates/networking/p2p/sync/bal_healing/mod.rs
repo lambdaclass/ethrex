@@ -126,6 +126,7 @@ pub fn try_apply_bal_block(
 /// so far — the caller compares against the target and falls back to snap/1
 /// trie healing for the remainder. Fatal conditions (chain reorg detected,
 /// internal store errors) propagate via `Err`.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub async fn advance_state_via_bals(
     store: &Store,
     peers: &mut PeerHandler,

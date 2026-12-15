@@ -1,4 +1,16 @@
 #![cfg_attr(not(feature = "std"), no_std)]
+// Tests may panic: the crate's panic lints (see Cargo.toml) apply to the code they test.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unwrap_used,
+    )
+)]
 // In no_std builds the per-node hash cache (`OnceLock`) is a non-atomic, `!Sync`
 // cell (see `node::OnceLock`), which makes `Node` `!Sync` and trips
 // `arc_with_non_send_sync` on the `Arc<Node>` in `NodeRef`. The `Arc` is
@@ -122,6 +134,7 @@ impl DeferredTrieNodes {
     /// in-memory [`NodeRef::Node`] subtrees, with allocator size-class + metadata headroom),
     /// excluding `size_of::<Self>()` (which the caller accounts for once when boxing). Stops
     /// early and returns `None` as soon as the running total exceeds `budget`.
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn estimated_bytes_bounded(&self, budget: usize) -> Option<usize> {
         #[inline]
         fn alloc_bound(bytes: usize) -> usize {
@@ -263,6 +276,7 @@ impl Trie {
     }
 
     /// Retrieve an RLP-encoded value from the trie given its RLP-encoded path.
+    #[allow(clippy::indexing_slicing)]
     pub fn get(&self, pathrlp: &[u8]) -> Result<Option<ValueRLP>, TrieError> {
         if self.db.supports_flatkeyvalue() {
             let path = Nibbles::from_bytes(pathrlp);
@@ -317,6 +331,7 @@ impl Trie {
     }
 
     /// Insert an RLP-encoded value into the trie.
+    #[allow(clippy::indexing_slicing)]
     pub fn insert(&mut self, path: PathRLP, value: ValueRLP) -> Result<(), TrieError> {
         let mut stack_nibbles = [0u8; 65];
         let heap_nibbles;
@@ -350,6 +365,7 @@ impl Trie {
     /// Intended for callers (such as the streaming merkleizer's shard workers) that track
     /// tombstones externally in a bounded-growth ordered set and never read back mutated keys
     /// through `Trie::get`, avoiding internal `FxHashSet` resize/rehash spikes on hot workers.
+    #[allow(clippy::indexing_slicing)]
     pub fn insert_untracked(&mut self, path: PathRLP, value: ValueRLP) -> Result<(), TrieError> {
         let mut stack_nibbles = [0u8; 65];
         let heap_nibbles;
@@ -410,6 +426,7 @@ impl Trie {
     /// (flat-KV DB, pending removals, or root is not a `BranchNode`), allowing callers to fall
     /// back to sequential `get`/`insert`.
     #[cfg(all(feature = "std", not(target_os = "zkvm")))]
+    #[allow(clippy::as_conversions, clippy::expect_used, clippy::indexing_slicing)]
     pub fn try_update_branch_buckets_parallel<T, E, F>(
         &mut self,
         entries: &[([u8; 32], T)],
@@ -548,6 +565,7 @@ impl Trie {
     /// No-op if `sorted_paths` is empty or if the trie's root is empty/inline.
     /// Continues batch-fetching unresolved descendants even when `self.root` is
     /// already resolved by an earlier streaming batch.
+    #[allow(clippy::indexing_slicing)]
     pub fn prefetch_sorted(&mut self, sorted_paths: &[Nibbles]) -> Result<(), TrieError> {
         if sorted_paths.is_empty() {
             return Ok(());
@@ -999,6 +1017,7 @@ impl Trie {
     /// Note: This method has a different behavior in regard to non-existent trie root nodes. Normal
     ///   behavior is to return `Err(InconsistentTrie)`, but this method will return
     ///   `Ok(Vec::new())` instead.
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     pub fn get_proof(&self, path: &[u8]) -> Result<Vec<NodeRLP>, TrieError> {
         if self.root.is_valid() {
             let hash = self.root.compute_hash(&NativeCrypto);
@@ -1161,6 +1180,7 @@ impl Trie {
 
         /// Key nibbles a leaf spells. A decoded leaf path ends with the 16
         /// terminator, which is not a key nibble.
+        #[allow(clippy::arithmetic_side_effects)]
         fn leaf_path_len(leaf: &LeafNode) -> usize {
             leaf.partial.len() - usize::from(leaf.partial.is_leaf())
         }
@@ -1184,6 +1204,7 @@ impl Trie {
 
         /// Checks an extension on its own and returns the nibbles left after
         /// its path. Its child is checked to be a branch where it is decoded.
+        #[allow(clippy::arithmetic_side_effects)]
         fn check_extension(ext: &ExtensionNode, remaining: usize) -> Result<usize, TrieError> {
             if ext.prefix.is_empty() {
                 return Err(TrieError::MalformedNode("extension has an empty path"));
@@ -1206,6 +1227,7 @@ impl Trie {
         /// leaves it encoded. Its own children are inline too, since a hash
         /// reference alone takes 33 bytes.
         #[cold]
+        #[allow(clippy::arithmetic_side_effects)]
         fn check_inline(encoded: &NodeHash, remaining: usize) -> Result<bool, TrieError> {
             match Node::decode(encoded.as_ref())? {
                 Node::Leaf(leaf) => {
@@ -1237,6 +1259,7 @@ impl Trie {
             }
         }
 
+        #[allow(clippy::arithmetic_side_effects)]
         fn get_embedded_node_committed(
             all_nodes: &FxHashMap<H256, Node>,
             cur_node: &Node,
@@ -1337,6 +1360,7 @@ impl Trie {
     }
 
     /// Builds an in-memory trie from the given elements and returns its hash
+    #[allow(clippy::unwrap_used)]
     pub fn compute_hash_from_unsorted_iter(
         iter: impl Iterator<Item = (PathRLP, ValueRLP)>,
         crypto: &(impl Crypto + ?Sized),
@@ -1382,6 +1406,7 @@ impl Trie {
             _ => return Ok(vec![]),
         };
 
+        #[allow(clippy::as_conversions, clippy::indexing_slicing)]
         fn get_node_inner(
             db: &dyn TrieDB,
             current_path: Nibbles,
@@ -1498,6 +1523,7 @@ impl Trie {
     /// after syncing operations.
     /// Note: this operation validates the hashes because the iterator uses
     /// get_node_checked. We shouldn't downgrade that to the unchecked version
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn validate(self) -> Result<(), TrieError> {
         let mut expected_count = if self.root.is_valid() { 1 } else { 0 };
         for (_, node) in self.into_iter() {
@@ -1527,6 +1553,7 @@ impl Trie {
     /// Validate the trie structure in parallel by splitting at the root branch node.
     /// Each of the root's 16 subtrees is validated independently using rayon.
     #[cfg(feature = "std")]
+    #[allow(clippy::as_conversions)]
     pub fn validate_parallel(self) -> Result<(), TrieError> {
         use rayon::prelude::*;
 
@@ -1569,6 +1596,7 @@ impl Trie {
 /// match `prefix`. Because `sorted_paths` is lexicographically sorted and every element
 /// already shares the same prefix up to `depth`, matching paths are always contiguous.
 #[inline]
+#[allow(clippy::indexing_slicing)]
 fn matching_prefix_subslice<'a>(
     sorted_paths: &'a [Nibbles],
     depth: usize,
@@ -1651,6 +1679,7 @@ std::thread_local! {
 }
 
 #[inline]
+#[allow(clippy::expect_used)]
 fn with_prefetch_scratch<R>(f: impl FnOnce(&mut PrefetchScratch) -> R) -> R {
     #[cfg(feature = "std")]
     {
@@ -1710,6 +1739,11 @@ impl ExactSizeIterator for PrefetchResults {}
 /// `NodeRef::Hash` child path into `path_arena` / `out_ranges`, stopping the recursion
 /// at the first unresolved node in each branch (already-resolved descendants, if any,
 /// are explored further in the same call). Performs zero per-node heap allocations.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 fn collect_prefetch_targets(
     node: &Node,
     sorted_paths: &[Nibbles],
@@ -1785,6 +1819,11 @@ fn collect_prefetch_targets(
 
 /// Like [`collect_prefetch_targets`], also recording each unresolved child's expected
 /// `NodeHash::Hashed` for [`TrieDB::multi_get_decoded_expected_slices`].
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 fn collect_prefetch_targets_expected(
     node: &Node,
     sorted_paths: &[Nibbles],
@@ -1862,6 +1901,11 @@ fn collect_prefetch_targets_expected(
 /// hash-preservingly, exactly as `NodeRef::get_node_mut` installs a single
 /// resolved node. On a `None`/empty result the ref is left untouched (absent
 /// path); the subsequent `insert` will create it.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 fn install_prefetch_targets<I>(
     node: &mut Node,
     depth: usize,
@@ -1950,6 +1994,7 @@ where
 /// Validate a subtree rooted at `start_ref`, checking that all referenced nodes exist
 /// and their hashes match.
 #[cfg(feature = "std")]
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 fn validate_subtree(
     db: &dyn TrieDB,
     start_path: Nibbles,

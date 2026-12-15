@@ -491,6 +491,7 @@ impl SyncTargetGuard {
     /// Like [`Self::acquire_fcu_if_extending`], also returning the exact `approved_rev` validated
     /// under `Store::lock_fcu` so callers never sample a fresh revision later when publishing an
     /// earlier decision (such as `max_reorg_depth` rejection).
+    #[allow(clippy::arithmetic_side_effects)]
     pub(crate) async fn acquire_fcu_if_extending_with_rev(
         &self,
         store: &Store,
@@ -540,6 +541,7 @@ impl SyncTargetGuard {
     /// Distinguishes proven incompatibility ([`SnapPivotLockOutcome::CompetingBranch`], where
     /// incompatible checkpoints should be cleared) from transient/inconclusive failures
     /// ([`SnapPivotLockOutcome::Inconclusive`], where valid checkpoints must be preserved).
+    #[allow(clippy::arithmetic_side_effects)]
     pub(crate) async fn acquire_fcu_for_snap_pivot(
         &self,
         store: &Store,
@@ -692,6 +694,7 @@ impl SyncTargetGuard {
         }
     }
 
+    #[allow(clippy::arithmetic_side_effects)]
     pub(crate) async fn resolve_eligibility_outside_lock_detailed(
         &self,
         store: &Store,
@@ -1029,7 +1032,12 @@ impl SyncTargetGuard {
 
 /// Performs full sync from the local chain up to `sync_head`, guarding against both concurrent
 /// authoritative FCU epoch advances and replacement `SYNCING` targets via `target`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing,
+    clippy::too_many_arguments
+)]
 pub(crate) async fn sync_cycle_full_with_target(
     peers: &mut PeerHandler,
     blockchain: Arc<Blockchain>,
@@ -2017,7 +2025,7 @@ fn check_batch_publish_eligibility(
 /// Resolves any replacement-target ancestry OUTSIDE `Store::lock_fcu`, acquires `fcu_lock`,
 /// revalidates `(epoch, rev)` in O(1), and evaluates [`check_batch_publish_eligibility`].
 /// Retries up to 4 times if another replacement target arrives while acquiring `fcu_lock`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)]
 async fn acquire_fcu_and_check_eligibility(
     store: &Store,
     mut peers: Option<&mut PeerHandler>,
@@ -2161,6 +2169,7 @@ async fn publish_synced_batch(
     Ok(BatchPublishOutcome::Published)
 }
 
+#[allow(clippy::as_conversions, clippy::indexing_slicing)]
 async fn add_blocks_in_batch(
     blockchain: Arc<Blockchain>,
     cancel_token: CancellationToken,

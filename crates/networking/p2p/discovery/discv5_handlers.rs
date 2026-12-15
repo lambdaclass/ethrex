@@ -67,6 +67,7 @@ impl DiscoveryServer {
         }
     }
 
+    #[allow(clippy::expect_used)]
     async fn discv5_handle_ordinary(
         &mut self,
         packet: Packet,
@@ -126,6 +127,7 @@ impl DiscoveryServer {
         self.discv5_handle_message(ordinary, addr, None).await
     }
 
+    #[allow(clippy::expect_used)]
     async fn discv5_handle_who_are_you(
         &mut self,
         packet: Packet,
@@ -182,6 +184,7 @@ impl DiscoveryServer {
             .await
     }
 
+    #[allow(clippy::expect_used)]
     async fn discv5_handle_handshake(
         &mut self,
         packet: Packet,
@@ -267,6 +270,7 @@ impl DiscoveryServer {
         Ok(())
     }
 
+    #[allow(clippy::expect_used)]
     pub(crate) async fn discv5_lookup(&mut self) -> Result<(), DiscoveryServerError> {
         if self.discv5.is_none() {
             return Ok(());
@@ -357,6 +361,7 @@ impl DiscoveryServer {
         Ok(())
     }
 
+    #[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
     fn discv5_build_find_node_for_target(&self, target: H256, node: &Node) -> Message {
         let center_distance = distance(&target, &node.node_id()) as u8;
         let mut distances = Vec::new();
@@ -440,6 +445,7 @@ impl DiscoveryServer {
         Ok(())
     }
 
+    #[allow(clippy::as_conversions)]
     async fn discv5_handle_find_node(
         &mut self,
         find_node_message: FindNodeMessage,
@@ -565,6 +571,7 @@ impl DiscoveryServer {
         Ok(())
     }
 
+    #[allow(clippy::expect_used)]
     async fn discv5_send_ordinary(
         &mut self,
         message: Message,
@@ -635,6 +642,7 @@ impl DiscoveryServer {
         }
     }
 
+    #[allow(clippy::expect_used)]
     async fn discv5_send_ordinary_to(
         &mut self,
         message: Message,
@@ -670,6 +678,7 @@ impl DiscoveryServer {
         Ok(())
     }
 
+    #[allow(clippy::expect_used)]
     async fn discv5_send_handshake(
         &mut self,
         message: Message,
@@ -725,6 +734,7 @@ impl DiscoveryServer {
         Ok(())
     }
 
+    #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
     pub async fn discv5_send_who_are_you(
         &mut self,
         nonce: [u8; 12],

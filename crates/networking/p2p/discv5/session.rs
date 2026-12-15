@@ -16,6 +16,7 @@ pub struct Session {
 }
 
 /// Builds the challenge-data from a WHOAREYOU packet
+#[allow(clippy::arithmetic_side_effects)]
 pub fn build_challenge_data(masking_iv: &[u8], static_header: &[u8], authdata: &[u8]) -> Vec<u8> {
     let mut data = Vec::with_capacity(masking_iv.len() + static_header.len() + authdata.len());
     data.extend_from_slice(masking_iv);
@@ -31,6 +32,7 @@ pub fn build_challenge_data(masking_iv: &[u8], static_header: &[u8], authdata: &
 /// - `node_id_b`: The recipient's node ID
 /// - `challenge_data`: The challenge data from WHOAREYOU
 /// - `is_initiator`: True if we are the initiator (node A), false if recipient (node B)
+#[allow(clippy::expect_used)]
 pub fn derive_session_keys(
     secret_key: &SecretKey,
     public_key: &PublicKey,
@@ -69,6 +71,7 @@ pub fn derive_session_keys(
 }
 
 /// Signs the id-signature input used in the handshake
+#[allow(clippy::expect_used)]
 pub fn create_id_signature(
     static_key: &SecretKey,
     challenge_data: &[u8],
@@ -117,6 +120,7 @@ pub fn verify_id_signature(
 /// ecdh(pubkey, privkey) from the spec
 ///
 /// https://github.com/ethereum/devp2p/blob/master/discv5/discv5-theory.md#identity-specific-cryptography-in-the-handshake
+#[allow(clippy::indexing_slicing)]
 fn compressed_shared_secret(dest_pubkey: &PublicKey, ephemeral_key: &SecretKey) -> [u8; 33] {
     let xy_point = shared_secret_point(dest_pubkey, ephemeral_key);
     let mut compressed = [0u8; 33];

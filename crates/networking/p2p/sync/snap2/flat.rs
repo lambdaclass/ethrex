@@ -206,6 +206,7 @@ mod rocksdb_impl {
     impl Iterator for SlotIter<'_> {
         type Item = (H256, Vec<u8>);
 
+        #[allow(clippy::indexing_slicing)]
         fn next(&mut self) -> Option<Self::Item> {
             let (key, value) = match (self.iter.key(), self.iter.value()) {
                 (Some(key), Some(value)) if key.len() == 64 => (key, value),

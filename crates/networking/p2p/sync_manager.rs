@@ -113,7 +113,7 @@ pub struct SyncManager {
 }
 
 impl SyncManager {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)]
     pub async fn new(
         peer_handler: PeerHandler,
         sync_mode: &SyncMode,
@@ -435,6 +435,7 @@ impl SyncManager {
     ///
     /// Steady-state fast path (no outstanding target): a single `AtomicBool::load(Acquire)`
     /// with zero atomic RMWs, zero heap allocation, and no duplicate sync-status notification.
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn clear_superseded_sync_target(&self) {
         if !self.has_sync_target.load(Ordering::SeqCst) {
             return;
@@ -465,6 +466,7 @@ impl SyncManager {
     }
 
     /// Unconditionally clears any outstanding sync target.
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn clear_sync_target(&self) {
         if !self.has_sync_target.load(Ordering::Acquire) {
             return;
@@ -579,6 +581,7 @@ impl SyncManager {
     /// repeated FCUs cannot starve an active reverse header walk or Snap escalation, while
     /// allowing late matching `newPayload` hints to wake or retry an idle/finishing syncer
     /// without relinquishing explicit FCU ownership.
+    #[allow(clippy::arithmetic_side_effects)]
     fn set_head(&self, fcu_head: H256, is_explicit_fcu: bool) -> bool {
         {
             let _guard = self
@@ -754,7 +757,7 @@ async fn resolve_unknown_recovery_status(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)]
 fn spawn_sync_loop(
     runtime: &tokio::runtime::Handle,
     syncer: Arc<Mutex<Syncer>>,
@@ -998,6 +1001,7 @@ async fn was_recently_at_tip(store: &Store) -> bool {
 /// executed (delivered via `engine_newPayload`). Returns true if it did, in which case a
 /// sync cycle would be wasted work. Re-reads the head on every poll so newer FCUs arriving
 /// during the wait are accounted for.
+#[allow(clippy::arithmetic_side_effects)]
 async fn wait_for_newpayload_heal(store: &Store, fcu_head: &ArcSwap<SyncTargetState>) -> bool {
     let deadline = tokio::time::Instant::now() + NEWPAYLOAD_HEAL_WAIT;
     while tokio::time::Instant::now() < deadline {
@@ -1054,6 +1058,7 @@ pub(crate) fn state_sync_needs_trie_nodes(
 /// Fetches the bodies of `hashes` from peers, each checked against its stored header,
 /// and stores them. `Ok(false)` when a header is not stored or peers did not serve
 /// every body.
+#[allow(clippy::indexing_slicing)]
 async fn fetch_and_store_bodies(
     peers: &PeerHandler,
     store: &Store,

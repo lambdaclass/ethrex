@@ -172,6 +172,7 @@ impl SnapBlockSyncState {
         self.verified_contiguous = true;
     }
 
+    #[allow(clippy::as_conversions)]
     fn numbers_and_hashes_for_pivot(&self, pivot_header: &BlockHeader) -> Vec<(u64, H256)> {
         self.block_hashes
             .iter()
@@ -305,6 +306,11 @@ impl SnapBlockSyncState {
     /// Distinguishes peer range faults ([`PivotAppendOutcome::InvalidRange`]) from target
     /// supersession / reorg-depth policy rejection ([`PivotAppendOutcome::PolicyOrTargetRejected`])
     /// so `update_pivot` never penalizes honest peers for local policy/supersession aborts.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::indexing_slicing
+    )]
     async fn validate_and_append_pivot_headers(
         &mut self,
         peers: &mut PeerHandler,
@@ -677,7 +683,11 @@ fn should_fallback_to_full_sync(
 }
 
 /// Performs snap sync cycle - fetches state via snap protocol while downloading blocks in parallel
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::too_many_arguments
+)]
 pub(crate) async fn sync_cycle_snap_with_target(
     peers: &mut PeerHandler,
     blockchain: Arc<Blockchain>,
@@ -1686,7 +1696,7 @@ pub(crate) async fn sync_cycle_snap_with_target(
 }
 
 /// Main snap sync logic - downloads state via snap protocol
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)]
 pub(crate) async fn snap_sync(
     peers: &mut PeerHandler,
     store: &Store,
@@ -2343,6 +2353,7 @@ async fn finish_snap_sync(
 /// Computes the lowest block height whose stored canonical bodies form a contiguous run ending at
 /// `pivot_number`, accurately reflecting header-only suffixes created by Snap recovery from a
 /// nonzero canonical anchor (even when block 1 still has a body on the shared ancestor chain).
+#[allow(clippy::arithmetic_side_effects)]
 async fn compute_recovered_body_frontier(
     store: &Store,
     pivot_number: u64,
@@ -2436,7 +2447,11 @@ async fn promote_staged_fullsync_headers(
 ///
 /// Returns `Ok(None)` if cancelled, superseded, or unable to connect to a canonical anchor so a
 /// mixed-branch canonical mapping is never published.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::too_many_arguments
+)]
 async fn ensure_contiguous_pivot_chain(
     store: &Store,
     mut peers: Option<&mut PeerHandler>,
@@ -2689,6 +2704,7 @@ async fn ensure_contiguous_pivot_chain(
 /// Computes in O(1) whether publishing `chain_desc` (newest -> oldest, contiguous parent-linked,
 /// anchored at canonical `anchor_height`) would exceed the configured `--max-reorg-depth` ceiling
 /// relative to the current canonical head.
+#[allow(clippy::as_conversions, clippy::indexing_slicing)]
 fn exceeds_max_reorg_depth(
     store: &Store,
     chain_desc: &[(u64, H256)],
@@ -2770,7 +2786,7 @@ async fn publish_snap_pivot_if_current(
     .is_some())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)]
 async fn publish_snap_pivot_if_current_with_callback(
     store: &Store,
     mut peers: Option<&mut PeerHandler>,
@@ -2928,6 +2944,7 @@ async fn publish_snap_pivot_if_current_with_callback(
 /// descendant target revisions — deferring final revision/ancestry authorization to the locked
 /// publication path (`publish_snap_pivot_if_current_with_callback`) so an advancing chain does
 /// not abort Snap completion right before publication.
+#[allow(clippy::arithmetic_side_effects)]
 async fn fetch_single_block_body(
     header: &BlockHeader,
     mut peers: PeerHandler,
@@ -2957,6 +2974,7 @@ async fn fetch_single_block_body(
     }
 }
 
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub async fn update_pivot(
     block_number: u64,
     block_timestamp: u64,
@@ -3394,6 +3412,7 @@ pub fn block_is_stale(block_header: &BlockHeader) -> bool {
     is_stale
 }
 
+#[allow(clippy::arithmetic_side_effects)]
 pub fn calculate_staleness_timestamp(timestamp: u64) -> u64 {
     timestamp + staleness_window()
 }
@@ -3404,6 +3423,7 @@ pub fn calculate_staleness_timestamp(timestamp: u64) -> u64 {
 /// The staleness check and the figure reported in diagnostics have to come from
 /// here and not be spelled out twice, or they drift apart the moment the block
 /// time is not the mainnet 12s.
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 fn staleness_window() -> u64 {
     (*SNAP_LIMIT as u64) * *SECONDS_PER_BLOCK
 }
@@ -3449,6 +3469,7 @@ async fn snap2_peer_available(peers: &PeerHandler) -> bool {
         .unwrap_or(false)
 }
 
+#[allow(clippy::expect_used)]
 pub async fn validate_state_root(store: Store, state_root: H256) -> bool {
     info!("Starting validate_state_root");
     let validated = tokio::task::spawn_blocking(move || {
@@ -3469,6 +3490,7 @@ pub async fn validate_state_root(store: Store, state_root: H256) -> bool {
     validated.is_ok()
 }
 
+#[allow(clippy::expect_used)]
 pub async fn validate_storage_root(store: Store, state_root: H256) -> bool {
     info!("Starting validate_storage_root");
     let is_valid = tokio::task::spawn_blocking(move || {
@@ -3497,6 +3519,7 @@ pub async fn validate_storage_root(store: Store, state_root: H256) -> bool {
     is_valid.is_ok()
 }
 
+#[allow(clippy::expect_used)]
 pub fn validate_bytecodes(store: Store, state_root: H256) -> bool {
     info!("Starting validate_bytecodes");
     let mut is_valid = true;
@@ -3783,6 +3806,7 @@ async fn scan_accounts(
 /// to; accounts absent from it hold no storage and are written through
 /// unchanged.
 #[cfg(feature = "rocksdb")]
+#[allow(clippy::expect_used)]
 async fn insert_accounts(
     store: Store,
     storage_roots: &BTreeMap<H256, H256>,
@@ -3835,6 +3859,11 @@ async fn insert_accounts(
 /// (see [`insert_accounts`]): the served roots come from a spread of pivots and
 /// only the reconstructed ones are consistent with the slots actually held.
 #[cfg(feature = "rocksdb")]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::expect_used
+)]
 async fn insert_storages(
     store: Store,
     accounts_with_storage: BTreeSet<H256>,
@@ -3859,6 +3888,7 @@ async fn insert_storages(
     impl<'a> Iterator for RocksDBIterator<'a> {
         type Item = (H256, Vec<u8>);
 
+        #[allow(clippy::indexing_slicing)]
         fn next(&mut self) -> Option<Self::Item> {
             if !self.iter.valid() {
                 return None;

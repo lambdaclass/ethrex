@@ -75,6 +75,7 @@ pub async fn process_account_range_request(
     process_account_range_request_bounded(request, store, &limiter, &cancel).await
 }
 
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub async fn process_account_range_request_bounded(
     request: GetAccountRange,
     store: Store,
@@ -139,6 +140,7 @@ pub async fn process_storage_ranges_request(
     process_storage_ranges_request_bounded(request, store, &limiter, &cancel).await
 }
 
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub async fn process_storage_ranges_request_bounded(
     request: GetStorageRanges,
     store: Store,
@@ -264,6 +266,7 @@ pub async fn process_byte_codes_request(
     process_byte_codes_request_bounded(request, store, &limiter, &cancel).await
 }
 
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub async fn process_byte_codes_request_bounded(
     request: GetByteCodes,
     store: Store,
@@ -311,6 +314,11 @@ pub async fn process_trie_nodes_request(
     process_trie_nodes_request_bounded(request, store, &limiter, &cancel).await
 }
 
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 pub async fn process_trie_nodes_request_bounded(
     request: GetTrieNodes,
     store: Store,
