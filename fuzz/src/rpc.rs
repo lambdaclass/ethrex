@@ -399,7 +399,12 @@ impl RpcHarness {
                 .expect("harness block becomes the head");
         }
         let peer_handler = match previous.and_then(|previous| previous.peer_handler.clone()) {
-            Some(peer_handler) => peer_handler,
+            // The same peer actors, but a forkchoice head of its own, which the new sync
+            // manager starts from: an earlier context's (or a clone of it) stays its own.
+            Some(mut peer_handler) => {
+                peer_handler.latest_fcu_head = Arc::new(tokio::sync::Mutex::new(H256::zero()));
+                peer_handler
+            }
             None => dummy_peer_handler(store.clone()).await,
         };
         let mut context = context_without_p2p(store).into_detached();
@@ -440,11 +445,6 @@ impl RpcHarness {
     pub fn context(&self) -> RpcApiContext {
         if self.dirty.swap(false, Ordering::SeqCst) {
             let previous = with_fresh_caches(&self.lock());
-            // The new sync manager starts from the peer handler's last forkchoice head,
-            // which an earlier input may have set.
-            if let Some(peer_handler) = &previous.peer_handler {
-                *self.runtime.block_on(peer_handler.latest_fcu_head.lock()) = H256::zero();
-            }
             let (fresh, sync) = self
                 .runtime
                 .block_on(Self::context_over(&self.chain, Some(&previous)));
