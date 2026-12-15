@@ -848,7 +848,8 @@ struct NewPayloadV5Parts<'a> {
 /// parameters that all parse, transactions given as `DATA`, a block access list given as
 /// non-empty `0x`-prefixed hex text whose bytes decode, the payload fields Amsterdam
 /// requires, and well-ordered execution requests. `None` for anything else, all of which
-/// the standard handler answers.
+/// the standard handler answers. The block access list text may be written with JSON
+/// escapes, which only cost a copy of it.
 ///
 /// `Some(Err(_))` is the [`NewPayloadV5Request`] answer to a payload for a fork V5 does not
 /// serve, given before its block access list, which may then be missing or undecodable, or
@@ -896,7 +897,7 @@ fn well_formed_new_payload_v5<'a>(
         // The standard handler also refuses a list that is `null` or not `DATA` when it parses
         // the request, so such a request is left to it too. `null` was read as a missing list
         // above.
-        let well_formed_list = match block_access_list_text {
+        let well_formed_list = match &block_access_list_text {
             Some(text) => is_well_formed_data(text),
             None => serde_json::from_str::<PayloadBlockAccessListField>(payload_text)
                 .is_ok_and(|field| field.block_access_list.is_none()),
@@ -906,7 +907,8 @@ fn well_formed_new_payload_v5<'a>(
     // The header commits to the bytes `hex::decode` reads after exactly one `0x`.
     // `decode_hex_into` would strip any further `0x` that decoder rejects, so such a
     // text, like an empty or odd-length one, is left to the standard handler.
-    let hex_body = block_access_list_text?.strip_prefix("0x")?;
+    let block_access_list_text = block_access_list_text?;
+    let hex_body = block_access_list_text.strip_prefix("0x")?;
     if hex_body.is_empty() || hex_body.len() % 2 != 0 || hex_body.starts_with("0x") {
         return None;
     }
@@ -5125,34 +5127,63 @@ mod tests {
         assert_eq!(update_status, PayloadValidationStatus::Syncing);
     }
 
+    /// A block access list written with JSON escapes is the same list, and the raw-body path
+    /// reads it like any other. Before Amsterdam it answers -38005 before it decodes the
+    /// list, which here is no RLP list: a path that decoded it first would leave the request
+    /// to the standard handler. On Amsterdam it takes the request, which counts as receiving
+    /// its block.
     #[tokio::test]
-    async fn raw_new_payload_v5_left_to_the_standard_handler_counts_as_receiving_its_block() {
+    async fn raw_new_payload_v5_reads_an_escaped_block_access_list() {
+        let escaped_request = |payload: &Value| {
+            let text = serde_json::to_string(payload).unwrap();
+            let escaped = text.replacen(
+                r#""blockAccessList":"0x"#,
+                r#""blockAccessList":"\u0030x"#,
+                1,
+            );
+            assert_ne!(escaped, text, "the block access list must be escaped");
+            request_text_with_ranges(
+                "engine_newPayloadV5",
+                &[
+                    escaped,
+                    "[]".to_string(),
+                    serde_json::to_string(&H256::zero()).unwrap(),
+                    "[]".to_string(),
+                ],
+            )
+        };
+
+        let mut before_amsterdam = serde_json::json!(ExecutionPayload {
+            timestamp: 12,
+            ..v5_payload()
+        });
+        // "0x01" is no RLP list.
+        before_amsterdam["blockAccessList"] = "0x01".into();
+        let (body, ranges) = escaped_request(&before_amsterdam);
+        let osaka = amsterdam_store(false).await.get_chain_config();
+        assert!(matches!(
+            well_formed_new_payload_v5(&body, &ranges, &Arc::default(), &osaka),
+            Some(Err(RpcErr::UnsupportedFork(_)))
+        ));
+        let (standard, _) = auth_response(&body, false, false).await;
+        let (fast, _) = auth_response(&body, false, true).await;
+        assert_eq!(standard, fast);
+        let response: Value = serde_json::from_slice(&fast).unwrap();
+        assert_eq!(response["error"]["code"], -38005, "{response}");
+
         let (block, _, _) = amsterdam_block(0).await;
         let store = amsterdam_store(true).await;
         let child =
             child_of_a_parent_without_state(&store, &block, Some(BlockAccessList::default())).await;
         let ctx = default_context_with_storage(store).await;
-        // A block access list written with a JSON escape is the same list, but the fast
-        // path only borrows the text, so it leaves the request to the standard handler.
-        let payload = serde_json::to_string(&child).unwrap().replacen(
-            r#""blockAccessList":"0x"#,
-            r#""blockAccessList":"\u0030x"#,
-            1,
-        );
-        assert!(payload.contains(r#"\u0030x"#));
-        let (body, ranges) = request_text_with_ranges(
-            "engine_newPayloadV5",
-            &[
-                payload,
-                "[]".to_string(),
-                serde_json::to_string(&H256::zero()).unwrap(),
-                "[]".to_string(),
-            ],
-        );
+        let (body, ranges) = escaped_request(&serde_json::json!(child));
         let chain_config = ctx.storage.get_chain_config();
         assert!(
-            well_formed_new_payload_v5(&body, &ranges, &Arc::default(), &chain_config).is_none(),
-            "the request must be left to the standard handler"
+            matches!(
+                well_formed_new_payload_v5(&body, &ranges, &Arc::default(), &chain_config),
+                Some(Ok(_))
+            ),
+            "the request must take the fast path"
         );
 
         let (output, update_status) = receiving_until_stashed(
