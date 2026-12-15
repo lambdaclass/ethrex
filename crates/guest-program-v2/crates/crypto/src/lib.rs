@@ -27,6 +27,8 @@ mod bls12_pairing;
 #[cfg(any(test, all(target_os = "zkvm", target_vendor = "zisk")))]
 mod bls12_twist;
 pub mod bls_encoding;
+#[cfg(all(test, feature = "host"))]
+mod difftest;
 #[cfg(any(test, all(target_os = "zkvm", target_vendor = "zisk")))]
 mod bn254_final_exp;
 #[cfg(any(test, all(target_os = "zkvm", target_vendor = "zisk")))]
