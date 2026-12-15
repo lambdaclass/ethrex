@@ -7117,6 +7117,24 @@ impl Database for WarmingStore {
         self.inner.prefetch_storage_batched(keys, measure_io)
     }
 
+    fn prefetch_codes_batched_bounded(
+        &self,
+        code_hashes: &[H256],
+        measure_io: bool,
+        max_bytes: u64,
+    ) -> Result<
+        (
+            u64,
+            usize,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check()?;
+        self.inner
+            .prefetch_codes_batched_bounded(code_hashes, measure_io, max_bytes)
+    }
+
     fn supports_ira_read_arena(&self) -> bool {
         self.inner.supports_ira_read_arena()
     }
@@ -10486,6 +10504,24 @@ impl Database for AbortableStore {
             return None;
         }
         self.inner.peek_account_code(code_hash)
+    }
+
+    fn prefetch_codes_batched_bounded(
+        &self,
+        code_hashes: &[H256],
+        measure_io: bool,
+        max_bytes: u64,
+    ) -> Result<
+        (
+            u64,
+            usize,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check_aborted()?;
+        self.inner
+            .prefetch_codes_batched_bounded(code_hashes, measure_io, max_bytes)
     }
 
     fn supports_ira_read_arena(&self) -> bool {
@@ -16549,12 +16585,15 @@ impl LEVM {
             let remaining = MAX_IRA_FEEDER_CODES - fetched_codes_total;
             let slice = &hashes[..hashes.len().min(remaining)];
             for chunk in slice.chunks(IRA_FEEDER_CODE_CHUNK) {
-                if sync_cancel() || fetched_code_bytes >= MAX_IRA_FEEDER_CODE_BYTES {
+                let remaining_bytes = MAX_IRA_FEEDER_CODE_BYTES.saturating_sub(fetched_code_bytes);
+                if sync_cancel() || remaining_bytes == 0 {
                     return;
                 }
-                match feeder_store.prefetch_codes_batched(chunk, false) {
-                    Ok((bytes_warmed, _)) => {
-                        fetched_codes_total = fetched_codes_total.saturating_add(chunk.len());
+                // Charge attempted hashes unconditionally so failed batches cannot retry past
+                // MAX_IRA_FEEDER_CODES, and enforce hard pre-load + pre-insert byte ceiling.
+                fetched_codes_total = fetched_codes_total.saturating_add(chunk.len());
+                match feeder_store.prefetch_codes_batched_bounded(chunk, false, remaining_bytes) {
+                    Ok((bytes_warmed, _, _)) => {
                         fetched_code_bytes = fetched_code_bytes.saturating_add(bytes_warmed);
                     }
                     Err(_) => return,

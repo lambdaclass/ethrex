@@ -9183,6 +9183,12 @@ impl Store {
         self.backend.ira_activity_counts()
     }
 
+    /// Returns `(primary_waves, mixed_waves, primary_hits, dynamic_hits)` observed by this store's
+    /// Ira Read Arena.
+    pub fn ira_detailed_activity_counts(&self) -> (u64, u64, u64, u64) {
+        self.backend.ira_detailed_activity_counts()
+    }
+
     #[doc(hidden)]
     pub fn set_ira_arena_override(&self, enabled: Option<bool>, recommended: Option<bool>) {
         self.backend.set_ira_arena_override(enabled, recommended);

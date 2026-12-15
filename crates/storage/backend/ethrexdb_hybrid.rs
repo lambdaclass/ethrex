@@ -4815,6 +4815,10 @@ impl StorageBackend for EthrexDbHybridBackend {
         self.ira_pins.activity_counts()
     }
 
+    fn ira_detailed_activity_counts(&self) -> (u64, u64, u64, u64) {
+        self.ira_pins.detailed_activity_counts()
+    }
+
     fn set_ira_arena_override(&self, enabled: Option<bool>, recommended: Option<bool>) {
         let enc = |v: Option<bool>| match v {
             None => 0u8,

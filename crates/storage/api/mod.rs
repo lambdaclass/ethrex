@@ -597,6 +597,10 @@ pub trait StorageBackend: Debug + Send + Sync {
         (0, 0)
     }
 
+    fn ira_detailed_activity_counts(&self) -> (u64, u64, u64, u64) {
+        (0, 0, 0, 0)
+    }
+
     #[doc(hidden)]
     fn set_ira_arena_override(&self, _enabled: Option<bool>, _recommended: Option<bool>) {}
 

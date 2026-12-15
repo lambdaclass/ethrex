@@ -52,14 +52,21 @@ const APPROX_ACCOUNT_ENTRY_BYTES: usize = 160;
 const APPROX_SLOT_ENTRY_BYTES: usize = 112;
 const APPROX_CODE_ENTRY_OVERHEAD: usize = 64;
 
+/// Parses the `ETHREX_IRA_ARENA` kill-switch value.
+/// Returns `false` for `"0"`, `"false"`, `"FALSE"`, `"off"`, `"OFF"` (trimmed); `true` otherwise.
+#[inline]
+pub fn parse_ira_arena_enabled_value(val: Option<&str>) -> bool {
+    val.is_none_or(|v| !matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"))
+}
+
 /// Returns whether the Ira Shared Read Arena is enabled at runtime (`ETHREX_IRA_ARENA`, default true).
+/// Set `ETHREX_IRA_ARENA=0` (or `false` / `off`) to disable the Ira arena completely.
 #[inline]
 pub fn ira_arena_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("ETHREX_IRA_ARENA")
-            .ok()
-            .is_none_or(|v| !matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"))
+        let env_val = std::env::var("ETHREX_IRA_ARENA").ok();
+        parse_ira_arena_enabled_value(env_val.as_deref())
     })
 }
 
@@ -103,8 +110,10 @@ impl Default for IraArenaConfig {
 pub struct IraPinMetrics {
     active_prepared: AtomicUsize,
     active_snapshots: AtomicUsize,
-    total_waves_prepared: AtomicU64,
-    total_arena_hits: AtomicU64,
+    total_primary_waves: AtomicU64,
+    total_mixed_waves: AtomicU64,
+    total_primary_hits: AtomicU64,
+    total_dynamic_hits: AtomicU64,
 }
 
 impl IraPinMetrics {
@@ -125,9 +134,17 @@ impl IraPinMetrics {
 
     #[inline]
     pub fn activity_counts(&self) -> (u64, u64) {
+        let (pw, mw, ph, dh) = self.detailed_activity_counts();
+        (pw.saturating_add(mw), ph.saturating_add(dh))
+    }
+
+    #[inline]
+    pub fn detailed_activity_counts(&self) -> (u64, u64, u64, u64) {
         (
-            self.total_waves_prepared.load(Ordering::Relaxed),
-            self.total_arena_hits.load(Ordering::Relaxed),
+            self.total_primary_waves.load(Ordering::Relaxed),
+            self.total_mixed_waves.load(Ordering::Relaxed),
+            self.total_primary_hits.load(Ordering::Relaxed),
+            self.total_dynamic_hits.load(Ordering::Relaxed),
         )
     }
 
@@ -731,7 +748,7 @@ impl IraReadArena {
 
             self.stats.waves_prepared.fetch_add(1, Ordering::Relaxed);
             self.pins
-                .total_waves_prepared
+                .total_primary_waves
                 .fetch_add(1, Ordering::Relaxed);
             self.stats
                 .accounts_prepared
@@ -765,7 +782,11 @@ impl IraReadArena {
         let Some(ref slab) = self.code_slab else {
             return Ok(0);
         };
-        if code_hashes.is_empty() || self.config.max_codes == 0 || self.is_cancelled(Some(cancel)) {
+        if code_hashes.is_empty()
+            || self.config.max_codes == 0
+            || self.retained_bytes.load(Ordering::Acquire) >= self.config.max_bytes
+            || self.is_cancelled(Some(cancel))
+        {
             return Ok(0);
         }
         let existing_count = self.code_entries.load(Ordering::Acquire);
@@ -891,14 +912,14 @@ impl IraReadArena {
                     .map_err(map_db_err)?;
                 acct_out[i] = v.map(convert_db_account);
                 self.stats.primary_hits.fetch_add(1, Ordering::Relaxed);
-                self.pins.total_arena_hits.fetch_add(1, Ordering::Relaxed);
+                self.pins.total_primary_hits.fetch_add(1, Ordering::Relaxed);
                 self.stats.keys_deduped.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             if has_dynamic && let Some(cached) = self.lookup_dynamic_account(&ah) {
                 acct_out[i] = cached;
                 self.stats.dynamic_hits.fetch_add(1, Ordering::Relaxed);
-                self.pins.total_arena_hits.fetch_add(1, Ordering::Relaxed);
+                self.pins.total_dynamic_hits.fetch_add(1, Ordering::Relaxed);
                 self.stats.keys_deduped.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
@@ -927,14 +948,14 @@ impl IraReadArena {
                     .map_err(map_db_err)?;
                 slot_out[i] = v.map(|be| CommonU256::from_big_endian(&be));
                 self.stats.primary_hits.fetch_add(1, Ordering::Relaxed);
-                self.pins.total_arena_hits.fetch_add(1, Ordering::Relaxed);
+                self.pins.total_primary_hits.fetch_add(1, Ordering::Relaxed);
                 self.stats.keys_deduped.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             if has_dynamic && let Some(cached) = self.lookup_dynamic_slot(&ah, &sh) {
                 slot_out[i] = cached;
                 self.stats.dynamic_hits.fetch_add(1, Ordering::Relaxed);
-                self.pins.total_arena_hits.fetch_add(1, Ordering::Relaxed);
+                self.pins.total_dynamic_hits.fetch_add(1, Ordering::Relaxed);
                 self.stats.keys_deduped.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
@@ -1024,9 +1045,7 @@ impl IraReadArena {
         }
 
         self.stats.waves_prepared.fetch_add(1, Ordering::Relaxed);
-        self.pins
-            .total_waves_prepared
-            .fetch_add(1, Ordering::Relaxed);
+        self.pins.total_mixed_waves.fetch_add(1, Ordering::Relaxed);
         self.stats
             .accounts_prepared
             .fetch_add(miss_accts.len() as u64, Ordering::Relaxed);
@@ -1149,14 +1168,14 @@ impl IraReadArena {
             && let Some(cached) = self.lookup_dynamic_account(hashed_addr)
         {
             self.stats.dynamic_hits.fetch_add(1, Ordering::Relaxed);
-            self.pins.total_arena_hits.fetch_add(1, Ordering::Relaxed);
+            self.pins.total_dynamic_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(cached);
         }
         let primary = self.primary.load();
         if let Some(ref p) = *primary {
             if p.acct_keys.contains(hashed_addr) {
                 self.stats.primary_hits.fetch_add(1, Ordering::Relaxed);
-                self.pins.total_arena_hits.fetch_add(1, Ordering::Relaxed);
+                self.pins.total_primary_hits.fetch_add(1, Ordering::Relaxed);
             } else {
                 self.stats.misses.fetch_add(1, Ordering::Relaxed);
             }
@@ -1185,14 +1204,14 @@ impl IraReadArena {
             && let Some(cached) = self.lookup_dynamic_slot(hashed_addr, hashed_slot)
         {
             self.stats.dynamic_hits.fetch_add(1, Ordering::Relaxed);
-            self.pins.total_arena_hits.fetch_add(1, Ordering::Relaxed);
+            self.pins.total_dynamic_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(cached);
         }
         let primary = self.primary.load();
         if let Some(ref p) = *primary {
             if p.slot_keys.contains(&(*hashed_addr, *hashed_slot)) {
                 self.stats.primary_hits.fetch_add(1, Ordering::Relaxed);
-                self.pins.total_arena_hits.fetch_add(1, Ordering::Relaxed);
+                self.pins.total_primary_hits.fetch_add(1, Ordering::Relaxed);
             } else {
                 self.stats.misses.fetch_add(1, Ordering::Relaxed);
             }
@@ -1828,5 +1847,19 @@ mod tests {
             assert_eq!(arena.get_account(&ah10.0.0).unwrap().unwrap().nonce, 10);
         }
         assert_eq!(pins.counts(), (0, 0));
+    }
+
+    #[test]
+    fn ira_arena_kill_switch_env_parser() {
+        assert!(parse_ira_arena_enabled_value(None));
+        assert!(parse_ira_arena_enabled_value(Some("1")));
+        assert!(parse_ira_arena_enabled_value(Some("true")));
+        assert!(parse_ira_arena_enabled_value(Some("on")));
+        assert!(!parse_ira_arena_enabled_value(Some("0")));
+        assert!(!parse_ira_arena_enabled_value(Some(" 0 ")));
+        assert!(!parse_ira_arena_enabled_value(Some("false")));
+        assert!(!parse_ira_arena_enabled_value(Some("FALSE")));
+        assert!(!parse_ira_arena_enabled_value(Some("off")));
+        assert!(!parse_ira_arena_enabled_value(Some("OFF")));
     }
 }
