@@ -11871,6 +11871,38 @@ impl Store {
             _ => {}
         }
 
+        // Enforce persisted chain-ID compatibility BEFORE overwriting `ChainConfig` on normal
+        // validated startups so two networks sharing an identical genesis header can never
+        // silently overwrite a foreign chain's `ChainConfig` on disk. When
+        // `skip_genesis_validation` is true, preserve the upstream contract of trusting the stored
+        // genesis block and unconditionally applying `genesis.config`.
+        if !skip_genesis_validation
+            && let Some(stored_cfg_bytes) = self
+                .backend
+                .begin_read()?
+                .get(CHAIN_DATA, &chain_data_key(ChainDataIndex::ChainConfig))?
+        {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct StoredChainIdOnly {
+                chain_id: u64,
+            }
+            let stored: StoredChainIdOnly =
+                serde_json::from_slice(&stored_cfg_bytes).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "invalid persisted ChainConfig JSON in database: {e}"
+                    ))
+                })?;
+            if stored.chain_id != genesis.config.chain_id {
+                error!(
+                    stored_chain_id = stored.chain_id,
+                    requested_chain_id = genesis.config.chain_id,
+                    "The chain ID stored in the database is incompatible with the provided genesis configuration"
+                );
+                return Err(StoreError::IncompatibleChainConfig);
+            }
+        }
+
         // Always set the chain config from the genesis file. The in-memory
         // `chain_config` starts at `Default::default()` on every boot and is
         // not reloaded from the datadir, so skipping this would leave the store
@@ -24577,10 +24609,12 @@ impl StoreMetadata {
 /// or `None` when the file does not exist.
 pub fn read_store_schema_version(path: &Path) -> Result<Option<u64>, StoreError> {
     let metadata_path = path.join(STORE_METADATA_FILENAME);
-    if !metadata_path.exists() {
-        return Ok(None);
-    }
-    if !metadata_path.is_file() {
+    let meta = match std::fs::metadata(&metadata_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if !meta.is_file() {
         return Err(StoreError::Custom(
             "store schema path exists but is not a file".to_string(),
         ));
@@ -24594,10 +24628,39 @@ fn init_metadata_file(parent_path: &Path) -> Result<(), StoreError> {
     std::fs::create_dir_all(parent_path)?;
 
     let metadata_path = parent_path.join(STORE_METADATA_FILENAME);
+    if metadata_path.try_exists()? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} already exists", metadata_path.display()),
+        )
+        .into());
+    }
     let metadata = StoreMetadata::new(STORE_SCHEMA_VERSION);
     let serialized_metadata = serde_json::to_string_pretty(&metadata)?;
-    let mut new_file = std::fs::File::create_new(metadata_path)?;
-    new_file.write_all(serialized_metadata.as_bytes())?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent_path.join(format!(
+        "{STORE_METADATA_FILENAME}.tmp.{}.{nanos}",
+        std::process::id()
+    ));
+    let write_res: std::io::Result<()> = (|| {
+        let mut new_file = std::fs::File::create_new(&tmp_path)?;
+        new_file.write_all(serialized_metadata.as_bytes())?;
+        new_file.sync_all()?;
+        drop(new_file);
+        std::fs::rename(&tmp_path, &metadata_path)?;
+        #[cfg(unix)]
+        {
+            std::fs::File::open(parent_path)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -24627,7 +24690,12 @@ fn dir_contains_legacy_db(path: &Path) -> Result<bool, StoreError> {
         if !entry.file_type()?.is_file() {
             continue;
         }
-        if entry.file_name().to_string_lossy().starts_with("MANIFEST-") {
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix("MANIFEST-"))
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
             return Ok(true);
         }
     }
@@ -24715,6 +24783,454 @@ pub fn read_chain_id_from_db(path: &Path) -> Option<u64> {
         let _ = path;
         None
     }
+}
+
+/// Guard holding an exclusive POSIX `fcntl(F_SETLK)` + `flock` lock on `<datadir>/LOCK` so
+/// destructive transitions can never unlink database files underneath an older running `ethrex`
+/// binary that holds RocksDB's native `LOCK` without `.ethrex_datadir.lock`.
+#[derive(Debug)]
+pub struct RocksDbNativeLockGuard {
+    _file: std::fs::File,
+}
+
+/// Acquires an exclusive non-blocking lock on `<datadir>/LOCK` compatible with RocksDB's native
+/// POSIX `fcntl(F_SETLK)` writer lock (creating `LOCK` if absent so concurrent legacy writers
+/// cannot race to create a fresh inode while a transition or removal is underway).
+///
+/// Returns `Ok(guard)` when exclusive ownership is acquired, and `Err(StoreError::LockError)`
+/// when another process (such as an older `ethrex` binary predating `.ethrex_datadir.lock`)
+/// currently holds the RocksDB writer lock.
+pub fn acquire_rocksdb_native_lock_guard(
+    datadir: &Path,
+) -> Result<RocksDbNativeLockGuard, StoreError> {
+    std::fs::create_dir_all(datadir).map_err(|e| {
+        StoreError::Custom(format!(
+            "failed to create datadir {} before acquiring native RocksDB lock: {e}",
+            datadir.display()
+        ))
+    })?;
+    let lock_path = datadir.join("LOCK");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to open native RocksDB lock {}: {e}",
+                lock_path.display()
+            ))
+        })?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{FlockOperation, fcntl_lock, flock};
+        if let Err(err) = fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive) {
+            if err == rustix::io::Errno::AGAIN || err == rustix::io::Errno::ACCESS {
+                return Err(StoreError::LockError);
+            }
+            return Err(StoreError::Custom(format!(
+                "failed to acquire POSIX fcntl lock on {}: {err}",
+                lock_path.display()
+            )));
+        }
+        if let Err(err) = flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            if err == rustix::io::Errno::WOULDBLOCK || err == rustix::io::Errno::AGAIN {
+                return Err(StoreError::LockError);
+            }
+            return Err(StoreError::Custom(format!(
+                "failed to acquire flock on {}: {err}",
+                lock_path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(err) = file.try_lock() {
+            return match err {
+                std::fs::TryLockError::WouldBlock => Err(StoreError::LockError),
+                std::fs::TryLockError::Error(e) => Err(StoreError::Custom(format!(
+                    "failed to acquire lock on {}: {e}",
+                    lock_path.display()
+                ))),
+            };
+        }
+    }
+    Ok(RocksDbNativeLockGuard { _file: file })
+}
+
+/// Read-only on-disk identity of an existing database, inspected without writing to disk,
+/// replaying WAL to disk, creating column families, or running schema migrations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbIdentity {
+    pub schema_version: u64,
+    pub chain_id: Option<u64>,
+    pub genesis_hash: Option<H256>,
+}
+
+/// Independently inspects readable RocksDB `chain_id` and canonical block-0 `genesis_hash`
+/// strictly read-only without consulting `metadata.json`.
+///
+/// Returns each component as its own `Result` so a `Corruption:` error reading block 0 can NEVER
+/// discard an already-read contradictory `chain_id` (or vice versa) during interrupted-transition
+/// marker recovery.
+#[allow(clippy::type_complexity)]
+pub fn inspect_rocksdb_identity_components_read_only(
+    path: &Path,
+) -> Result<
+    (
+        Result<Option<u64>, StoreError>,
+        Result<Option<H256>, StoreError>,
+    ),
+    StoreError,
+> {
+    #[cfg(feature = "rocksdb")]
+    {
+        let has_current = path.join("CURRENT").try_exists().map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to stat {}/CURRENT during read-only identity inspection: {e}",
+                path.display()
+            ))
+        })?;
+        if !has_current {
+            return Ok((Ok(None), Ok(None)));
+        }
+        let backend = RocksDBBackend::open_read_only(path)?;
+        let view = backend.begin_snapshot_read()?;
+
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ChainIdOnly {
+            chain_id: u64,
+        }
+        let chain_id_res = match view.get(CHAIN_DATA, &chain_data_key(ChainDataIndex::ChainConfig))
+        {
+            Ok(Some(bytes)) => match serde_json::from_slice::<ChainIdOnly>(&bytes) {
+                Ok(parsed) => Ok(Some(parsed.chain_id)),
+                Err(e) => Err(StoreError::Custom(format!(
+                    "invalid ChainConfig JSON in {} during read-only identity inspection: {e}",
+                    path.display()
+                ))),
+            },
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        let genesis_hash_res = match view.get(CANONICAL_BLOCK_HASHES, &0u64.to_le_bytes()) {
+            Ok(Some(bytes)) => H256::decode(&bytes).map(Some).map_err(StoreError::from),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        Ok((chain_id_res, genesis_hash_res))
+    }
+    #[cfg(not(feature = "rocksdb"))]
+    {
+        let _ = path;
+        Ok((Ok(None), Ok(None)))
+    }
+}
+
+/// Inspects readable RocksDB chain ID and canonical genesis hash strictly read-only without
+/// consulting `metadata.json`. Used both by [`inspect_db_identity_read_only`] (after schema
+/// validation) and by callers requiring both identity fields to decode cleanly.
+pub fn inspect_rocksdb_identity_ignoring_schema_file(
+    path: &Path,
+) -> Result<(Option<u64>, Option<H256>), StoreError> {
+    let (chain_id_res, genesis_hash_res) = inspect_rocksdb_identity_components_read_only(path)?;
+    Ok((chain_id_res?, genesis_hash_res?))
+}
+
+/// Strictly read-only bounded ancestry check (matching `Store::verify_v2_genesis_compatibility`)
+/// verifying that a durable EthrexDB head `(d_num, d_hash)` positively traces back to
+/// `expected_genesis_hash` through readable RocksDB canonical/header tables.
+///
+/// Fails closed with `StoreError::IncompatibleChainConfig` on contradictory genesis/ancestry,
+/// and returns an explicit inconclusive error when RocksDB cannot positively establish lineage
+/// (e.g. missing `CURRENT`, missing `LatestBlockNumber`, missing head header, or exhausted 4096
+/// walk bound) so ordinary epoch/backend transitions never erase an unverified foreign `ethrexdb.dat`.
+pub fn verify_ethrexdb_head_ancestry_read_only(
+    path: &Path,
+    d_num: u64,
+    d_hash: H256,
+    d_root: H256,
+    expected_genesis_hash: H256,
+) -> Result<(), StoreError> {
+    if d_hash.is_zero() {
+        // Only a positively empty bootstrap database (block 0, zero hash, zero or empty-trie root)
+        // may bypass ancestry verification; any populated or nonzero-block zero-hash root is
+        // treated as inconclusive so ordinary epoch transitions fail closed.
+        if d_num == 0 && (d_root.is_zero() || d_root == *ethrex_common::constants::EMPTY_TRIE_HASH)
+        {
+            return Ok(());
+        }
+        return Err(StoreError::Custom(format!(
+            "inconclusive ethrexdb ancestry: zero block hash on populated/nonzero head #{d_num} (state_root={d_root:#x}) in {}",
+            path.display()
+        )));
+    }
+    if d_num == 0 {
+        if d_hash != expected_genesis_hash {
+            return Err(StoreError::IncompatibleChainConfig);
+        }
+        return Ok(());
+    }
+    #[cfg(feature = "rocksdb")]
+    {
+        let has_current = path.join("CURRENT").try_exists().map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to stat {}/CURRENT during read-only ancestry inspection: {e}",
+                path.display()
+            ))
+        })?;
+        if !has_current {
+            return Err(StoreError::Custom(format!(
+                "inconclusive ethrexdb ancestry: missing {}/CURRENT for nonzero head #{d_num} ({d_hash:#x})",
+                path.display()
+            )));
+        }
+        let backend = RocksDBBackend::open_read_only(path)?;
+        let view = backend.begin_snapshot_read()?;
+        let Some(latest_bytes) = view.get(
+            CHAIN_DATA,
+            &chain_data_key(ChainDataIndex::LatestBlockNumber),
+        )?
+        else {
+            return Err(StoreError::Custom(format!(
+                "inconclusive ethrexdb ancestry: missing LatestBlockNumber in {} for nonzero head #{d_num} ({d_hash:#x})",
+                path.display()
+            )));
+        };
+        let rocks_latest = decode_block_number(latest_bytes)?;
+        if read_canonical_hash_bounded(view.as_ref(), rocks_latest, d_num)? == Some(d_hash) {
+            return Ok(());
+        }
+        let mut cursor_hash = d_hash;
+        let mut cursor_num = d_num;
+        for _ in 0..=4096 {
+            let Some(bytes) = view.get(HEADERS, &encode_h256_rlp_stack(cursor_hash))? else {
+                break;
+            };
+            let hdr = BlockHeader::decode(&bytes)?;
+            if hdr.number != cursor_num
+                || hdr.compute_block_hash(&ethrex_crypto::NativeCrypto) != cursor_hash
+            {
+                break;
+            }
+            if cursor_num == 0 {
+                if cursor_hash != expected_genesis_hash {
+                    return Err(StoreError::IncompatibleChainConfig);
+                }
+                return Ok(());
+            }
+            if cursor_num == 1 {
+                if hdr.parent_hash != expected_genesis_hash {
+                    return Err(StoreError::IncompatibleChainConfig);
+                }
+                return Ok(());
+            }
+            if read_canonical_hash_bounded(view.as_ref(), rocks_latest, cursor_num - 1)?
+                == Some(hdr.parent_hash)
+            {
+                return Ok(());
+            }
+            cursor_hash = hdr.parent_hash;
+            cursor_num -= 1;
+        }
+        Err(StoreError::Custom(format!(
+            "inconclusive ethrexdb ancestry: could not trace head #{d_num} ({d_hash:#x}) in {} to canonical chain or expected genesis {expected_genesis_hash:#x}",
+            path.display()
+        )))
+    }
+    #[cfg(not(feature = "rocksdb"))]
+    {
+        let _ = (path, d_num, d_hash, expected_genesis_hash);
+        Ok(())
+    }
+}
+
+/// Strictly read-only schema-version check for an existing database directory.
+///
+/// - Returns `Ok(None)` when `metadata.json` is absent and no legacy RocksDB markers exist.
+/// - Returns `Err(StoreError::NotFoundDBVersion)` when legacy RocksDB files exist without
+///   `metadata.json`.
+/// - Returns `Err(StoreError::IncompatibleDBVersion { found, expected })` when `found == 0` or
+///   `found > expected` (invalid schema or database written by a newer ethrex binary).
+pub fn inspect_db_schema_version_read_only(path: &Path) -> Result<Option<u64>, StoreError> {
+    let Some(schema_version) = read_store_schema_version(path)? else {
+        if path.exists() && dir_contains_legacy_db(path)? {
+            return Err(StoreError::NotFoundDBVersion);
+        }
+        return Ok(None);
+    };
+    if schema_version == 0 || schema_version > STORE_SCHEMA_VERSION {
+        return Err(StoreError::IncompatibleDBVersion {
+            found: schema_version,
+            expected: STORE_SCHEMA_VERSION,
+        });
+    }
+    Ok(Some(schema_version))
+}
+
+fn is_numeric_stem_with_suffix_ci(name: &str, suffix: &str) -> bool {
+    name.strip_suffix(suffix)
+        .is_some_and(|stem| !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Matches an exact `LOCK` file basename within `": "`-delimited diagnostic path fields,
+/// correctly handling paths containing spaces (e.g. `/data/lock backup/MANIFEST-000001` does NOT
+/// match, while `/data/my db/LOCK: Resource temporarily unavailable` and `/data/db/LOCK (os error 11)`
+/// DO match).
+pub fn mentions_exact_lock_path(lower: &str) -> bool {
+    lower.split(": ").any(|segment| {
+        let cleaned = segment.trim().trim_matches(['\'', '"', '(', ')', ',', ';']);
+        if !cleaned.contains('/') && !cleaned.contains('\\') {
+            return false;
+        }
+        let Some(basename) = cleaned.rsplit(['/', '\\']).next() else {
+            return false;
+        };
+        let basename = basename
+            .split(" (")
+            .next()
+            .unwrap_or(basename)
+            .trim_end_matches(['\'', '"', ')', ',', ';']);
+        basename == "lock"
+    })
+}
+
+/// Matches RocksDB/EthrexDB lock-contention status text outside filesystem path segments (so a
+/// datadir named `/data/lock files/MANIFEST-000001` does NOT trigger `"lock file"` / `"lock hold"`
+/// while genuine lock-contention statuses and exact `LOCK` file paths always match).
+pub fn mentions_lock_status_text(lower: &str) -> bool {
+    if lower.contains("failed to lock database")
+        || lower.contains("exclusively locked")
+        || lower.contains("no locks available")
+        || mentions_exact_lock_path(lower)
+    {
+        return true;
+    }
+    lower.split(": ").any(|segment| {
+        !segment.contains('/')
+            && !segment.contains('\\')
+            && (segment.contains("lock file") || segment.contains("lock hold"))
+    })
+}
+
+/// Returns `true` ONLY when a RocksDB read-only open/list/get error represents a genuine
+/// structural remnant (RocksDB `Corruption:` status on open/list/get, OR missing exact RocksDB
+/// database state file `CURRENT` / `MANIFEST-<digits>` / `OPTIONS-<digits>` / `<digits>.sst` /
+/// `<digits>.ldb` on open/list).
+///
+/// Rejects arbitrary wrappers, path-interpolated corruption strings, unrelated missing files,
+/// ALL operational I/O errors (`EIO`, `Input/output error`, generic RocksDB `IO error:` statuses,
+/// `ENOSPC`, `EACCES`, `EROFS`, `ENOMEM`, `EMFILE`, lock contention), and ALL unknown errors.
+pub fn is_rocksdb_structural_remnant_error(err: &StoreError) -> bool {
+    match err {
+        StoreError::IncompatibleChainConfig
+        | StoreError::IncompatibleDBVersion { .. }
+        | StoreError::LockError
+        | StoreError::MigrationFailed { .. } => return false,
+        _ => {}
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    // Require a recognized RocksDB read-only open/list/get wrapper so arbitrary callers or
+    // path-interpolated strings can never spoof a structural remnant.
+    let (rocks_status, is_snapshot_get) = if let Some(s) = lower
+        .strip_prefix("failed to list rocksdb cfs: ")
+        .or_else(|| lower.strip_prefix("failed to open rocksdb read-only: "))
+    {
+        (s, false)
+    } else if let Some(s) = lower
+        .strip_prefix("failed to get from ")
+        .and_then(|rest| rest.split_once(": ").map(|(_, status)| status))
+    {
+        (s, true)
+    } else {
+        return false;
+    };
+    // Always reject hardware/operational/permission/lock/resource errors, even if combined with
+    // other strings.
+    if rocks_status.contains("input/output error")
+        || rocks_status.contains("(os error 5)")
+        || rocks_status.contains(" eio")
+        || rocks_status.contains("no space left")
+        || rocks_status.contains("enospc")
+        || rocks_status.contains("disk full")
+        || rocks_status.contains("permission denied")
+        || rocks_status.contains("eacces")
+        || rocks_status.contains("read-only file system")
+        || rocks_status.contains("erofs")
+        || rocks_status.contains("out of memory")
+        || rocks_status.contains("cannot allocate memory")
+        || rocks_status.contains("enomem")
+        || rocks_status.contains("too many open files")
+        || rocks_status.contains("emfile")
+        || rocks_status.contains("enfile")
+        || mentions_lock_status_text(rocks_status)
+        || rocks_status.contains("resource temporarily unavailable")
+        || rocks_status.contains("would block")
+        || rocks_status.contains("timed out")
+        || rocks_status.contains("stale file handle")
+    {
+        return false;
+    }
+    // Structural remnant 1: Genuine RocksDB `Corruption:` status prefix (NOT a path containing
+    // `"corruption:"` inside an `IO error:` or other status). Applies to open/list AND snapshot-read
+    // (`Failed to get from {table}: Corruption: ...`).
+    if rocks_status.starts_with("corruption:") {
+        return true;
+    }
+    if is_snapshot_get {
+        return false;
+    }
+    // Structural remnant 2: Genuine missing RocksDB state file deleted before SIGKILL.
+    // RocksDB formats missing MANIFEST/CURRENT/SST as `IO error: No such file or directory: ...`
+    // or `NotFound: ...`, delimiting path fields by `": "` (NOT arbitrary spaces). Splitting on
+    // `": "` preserves paths containing spaces so `/data/current backup/unrelated` has basename
+    // `unrelated` and is rejected, while `/data/my dir/MANIFEST-000004` is recognized.
+    let is_missing_status = rocks_status.starts_with("io error: no such file or directory")
+        || rocks_status.starts_with("notfound:");
+    let mentions_exact_db_basename = rocks_status.split(": ").any(|segment| {
+        let cleaned = segment.trim().trim_matches(['\'', '"', '(', ')', ',', ';']);
+        if !cleaned.contains('/') && !cleaned.contains('\\') {
+            return false;
+        }
+        let Some(basename) = cleaned.rsplit(['/', '\\']).next() else {
+            return false;
+        };
+        basename == "current"
+            || basename
+                .strip_prefix("manifest-")
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            || basename
+                .strip_prefix("options-")
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            || is_numeric_stem_with_suffix_ci(basename, ".sst")
+            || is_numeric_stem_with_suffix_ci(basename, ".ldb")
+    });
+    is_missing_status && mentions_exact_db_basename
+}
+
+/// Strictly read-only identity inspection for an existing database directory.
+///
+/// Propagates every schema, operational I/O, lock, and decode error so callers can fail closed
+/// before authorizing any automatic datadir transition or wipe:
+/// - Returns `Ok(None)` when `metadata.json` is absent and no legacy RocksDB markers exist.
+/// - Returns `Err(StoreError::NotFoundDBVersion)` when legacy RocksDB files exist without
+///   `metadata.json`.
+/// - Returns `Err(StoreError::IncompatibleDBVersion { found, expected })` when `found == 0` or
+///   `found > expected` (invalid schema or database written by a newer ethrex binary).
+/// - Opens RocksDB strictly read-only (`RocksDBBackend::open_read_only`) when `CURRENT` exists
+///   and reads both `ChainConfig.chainId` and canonical block 0 (`genesis_hash`).
+pub fn inspect_db_identity_read_only(path: &Path) -> Result<Option<DbIdentity>, StoreError> {
+    let Some(schema_version) = inspect_db_schema_version_read_only(path)? else {
+        return Ok(None);
+    };
+    let (chain_id, genesis_hash) = inspect_rocksdb_identity_ignoring_schema_file(path)?;
+    Ok(Some(DbIdentity {
+        schema_version,
+        chain_id,
+        genesis_hash,
+    }))
 }
 
 /// Verifies a seeded PGO database strictly read-only (zero WAL flush, zero CF creation,

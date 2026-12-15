@@ -54,11 +54,15 @@ pub struct IpcBindError {
 pub struct IpcListener {
     listener: UnixListener,
     path: PathBuf,
+    dev: u64,
+    ino: u64,
+    cleaned_up: bool,
 }
 
 impl IpcListener {
     /// Binds the socket at `path`, replacing a stale socket file there.
     pub fn bind(path: &Path) -> Result<Self, IpcBindError> {
+        use std::os::unix::fs::MetadataExt;
         let fail = |source| IpcBindError {
             path: path.to_path_buf(),
             source,
@@ -66,10 +70,38 @@ impl IpcListener {
         remove_stale_socket(path).map_err(fail)?;
         let listener = UnixListener::bind(path).map_err(fail)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(fail)?;
+        let meta = std::fs::symlink_metadata(path).map_err(fail)?;
         Ok(Self {
             listener,
             path: path.to_path_buf(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            cleaned_up: false,
         })
+    }
+
+    /// Removes the socket pathname at most once and ONLY if it still identifies the exact
+    /// `(dev, ino)` inode created by [`Self::bind`], so shutdown or early `Drop` can never delete
+    /// a replacement socket or unrelated file placed at the same path.
+    fn remove_owned_socket(&mut self) -> io::Result<()> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if self.cleaned_up {
+            return Ok(());
+        }
+        self.cleaned_up = true;
+        let meta = match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        if !meta.file_type().is_socket() || meta.dev() != self.dev || meta.ino() != self.ino {
+            return Ok(());
+        }
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 
     /// The socket's path.
@@ -79,7 +111,7 @@ impl IpcListener {
 
     /// Serves connections until `shutdown` completes, then closes them and removes the
     /// socket file.
-    pub async fn serve<F>(self, context: RpcApiContext, shutdown: F) -> io::Result<()>
+    pub async fn serve<F>(mut self, context: RpcApiContext, shutdown: F) -> io::Result<()>
     where
         F: std::future::Future<Output = ()> + Send,
     {
@@ -111,13 +143,19 @@ impl IpcListener {
         closing.cancel();
         connections.close();
         connections.wait().await;
-        if let Err(err) = std::fs::remove_file(&self.path) {
+        if let Err(err) = self.remove_owned_socket() {
             warn!(
                 "Failed to remove the IPC socket at {}: {err}",
                 self.path.display()
             );
         }
         Ok(())
+    }
+}
+
+impl Drop for IpcListener {
+    fn drop(&mut self) {
+        let _ = self.remove_owned_socket();
     }
 }
 

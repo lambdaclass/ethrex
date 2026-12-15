@@ -9,6 +9,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -55,7 +57,7 @@ use ethrexdb::{
 
 pub use crate::{
     ETHREXDB_CODE_FILENAME, ETHREXDB_PIVOT_MANIFEST_FILENAME, ETHREXDB_PREV_STATE_FILENAME,
-    ETHREXDB_STAGING_PREFIX, ETHREXDB_STATE_FILENAME,
+    ETHREXDB_STATE_FILENAME,
 };
 
 /// Writer-priority `Send + Sync` publication fence separating concurrent block execution /
@@ -550,13 +552,12 @@ fn recover_incomplete_pivot_installation(
     dir: &Path,
     rocks: &RocksDBBackend,
 ) -> Result<(), StoreError> {
-    // Clean up any leftover temporary manifest or backup copy files from a crash mid-write.
-    let tmp_manifest_prefix = format!("{ETHREXDB_PIVOT_MANIFEST_FILENAME}.tmp.");
-    let tmp_prev_prefix = format!("{ETHREXDB_PREV_STATE_FILENAME}.tmp.");
+    // Clean up any leftover temporary manifest or backup copy files from a crash mid-write using
+    // the exact shared numeric predicate so unrelated operator files are NEVER deleted.
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             if let Some(name) = entry.file_name().to_str()
-                && (name.starts_with(&tmp_manifest_prefix) || name.starts_with(&tmp_prev_prefix))
+                && crate::is_ethrexdb_pivot_temp_filename(name)
             {
                 let _ = remove_file_if_exists(&entry.path());
             }
@@ -1154,55 +1155,125 @@ fn convert_info_to_db(info: &ethrex_common::types::AccountInfo) -> AccountState 
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EthrexDbIoMode {
-    UringBuffered,
+    /// Default Linux mode: prefer buffered `io_uring`, automatically falling back to
+    /// `PosixFileStore` if `io_uring_setup` is rejected by the container/kernel (`EPERM`/`ENOSYS`,
+    /// e.g. default Docker seccomp profile).
+    AutoUringBuffered,
+    /// Explicitly configured `ETHREXDB_IO_BACKEND=uring-buffered` (fail-closed if unavailable).
+    UringBufferedExplicit,
+    /// Explicitly configured `ETHREXDB_IO_BACKEND=uring-direct` or `ETHREXDB_DIRECT_IO=1`.
     UringDirect,
+    /// Explicitly configured `ETHREXDB_IO_BACKEND=posix` or active seccomp fallback.
     Posix,
 }
 
+fn read_env_utf8_strict(var: &str) -> Result<Option<String>, StoreError> {
+    match std::env::var_os(var) {
+        None => Ok(None),
+        Some(os) => os
+            .into_string()
+            .map(Some)
+            .map_err(|_| StoreError::Custom(format!("non-UTF-8 value for {var}"))),
+    }
+}
+
 impl EthrexDbIoMode {
-    fn from_env() -> Self {
-        if let Ok(v) = std::env::var("ETHREXDB_IO_BACKEND") {
-            let trimmed = v.trim();
-            if trimmed.eq_ignore_ascii_case("posix") {
-                return Self::Posix;
-            }
-            if trimmed.eq_ignore_ascii_case("uring-direct")
-                || trimmed.eq_ignore_ascii_case("direct")
-                || trimmed.eq_ignore_ascii_case("uring")
+    fn from_env_values(
+        io_backend: Option<&str>,
+        direct_io: Option<&str>,
+    ) -> Result<Self, StoreError> {
+        // Validate `ETHREXDB_DIRECT_IO` unconditionally so malformed values are never silently
+        // masked when `ETHREXDB_IO_BACKEND` is also set.
+        let parsed_direct_io = match direct_io.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(raw)
+                if raw == "1"
+                    || raw.eq_ignore_ascii_case("true")
+                    || raw.eq_ignore_ascii_case("on") =>
             {
-                return Self::UringDirect;
+                Some(true)
             }
-            if trimmed.eq_ignore_ascii_case("uring-buffered")
-                || trimmed.eq_ignore_ascii_case("buffered")
+            Some(raw)
+                if raw == "0"
+                    || raw.eq_ignore_ascii_case("false")
+                    || raw.eq_ignore_ascii_case("off") =>
             {
-                return Self::UringBuffered;
+                Some(false)
             }
+            Some(raw) => {
+                return Err(StoreError::Custom(format!(
+                    "invalid ETHREXDB_DIRECT_IO value '{raw}'; expected 0/1/true/false/on/off"
+                )));
+            }
+        };
+
+        let mode = if let Some(raw) = io_backend.map(str::trim).filter(|s| !s.is_empty()) {
+            if raw.eq_ignore_ascii_case("posix") {
+                Self::Posix
+            } else if raw.eq_ignore_ascii_case("uring-direct")
+                || raw.eq_ignore_ascii_case("direct")
+                || raw.eq_ignore_ascii_case("uring")
+            {
+                Self::UringDirect
+            } else if raw.eq_ignore_ascii_case("uring-buffered")
+                || raw.eq_ignore_ascii_case("buffered")
+            {
+                Self::UringBufferedExplicit
+            } else {
+                return Err(StoreError::Custom(format!(
+                    "invalid ETHREXDB_IO_BACKEND value '{raw}'; expected 'posix', 'uring-buffered', or 'uring-direct'"
+                )));
+            }
+        } else if parsed_direct_io == Some(true) {
+            Self::UringDirect
+        } else {
+            Self::AutoUringBuffered
+        };
+
+        #[cfg(not(target_os = "linux"))]
+        if matches!(mode, Self::UringBufferedExplicit | Self::UringDirect) {
+            return Err(StoreError::Custom(format!(
+                "ETHREXDB_IO_BACKEND={} is only supported on Linux",
+                mode.as_str()
+            )));
         }
-        if std::env::var("ETHREXDB_DIRECT_IO")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
-        {
-            return Self::UringDirect;
+
+        Ok(mode)
+    }
+
+    fn from_env() -> Result<Self, StoreError> {
+        let io_backend = read_env_utf8_strict("ETHREXDB_IO_BACKEND")?;
+        let direct_io = read_env_utf8_strict("ETHREXDB_DIRECT_IO")?;
+        Self::from_env_values(io_backend.as_deref(), direct_io.as_deref())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn allows_posix_fallback(self) -> bool {
+        matches!(self, Self::AutoUringBuffered)
+    }
+
+    fn staging_mode(self) -> Self {
+        match self {
+            Self::Posix => Self::Posix,
+            // Explicit `uring-direct` uses buffered staging for bulk-load speed while preserving
+            // fail-closed explicit io_uring semantics (NEVER silently falling back to Posix).
+            Self::UringBufferedExplicit | Self::UringDirect => Self::UringBufferedExplicit,
+            Self::AutoUringBuffered => Self::AutoUringBuffered,
         }
-        Self::UringBuffered
     }
 
     fn as_str(self) -> &'static str {
         match self {
-            Self::UringBuffered => "uring-buffered",
+            Self::AutoUringBuffered | Self::UringBufferedExplicit => "uring-buffered",
             Self::UringDirect => "uring-direct",
             Self::Posix => "posix",
         }
     }
 }
 
-fn open_page_store(
-    path: &Path,
-    create_if_missing: bool,
-    mode: EthrexDbIoMode,
-) -> Result<Arc<dyn PageStore>, StoreError> {
+fn resolve_uring_params() -> (usize, usize) {
     #[cfg(target_os = "linux")]
     let default_qd = RECOMMENDED_ETHREX_BATCH_QUEUE_DEPTH;
     #[cfg(not(target_os = "linux"))]
@@ -1213,52 +1284,927 @@ fn open_page_store(
     let default_workers = 4;
     let queue_depth = env_usize("ETHREXDB_QUEUE_DEPTH").unwrap_or(default_qd);
     let workers = env_usize("ETHREXDB_WORKERS").unwrap_or(default_workers);
+    (queue_depth, workers)
+}
 
-    #[cfg(target_os = "linux")]
-    if !matches!(mode, EthrexDbIoMode::Posix) {
-        let exists = path_try_exists(path, "stat ethrexdb state file")?;
-        if !exists && !create_if_missing {
-            return Err(StoreError::Custom(format!(
-                "ethrexdb state file missing at {}",
-                path.display()
-            )));
+pub(crate) fn validate_ethrexdb_io_env() -> Result<(), StoreError> {
+    let _ = EthrexDbIoMode::from_env()?;
+    Ok(())
+}
+
+fn crc32c_castagnoli(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
         }
-        let store = retry_on_transient_flock(|| match (exists, mode) {
-            (true, EthrexDbIoMode::UringBuffered) => {
-                IoUringDirectStore::open_buffered(path, queue_depth, workers)
+    }
+    !crc
+}
+
+fn probe_dir_writable(dir: &Path, label: &str) -> Result<(), StoreError> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe_path = dir.join(format!(
+        ".ethrexdb_slab_probe.{}.{nanos}",
+        std::process::id()
+    ));
+    struct SlabProbeCleanup(PathBuf);
+    impl Drop for SlabProbeCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _slab_cleanup = SlabProbeCleanup(probe_path.clone());
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_path)
+        .map_err(|pe| {
+            StoreError::Custom(format!(
+                "{label} parent directory {} is not writable: {pe}",
+                dir.display()
+            ))
+        })?;
+    Ok(())
+}
+
+/// Returns normalized external CodeSlab paths (from BOTH `ETHREXDB_CODE_SLAB_PATH` AND any
+/// previously persisted external binding in RocksDB `MISC_VALUES`) plus their `.cidx` and
+/// `.cidx.tmp` sibling index paths, so CLI preflight can reject collisions with
+fn is_directory_form_path_str(raw: &str) -> bool {
+    raw.is_empty()
+        || raw == "."
+        || raw == ".."
+        || raw.ends_with('/')
+        || raw.ends_with(std::path::MAIN_SEPARATOR)
+        || raw.ends_with("/.")
+        || raw.ends_with("/..")
+        || (std::path::MAIN_SEPARATOR != '/'
+            && (raw.ends_with(&format!("{}.", std::path::MAIN_SEPARATOR))
+                || raw.ends_with(&format!("{}..", std::path::MAIN_SEPARATOR))))
+        || Path::new(raw).file_name().is_none()
+}
+
+fn normalize_path_preserving_leaf_for_slab(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for comp in tail.into_iter().rev() {
+                out.push(comp);
             }
-            (false, EthrexDbIoMode::UringBuffered) => {
-                IoUringDirectStore::create_new_buffered(path, queue_depth, workers)
+            return out;
+        }
+        cur = parent;
+    }
+    abs
+}
+
+/// Validates that a configured or persisted external CodeSlab pathname:
+/// 1. Is a genuine file-form pathname (rejecting trailing `/`, `/.`, `/..`, `.`, `..`, or empty).
+/// 2. Does not traverse ANY intermediate directory/symlink component inside `datadir` (such as
+///    `<datadir>/snap1_trie_scratch/secrets/code.slab` where `secrets -> /external`), walking
+///    every lexical prefix and symlink hop up to 40 hops and propagating traversal errors.
+/// 3. If the final component lies inside `datadir`, only permits direct `<datadir>/ethrexdb.code`
+///    or `<datadir>/code.slab` (never arbitrary files or subdirectories inside `datadir`).
+fn ensure_code_slab_path_outside_datadir_conflicts(
+    datadir: &Path,
+    raw: &str,
+    normalized: &Path,
+) -> Result<(), StoreError> {
+    if is_directory_form_path_str(raw) {
+        return Err(StoreError::Custom(format!(
+            "ETHREXDB_CODE_SLAB_PATH '{raw}' must specify a file path, not a directory"
+        )));
+    }
+    let norm_datadir = std::fs::canonicalize(datadir).unwrap_or_else(|_| datadir.to_path_buf());
+    let mut prefix = PathBuf::new();
+    let mut remaining_comps: Vec<std::ffi::OsString> = normalized
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let mut hops = 0usize;
+    let mut idx = 0usize;
+    while idx < remaining_comps.len() {
+        let comp = &remaining_comps[idx];
+        let is_final = idx + 1 == remaining_comps.len();
+        if comp == std::ffi::OsStr::new("..") {
+            if is_final {
+                return Err(StoreError::Custom(format!(
+                    "ETHREXDB_CODE_SLAB_PATH {} must specify a file path, not a directory",
+                    normalized.display()
+                )));
             }
-            (true, EthrexDbIoMode::UringDirect) => {
-                IoUringDirectStore::open(path, queue_depth, workers)
+            match std::fs::symlink_metadata(&prefix) {
+                Ok(meta) if meta.is_dir() => {
+                    prefix.pop();
+                    idx += 1;
+                    continue;
+                }
+                Ok(_) => {
+                    return Err(StoreError::Custom(format!(
+                        "ETHREXDB_CODE_SLAB_PATH {} traverses '..' through non-directory {}",
+                        normalized.display(),
+                        prefix.display()
+                    )));
+                }
+                Err(e) => {
+                    return Err(StoreError::Custom(format!(
+                        "ETHREXDB_CODE_SLAB_PATH {} contains unresolved parent traversal ('..') through missing/inaccessible directory {}: {e}",
+                        normalized.display(),
+                        prefix.display()
+                    )));
+                }
             }
-            (false, EthrexDbIoMode::UringDirect) => {
-                IoUringDirectStore::create_new(path, queue_depth, workers)
+        }
+        prefix.push(comp);
+        let check_prefix = normalize_path_preserving_leaf_for_slab(&prefix);
+        if let Ok(rel) = check_prefix.strip_prefix(&norm_datadir) {
+            if let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str()) {
+                let is_direct_managed = is_final
+                    && rel.components().count() == 1
+                    && (first == ETHREXDB_CODE_FILENAME || first == "code.slab");
+                if !is_direct_managed {
+                    return Err(StoreError::Custom(format!(
+                        "ETHREXDB_CODE_SLAB_PATH {} inside or traversing datadir {} (component '{first}') collides with managed storage/identity paths; use a path outside datadir or unset ETHREXDB_CODE_SLAB_PATH",
+                        normalized.display(),
+                        datadir.display()
+                    )));
+                }
+            } else if is_final {
+                return Err(StoreError::Custom(format!(
+                    "ETHREXDB_CODE_SLAB_PATH {} cannot point directly to datadir {}",
+                    normalized.display(),
+                    datadir.display()
+                )));
             }
-            (_, EthrexDbIoMode::Posix) => unreachable!(),
-        })
-        .map_err(|e| StoreError::Custom(format!("IoUringDirectStore error: {e}")))?;
-        return Ok(Arc::new(store));
+        }
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if is_final {
+                    return Err(StoreError::Custom(format!(
+                        "ETHREXDB_CODE_SLAB_PATH {} cannot be a symlink",
+                        normalized.display()
+                    )));
+                }
+                hops += 1;
+                if hops > 40 {
+                    return Err(StoreError::Custom(format!(
+                        "ETHREXDB_CODE_SLAB_PATH {} contains a symlink loop",
+                        normalized.display()
+                    )));
+                }
+                let link_target = std::fs::read_link(&prefix).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed to read intermediate symlink {} for ETHREXDB_CODE_SLAB_PATH {}: {e}",
+                        prefix.display(),
+                        normalized.display()
+                    ))
+                })?;
+                let resolved_hop = if link_target.is_absolute() {
+                    link_target
+                } else {
+                    prefix
+                        .parent()
+                        .map(|p| p.join(&link_target))
+                        .unwrap_or(link_target)
+                };
+                let mut rebuilt: Vec<std::ffi::OsString> = resolved_hop
+                    .components()
+                    .map(|c| c.as_os_str().to_os_string())
+                    .collect();
+                rebuilt.extend_from_slice(&remaining_comps[idx + 1..]);
+                remaining_comps = rebuilt;
+                prefix = PathBuf::new();
+                idx = 0;
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(StoreError::Custom(format!(
+                    "failed to inspect path component {} for ETHREXDB_CODE_SLAB_PATH {}: {e}",
+                    prefix.display(),
+                    normalized.display()
+                )));
+            }
+        }
+        idx += 1;
+    }
+    Ok(())
+}
+
+/// `--authrpc.jwtsecret`, `node.key`, or `--ipcpath` before any destructive transition.
+pub(crate) fn configured_external_code_slab_paths(
+    datadir: &Path,
+) -> Result<Vec<PathBuf>, StoreError> {
+    let mut slab_bases: Vec<PathBuf> = Vec::new();
+    let normalize = |raw: &str| -> Result<PathBuf, StoreError> {
+        let slab_path = PathBuf::from(raw);
+        if slab_path.is_absolute() {
+            Ok(slab_path)
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&slab_path))
+                .map_err(|err| {
+                    StoreError::Custom(format!(
+                        "failed to resolve relative CodeSlab path {}: {err}",
+                        slab_path.display()
+                    ))
+                })
+        }
+    };
+
+    if let Some(slab_raw) = read_env_utf8_strict("ETHREXDB_CODE_SLAB_PATH")?
+        && !slab_raw.trim().is_empty()
+    {
+        let normalized = normalize(&slab_raw)?;
+        ensure_code_slab_path_outside_datadir_conflicts(datadir, &slab_raw, &normalized)?;
+        slab_bases.push(normalized);
     }
 
-    let _ = (queue_depth, workers, mode);
-    let exists = path_try_exists(path, "stat ethrexdb state file")?;
-    if !exists && !create_if_missing {
+    // Also inspect any persisted external CodeSlab path in RocksDB metadata so restarts without
+    // `ETHREXDB_CODE_SLAB_PATH` set still cross-check persisted external slab/index collisions.
+    // Propagate operational filesystem, RocksDB I/O, and UTF-8 decode errors (failing closed),
+    // tolerating only genuine structural RocksDB corruption/missing-manifest remnants (via the
+    // shared filename-aware classifier) so separately authorized corruption/interrupted-wipe
+    // recovery remains reachable.
+    let has_current = datadir.join("CURRENT").try_exists().map_err(|e| {
+        StoreError::Custom(format!(
+            "failed to stat {}/CURRENT while checking persisted CodeSlab path: {e}",
+            datadir.display()
+        ))
+    })?;
+    if has_current {
+        match RocksDBBackend::open_read_only(datadir) {
+            Ok(rocks) => {
+                let view = rocks.begin_snapshot_read()?;
+                match view.get(MISC_VALUES, b"ethrexdb_code_slab_path_v1") {
+                    Ok(Some(raw)) => {
+                        let s = String::from_utf8(raw).map_err(|err| {
+                            StoreError::Custom(format!(
+                                "invalid UTF-8 in persisted CodeSlab path: {err}"
+                            ))
+                        })?;
+                        if s != "@datadir/code.slab" && s != "@checkpoint/code.slab" {
+                            if s.trim().is_empty() {
+                                return Err(StoreError::Custom(
+                                    "persisted CodeSlab path metadata is empty or whitespace-only"
+                                        .to_string(),
+                                ));
+                            }
+                            let normalized = normalize(&s)?;
+                            ensure_code_slab_path_outside_datadir_conflicts(
+                                datadir,
+                                &s,
+                                &normalized,
+                            )?;
+                            slab_bases.push(normalized);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        if !crate::is_rocksdb_structural_remnant_error(&e) {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if !crate::is_rocksdb_structural_remnant_error(&e) {
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(slab_bases.len() * 3);
+    for normalized in slab_bases {
+        let cidx_path = ethrexdb::CodeSlab::index_path_for(&normalized);
+        let mut cidx_tmp_os = cidx_path.as_os_str().to_os_string();
+        cidx_tmp_os.push(".tmp");
+        let cidx_tmp_path = PathBuf::from(cidx_tmp_os);
+        out.push(normalized);
+        out.push(cidx_path);
+        out.push(cidx_tmp_path);
+    }
+    Ok(out)
+}
+
+fn parse_code_slab_env(raw: Option<&str>) -> Result<Option<bool>, StoreError> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(v)
+            if v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off") =>
+        {
+            Ok(Some(false))
+        }
+        Some(v)
+            if v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("on") =>
+        {
+            Ok(Some(true))
+        }
+        Some(other) => Err(StoreError::Custom(format!(
+            "invalid ETHREXDB_CODE_SLAB value '{other}'; expected 0/1/false/true/off/on"
+        ))),
+    }
+}
+
+/// Probes effective EthrexDB target paths, CodeSlab configuration, and page-store I/O capabilities
+/// (including BOTH explicit `uring-*` modes AND automatic `AutoUringBuffered` mode with
+/// `EPERM`/`ENOSYS` fallback) on `datadir` using the EXACT production `queue_depth`, `workers`,
+/// and shared `open_page_store_with_params` opener BEFORE any destructive datadir transition or
+/// wipe occurs.
+///
+/// Rejects non-regular-file target paths (e.g. a directory named `ethrexdb.dat`), malformed
+/// `ETHREXDB_CODE_SLAB` / `ETHREXDB_CODE_SLAB_PATH` settings, locked/unwritable/malformed external
+/// CodeSlabs, blocked `.cidx`/`.cidx.tmp` paths, and non-fallback I/O errors (`ENOMEM`, `EACCES`,
+/// `EROFS`, `ENOSPC`, or unavailable explicit `uring-*`) BEFORE any wipe.
+fn parse_env_usize_strict(var: &str) -> Result<Option<usize>, StoreError> {
+    let Some(raw) = read_env_utf8_strict(var)? else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<usize>()
+        .map(Some)
+        .map_err(|err| StoreError::Custom(format!("invalid {var} value '{trimmed}': {err}")))
+}
+
+pub(crate) fn probe_ethrexdb_io_capabilities(datadir: &Path) -> Result<(), StoreError> {
+    use std::io::Read as _;
+    let mode = EthrexDbIoMode::from_env()?;
+    if let Some(cold_cache) = parse_env_usize_strict("ETHREXDB_ROCKS_COLD_CACHE_BYTES")? {
+        RocksDBBackend::validate_block_cache_size(cold_cache)?;
+    }
+
+    // 1) Verify no EthrexDB target or pivot-recovery path is blocked by a directory or non-regular
+    //    file (which would survive file-only wipes and break opening or pivot recovery after wipe).
+    for filename in [
+        ETHREXDB_STATE_FILENAME,
+        "ethrexdb.dat.lidx",
+        "ethrexdb.dat.sflt",
+        ETHREXDB_CODE_FILENAME,
+        "ethrexdb.code.cidx",
+        "ethrexdb.code.cidx.tmp",
+        ETHREXDB_PIVOT_MANIFEST_FILENAME,
+        ETHREXDB_PREV_STATE_FILENAME,
+    ] {
+        let target = datadir.join(filename);
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(StoreError::Custom(format!(
+                    "EthrexDB target path {} exists and is not a regular file",
+                    target.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(StoreError::Custom(format!(
+                    "failed to stat EthrexDB target path {}: {e}",
+                    target.display()
+                )));
+            }
+        }
+    }
+
+    // 2) Validate CodeSlab env configuration (shared strict boolean parser, UTF-8, regular-file
+    //    check, disabled-nonempty-slab refusal, RW/flock/header/index-path checks for external
+    //    slabs, and writable parent probe for missing external slabs).
+    let code_slab_env = read_env_utf8_strict("ETHREXDB_CODE_SLAB")?;
+    let parsed_code_slab = parse_code_slab_env(code_slab_env.as_deref())?;
+    let explicit_disable_code_slab = parsed_code_slab == Some(false);
+    let mut external_slab_path = None;
+    if let Some(slab_raw) = read_env_utf8_strict("ETHREXDB_CODE_SLAB_PATH")?
+        && !slab_raw.trim().is_empty()
+    {
+        let slab_path = PathBuf::from(&slab_raw);
+        let normalized = if slab_path.is_absolute() {
+            slab_path
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&slab_path))
+                .map_err(|err| {
+                    StoreError::Custom(format!(
+                        "failed to resolve relative ETHREXDB_CODE_SLAB_PATH {}: {err}",
+                        slab_path.display()
+                    ))
+                })?
+        };
+        if normalized.to_str().is_none() {
+            return Err(StoreError::Custom(format!(
+                "non-UTF-8 ETHREXDB_CODE_SLAB_PATH {}",
+                normalized.display()
+            )));
+        }
+        // Validate file-form pathname (rejecting trailing `/`, `/.`, `/..`, `.`, `..`), reject
+        // final-component symlinks, AND walk every intermediate component and symlink hop so
+        // paths traversing inside `datadir` (including `<datadir>/snap1_trie_scratch/secrets/...`
+        // where `secrets -> /external`) fail closed before any wipe.
+        ensure_code_slab_path_outside_datadir_conflicts(datadir, &slab_raw, &normalized)?;
+        // Check `.cidx` and `.cidx.tmp` sibling index paths are not blocked by directories or
+        // non-regular files, and verify an existing `.cidx.tmp` is writable without truncating.
+        let cidx_path = ethrexdb::CodeSlab::index_path_for(&normalized);
+        let mut cidx_tmp_os = cidx_path.as_os_str().to_os_string();
+        cidx_tmp_os.push(".tmp");
+        let cidx_tmp_path = PathBuf::from(cidx_tmp_os);
+        for (idx_target, require_writable) in [(&cidx_path, false), (&cidx_tmp_path, true)] {
+            match std::fs::symlink_metadata(idx_target) {
+                Ok(meta) if !meta.file_type().is_file() => {
+                    return Err(StoreError::Custom(format!(
+                        "CodeSlab index path {} exists and is not a regular file",
+                        idx_target.display()
+                    )));
+                }
+                Ok(_) => {
+                    if require_writable && !explicit_disable_code_slab {
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(idx_target)
+                            .map_err(|e| {
+                                StoreError::Custom(format!(
+                                    "CodeSlab temporary index path {} is not writable: {e}",
+                                    idx_target.display()
+                                ))
+                            })?;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(StoreError::Custom(format!(
+                        "failed to stat CodeSlab index path {}: {e}",
+                        idx_target.display()
+                    )));
+                }
+            }
+        }
+        match std::fs::metadata(&normalized) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(StoreError::Custom(format!(
+                    "ETHREXDB_CODE_SLAB_PATH {} exists and is not a regular file",
+                    normalized.display()
+                )));
+            }
+            Ok(meta) => {
+                if explicit_disable_code_slab && meta.len() > 0 {
+                    return Err(StoreError::Custom(format!(
+                        "refusing to disable EthrexDB CodeSlab while non-empty {} exists on disk (would hide persisted bytecodes); unset ETHREXDB_CODE_SLAB or set ETHREXDB_CODE_SLAB=1",
+                        normalized.display()
+                    )));
+                }
+                if !explicit_disable_code_slab {
+                    // Non-destructively verify RW permissions, exclusive flock availability,
+                    // 64-byte header magic/version/CRC32C, and parent directory writability for
+                    // `.cidx.tmp` -> `.cidx` creation (matching `CodeSlab::open_or_create`).
+                    let mut slab_file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&normalized)
+                        .map_err(|e| {
+                            StoreError::Custom(format!(
+                                "ETHREXDB_CODE_SLAB_PATH {} cannot be opened read-write: {e}",
+                                normalized.display()
+                            ))
+                        })?;
+                    #[cfg(unix)]
+                    {
+                        rustix::fs::flock(
+                            &slab_file,
+                            rustix::fs::FlockOperation::NonBlockingLockExclusive,
+                        )
+                        .map_err(|e| {
+                            StoreError::Custom(format!(
+                                "ETHREXDB_CODE_SLAB_PATH {} is already exclusively locked by another process: {e}",
+                                normalized.display()
+                            ))
+                        })?;
+                        let _ = rustix::fs::flock(&slab_file, rustix::fs::FlockOperation::Unlock);
+                    }
+                    if meta.len() > 0 {
+                        let mut hdr = [0u8; 64];
+                        slab_file.read_exact(&mut hdr).map_err(|e| {
+                            StoreError::Custom(format!(
+                                "ETHREXDB_CODE_SLAB_PATH {} is shorter than 64-byte CodeSlab header: {e}",
+                                normalized.display()
+                            ))
+                        })?;
+                        if &hdr[0..8] != b"EDBCODE1" {
+                            return Err(StoreError::Custom(format!(
+                                "ETHREXDB_CODE_SLAB_PATH {} has invalid CodeSlab header magic",
+                                normalized.display()
+                            )));
+                        }
+                        let ver = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+                        if ver != 1 {
+                            return Err(StoreError::Custom(format!(
+                                "ETHREXDB_CODE_SLAB_PATH {} has unsupported CodeSlab version {ver}",
+                                normalized.display()
+                            )));
+                        }
+                        let stored_crc = u32::from_le_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]);
+                        let computed_crc = crc32c_castagnoli(&hdr[0..60]);
+                        if stored_crc != computed_crc {
+                            return Err(StoreError::Custom(format!(
+                                "ETHREXDB_CODE_SLAB_PATH {} has invalid CodeSlab header CRC32C ({stored_crc:#010x} != {computed_crc:#010x})",
+                                normalized.display()
+                            )));
+                        }
+                    }
+                    if let Some(parent) = normalized.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        probe_dir_writable(
+                            parent,
+                            &format!("ETHREXDB_CODE_SLAB_PATH {}", normalized.display()),
+                        )?;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = normalized.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let parent_meta = std::fs::metadata(parent).map_err(|pe| {
+                        StoreError::Custom(format!(
+                            "ETHREXDB_CODE_SLAB_PATH {} parent directory {} is inaccessible: {pe}",
+                            normalized.display(),
+                            parent.display()
+                        ))
+                    })?;
+                    if !parent_meta.is_dir() {
+                        return Err(StoreError::Custom(format!(
+                            "ETHREXDB_CODE_SLAB_PATH {} parent {} is not a directory",
+                            normalized.display(),
+                            parent.display()
+                        )));
+                    }
+                    probe_dir_writable(
+                        parent,
+                        &format!("ETHREXDB_CODE_SLAB_PATH {}", normalized.display()),
+                    )?;
+                }
+            }
+            Err(e) => {
+                return Err(StoreError::Custom(format!(
+                    "failed to stat ETHREXDB_CODE_SLAB_PATH {}: {e}",
+                    normalized.display()
+                )));
+            }
+        }
+        external_slab_path = Some(normalized);
+    }
+    if external_slab_path.is_none() && explicit_disable_code_slab {
+        let managed_code = datadir.join(ETHREXDB_CODE_FILENAME);
+        if let Ok(meta) = std::fs::metadata(&managed_code)
+            && meta.is_file()
+            && meta.len() > 0
+        {
+            return Err(StoreError::Custom(format!(
+                "refusing to disable EthrexDB CodeSlab while non-empty {} exists on disk (would hide persisted bytecodes); unset ETHREXDB_CODE_SLAB or set ETHREXDB_CODE_SLAB=1",
+                managed_code.display()
+            )));
+        }
+    }
+
+    // 3) Probe actual page-store creation with production queue_depth & workers.
+    let (queue_depth, workers) = resolve_uring_params();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe_path = datadir.join(format!(".ethrexdb_io_probe.{}.{nanos}", std::process::id()));
+    struct ProbeCleanup(PathBuf);
+    impl Drop for ProbeCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = ProbeCleanup(probe_path.clone());
+    let (store, _effective_mode) = open_page_store_with_params(
+        &probe_path,
+        PageStoreOpenMode::CreateExclusive,
+        mode,
+        queue_depth,
+        workers,
+    )
+    .map_err(|err| {
+        StoreError::Custom(format!(
+            "EthrexDB I/O preflight probe failed for mode={} (queue_depth={queue_depth}, workers={workers}) on datadir {}: {err}",
+            mode.as_str(),
+            datadir.display()
+        ))
+    })?;
+    drop(store);
+    Ok(())
+}
+
+/// Strictly read-only (ZERO writes, ZERO fsyncs) inspection of an existing `ethrexdb.dat` file's
+/// winning root superblock (`genesis_hash`, `block_number`, `block_hash`, `state_root`).
+///
+/// Decodes root slots 0 and 1 directly in memory via `ethrexdb::page::RootPage::decode_with_major`:
+/// - Propagates `PageError::UnsupportedVersion` and `PageError::UnsupportedFeatures` immediately
+///   as `Err(...)` so state written by a newer EthrexDB version can NEVER be automatically erased.
+/// - Propagates all OS/filesystem I/O errors immediately as `Err(...)`.
+/// - Returns `Ok(None)` ONLY when `ethrexdb.dat` is absent or structurally truncated/corrupt (both
+///   root slots unreadable or UUID mismatch), preserving separately authorized corruption recovery.
+pub(crate) fn inspect_ethrexdb_head_read_only(
+    datadir: &Path,
+) -> Result<
+    Option<(
+        ethrex_common::H256,
+        u64,
+        ethrex_common::H256,
+        ethrex_common::H256,
+    )>,
+    StoreError,
+> {
+    use ethrexdb::page::{AlignedPage, PAGE_SIZE, PageError, RootPage};
+    use std::io::Read as _;
+
+    let state_path = datadir.join(ETHREXDB_STATE_FILENAME);
+    let meta = match std::fs::symlink_metadata(&state_path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(StoreError::Custom(format!(
+                "EthrexDB state path {} exists and is not a regular file",
+                state_path.display()
+            )));
+        }
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(StoreError::Custom(format!(
+                "failed to stat {}: {e}",
+                state_path.display()
+            )));
+        }
+    };
+    let file_len = meta.len();
+    if file_len < PAGE_SIZE as u64 {
+        return Ok(None);
+    }
+    let mut file = std::fs::File::open(&state_path).map_err(|e| {
+        StoreError::Custom(format!(
+            "failed to open {} read-only for root inspection: {e}",
+            state_path.display()
+        ))
+    })?;
+    // Decode every complete root slot available on disk BEFORE classifying a `< 2 * PAGE_SIZE`
+    // file as recoverable truncation, so a truncated file containing a complete, CRC-valid
+    // future-format slot 0 still propagates `UnsupportedVersion` / `UnsupportedFeatures`.
+    let available_slots = if file_len >= (2 * PAGE_SIZE) as u64 {
+        2
+    } else {
+        1
+    };
+    let mut decoded_slots: [Option<RootPage>; 2] = [None, None];
+    for (slot, dst) in decoded_slots.iter_mut().take(available_slots).enumerate() {
+        let mut page = AlignedPage::zeroed();
+        file.read_exact(page.as_mut_slice()).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to read root slot {slot} from {}: {e}",
+                state_path.display()
+            ))
+        })?;
+        match RootPage::decode_with_major(&page, slot as u64) {
+            Ok((root, _major)) => {
+                // Retain readable identity evidence from EVERY CRC-valid root slot even when the
+                // file is shorter than `root.next_id * PAGE_SIZE` or `< 2 * PAGE_SIZE`, so a
+                // truncated foreign database can NEVER conceal contradictory genesis identity.
+                *dst = Some(root);
+            }
+            Err(e @ (PageError::UnsupportedFeatures(_) | PageError::UnsupportedVersion { .. })) => {
+                return Err(StoreError::Custom(format!(
+                    "unsupported EthrexDB format in {}: {e}",
+                    state_path.display()
+                )));
+            }
+            Err(_) => {
+                // Structurally corrupt/torn/zeroed slot -> try the other root slot.
+            }
+        }
+    }
+    let winner = match decoded_slots {
+        [None, None] => return Ok(None),
+        [Some(r0), None] => r0,
+        [None, Some(r1)] => r1,
+        [Some(r0), Some(r1)] => {
+            if r0.db_uuid != r1.db_uuid {
+                return Err(StoreError::Custom(format!(
+                    "ethrexdb root slots in {} have conflicting database UUIDs ({:?} != {:?}); refusing unverified identity inspection",
+                    state_path.display(),
+                    r0.db_uuid,
+                    r1.db_uuid
+                )));
+            }
+            if r1.generation > r0.generation {
+                r1
+            } else {
+                r0
+            }
+        }
+    };
+    Ok(Some((
+        ethrex_common::H256::from(winner.genesis_hash.0),
+        winner.block_number,
+        ethrex_common::H256::from(winner.block_hash.0),
+        ethrex_common::H256::from(winner.state_root.0),
+    )))
+}
+
+/// Process-wide latch set once when `io_uring_setup` is blocked by the container/kernel
+/// (`EPERM` / `ENOSYS`), so subsequent reopens and Snap Sync bulk builds go directly to
+/// `PosixFileStore` without repeating the failed probe or spamming warnings.
+#[cfg(target_os = "linux")]
+static IO_URING_FALLBACK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` ONLY when `err` indicates that `io_uring_setup` is unavailable in this
+/// container/kernel (`EPERM` / `ENOSYS`, e.g. default Docker seccomp or
+/// `kernel.io_uring_disabled=2`).
+///
+/// Real I/O errors (`ENOSPC`, `EACCES`, `ENOMEM`), lock contention (`FileLocked`), file-length
+/// truncation/alignment corruption, and page corruption return `false` so they fail closed.
+#[cfg(any(target_os = "linux", test))]
+fn is_io_uring_unavailable_for_fallback(err: &IoError) -> bool {
+    let IoError::DirectIoUnsupported(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    if !lower.starts_with("io_uring setup failed:") {
+        return false;
+    }
+    lower.contains("operation not permitted")
+        || lower.contains("os error 1)")
+        || lower.contains("eperm")
+        || lower.contains("function not implemented")
+        || lower.contains("os error 38)")
+        || lower.contains("enosys")
+}
+
+#[cfg(target_os = "linux")]
+fn note_io_uring_fallback_once(err: &IoError) {
+    if !IO_URING_FALLBACK_ACTIVE.swap(true, Ordering::AcqRel) {
+        warn!(
+            error = %err,
+            "io_uring unavailable in this container/kernel (EPERM/ENOSYS); falling back to PosixFileStore"
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageStoreOpenMode {
+    OpenExisting,
+    CreateExclusive,
+}
+
+/// Removes an empty 0-byte file left behind by a failed `IoUringDirectStore::create_new*` or
+/// `PosixFileStore::create_new` call (which creates the file before locking/ring-setup/fsync can
+/// fail), strictly only when the file is 0 bytes so an existing populated database can never be
+/// unlinked. Propagates removal errors other than `NotFound` so callers fail closed on filesystem
+/// errors.
+fn cleanup_zero_byte_aborted_create(path: &Path) -> Result<(), StoreError> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() == 0 => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(StoreError::Custom(format!(
+                "failed to clean up 0-byte aborted io_uring create {}: {e}",
+                path.display()
+            ))),
+        },
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(StoreError::Custom(format!(
+            "failed to stat aborted io_uring create {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+fn open_page_store_with_params(
+    path: &Path,
+    open_mode: PageStoreOpenMode,
+    mode: EthrexDbIoMode,
+    queue_depth: usize,
+    workers: usize,
+) -> Result<(Arc<dyn PageStore>, EthrexDbIoMode), StoreError> {
+    if open_mode == PageStoreOpenMode::OpenExisting
+        && !path_try_exists(path, "stat ethrexdb state file")?
+    {
         return Err(StoreError::Custom(format!(
             "ethrexdb state file missing at {}",
             path.display()
         )));
     }
-    let store = retry_on_transient_flock(|| {
-        if exists {
-            PosixFileStore::open(path)
-        } else {
-            PosixFileStore::create_new(path)
+    let existed_before = if open_mode == PageStoreOpenMode::CreateExclusive {
+        path_try_exists(path, "stat ethrexdb state file before create")?
+    } else {
+        true
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        let skip_uring =
+            mode.allows_posix_fallback() && IO_URING_FALLBACK_ACTIVE.load(Ordering::Acquire);
+        if !matches!(mode, EthrexDbIoMode::Posix) && !skip_uring {
+            let attempt = retry_on_transient_flock(|| match (open_mode, mode) {
+                (
+                    PageStoreOpenMode::OpenExisting,
+                    EthrexDbIoMode::AutoUringBuffered | EthrexDbIoMode::UringBufferedExplicit,
+                ) => IoUringDirectStore::open_buffered(path, queue_depth, workers),
+                (
+                    PageStoreOpenMode::CreateExclusive,
+                    EthrexDbIoMode::AutoUringBuffered | EthrexDbIoMode::UringBufferedExplicit,
+                ) => IoUringDirectStore::create_new_buffered(path, queue_depth, workers),
+                (PageStoreOpenMode::OpenExisting, EthrexDbIoMode::UringDirect) => {
+                    IoUringDirectStore::open(path, queue_depth, workers)
+                }
+                (PageStoreOpenMode::CreateExclusive, EthrexDbIoMode::UringDirect) => {
+                    IoUringDirectStore::create_new(path, queue_depth, workers)
+                }
+                (_, EthrexDbIoMode::Posix) => unreachable!(),
+            });
+            match attempt {
+                Ok(store) => return Ok((Arc::new(store), mode)),
+                Err(err)
+                    if mode.allows_posix_fallback()
+                        && is_io_uring_unavailable_for_fallback(&err) =>
+                {
+                    note_io_uring_fallback_once(&err);
+                    if open_mode == PageStoreOpenMode::CreateExclusive && !existed_before {
+                        cleanup_zero_byte_aborted_create(path)?;
+                    }
+                }
+                Err(err) => {
+                    if open_mode == PageStoreOpenMode::CreateExclusive && !existed_before {
+                        let _ = cleanup_zero_byte_aborted_create(path);
+                    }
+                    return Err(StoreError::Custom(format!(
+                        "IoUringDirectStore error: {err}"
+                    )));
+                }
+            }
         }
-    })
-    .map_err(|e| StoreError::Custom(format!("PosixFileStore error: {e}")))?;
-    Ok(Arc::new(store))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    if matches!(
+        mode,
+        EthrexDbIoMode::UringBufferedExplicit | EthrexDbIoMode::UringDirect
+    ) {
+        return Err(StoreError::Custom(format!(
+            "ETHREXDB_IO_BACKEND={} is only supported on Linux",
+            mode.as_str()
+        )));
+    }
+
+    let _ = (queue_depth, workers, mode);
+    let store = match retry_on_transient_flock(|| match open_mode {
+        PageStoreOpenMode::OpenExisting => PosixFileStore::open(path),
+        PageStoreOpenMode::CreateExclusive => PosixFileStore::create_new(path),
+    }) {
+        Ok(store) => store,
+        Err(e) => {
+            if open_mode == PageStoreOpenMode::CreateExclusive && !existed_before {
+                let _ = cleanup_zero_byte_aborted_create(path);
+            }
+            return Err(StoreError::Custom(format!("PosixFileStore error: {e}")));
+        }
+    };
+    Ok((Arc::new(store), EthrexDbIoMode::Posix))
+}
+
+fn open_page_store(
+    path: &Path,
+    open_mode: PageStoreOpenMode,
+    mode: EthrexDbIoMode,
+) -> Result<(Arc<dyn PageStore>, EthrexDbIoMode), StoreError> {
+    let (queue_depth, workers) = resolve_uring_params();
+    open_page_store_with_params(path, open_mode, mode, queue_depth, workers)
 }
 
 static STAGING_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -1287,14 +2233,13 @@ impl Drop for StagingFileGuard {
 }
 
 fn cleanup_stale_staging_files(dir: &Path) {
-    let prefix = ETHREXDB_STAGING_PREFIX;
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         if let Some(s) = name.to_str()
-            && s.starts_with(prefix)
+            && crate::is_ethrexdb_staging_or_sidecar_filename(s)
         {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -1322,6 +2267,26 @@ fn compute_bulk_io_workers(configured_workers: usize) -> usize {
         .clamp(min_workers, 16)
 }
 
+fn open_existing_database_with_effective_mode(
+    state_path: &Path,
+    cfg: Config,
+    io_mode: EthrexDbIoMode,
+    queue_depth: usize,
+    workers: usize,
+) -> Result<(Arc<Database>, EthrexDbIoMode), StoreError> {
+    let (page_store, effective_mode) = open_page_store_with_params(
+        state_path,
+        PageStoreOpenMode::OpenExisting,
+        io_mode,
+        queue_depth,
+        workers,
+    )?;
+    Ok((
+        Arc::new(Database::open(page_store, cfg).map_err(map_db_err)?),
+        effective_mode,
+    ))
+}
+
 fn open_existing_database_with_mode(
     state_path: &Path,
     cfg: Config,
@@ -1329,34 +2294,8 @@ fn open_existing_database_with_mode(
     queue_depth: usize,
     workers: usize,
 ) -> Result<Arc<Database>, StoreError> {
-    #[cfg(target_os = "linux")]
-    let page_store: Arc<dyn PageStore> = match io_mode {
-        EthrexDbIoMode::UringDirect => Arc::new(
-            retry_on_transient_flock(|| IoUringDirectStore::open(state_path, queue_depth, workers))
-                .map_err(|e| StoreError::Custom(format!("IoUringDirectStore error: {e}")))?,
-        ),
-        EthrexDbIoMode::UringBuffered => Arc::new(
-            retry_on_transient_flock(|| {
-                IoUringDirectStore::open_buffered(state_path, queue_depth, workers)
-            })
-            .map_err(|e| StoreError::Custom(format!("IoUringDirectStore error: {e}")))?,
-        ),
-        EthrexDbIoMode::Posix => Arc::new(
-            retry_on_transient_flock(|| PosixFileStore::open(state_path))
-                .map_err(|e| StoreError::Custom(format!("PosixFileStore error: {e}")))?,
-        ),
-    };
-    #[cfg(not(target_os = "linux"))]
-    let page_store: Arc<dyn PageStore> = {
-        let _ = (io_mode, queue_depth, workers);
-        Arc::new(
-            retry_on_transient_flock(|| PosixFileStore::open(state_path))
-                .map_err(|e| StoreError::Custom(format!("PosixFileStore error: {e}")))?,
-        )
-    };
-    Ok(Arc::new(
-        Database::open(page_store, cfg).map_err(map_db_err)?,
-    ))
+    open_existing_database_with_effective_mode(state_path, cfg, io_mode, queue_depth, workers)
+        .map(|(db, _)| db)
 }
 
 /// Retained pre-pivot live database handle and its conservative `sealed_rollback_floor` while
@@ -1479,7 +2418,7 @@ impl EthrexDbHybridBackend {
         env_code_slab_path_raw: Option<String>,
     ) -> Result<Self, StoreError> {
         let dir = path.to_path_buf();
-        let rocks_cold_cache = env_usize("ETHREXDB_ROCKS_COLD_CACHE_BYTES")
+        let rocks_cold_cache = parse_env_usize_strict("ETHREXDB_ROCKS_COLD_CACHE_BYTES")?
             .unwrap_or_else(|| (block_cache_size / 8).clamp(8 * 1024 * 1024, 64 * 1024 * 1024));
         let rocks = Arc::new(RocksDBBackend::open(&dir, rocks_cold_cache)?);
         rocks.drop_obsolete_cfs(&dir);
@@ -1560,16 +2499,7 @@ impl EthrexDbHybridBackend {
         let storage_row_cache_bytes = cfg.storage_row_cache_bytes;
         let (eff_page_bytes, eff_row_bytes, eff_og_bytes) = cfg.effective_cache_budgets();
 
-        #[cfg(target_os = "linux")]
-        let default_qd = RECOMMENDED_ETHREX_BATCH_QUEUE_DEPTH;
-        #[cfg(not(target_os = "linux"))]
-        let default_qd = 256;
-        #[cfg(target_os = "linux")]
-        let default_workers = RECOMMENDED_ETHREX_WORKERS;
-        #[cfg(not(target_os = "linux"))]
-        let default_workers = 4;
-        let queue_depth = env_usize("ETHREXDB_QUEUE_DEPTH").unwrap_or(default_qd);
-        let workers = env_usize("ETHREXDB_WORKERS").unwrap_or(default_workers);
+        let (queue_depth, workers) = resolve_uring_params();
 
         let state_path = dir.join(ETHREXDB_STATE_FILENAME);
         let existed = state_path.exists();
@@ -1584,21 +2514,33 @@ impl EthrexDbHybridBackend {
                 )));
             }
         }
-        let io_mode = EthrexDbIoMode::from_env();
-        let state_store = if existed {
-            let db =
-                open_existing_database_with_mode(&state_path, cfg, io_mode, queue_depth, workers)?;
-            Arc::new(EthrexStateStore::new(db))
+        let requested_io_mode = EthrexDbIoMode::from_env()?;
+        let (state_store, io_mode) = if existed {
+            let (db, effective_mode) = open_existing_database_with_effective_mode(
+                &state_path,
+                cfg,
+                requested_io_mode,
+                queue_depth,
+                workers,
+            )?;
+            (Arc::new(EthrexStateStore::new(db)), effective_mode)
         } else {
-            let page_store = open_page_store(&state_path, true, io_mode)?;
+            let (page_store, effective_mode) = open_page_store(
+                &state_path,
+                PageStoreOpenMode::CreateExclusive,
+                requested_io_mode,
+            )?;
             let genesis = BlockId {
                 number: 0,
                 hash: H256::ZERO,
                 state_root: EMPTY_TRIE_HASH,
             };
-            Arc::new(EthrexStateStore::new(Arc::new(
-                Database::create_v6(page_store, cfg, genesis).map_err(map_db_err)?,
-            )))
+            (
+                Arc::new(EthrexStateStore::new(Arc::new(
+                    Database::create_v6(page_store, cfg, genesis).map_err(map_db_err)?,
+                ))),
+                effective_mode,
+            )
         };
 
         // Automatically load or build the 1-hop `.lidx` leaf directory for non-empty Format v2–v6
@@ -1658,6 +2600,10 @@ impl EthrexDbHybridBackend {
                     Ok((managed_code_path.clone(), true))
                 } else if s == MANAGED_CODE_SLAB_SENTINEL {
                     Ok((managed_code_path.clone(), false))
+                } else if s.trim().is_empty() {
+                    Err(StoreError::Custom(
+                        "persisted CodeSlab path metadata is empty or whitespace-only".to_string(),
+                    ))
                 } else {
                     Ok((PathBuf::from(s), false))
                 }
@@ -1667,12 +2613,9 @@ impl EthrexDbHybridBackend {
             .filter(|v| !v.trim().is_empty())
             .map(|v| normalize_slab_path(PathBuf::from(v)))
             .transpose()?;
-        let explicit_disable_code_slab = code_slab_env
-            .as_deref()
-            .is_some_and(|v| matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"));
-        let explicit_enable_code_slab = code_slab_env
-            .as_deref()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"));
+        let parsed_code_slab = parse_code_slab_env(code_slab_env.as_deref())?;
+        let explicit_disable_code_slab = parsed_code_slab == Some(false);
+        let explicit_enable_code_slab = parsed_code_slab == Some(true);
 
         let code_path = if let Some((ref persisted, is_checkpoint_managed)) = persisted_code_slab {
             if explicit_disable_code_slab {
@@ -2268,38 +3211,17 @@ impl EthrexDbHybridBackend {
             "{ETHREXDB_STATE_FILENAME}.staging.{}.{nonce}",
             std::process::id()
         ));
-        let staging_guard = StagingFileGuard::new(staging_path.clone());
-
         let bulk_io_workers = compute_bulk_io_workers(self.workers);
-
-        let staging_store: Arc<dyn PageStore> = {
-            #[cfg(target_os = "linux")]
-            {
-                if matches!(self.io_mode, EthrexDbIoMode::Posix) {
-                    Arc::new(
-                        PosixFileStore::create_new(&staging_path)
-                            .map_err(|e| StoreError::Custom(format!("staging create: {e}")))?,
-                    )
-                } else {
-                    Arc::new(
-                        IoUringDirectStore::create_new_buffered(
-                            &staging_path,
-                            self.queue_depth,
-                            bulk_io_workers,
-                        )
-                        .map_err(|e| StoreError::Custom(format!("staging uring create: {e}")))?,
-                    )
-                }
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = bulk_io_workers;
-                Arc::new(
-                    PosixFileStore::create_new(&staging_path)
-                        .map_err(|e| StoreError::Custom(format!("staging create: {e}")))?,
-                )
-            }
-        };
+        let staging_io_mode = self.io_mode.staging_mode();
+        let (staging_store, _) = open_page_store_with_params(
+            &staging_path,
+            PageStoreOpenMode::CreateExclusive,
+            staging_io_mode,
+            self.queue_depth,
+            bulk_io_workers,
+        )
+        .map_err(|e| StoreError::Custom(format!("staging create: {e}")))?;
+        let staging_guard = StagingFileGuard::new(staging_path.clone());
 
         // Keep staging cache small so bulk ingestion does not double runtime page-cache RSS.
         let staging_cfg = Config::default()
@@ -2335,33 +3257,14 @@ impl EthrexDbHybridBackend {
 
         let verify_t0 = std::time::Instant::now();
         if verify_merkle_after_load {
-            let verify_store: Arc<dyn PageStore> = {
-                #[cfg(target_os = "linux")]
-                {
-                    if matches!(self.io_mode, EthrexDbIoMode::Posix) {
-                        Arc::new(PosixFileStore::open(&staging_path).map_err(|e| {
-                            StoreError::Custom(format!("reopen staging for verify: {e}"))
-                        })?)
-                    } else {
-                        Arc::new(
-                            IoUringDirectStore::open_buffered(
-                                &staging_path,
-                                self.queue_depth,
-                                bulk_io_workers,
-                            )
-                            .map_err(|e| {
-                                StoreError::Custom(format!("reopen staging uring for verify: {e}"))
-                            })?,
-                        )
-                    }
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    Arc::new(PosixFileStore::open(&staging_path).map_err(|e| {
-                        StoreError::Custom(format!("reopen staging for verify: {e}"))
-                    })?)
-                }
-            };
+            let (verify_store, _) = open_page_store_with_params(
+                &staging_path,
+                PageStoreOpenMode::OpenExisting,
+                staging_io_mode,
+                self.queue_depth,
+                bulk_io_workers,
+            )
+            .map_err(|e| StoreError::Custom(format!("reopen staging for verify: {e}")))?;
             let verify_db = Database::open(verify_store, staging_cfg).map_err(map_db_err)?;
             if verify_db.head_block() != expected_head {
                 let actual = verify_db.head_block();
@@ -5438,6 +6341,71 @@ impl InlineMerkleV2Session for EthrexDbV2Session<'_> {
         }
     }
 
+    fn push_compact_batch(&mut self, batch: &ethrex_common::types::CompactAccountUpdateBatch) {
+        if batch.is_empty() {
+            return;
+        }
+
+        for upd in &batch.accounts {
+            let acct_hash = hash_address(&upd.address.0);
+            let delta = self.per_acct.entry(acct_hash).or_insert_with(|| {
+                self.order.push(acct_hash);
+                V2SessionDelta::default()
+            });
+            if !delta.in_wave {
+                delta.in_wave = true;
+                self.wave_dirty.push(acct_hash);
+            }
+
+            if upd.removed {
+                delta.removed = true;
+                delta.was_removed_earlier = true;
+                delta.wiped = true;
+                delta.info = None;
+                delta.resolved_parent_info = None;
+                delta.slots.clear();
+                delta.pending_wiped = false;
+                delta.pending_slots.clear();
+                continue;
+            }
+
+            if delta.removed {
+                delta.removed = false;
+            }
+
+            if upd.removed_storage {
+                delta.wiped = true;
+                delta.slots.clear();
+                delta.pending_wiped = true;
+                delta.pending_slots.clear();
+            }
+
+            if let Some(ref info) = upd.info {
+                delta.info = Some(convert_info_to_db(info));
+            } else if delta.was_removed_earlier && delta.info.is_none() {
+                // Match `collapse_account_updates_to_flat` and `store.rs`: any non-removed update
+                // following an earlier removal in the same block starts from default AccountState.
+                delta.info = Some(AccountState::default());
+            }
+
+            for (raw_slot, val) in batch.storage_slice(upd) {
+                let slot_hash = hash_slot(&raw_slot.0);
+                let opt = if val.is_zero() {
+                    None
+                } else {
+                    Some(convert_u256_to_db(*val))
+                };
+                delta.slots.insert(slot_hash, opt);
+                delta.pending_slots.push((slot_hash, opt));
+            }
+        }
+
+        self.tx_in_wave += 1;
+        if self.tx_in_wave >= self.wave_txs {
+            self.flush_wave();
+        }
+    }
+
     fn finish(mut self: Box<Self>) -> Result<V2CommitOutput, StoreError> {
         self.fence_guard.verify_current()?;
         let mut accounts: Vec<(AccountHash, Option<AccountState>)> =
@@ -6212,5 +7180,280 @@ mod tests {
         }
         assert_eq!(compute_bulk_io_workers(16), 16);
         assert_eq!(compute_bulk_io_workers(32), 16);
+    }
+
+    #[test]
+    fn push_compact_batch_matches_push_updates_across_clears_and_recreates() {
+        use ethrex_common::types::{
+            AccountInfo, AccountUpdate, CompactAccountUpdate, CompactAccountUpdateBatch,
+        };
+        use ethrex_common::{Address, H256, U256};
+
+        let dir_a = tempfile::TempDir::new().unwrap();
+        let dir_b = tempfile::TempDir::new().unwrap();
+        let backend_a = EthrexDbHybridBackend::open(dir_a.path(), 16 * 1024 * 1024).unwrap();
+        let backend_b = EthrexDbHybridBackend::open(dir_b.path(), 16 * 1024 * 1024).unwrap();
+
+        let acct_normal = Address::from_low_u64_be(0x10);
+        let acct_clear = Address::from_low_u64_be(0x20);
+        let acct_remove = Address::from_low_u64_be(0x30);
+        let acct_recreate = Address::from_low_u64_be(0x40);
+        let slot1 = H256::from_low_u64_be(1);
+        let slot2 = H256::from_low_u64_be(2);
+
+        // Seed block 1 identically on both backends.
+        let mut seed_updates = Vec::new();
+        for (addr, bal) in [
+            (acct_normal, 100u64),
+            (acct_clear, 200u64),
+            (acct_remove, 300u64),
+            (acct_recreate, 400u64),
+        ] {
+            let mut added_storage = ethrex_common::seeded_hash::SeededHashMap::default();
+            added_storage.insert(slot1, U256::from(bal));
+            added_storage.insert(slot2, U256::from(bal + 1));
+            seed_updates.push(AccountUpdate {
+                address: addr,
+                removed: false,
+                info: Some(AccountInfo {
+                    nonce: 1,
+                    balance: U256::from(bal),
+                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                }),
+                code: None,
+                added_storage,
+                removed_storage: false,
+            });
+        }
+        let p_root_a = backend_a.inline_merkle_v2_head_root().unwrap();
+        let p_root_b = backend_b.inline_merkle_v2_head_root().unwrap();
+        let b1_hash = H256::from_low_u64_be(101);
+        let (r1_a, _, _) = backend_a
+            .commit_flat_v2_block(0, H256::zero(), p_root_a, 1, b1_hash, None, &seed_updates)
+            .unwrap();
+        let (r1_b, _, _) = backend_b
+            .commit_flat_v2_block(0, H256::zero(), p_root_b, 1, b1_hash, None, &seed_updates)
+            .unwrap();
+        assert_eq!(r1_a, r1_b);
+
+        // Build multi-batch updates covering normal writes, zeroing, storage clear + rewrite,
+        // removal, destroy-then-recreate with info=None, and an empty batch.
+        let batch0 = CompactAccountUpdateBatch::default();
+        let batch1 = CompactAccountUpdateBatch {
+            accounts: vec![
+                CompactAccountUpdate {
+                    address: acct_normal,
+                    removed: false,
+                    removed_storage: false,
+                    info: Some(AccountInfo {
+                        nonce: 2,
+                        balance: U256::from(999u64),
+                        code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                    }),
+                    code: None,
+                    storage_start: 0,
+                    storage_len: 2,
+                },
+                CompactAccountUpdate {
+                    address: acct_clear,
+                    removed: false,
+                    removed_storage: true,
+                    info: None,
+                    code: None,
+                    storage_start: 2,
+                    storage_len: 1,
+                },
+                CompactAccountUpdate {
+                    address: acct_remove,
+                    removed: true,
+                    removed_storage: false,
+                    info: None,
+                    code: None,
+                    storage_start: 3,
+                    storage_len: 0,
+                },
+                CompactAccountUpdate {
+                    address: acct_recreate,
+                    removed: true,
+                    removed_storage: false,
+                    info: None,
+                    code: None,
+                    storage_start: 3,
+                    storage_len: 0,
+                },
+            ],
+            storage_slots: vec![
+                (slot1, U256::zero()),
+                (slot2, U256::from(777u64)),
+                (slot2, U256::from(555u64)),
+            ],
+        };
+        let batch2 = CompactAccountUpdateBatch {
+            accounts: vec![CompactAccountUpdate {
+                address: acct_recreate,
+                removed: false,
+                removed_storage: false,
+                info: None,
+                code: None,
+                storage_start: 0,
+                storage_len: 1,
+            }],
+            storage_slots: vec![(slot1, U256::from(888u64))],
+        };
+
+        let b2_hash = H256::from_low_u64_be(102);
+        let mut sess_a = backend_a
+            .begin_inline_merkle_v2_session(1, b1_hash, r1_a, 2, b2_hash, None)
+            .unwrap();
+        let mut sess_b = backend_b
+            .begin_inline_merkle_v2_session(1, b1_hash, r1_b, 2, b2_hash, None)
+            .unwrap();
+
+        for batch in [&batch0, &batch1, &batch2] {
+            let legacy = batch.to_account_updates();
+            sess_a.push_updates(&legacy);
+            sess_b.push_compact_batch(batch);
+        }
+
+        let (root_a, mut sroots_a, _) = sess_a.finish().unwrap();
+        let (root_b, mut sroots_b, _) = sess_b.finish().unwrap();
+        sroots_a.sort_by_key(|(h, _)| *h);
+        sroots_b.sort_by_key(|(h, _)| *h);
+        assert_eq!(root_a, root_b);
+        assert_eq!(sroots_a, sroots_b);
+    }
+
+    #[test]
+    fn io_uring_fallback_classifier_matches_eperm_and_enosys_and_rejects_real_io_errors() {
+        // Default Docker seccomp (`EPERM`) and disabled/old kernels (`ENOSYS`) MUST trigger fallback.
+        for msg in [
+            "io_uring setup failed: Operation not permitted (os error 1)",
+            "io_uring setup failed: Function not implemented (os error 38)",
+            "io_uring setup failed: EPERM",
+            "io_uring setup failed: ENOSYS",
+        ] {
+            let err = IoError::DirectIoUnsupported(msg.to_string());
+            assert!(
+                is_io_uring_unavailable_for_fallback(&err),
+                "expected fallback for: {msg}"
+            );
+        }
+
+        // Real I/O errors, OOM, permissions, lock contention, and truncation/corruption MUST NOT
+        // silently fall back.
+        let non_fallback_errors = [
+            IoError::NoSpace,
+            IoError::FileLocked,
+            IoError::UnexpectedEof {
+                page_id: 0,
+                got: 128,
+            },
+            IoError::Os(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            IoError::Os(std::io::Error::from_raw_os_error(1)),
+            IoError::Os(std::io::Error::from_raw_os_error(28)),
+            IoError::DirectIoUnsupported("file length 128 is not a multiple of 4096".to_string()),
+            IoError::DirectIoUnsupported(
+                "io_uring setup failed: Cannot allocate memory (os error 12)".to_string(),
+            ),
+            IoError::DirectIoUnsupported(
+                "io_uring setup failed: Permission denied (os error 13)".to_string(),
+            ),
+        ];
+        for err in non_fallback_errors {
+            assert!(
+                !is_io_uring_unavailable_for_fallback(&err),
+                "must NOT silently fall back on: {err}"
+            );
+        }
+
+        // Only default/auto `AutoUringBuffered` permits automatic Posix fallback; explicit
+        // `ETHREXDB_IO_BACKEND=uring-direct` / `uring-buffered` fail closed — including in Snap
+        // staging (`UringDirect.staging_mode() == UringBufferedExplicit`).
+        assert!(EthrexDbIoMode::AutoUringBuffered.allows_posix_fallback());
+        assert!(!EthrexDbIoMode::UringBufferedExplicit.allows_posix_fallback());
+        assert!(!EthrexDbIoMode::UringDirect.allows_posix_fallback());
+        assert!(!EthrexDbIoMode::Posix.allows_posix_fallback());
+        assert_eq!(
+            EthrexDbIoMode::UringDirect.staging_mode(),
+            EthrexDbIoMode::UringBufferedExplicit
+        );
+        assert!(
+            !EthrexDbIoMode::UringDirect
+                .staging_mode()
+                .allows_posix_fallback()
+        );
+        assert_eq!(
+            EthrexDbIoMode::AutoUringBuffered.staging_mode(),
+            EthrexDbIoMode::AutoUringBuffered
+        );
+
+        // Malformed ETHREXDB_IO_BACKEND / ETHREXDB_DIRECT_IO values fail closed (including when a
+        // valid ETHREXDB_IO_BACKEND is paired with a malformed ETHREXDB_DIRECT_IO).
+        assert!(EthrexDbIoMode::from_env_values(Some("uring-dirct"), None).is_err());
+        assert!(EthrexDbIoMode::from_env_values(None, Some("maybe")).is_err());
+        assert!(EthrexDbIoMode::from_env_values(Some("posix"), Some("maybe")).is_err());
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            EthrexDbIoMode::from_env_values(Some("uring-direct"), None).unwrap(),
+            EthrexDbIoMode::UringDirect
+        );
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(EthrexDbIoMode::from_env_values(Some("uring-direct"), None).is_err());
+            assert!(EthrexDbIoMode::from_env_values(Some("uring-buffered"), None).is_err());
+        }
+        assert_eq!(
+            EthrexDbIoMode::from_env_values(None, None).unwrap(),
+            EthrexDbIoMode::AutoUringBuffered
+        );
+
+        // `cleanup_zero_byte_aborted_create` removes a 0-byte aborted create file so
+        // `PosixFileStore::create_new` succeeds, while NEVER deleting a non-empty file.
+        let dir = tempfile::tempdir().unwrap();
+        let empty_path = dir.path().join("empty.dat");
+        std::fs::write(&empty_path, b"").unwrap();
+        cleanup_zero_byte_aborted_create(&empty_path).unwrap();
+        assert!(!empty_path.exists());
+        let _store = PosixFileStore::create_new(&empty_path).unwrap();
+
+        let populated_path = dir.path().join("populated.dat");
+        std::fs::write(&populated_path, b"non-empty-db").unwrap();
+        cleanup_zero_byte_aborted_create(&populated_path).unwrap();
+        assert_eq!(std::fs::read(&populated_path).unwrap(), b"non-empty-db");
+
+        // P1-5: External CodeSlab path preflight rejects directory-form paths (including trailing
+        // `/` and `/.`) AND intermediate directory symlinks traversing wipeable datadir dirs.
+        for bad_raw in ["/tmp/missing-slab/", "/tmp/missing-slab/.", ".", ".."] {
+            let err = ensure_code_slab_path_outside_datadir_conflicts(
+                dir.path(),
+                bad_raw,
+                Path::new(bad_raw),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("must specify a file path, not a directory"),
+                "expected directory-form rejection for '{bad_raw}', got: {err}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            let ext = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("snap1_trie_scratch")).unwrap();
+            std::os::unix::fs::symlink(ext.path(), dir.path().join("snap1_trie_scratch/secrets"))
+                .unwrap();
+            let bad_slab = dir.path().join("snap1_trie_scratch/secrets/code.slab");
+            let err = ensure_code_slab_path_outside_datadir_conflicts(
+                dir.path(),
+                bad_slab.to_str().unwrap(),
+                &bad_slab,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("collides with managed storage/identity paths"),
+                "expected datadir-traversal rejection, got: {err}"
+            );
+        }
     }
 }

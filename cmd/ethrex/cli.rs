@@ -79,6 +79,31 @@ pub fn compute_effective_datadir(base: &Path, network: &Network, dev: bool) -> P
     }
 }
 
+/// Computes the effective datadir using an already-parsed, validated [`Genesis`] so custom
+/// `Network::GenesisPath` subcommands never re-read the genesis file or silently fall back to the
+/// unsuffixed base directory on transient I/O or decode errors.
+pub fn compute_effective_datadir_with_genesis(
+    base: &Path,
+    network: &Network,
+    genesis: &Genesis,
+    dev: bool,
+) -> PathBuf {
+    if is_memory_datadir(base) {
+        return base.to_path_buf();
+    }
+    if dev && cfg!(feature = "dev") {
+        return base.join("dev");
+    }
+    let suffix = match network {
+        Network::GenesisPath(_) => Some(format!("chain-{}", genesis.config.chain_id)),
+        _ => network.datadir_suffix(),
+    };
+    match suffix {
+        Some(suffix) => base.join(suffix),
+        None => base.to_path_buf(),
+    }
+}
+
 #[allow(clippy::upper_case_acronyms)]
 #[derive(ClapParser)]
 #[command(name="ethrex", author = "Lambdaclass", version=get_client_version_string(), about = "ethrex Execution client", args_override_self = true)]
@@ -125,13 +150,15 @@ pub struct Options {
         long = "storage-backend",
         value_name = "BACKEND",
         value_enum,
-        default_value_t = StorageBackendArg::Rocksdb,
-        help = "Storage backend engine (`rocksdb` or `ethrexdb`). Selecting `ethrexdb` requires \
-                building with `--features ethrexdb` and is currently supported for L1 nodes only.",
+        help = "Storage backend engine (`rocksdb` or `ethrexdb`). When omitted, Linux L1 snap-sync \
+                builds compiled with `--features ethrexdb` default to `ethrexdb` (with automatic \
+                crash-atomic datadir transition); full-sync, L2, and non-Linux/default builds \
+                default to `rocksdb`. Selecting `ethrexdb` requires building with \
+                `--features ethrexdb` and is currently supported for L1 nodes only.",
         help_heading = "Storage options",
         env = "ETHREX_STORAGE_BACKEND"
     )]
-    pub storage_backend: StorageBackendArg,
+    pub storage_backend: Option<StorageBackendArg>,
     #[arg(
         long = "rocksdb.block-cache-size",
         value_name = "BYTES",
@@ -751,7 +778,7 @@ impl Default for Options {
             network: Default::default(),
             bootnodes: Default::default(),
             datadir: Default::default(),
-            storage_backend: StorageBackendArg::Rocksdb,
+            storage_backend: None,
             rocksdb_block_cache_size: None,
             code_cache_size: None,
             syncmode: Default::default(),
@@ -1014,7 +1041,24 @@ impl Subcommand {
         };
 
         let network = get_network(opts);
-        let effective_datadir = compute_effective_datadir(&opts.datadir, &network, opts.dev);
+        // For subcommands that touch a network-suffixed datadir, parse and validate `genesis`
+        // ONCE up front and derive `effective_datadir` strictly from that validated object so a
+        // transient read/decode failure on a custom `--network <path>` can never silently collapse
+        // `datadir_suffix()` to `None` and migrate/delete the unsuffixed base directory.
+        let validated_genesis = match &self {
+            Subcommand::RemoveDB { .. }
+            | Subcommand::Import { .. }
+            | Subcommand::ImportBench { .. }
+            | Subcommand::Export { .. }
+            | Subcommand::CheckDb { .. } => Some(network.get_genesis()?),
+            _ => None,
+        };
+        let effective_datadir = match validated_genesis.as_ref() {
+            Some(genesis) => {
+                compute_effective_datadir_with_genesis(&opts.datadir, &network, genesis, opts.dev)
+            }
+            None => compute_effective_datadir(&opts.datadir, &network, opts.dev),
+        };
 
         // For subcommands that use the store, serialize any migration from the old unsuffixed
         // datadir layout under an exclusive lock on `opts.datadir`.
@@ -1027,10 +1071,16 @@ impl Subcommand {
                     && opts.datadir.exists() =>
             {
                 let _base_lock = crate::labs_self_heal::DatadirLock::try_acquire(&opts.datadir)?;
-                crate::initializers::migrate_datadir_if_needed(
+                let expected_chain_id = validated_genesis
+                    .as_ref()
+                    .expect("validated genesis for migrating subcommand")
+                    .config
+                    .chain_id;
+                crate::initializers::migrate_datadir_if_needed_with_chain_id(
                     &opts.datadir,
                     &effective_datadir,
                     &network,
+                    expected_chain_id,
                     opts.no_migrate,
                 );
             }
@@ -1039,7 +1089,9 @@ impl Subcommand {
 
         match self {
             Subcommand::RemoveDB { datadir, force } => {
-                let effective = compute_effective_datadir(&datadir, &network, opts.dev);
+                let genesis = validated_genesis.expect("validated genesis for RemoveDB");
+                let effective =
+                    compute_effective_datadir_with_genesis(&datadir, &network, &genesis, opts.dev);
                 // Coordinate standalone removal with migration using the same base -> effective
                 // lock ordering, and never create an empty target subdir if absent (which would
                 // suppress subsequent automatic migration).
@@ -1055,35 +1107,64 @@ impl Subcommand {
                          Run with --datadir {datadir:?} or migrate first.",
                     );
                 }
-                let _ = remove_db_locked_if_exists(&effective, force)?;
+                let _ =
+                    remove_db_locked_if_exists(&effective, force, Some(&opts.authrpc_jwtsecret))?;
             }
             Subcommand::Import { path, removedb, l2 } => {
-                if l2 && opts.storage_backend == StorageBackendArg::Ethrexdb {
+                let will_use_ethrexdb =
+                    offline_command_will_use_ethrexdb(opts.storage_backend, &effective_datadir)?;
+                if l2 && will_use_ethrexdb {
                     return Err(eyre::eyre!(
                         "EthrexDB hybrid backend (`--storage-backend ethrexdb`) is currently supported for L1 nodes only"
                     ));
                 }
-                if opts.storage_backend == StorageBackendArg::Ethrexdb
-                    && !cfg!(feature = "ethrexdb")
-                {
+                if will_use_ethrexdb && !cfg!(feature = "ethrexdb") {
                     return Err(eyre::eyre!(
                         "storage backend 'ethrexdb' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
                     ));
                 }
+                let genesis = validated_genesis.expect("validated genesis for Import");
+                let import_files = resolve_import_files(&path)?;
+                let _ = crate::labs_self_heal::requested_data_epoch_from_env_strict()?;
+                ethrex_storage::validate_ethrexdb_io_env()?;
+                if let Some(cache_size) = opts.rocksdb_block_cache_size {
+                    ethrex_storage::validate_rocksdb_block_cache_size(cache_size)?;
+                }
+                if will_use_ethrexdb && !crate::utils::is_memory_datadir(&effective_datadir) {
+                    if effective_datadir.exists() {
+                        ethrex_storage::probe_ethrexdb_io_capabilities(&effective_datadir)?;
+                    }
+                    crate::initializers::validate_external_code_slab_collisions(
+                        &effective_datadir,
+                        &opts.authrpc_jwtsecret,
+                        opts.ipc_path.as_deref(),
+                    )?;
+                }
                 let held_lock = if removedb {
-                    remove_db_locked(&effective_datadir, opts.force)?
+                    remove_db_locked(
+                        &effective_datadir,
+                        opts.force,
+                        Some(&opts.authrpc_jwtsecret),
+                    )?
                 } else {
                     None
                 };
 
-                let genesis = network.get_genesis()?;
                 let blockchain_type = if l2 {
                     BlockchainType::L2(L2Config::default())
                 } else {
                     BlockchainType::L1
                 };
+                // Carry the pre-removal backend decision through `--removedb` so wiping an
+                // existing EthrexDB datadir does not silently switch to RocksDB on empty-dir
+                // re-detection.
+                let resolved_backend = opts
+                    .storage_backend
+                    .map(StorageBackendArg::as_str)
+                    .or_else(|| (will_use_ethrexdb && !l2).then_some("ethrexdb"));
                 import_blocks_with_backend_and_lock(
                     &path,
+                    import_files,
                     &effective_datadir,
                     genesis,
                     BlockchainOptions {
@@ -1091,7 +1172,7 @@ impl Subcommand {
                         r#type: blockchain_type,
                         ..Default::default()
                     },
-                    Some(opts.storage_backend.as_str()),
+                    resolved_backend,
                     held_lock,
                 )
                 .await?;
@@ -1103,26 +1184,46 @@ impl Subcommand {
                 export_bal,
                 with_bal,
             } => {
-                if l2 && opts.storage_backend == StorageBackendArg::Ethrexdb {
+                let will_use_ethrexdb =
+                    offline_command_will_use_ethrexdb(opts.storage_backend, &effective_datadir)?;
+                if l2 && will_use_ethrexdb {
                     return Err(eyre::eyre!(
                         "EthrexDB hybrid backend (`--storage-backend ethrexdb`) is currently supported for L1 nodes only"
                     ));
                 }
-                if opts.storage_backend == StorageBackendArg::Ethrexdb
-                    && !cfg!(feature = "ethrexdb")
-                {
+                if will_use_ethrexdb && !cfg!(feature = "ethrexdb") {
                     return Err(eyre::eyre!(
                         "storage backend 'ethrexdb' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
                     ));
                 }
+                let genesis = validated_genesis.expect("validated genesis for ImportBench");
+                let import_files = resolve_import_files(&path)?;
+                let _ = crate::labs_self_heal::requested_data_epoch_from_env_strict()?;
+                ethrex_storage::validate_ethrexdb_io_env()?;
+                if let Some(cache_size) = opts.rocksdb_block_cache_size {
+                    ethrex_storage::validate_rocksdb_block_cache_size(cache_size)?;
+                }
+                if will_use_ethrexdb && !crate::utils::is_memory_datadir(&effective_datadir) {
+                    if effective_datadir.exists() {
+                        ethrex_storage::probe_ethrexdb_io_capabilities(&effective_datadir)?;
+                    }
+                    crate::initializers::validate_external_code_slab_collisions(
+                        &effective_datadir,
+                        &opts.authrpc_jwtsecret,
+                        opts.ipc_path.as_deref(),
+                    )?;
+                }
                 let held_lock = if removedb {
-                    remove_db_locked(&effective_datadir, opts.force)?
+                    remove_db_locked(
+                        &effective_datadir,
+                        opts.force,
+                        Some(&opts.authrpc_jwtsecret),
+                    )?
                 } else {
                     None
                 };
                 info!("ethrex version: {}", get_client_version());
 
-                let genesis = network.get_genesis()?;
                 let blockchain_type = if l2 {
                     BlockchainType::L2(L2Config::default())
                 } else {
@@ -1135,8 +1236,13 @@ impl Subcommand {
                         .map(ethrex_storage::StoreConfig::with_rocksdb_block_cache_size)
                         .unwrap_or_default()
                 };
+                let resolved_backend = opts
+                    .storage_backend
+                    .map(StorageBackendArg::as_str)
+                    .or_else(|| (will_use_ethrexdb && !l2).then_some("ethrexdb"));
                 import_blocks_bench_with_store_config_and_backend_and_lock(
                     &path,
+                    import_files,
                     &effective_datadir,
                     genesis,
                     store_config,
@@ -1151,7 +1257,7 @@ impl Subcommand {
                     },
                     export_bal.as_deref(),
                     with_bal.as_deref(),
-                    Some(opts.storage_backend.as_str()),
+                    resolved_backend,
                     held_lock,
                 )
                 .await?;
@@ -1161,12 +1267,21 @@ impl Subcommand {
                 crate::pgo_train::run_pgo_train(&dir, &chain, genesis, phase).await?;
             }
             Subcommand::Export { path, first, last } => {
+                if offline_command_will_use_ethrexdb(opts.storage_backend, &effective_datadir)?
+                    && !crate::utils::is_memory_datadir(&effective_datadir)
+                {
+                    crate::initializers::validate_external_code_slab_collisions(
+                        &effective_datadir,
+                        &opts.authrpc_jwtsecret,
+                        opts.ipc_path.as_deref(),
+                    )?;
+                }
                 export_blocks_with_backend(
                     &path,
                     &effective_datadir,
                     first,
                     last,
-                    Some(opts.storage_backend.as_str()),
+                    opts.storage_backend.map(StorageBackendArg::as_str),
                 )
                 .await?;
             }
@@ -1264,12 +1379,52 @@ impl FromStr for LogColor {
 /// preserving interactive confirmation when `force == false` and returning the held
 /// [`crate::labs_self_heal::DatadirLock`] so callers can continue straight into store open
 /// with zero lock-release gap.
+fn offline_command_will_use_ethrexdb(
+    opts_backend: Option<StorageBackendArg>,
+    datadir: &Path,
+) -> eyre::Result<bool> {
+    if opts_backend == Some(StorageBackendArg::Ethrexdb) {
+        return Ok(true);
+    }
+    if opts_backend.is_some() {
+        return Ok(false);
+    }
+    if let Some(env_b) = crate::labs_self_heal::read_env_utf8_strict("ETHREX_STORAGE_BACKEND")?
+        && !env_b.trim().is_empty()
+    {
+        return Ok(
+            crate::labs_self_heal::normalize_storage_backend_name(Some(&env_b))? == "ethrexdb",
+        );
+    }
+    if !is_memory_datadir(datadir) && datadir.exists() {
+        if datadir
+            .join(crate::labs_self_heal::TRANSITION_MARKER_FILENAME)
+            .try_exists()?
+        {
+            let target = crate::labs_self_heal::read_transition_marker_target_backend(datadir)?;
+            return Ok(target == "ethrexdb");
+        }
+        let (existing, _, _) = crate::labs_self_heal::detect_existing_datadir_state(datadir)?;
+        return Ok(existing.as_deref() == Some("ethrexdb"));
+    }
+    Ok(false)
+}
+
 fn remove_db_locked(
     datadir: &Path,
     force: bool,
+    jwt_secret_path: Option<&str>,
 ) -> eyre::Result<Option<crate::labs_self_heal::DatadirLock>> {
     if is_memory_datadir(datadir) {
         return Ok(None);
+    }
+    if let Some(jwt_path) = jwt_secret_path {
+        crate::initializers::reject_datadir_artifact_collision(
+            "--authrpc.jwtsecret",
+            Path::new(jwt_path),
+            datadir,
+            true,
+        )?;
     }
     let lock = crate::labs_self_heal::DatadirLock::try_acquire(datadir)
         .map_err(|e| eyre::eyre!("Failed to acquire datadir lock before removing DB: {e}"))?;
@@ -1283,7 +1438,7 @@ fn remove_db_locked(
             return Ok(Some(lock));
         }
     }
-    crate::labs_self_heal::wipe_db_state_preserving_identity(&lock).map_err(|e| {
+    crate::labs_self_heal::wipe_db_state_for_explicit_removedb(&lock).map_err(|e| {
         eyre::eyre!(
             "Failed to remove database state at {}: {e}",
             datadir.display()
@@ -1299,21 +1454,22 @@ fn remove_db_locked(
 fn remove_db_locked_if_exists(
     datadir: &Path,
     force: bool,
+    jwt_secret_path: Option<&str>,
 ) -> eyre::Result<Option<crate::labs_self_heal::DatadirLock>> {
     if is_memory_datadir(datadir) {
         return Ok(None);
     }
-    if !datadir.exists() {
+    if !datadir.try_exists()? {
         warn!("Data directory does not exist: {datadir:?}");
         return Ok(None);
     }
-    remove_db_locked(datadir, force)
+    remove_db_locked(datadir, force, jwt_secret_path)
 }
 
 /// Removes database state inside `datadir` strictly under an exclusive [`DatadirLock`],
 /// preserving interactive confirmation when `force == false`.
 pub fn remove_db(datadir: &Path, force: bool) -> eyre::Result<()> {
-    let _ = remove_db_locked_if_exists(datadir, force)?;
+    let _ = remove_db_locked_if_exists(datadir, force, None)?;
     Ok(())
 }
 
@@ -1339,6 +1495,14 @@ pub async fn check_db(
                 ethrex_storage::STORE_SCHEMA_VERSION
             ));
         }
+    }
+    let (detected_backend, _, _) = crate::labs_self_heal::detect_existing_datadir_state(datadir)?;
+    if detected_backend.as_deref() == Some("ethrexdb") {
+        return Err(eyre::eyre!(
+            "datadir {} uses the hybrid EthrexDB backend (state trie and flat state live in \
+             ethrexdb.dat, not RocksDB); `check-db` currently supports RocksDB-only datadirs",
+            datadir.display()
+        ));
     }
     #[cfg(not(feature = "rocksdb"))]
     return Err(eyre::eyre!(
@@ -1382,6 +1546,16 @@ pub async fn import_blocks(
     import_blocks_with_backend(path, datadir, genesis, blockchain_opts, None).await
 }
 
+fn resolve_import_files(path: &str) -> Result<(bool, Vec<PathBuf>), ChainError> {
+    let path_metadata = metadata(path)
+        .map_err(|e| ChainError::Custom(format!("failed to read path {path}: {e}")))?;
+    if path_metadata.is_dir() {
+        Ok((true, chain_files_in_dir(Path::new(path))?))
+    } else {
+        Ok((false, vec![PathBuf::from(path)]))
+    }
+}
+
 pub async fn import_blocks_with_backend(
     path: &str,
     datadir: &Path,
@@ -1389,8 +1563,10 @@ pub async fn import_blocks_with_backend(
     blockchain_opts: BlockchainOptions,
     backend_override: Option<&str>,
 ) -> Result<(), ChainError> {
+    let import_files = resolve_import_files(path)?;
     import_blocks_with_backend_and_lock(
         path,
+        import_files,
         datadir,
         genesis,
         blockchain_opts,
@@ -1402,6 +1578,7 @@ pub async fn import_blocks_with_backend(
 
 async fn import_blocks_with_backend_and_lock(
     path: &str,
+    import_files: (bool, Vec<PathBuf>),
     datadir: &Path,
     genesis: Genesis,
     blockchain_opts: BlockchainOptions,
@@ -1409,6 +1586,10 @@ async fn import_blocks_with_backend_and_lock(
     held_lock: Option<crate::labs_self_heal::DatadirLock>,
 ) -> Result<(), ChainError> {
     let start_time = Instant::now();
+    let (is_dir, files) = import_files;
+    if is_dir {
+        info!(path = %path, "Importing blocks from directory");
+    }
     init_datadir(datadir);
     let _datadir_lock = if held_lock.is_some() {
         held_lock
@@ -1417,27 +1598,57 @@ async fn import_blocks_with_backend_and_lock(
     } else {
         None
     };
-    let env_backend = std::env::var("ETHREX_STORAGE_BACKEND").ok();
-    let effective_backend = crate::labs_self_heal::normalize_storage_backend_name(
-        backend_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+    let env_backend = crate::labs_self_heal::read_env_utf8_strict("ETHREX_STORAGE_BACKEND")?;
+    let explicit_raw = backend_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            env_backend
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let (existing_backend, existing_epoch) = if !is_memory_datadir(datadir)
+        && !datadir
+            .join(crate::labs_self_heal::TRANSITION_MARKER_FILENAME)
+            .try_exists()
+            .unwrap_or(false)
+    {
+        let (backend, epoch, _) = crate::labs_self_heal::detect_existing_datadir_state(datadir)?;
+        (backend, epoch)
+    } else {
+        (None, None)
+    };
+    let effective_backend = if explicit_raw.is_some() {
+        crate::labs_self_heal::normalize_storage_backend_name(explicit_raw)?
+    } else if matches!(blockchain_opts.r#type, BlockchainType::L1)
+        && cfg!(feature = "ethrexdb")
+        && existing_backend.as_deref() == Some("ethrexdb")
+    {
+        "ethrexdb"
+    } else {
+        "rocksdb"
+    };
+    let is_l1 = matches!(blockchain_opts.r#type, BlockchainType::L1);
+    let requested_epoch = if let Some(ref lock) = _datadir_lock {
+        let requested_epoch = crate::labs_self_heal::requested_data_epoch_from_env_strict()?
             .or_else(|| {
-                env_backend
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            }),
-    )?;
-    if let Some(ref lock) = _datadir_lock {
-        let requested_epoch = crate::labs_self_heal::requested_data_epoch_from_env();
-        crate::labs_self_heal::prepare_datadir_for_backend_and_epoch(
+                (existing_backend.as_deref() == Some(effective_backend))
+                    .then_some(existing_epoch)
+                    .flatten()
+            });
+        crate::labs_self_heal::prepare_datadir_non_destructive(
             lock,
             effective_backend,
             requested_epoch.as_deref(),
-            false,
+            !is_l1,
         )?;
-    }
+        requested_epoch
+    } else {
+        None
+    };
+    let expected_chain_id = genesis.config.chain_id;
+    let expected_genesis_hash = genesis.get_block().hash();
     let store = init_store_with_config_and_backend(
         datadir,
         genesis,
@@ -1445,6 +1656,23 @@ async fn import_blocks_with_backend_and_lock(
         Some(effective_backend),
     )
     .await?;
+    if let Some(ref lock) = _datadir_lock {
+        let actual_genesis_hash = store
+            .get_canonical_block_hash(0)
+            .await?
+            .unwrap_or(expected_genesis_hash);
+        let import_identity = crate::labs_self_heal::ExpectedDbIdentity {
+            chain_id: expected_chain_id,
+            genesis_hash: actual_genesis_hash,
+            sync_mode: if is_l1 { "full" } else { "l2" },
+        };
+        crate::labs_self_heal::stamp_validated_storage_meta(
+            lock,
+            effective_backend,
+            requested_epoch.as_deref(),
+            &import_identity,
+        )?;
+    }
     let blockchain = init_blockchain(store.clone(), blockchain_opts);
     blockchain.warm_up_for_execution();
     // Re-execute any blocks above the last committed state root so the in-memory diff
@@ -1455,16 +1683,6 @@ async fn import_blocks_with_backend_and_lock(
         .await
         .map_err(|e| ChainError::Custom(format!("regenerate_head_state failed: {e}")))?;
     blockchain.warm_up_head_storage();
-
-    let path_metadata = metadata(path)
-        .map_err(|e| ChainError::Custom(format!("failed to read path {path}: {e}")))?;
-    let is_dir = path_metadata.is_dir();
-    let files = if is_dir {
-        info!(path = %path, "Importing blocks from directory");
-        chain_files_in_dir(Path::new(path))?
-    } else {
-        vec![PathBuf::from(path)]
-    };
 
     let mut total_blocks_imported = 0;
     let mut failed_files = 0;
@@ -2156,8 +2374,10 @@ pub async fn import_blocks_bench_with_store_config_and_backend(
     with_bal_path: Option<&str>,
     backend_override: Option<&str>,
 ) -> Result<(), ChainError> {
+    let import_files = resolve_import_files(path)?;
     import_blocks_bench_with_store_config_and_backend_and_lock(
         path,
+        import_files,
         datadir,
         genesis,
         store_config,
@@ -2173,6 +2393,7 @@ pub async fn import_blocks_bench_with_store_config_and_backend(
 #[allow(clippy::too_many_arguments)]
 async fn import_blocks_bench_with_store_config_and_backend_and_lock(
     path: &str,
+    import_files: (bool, Vec<PathBuf>),
     datadir: &Path,
     genesis: Genesis,
     store_config: ethrex_storage::StoreConfig,
@@ -2183,6 +2404,7 @@ async fn import_blocks_bench_with_store_config_and_backend_and_lock(
     held_lock: Option<crate::labs_self_heal::DatadirLock>,
 ) -> Result<(), ChainError> {
     let start_time = Instant::now();
+    let (is_dir, files) = import_files;
     init_datadir(datadir);
     let _datadir_lock = if held_lock.is_some() {
         held_lock
@@ -2191,61 +2413,98 @@ async fn import_blocks_bench_with_store_config_and_backend_and_lock(
     } else {
         None
     };
-    let env_backend = std::env::var("ETHREX_STORAGE_BACKEND").ok();
-    let effective_backend = crate::labs_self_heal::normalize_storage_backend_name(
-        backend_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+    let env_backend = crate::labs_self_heal::read_env_utf8_strict("ETHREX_STORAGE_BACKEND")?;
+    let explicit_raw = backend_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            env_backend
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let (existing_backend, existing_epoch) = if !is_memory_datadir(datadir)
+        && !datadir
+            .join(crate::labs_self_heal::TRANSITION_MARKER_FILENAME)
+            .try_exists()
+            .unwrap_or(false)
+    {
+        let (backend, epoch, _) = crate::labs_self_heal::detect_existing_datadir_state(datadir)?;
+        (backend, epoch)
+    } else {
+        (None, None)
+    };
+    let effective_backend = if explicit_raw.is_some() {
+        crate::labs_self_heal::normalize_storage_backend_name(explicit_raw)?
+    } else if matches!(blockchain_opts.r#type, BlockchainType::L1)
+        && cfg!(feature = "ethrexdb")
+        && existing_backend.as_deref() == Some("ethrexdb")
+    {
+        "ethrexdb"
+    } else {
+        "rocksdb"
+    };
+    let is_l1 = matches!(blockchain_opts.r#type, BlockchainType::L1);
+    let requested_epoch = if let Some(ref lock) = _datadir_lock {
+        let requested_epoch = crate::labs_self_heal::requested_data_epoch_from_env_strict()?
             .or_else(|| {
-                env_backend
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            }),
-    )?;
-    if let Some(ref lock) = _datadir_lock {
-        let requested_epoch = crate::labs_self_heal::requested_data_epoch_from_env();
-        crate::labs_self_heal::prepare_datadir_for_backend_and_epoch(
+                (existing_backend.as_deref() == Some(effective_backend))
+                    .then_some(existing_epoch)
+                    .flatten()
+            });
+        crate::labs_self_heal::prepare_datadir_non_destructive(
             lock,
             effective_backend,
             requested_epoch.as_deref(),
-            false,
+            !is_l1,
         )?;
-    }
+        requested_epoch
+    } else {
+        None
+    };
+    let expected_chain_id = genesis.config.chain_id;
+    let expected_genesis_hash = genesis.get_block().hash();
     let store =
         init_store_with_config_and_backend(datadir, genesis, store_config, Some(effective_backend))
             .await?;
+    if let Some(ref lock) = _datadir_lock {
+        let actual_genesis_hash = store
+            .get_canonical_block_hash(0)
+            .await?
+            .unwrap_or(expected_genesis_hash);
+        let import_identity = crate::labs_self_heal::ExpectedDbIdentity {
+            chain_id: expected_chain_id,
+            genesis_hash: actual_genesis_hash,
+            sync_mode: if is_l1 { "full" } else { "l2" },
+        };
+        crate::labs_self_heal::stamp_validated_storage_meta(
+            lock,
+            effective_backend,
+            requested_epoch.as_deref(),
+            &import_identity,
+        )?;
+    }
     let blockchain = init_blockchain(store.clone(), blockchain_opts);
     blockchain.warm_up_for_execution();
     regenerate_head_state(&store, &blockchain).await.unwrap();
     blockchain.warm_up_head_storage();
-    let path_metadata =
-        metadata(path).unwrap_or_else(|e| panic!("failed to stat path {path:?}: {e}"));
 
     if let Some(bal_path) = export_bal_path {
         info!(path = %bal_path, "Will export BALs to file");
     }
 
     // If it's an .rlp file it will be just one chain, but if it's a directory there can be multiple chains.
-    let chains: Vec<Vec<Block>> = if path_metadata.is_dir() {
+    if is_dir {
         info!(path = %path, "Importing blocks from directory");
-        // The files `import` reads, in the same order.
-        chain_files_in_dir(Path::new(path))?
-            .iter()
-            .map(|entry| {
-                info!(path = %entry.display(), "Importing blocks from file");
-                utils::read_chain_file(entry).unwrap_or_else(|e| {
-                    panic!("failed to read chain file {}: {e:#}", entry.display())
-                })
-            })
-            .collect()
-    } else {
-        info!(path = %path, "Importing blocks from file");
-        vec![
-            utils::read_chain_file(Path::new(path))
-                .unwrap_or_else(|e| panic!("failed to read chain file {path}: {e:#}")),
-        ]
-    };
+    }
+    let chains: Vec<Vec<Block>> = files
+        .iter()
+        .map(|entry| {
+            info!(path = %entry.display(), "Importing blocks from file");
+            utils::read_chain_file(entry)
+                .unwrap_or_else(|e| panic!("failed to read chain file {}: {e:#}", entry.display()))
+        })
+        .collect();
 
     // Pre-load all BALs into memory upfront to avoid per-block I/O during benchmark.
     // Done after chain loading so we can validate the count matches the number of
@@ -2514,10 +2773,39 @@ pub async fn export_blocks_with_backend(
     } else {
         None
     };
+    if !is_memory_datadir(datadir)
+        && datadir
+            .join(crate::labs_self_heal::TRANSITION_MARKER_FILENAME)
+            .try_exists()
+            .map_err(|e| eyre::eyre!("Failed to check transition marker in {datadir:?}: {e}"))?
+    {
+        return Err(eyre::eyre!(
+            "datadir {datadir:?} has an interrupted transition marker ({}); refusing to export incomplete database state",
+            crate::labs_self_heal::TRANSITION_MARKER_FILENAME
+        ));
+    }
+    let env_backend = crate::labs_self_heal::read_env_utf8_strict("ETHREX_STORAGE_BACKEND")
+        .map_err(|err| eyre::eyre!("Invalid ETHREX_STORAGE_BACKEND: {err}"))?;
+    let effective_backend = if backend_override.is_some()
+        || env_backend.as_deref().is_some_and(|v| !v.trim().is_empty())
+    {
+        backend_override
+    } else if !is_memory_datadir(datadir)
+        && cfg!(feature = "ethrexdb")
+        && crate::labs_self_heal::detect_existing_datadir_state(datadir)
+            .map_err(|err| eyre::eyre!("Failed to detect storage backend in {datadir:?}: {err}"))?
+            .0
+            .as_deref()
+            == Some("ethrexdb")
+    {
+        Some("ethrexdb")
+    } else {
+        None
+    };
     let store = load_store_with_config_and_backend(
         datadir,
         ethrex_storage::StoreConfig::default(),
-        backend_override,
+        effective_backend,
     )
     .await
     .map_err(|err| eyre::eyre!("Failed to load Store due to: {err}"))?;
