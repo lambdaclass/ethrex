@@ -657,11 +657,14 @@ impl SyncManager {
         self.syncer.try_lock().is_err()
     }
 
-    /// Whether a sync cycle is running, for the fuzz harness, which reuses a manager
-    /// whose cycle has not ended instead of leaving the cycle behind.
+    /// Keeps this manager from starting sync cycles for as long as the returned guard
+    /// lives, for the fuzz harness, which has no peers to sync from: a cycle would only
+    /// run through its retries and outlive the input that started it. `None` if a cycle
+    /// is running already.
     #[cfg(feature = "fuzzing")]
-    pub fn is_syncing(&self) -> bool {
-        self.is_active()
+    pub fn hold_sync_cycles(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        let guard = self.syncer.clone().try_lock_owned().ok()?;
+        Some(Box::new(guard))
     }
 
     /// Attempts to sync to the last received fcu head

@@ -114,8 +114,9 @@ pub struct RpcHarness {
     chain: Vec<Block>,
     /// The state the current input runs on.
     context: Mutex<RpcApiContext>,
-    /// Stops the tasks of `context`'s sync manager.
-    cancel: Mutex<CancellationToken>,
+    /// `context`'s sync manager's: what stops its tasks, and what keeps it from starting
+    /// sync cycles.
+    sync: Mutex<SyncHold>,
     /// Whether an earlier input may have changed `context`.
     dirty: AtomicBool,
     /// The funded account that sent the chain's transactions; also the sender the mempool
@@ -132,6 +133,13 @@ impl Default for RpcHarness {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// What a harness context's sync manager is held by: its tasks' cancellation token, and the
+/// guard that keeps it from starting sync cycles.
+struct SyncHold {
+    cancel: CancellationToken,
+    _no_cycles: Box<dyn std::any::Any + Send + Sync>,
 }
 
 /// Blocks in the harness chain, after genesis.
@@ -241,13 +249,13 @@ impl RpcHarness {
         )
         .expect("valid test key");
         let funded = address_of(&funded_key);
-        let (chain, context, chain_id, next_block, cancel) =
+        let (chain, (context, sync), chain_id, next_block) =
             runtime.block_on(Self::build_chain(&funded_key));
         Self {
             runtime,
             chain,
             context: Mutex::new(context),
-            cancel: Mutex::new(cancel),
+            sync: Mutex::new(sync),
             dirty: AtomicBool::new(false),
             funded,
             funded_key,
@@ -260,7 +268,7 @@ impl RpcHarness {
     /// that the store does not have.
     async fn build_chain(
         funded_key: &SecretKey,
-    ) -> (Vec<Block>, RpcApiContext, u64, Block, CancellationToken) {
+    ) -> (Vec<Block>, (RpcApiContext, SyncHold), u64, Block) {
         let store = setup_store().await;
         let chain_id = store.get_chain_config().chain_id;
         let blockchain = Blockchain::for_test_harness(store.clone());
@@ -336,9 +344,8 @@ impl RpcHarness {
                 "harness block {number} carries its transactions"
             );
             if number > HARNESS_CHAIN_LEN {
-                let cancel = CancellationToken::new();
-                let context = Self::context_over(&chain, None, cancel.clone()).await;
-                return (chain, context, chain_id, block, cancel);
+                let context = Self::context_over(&chain, None).await;
+                return (chain, context, chain_id, block);
             }
             blockchain
                 .add_block(block.clone())
@@ -365,15 +372,14 @@ impl RpcHarness {
     /// The Engine API refuses to work without a sync manager and a peer handler, so the
     /// context has both, with no peers. The peer handler is `previous`'s when given: it
     /// is actors that run as long as the runtime does, so a new one on every reset would
-    /// pile up until the fuzzer runs out of memory. The sync manager is new, as an Engine
-    /// request may have started a sync cycle on the old one; its tasks stop with `cancel`.
-    /// A sync cycle already running ends on its own (with no peers, after its retries),
-    /// over the old store: it does not touch the new context's state.
+    /// pile up until the fuzzer runs out of memory. The sync manager is new, so nothing of
+    /// an earlier input's carries over, and never starts a sync cycle: with no peers one
+    /// would only run through its retries, outliving the input. The returned [`SyncHold`]
+    /// keeps it so; dropping it and cancelling its token ends the manager's tasks.
     async fn context_over(
         chain: &[Block],
         previous: Option<&RpcApiContext>,
-        cancel: CancellationToken,
-    ) -> RpcApiContext {
+    ) -> (RpcApiContext, SyncHold) {
         let store = setup_store().await;
         let blockchain = Blockchain::for_test_harness(store.clone());
         for block in chain {
@@ -390,22 +396,25 @@ impl RpcHarness {
             None => dummy_peer_handler(store.clone()).await,
         };
         let mut context = context_without_p2p(store).into_detached();
-        // A manager whose sync cycle is still running (an Engine request for an unknown
-        // head starts one, which with no peers ends only after its retries) is kept: a new
-        // one per reset would leave one such cycle, with its store, behind per input.
-        context.syncer = match previous.and_then(|previous| previous.syncer.clone()) {
-            Some(syncer) if syncer.is_syncing() => Some(syncer),
-            _ => Some(Arc::new(
-                dummy_sync_manager_with(peer_handler.clone(), cancel).await,
-            )),
-        };
+        let cancel = CancellationToken::new();
+        let syncer = dummy_sync_manager_with(peer_handler.clone(), cancel.clone()).await;
+        let no_cycles = syncer
+            .hold_sync_cycles()
+            .expect("a new sync manager runs no sync cycle");
+        context.syncer = Some(Arc::new(syncer));
         context.peer_handler = Some(peer_handler);
         context.rpc_gas_cap = FUZZ_RPC_GAS_CAP;
-        context
+        (
+            context,
+            SyncHold {
+                cancel,
+                _no_cycles: no_cycles,
+            },
+        )
     }
 
-    fn lock_cancel(&self) -> std::sync::MutexGuard<'_, CancellationToken> {
-        self.cancel
+    fn lock_sync(&self) -> std::sync::MutexGuard<'_, SyncHold> {
+        self.sync
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -427,21 +436,14 @@ impl RpcHarness {
             if let Some(peer_handler) = &previous.peer_handler {
                 *self.runtime.block_on(peer_handler.latest_fcu_head.lock()) = H256::zero();
             }
-            let cancel = CancellationToken::new();
-            let fresh = self.runtime.block_on(Self::context_over(
-                &self.chain,
-                Some(&previous),
-                cancel.clone(),
-            ));
-            let kept_syncer = match (&previous.syncer, &fresh.syncer) {
-                (Some(old), Some(new)) => Arc::ptr_eq(old, new),
-                _ => false,
-            };
+            let (fresh, sync) = self
+                .runtime
+                .block_on(Self::context_over(&self.chain, Some(&previous)));
             *self.lock() = fresh;
-            // The old sync manager's tasks, unless it was kept.
-            if !kept_syncer {
-                std::mem::replace(&mut *self.lock_cancel(), cancel).cancel();
-            }
+            // The old sync manager's tasks.
+            std::mem::replace(&mut *self.lock_sync(), sync)
+                .cancel
+                .cancel();
         }
         with_fresh_caches(&self.lock())
     }
