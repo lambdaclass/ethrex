@@ -128,7 +128,10 @@ const SEG_HEADER_LEN: u64 = 12;
 const SEG_FOOTER_LEN: u64 = 16;
 
 const IO_BUF_CAPACITY: usize = 128 * 1024;
-const BULK_READ_IO_BUF_CAPACITY: usize = 256 * 1024;
+/// Bounded per-run bulk read buffer (64 KiB/run) so 16 parallel EthrexDB bulk workers merging
+/// up to 64 runs/shard (account + storage) stay strictly `<= 128 MiB` total buffer RAM even on
+/// 32 GiB cgroup-constrained containers.
+const BULK_READ_IO_BUF_CAPACITY: usize = 64 * 1024;
 const WRITE_IO_BUF_CAPACITY: usize = 256 * 1024;
 const RANGE_READ_BUF_CAPACITY: usize = 16 * 1024;
 
@@ -6611,7 +6614,7 @@ impl AccountMergeIter {
             file.seek(SeekFrom::Start(start_offset))
                 .map_err(|e| io_err(format!("seek account merge run: {e}")))?;
             let mut src = AccountSource::File {
-                reader: BufReader::with_capacity(IO_BUF_CAPACITY, file),
+                reader: BufReader::with_capacity(BULK_READ_IO_BUF_CAPACITY, file),
                 pos: start_offset,
                 data_end,
             };

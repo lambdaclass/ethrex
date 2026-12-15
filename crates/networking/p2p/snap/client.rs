@@ -1856,8 +1856,8 @@ async fn request_bytecodes_streaming_with_limits(
     no_progress_timeout: Duration,
 ) -> Result<u64, crate::sync::SyncError> {
     const WIRE_BATCH_SIZE: usize = 100;
-    const MAX_STREAM_INFLIGHT: usize = 192;
-    const MAX_QUEUED_WIRE_TASKS: usize = 512;
+    const MAX_STREAM_INFLIGHT: usize = 128;
+    const MAX_QUEUED_WIRE_TASKS: usize = 256;
     const MAX_SCANNER_BATCHES_PER_ITER: usize = 8;
     const CODE_WRITE_FLUSH_COUNT: usize = 1_000;
     const CODE_WRITE_FLUSH_BYTES: usize = 16 * 1024 * 1024;

@@ -3115,10 +3115,14 @@ impl EthrexDbHybridBackend {
                     BulkError::Io(IoError::Injected(msg))
                 }
 
+                let max_bulk_workers = match crate::store::detected_memory_limit_bytes() {
+                    Some(limit) if limit <= 40 * 1024 * 1024 * 1024 => 8,
+                    _ => 16,
+                };
                 let bulk_workers = std::thread::available_parallelism()
                     .map(usize::from)
                     .unwrap_or(4)
-                    .clamp(1, 16);
+                    .clamp(1, max_bulk_workers);
                 let bulk_cfg = BulkConfig::default().with_workers(bulk_workers);
                 let shard_ranges = source.shard_ranges();
 

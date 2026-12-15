@@ -1065,14 +1065,23 @@ fn clear_completed_interval(
     Ok(true)
 }
 
+/// Maximum pending contract accounts grouped into a single bulk flat-storage wave.
+/// Bounds per-wave grouping, skip-list, and owner-vec allocations (`1M` contracts across live
+/// `pairs`, `ordered`, `shared`, and multi-owner Vecs, freeing `pairs` before
+/// `ordered.extend(shared)`, vs `4.7+ GiB` for all 25M contracts at once in an `IndexMap`),
+/// while each 1M-contract wave still generates 1,250+ wire batches to saturate 150 snap peers.
+const MAX_ACCOUNTS_PER_FLAT_STORAGE_WAVE: usize = 1_000_000;
+
 fn group_flat_storage_accounts(
     roots: &mut AccountStorageRoots,
     staging: &SnapFlatStaging,
+    max_accounts: usize,
 ) -> Result<(Vec<FlatStorageGroup>, bool, u64), SnapError> {
     let mut has_intervals = false;
     let mut reused = 0u64;
     let mut to_skip: Vec<H256> = Vec::new();
-    let mut groups = IndexMap::<H256, FlatStorageOwners>::new();
+    let cap = roots.accounts_with_storage_root.len().min(max_accounts);
+    let mut pairs: Vec<(H256, H256)> = Vec::with_capacity(cap);
     let mut acct_cache = AccountShardReaderCache::new();
 
     for (&account, (known_root, intervals)) in &roots.accounts_with_storage_root {
@@ -1090,19 +1099,25 @@ fn group_flat_storage_accounts(
         };
         if root == *ethrex_common::constants::EMPTY_TRIE_HASH {
             to_skip.push(account);
+            if to_skip.len() >= max_accounts {
+                break;
+            }
             continue;
         }
         // P1: Skip any contract already verified for this exact storage_root!
         if intervals.is_empty() && roots.is_verified_for_root(account, root) {
             to_skip.push(account);
             reused = reused.saturating_add(1);
+            if to_skip.len() >= max_accounts {
+                break;
+            }
             continue;
         }
         has_intervals |= !intervals.is_empty();
-        groups
-            .entry(root)
-            .and_modify(|owners| owners.push(account))
-            .or_insert(FlatStorageOwners::One(account));
+        pairs.push((root, account));
+        if pairs.len() >= max_accounts {
+            break;
+        }
     }
 
     for acct in to_skip {
@@ -1110,25 +1125,38 @@ fn group_flat_storage_accounts(
     }
     roots.reused_storage_accounts = roots.reused_storage_accounts.saturating_add(reused);
 
-    let mut ordered = Vec::with_capacity(groups.len());
+    // Sort `(storage_root, account_hash)` in-place instead of building a 25M-entry `IndexMap`,
+    // then scan linear runs of identical roots into `ordered` (`One`) and `shared` (`Shared`).
+    pairs.sort_unstable_by_key(|&(root, _)| root);
+
+    let mut ordered = Vec::new();
     let mut shared = Vec::new();
-    for (root, owners) in groups {
+    let mut it = pairs.into_iter().peekable();
+    while let Some((root, first_acct)) = it.next() {
+        let mut owners = FlatStorageOwners::One(first_acct);
+        while let Some(&(_, next_acct)) = it.peek().filter(|&&(r, _)| r == root) {
+            it.next();
+            owners.push(next_acct);
+        }
         let group = FlatStorageGroup { root, owners };
         match group.owners {
             FlatStorageOwners::One(_) => ordered.push(group),
             FlatStorageOwners::Shared(_) => shared.push(group),
         }
     }
+    drop(it);
     shared.sort_by_key(|group| std::cmp::Reverse(group.owners.accounts().len()));
     let shared_count = shared.len();
+    ordered.reserve_exact(shared_count);
     ordered.extend(shared);
     ordered.rotate_right(shared_count);
     Ok((ordered, has_intervals, reused))
 }
 
 /// Download verified storage ranges directly into [`SnapFlatStaging`] using 16 parallel
-/// shard writers, zero intermediate trie nodes, unchanged-`storage_root` preservation,
-/// prompt staleness exit, and stall watchdog diagnostics.
+/// shard writers, bounded 1M-contract waves, zero
+/// intermediate trie nodes, unchanged-`storage_root` preservation, prompt staleness exit,
+/// and stall watchdog diagnostics.
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::as_conversions,
@@ -1143,6 +1171,82 @@ pub async fn stream_storage_ranges_flat(
     replace_existing_slots: bool,
     clean_empty_scope: CleanEmptyScope<'_>,
 ) -> Result<StorageIngestStats, SyncError> {
+    let total_start = Instant::now();
+    let mut total = StorageIngestStats::default();
+    loop {
+        let before_pending = account_storage_roots.accounts_with_storage_root.len();
+        if before_pending == 0 {
+            break;
+        }
+        let (wave, mass_stale_triggered) = stream_storage_ranges_flat_wave(
+            peers,
+            account_storage_roots,
+            pivot_header,
+            staging,
+            deferral_mode,
+            replace_existing_slots,
+            clean_empty_scope,
+            MAX_ACCOUNTS_PER_FLAT_STORAGE_WAVE,
+        )
+        .await?;
+        total.slots_downloaded = total.slots_downloaded.saturating_add(wave.slots_downloaded);
+        total.accounts_completed = total
+            .accounts_completed
+            .saturating_add(wave.accounts_completed);
+        total.accounts_reused = total.accounts_reused.saturating_add(wave.accounts_reused);
+        total.accounts_deferred_stale_root = total
+            .accounts_deferred_stale_root
+            .saturating_add(wave.accounts_deferred_stale_root);
+        total.clean_multi_interval_verified = total
+            .clean_multi_interval_verified
+            .saturating_add(wave.clean_multi_interval_verified);
+        if deferral_mode != StorageRangeDeferralMode::FreshRootsInitialBulk {
+            total
+                .dispatched_failed_accounts
+                .extend(wave.dispatched_failed_accounts);
+        }
+        total.progressed_accounts.extend(wave.progressed_accounts);
+        if deferral_mode != StorageRangeDeferralMode::FreshRootsBoundedDeferral {
+            total.touched_accounts.extend(wave.touched_accounts);
+        }
+        total.wait_peer_ms = total.wait_peer_ms.saturating_add(wave.wait_peer_ms);
+        total.verify_cpu_ms = total.verify_cpu_ms.saturating_add(wave.verify_cpu_ms);
+        total.disk_write_ms = total.disk_write_ms.saturating_add(wave.disk_write_ms);
+        total.pivot_went_stale |= wave.pivot_went_stale;
+        if mass_stale_triggered {
+            // Wave 1's uncompleted accounts (<= MAX_ACCOUNTS_PER_FLAT_STORAGE_WAVE) were already
+            // transferred to `healed_accounts` + `incomplete_bulk_accounts`. Leave untouched
+            // subsequent waves in `accounts_with_storage_root` (avoiding copying 25M+ accounts
+            // into two global HashSets) and signal `pivot_went_stale` so the caller refreshes the
+            // pivot before resuming bounded waves.
+            total.pivot_went_stale = true;
+            break;
+        }
+        let after_pending = account_storage_roots.accounts_with_storage_root.len();
+        if wave.pivot_went_stale || after_pending == 0 || after_pending >= before_pending {
+            break;
+        }
+    }
+    total.elapsed_ms = u64::try_from(total_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(total)
+}
+
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing,
+    clippy::too_many_arguments
+)]
+async fn stream_storage_ranges_flat_wave(
+    peers: &mut PeerHandler,
+    account_storage_roots: &mut AccountStorageRoots,
+    pivot_header: &BlockHeader,
+    staging: &Arc<SnapFlatStaging>,
+    deferral_mode: StorageRangeDeferralMode,
+    replace_existing_slots: bool,
+    clean_empty_scope: CleanEmptyScope<'_>,
+    max_accounts: usize,
+) -> Result<(StorageIngestStats, bool), SyncError> {
     let allow_bounded_deferral = deferral_mode.allow_bounded_deferral();
     let roots_may_be_stale = deferral_mode.roots_may_be_stale();
     // Only record `progressed_accounts` in `FreshRootsBoundedDeferral` (the post-healing bulk
@@ -1151,6 +1255,13 @@ pub async fn stream_storage_ranges_flat(
     let track_progressed = matches!(
         deferral_mode,
         StorageRangeDeferralMode::FreshRootsBoundedDeferral
+    );
+    // `FreshRootsInitialBulk` (up to 29M accounts) never inspects `dispatched_failed_accounts`,
+    // so skip tracking it to avoid unbounded HashSet growth across waves while preserving full
+    // failure tracking for `FreshRootsBoundedDeferral` and `StalePivotRoots`.
+    let track_dispatched_failures = !matches!(
+        deferral_mode,
+        StorageRangeDeferralMode::FreshRootsInitialBulk
     );
     // Under `FreshRootsBoundedDeferral`, storage roots were freshly verified by State Healing and
     // multi-interval mega-contracts issue 2,000+ parallel requests across 50+ peers. Require a
@@ -1165,7 +1276,7 @@ pub async fn stream_storage_ranges_flat(
         .set(CurrentStepValue::RequestingStorageRanges);
 
     let (groups, has_intervals, reused) =
-        group_flat_storage_accounts(account_storage_roots, staging)?;
+        group_flat_storage_accounts(account_storage_roots, staging, max_accounts)?;
 
     let mut stats = StorageIngestStats {
         accounts_reused: reused,
@@ -1174,7 +1285,7 @@ pub async fn stream_storage_ranges_flat(
 
     if groups.is_empty() {
         stats.elapsed_ms = round_start.elapsed().as_millis() as u64;
-        return Ok(stats);
+        return Ok((stats, false));
     }
 
     // Snapshot which groups started with empty intervals and which accounts were already queued
@@ -1246,7 +1357,7 @@ pub async fn stream_storage_ranges_flat(
         });
     }
 
-    const MAX_STORAGE_RESPONSES: usize = 512;
+    const MAX_STORAGE_RESPONSES: usize = 128;
     let (task_sender, mut task_receiver) =
         mpsc::channel::<FlatStorageTaskResult>(MAX_STORAGE_RESPONSES);
     let mut outstanding = 0usize;
@@ -1259,6 +1370,7 @@ pub async fn stream_storage_ranges_flat(
     let mut peer_failure_counts: HashMap<usize, u8> = HashMap::new();
     let mut bulk_peer_failures: HashMap<(usize, usize), u8> = HashMap::new();
     let mut consecutive_stale_responses: u32 = 0;
+    let mut mass_stale_triggered = false;
     const MAX_CONSECUTIVE_STALE_RESPONSES: u32 = 64;
     let mut peers_busy = false;
 
@@ -1439,7 +1551,9 @@ pub async fn stream_storage_ranges_flat(
                                 account_storage_roots
                                     .accounts_with_storage_root
                                     .remove(&acct);
-                                stats.dispatched_failed_accounts.insert(acct);
+                                if track_dispatched_failures {
+                                    stats.dispatched_failed_accounts.insert(acct);
+                                }
                             }
                             stats.accounts_deferred_stale_root += owners.len() as u64;
                             continue;
@@ -1465,6 +1579,7 @@ pub async fn stream_storage_ranges_flat(
                                     consecutive_stale_responses.saturating_add(1);
                             }
                             if consecutive_stale_responses >= MAX_CONSECUTIVE_STALE_RESPONSES {
+                                mass_stale_triggered = true;
                                 warn!(
                                     consecutive_stale_responses,
                                     "Mass stale/disappeared storage cohort detected on refreshed pivot; transferring remaining accounts to healing"
@@ -1526,7 +1641,9 @@ pub async fn stream_storage_ranges_flat(
                                         account_storage_roots
                                             .accounts_with_storage_root
                                             .remove(&acct);
-                                        stats.dispatched_failed_accounts.insert(acct);
+                                        if track_dispatched_failures {
+                                            stats.dispatched_failed_accounts.insert(acct);
+                                        }
                                     }
                                     stats.accounts_deferred_stale_root += owners.len() as u64;
                                     continue;
@@ -1582,6 +1699,7 @@ pub async fn stream_storage_ranges_flat(
                                 consecutive_stale_responses.saturating_add(1);
                         }
                         if consecutive_stale_responses >= MAX_CONSECUTIVE_STALE_RESPONSES {
+                            mass_stale_triggered = true;
                             warn!(
                                 consecutive_stale_responses,
                                 "Mass proof-mismatch cohort detected on refreshed pivot; transferring remaining accounts to healing"
@@ -1631,7 +1749,9 @@ pub async fn stream_storage_ranges_flat(
                                     account_storage_roots
                                         .accounts_with_storage_root
                                         .remove(&acct);
-                                    stats.dispatched_failed_accounts.insert(acct);
+                                    if track_dispatched_failures {
+                                        stats.dispatched_failed_accounts.insert(acct);
+                                    }
                                 }
                                 stats.accounts_deferred_stale_root += owners.len() as u64;
                                 continue;
@@ -1854,7 +1974,9 @@ pub async fn stream_storage_ranges_flat(
                         // keys from an earlier pivot or crash can never resurrect.
                         let is_complete_range =
                             task_start_hash.is_zero() && hash_end.is_none() && completed[index];
-                        if !is_complete_range {
+                        if !is_complete_range
+                            && deferral_mode != StorageRangeDeferralMode::FreshRootsBoundedDeferral
+                        {
                             stats.touched_accounts.extend(accounts.iter().copied());
                         }
                         if let Err(err) = writers
@@ -2016,7 +2138,7 @@ pub async fn stream_storage_ranges_flat(
     }
 
     stats.elapsed_ms = round_start.elapsed().as_millis() as u64;
-    Ok(stats)
+    Ok((stats, mass_stale_triggered))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2327,7 +2449,7 @@ async fn request_flat_storage_worker(
 /// while spare peers saturate storage downloads once `>= 16` peers connect.
 #[inline]
 pub(crate) fn early_storage_inflight_cap(snap_peers: usize) -> usize {
-    const MAX_EARLY_INFLIGHT: usize = 160;
+    const MAX_EARLY_INFLIGHT: usize = 96;
     if snap_peers == 0 {
         0
     } else if snap_peers < 4 {
@@ -2386,7 +2508,7 @@ impl EarlyFlatStoragePipeline {
             let mut result = EarlyStorageResult::default();
             // Bounded VecDeque (~8 MiB RAM) holds incoming contracts while grouping duplicate
             // storage roots into shared fetches without back-pressuring account downloads.
-            const MAX_EARLY_PENDING: usize = 131_072;
+            const MAX_EARLY_PENDING: usize = 32_768;
             const HANDOFF_DRAIN_DEADLINE: Duration = Duration::from_secs(2);
             let mut pending: VecDeque<(H256, H256)> = VecDeque::new();
             let mut queued_accounts: HashSet<H256> = HashSet::new();
@@ -3195,7 +3317,7 @@ mod tests {
         assert_eq!(early_storage_inflight_cap(7), 7);
         assert_eq!(early_storage_inflight_cap(10), 10);
         assert_eq!(early_storage_inflight_cap(16), 48);
-        assert_eq!(early_storage_inflight_cap(64), 160);
+        assert_eq!(early_storage_inflight_cap(64), 96);
 
         let root_a = keccak(b"root-a");
         let root_b = keccak(b"root-b");

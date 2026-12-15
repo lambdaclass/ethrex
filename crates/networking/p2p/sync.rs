@@ -818,6 +818,13 @@ pub struct AccountStorageRoots {
     /// `GetStorageRanges` after State Healing refreshes their pivot `storage_root` instead
     /// of downloading millions of slots via `GetTrieNodes`.
     pub incomplete_bulk_accounts: HashSet<H256>,
+    /// Accounts that previously held a complete entry in `verified_storage_roots` and were
+    /// invalidated by `mark_account_storage_changed` during the current state-healing pass.
+    /// Allows pre-storage state healing to route mutated already-verified contracts (from `#1c`
+    /// early storage or a resumed checkpoint) to fast incremental `GetTrieNodes` delta-healing
+    /// instead of re-downloading all their slots via bulk `GetStorageRanges`, while keeping
+    /// `verified_storage_roots` live for `remove_deleted_account` and `is_verified_for_root`.
+    pub invalidated_verified_accounts: HashSet<H256>,
 }
 
 impl AccountStorageRoots {
@@ -831,6 +838,7 @@ impl AccountStorageRoots {
     #[inline]
     pub fn record_verified_storage_root(&mut self, account_hash: H256, storage_root: H256) {
         self.incomplete_bulk_accounts.remove(&account_hash);
+        self.invalidated_verified_accounts.remove(&account_hash);
         self.verified_storage_roots
             .insert(account_hash, storage_root);
     }
@@ -847,6 +855,7 @@ impl AccountStorageRoots {
         self.healed_accounts.remove(&account_hash);
         self.incomplete_bulk_accounts.remove(&account_hash);
         self.verified_storage_roots.remove(&account_hash);
+        self.invalidated_verified_accounts.remove(&account_hash);
     }
 
     /// Mark an account whose healed `storage_root` is now empty.
@@ -854,6 +863,7 @@ impl AccountStorageRoots {
         self.accounts_with_storage_root.remove(&account_hash);
         self.incomplete_bulk_accounts.remove(&account_hash);
         self.verified_storage_roots.remove(&account_hash);
+        self.invalidated_verified_accounts.remove(&account_hash);
         // P0-1: Keep `account_hash` tracked in `healed_accounts` instead of dropping it: if a
         // later pivot restores an identical prior leaf on disk (which trie state healing skips
         // re-visiting), storage healing still verifies it; while still empty/absent, storage
@@ -863,7 +873,10 @@ impl AccountStorageRoots {
 
     /// Record that a healed account now has a changed non-empty `storage_root`.
     pub fn mark_account_storage_changed(&mut self, account_hash: H256, new_root: H256) {
-        self.verified_storage_roots.remove(&account_hash);
+        let had_verified_storage = self.verified_storage_roots.remove(&account_hash).is_some();
+        if had_verified_storage && !self.incomplete_bulk_accounts.contains(&account_hash) {
+            self.invalidated_verified_accounts.insert(account_hash);
+        }
         if let Some((known_root, intervals)) =
             self.accounts_with_storage_root.get_mut(&account_hash)
         {
