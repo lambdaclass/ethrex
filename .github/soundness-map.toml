@@ -104,7 +104,7 @@ requires = ["inputs_reach_success_and_failure_of_every_precompile"]
 # dispatch, trie node decoding, GetBlockHeaders (#7740), discv4/discv5 packets, node
 # records, JSON-RPC requests and raw transactions. `covers` is the decoding code they
 # check, the part of pr-daily_fuzz.yaml's path filter a change to which should come with
-# a harness change (the RPC router, whose methods the seeds must reach, the request and
+# a harness change (the RPC router, whose methods the seeds must reach, the request envelope and
 # transaction and Engine payload decoders, the discovery packet check, and the handler
 # the RPC planted patch mutates). The filter also
 # runs the fuzz CI, coverage tests included, on the rest of what the targets execute and
@@ -131,6 +131,7 @@ covers = [
     "crates/networking/rpc/eth/account.rs",
     "crates/networking/rpc/types/payload.rs",
     "crates/networking/rpc/types/transaction.rs",
+    "crates/networking/rpc/utils.rs",
 ]
 harness = [
     "fuzz/**",
