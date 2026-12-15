@@ -1753,9 +1753,7 @@ fn apply_storage_prep_output(
         match action {
             StoragePrepAction::RemoveMissingOrEmpty(account_hash) => {
                 storage_accounts.healed_accounts.remove(&account_hash);
-                storage_accounts
-                    .incomplete_bulk_accounts
-                    .remove(&account_hash);
+                storage_accounts.retire_terminal_account_flags(&account_hash);
                 storage_accounts
                     .verified_storage_roots
                     .remove(&account_hash);
@@ -2125,9 +2123,7 @@ pub async fn heal_flat_storage(
                         match action {
                             StoragePrepAction::RemoveMissingOrEmpty(account_hash) => {
                                 storage_accounts.healed_accounts.remove(&account_hash);
-                                storage_accounts
-                                    .incomplete_bulk_accounts
-                                    .remove(&account_hash);
+                                storage_accounts.retire_terminal_account_flags(&account_hash);
                                 storage_accounts
                                     .verified_storage_roots
                                     .remove(&account_hash);

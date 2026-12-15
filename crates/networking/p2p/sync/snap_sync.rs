@@ -2831,29 +2831,8 @@ async fn run_mid_bulk_healing_flush(
             storage_accounts.healed_accounts.len() < before_healed,
             false,
         ),
-        FlatStorageHealOutcome::Stale { escalated } => {
-            let escalated_to_clear: Vec<H256> = escalated
-                .into_iter()
-                .filter(|a| !bulk_exhausted.contains(a))
-                .collect();
-            for &acct in &escalated_to_clear {
-                escalated_on_current_pivot.insert(acct);
-                heavy_escalation_count
-                    .entry(acct)
-                    .and_modify(|c| *c = c.saturating_add(1))
-                    .or_insert(1);
-            }
-            if !escalated_to_clear.is_empty() {
-                clear_escalated_storage_accounts(staging, escalated_to_clear, heal_timings).await?;
-            }
-            // Only report pivot staleness if the pivot itself expired — NOT if our local 60s
-            // mid-bulk recovery budget elapsed while the pivot is still fresh (P1-6).
-            (
-                storage_accounts.healed_accounts.len() < before_healed,
-                block_is_stale(pivot_header),
-            )
-        }
-        FlatStorageHealOutcome::EscalatedHeavy(escalated) => {
+        FlatStorageHealOutcome::Stale { escalated }
+        | FlatStorageHealOutcome::EscalatedHeavy(escalated) => {
             let escalated_to_clear: Vec<H256> = escalated
                 .into_iter()
                 .filter(|a| !bulk_exhausted.contains(a))
@@ -2869,15 +2848,21 @@ async fn run_mid_bulk_healing_flush(
                 clear_escalated_storage_accounts(staging, escalated_to_clear.clone(), heal_timings)
                     .await?;
             }
-            let headroom = crate::sync::storage_ingest::SLIDING_WINDOW_MAX_ACCOUNTS
-                .saturating_sub(storage_accounts.accounts_with_storage_root.len());
+            let pivot_actually_stale = block_is_stale(pivot_header);
+            // P2-3: Share the bounded escalation-to-bulk transfer across BOTH `EscalatedHeavy`
+            // and local-budget `Stale` whenever the pivot remains usable so cleared accounts
+            // return directly to fast bulk `GetStorageRanges` instead of repeating trie healing.
             let mut escalated_moved = 0usize;
-            for acct in escalated_to_clear.into_iter().take(headroom) {
-                storage_accounts.healed_accounts.remove(&acct);
-                storage_accounts
-                    .accounts_with_storage_root
-                    .insert(acct, (None, Vec::new()));
-                escalated_moved = escalated_moved.saturating_add(1);
+            if !pivot_actually_stale {
+                let headroom = crate::sync::storage_ingest::SLIDING_WINDOW_MAX_ACCOUNTS
+                    .saturating_sub(storage_accounts.accounts_with_storage_root.len());
+                for acct in escalated_to_clear.into_iter().take(headroom) {
+                    storage_accounts.healed_accounts.remove(&acct);
+                    storage_accounts
+                        .accounts_with_storage_root
+                        .insert(acct, (None, Vec::new()));
+                    escalated_moved = escalated_moved.saturating_add(1);
+                }
             }
             // P1-4: Count ONLY genuine healing completions/prunes as progress, NOT shuffling
             // escalated accounts back into the pending map!
@@ -2887,7 +2872,7 @@ async fn run_mid_bulk_healing_flush(
                     .len()
                     .saturating_add(escalated_moved)
                     < before_healed,
-                false,
+                pivot_actually_stale,
             )
         }
     };
@@ -2897,6 +2882,28 @@ async fn run_mid_bulk_healing_flush(
         storage_accounts
             .refill_healed_accounts_from_overflow()
             .map_err(|e| SyncError::FileSystem(format!("refill healed overflow: {e}")))?;
+    }
+    // P1-5: If the bounded recovery attempt timed out or failed to drain (e.g. trie-node peers
+    // unavailable) while `healed_accounts` is still near `MAX_BULK_HEALED_CAP`, spill a bounded
+    // batch to `healed_overflow` so `disk_cursor` ALWAYS gets >= `SLIDING_WINDOW_REFILL_BATCH`
+    // (`250,000`) slots of fresh bulk admission headroom immediately!
+    let target_ram_ceiling = crate::sync::storage_ingest::MAX_BULK_HEALED_CAP
+        .saturating_sub(crate::sync::storage_ingest::SLIDING_WINDOW_REFILL_BATCH);
+    if !went_stale && storage_accounts.healed_accounts.len() > target_ram_ceiling {
+        let excess = storage_accounts
+            .healed_accounts
+            .len()
+            .saturating_sub(target_ram_ceiling);
+        let spilled = storage_accounts
+            .spill_healed_accounts_batch(excess)
+            .map_err(|e| SyncError::FileSystem(format!("spill saturated healed accounts: {e}")))?;
+        if spilled > 0 {
+            info!(
+                spilled,
+                remaining_healed_ram = storage_accounts.healed_accounts.len(),
+                "Spilled saturated healed accounts to disk overflow to guarantee bulk storage admission headroom"
+            );
+        }
     }
     Ok((drained, went_stale))
 }

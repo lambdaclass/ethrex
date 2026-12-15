@@ -17,6 +17,102 @@ use crate::rlpx::{
 /// largest `response_bytes = 2 MiB` snap/1 request soft cap, preventing 16 MiB raw snappy spikes
 /// during concurrent range downloads).
 const MAX_SNAP_RANGE_DECOMPRESSED_LEN: usize = 4 * 1024 * 1024;
+
+/// Streaming codec bounds enforced element-by-element DURING RLP decoding (before growing `Vec`
+/// containers) so compact RLP encodings cannot expand into unbounded container metadata (P1-1).
+pub(crate) const CODEC_MAX_ACCOUNTS_PER_RESP: usize = 65_536;
+pub(crate) const CODEC_MAX_STORAGE_SLOTS_PER_RESP: usize = 65_536;
+pub(crate) const CODEC_MAX_STORAGE_LISTS_PER_RESP: usize = 2_048;
+pub(crate) const CODEC_MAX_PROOF_ELEMENTS: usize = 4_096;
+pub(crate) const CODEC_MAX_PROOF_BYTES: usize = 2 * 1024 * 1024;
+
+fn decode_bounded_list<'a, T: RLPDecode>(
+    decoder: Decoder<'a>,
+    field_name: &str,
+    max_items: usize,
+) -> Result<(Vec<T>, Decoder<'a>), RLPDecodeError> {
+    let (list_rlp, rest_decoder) = decoder.get_encoded_item_ref()?;
+    let mut sub = Decoder::new(list_rlp)?;
+    let mut out = Vec::new();
+    while !sub.is_done() {
+        if out.len() >= max_items {
+            return Err(RLPDecodeError::Custom(format!(
+                "field '{field_name}' exceeded maximum {max_items} elements"
+            )));
+        }
+        let (item, next_sub) = sub.decode_field::<T>(field_name)?;
+        out.push(item);
+        sub = next_sub;
+    }
+    sub.finish()?;
+    Ok((out, rest_decoder))
+}
+
+fn decode_bounded_proof(
+    decoder: Decoder<'_>,
+    max_items: usize,
+    max_total_bytes: usize,
+) -> Result<(Vec<Bytes>, Decoder<'_>), RLPDecodeError> {
+    let (list_rlp, rest_decoder) = decoder.get_encoded_item_ref()?;
+    let mut sub = Decoder::new(list_rlp)?;
+    let mut out = Vec::new();
+    let mut total_bytes = 0usize;
+    while !sub.is_done() {
+        if out.len() >= max_items {
+            return Err(RLPDecodeError::Custom(format!(
+                "field 'proof' exceeded maximum {max_items} elements"
+            )));
+        }
+        let (item, next_sub) = sub.decode_field::<Bytes>("proof")?;
+        total_bytes = total_bytes.saturating_add(item.len());
+        if total_bytes > max_total_bytes {
+            return Err(RLPDecodeError::Custom(format!(
+                "field 'proof' exceeded maximum {max_total_bytes} bytes"
+            )));
+        }
+        out.push(item);
+        sub = next_sub;
+    }
+    sub.finish()?;
+    Ok((out, rest_decoder))
+}
+
+fn decode_bounded_storage_slots(
+    decoder: Decoder<'_>,
+    max_lists: usize,
+    max_total_slots: usize,
+) -> Result<(Vec<Vec<StorageSlot>>, Decoder<'_>), RLPDecodeError> {
+    let (outer_rlp, rest_decoder) = decoder.get_encoded_item_ref()?;
+    let mut outer = Decoder::new(outer_rlp)?;
+    let mut out = Vec::new();
+    let mut total_slots = 0usize;
+    while !outer.is_done() {
+        if out.len() >= max_lists {
+            return Err(RLPDecodeError::Custom(format!(
+                "field 'slots' exceeded maximum {max_lists} outer lists"
+            )));
+        }
+        let (inner_rlp, next_outer) = outer.get_encoded_item_ref()?;
+        let mut inner = Decoder::new(inner_rlp)?;
+        let mut acct_slots = Vec::new();
+        while !inner.is_done() {
+            if total_slots >= max_total_slots {
+                return Err(RLPDecodeError::Custom(format!(
+                    "field 'slots' exceeded maximum {max_total_slots} total slots"
+                )));
+            }
+            let (slot, next_inner) = inner.decode_field::<StorageSlot>("slot")?;
+            acct_slots.push(slot);
+            total_slots = total_slots.saturating_add(1);
+            inner = next_inner;
+        }
+        inner.finish()?;
+        out.push(acct_slots);
+        outer = next_outer;
+    }
+    outer.finish()?;
+    Ok((out, rest_decoder))
+}
 use bytes::{BufMut, Bytes};
 use ethrex_common::{
     H256, U256, types::AccountStateSlimCodec, types::block_access_list::BlockAccessList,
@@ -111,8 +207,13 @@ impl RLPxMessage for AccountRange {
             snappy_decompress_bounded(msg_data, MAX_SNAP_RANGE_DECOMPRESSED_LEN)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder) = decoder.decode_field("request-id")?;
-        let (accounts, decoder) = decoder.decode_field("accounts")?;
-        let (proof, decoder) = decoder.decode_field("proof")?;
+        let (accounts, decoder) = decode_bounded_list::<AccountRangeUnit>(
+            decoder,
+            "accounts",
+            CODEC_MAX_ACCOUNTS_PER_RESP,
+        )?;
+        let (proof, decoder) =
+            decode_bounded_proof(decoder, CODEC_MAX_PROOF_ELEMENTS, CODEC_MAX_PROOF_BYTES)?;
         decoder.finish()?;
 
         Ok(Self {
@@ -199,8 +300,13 @@ impl RLPxMessage for StorageRanges {
             snappy_decompress_bounded(msg_data, MAX_SNAP_RANGE_DECOMPRESSED_LEN)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder) = decoder.decode_field("request-id")?;
-        let (slots, decoder) = decoder.decode_field("slots")?;
-        let (proof, decoder) = decoder.decode_field("proof")?;
+        let (slots, decoder) = decode_bounded_storage_slots(
+            decoder,
+            CODEC_MAX_STORAGE_LISTS_PER_RESP,
+            CODEC_MAX_STORAGE_SLOTS_PER_RESP,
+        )?;
+        let (proof, decoder) =
+            decode_bounded_proof(decoder, CODEC_MAX_PROOF_ELEMENTS, CODEC_MAX_PROOF_BYTES)?;
         decoder.finish()?;
 
         Ok(Self { id, slots, proof })
@@ -521,5 +627,51 @@ mod decode_tests {
         let ok = GetStorageRanges::decode(&get_storage_ranges(&[], &[0xee; 32])).expect("valid");
         assert_eq!(ok.starting_hash, H256::zero());
         assert_eq!(ok.limit_hash, H256::repeat_byte(0xee));
+    }
+
+    #[test]
+    fn bounded_streaming_decode_rejects_oversized_collections_before_growth() {
+        // 1. StorageRanges with > CODEC_MAX_STORAGE_LISTS_PER_RESP compact empty lists is rejected
+        //    during streaming RLP decoding (P1-1).
+        let mut bad_lists = Vec::new();
+        let empty_lists: Vec<Vec<StorageSlot>> =
+            vec![Vec::new(); CODEC_MAX_STORAGE_LISTS_PER_RESP.saturating_add(1)];
+        Encoder::new(&mut bad_lists)
+            .encode_field(&1u64)
+            .encode_field(&empty_lists)
+            .encode_field(&Vec::<Bytes>::new())
+            .finish();
+        let compressed_lists = snappy_compress(bad_lists).expect("compress");
+        assert!(StorageRanges::decode(&compressed_lists).is_err());
+
+        // 2. AccountRange with > CODEC_MAX_PROOF_ELEMENTS empty proof entries is rejected during
+        //    streaming RLP decoding.
+        let mut bad_proof = Vec::new();
+        let too_many_proofs: Vec<Bytes> =
+            vec![Bytes::new(); CODEC_MAX_PROOF_ELEMENTS.saturating_add(1)];
+        Encoder::new(&mut bad_proof)
+            .encode_field(&2u64)
+            .encode_field(&Vec::<AccountRangeUnit>::new())
+            .encode_field(&too_many_proofs)
+            .finish();
+        let compressed_proof = snappy_compress(bad_proof).expect("compress");
+        assert!(AccountRange::decode(&compressed_proof).is_err());
+
+        // 3. Valid StorageRanges & AccountRange round-trip cleanly.
+        let mut valid_sr = Vec::new();
+        let slots = vec![vec![StorageSlot {
+            hash: H256::repeat_byte(0x11),
+            data: U256::from(42),
+        }]];
+        Encoder::new(&mut valid_sr)
+            .encode_field(&3u64)
+            .encode_field(&slots)
+            .encode_field(&vec![Bytes::from_static(b"edge")])
+            .finish();
+        let decoded = StorageRanges::decode(&snappy_compress(valid_sr).expect("compress"))
+            .expect("valid StorageRanges");
+        assert_eq!(decoded.id, 3);
+        assert_eq!(decoded.slots.len(), 1);
+        assert_eq!(decoded.proof.len(), 1);
     }
 }

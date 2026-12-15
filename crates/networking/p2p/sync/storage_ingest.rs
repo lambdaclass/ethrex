@@ -247,22 +247,29 @@ impl ParallelFlatAccountWriters {
                 let mut buf: Vec<(H256, AccountState)> =
                     Vec::with_capacity(ACCOUNT_SHARD_FLUSH_ENTRIES);
                 let mut prev_flush: Option<JoinHandle<Result<(), SyncError>>> = None;
-                while let Some((batch, _permit)) = rx.recv().await {
+                while let Some((mut batch, _permit)) = rx.recv().await {
                     qdepth.fetch_sub(1, Ordering::Relaxed);
                     if cancelled.load(Ordering::Acquire) {
                         buf.clear();
                         break;
                     }
-                    buf.extend(batch);
-                    drop(_permit);
-                    if buf.len() >= ACCOUNT_SHARD_FLUSH_ENTRIES {
+                    // P2-1: Chunk ingestion at `ACCOUNT_SHARD_FLUSH_ENTRIES` so `buf` never
+                    // doubles past its exact 65,536-entry capacity (~9 MiB/shard).
+                    let mut drain_iter = batch.drain(..);
+                    loop {
+                        let space = ACCOUNT_SHARD_FLUSH_ENTRIES.saturating_sub(buf.len());
+                        if space > 0 {
+                            buf.extend(drain_iter.by_ref().take(space));
+                        }
+                        if buf.len() < ACCOUNT_SHARD_FLUSH_ENTRIES {
+                            break;
+                        }
                         if let Some(handle) = prev_flush.take() {
                             handle.await??;
                         }
-                        let to_flush = std::mem::replace(
-                            &mut buf,
-                            Vec::with_capacity(ACCOUNT_SHARD_FLUSH_ENTRIES),
-                        );
+                        let mut next_buf = Vec::new();
+                        next_buf.reserve_exact(ACCOUNT_SHARD_FLUSH_ENTRIES);
+                        let to_flush = std::mem::replace(&mut buf, next_buf);
                         let st = staging.clone();
                         let dus = disk_us.clone();
                         prev_flush = Some(tokio::task::spawn_blocking(
@@ -279,6 +286,8 @@ impl ParallelFlatAccountWriters {
                             },
                         ));
                     }
+                    drop(drain_iter);
+                    drop(_permit);
                 }
                 if let Some(handle) = prev_flush.take() {
                     handle.await??;
@@ -325,14 +334,17 @@ impl ParallelFlatAccountWriters {
             }
         }
         let entry_bytes = std::mem::size_of::<(H256, AccountState)>();
-        for (shard, batch) in buckets.into_iter().enumerate() {
+        for (shard, mut batch) in buckets.into_iter().enumerate() {
             if batch.is_empty() {
                 continue;
             }
             if let Some(Some(tx)) = self.senders.get(shard) {
+                // P2-1: Shrink before charging capacity so over-allocated bucket vectors cannot
+                // exceed the 64 MiB queue ceiling.
+                batch.shrink_to_fit();
                 let permits = u32::try_from(
                     batch
-                        .len()
+                        .capacity()
                         .saturating_mul(entry_bytes)
                         .div_ceil(1024)
                         .clamp(1, MAX_ACCOUNT_WRITER_QUEUE_KIB),
@@ -1074,7 +1086,7 @@ struct FlatStorageGroup {
 /// Keeps network workers continuously saturated across all 29M+ Mainnet contracts with zero
 /// wave-drain barriers while bounding active slab + pending BTreeMap RAM to `<= ~140 MiB`.
 pub(crate) const SLIDING_WINDOW_MAX_ACCOUNTS: usize = 500_000;
-const SLIDING_WINDOW_REFILL_BATCH: usize = 250_000;
+pub(crate) const SLIDING_WINDOW_REFILL_BATCH: usize = 250_000;
 const SLIDING_WINDOW_LOW_WATER_TASKS: usize = 512;
 
 /// Hard caps on initial-bulk deferred/healed set growth so sustained global peer failure across
@@ -2861,13 +2873,14 @@ pub async fn stream_storage_ranges_flat_with_cursor(
             };
             peers_busy = false;
 
-            // Enforce the 256 MiB primary+hedge wire/Arc response budget BEFORE spawning (2x
-            // primary wire bytes: 1x primary + 1x capped hedge; `verify_range` trie scratch is
-            // independently bounded process-wide by `SNAP_VERIFY_CONCURRENCY = 16`, P1-5).
+            // P1-2: Enforce the 256 MiB decoded primary+hedge response budget BEFORE spawning
+            // (4× wire bytes = 2× decoded expansion × 2 for primary + capped hedge; `verify_range`
+            // trie scratch is independently bounded process-wide by `SNAP_VERIFY_CONCURRENCY = 16`
+            // and `SNAP_VERIFY_MEM_BUDGET = 256 MiB`).
             let chunk_bytes = u64::try_from(STORAGE_RESPONSE_BUDGET_CHUNK_BYTES).unwrap_or(65_536);
             let primary_permits =
                 u32::try_from(tuning.response_bytes.div_ceil(chunk_bytes)).unwrap_or(32);
-            let needed_permits = primary_permits.saturating_mul(2).clamp(2, 64);
+            let needed_permits = primary_permits.saturating_mul(4).clamp(4, 128);
             let Ok(budget_permit) =
                 Arc::clone(&response_budget).try_acquire_many_owned(needed_permits)
             else {
@@ -4397,7 +4410,7 @@ mod tests {
         };
         use bytes::Bytes;
 
-        // 1. Normal 8,191-slot response scales proportionally (8191*512 + 64 = 4,193,856 B -> 64 units).
+        // 1. Normal 8,191-slot response scales proportionally (8191*2048 + 64 -> 256 units = 16 MiB).
         let normal_slots = vec![
             (0..8_191u32)
                 .map(|i| StorageSlot {
@@ -4412,10 +4425,10 @@ mod tests {
             proof: Vec::new(),
         });
         let normal_permits = estimate_snap_verify_permits(&normal_msg).expect("normal fits");
-        assert_eq!(normal_permits, 64);
+        assert_eq!(normal_permits, 256);
 
-        // 2. Combined maximum accepted payload (32,768 slots + 2 MiB proof) is fully charged
-        //    without clamping down (> 256 units, <= 512 units).
+        // 2. Combined maximum payload (65,536 slots + 2 MiB proof = ~136 MiB > 128 MiB ceiling)
+        //    actually activates the per-call ceiling rejection WITHOUT banning as InvalidProof (P1-3 + P1-4)!
         let max_slots = vec![
             (0..MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP)
                 .map(|i| StorageSlot {
@@ -4424,16 +4437,17 @@ mod tests {
                 })
                 .collect(),
         ];
-        let combined_msg = RLPxMessage::StorageRanges(StorageRanges {
+        let combined_over_ceiling = RLPxMessage::StorageRanges(StorageRanges {
             id: 2,
             slots: max_slots,
             proof: vec![Bytes::from(vec![0u8; MAX_ACCEPTED_STORAGE_PROOF_BYTES])],
         });
-        let combined_permits =
-            estimate_snap_verify_permits(&combined_msg).expect("combined max fits <= 32 MiB");
-        assert!(combined_permits > 350 && combined_permits <= 512);
+        assert!(matches!(
+            estimate_snap_verify_permits(&combined_over_ceiling),
+            Err(VerifyFailure::TimeoutOrEmpty)
+        ));
 
-        // 3. Oversized slot count (> 32,768) is rejected immediately BEFORE allocating scratch.
+        // 3. Oversized slot count (> 65,536) is rejected cleanly as TimeoutOrEmpty (no false peer ban).
         let oversized_slots = vec![
             (0..=MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP)
                 .map(|i| StorageSlot {
@@ -4449,7 +4463,7 @@ mod tests {
         });
         assert!(matches!(
             estimate_snap_verify_permits(&oversized_msg),
-            Err(VerifyFailure::InvalidProof)
+            Err(VerifyFailure::TimeoutOrEmpty)
         ));
 
         // 4. Oversized outer storage lists (> 2,048) & oversized proof element count (> 4,096)
@@ -4461,7 +4475,7 @@ mod tests {
         });
         assert!(matches!(
             estimate_snap_verify_permits(&too_many_lists),
-            Err(VerifyFailure::InvalidProof)
+            Err(VerifyFailure::TimeoutOrEmpty)
         ));
         let too_many_proof_elems = RLPxMessage::StorageRanges(StorageRanges {
             id: 5,
@@ -4470,7 +4484,7 @@ mod tests {
         });
         assert!(matches!(
             estimate_snap_verify_permits(&too_many_proof_elems),
-            Err(VerifyFailure::InvalidProof)
+            Err(VerifyFailure::TimeoutOrEmpty)
         ));
 
         // 5. Oversized storage proof (> 2 MiB) & oversized AccountRange proof (> 2 MiB) are rejected.
@@ -4485,7 +4499,7 @@ mod tests {
         });
         assert!(matches!(
             estimate_snap_verify_permits(&oversized_proof_msg),
-            Err(VerifyFailure::InvalidProof)
+            Err(VerifyFailure::TimeoutOrEmpty)
         ));
         let oversized_acct_proof = RLPxMessage::AccountRange(AccountRange {
             id: 7,
@@ -4498,7 +4512,7 @@ mod tests {
         });
         assert!(matches!(
             estimate_snap_verify_permits(&oversized_acct_proof),
-            Err(VerifyFailure::InvalidProof)
+            Err(VerifyFailure::TimeoutOrEmpty)
         ));
         let empty_acct_ok = RLPxMessage::AccountRange(AccountRange {
             id: 8,

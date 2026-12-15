@@ -832,11 +832,20 @@ impl HealedAccountsOverflow {
     fn set_dir(&mut self, dir: &std::path::Path) {
         self.writer = None;
         let path = dir.join("healed_accounts_overflow.bin");
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(path.with_extension("bin.tmp"));
+        let tmp_path = path.with_extension("bin.tmp");
+        self.io_error = None;
+        for stale in [&path, &tmp_path] {
+            if let Err(err) = std::fs::remove_file(stale)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                self.io_error = Some(format!(
+                    "remove stale healed overflow {}: {err}",
+                    stale.display()
+                ));
+            }
+        }
         self.path = Some(path);
         self.count = 0;
-        self.io_error = None;
     }
 
     fn push(&mut self, account_hash: H256, flags: u8) -> bool {
@@ -908,6 +917,7 @@ impl HealedAccountsOverflow {
         healed_accounts: &mut HashSet<H256>,
         account_flags: &mut rustc_hash::FxHashMap<H256, u8>,
         persisted_storage_count: &mut usize,
+        verified_roots: &verified_roots::VerifiedStorageRoots,
         ram_cap: usize,
     ) -> std::io::Result<usize> {
         self.check_healthy()?;
@@ -1021,7 +1031,14 @@ impl HealedAccountsOverflow {
             }
             self.count = remaining;
         } else {
-            let _ = std::fs::remove_file(&path);
+            // P2-5: Propagate non-NotFound removal failures BEFORE resetting `self.count = 0` so
+            // a stale file can never be appended onto on a subsequent spill.
+            if let Err(err) = std::fs::remove_file(&path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                self.io_error = Some(format!("remove consumed healed overflow: {err}"));
+                return Err(err);
+            }
             let _ = std::fs::remove_file(&tmp_path);
             self.count = 0;
         }
@@ -1029,7 +1046,9 @@ impl HealedAccountsOverflow {
         let loaded = staged_set.len();
         healed_accounts.extend(staged_set);
         for (acct, flags) in staged {
-            if flags != 0 {
+            // P2-2: Skip resurrecting stale auxiliary flags for accounts that already achieved
+            // verified storage while spilled.
+            if flags != 0 && !verified_roots.contains_key(&acct) {
                 let entry = account_flags.entry(acct).or_insert(0);
                 let had_persisted = (*entry & FLAG_PERSISTED_STORAGE) != 0;
                 *entry |= flags;
@@ -1295,8 +1314,58 @@ impl AccountStorageRoots {
             &mut self.healed_accounts,
             &mut self.account_flags,
             &mut self.persisted_storage_count,
+            &self.verified_storage_roots,
             MAX_HEALED_ACCOUNTS_RAM,
         )
+    }
+
+    /// Spill up to `target_spill` entries out of `healed_accounts` (along with their auxiliary
+    /// `account_flags` byte) into `healed_overflow` to immediately restore `heal_headroom` for
+    /// bulk `GetStorageRanges` admission when trie-node recovery peers are unavailable (P1-5).
+    pub fn spill_healed_accounts_batch(&mut self, target_spill: usize) -> std::io::Result<usize> {
+        self.check_healthy()?;
+        if target_spill == 0
+            || self.healed_accounts.is_empty()
+            || self.healed_overflow.path.is_none()
+        {
+            return Ok(0);
+        }
+        let to_spill: Vec<H256> = self
+            .healed_accounts
+            .iter()
+            .take(target_spill)
+            .copied()
+            .collect();
+        let mut spilled = 0usize;
+        for acct in to_spill {
+            let flags = self.account_flags.remove(&acct).unwrap_or(0);
+            if self.healed_overflow.push(acct, flags) {
+                self.healed_accounts.remove(&acct);
+                if (flags & FLAG_PERSISTED_STORAGE) != 0 {
+                    self.persisted_storage_count = self.persisted_storage_count.saturating_sub(1);
+                    self.persisted_storage_overflowed = true;
+                }
+                spilled = spilled.saturating_add(1);
+            } else {
+                if flags != 0 {
+                    self.account_flags.insert(acct, flags);
+                }
+                break;
+            }
+        }
+        self.check_healthy()?;
+        Ok(spilled)
+    }
+
+    /// Retire all auxiliary provenance flags for a terminal missing/empty account removed from
+    /// `healed_accounts` during storage healing (P2-2).
+    #[inline]
+    pub fn retire_terminal_account_flags(&mut self, account_hash: &H256) {
+        self.incomplete_bulk_accounts.remove(account_hash);
+        self.clear_delta_heal_eligible(account_hash);
+        self.clear_persisted_storage(account_hash);
+        self.clear_post_heal_deferred(account_hash);
+        self.clear_cross_pivot_retry(account_hash);
     }
 
     /// Check that neither `verified_storage_roots` nor `healed_overflow` suffered a silent disk
@@ -1651,10 +1720,17 @@ mod healed_overflow_tests {
         let mut healed = HashSet::new();
         let mut flags_map = rustc_hash::FxHashMap::default();
         let mut persisted_count = 0usize;
+        let verified = verified_roots::VerifiedStorageRoots::default();
 
         // First partial refill with ram_cap = 4: pulls 4 unique accounts + restores their flags.
         let loaded1 = overflow
-            .refill_into(&mut healed, &mut flags_map, &mut persisted_count, 4)
+            .refill_into(
+                &mut healed,
+                &mut flags_map,
+                &mut persisted_count,
+                &verified,
+                4,
+            )
             .expect("refill 1");
         assert_eq!(loaded1, 4);
         assert_eq!(healed.len(), 4);
@@ -1665,14 +1741,26 @@ mod healed_overflow_tests {
         // Drain first 4 and refill next 4.
         let mut collected: HashSet<H256> = std::mem::take(&mut healed);
         let loaded2 = overflow
-            .refill_into(&mut healed, &mut flags_map, &mut persisted_count, 4)
+            .refill_into(
+                &mut healed,
+                &mut flags_map,
+                &mut persisted_count,
+                &verified,
+                4,
+            )
             .expect("refill 2");
         assert_eq!(loaded2, 4);
         collected.extend(std::mem::take(&mut healed));
 
         // Final refill pulls remaining 2 and removes the overflow file cleanly.
         let loaded3 = overflow
-            .refill_into(&mut healed, &mut flags_map, &mut persisted_count, 4)
+            .refill_into(
+                &mut healed,
+                &mut flags_map,
+                &mut persisted_count,
+                &verified,
+                4,
+            )
             .expect("refill 3");
         assert_eq!(loaded3, 2);
         collected.extend(std::mem::take(&mut healed));
@@ -1709,8 +1797,9 @@ mod healed_overflow_tests {
         let mut healed = HashSet::new();
         let mut flags = rustc_hash::FxHashMap::default();
         let mut persisted = 0usize;
+        let verified = verified_roots::VerifiedStorageRoots::default();
         let err1 = ov1
-            .refill_into(&mut healed, &mut flags, &mut persisted, 4)
+            .refill_into(&mut healed, &mut flags, &mut persisted, &verified, 4)
             .expect_err("missing overflow file must error");
         assert_eq!(err1.kind(), std::io::ErrorKind::NotFound);
         assert!(ov1.check_healthy().is_err());
@@ -1737,7 +1826,7 @@ mod healed_overflow_tests {
         drop(file);
 
         let err2 = ov2
-            .refill_into(&mut healed, &mut flags, &mut persisted, 4)
+            .refill_into(&mut healed, &mut flags, &mut persisted, &verified, 4)
             .expect_err("truncated overflow file must error");
         assert_eq!(err2.kind(), std::io::ErrorKind::UnexpectedEof);
         assert!(ov2.check_healthy().is_err());
@@ -1746,5 +1835,33 @@ mod healed_overflow_tests {
             path2.exists(),
             "original overflow file must be preserved on error"
         );
+
+        // 3. P1-5 + P2-2: `spill_healed_accounts_batch` frees `heal_headroom` immediately under
+        //    recovery saturation and skips resurrecting flags for accounts verified while spilled.
+        let tmp3 = tempfile::tempdir().expect("tempdir");
+        let mut roots = AccountStorageRoots::default();
+        roots.set_spill_dir(tmp3.path().join("spill3"));
+        let a1 = H256::from_low_u64_be(101);
+        let a2 = H256::from_low_u64_be(102);
+        roots.healed_accounts.insert(a1);
+        roots.healed_accounts.insert(a2);
+        roots.mark_delta_heal_eligible(a1);
+        roots.mark_persisted_storage(a1);
+        roots.mark_delta_heal_eligible(a2);
+
+        let spilled = roots.spill_healed_accounts_batch(2).expect("spill batch");
+        assert_eq!(spilled, 2);
+        assert!(roots.healed_accounts.is_empty());
+        assert!(roots.account_flags.is_empty());
+        assert!(roots.persisted_storage_overflowed);
+
+        // Verify `a1` while spilled — refill must NOT resurrect its retired flags!
+        roots.record_verified_storage_root(a1, H256::from_low_u64_be(999));
+        let refilled = roots
+            .refill_healed_accounts_from_overflow()
+            .expect("refill");
+        assert_eq!(refilled, 2);
+        assert!(!roots.is_delta_heal_eligible(&a1));
+        assert!(roots.is_delta_heal_eligible(&a2));
     }
 }
