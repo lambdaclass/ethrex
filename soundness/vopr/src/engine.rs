@@ -40,7 +40,7 @@ use ethrex_soundness_parallel_equiv::{STORAGE_RW_ADDR, independently_reconstruct
 use ethrex_storage::Store;
 use ethrex_storage::api::StorageBackend;
 use ethrex_storage::api::tables::HEADERS;
-use ethrex_storage::integrity::{IntegrityOptions, check_view};
+use ethrex_storage::integrity::{IntegrityOptions, Location, ProblemKind, check_view};
 use ethrex_trie::verify_range;
 
 use crate::corpus::{
@@ -1294,12 +1294,10 @@ impl HonestNode {
         }
 
         // 3. Controlled read bit-flip probe through REAL production `integrity::check_view`!
-        //    Target a canonical header strictly inside `0..=durable` (`recovered_latest.saturating_sub(1)`):
-        //    note that corrupting `recovered_latest` itself hits a known `integrity.rs:779,854`
-        //    edge case where `check_head` collapses `Some(Err(hash_mismatch))` to `None` and
-        //    rewinds `durable` by 1; targeting `recovered_latest.saturating_sub(1)` exercises
-        //    `check_chain`'s `stored_header` hash verification directly!
-        let probe_height = recovered_latest.saturating_sub(1);
+        //    Target the latest canonical tip header (`recovered_latest`) directly, verifying
+        //    both `CorruptHeader` detection AND that `check_head` does NOT silently rewind
+        //    `durable_head` past a corrupted tip (regression guard for VOPR-Finding-1).
+        let probe_height = recovered_latest;
         if let Some(canon_hash) = new_store
             .get_canonical_block_hash_sync(probe_height)
             .map_err(|e| InvariantViolation::RebootRecoveryFailed {
@@ -1352,15 +1350,26 @@ impl HonestNode {
             let (_, _, _, flips_after) = new_backend.counters();
 
             let detected_by_prod_checker = match corrupted_report {
-                Err(_) => true,
-                Ok(r) => r.total_problems > 0,
+                Err(_) => false,
+                Ok(ref r) => {
+                    r.total_problems == 1
+                        && r.head.durable_head == Some(probe_height)
+                        && r.problems.iter().any(|p| {
+                            p.kind == ProblemKind::CorruptHeader
+                                && p.location
+                                    == Location::Block {
+                                        number: probe_height,
+                                    }
+                                && p.expected == Some(canon_hash)
+                        })
+                }
             };
             if flips_after <= flips_before || !detected_by_prod_checker {
                 return Err(InvariantViolation::BitflipNotDetected {
                     tick,
                     node_id: self.id,
                     detail: format!(
-                        "production check_view did not detect armed header bit-flip (flips {flips_before}->{flips_after})"
+                        "production check_view did not detect armed tip header bit-flip at height {probe_height} (flips {flips_before}->{flips_after}, report={corrupted_report:?})"
                     ),
                 });
             }

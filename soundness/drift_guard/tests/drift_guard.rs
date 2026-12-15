@@ -371,6 +371,12 @@ fn invalid_fork_choice_lock(err: &InvalidForkChoice) -> &'static str {
             "TooDeepReorg"
         }
         InvalidForkChoice::StateNotReachable => "StateNotReachable",
+        InvalidForkChoice::MissingBodies(hashes) => {
+            assert_exact_type::<Vec<H256>>(hashes);
+            "MissingBodies"
+        }
+        InvalidForkChoice::ReorgDeferred => "ReorgDeferred",
+        InvalidForkChoice::UnexecutedHead => "UnexecutedHead",
     }
 }
 
@@ -723,6 +729,18 @@ fn compile_time_exhaustive_enum_and_struct_surface_lock() {
     assert_eq!(
         invalid_fork_choice_lock(&InvalidForkChoice::StateNotReachable),
         "StateNotReachable"
+    );
+    assert_eq!(
+        invalid_fork_choice_lock(&InvalidForkChoice::MissingBodies(Vec::new())),
+        "MissingBodies"
+    );
+    assert_eq!(
+        invalid_fork_choice_lock(&InvalidForkChoice::ReorgDeferred),
+        "ReorgDeferred"
+    );
+    assert_eq!(
+        invalid_fork_choice_lock(&InvalidForkChoice::UnexecutedHead),
+        "UnexecutedHead"
     );
     assert_eq!(
         evm_error_lock(&EvmError::InvalidDepositRequest),

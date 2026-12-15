@@ -819,6 +819,49 @@ async fn corrupt_header_is_caught() {
 }
 
 #[tokio::test]
+async fn corrupt_latest_canonical_header_with_flushed_marker_is_caught() {
+    let store = build_store(3).await;
+    store
+        .write(
+            MISC_VALUES,
+            b"bodies_flushed_upto".to_vec(),
+            3u64.to_le_bytes().to_vec(),
+        )
+        .unwrap();
+    let hash = store.get_block_header(3).unwrap().unwrap().hash();
+    flip_last_byte(&store, HEADERS, hash.encode_to_vec());
+
+    let report = check(&store);
+    assert_eq!(report.head.durable_head, Some(3), "{report}");
+    assert_eq!(report.total_problems, 1, "{report}");
+    assert!(
+        report.problems.iter().any(|p| {
+            p.kind == ProblemKind::CorruptHeader
+                && p.location == Location::Block { number: 3 }
+                && p.expected == Some(hash)
+        }),
+        "{report}"
+    );
+
+    let head_only = store
+        .check_integrity(&IntegrityOptions {
+            chain: false,
+            ..opts()
+        })
+        .unwrap();
+    assert_eq!(head_only.head.durable_head, Some(3), "{head_only}");
+    assert_eq!(head_only.total_problems, 1, "{head_only}");
+    assert!(
+        head_only.problems.iter().any(|p| {
+            p.kind == ProblemKind::CorruptHeader
+                && p.location == Location::Block { number: 3 }
+                && p.expected == Some(hash)
+        }),
+        "{head_only}"
+    );
+}
+
+#[tokio::test]
 async fn non_canonical_header_on_canonical_number_is_caught() {
     let store = build_store(3).await;
     // Point canonical block 2 at a header that does not chain to block 1.
