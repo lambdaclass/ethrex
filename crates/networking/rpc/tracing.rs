@@ -318,14 +318,16 @@ impl RawRpcHandler for TraceTransactionRequest {
         let reexec = self.trace_config.reexec.unwrap_or(DEFAULT_REEXEC);
         let timeout = self.trace_config.timeout.unwrap_or(DEFAULT_TIMEOUT);
         let deadline = deadline(started, timeout);
-        let build = trace_transaction(
+        // Box the inner trace future so `cache.transaction_trace` / `SingleFlight` does not
+        // multiply this large debug state machine across its nested `async` frames.
+        let build = Box::pin(trace_transaction(
             context,
             block_hash,
             tx_index as usize,
             tracer,
             reexec,
             deadline,
-        );
+        ));
         cache
             .transaction_trace(
                 key,
@@ -751,7 +753,10 @@ async fn cached_block_trace(
     let reexec = trace_config.reexec.unwrap_or(DEFAULT_REEXEC);
     let timeout = trace_config.timeout.unwrap_or(DEFAULT_TIMEOUT);
     let deadline = deadline(started, timeout);
-    let build = async {
+    // Box the inner trace future so `cache.block_trace` / `SingleFlight` does not multiply
+    // this large debug state machine across its nested `async` frames (avoiding 2 MiB debug
+    // stack overflow on ARM test runners).
+    let build = Box::pin(async {
         let block = context
             .storage
             .get_block_by_hash(block_hash)
@@ -761,7 +766,7 @@ async fn cached_block_trace(
             serialize_block_trace(&output).map(Bytes::from)
         })
         .await
-    };
+    });
     cache
         .block_trace(
             key,
