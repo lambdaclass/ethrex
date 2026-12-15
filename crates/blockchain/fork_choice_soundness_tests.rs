@@ -269,22 +269,16 @@ async fn shallow_fcu_rejects_header_only_sibling_and_multiblock_reorg_heads() {
         .add_block(Block::new(a1_hdr.clone(), BlockBody::default()))
         .await
         .unwrap();
+    // Canonicalize A1 via the store-only path (synthetic header is not executed via EVM).
+    apply_fork_choice(&store, a1_hdr.hash(), H256::zero(), H256::zero(), None)
+        .await
+        .expect("A1 must canonicalize cleanly via store-only FCU");
     let rpc_lock = Arc::new(tokio::sync::Mutex::new(()));
-    let (res_a1, guard) = apply_fork_choice_with_deep_reorg_given_head_arc(
-        blockchain.clone(),
-        rpc_lock.clone().lock_owned().await,
-        a1_hdr.hash(),
-        Some(a1_hdr.clone()),
-        H256::zero(),
-        H256::zero(),
-    )
-    .await
-    .expect("a1 join");
-    assert!(res_a1.is_ok(), "A1 with body must canonicalize cleanly");
+    let guard = rpc_lock.clone().lock_owned().await;
 
     // 1. Sibling reorg B1 (header-only, no body, SAME reachable state root as genesis!):
-    //    `new_canonical_blocks` is empty for a sibling of the tip, so `head_hash` MUST be
-    //    checked explicitly and return `Syncing` (NOT `VALID`!).
+    //    `new_canonical_blocks` is empty for a sibling of the tip, so `head_hash` MUST NOT
+    //    canonicalize as `VALID`; with #7792 it reports `MissingBodies([b1])` (SYNCING + fetch).
     let b1_hdr = BlockHeader {
         parent_hash: genesis.hash(),
         number: 1,
@@ -305,8 +299,8 @@ async fn shallow_fcu_rejects_header_only_sibling_and_multiblock_reorg_heads() {
     .await
     .expect("b1 join");
     assert!(
-        matches!(res_b1, Err(InvalidForkChoice::Syncing)),
-        "header-only sibling reorg head must return Syncing, got {res_b1:?}"
+        matches!(&res_b1, Err(InvalidForkChoice::MissingBodies(missing)) if missing == &vec![b1_hdr.hash()]),
+        "header-only sibling reorg head must return MissingBodies([b1]), got {res_b1:?}"
     );
     assert_eq!(
         store.get_canonical_block_hash_sync(1).unwrap(),
@@ -315,7 +309,7 @@ async fn shallow_fcu_rejects_header_only_sibling_and_multiblock_reorg_heads() {
 
     // 2. Multi-block reorg C1 (has body) -> C2 (header-only, no body, reachable state root):
     //    `new_canonical_blocks` has C1 (which has a body), while head C2 has NO body -> MUST
-    //    return `Syncing` and keep `rpc_fcu_guard` held through error return!
+    //    return `MissingBodies([c2])` and keep `rpc_fcu_guard` held through error return!
     let c1_hdr = BlockHeader {
         parent_hash: genesis.hash(),
         number: 1,
@@ -348,8 +342,8 @@ async fn shallow_fcu_rejects_header_only_sibling_and_multiblock_reorg_heads() {
     .await
     .expect("c2 join");
     assert!(
-        matches!(res_c2, Err(InvalidForkChoice::Syncing)),
-        "multi-block reorg with header-only head must return Syncing, got {res_c2:?}"
+        matches!(&res_c2, Err(InvalidForkChoice::MissingBodies(missing)) if missing == &vec![c2_hdr.hash()]),
+        "multi-block reorg with header-only head must return MissingBodies([c2]), got {res_c2:?}"
     );
     // Verify rpc_fcu_guard was returned intact on error (still locked!).
     assert!(rpc_lock.try_lock().is_err());

@@ -371,6 +371,12 @@ fn invalid_fork_choice_lock(err: &InvalidForkChoice) -> &'static str {
             "TooDeepReorg"
         }
         InvalidForkChoice::StateNotReachable => "StateNotReachable",
+        InvalidForkChoice::MissingBodies(hashes) => {
+            assert_exact_type::<Vec<H256>>(hashes);
+            "MissingBodies"
+        }
+        InvalidForkChoice::ReorgDeferred => "ReorgDeferred",
+        InvalidForkChoice::UnexecutedHead => "UnexecutedHead",
     }
 }
 

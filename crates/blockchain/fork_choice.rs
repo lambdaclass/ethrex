@@ -157,12 +157,8 @@ async fn apply_fork_choice_with_hook(
         check_order(&safe_res, &head_res, ForkChoiceElement::Safe)?;
     }
 
-    if !finalized_hash.is_zero() {
-        if !safe_hash.is_zero() {
-            check_order(&finalized_res, &safe_res, ForkChoiceElement::Finalized)?;
-        } else {
-            check_order(&finalized_res, &head_res, ForkChoiceElement::Finalized)?;
-        }
+    if !finalized_hash.is_zero() && !safe_hash.is_zero() {
+        check_order(&finalized_res, &safe_res, ForkChoiceElement::Finalized)?;
     }
 
     let Some(head) = head_res else {
@@ -229,6 +225,11 @@ async fn apply_fork_choice_with_hook(
             // chain (0..=head.number) BEFORE taking the finalized-ancestor shortcut or
             // advancing `fcu_epoch`, so a disconnected safe/finalized block still returns
             // `-38002 InvalidForkChoice::Disconnected`.
+            if !finalized_hash.is_zero() && safe_hash.is_zero() && finalized_res.is_none() {
+                return Err(InvalidForkChoice::ElementNotFound(
+                    ForkChoiceElement::Finalized,
+                ));
+            }
             if let Some(ref finalized) = finalized_res
                 && !(is_canonical(store, finalized.number, finalized_hash)?
                     && finalized.number <= head.number)
