@@ -569,7 +569,10 @@ impl RpcHandler for BlobsV4Request {
         if params.len() != 2 {
             return Err(RpcErr::BadParams("Expected 2 params".to_owned()));
         }
-        let versioned_blob_hashes: Vec<H256> = serde_json::from_str(params[0].get())?;
+        let versioned_blob_hashes = serde_json::from_str::<Vec<String>>(params[0].get())?
+            .iter()
+            .map(|hash| parse_fixed_data("versioned_blob_hashes item", hash).map(H256))
+            .collect::<Result<_, _>>()?;
         let indices_bitarray = parse_indices_bitarray(&params[1])?;
         Ok(BlobsV4Request {
             versioned_blob_hashes,
@@ -712,23 +715,24 @@ impl RpcHandler for BlobsV4Request {
     }
 }
 
+/// Parses `value` as an Engine API `DATA` of `N` bytes: a lowercase `0x`, then two hex digits
+/// per byte, in either case.
+fn parse_fixed_data<const N: usize>(name: &str, value: &str) -> Result<[u8; N], RpcErr> {
+    let digits = value
+        .strip_prefix("0x")
+        .ok_or_else(|| RpcErr::BadParams(format!("{name} must start with 0x")))?;
+    let mut bytes = [0u8; N];
+    hex::decode_to_slice(digits, &mut bytes)
+        .map_err(|error| RpcErr::BadParams(format!("{name} must be {N} bytes of hex: {error}")))?;
+    Ok(bytes)
+}
+
 /// Parse the 16-byte little-endian hex `indices_bitarray` param (column `i` →
 /// byte `i/8`, bit `i%8`; same CustodyBitmap layout as `custodyColumns`).
 pub(crate) fn parse_indices_bitarray(value: &RawValue) -> Result<u128, RpcErr> {
     let hex_str = serde_json::from_str::<String>(value.get())
         .map_err(|_| RpcErr::BadParams("indices_bitarray must be a hex string".into()))?;
-    let stripped = hex_str.strip_prefix("0x").unwrap_or(&hex_str);
-    let bytes = hex::decode(stripped)
-        .map_err(|_| RpcErr::BadParams("indices_bitarray: invalid hex".into()))?;
-    if bytes.len() != 16 {
-        return Err(RpcErr::BadParams(format!(
-            "indices_bitarray must be 16 bytes, got {}",
-            bytes.len()
-        )));
-    }
-    let mut arr = [0u8; 16];
-    arr.copy_from_slice(&bytes);
-    Ok(u128::from_le_bytes(arr))
+    parse_fixed_data("indices_bitarray", &hex_str).map(u128::from_le_bytes)
 }
 
 #[cfg(test)]

@@ -465,6 +465,93 @@ async fn blobs_v4_missing_stored_and_no_blob_returns_null_cell() {
     // else: blob_idx=0 is out of bounds for empty blobs slice → None entry, also acceptable.
 }
 
+/// `engine_getBlobsV4` params that must be refused with -32602, and what is wrong with them.
+fn assert_blobs_v4_invalid_params(hashes: Value, indices_bitarray: Value, reason: &str) {
+    let Err(error) = BlobsV4Request::parse(&raw_params(&Some(vec![hashes, indices_bitarray])))
+    else {
+        panic!("accepted {reason}");
+    };
+    assert_eq!(RpcErrorMetadata::from(error).code, -32602, "{reason}");
+}
+
+#[test]
+fn blobs_v4_parse_rejects_malformed_indices_bitarray() {
+    let digits = "0102030405060708090a0b0c0d0e0f10";
+    for (indices_bitarray, reason) in [
+        (json!(digits), "no prefix"),
+        (json!(format!("0X{digits}")), "uppercase prefix"),
+        (json!(format!("0x0x{digits}")), "two prefixes"),
+        (json!(format!(" 0x{digits}")), "leading space"),
+        (json!(""), "empty string"),
+        (json!("0x"), "no bytes"),
+        (json!(format!("0x{}", &digits[1..])), "odd number of digits"),
+        (json!(format!("0x{}", &digits[2..])), "15 bytes"),
+        (json!(format!("0x{digits}00")), "17 bytes"),
+        (json!(format!("0x{}zz", &digits[2..])), "not hex"),
+        (json!(1), "a number"),
+        (json!(null), "null"),
+        (json!([format!("0x{digits}")]), "an array"),
+    ] {
+        assert_blobs_v4_invalid_params(json!([H256::zero()]), indices_bitarray, reason);
+    }
+}
+
+#[test]
+fn blobs_v4_parse_rejects_malformed_versioned_hashes() {
+    let digits = "01".repeat(32);
+    let valid = format!("0x{digits}");
+    for (hash, reason) in [
+        (json!(digits), "no prefix"),
+        (json!(format!("0X{digits}")), "uppercase prefix"),
+        (json!(""), "empty string"),
+        (json!("0x"), "no bytes"),
+        (json!(format!("0x{}", &digits[1..])), "odd number of digits"),
+        (json!(format!("0x{}", &digits[2..])), "31 bytes"),
+        (json!(format!("0x{digits}01")), "33 bytes"),
+        (json!(format!("0x{}zz", &digits[2..])), "not hex"),
+        (json!(1), "a number"),
+        (json!(null), "null"),
+    ] {
+        // Alone, and after a valid hash.
+        assert_blobs_v4_invalid_params(json!([hash]), json!(hex_mask(1)), reason);
+        assert_blobs_v4_invalid_params(json!([valid, hash]), json!(hex_mask(1)), reason);
+    }
+    assert_blobs_v4_invalid_params(json!(valid), json!(hex_mask(1)), "not an array");
+    assert_blobs_v4_invalid_params(json!(null), json!(hex_mask(1)), "null hashes");
+}
+
+/// `DATA` takes hex digits in either case. What the node sends back is lowercase.
+#[tokio::test]
+async fn blobs_v4_accepts_uppercase_digits_and_answers_in_lowercase() {
+    let context = context_with_chain_config(true).await;
+    let (bundle, hashes) = sample_bundle(1);
+    let tx_hash = H256::from_low_u64_be(1);
+    let mempool = &context.blockchain.mempool;
+    mempool.add_blobs_bundle(tx_hash, bundle).unwrap();
+    let columns = [1usize, 3, 121];
+    for col in columns {
+        mempool
+            .store_cells(tx_hash, 1, vec![(0, col, Box::new([0xAB; BYTES_PER_CELL]))])
+            .unwrap();
+    }
+
+    let mask = columns.iter().fold(0u128, |mask, col| mask | 1 << col);
+    let uppercase = |data: String| format!("0x{}", data[2..].to_uppercase());
+    let request = BlobsV4Request::parse(&raw_params(&Some(vec![
+        json!([uppercase(format!("{:#x}", hashes[0]))]),
+        json!(uppercase(hex_mask(mask))),
+    ])))
+    .unwrap();
+    let result = request.handle(context.clone()).await.unwrap();
+
+    let cell = format!("0x{}", "ab".repeat(BYTES_PER_CELL));
+    let proof = format!("0x{}", "02".repeat(48));
+    assert_eq!(
+        result,
+        json!([{"blob_cells": vec![cell; 3], "proofs": vec![proof; 3]}])
+    );
+}
+
 fn sample_bundle(count: usize) -> (BlobsBundle, Vec<H256>) {
     let blobs = vec![[1u8; BYTES_PER_BLOB]; count];
     let commitments: Vec<Commitment> = (0..count).map(|i| [i as u8; 48]).collect();
