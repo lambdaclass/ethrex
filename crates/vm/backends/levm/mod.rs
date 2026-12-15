@@ -9248,16 +9248,33 @@ impl WarmedTxs {
     /// immediately applies any throttle or circuit-trip transition.
     #[cfg(feature = "rayon")]
     #[inline]
-    fn record_holds_outcome(&self, passed: bool, was_rewarmed: bool, used_spec_forward: bool) {
-        let tr = self
-            .circuit_breaker
-            .record_outcome(passed, was_rewarmed, used_spec_forward);
+    fn record_holds_outcome(
+        &self,
+        passed: bool,
+        was_rewarmed: bool,
+        used_spec_forward: bool,
+        gas_weight: u64,
+    ) {
+        let tr = self.circuit_breaker.record_outcome(
+            passed,
+            was_rewarmed,
+            used_spec_forward,
+            gas_weight,
+        );
         if tr.newly_tripped || tr.newly_reexec_tripped || tr.newly_throttled_spec_fwd {
             self.spec_index.set_enabled(false);
         }
         if tr.newly_tripped || tr.newly_reexec_tripped {
             self.overlay.wake_waiters();
         }
+    }
+
+    /// Returns whether the Level-1 re-speculation circuit breaker has tripped (exposed for
+    /// testing and soundness harnesses verifying anti-DoS throttling).
+    #[cfg(feature = "rayon")]
+    #[inline]
+    pub fn is_reexec_circuit_tripped(&self) -> bool {
+        self.circuit_breaker.is_reexec_tripped()
     }
 
     /// Returns whether the per-block conflict circuit breaker has tripped (exposed for testing
@@ -13628,10 +13645,20 @@ impl LEVM {
                         if has_in_flight_wave2 {
                             warmed_ref.confirm_claimed_after_holds(tx_idx);
                         }
-                        warmed_ref.record_holds_outcome(true, w.is_rewarm, w.used_spec_forward);
+                        warmed_ref.record_holds_outcome(
+                            true,
+                            w.is_rewarm,
+                            w.used_spec_forward,
+                            w.report.gas_used,
+                        );
                         Some(w)
                     } else {
-                        warmed_ref.record_holds_outcome(false, w.is_rewarm, w.used_spec_forward);
+                        warmed_ref.record_holds_outcome(
+                            false,
+                            w.is_rewarm,
+                            w.used_spec_forward,
+                            w.report.gas_used,
+                        );
                         if has_in_flight_wave2 {
                             if let Some(w2) = warmed_ref.wait_in_flight_after_reject(tx_idx) {
                                 let ok2 =
@@ -13648,6 +13675,7 @@ impl LEVM {
                                     ok2,
                                     w2.is_rewarm,
                                     w2.used_spec_forward,
+                                    w2.report.gas_used,
                                 );
                                 if ok2 {
                                     Some(w2)

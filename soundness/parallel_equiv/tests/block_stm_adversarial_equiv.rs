@@ -44,6 +44,41 @@ use ethrex_soundness_parallel_equiv::{
 };
 
 const COINBASE_READER_ADDR: Address = Address::repeat_byte(0x77);
+const HEAVY_CONFLICT_ADDR: Address = Address::repeat_byte(0x78);
+
+/// Contract that increments `storage[0]` (forcing a sequential conflict chain across callers)
+/// and runs 150 32-byte `EXP(2, 1 << 248)` iterations (~275k gas per tx, sub-millisecond in
+/// debug builds) so padding-bypass tests can contrast 21k-gas transfers against heavy
+/// conflicting contract calls within a 30M gas block.
+fn heavy_conflict_code() -> Bytes {
+    let mut code = vec![
+        0x60, 0x00, // 0x00: PUSH1 0
+        0x54, // 0x02: SLOAD
+        0x60, 0x01, // 0x03: PUSH1 1
+        0x01, // 0x05: ADD
+        0x60, 0x00, // 0x06: PUSH1 0
+        0x55, // 0x08: SSTORE
+        0x60, 0x96, // 0x09: PUSH1 150
+        0x5b, // 0x0b: JUMPDEST
+        0x7f, // 0x0c: PUSH32 (1 << 248)
+        0x01,
+    ];
+    code.extend_from_slice(&[0x00; 31]);
+    code.extend_from_slice(&[
+        0x60, 0x02, // 0x2d: PUSH1 2
+        0x0a, // 0x2f: EXP (1610 gas for 32-byte exponent)
+        0x50, // 0x30: POP
+        0x60, 0x01, // 0x31: PUSH1 1
+        0x90, // 0x33: SWAP1
+        0x03, // 0x34: SUB
+        0x80, // 0x35: DUP1
+        0x60, 0x0b, // 0x36: PUSH1 0x0b
+        0x57, // 0x38: JUMPI
+        0x50, // 0x39: POP
+        0x00, // 0x3a: STOP
+    ]);
+    Bytes::from(code)
+}
 
 /// Contract that reads `BALANCE(COINBASE)` and writes it into `storage[calldata[0..32]]`,
 /// plus emits `LOG1(slot, balance)` so any stale coinbase balance reading diverges BOTH
@@ -147,6 +182,15 @@ fn build_adversarial_genesis(fixture_rel_path: &str, accounts: &[TestAccount]) -
         COINBASE_READER_ADDR,
         GenesisAccount {
             code: coinbase_reader_code(),
+            storage: BTreeMap::new(),
+            balance: U256::zero(),
+            nonce: 1,
+        },
+    );
+    genesis.alloc.insert(
+        HEAVY_CONFLICT_ADDR,
+        GenesisAccount {
+            code: heavy_conflict_code(),
             storage: BTreeMap::new(),
             balance: U256::zero(),
             nonce: 1,
@@ -926,6 +970,149 @@ async fn block_stm_hostile_100pct_conflict_circuit_breaker_and_equiv() {
         warmed.is_conflict_circuit_tripped(),
         "Codex 6.3 anti-DoS circuit breaker MUST trip on an 80-tx 100%-conflict chain!"
     );
+}
+
+#[tokio::test]
+async fn block_stm_padding_bypass_attempts_trip_gas_weighted_circuit_breaker_and_equiv() {
+    let run_padded_scenario = |name: &'static str,
+                               tx_kinds: Vec<bool>,
+                               expected_heavy_count: u64| async move {
+        let n_txs = tx_kinds.len();
+        let senders: Vec<TestAccount> = (0..n_txs as u32).map(test_account_u32).collect();
+        let genesis = build_adversarial_genesis("fixtures/genesis/execution-api.json", &senders);
+        let chain_id = genesis.config.chain_id;
+
+        let txs: Vec<Transaction> = senders
+            .iter()
+            .zip(tx_kinds.iter())
+            .enumerate()
+            .map(|(i, (s, &is_transfer))| {
+                if is_transfer {
+                    let recipient = Address::from_low_u64_be(0xBEEF_0000 + i as u64);
+                    s.sign_eip1559(chain_id, 0, recipient, U256::from(1u64), Vec::new(), 21_000)
+                } else {
+                    s.sign_eip1559(
+                        chain_id,
+                        0,
+                        HEAVY_CONFLICT_ADDR,
+                        U256::zero(),
+                        Vec::new(),
+                        350_000,
+                    )
+                }
+            })
+            .collect();
+
+        let (block, _) = build_single_block(&genesis, txs, None).await;
+        assert_eq!(
+            block.body.transactions.len(),
+            n_txs,
+            "{name}: all txs included"
+        );
+
+        let watched_accounts = [
+            senders[0].address,
+            senders[n_txs - 1].address,
+            FEE_RECIPIENT,
+            HEAVY_CONFLICT_ADDR,
+        ];
+        let watched_slots = [(HEAVY_CONFLICT_ADDR, 0)];
+
+        // 1. Optimized Pipeline ≡ Cold Naive Serial (bit-identical state root & receipts).
+        let (_, opt_snap) = assert_serial_equiv_optimized(
+            &genesis,
+            &block,
+            None,
+            &watched_accounts,
+            &watched_slots,
+            false,
+        )
+        .await;
+        assert_eq!(
+            opt_snap.storage[&(HEAVY_CONFLICT_ADDR, H256::from_low_u64_be(0))],
+            Some(U256::from(expected_heavy_count)),
+            "{name}: heavy contract counter mismatch"
+        );
+
+        // 2. Direct pre-warmed circuit-breaker verification: BOTH Level-1 and Level-2 must trip.
+        let mut direct_store = Store::new("adv_padded_cb.db", EngineType::InMemory)
+            .unwrap_or_else(|e| panic!("{name}: create direct store: {e}"));
+        direct_store
+            .add_initial_state(genesis)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: init direct genesis: {e}"));
+        let parent_header = direct_store
+            .get_block_header(0)
+            .unwrap_or_else(|e| panic!("{name}: read genesis header: {e}"))
+            .unwrap_or_else(|| panic!("{name}: missing genesis header"));
+        let store_vm_db = StoreVmDatabase::new(direct_store.clone(), parent_header)
+            .unwrap_or_else(|e| panic!("{name}: StoreVmDatabase: {e}"));
+        let mut evm = Evm::new_for_l1(store_vm_db, Arc::new(NativeCrypto));
+        let store_for_warm = Arc::clone(&evm.db.store);
+        let warmed = Arc::new(WarmedTxs::new(n_txs));
+        warmed.set_parent_store(&store_for_warm);
+        warmed.disable_speculative_forwarding();
+
+        let warmed_wait = Arc::clone(&warmed);
+        let waiter = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while warmed_wait.warmed_count() < n_txs && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            warmed_wait.finish();
+        });
+        let cancelled = AtomicBool::new(false);
+        LEVM::warm_block(
+            &block,
+            store_for_warm,
+            VMType::L1,
+            &NativeCrypto,
+            &cancelled,
+            None,
+            Some(&warmed),
+            false,
+            None,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{name}: warm_block failed: {e}"));
+        waiter
+            .join()
+            .unwrap_or_else(|_| panic!("{name}: warmer waiter panicked"));
+        assert_eq!(warmed.warmed_count(), n_txs, "{name}: all txs pre-warmed");
+
+        let queue_len = AtomicUsize::new(0);
+        let (merkle_tx, _merkle_rx) = std::sync::mpsc::channel();
+        let (exec_res, _) = evm
+            .execute_block_pipeline(
+                &block,
+                Some(merkle_tx),
+                &queue_len,
+                None,
+                false,
+                Some(&warmed),
+            )
+            .unwrap_or_else(|e| panic!("{name}: execute_block_pipeline failed: {e}"));
+        assert_eq!(exec_res.receipts, opt_snap.receipts);
+        assert_eq!(exec_res.block_gas_used, opt_snap.cumulative_receipt_gas);
+        assert!(
+            warmed.is_reexec_circuit_tripped(),
+            "{name}: Level-1 circuit breaker MUST trip despite 21k-gas transfer padding"
+        );
+        assert!(
+            warmed.is_conflict_circuit_tripped(),
+            "{name}: Level-2 circuit breaker MUST trip despite 21k-gas transfer padding"
+        );
+    };
+
+    // Scenario A: 3 leading independent 21k-gas transfers + 80 heavy conflicting txs.
+    let mut leading_padded = vec![true; 3];
+    leading_padded.extend(std::iter::repeat_n(false, 80));
+    run_padded_scenario("leading_3_transfers_plus_80_conflicts", leading_padded, 80).await;
+
+    // Scenario B: 1 independent 21k-gas transfer interleaved every 9 heavy conflicting txs
+    // (9 transfers + 81 heavy conflicts = 90 txs, ~88.9% conflict by count, ~98% by gas).
+    let interleaved: Vec<bool> = (0..90).map(|i| i % 10 == 0).collect();
+    run_padded_scenario("interleaved_1_in_10_transfers", interleaved, 81).await;
 }
 
 #[tokio::test]
