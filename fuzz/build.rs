@@ -169,9 +169,20 @@ fn check_every_method_literal_is_listed(source: &str, methods: &[String]) {
     const NAMESPACES: &[&str] = &[
         "eth", "engine", "debug", "admin", "net", "web3", "txpool", "mempool", "testing", "ethrex",
     ];
-    let code = source
-        .split_once("#[cfg(test)]\nmod tests {")
-        .map_or(source, |(code, _)| code);
+    // The unit tests, whose requests name made-up methods, are the file's last item.
+    let code = match source.split_once("\n#[cfg(test)]\nmod tests {\n") {
+        Some((code, tests)) => {
+            assert!(
+                tests
+                    .split_once("\n}\n")
+                    .is_none_or(|(_, after)| after.trim().is_empty()),
+                "{ROUTER}: code follows the unit-test module; teach fuzz/build.rs where the \
+                 router's code ends"
+            );
+            code
+        }
+        None => source,
+    };
     let mut unlisted = Vec::new();
     for literal in string_literals(code) {
         let Some((namespace, name)) = literal.split_once('_') else {
@@ -211,11 +222,27 @@ fn string_literals(code: &str) -> Vec<String> {
                     }
                 }
             }
+            // Block comments nest in Rust.
             '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut depth = 1;
                 let mut previous = ' ';
                 for c in chars.by_ref() {
-                    if previous == '*' && c == '/' {
-                        break;
+                    match (previous, c) {
+                        ('*', '/') => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                            previous = ' ';
+                            continue;
+                        }
+                        ('/', '*') => {
+                            depth += 1;
+                            previous = ' ';
+                            continue;
+                        }
+                        _ => {}
                     }
                     previous = c;
                 }
