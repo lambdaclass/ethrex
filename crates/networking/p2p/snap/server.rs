@@ -213,17 +213,17 @@ pub async fn process_storage_ranges_request_bounded(
             let Some(account) = state_trie.get(hashed_address.as_bytes())? else {
                 return Ok(empty_reply());
             };
-            if AccountState::decode(&account)?.storage_root == *EMPTY_TRIE_HASH {
+            let storage_root = AccountState::decode(&account)?.storage_root;
+            if storage_root == *EMPTY_TRIE_HASH {
                 if bytes_used > 0 {
                     break;
                 }
                 slots.push(vec![]);
                 continue;
             }
-            let Some(storage_iter) = trie_ctx.iter_storage_from(*hashed_address, origin)? else {
-                return Ok(empty_reply());
-            };
-            let mut storage_iter = storage_iter.peekable();
+            let mut storage_iter = trie_ctx
+                .iter_storage_from(*hashed_address, storage_root, origin)?
+                .peekable();
             let mut account_slots = vec![];
             let mut res_capped = false;
 
@@ -251,15 +251,12 @@ pub async fn process_storage_ranges_request_bounded(
             // first slot, or stops before the last one) is proven at both edges. The proof
             // only covers this account, so it ends the reply.
             if !origin.is_zero() || res_capped {
-                proof = proof_to_encodable(
-                    trie_ctx
-                        .get_storage_range_proof(
-                            *hashed_address,
-                            origin,
-                            account_slots.last().map(|acc| acc.hash),
-                        )?
-                        .unwrap_or_default(),
-                );
+                proof = proof_to_encodable(trie_ctx.get_storage_range_proof(
+                    *hashed_address,
+                    storage_root,
+                    origin,
+                    account_slots.last().map(|acc| acc.hash),
+                )?);
                 if !account_slots.is_empty() {
                     slots.push(account_slots);
                 }

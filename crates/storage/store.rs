@@ -19507,36 +19507,31 @@ impl TrieReadContext {
         trie_range_proof(&self.open_state_trie()?, start, last)
     }
 
-    fn open_storage_trie_for_account(
-        &self,
-        hashed_address: H256,
-    ) -> Result<Option<Trie>, StoreError> {
-        let Some(account) = self.open_state_trie()?.get(hashed_address.as_bytes())? else {
-            return Ok(None);
-        };
-        let storage_root = AccountState::decode(&account)?.storage_root;
-        Ok(Some(self.open_storage_trie(hashed_address, storage_root)?))
-    }
-
+    /// The storage slots of `hashed_address` from `start` on, in key order. `storage_root` is
+    /// the root in the account's state, which the caller has already read from the state trie.
     pub fn iter_storage_from(
         &self,
         hashed_address: H256,
+        storage_root: H256,
         start: H256,
-    ) -> Result<Option<impl Iterator<Item = (H256, U256)>>, StoreError> {
-        self.open_storage_trie_for_account(hashed_address)?
-            .map(|trie| iter_trie_content_from(trie, start))
-            .transpose()
+    ) -> Result<impl Iterator<Item = (H256, U256)>, StoreError> {
+        iter_trie_content_from(self.open_storage_trie(hashed_address, storage_root)?, start)
     }
 
+    /// The proof of the edges of `hashed_address`'s storage range from `start` to `last`, with
+    /// `storage_root` as in [`Self::iter_storage_from`].
     pub fn get_storage_range_proof(
         &self,
         hashed_address: H256,
+        storage_root: H256,
         start: H256,
         last: Option<H256>,
-    ) -> Result<Option<Vec<Vec<u8>>>, StoreError> {
-        self.open_storage_trie_for_account(hashed_address)?
-            .map(|trie| trie_range_proof(&trie, start, last))
-            .transpose()
+    ) -> Result<Vec<Vec<u8>>, StoreError> {
+        trie_range_proof(
+            &self.open_storage_trie(hashed_address, storage_root)?,
+            start,
+            last,
+        )
     }
 
     /// Returns `true` iff this context reads directly through disk (`live_reads_safe`), no trie
