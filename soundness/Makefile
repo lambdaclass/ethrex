@@ -93,7 +93,9 @@ parallel-equiv:
 		block_stm_bal_whole_block_planner_amsterdam_equiv \
 		block_stm_speculative_reuse_with_compiled_bb_ir_and_tco_fusions_equiv; do \
 		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required parallel-equiv test did not pass: $$t" >&2; exit 1; }; \
-	done
+	done; \
+	cargo test --locked --manifest-path "$(ROOT_DIR)/Cargo.toml" -p ethrex-vm --no-default-features --features secp256k1,rayon --lib block_stm_compiled_bb_ir_speculative_reuse | tee "$$log"; \
+	grep -Fq "test backends::levm::cross_sender_speculative_forwarding_tests::block_stm_compiled_bb_ir_speculative_reuse ... ok" "$$log" || { echo "ERROR: non-TCO Compiled BB-IR + Block-STM cross-feature test did not pass!" >&2; exit 1; }
 
 # NOTE: Every new soundness integration test (including VOPR and future Block-STM
 # adversarial suites) MUST be explicitly listed by exact test identity in its gate

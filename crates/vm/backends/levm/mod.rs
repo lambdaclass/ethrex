@@ -35294,4 +35294,262 @@ mod cross_sender_speculative_forwarding_tests {
         assert!(sig.is_done(), "panicking sink must not skip wave1_done");
         assert!(b_done.load(Ordering::Acquire));
     }
+
+    /// Cross-feature Block-STM speculative reuse + LEVM Compiled BB-IR / TCO parity test.
+    ///
+    /// Runs under BOTH default (`nightly-tco` ON -> TCO 7 fusions) AND
+    /// `--no-default-features --features secp256k1,rayon` (`nightly-tco` OFF -> Compiled BB-IR
+    /// `run_dispatch_fast`), proving:
+    /// - Exact 12/12 speculative reuse (`warmed.reused_holds_passed() == 12`) on independent txs,
+    /// - Under `not(nightly-tco)`, `is_cached_compiled(code_hash)` flips from `false` before
+    ///   execution to `true` after Block-STM warming + execution (proving Compiled BB-IR ran),
+    /// - Bit-identical receipts and `block_gas_used` vs serial `LEVM::execute_block`.
+    #[test]
+    fn block_stm_compiled_bb_ir_speculative_reuse() {
+        const N_TXS: usize = 12;
+        struct ShanghaiMapDb {
+            inner: MapDb,
+        }
+        impl Database for ShanghaiMapDb {
+            fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+                self.inner.get_account_state(address)
+            }
+            fn get_storage_value(
+                &self,
+                address: Address,
+                key: H256,
+            ) -> Result<U256, DatabaseError> {
+                self.inner.get_storage_value(address, key)
+            }
+            fn get_block_hash(&self, block_number: u64) -> Result<H256, DatabaseError> {
+                self.inner.get_block_hash(block_number)
+            }
+            fn get_chain_config(&self) -> Result<ethrex_common::types::ChainConfig, DatabaseError> {
+                Ok(ethrex_common::types::ChainConfig {
+                    chain_id: 1,
+                    homestead_block: Some(0),
+                    eip150_block: Some(0),
+                    eip155_block: Some(0),
+                    eip158_block: Some(0),
+                    byzantium_block: Some(0),
+                    constantinople_block: Some(0),
+                    petersburg_block: Some(0),
+                    istanbul_block: Some(0),
+                    berlin_block: Some(0),
+                    london_block: Some(0),
+                    merge_netsplit_block: Some(0),
+                    terminal_total_difficulty: Some(0),
+                    shanghai_time: Some(0),
+                    ..Default::default()
+                })
+            }
+            fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+                self.inner.get_account_code(code_hash)
+            }
+            fn get_code_metadata(
+                &self,
+                code_hash: H256,
+            ) -> Result<ethrex_common::types::CodeMetadata, DatabaseError> {
+                self.inner.get_code_metadata(code_hash)
+            }
+            fn cached_account_state(&self, address: Address) -> Option<AccountState> {
+                self.inner.cached_account_state(address)
+            }
+            fn cached_storage_value(&self, address: Address, key: H256) -> Option<U256> {
+                self.inner.cached_storage_value(address, key)
+            }
+            fn cached_storage_value_with_residency(
+                &self,
+                address: Address,
+                key: H256,
+            ) -> Option<(U256, bool)> {
+                self.inner.cached_storage_value_with_residency(address, key)
+            }
+        }
+
+        let contract = Address::repeat_byte(0x79);
+        // Unique bytecode (distinct PUSH1 constant 0x09 so code_hash is never pre-cached by
+        // another test in this process) exercising BB-IR (CALLDATALOAD, SHL, SHR, MSTORE, MLOAD,
+        // static JUMPI, JUMPDEST-start block, static JUMP) + all 7 JUMPDEST-isolated TCO fusions.
+        let code_bytes = Bytes::from_static(&[
+            0x60, 0x20, 0x35, // PUSH1 0x20, CALLDATALOAD (delta)
+            0x60, 0x00, 0x35, // PUSH1 0x00, CALLDATALOAD (slot)
+            0x5B, 0x90, 0x81, // JUMPDEST, SWAP1+DUP2
+            0x5B, 0x81, 0x01, // JUMPDEST, DUP2+ADD
+            0x60, 0xFF, 0x5B, 0x81, 0x16, // PUSH1 0xFF, JUMPDEST, DUP2+AND
+            0x5B, 0x90, 0x91, // JUMPDEST, SWAP1+SWAP2
+            0x60, 0x01, 0x1B, // PUSH1 0x01, SHL
+            0x60, 0x01, 0x1C, // PUSH1 0x01, SHR
+            0x01, // ADD
+            0x60, 0x20, 0x81, 0x90,
+            0x52, // PUSH1 0x20, DUP2, SWAP1, MSTORE (pre-expand mem to 64B so DUP2+MSTORE(0x20) takes fused path)
+            0x60, 0x20, 0x90, 0x5B, 0x81, 0x52, // PUSH1 0x20, SWAP1, JUMPDEST, DUP2+MSTORE
+            0x5B, 0x80, 0x51, // JUMPDEST, DUP1+MLOAD
+            0x60, 0x09, 0x5B, 0x92, 0x50, // PUSH1 0x09, JUMPDEST, SWAP3+POP
+            0x01, 0x01, // ADD, ADD
+            0x80, 0x60, 0x35, 0x57, // DUP1, PUSH1 0x35, JUMPI
+            0xFE, // INVALID
+            0x5B, 0x60, 0x03, 0x01, 0x60, 0x3D, 0x56, 0xFE, // JUMPDEST + ADD + JUMP
+            0x5B, 0x81, 0x54, 0x01, // JUMPDEST, DUP2, SLOAD, ADD
+            0x80, 0x60, 0x00, 0x52, // DUP1, PUSH1 0x00, MSTORE
+            0x81, 0x55, // DUP2, SSTORE
+            0x60, 0x20, 0x60, 0x00, 0xA1, // LOG1
+            0x00, // STOP
+        ]);
+        let crypto = ethrex_crypto::NativeCrypto;
+        let code = Code::from_bytecode(code_bytes.clone(), &crypto);
+        let code_hash = code.hash;
+        assert!(
+            ethrex_levm::basic_block::BasicBlockTable::analyze(&code_bytes).is_some_and(|t| {
+                t.quickened()
+                    .contains(&ethrex_levm::basic_block::FUSED_BLOCK_SENTINEL)
+            }),
+            "bytecode must compile into BB-IR with FUSED_BLOCK_SENTINEL"
+        );
+        if !crate::levm_uses_tco_on_shanghai() {
+            assert!(
+                !ethrex_levm::basic_block::is_cached_compiled(code_hash),
+                "unique contract must not be pre-cached before execution"
+            );
+        }
+
+        let mut base_inner = MapDb::new();
+        base_inner.accounts.insert(
+            contract,
+            AccountState {
+                nonce: 1,
+                balance: U256::zero(),
+                storage_root: *EMPTY_TRIE_HASH,
+                code_hash,
+            },
+        );
+        base_inner.codes.insert(code_hash, code);
+
+        let mut txs = Vec::with_capacity(N_TXS);
+        let mut r_cand = 101u64;
+        for i in 0..N_TXS {
+            let mut data = vec![0u8; 64];
+            data[24..32].copy_from_slice(&((i as u64) + 1).to_be_bytes());
+            data[56..64].copy_from_slice(&(((i as u64) + 1) * 13).to_be_bytes());
+            let (tx, sender) = loop {
+                let cand = Transaction::LegacyTransaction(LegacyTransaction {
+                    nonce: 0,
+                    gas_price: U256::from(2_000_000_000u64),
+                    gas: 200_000,
+                    to: TxKind::Call(contract),
+                    value: U256::zero(),
+                    data: Bytes::from(data.clone()),
+                    v: U256::from(27),
+                    r: U256::from(r_cand),
+                    s: U256::from(1),
+                    ..Default::default()
+                });
+                r_cand += 1;
+                if let Ok(sender) = cand.sender(&crypto)
+                    && !base_inner.accounts.contains_key(&sender)
+                {
+                    break (cand, sender);
+                }
+            };
+            base_inner.accounts.insert(
+                sender,
+                AccountState {
+                    nonce: 0,
+                    balance: U256::from(10_000_000_000_000_000_000u128),
+                    storage_root: *EMPTY_TRIE_HASH,
+                    code_hash: *EMPTY_KECCAK_HASH,
+                },
+            );
+            txs.push(tx);
+        }
+
+        let header = BlockHeader {
+            number: 1,
+            timestamp: 1_750_000_000,
+            gas_limit: 10_000_000,
+            base_fee_per_gas: Some(1_000_000_000),
+            coinbase: Address::repeat_byte(0xAA),
+            ..Default::default()
+        };
+        let block = Block::new(
+            header,
+            ethrex_common::types::BlockBody {
+                transactions: txs,
+                ommers: Vec::new(),
+                withdrawals: Some(Vec::new()),
+            },
+        );
+        let store: Arc<dyn Database> = Arc::new(ShanghaiMapDb { inner: base_inner });
+
+        // 1. Block-STM pre-warm + pipeline execution FIRST (before serial oracle touches
+        //    GLOBAL_BB_CACHE!) so `is_cached_compiled(code_hash)` proves Block-STM itself
+        //    compiled and executed BB-IR when `nightly-tco` is disabled.
+        let warmed = Arc::new(WarmedTxs::new(N_TXS));
+        warmed.set_parent_store(&store);
+        let warmed_wait = Arc::clone(&warmed);
+        let waiter = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while warmed_wait.warmed_count() < N_TXS && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            warmed_wait.finish();
+        });
+        let cancelled = AtomicBool::new(false);
+        LEVM::warm_block(
+            &block,
+            Arc::clone(&store),
+            VMType::L1,
+            &crypto,
+            &cancelled,
+            None,
+            Some(&warmed),
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        waiter.join().unwrap();
+        assert_eq!(warmed.warmed_count(), N_TXS);
+
+        let mut opt_db = GeneralizedDatabase::new(Arc::clone(&store));
+        let queue_len = AtomicUsize::new(0);
+        let (merkle_tx, _merkle_rx) = std::sync::mpsc::channel();
+        let (opt_res, _) = LEVM::execute_block_pipeline(
+            &block,
+            &mut opt_db,
+            VMType::L1,
+            Some(merkle_tx),
+            &queue_len,
+            &crypto,
+            None,
+            false,
+            None,
+            Some(&warmed),
+        )
+        .unwrap();
+
+        assert_eq!(
+            warmed.reused_holds_passed(),
+            N_TXS,
+            "all {N_TXS}/{N_TXS} independent txs must reuse speculative captures"
+        );
+        if !crate::levm_uses_tco_on_shanghai() {
+            assert!(
+                ethrex_levm::basic_block::is_cached_compiled(code_hash),
+                "Compiled BB-IR run_dispatch_fast must compile and cache contract during Block-STM"
+            );
+        }
+
+        // 2. Serial oracle comparison
+        let mut serial_db = GeneralizedDatabase::new(store);
+        let (serial_res, _) =
+            LEVM::execute_block(&block, &mut serial_db, VMType::L1, &crypto, None).unwrap();
+
+        assert_eq!(opt_res.receipts, serial_res.receipts);
+        assert_eq!(opt_res.block_gas_used, serial_res.block_gas_used);
+        for (i, r) in opt_res.receipts.iter().enumerate() {
+            assert!(r.succeeded, "tx {i} unexpectedly reverted");
+            assert_eq!(r.logs.len(), 1, "tx {i} must emit 1 LOG1");
+        }
+    }
 }

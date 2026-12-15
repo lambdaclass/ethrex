@@ -1204,47 +1204,57 @@ async fn block_stm_bal_whole_block_planner_amsterdam_equiv() {
 
 const BB_IR_TCO_CONTRACT_ADDR: Address = Address::repeat_byte(0x78);
 
+/// Independent reference formula for `bb_ir_tco_contract_code(slot, delta)` for small inputs
+/// where `(delta << 1) >> 1 == delta`.
+fn expected_bb_ir_tco_increment(slot: u64, delta: u64) -> u64 {
+    ((slot + delta) & 0xFF) + delta + 0x20 + 0x07 + 0x03
+}
+
 /// Bytecode that exercises BOTH:
 /// - LEVM Compiled Basic-Block IR (`CALLDATALOAD`, immediate ALU/shift/bitwise ops, in-bounds
 ///   `MSTORE`/`MLOAD`, static `JUMPI` terminator, `JUMPDEST`-start block, static `JUMP`), and
 /// - all 7 zero-compile in-place TCO fusions (`SWAP1+DUP2`, `DUP2+ADD`, `DUP2+AND`,
-///   `SWAP1+SWAP2`, `DUP2+MSTORE`, `DUP1+MLOAD`, `SWAP3+POP`).
+///   `SWAP1+SWAP2`, `DUP2+MSTORE`, `DUP1+MLOAD`, `SWAP3+POP`), each preceded by a single-op
+///   `JUMPDEST` (`0x5B`) barrier so no preceding superinstruction can absorb or skip it.
 ///
-/// Reads `slot = calldata[0..32]` and `delta = calldata[32..64]`, computes a deterministic
-/// non-zero increment, adds it to `storage[slot]`, stores back to `storage[slot]`, and emits
-/// `LOG1(topic0 = slot, data = new_val)`.
+/// Reads `slot = calldata[0..32]` and `delta = calldata[32..64]`, computes
+/// `expected_bb_ir_tco_increment(slot, delta)`, adds it to `storage[slot]`, stores back to
+/// `storage[slot]`, and emits `LOG1(topic0 = slot, data = new_val)`.
 fn bb_ir_tco_contract_code() -> Bytes {
     Bytes::from_static(&[
         // 0x00: delta = calldata[32], slot = calldata[0]
         0x60, 0x20, 0x35, // PUSH1 0x20, CALLDATALOAD
         0x60, 0x00, 0x35, // PUSH1 0x00, CALLDATALOAD
-        // 0x06: SWAP1+DUP2, DUP2+ADD, DUP2+AND
-        0x90, 0x81, // SWAP1, DUP2
-        0x81, 0x01, // DUP2, ADD
-        0x60, 0xFF, // PUSH1 0xFF
-        0x81, 0x16, // DUP2, AND
-        // 0x0E: SWAP1+SWAP2, SHL, SHR, ADD, MSTORE(0x00)
-        0x90, 0x91, // SWAP1, SWAP2
+        // 0x06: JUMPDEST barrier + TCO fusion #1: SWAP1+DUP2
+        0x5B, 0x90, 0x81, // JUMPDEST, SWAP1, DUP2
+        // 0x09: JUMPDEST barrier + TCO fusion #2: DUP2+ADD
+        0x5B, 0x81, 0x01, // JUMPDEST, DUP2, ADD
+        // 0x0C: PUSH1 0xFF + JUMPDEST barrier + TCO fusion #3: DUP2+AND
+        0x60, 0xFF, 0x5B, 0x81, 0x16, // PUSH1 0xFF, JUMPDEST, DUP2, AND
+        // 0x11: JUMPDEST barrier + TCO fusion #4: SWAP1+SWAP2
+        0x5B, 0x90, 0x91, // JUMPDEST, SWAP1, SWAP2
+        // 0x14: Compiled BB-IR block: SHL, SHR, ADD, MSTORE(0x00)
         0x60, 0x01, 0x1B, // PUSH1 0x01, SHL
         0x60, 0x01, 0x1C, // PUSH1 0x01, SHR
         0x01, // ADD
-        0x60, 0x00, 0x81, 0x90, 0x52, // PUSH1 0x00, DUP2, SWAP1, MSTORE
-        // 0x1C: DUP2+MSTORE (at 0x20), DUP1+MLOAD (from 0x20), SWAP3+POP
-        0x60, 0x20, 0x90, // PUSH1 0x20, SWAP1
-        0x81, 0x52, // DUP2, MSTORE
-        0x80, 0x51, // DUP1, MLOAD
-        0x60, 0x07, // PUSH1 0x07
-        0x92, 0x50, // SWAP3, POP
+        0x60, 0x20, 0x81, 0x90,
+        0x52, // PUSH1 0x20, DUP2, SWAP1, MSTORE (pre-expand mem to 64B so DUP2+MSTORE(0x20) takes fused path)
+        // 0x20: PUSH1 0x20, SWAP1 + JUMPDEST barrier + TCO fusion #5: DUP2+MSTORE
+        0x60, 0x20, 0x90, 0x5B, 0x81, 0x52, // PUSH1 0x20, SWAP1, JUMPDEST, DUP2, MSTORE
+        // 0x26: JUMPDEST barrier + TCO fusion #6: DUP1+MLOAD
+        0x5B, 0x80, 0x51, // JUMPDEST, DUP1, MLOAD
+        // 0x29: PUSH1 0x07 + JUMPDEST barrier + TCO fusion #7: SWAP3+POP
+        0x60, 0x07, 0x5B, 0x92, 0x50, // PUSH1 0x07, JUMPDEST, SWAP3, POP
+        // 0x2E: Compiled BB-IR ALU + static JUMPI -> 0x35
         0x01, 0x01, // ADD, ADD
-        // 0x29: static JUMPI -> 0x2F
-        0x80, 0x60, 0x2F, 0x57, // DUP1, PUSH1 0x2F, JUMPI
-        0xFE, 0xFE, // INVALID, INVALID
-        // 0x2F: JUMPDEST-start compiled block + static JUMP -> 0x37
+        0x80, 0x60, 0x35, 0x57, // DUP1, PUSH1 0x35, JUMPI
+        0xFE, // INVALID (unreachable)
+        // 0x35: JUMPDEST-start compiled BB-IR block + static JUMP -> 0x3D
         0x5B, // JUMPDEST
         0x60, 0x03, 0x01, // PUSH1 0x03, ADD
-        0x60, 0x37, 0x56, // PUSH1 0x37, JUMP
-        0xFE, // INVALID
-        // 0x37: JUMPDEST, SLOAD, ADD, MSTORE(0x00), SSTORE, LOG1, STOP
+        0x60, 0x3D, 0x56, // PUSH1 0x3D, JUMP
+        0xFE, // INVALID (unreachable)
+        // 0x3D: JUMPDEST, SLOAD, ADD, MSTORE(0x00), SSTORE, LOG1, STOP
         0x5B, // JUMPDEST
         0x81, 0x54, 0x01, // DUP2, SLOAD, ADD
         0x80, 0x60, 0x00, 0x52, // DUP1, PUSH1 0x00, MSTORE
@@ -1274,8 +1284,8 @@ async fn block_stm_speculative_reuse_with_compiled_bb_ir_and_tco_fusions_equiv()
         "bb_ir_tco_contract_code must emit at least one FUSED_BLOCK_SENTINEL"
     );
     assert!(
-        bb_table.get(0x2F).is_some(),
-        "JUMPDEST at 0x2F must compile into a JUMPDEST-start basic block"
+        bb_table.get(0x35).is_some(),
+        "JUMPDEST at 0x35 must compile into a JUMPDEST-start basic block"
     );
 
     let senders: Vec<TestAccount> = (0..N_TXS as u32)
@@ -1293,6 +1303,7 @@ async fn block_stm_speculative_reuse_with_compiled_bb_ir_and_tco_fusions_equiv()
     );
 
     let mut txs = Vec::with_capacity(N_TXS);
+    let mut expected_shared = 0u64;
     for (i, sender) in senders.iter().enumerate() {
         let slot = if i < N_INDEPENDENT {
             (i as u64) + 1
@@ -1300,6 +1311,9 @@ async fn block_stm_speculative_reuse_with_compiled_bb_ir_and_tco_fusions_equiv()
             SHARED_SLOT
         };
         let delta = ((i as u64) + 1) * 17;
+        if i >= N_INDEPENDENT {
+            expected_shared += expected_bb_ir_tco_increment(slot, delta);
+        }
         let mut data = Vec::with_capacity(64);
         data.extend_from_slice(&encode_u256(slot));
         data.extend_from_slice(&encode_u256(delta));
@@ -1313,6 +1327,8 @@ async fn block_stm_speculative_reuse_with_compiled_bb_ir_and_tco_fusions_equiv()
         ));
     }
 
+    let independent_txs = txs[..N_INDEPENDENT].to_vec();
+    let (indep_block, _) = build_single_block(&genesis, independent_txs, None).await;
     let (block, _) = build_single_block(&genesis, txs, None).await;
 
     // 2. Full end-to-end Pipeline ≡ Cold Naive Serial check across all accounts, slots, and logs.
@@ -1333,28 +1349,98 @@ async fn block_stm_speculative_reuse_with_compiled_bb_ir_and_tco_fusions_equiv()
     )
     .await;
 
-    // Confirm every transaction succeeded and wrote non-zero values to its target slot.
+    // Confirm every transaction succeeded and wrote the independently calculated exact value.
     for (i, receipt) in opt_snap.receipts.iter().enumerate() {
         assert!(receipt.succeeded, "tx {i} unexpectedly reverted");
         assert_eq!(receipt.logs.len(), 1, "tx {i} must emit 1 LOG1");
     }
-    for s in 1..=(N_INDEPENDENT as u64) {
-        let val = opt_snap.storage[&(BB_IR_TCO_CONTRACT_ADDR, H256::from_low_u64_be(s))];
-        assert!(
-            val.is_some_and(|v| !v.is_zero()),
-            "slot {s} must be non-zero"
+    for i in 0..N_INDEPENDENT {
+        let s = (i as u64) + 1;
+        let delta = ((i as u64) + 1) * 17;
+        let expected = U256::from(expected_bb_ir_tco_increment(s, delta));
+        assert_eq!(
+            opt_snap.storage[&(BB_IR_TCO_CONTRACT_ADDR, H256::from_low_u64_be(s))],
+            Some(expected),
+            "independent slot {s} value mismatch"
         );
     }
-    assert!(
-        opt_snap.storage[&(BB_IR_TCO_CONTRACT_ADDR, H256::from_low_u64_be(SHARED_SLOT))]
-            .is_some_and(|v| !v.is_zero()),
-        "shared slot must accumulate all 4 conflicting txs"
+    assert_eq!(
+        opt_snap.storage[&(BB_IR_TCO_CONTRACT_ADDR, H256::from_low_u64_be(SHARED_SLOT))],
+        Some(U256::from(expected_shared)),
+        "shared slot must equal exact sum of all 4 conflicting increments"
     );
 
-    // 3. Direct deterministic Block-STM speculative reuse + LEVM dispatcher execution verification:
-    //    Pre-warm all N_TXS captures, run execute_block_pipeline with WarmedTxs, and assert
-    //    speculative reuse actually hit on Core 0 (>= N_INDEPENDENT independent txs reused) with
-    //    bit-identical receipts and gas, and (when running run_dispatch_fast) BB-IR compiled/cached.
+    // 3. Direct deterministic Block-STM speculative reuse check on the 16-tx independent-only
+    //    block: MUST achieve exact 16/16 speculative reuse hits on Core 0!
+    {
+        let mut indep_store = Store::new("adv_bbir_indep.db", EngineType::InMemory)
+            .unwrap_or_else(|e| panic!("create indep store: {e}"));
+        indep_store
+            .add_initial_state(genesis.clone())
+            .await
+            .unwrap_or_else(|e| panic!("init indep genesis: {e}"));
+        let parent_header = indep_store
+            .get_block_header(0)
+            .unwrap_or_else(|e| panic!("read genesis header: {e}"))
+            .unwrap_or_else(|| panic!("missing genesis header"));
+        let store_vm_db = StoreVmDatabase::new(indep_store.clone(), parent_header)
+            .unwrap_or_else(|e| panic!("StoreVmDatabase: {e}"));
+        let mut evm = Evm::new_for_l1(store_vm_db, Arc::new(NativeCrypto));
+        let store_for_warm = Arc::clone(&evm.db.store);
+        let warmed = Arc::new(WarmedTxs::new(indep_block.body.transactions.len()));
+        warmed.set_parent_store(&store_for_warm);
+
+        let warmed_wait = Arc::clone(&warmed);
+        let waiter = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while warmed_wait.warmed_count() < N_INDEPENDENT && std::time::Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
+            warmed_wait.finish();
+        });
+        let cancelled = AtomicBool::new(false);
+        LEVM::warm_block(
+            &indep_block,
+            store_for_warm,
+            VMType::L1,
+            &NativeCrypto,
+            &cancelled,
+            None,
+            Some(&warmed),
+            false,
+            None,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("warm_block indep bb_ir_tco failed: {e}"));
+        waiter
+            .join()
+            .unwrap_or_else(|_| panic!("indep bb_ir_tco warmer waiter thread panicked"));
+        assert_eq!(warmed.warmed_count(), N_INDEPENDENT);
+
+        let queue_len = AtomicUsize::new(0);
+        let (merkle_tx, _merkle_rx) = std::sync::mpsc::channel();
+        let (exec_res, _) = evm
+            .execute_block_pipeline(
+                &indep_block,
+                Some(merkle_tx),
+                &queue_len,
+                None,
+                false,
+                Some(&warmed),
+            )
+            .unwrap_or_else(|e| panic!("execute_block_pipeline indep bb_ir_tco failed: {e}"));
+        assert_eq!(exec_res.receipts.len(), N_INDEPENDENT);
+        assert_eq!(
+            warmed.reused_holds_passed(),
+            N_INDEPENDENT,
+            "all {N_INDEPENDENT}/{N_INDEPENDENT} independent txs must be speculatively reused"
+        );
+        assert!(!warmed.is_conflict_circuit_tripped());
+    }
+
+    // 4. Direct deterministic Block-STM speculative reuse + conflict resolution check on the
+    //    mixed 20-tx block (16 independent + 4 shared-slot conflicting txs).
     let mut direct_store = Store::new("adv_bbir_blockstm.db", EngineType::InMemory)
         .unwrap_or_else(|e| panic!("create direct store: {e}"));
     direct_store
@@ -1416,7 +1502,7 @@ async fn block_stm_speculative_reuse_with_compiled_bb_ir_and_tco_fusions_equiv()
     assert_eq!(exec_res.block_gas_used, serial_snap.cumulative_receipt_gas);
     assert!(
         warmed.reused_holds_passed() >= N_INDEPENDENT,
-        "Block-STM speculative reuse must actually reuse >= {N_INDEPENDENT} independent txs, got {}",
+        "Block-STM speculative reuse must reuse >= {N_INDEPENDENT} independent txs, got {}",
         warmed.reused_holds_passed()
     );
     assert!(
