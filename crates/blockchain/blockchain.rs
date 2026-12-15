@@ -8920,16 +8920,19 @@ impl Blockchain {
                     prior_storage_roots.push((update.address, prev_root));
                 }
             }
-            let updates = if let Some(batches) = &mut flat_write_batches {
-                let updates = batch.to_account_updates();
-                batches.push(Arc::new(batch.into_frozen()));
-                updates
-            } else {
-                batch.into_account_updates()
-            };
             if let Some(session) = v2_session.as_mut() {
-                session.push_updates(&updates);
+                session.push_compact_batch(&batch);
+                if let Some(batches) = &mut flat_write_batches {
+                    batches.push(Arc::new(batch.into_frozen()));
+                }
             } else {
+                let updates = if let Some(batches) = &mut flat_write_batches {
+                    let updates = batch.to_account_updates();
+                    batches.push(Arc::new(batch.into_frozen()));
+                    updates
+                } else {
+                    batch.into_account_updates()
+                };
                 all_updates.extend(updates);
             }
         }
@@ -9996,22 +9999,15 @@ impl Blockchain {
         }
         let target_block_number = block.header.number;
         let target_block_hash = block.hash();
-        let canonical_header_before_displace = if self.storage.is_inline_merkle_v2() {
-            let latest_num = self.storage.get_latest_block_number()?;
-            let canon_hdr = match self.storage.get_canonical_block_hash_sync(latest_num)? {
-                Some(h) => self.storage.get_block_header_by_hash(h)?,
-                None => None,
-            };
-            canon_hdr.filter(|canon_hdr| {
-                self.storage.inline_merkle_v2_has_block(
-                    canon_hdr.number,
-                    canon_hdr.hash(),
-                    canon_hdr.state_root,
-                )
-            })
+        // Preserve the fail-closed forkchoice determinacy check (`check_fcu_state_determinate`)
+        // unconditionally under `v2_branch_lock`, while deferring canonical hash/header lookup
+        // to the rare side-branch displacement path below.
+        let latest_num_for_displace = if self.storage.is_inline_merkle_v2() {
+            Some(self.storage.get_latest_block_number()?)
         } else {
             None
         };
+        let mut canonical_header_before_displace = None;
         let mut displaced_to_parent = false;
         if self.storage.is_inline_merkle_v2()
             && !self.storage.inline_merkle_v2_can_extend_block(
@@ -10025,6 +10021,19 @@ impl Blockchain {
                 parent_state_root,
             )?
         {
+            let latest_num =
+                latest_num_for_displace.expect("latest_num_for_displace is populated for v2");
+            let canon_hdr = match self.storage.get_canonical_block_hash_sync(latest_num)? {
+                Some(h) => self.storage.get_block_header_by_hash(h)?,
+                None => None,
+            };
+            canonical_header_before_displace = canon_hdr.filter(|canon_hdr| {
+                self.storage.inline_merkle_v2_has_block(
+                    canon_hdr.number,
+                    canon_hdr.hash(),
+                    canon_hdr.state_root,
+                )
+            });
             // Refuse displacing an active canonical lineage unless all its replay bodies and
             // validated ancestors down to the common ancestor with `parent_header` are provably
             // restorable within configured retention AFTER displacement.

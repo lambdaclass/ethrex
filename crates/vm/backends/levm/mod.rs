@@ -36,7 +36,7 @@ use ethrex_common::types::{AuthorizationTuple, EIP7702Transaction};
 #[cfg(feature = "rayon")]
 use ethrex_common::types::{CompactAccountUpdate, TxType};
 #[cfg(feature = "rayon")]
-use ethrex_common::types::{ReceiptsTrieBuilder, bloom_from_logs};
+use ethrex_common::types::{HashedReceiptChunk, ReceiptsOrderedLayout, bloom_from_logs};
 #[cfg(feature = "rayon")]
 use ethrex_common::utils::u256_from_big_endian_const;
 use ethrex_common::{
@@ -11288,11 +11288,39 @@ impl Drop for ReceiptsHasherLease {
 type ReceiptBatch = Vec<(usize, Receipt, Option<Bloom>)>;
 
 #[cfg(feature = "rayon")]
+type SharedReceiptBatch = Arc<ReceiptBatch>;
+
+#[cfg(feature = "rayon")]
+struct ReceiptsWorkState {
+    pending: std::collections::VecDeque<(usize, SharedReceiptBatch)>,
+    results: Vec<Option<Arc<HashedReceiptChunk>>>,
+    closed: bool,
+    worker_waiting: bool,
+    finish_started: bool,
+    final_result: Option<(H256, Bloom)>,
+    #[cfg(test)]
+    test_done_waiter: bool,
+}
+
+#[cfg(feature = "rayon")]
+struct ReceiptsWorkQueue {
+    layout: ReceiptsOrderedLayout,
+    state: Mutex<ReceiptsWorkState>,
+    cvar: Condvar,
+    aborted: AtomicBool,
+    #[cfg(test)]
+    test_pause: Option<Arc<(Mutex<bool>, Condvar)>>,
+    #[cfg(test)]
+    test_stolen_chunks: AtomicUsize,
+}
+
+#[cfg(feature = "rayon")]
 struct StreamingReceiptsHasher {
-    tx: Option<std::sync::mpsc::Sender<ReceiptBatch>>,
-    rx: std::sync::mpsc::Receiver<(Vec<Receipt>, H256, Bloom)>,
+    queue: Arc<ReceiptsWorkQueue>,
+    chunks: Vec<SharedReceiptBatch>,
     batch: ReceiptBatch,
-    aborted: Arc<AtomicBool>,
+    capacity: usize,
+    closed: bool,
     finished: bool,
 }
 
@@ -11302,7 +11330,7 @@ impl StreamingReceiptsHasher {
     /// Flush immediately when a receipt carries this many logs so heavy tail receipts begin
     /// hashing on the background worker without sitting buffered on Core 0.
     const HEAVY_RECEIPT_LOGS: usize = 96;
-    /// Minimum total logs across `>= 2` coalesced receipts before dispatching onto
+    /// Minimum total logs across `>= 2` receipts before dispatching onto
     /// [`receipts_parallel_pool`], avoiding spin-wait worker overhead on ordinary blocks.
     const PARALLEL_BURST_MIN_LOGS: usize = 512;
 
@@ -11310,7 +11338,24 @@ impl StreamingReceiptsHasher {
     /// another block is concurrently streaming so independent imports fall back to batch hashing
     /// instead of blocking behind one another.
     fn try_start(capacity: usize) -> Option<Self> {
-        let queue = receipts_hasher_queue()?;
+        Self::try_start_inner(
+            capacity,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn try_start_inner(
+        capacity: usize,
+        #[cfg(test)] test_pause: Option<Arc<(Mutex<bool>, Condvar)>>,
+    ) -> Option<Self> {
+        enum WorkerStep {
+            Chunks(Vec<(usize, SharedReceiptBatch)>),
+            Finalize(Vec<Arc<HashedReceiptChunk>>),
+            Done,
+        }
+
+        let dispatch_queue = receipts_hasher_queue()?;
         if RECEIPTS_HASHER_BUSY
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -11318,104 +11363,429 @@ impl StreamingReceiptsHasher {
             return None;
         }
         let lease = ReceiptsHasherLease;
-        let (batch_tx, batch_rx) = std::sync::mpsc::channel::<ReceiptBatch>();
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<(Vec<Receipt>, H256, Bloom)>();
-        let aborted = Arc::new(AtomicBool::new(false));
-        let worker_aborted = aborted.clone();
+        let work_queue = Arc::new(ReceiptsWorkQueue {
+            layout: ReceiptsOrderedLayout::new(capacity),
+            state: Mutex::new(ReceiptsWorkState {
+                pending: std::collections::VecDeque::with_capacity(
+                    capacity.div_ceil(Self::BATCH_SIZE).max(4),
+                ),
+                results: Vec::with_capacity(capacity.div_ceil(Self::BATCH_SIZE).max(4)),
+                closed: false,
+                worker_waiting: false,
+                finish_started: false,
+                final_result: None,
+                #[cfg(test)]
+                test_done_waiter: false,
+            }),
+            cvar: Condvar::new(),
+            aborted: AtomicBool::new(false),
+            #[cfg(test)]
+            test_pause,
+            #[cfg(test)]
+            test_stolen_chunks: AtomicUsize::new(0),
+        });
+        let worker_queue = Arc::clone(&work_queue);
         let job: ReceiptsHasherJob = Box::new(move || {
             let _lease = lease;
             let _worker_pin = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
-            let mut receipts = Vec::with_capacity(capacity);
-            let mut builder = ReceiptsTrieBuilder::with_len(capacity);
-            while let Ok(mut batch) = batch_rx.recv() {
-                if worker_aborted.load(Ordering::Relaxed) {
-                    return;
-                }
-                // Coalesce any additional already-queued batches (e.g. a burst of heavy tail
-                // receipts reused rapidly by Core 0) so `push_batch` can hash mega-log bursts
-                // in parallel without blocking Core 0.
-                while let Ok(more) = batch_rx.try_recv() {
-                    batch.extend(more);
-                }
-                if worker_aborted.load(Ordering::Relaxed) {
-                    return;
-                }
-                let parallel_burst = batch.len() >= 2
-                    && batch.iter().map(|(_, r, _)| r.logs.len()).sum::<usize>()
-                        >= Self::PARALLEL_BURST_MIN_LOGS;
-                if parallel_burst && let Some(pool) = receipts_parallel_pool() {
-                    #[cfg(test)]
-                    TEST_RECEIPTS_PARALLEL_BURSTS.fetch_add(1, Ordering::Relaxed);
-                    pool.install(|| builder.push_batch(&batch, &NativeCrypto));
-                } else {
-                    builder.push_batch_sequential(&batch, &NativeCrypto);
-                }
-                for (_, receipt, _) in batch {
-                    receipts.push(receipt);
+            #[cfg(test)]
+            if let Some(pause) = &worker_queue.test_pause {
+                let mut paused = pause.0.lock().unwrap_or_else(PoisonError::into_inner);
+                while *paused {
+                    paused = pause.1.wait(paused).unwrap_or_else(PoisonError::into_inner);
                 }
             }
-            if worker_aborted.load(Ordering::Relaxed) {
-                return;
+            let mut rlp_buf = Vec::with_capacity(512);
+            let mut leaf_buf = Vec::with_capacity(512);
+            loop {
+                if worker_queue.aborted.load(Ordering::Acquire) {
+                    break;
+                }
+                let step = {
+                    let mut state = worker_queue
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    loop {
+                        if worker_queue.aborted.load(Ordering::Acquire) {
+                            break WorkerStep::Done;
+                        }
+                        if !state.pending.is_empty() {
+                            let items: Vec<(usize, SharedReceiptBatch)> =
+                                state.pending.drain(..).collect();
+                            break WorkerStep::Chunks(items);
+                        }
+                        if state.closed {
+                            if !state.finish_started
+                                && !state.results.is_empty()
+                                && state.results.iter().all(Option::is_some)
+                            {
+                                let chunks: Vec<Arc<HashedReceiptChunk>> = state
+                                    .results
+                                    .iter()
+                                    .map(|c| Arc::clone(c.as_ref().expect("checked all Some")))
+                                    .collect();
+                                break WorkerStep::Finalize(chunks);
+                            }
+                            break WorkerStep::Done;
+                        }
+                        state.worker_waiting = true;
+                        state = worker_queue
+                            .cvar
+                            .wait(state)
+                            .unwrap_or_else(PoisonError::into_inner);
+                        state.worker_waiting = false;
+                    }
+                };
+                match step {
+                    WorkerStep::Done => break,
+                    WorkerStep::Finalize(chunks) => {
+                        let (root, bloom) = worker_queue
+                            .layout
+                            .finish_chunks(chunks.iter().map(Arc::as_ref), &NativeCrypto);
+                        drop(chunks);
+                        if !worker_queue.aborted.load(Ordering::Acquire) {
+                            #[cfg(test)]
+                            let notify_waiter;
+                            {
+                                let mut state = worker_queue
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                if !state.finish_started {
+                                    state.final_result = Some((root, bloom));
+                                }
+                                #[cfg(test)]
+                                {
+                                    notify_waiter = state.test_done_waiter;
+                                }
+                            }
+                            #[cfg(test)]
+                            if notify_waiter {
+                                worker_queue.cvar.notify_all();
+                            }
+                        }
+                        break;
+                    }
+                    WorkerStep::Chunks(items) => {
+                        if worker_queue.aborted.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let total_receipts: usize = items.iter().map(|(_, b)| b.len()).sum();
+                        let total_logs: usize = items
+                            .iter()
+                            .flat_map(|(_, b)| b.iter())
+                            .map(|(_, r, _)| r.logs.len())
+                            .sum();
+                        let parallel_burst =
+                            total_receipts >= 2 && total_logs >= Self::PARALLEL_BURST_MIN_LOGS;
+                        if parallel_burst && let Some(pool) = receipts_parallel_pool() {
+                            #[cfg(test)]
+                            TEST_RECEIPTS_PARALLEL_BURSTS.fetch_add(1, Ordering::Relaxed);
+                            let hashed_chunks = if items.len() == 1 {
+                                let (chunk_id, batch) = &items[0];
+                                pool.install(|| {
+                                    worker_queue.layout.hash_batch_parallel(
+                                        batch,
+                                        &NativeCrypto,
+                                        Some(&worker_queue.aborted),
+                                    )
+                                })
+                                .map(|chunk| vec![(*chunk_id, chunk)])
+                            } else {
+                                let slices: Vec<&[(usize, Receipt, Option<Bloom>)]> =
+                                    items.iter().map(|(_, b)| b.as_slice()).collect();
+                                pool.install(|| {
+                                    worker_queue.layout.hash_batch_slices_parallel(
+                                        &slices,
+                                        &NativeCrypto,
+                                        Some(&worker_queue.aborted),
+                                    )
+                                })
+                                .map(|chunks| items.iter().map(|(id, _)| *id).zip(chunks).collect())
+                            };
+                            drop(items);
+                            if let Some(hashed_chunks) = hashed_chunks {
+                                let mut state = worker_queue
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                for (chunk_id, chunk) in hashed_chunks {
+                                    if chunk_id < state.results.len()
+                                        && state.results[chunk_id].is_none()
+                                    {
+                                        state.results[chunk_id] = Some(Arc::new(chunk));
+                                    }
+                                }
+                            }
+                        } else {
+                            for (chunk_id, batch) in items {
+                                if worker_queue.aborted.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let hashed = worker_queue.layout.hash_batch_sequential(
+                                    &batch,
+                                    &NativeCrypto,
+                                    Some(&worker_queue.aborted),
+                                    &mut rlp_buf,
+                                    &mut leaf_buf,
+                                );
+                                drop(batch);
+                                if let Some(chunk) = hashed {
+                                    let mut state = worker_queue
+                                        .state
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    if chunk_id < state.results.len()
+                                        && state.results[chunk_id].is_none()
+                                    {
+                                        state.results[chunk_id] = Some(Arc::new(chunk));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            let (root, bloom) = builder.finish(&NativeCrypto);
-            drop(_worker_pin);
-            drop(_lease);
-            let _ = done_tx.send((receipts, root, bloom));
         });
-        if queue.try_send(job).is_err() {
+        if dispatch_queue.try_send(job).is_err() {
             return None;
         }
         Some(Self {
-            tx: Some(batch_tx),
-            rx: done_rx,
+            queue: work_queue,
+            chunks: Vec::with_capacity(capacity.div_ceil(Self::BATCH_SIZE).max(4)),
             batch: Vec::with_capacity(Self::BATCH_SIZE),
-            aborted,
+            capacity,
+            closed: false,
             finished: false,
         })
+    }
+
+    fn flush_batch(&mut self, mark_closed: bool) {
+        let should_notify = {
+            let mut state = self
+                .queue
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !self.batch.is_empty() {
+                let batch = Arc::new(std::mem::replace(
+                    &mut self.batch,
+                    if mark_closed {
+                        Vec::new()
+                    } else {
+                        Vec::with_capacity(Self::BATCH_SIZE)
+                    },
+                ));
+                let chunk_id = self.chunks.len();
+                self.chunks.push(Arc::clone(&batch));
+                state.results.push(None);
+                state.pending.push_back((chunk_id, batch));
+            }
+            if mark_closed {
+                state.closed = true;
+                self.closed = true;
+            }
+            state.worker_waiting
+        };
+        if should_notify {
+            self.queue.cvar.notify_one();
+        }
     }
 
     fn push(&mut self, idx: usize, receipt: Receipt, precomputed_bloom: Option<Bloom>) {
         let flush_now = receipt.logs.len() >= Self::HEAVY_RECEIPT_LOGS;
         self.batch.push((idx, receipt, precomputed_bloom));
-        if (flush_now || self.batch.len() >= Self::BATCH_SIZE)
-            && let Some(tx) = self.tx.as_ref()
-        {
-            let batch = std::mem::replace(&mut self.batch, Vec::with_capacity(Self::BATCH_SIZE));
-            let _ = tx.send(batch);
+        if flush_now || self.batch.len() >= Self::BATCH_SIZE {
+            self.flush_batch(false);
         }
     }
 
     fn close_input(&mut self) {
-        if let Some(tx) = self.tx.take()
-            && !self.batch.is_empty()
-        {
-            let batch = std::mem::take(&mut self.batch);
-            let _ = tx.send(batch);
+        if !self.closed {
+            self.flush_batch(true);
         }
     }
 
+    fn hash_chunk_on_core0(
+        layout: &ReceiptsOrderedLayout,
+        batch: &[(usize, Receipt, Option<Bloom>)],
+        rlp_buf: &mut Vec<u8>,
+        leaf_buf: &mut Vec<u8>,
+    ) -> Arc<HashedReceiptChunk> {
+        let parallel_burst = batch.len() >= 2
+            && batch.iter().map(|(_, r, _)| r.logs.len()).sum::<usize>()
+                >= Self::PARALLEL_BURST_MIN_LOGS;
+        // Never call `receipts_parallel_pool().install(...)` when already executing inside a
+        // Rayon worker: Rayon may execute unrelated work from the caller's pool while waiting,
+        // which could re-enter and deadlock if the outer call holds a backend lock.
+        if parallel_burst
+            && rayon::current_thread_index().is_none()
+            && let Some(pool) = receipts_parallel_pool()
+        {
+            #[cfg(test)]
+            TEST_RECEIPTS_PARALLEL_BURSTS.fetch_add(1, Ordering::Relaxed);
+            return Arc::new(
+                pool.install(|| layout.hash_batch_parallel(batch, &NativeCrypto, None))
+                    .expect("unaborted parallel receipt chunk hashing always returns Some"),
+            );
+        }
+        Arc::new(
+            layout
+                .hash_batch_sequential(batch, &NativeCrypto, None, rlp_buf, leaf_buf)
+                .expect("unaborted sequential receipt chunk hashing always returns Some"),
+        )
+    }
+
+    /// Hybrid work-stealing finish on Core 0 (never waits on the background worker's completion
+    /// condvar/channel):
+    /// - Fast path: if the background worker already finalized `(root, bloom)` during post-tx
+    ///   withdrawals / system requests, returns it immediately without touching the trie.
+    /// - Work-stealing fallback: otherwise drains any unstarted pending chunks and hashes them
+    ///   inline (plus any in-flight chunk if the worker was preempted) so Core 0 never stalls
+    ///   waiting for an oversubscribed worker CPU to complete.
     fn finish(mut self) -> Option<(Vec<Receipt>, H256, Bloom)> {
         self.close_input();
         self.finished = true;
-        self.rx.recv().ok()
+        let num_chunks = self.chunks.len();
+        let fast_or_work = {
+            let mut state = self
+                .queue
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.finish_started = true;
+            if let Some(final_res) = state.final_result.take() {
+                Ok(final_res)
+            } else {
+                let stolen: Vec<(usize, SharedReceiptBatch)> = state.pending.drain(..).collect();
+                #[cfg(test)]
+                self.queue
+                    .test_stolen_chunks
+                    .fetch_add(stolen.len(), Ordering::Relaxed);
+                let completed: Vec<Option<Arc<HashedReceiptChunk>>> =
+                    state.results.iter_mut().map(Option::take).collect();
+                Err((stolen, completed))
+            }
+        };
+        let (root, bloom) = match fast_or_work {
+            Ok(final_res) => final_res,
+            Err((mut stolen, mut completed)) => {
+                let mut rlp_buf = Vec::new();
+                let mut leaf_buf = Vec::new();
+                if !stolen.is_empty() {
+                    rlp_buf.reserve(512);
+                    leaf_buf.reserve(512);
+                    for (chunk_id, batch) in stolen.drain(..) {
+                        completed[chunk_id] = Some(Self::hash_chunk_on_core0(
+                            &self.queue.layout,
+                            &batch,
+                            &mut rlp_buf,
+                            &mut leaf_buf,
+                        ));
+                    }
+                }
+                if completed.iter().any(Option::is_none) {
+                    // Re-check once under lock in case the worker just finished its in-flight
+                    // chunk while Core 0 was hashing stolen chunks.
+                    {
+                        let mut state = self
+                            .queue
+                            .state
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        for (chunk_id, slot) in completed.iter_mut().enumerate() {
+                            if slot.is_none()
+                                && let Some(done) =
+                                    state.results.get_mut(chunk_id).and_then(Option::take)
+                            {
+                                *slot = Some(done);
+                            }
+                        }
+                    }
+                    if completed.iter().any(Option::is_none) {
+                        self.queue.aborted.store(true, Ordering::Release);
+                        if rlp_buf.capacity() == 0 {
+                            rlp_buf.reserve(512);
+                            leaf_buf.reserve(512);
+                        }
+                        for (chunk_id, slot) in completed.iter_mut().enumerate() {
+                            if slot.is_none() {
+                                *slot = Some(Self::hash_chunk_on_core0(
+                                    &self.queue.layout,
+                                    &self.chunks[chunk_id],
+                                    &mut rlp_buf,
+                                    &mut leaf_buf,
+                                ));
+                            }
+                        }
+                    }
+                }
+                debug_assert_eq!(completed.len(), num_chunks);
+                self.queue.layout.finish_chunks(
+                    completed.iter().map(|c| {
+                        c.as_deref()
+                            .expect("every receipt chunk is hashed before finish_chunks")
+                    }),
+                    &NativeCrypto,
+                )
+            }
+        };
+        let mut receipts = Vec::with_capacity(self.capacity);
+        for chunk in std::mem::take(&mut self.chunks) {
+            match Arc::try_unwrap(chunk) {
+                Ok(vec) => receipts.extend(vec.into_iter().map(|(_, r, _)| r)),
+                Err(arc) => receipts.extend(arc.iter().map(|(_, r, _)| r.clone())),
+            }
+        }
+        Some((receipts, root, bloom))
     }
 
+    /// Waits up to `timeout` for the background worker to finish finalizing `(root, bloom)`,
+    /// returning `None` if the deadline expires (used by concurrency tests exercising dedicated
+    /// background `receipts_parallel_pool` dispatch under a saturated global Rayon pool).
     #[cfg(test)]
     fn finish_timeout(
         mut self,
         timeout: std::time::Duration,
     ) -> Option<(Vec<Receipt>, H256, Bloom)> {
         self.close_input();
-        match self.rx.recv_timeout(timeout) {
-            Ok(res) => {
-                self.finished = true;
-                Some(res)
+        let deadline = std::time::Instant::now() + timeout;
+        let final_res = {
+            let mut state = self
+                .queue
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.test_done_waiter = true;
+            loop {
+                if let Some(res) = state.final_result.take() {
+                    state.finish_started = true;
+                    break Some(res);
+                }
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break None;
+                };
+                let (next_state, wait_res) = self
+                    .queue
+                    .cvar
+                    .wait_timeout(state, rem)
+                    .unwrap_or_else(PoisonError::into_inner);
+                state = next_state;
+                if wait_res.timed_out() && state.final_result.is_none() {
+                    break None;
+                }
             }
-            Err(_) => {
-                self.aborted.store(true, Ordering::Relaxed);
-                None
+        }?;
+        self.finished = true;
+        let mut receipts = Vec::with_capacity(self.capacity);
+        for chunk in std::mem::take(&mut self.chunks) {
+            match Arc::try_unwrap(chunk) {
+                Ok(vec) => receipts.extend(vec.into_iter().map(|(_, r, _)| r)),
+                Err(arc) => receipts.extend(arc.iter().map(|(_, r, _)| r.clone())),
             }
         }
+        Some((receipts, final_res.0, final_res.1))
     }
 }
 
@@ -11423,9 +11793,22 @@ impl StreamingReceiptsHasher {
 impl Drop for StreamingReceiptsHasher {
     fn drop(&mut self) {
         if !self.finished {
-            self.aborted.store(true, Ordering::Relaxed);
+            self.queue.aborted.store(true, Ordering::Release);
+            let should_notify = {
+                let mut state = self
+                    .queue
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                state.pending.clear();
+                state.closed = true;
+                state.finish_started = true;
+                state.worker_waiting
+            };
+            if should_notify {
+                self.queue.cvar.notify_one();
+            }
         }
-        self.tx = None;
     }
 }
 
@@ -26093,6 +26476,196 @@ mod reuse_tests {
         let (out_receipts, root, bloom) = hasher.finish().unwrap();
         assert_eq!(out_receipts, receipts);
         assert_eq!((root, bloom), expected);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn streaming_receipts_hasher_background_finalize_and_wait_free_steal_parity() {
+        let _test_guard = STREAMING_RECEIPTS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        use ethrex_common::types::compute_receipts_root_and_logs_bloom;
+
+        let make_receipts = |n: usize| -> Vec<Receipt> {
+            (0..n)
+                .map(|i| {
+                    let logs = if i % 3 == 0 {
+                        vec![Log {
+                            address: Address::from_low_u64_be(i as u64 + 10),
+                            topics: vec![H256::from_low_u64_be(i as u64 * 17 + 3)],
+                            data: Bytes::from(vec![(i & 0xff) as u8; 16]),
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    Receipt::new(TxType::EIP1559, i % 4 != 0, (i as u64 + 1) * 21_000, logs)
+                })
+                .collect()
+        };
+
+        let acquire = |cap: usize| -> StreamingReceiptsHasher {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if let Some(h) = StreamingReceiptsHasher::try_start(cap) {
+                    return h;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out acquiring StreamingReceiptsHasher"
+                );
+                std::thread::yield_now();
+            }
+        };
+
+        // 1. Background finalization fast path: worker completes `finish_chunks` into
+        // `state.final_result` after `close_input()` before Core 0 enters `finish()`.
+        let receipts_bg = make_receipts(32);
+        let expected_bg = compute_receipts_root_and_logs_bloom(&receipts_bg, &NativeCrypto);
+        let mut hasher_bg = acquire(receipts_bg.len());
+        for (idx, r) in receipts_bg.iter().cloned().enumerate() {
+            hasher_bg.push(idx, r, None);
+        }
+        hasher_bg.close_input();
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while hasher_bg
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .final_result
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "background receipts worker should populate final_result after close_input()"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let (out_bg, root_bg, bloom_bg) = hasher_bg.finish().unwrap();
+        assert_eq!(out_bg, receipts_bg);
+        assert_eq!((root_bg, bloom_bg), expected_bg);
+
+        // 2. Deterministic work-stealing path: pause the background worker before it pops any
+        // chunk so Core 0 is guaranteed to steal all queued chunks and finish without blocking.
+        let receipts_steal = make_receipts(40);
+        let expected_steal = compute_receipts_root_and_logs_bloom(&receipts_steal, &NativeCrypto);
+        let pause_gate = Arc::new((Mutex::new(true), Condvar::new()));
+        struct UnpauseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for UnpauseOnDrop {
+            fn drop(&mut self) {
+                let mut paused = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+                *paused = false;
+                self.0.1.notify_all();
+            }
+        }
+        let _unpause = UnpauseOnDrop(Arc::clone(&pause_gate));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut hasher_steal = loop {
+            if let Some(h) = StreamingReceiptsHasher::try_start_inner(
+                receipts_steal.len(),
+                Some(Arc::clone(&pause_gate)),
+            ) {
+                break h;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out acquiring paused StreamingReceiptsHasher"
+            );
+            std::thread::yield_now();
+        };
+        let steal_queue = Arc::clone(&hasher_steal.queue);
+        for (idx, r) in receipts_steal.iter().cloned().enumerate() {
+            hasher_steal.push(idx, r, None);
+        }
+        // Run `finish()` on a separate thread with a bounded watchdog so a regression that waits
+        // on the paused worker fails cleanly instead of hanging the test binary.
+        let (steal_tx, steal_rx) = std::sync::mpsc::sync_channel(1);
+        let steal_thread = std::thread::spawn(move || {
+            let _ = steal_tx.send(hasher_steal.finish());
+        });
+        let (out_steal, root_steal, bloom_steal) = steal_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("StreamingReceiptsHasher::finish() blocked behind paused worker")
+            .expect("StreamingReceiptsHasher::finish() returned None");
+        steal_thread.join().expect("steal thread panicked");
+        assert_eq!(out_steal, receipts_steal);
+        assert_eq!((root_steal, bloom_steal), expected_steal);
+        assert_eq!(
+            steal_queue.test_stolen_chunks.load(Ordering::Relaxed),
+            5,
+            "Core 0 must have deterministically stolen all 5 queued chunks while worker was paused"
+        );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn streaming_receipts_hasher_core0_fallback_avoids_rayon_reentrancy_deadlock() {
+        use ethrex_common::types::compute_receipts_root_and_logs_bloom;
+
+        // Build an 8-receipt, 512-log batch (`>= PARALLEL_BURST_MIN_LOGS`) and run
+        // `hash_chunk_on_core0` from inside a single-thread Rayon pool while holding a mutex that
+        // a second queued task on the same pool probes with `try_lock()`. If `hash_chunk_on_core0`
+        // called `receipts_parallel_pool().install(...)`, Rayon could steal the second task while
+        // the mutex is still held (which would deadlock a real blocking mutex lock). Using
+        // `try_lock()` detects any reentrancy immediately without hanging the test runner.
+        let receipts: Vec<Receipt> = (0..8usize)
+            .map(|i| {
+                let logs = (0..64u64)
+                    .map(|j| Log {
+                        address: Address::from_low_u64_be(0x2000 + i as u64),
+                        topics: vec![H256::from_low_u64_be((i as u64) * 100 + j)],
+                        data: Bytes::from(vec![(j & 0xff) as u8; 16]),
+                    })
+                    .collect();
+                Receipt::new(TxType::EIP1559, true, (i as u64 + 1) * 100_000, logs)
+            })
+            .collect();
+        let expected = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+        let batch: ReceiptBatch = receipts
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, r)| (i, r, None))
+            .collect();
+        let layout = ReceiptsOrderedLayout::new(receipts.len());
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("single-thread rayon pool");
+        let lock = Arc::new(Mutex::new(()));
+        let lock_for_peer = Arc::clone(&lock);
+        let reentered_while_held = Arc::new(AtomicBool::new(false));
+        let reentered_for_peer = Arc::clone(&reentered_while_held);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        pool.install(|| {
+            let _held = lock.lock().unwrap();
+            pool.spawn(move || {
+                if lock_for_peer.try_lock().is_err() {
+                    reentered_for_peer.store(true, Ordering::Release);
+                }
+                let _ = done_tx.send(());
+            });
+            let mut rlp_buf = Vec::new();
+            let mut leaf_buf = Vec::new();
+            let chunk = StreamingReceiptsHasher::hash_chunk_on_core0(
+                &layout,
+                &batch,
+                &mut rlp_buf,
+                &mut leaf_buf,
+            );
+            assert_eq!(
+                layout.finish_chunks([chunk.as_ref()], &NativeCrypto),
+                expected
+            );
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("queued peer task should run after outer lock releases");
+        assert!(
+            !reentered_while_held.load(Ordering::Acquire),
+            "hash_chunk_on_core0 must not re-enter the caller's Rayon pool while outer lock is held"
+        );
     }
 
     #[cfg(feature = "rayon")]

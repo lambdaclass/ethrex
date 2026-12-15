@@ -91,8 +91,9 @@ pub use clients::{EngineClient, EthClient};
 pub use ipc::{IpcBindError, IpcListener};
 pub use rpc::{
     AUTHRPC_MAX_BODY_SIZE, AUTHRPC_MAX_SHUTDOWN_TIMEOUT, BoundRpc,
-    DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE, DEFAULT_RPC_GAS_CAP, RpcRole, RpcStartupError,
-    bind_api, bind_listener, start_api, start_block_executor,
+    DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE, DEFAULT_RPC_GAS_CAP, PreboundRpcListeners, RpcRole,
+    RpcStartupError, bind_api, bind_api_with_listeners, bind_listener, start_api,
+    start_block_executor,
 };
 
 #[cfg(any(test, feature = "test-utils"))]

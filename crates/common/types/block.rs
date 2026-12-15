@@ -788,6 +788,217 @@ impl ReceiptsTrieBuilder {
     }
 }
 
+/// Pre-hashed receipt leaf hashes and combined logs bloom for one chunk of an ordered receipts
+/// trie, produced by [`ReceiptsOrderedLayout::hash_batch_sequential`] or
+/// [`ReceiptsOrderedLayout::hash_batch_parallel`].
+pub struct HashedReceiptChunk {
+    layout_len: usize,
+    entries: Vec<(usize, ethrex_trie::NodeHash)>,
+    bloom: Bloom,
+}
+
+/// Shared, immutable precomputed trie layout for hashing ordered receipts concurrently across a
+/// background streaming worker and a non-blocking work-stealing Core-0 finisher.
+pub struct ReceiptsOrderedLayout {
+    len: usize,
+    trie: ethrex_trie::OrderedTrie,
+}
+
+impl ReceiptsOrderedLayout {
+    pub fn new(len: usize) -> Self {
+        Self {
+            len,
+            trie: ethrex_trie::OrderedTrie::new(len),
+        }
+    }
+
+    pub fn hash_batch_sequential(
+        &self,
+        batch: &[(usize, Receipt, Option<Bloom>)],
+        crypto: &dyn Crypto,
+        aborted: Option<&std::sync::atomic::AtomicBool>,
+        rlp_buf: &mut Vec<u8>,
+        leaf_buf: &mut Vec<u8>,
+    ) -> Option<HashedReceiptChunk> {
+        let mut entries = Vec::with_capacity(batch.len());
+        let mut chunk_bloom = Bloom::zero();
+        for (idx, receipt, precomputed_bloom) in batch {
+            if aborted.is_some_and(|a| a.load(std::sync::atomic::Ordering::Acquire)) {
+                return None;
+            }
+            assert!(
+                *idx < self.len,
+                "receipt index {idx} out of bounds for OrderedTrie of len {}",
+                self.len
+            );
+            let bloom = precomputed_bloom
+                .unwrap_or_else(|| crate::types::bloom_from_logs(&receipt.logs, crypto));
+            rlp_buf.clear();
+            receipt.encode_inner_with_precomputed_bloom_into(bloom, rlp_buf);
+            let leaf_hash = self.trie.leaf_hash_into(*idx, rlp_buf, leaf_buf, crypto);
+            chunk_bloom |= bloom;
+            entries.push((*idx, leaf_hash));
+        }
+        Some(HashedReceiptChunk {
+            layout_len: self.len,
+            entries,
+            bloom: chunk_bloom,
+        })
+    }
+
+    #[cfg(feature = "rayon")]
+    pub fn hash_batch_parallel(
+        &self,
+        batch: &[(usize, Receipt, Option<Bloom>)],
+        crypto: &dyn Crypto,
+        aborted: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<HashedReceiptChunk> {
+        for &(idx, _, _) in batch {
+            assert!(
+                idx < self.len,
+                "receipt index {idx} out of bounds for OrderedTrie of len {}",
+                self.len
+            );
+        }
+        let hashed: Vec<Option<(usize, ethrex_trie::NodeHash, Bloom)>> = batch
+            .par_iter()
+            .with_max_len(1)
+            .map_init(
+                || {
+                    (
+                        crate::utils::WorkerCore0YieldGuard::enter_warmer(),
+                        Vec::with_capacity(512),
+                        Vec::with_capacity(512),
+                    )
+                },
+                |(_core0_guard, rlp_buf, leaf_buf), (idx, receipt, precomputed_bloom)| {
+                    if aborted.is_some_and(|a| a.load(std::sync::atomic::Ordering::Acquire)) {
+                        return None;
+                    }
+                    let bloom = precomputed_bloom
+                        .unwrap_or_else(|| crate::types::bloom_from_logs(&receipt.logs, crypto));
+                    rlp_buf.clear();
+                    receipt.encode_inner_with_precomputed_bloom_into(bloom, rlp_buf);
+                    let leaf_hash = self.trie.leaf_hash_into(*idx, rlp_buf, leaf_buf, crypto);
+                    Some((*idx, leaf_hash, bloom))
+                },
+            )
+            .collect();
+        let mut entries = Vec::with_capacity(hashed.len());
+        let mut chunk_bloom = Bloom::zero();
+        for item in hashed {
+            let (idx, leaf_hash, bloom) = item?;
+            chunk_bloom |= bloom;
+            entries.push((idx, leaf_hash));
+        }
+        Some(HashedReceiptChunk {
+            layout_len: self.len,
+            entries,
+            bloom: chunk_bloom,
+        })
+    }
+
+    #[cfg(feature = "rayon")]
+    pub fn hash_batch_slices_parallel(
+        &self,
+        batches: &[&[(usize, Receipt, Option<Bloom>)]],
+        crypto: &dyn Crypto,
+        aborted: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<Vec<HashedReceiptChunk>> {
+        let total: usize = batches.iter().map(|b| b.len()).sum();
+        let mut flat = Vec::with_capacity(total);
+        for (batch_idx, batch) in batches.iter().enumerate() {
+            for item in *batch {
+                assert!(
+                    item.0 < self.len,
+                    "receipt index {} out of bounds for OrderedTrie of len {}",
+                    item.0,
+                    self.len
+                );
+                flat.push((batch_idx, item));
+            }
+        }
+        let hashed: Vec<Option<(usize, usize, ethrex_trie::NodeHash, Bloom)>> = flat
+            .par_iter()
+            .with_max_len(1)
+            .map_init(
+                || {
+                    (
+                        crate::utils::WorkerCore0YieldGuard::enter_warmer(),
+                        Vec::with_capacity(512),
+                        Vec::with_capacity(512),
+                    )
+                },
+                |(_core0_guard, rlp_buf, leaf_buf), &(batch_idx, (idx, receipt, precomputed))| {
+                    if aborted.is_some_and(|a| a.load(std::sync::atomic::Ordering::Acquire)) {
+                        return None;
+                    }
+                    let bloom = precomputed
+                        .unwrap_or_else(|| crate::types::bloom_from_logs(&receipt.logs, crypto));
+                    rlp_buf.clear();
+                    receipt.encode_inner_with_precomputed_bloom_into(bloom, rlp_buf);
+                    let leaf_hash = self.trie.leaf_hash_into(*idx, rlp_buf, leaf_buf, crypto);
+                    Some((batch_idx, *idx, leaf_hash, bloom))
+                },
+            )
+            .collect();
+        let mut chunks: Vec<HashedReceiptChunk> = batches
+            .iter()
+            .map(|b| HashedReceiptChunk {
+                layout_len: self.len,
+                entries: Vec::with_capacity(b.len()),
+                bloom: Bloom::zero(),
+            })
+            .collect();
+        for item in hashed {
+            let (batch_idx, idx, leaf_hash, bloom) = item?;
+            let chunk = &mut chunks[batch_idx];
+            chunk.bloom |= bloom;
+            chunk.entries.push((idx, leaf_hash));
+        }
+        Some(chunks)
+    }
+
+    pub fn finish_chunks<'a>(
+        &self,
+        chunks: impl IntoIterator<Item = &'a HashedReceiptChunk>,
+        crypto: &dyn Crypto,
+    ) -> (H256, Bloom) {
+        let mut leaf_hashes = vec![ethrex_trie::NodeHash::default(); self.len];
+        let mut pushed = vec![false; self.len];
+        let mut pushed_count = 0usize;
+        let mut logs_bloom = Bloom::zero();
+        for chunk in chunks {
+            assert_eq!(
+                chunk.layout_len, self.len,
+                "HashedReceiptChunk layout length {} does not match ReceiptsOrderedLayout length {}",
+                chunk.layout_len, self.len
+            );
+            logs_bloom |= chunk.bloom;
+            for &(idx, leaf_hash) in &chunk.entries {
+                assert!(
+                    idx < self.len,
+                    "receipt index {idx} out of bounds for OrderedTrie of len {}",
+                    self.len
+                );
+                assert!(
+                    !pushed[idx],
+                    "duplicate receipt index {idx} pushed to ReceiptsOrderedLayout"
+                );
+                leaf_hashes[idx] = leaf_hash;
+                pushed[idx] = true;
+                pushed_count += 1;
+            }
+        }
+        assert_eq!(
+            pushed_count, self.len,
+            "ReceiptsOrderedLayout finished with {pushed_count}/{} receipts",
+            self.len
+        );
+        (self.trie.root(&leaf_hashes, crypto), logs_bloom)
+    }
+}
+
 // See [EIP-4895](https://eips.ethereum.org/EIPS/eip-4895)
 pub fn compute_withdrawals_root(withdrawals: &[Withdrawal], crypto: &dyn Crypto) -> H256 {
     if withdrawals.is_empty() {

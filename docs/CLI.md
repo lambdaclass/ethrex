@@ -253,10 +253,9 @@ P2P options:
 
 Storage options:
       --storage-backend <BACKEND>
-          Storage backend engine (`rocksdb` or `ethrexdb`). Selecting `ethrexdb` requires building with `--features ethrexdb` and is currently supported for L1 nodes only.
+          Storage backend engine (`rocksdb` or `ethrexdb`). When omitted, Linux L1 snap-sync builds compiled with `--features ethrexdb` default to `ethrexdb` (with automatic crash-atomic datadir transition); full-sync, L2, and non-Linux/default builds default to `rocksdb`. Selecting `ethrexdb` requires building with `--features ethrexdb` and is currently supported for L1 nodes only.
           
           [env: ETHREX_STORAGE_BACKEND=]
-          [default: rocksdb]
           [possible values: rocksdb, ethrexdb]
 
       --rocksdb.block-cache-size <BYTES>
