@@ -88,6 +88,10 @@ pub enum NodeError {
 
 /// EIP-778 limits the whole RLP encoding of a record, its list header included.
 const MAX_NODE_RECORD_ENCODED_SIZE: usize = 300;
+/// Length of the unpadded base64 of [`MAX_NODE_RECORD_ENCODED_SIZE`] bytes.
+const MAX_NODE_RECORD_BASE64_LEN: usize = 400;
+const BASE64_URL_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Endpoint {
@@ -245,10 +249,11 @@ impl Node {
         Ok(Self::new(ip, udp_port, port, public_key))
     }
 
-    #[allow(clippy::indexing_slicing)]
     pub fn from_enr_url(enr: &str) -> Result<Self, NodeError> {
-        let base64_decoded = ethrex_common::base64::decode(&enr.as_bytes()[4..]);
-        let record = NodeRecord::decode(&base64_decoded).map_err(NodeError::from)?;
+        let encoded = enr
+            .strip_prefix("enr:")
+            .ok_or_else(|| NodeError::ParseError("Expected enr:<base64 record>".into()))?;
+        let record = NodeRecord::decode(&decode_enr_base64(encoded)?)?;
         Node::from_enr(&record)
     }
 
@@ -332,6 +337,47 @@ impl Display for Node {
             self.tcp_port
         ))
     }
+}
+
+/// Decodes the base64 text of a record. EIP-778 uses the URL-safe alphabet without padding, and
+/// anything else is rejected: other characters, padding, whitespace, and a final character with
+/// non-zero unused bits, which would give the same record more than one text form.
+fn decode_enr_base64(text: &str) -> Result<Vec<u8>, NodeError> {
+    let invalid =
+        || NodeError::ParseError("Could not parse enr as unpadded URL-safe base64".into());
+    if text.is_empty() {
+        return Err(invalid());
+    }
+    if text.len() > MAX_NODE_RECORD_BASE64_LEN {
+        return Err(NodeError::ParseError(format!(
+            "enr is longer than {MAX_NODE_RECORD_ENCODED_SIZE} bytes"
+        )));
+    }
+
+    let mut decoded = Vec::with_capacity(MAX_NODE_RECORD_ENCODED_SIZE);
+    for characters in text.as_bytes().chunks(4) {
+        // Four characters hold 24 bits, i.e. three bytes. A shorter final group is filled with
+        // zero bits, and the bytes it does not encode have to come out as zero.
+        let mut group: u32 = 0;
+        for position in 0..4 {
+            let sextet = match characters.get(position) {
+                Some(character) => BASE64_URL_ALPHABET
+                    .iter()
+                    .position(|symbol| symbol == character)
+                    .and_then(|index| u32::try_from(index).ok())
+                    .ok_or_else(invalid)?,
+                None => 0,
+            };
+            group = (group << 6) | sextet;
+        }
+        match (characters.len(), group.to_be_bytes()) {
+            (4, [_, a, b, c]) => decoded.extend_from_slice(&[a, b, c]),
+            (3, [_, a, b, 0]) => decoded.extend_from_slice(&[a, b]),
+            (2, [_, a, 0, 0]) => decoded.push(a),
+            _ => return Err(invalid()),
+        }
+    }
+    Ok(decoded)
 }
 
 /// Reference: [ENR records](https://github.com/ethereum/devp2p/blob/master/enr.md)
@@ -969,6 +1015,9 @@ mod tests {
         }
     }
 
+    /// The example record of EIP-778.
+    const EIP_778_RECORD: &str = "enr:-IS4QHCYrYZbAKWCBRlAy5zzaDZXJBGkcnh4MHcBFZntXNFrdvJjX04jRzjzCBOonrkTfj499SZuOh8R33Ls8RRcy5wBgmlkgnY0gmlwhH8AAAGJc2VjcDI1NmsxoQPKY0yuDUmstAHYpMa2_oxVtw0RW_QAdpzBQA8yWM0xOIN1ZHCCdl8";
+
     fn endpoint_pairs() -> NodeRecordPairs {
         NodeRecordPairs {
             ip: Some(Ipv4Addr::LOCALHOST),
@@ -1228,6 +1277,150 @@ mod tests {
                 Node::from_enr_url(&record.enr_url().unwrap()),
                 Err(NodeError::SignatureError(_))
             ));
+        }
+    }
+
+    #[test]
+    fn from_enr_url_parses_records_of_every_base64_length() {
+        let node = Node::from_enr_url(EIP_778_RECORD).unwrap();
+        assert_eq!(
+            node.udp_addr(),
+            "127.0.0.1:30303".parse::<SocketAddr>().unwrap()
+        );
+
+        // The last base64 group of these encodes three, one and two bytes.
+        let signer = test_signer();
+        for (seq, remainder) in [(1, 0), (128, 1), (256, 2)] {
+            let record = NodeRecord::from_pairs(seq, &signer, endpoint_pairs()).unwrap();
+            assert_eq!(record.encode_to_vec().len() % 3, remainder);
+            let node = Node::from_enr_url(&record.enr_url().unwrap()).unwrap();
+            assert_eq!(node, Node::from_enr(&record).unwrap());
+        }
+    }
+
+    #[test]
+    fn decode_enr_base64_inverts_the_encoder() {
+        let bytes: Vec<u8> = (0..=u8::MAX).collect();
+        for length in 1..=bytes.len() {
+            let text = ethrex_common::base64::encode(&bytes[..length]);
+            let text = std::str::from_utf8(&text).unwrap();
+            assert_eq!(decode_enr_base64(text).unwrap(), bytes[..length]);
+        }
+    }
+
+    #[test]
+    fn bundled_enr_bootnodes_parse() {
+        for bootnodes in [
+            include_str!("../../../cmd/ethrex/networks/mainnet/bootnodes.json"),
+            include_str!("../../../cmd/ethrex/networks/sepolia/bootnodes.json"),
+            include_str!("../../../cmd/ethrex/networks/hoodi/bootnodes.json"),
+        ] {
+            let urls: Vec<_> = bootnodes
+                .split('"')
+                .filter(|text| text.starts_with("enr:"))
+                .collect();
+            assert!(!urls.is_empty());
+            for url in urls {
+                assert!(Node::from_enr_url(url).is_ok(), "{url}");
+            }
+        }
+    }
+
+    /// Malformed input must come back as an error, never as a panic from slicing the string at
+    /// a fixed offset, and never as a node read from a guess at the intended text.
+    #[test]
+    fn from_enr_url_rejects_malformed_text() {
+        let valid = NodeRecord::from_pairs(1, &test_signer(), endpoint_pairs())
+            .unwrap()
+            .enr_url()
+            .unwrap();
+        assert!(Node::from_enr_url(&valid).is_ok());
+        let text = valid.strip_prefix("enr:").unwrap();
+        assert_eq!(text.len() % 4, 0);
+        let with_remainder = |remainder: usize| &valid[..valid.len() - 4 + remainder];
+        let cases = [
+            String::new(),
+            "e".to_string(),
+            "enr".to_string(),
+            "enr:".to_string(),
+            "é".to_string(),
+            "enré".to_string(),
+            "enr:é".to_string(),
+            format!("foo:{text}"),
+            format!("ENR:{text}"),
+            text.to_string(),
+            // Padding, in and out of place.
+            "enr:=".to_string(),
+            format!("{valid}="),
+            format!("{}=", with_remainder(3)),
+            format!("{}==", with_remainder(2)),
+            // The standard alphabet.
+            EIP_778_RECORD.replace('_', "/"),
+            EIP_778_RECORD.replace("enr:-", "enr:+"),
+            // Whitespace and other characters outside the alphabet.
+            format!("{valid} "),
+            format!("{valid}\n"),
+            format!("enr: {text}"),
+            format!("enr:{}.{}", &text[..8], &text[9..]),
+            format!("enr:{}\0{}", &text[..8], &text[9..]),
+            format!("enr:{}é{}", &text[..8], &text[10..]),
+            // No byte sequence encodes to these lengths.
+            "enr:A".to_string(),
+            with_remainder(1).to_string(),
+            format!("{valid}A"),
+            // Longer than any record.
+            format!("enr:{}", "A".repeat(401)),
+            format!("enr:{}", "A".repeat(100_000)),
+            signed_record_of_len(301).enr_url().unwrap(),
+        ];
+        for enr in cases {
+            let result = Node::from_enr_url(&enr);
+            assert!(
+                matches!(result, Err(NodeError::ParseError(_))),
+                "expected ParseError for {enr:?}, got {result:?}"
+            );
+        }
+
+        // Valid base64 of something other than one record.
+        for enr in [
+            "enr:AAAA".to_string(),
+            format!("enr:{}", "A".repeat(400)),
+            format!("{valid}AAAA"),
+            with_remainder(0).to_string(),
+        ] {
+            let result = Node::from_enr_url(&enr);
+            assert!(
+                matches!(result, Err(NodeError::RLPDecodeError(_))),
+                "expected RLPDecodeError for {enr:?}, got {result:?}"
+            );
+        }
+    }
+
+    /// The bits of the last character that encode no byte must be zero: otherwise one record
+    /// would have several text forms.
+    #[test]
+    fn from_enr_url_rejects_non_zero_trailing_bits() {
+        let signer = test_signer();
+        // `unused` bits of the last character encode nothing.
+        for (seq, unused) in [(128, 4), (256, 2)] {
+            let url = NodeRecord::from_pairs(seq, &signer, endpoint_pairs())
+                .unwrap()
+                .enr_url()
+                .unwrap();
+            let (rest, last) = url.split_at(url.len() - 1);
+            let last = BASE64_URL_ALPHABET
+                .iter()
+                .position(|symbol| *symbol == last.as_bytes()[0])
+                .unwrap();
+            assert!(Node::from_enr_url(&url).is_ok());
+            for trailing_bits in 1..1 << unused {
+                let symbol = char::from(BASE64_URL_ALPHABET[last + trailing_bits]);
+                let result = Node::from_enr_url(&format!("{rest}{symbol}"));
+                assert!(
+                    matches!(result, Err(NodeError::ParseError(_))),
+                    "expected ParseError for trailing bits {trailing_bits:b}, got {result:?}"
+                );
+            }
         }
     }
 }
