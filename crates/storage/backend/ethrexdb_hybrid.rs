@@ -22,8 +22,9 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::api::tables::{
-    ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES, CANONICAL_BLOCK_HASHES, CHAIN_DATA,
-    HEADERS, MISC_VALUES, STORAGE_FLATKEYVALUE, STORAGE_TRIE_NODES,
+    ACCOUNT_CODE_METADATA, ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES,
+    CANONICAL_BLOCK_HASHES, CHAIN_DATA, HEADERS, MISC_VALUES, STORAGE_FLATKEYVALUE,
+    STORAGE_TRIE_NODES,
 };
 use crate::api::{
     BulkAccountIter, FlatStateSlotOpener, InlineMerkleV2PrefetchHandle, InlineMerkleV2Session,
@@ -3795,10 +3796,16 @@ impl EthrexDbHybridReadView {
             return None;
         }
         let arena = self.ira_arena.get_or_init(|| {
+            let mut config = IraArenaConfig::default();
+            // Never enable single-flight waiting on warm/non-recommended views (e.g., if a caller
+            // explicitly initializes an arena on a warm DRAM store).
+            if !self.ira_recommended {
+                config.inflight_wait_timeout = std::time::Duration::ZERO;
+            }
             Arc::new(IraReadArena::new(
                 self.state_snap.clone(),
                 self.code_slab.clone(),
-                IraArenaConfig::default(),
+                config,
                 Arc::clone(&self.ira_pins),
             ))
         });
@@ -3818,7 +3825,7 @@ impl Drop for EthrexDbHybridReadView {
                 let _ = std::io::Write::write_fmt(
                     &mut std::io::stderr(),
                     format_args!(
-                        "[IRA_TELEM] waves={} accts={} slots={} codes={} dedup={} capped={} cancel={} phits={} dhits={} prep_us={}\n",
+                        "[IRA_TELEM] waves={} accts={} slots={} codes={} dedup={} capped={} cancel={} phits={} dhits={} sfhits={} sfto={} prep_us={}\n",
                         st.waves_prepared,
                         st.accounts_prepared,
                         st.slots_prepared,
@@ -3828,6 +3835,8 @@ impl Drop for EthrexDbHybridReadView {
                         st.cancelled_waves,
                         st.primary_hits,
                         st.dynamic_hits,
+                        st.singleflight_hits,
+                        st.singleflight_timeouts,
                         st.prep_us,
                     ),
                 );
@@ -4829,6 +4838,16 @@ impl StorageBackend for EthrexDbHybridBackend {
         {
             let encoded = encode_raw_code_for_legacy_read(h, &raw);
             f(&encoded);
+            return Ok(true);
+        }
+        if table == ACCOUNT_CODE_METADATA
+            && let Some(slab) = self.state_store().code_slab()
+            && let Ok(h) = <[u8; 32]>::try_from(key)
+            && let Some(raw) = slab.get(H256(h)).map_err(map_db_err)?
+        {
+            let len = u64::try_from(raw.len())
+                .map_err(|_| StoreError::Custom("bytecode length overflow".to_string()))?;
+            f(&len.to_be_bytes());
             return Ok(true);
         }
         self.rocks.get_pinned_with(table, key, f)
@@ -6991,6 +7010,146 @@ mod tests {
         assert!(
             err.to_string().contains("ethrexdb.dat"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn code_slab_serves_account_code_metadata_with_rocksdb_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = EthrexDbHybridBackend::open_with_code_slab_env(
+            dir.path(),
+            16 * 1024 * 1024,
+            Some("1".to_string()),
+            None,
+        )
+        .expect("open hybrid backend with code slab");
+
+        // 1. Code written ONLY to CodeSlab (no ACCOUNT_CODE_METADATA row in RocksDB) must be
+        //    served via `StorageBackend` pinned metadata lookups (the `Store::get_code_metadata` path).
+        let slab_code =
+            ethrex_common::Bytes::from_static(b"\x60\x2a\x60\x00\x52\x60\x20\x60\x00\xf3");
+        let slab_hash = ethrex_common::utils::keccak(&slab_code);
+        let mut tx = backend.begin_write().expect("begin_write");
+        tx.put(
+            ACCOUNT_CODES,
+            slab_hash.as_bytes(),
+            &slab_code.encode_to_vec(),
+        )
+        .expect("put slab code");
+        tx.commit().expect("commit slab code");
+
+        let expected_slab_len = (slab_code.len() as u64).to_be_bytes();
+        let mut seen_backend = None;
+        assert!(
+            backend
+                .get_pinned_with(ACCOUNT_CODE_METADATA, slab_hash.as_bytes(), &mut |b| {
+                    seen_backend = Some(b.to_vec());
+                })
+                .expect("backend get_pinned_with")
+        );
+        assert_eq!(seen_backend.as_deref(), Some(expected_slab_len.as_slice()));
+
+        // `get_pinned_no_cache_with` must not populate CodeSlab's cache on metadata lookups;
+        // a slab-only code without a RocksDB metadata row returns `false` on the no-cache path.
+        assert!(
+            !backend
+                .get_pinned_no_cache_with(ACCOUNT_CODE_METADATA, slab_hash.as_bytes(), &mut |_| {})
+                .expect("backend get_pinned_no_cache_with")
+        );
+
+        // 1b. Empty code (len == 0) and EIP-7702 delegation indicator (0xef0100 || 20B addr, len == 23)
+        //     must report exact raw lengths via `ACCOUNT_CODE_METADATA`.
+        let empty_hash = *ethrex_common::constants::EMPTY_KECCAK_HASH;
+        let mut seen_empty = None;
+        assert!(
+            backend
+                .get_pinned_with(ACCOUNT_CODE_METADATA, empty_hash.as_bytes(), &mut |b| {
+                    seen_empty = Some(b.to_vec());
+                })
+                .expect("backend empty code metadata")
+        );
+        assert_eq!(seen_empty.as_deref(), Some(0u64.to_be_bytes().as_slice()));
+
+        let mut eip7702_bytes = Vec::with_capacity(23);
+        eip7702_bytes.extend_from_slice(&[0xef, 0x01, 0x00]);
+        eip7702_bytes.extend_from_slice(&[0x42u8; 20]);
+        let eip7702_code = ethrex_common::Bytes::from(eip7702_bytes);
+        let eip7702_hash = ethrex_common::utils::keccak(&eip7702_code);
+        let mut tx_7702 = backend.begin_write().expect("begin_write 7702");
+        tx_7702
+            .put(
+                ACCOUNT_CODES,
+                eip7702_hash.as_bytes(),
+                &eip7702_code.encode_to_vec(),
+            )
+            .expect("put 7702 code");
+        tx_7702.commit().expect("commit 7702 code");
+        let mut seen_7702 = None;
+        assert!(
+            backend
+                .get_pinned_with(ACCOUNT_CODE_METADATA, eip7702_hash.as_bytes(), &mut |b| {
+                    seen_7702 = Some(b.to_vec());
+                })
+                .expect("backend 7702 metadata")
+        );
+        assert_eq!(seen_7702.as_deref(), Some(23u64.to_be_bytes().as_slice()));
+
+        // 2. Legacy metadata present ONLY in RocksDB (absent from CodeSlab) must still fall back.
+        let legacy_hash = ethrex_common::H256::repeat_byte(0xab);
+        let legacy_len = 1337u64.to_be_bytes();
+        let mut tx2 = backend.begin_write().expect("begin_write legacy");
+        tx2.put(ACCOUNT_CODE_METADATA, legacy_hash.as_bytes(), &legacy_len)
+            .expect("put legacy metadata");
+        tx2.commit().expect("commit legacy metadata");
+
+        let mut seen_legacy = None;
+        assert!(
+            backend
+                .get_pinned_with(ACCOUNT_CODE_METADATA, legacy_hash.as_bytes(), &mut |b| {
+                    seen_legacy = Some(b.to_vec());
+                })
+                .expect("backend legacy fallback")
+        );
+        assert_eq!(seen_legacy.as_deref(), Some(legacy_len.as_slice()));
+
+        let mut seen_legacy_nc = None;
+        assert!(
+            backend
+                .get_pinned_no_cache_with(ACCOUNT_CODE_METADATA, legacy_hash.as_bytes(), &mut |b| {
+                    seen_legacy_nc = Some(b.to_vec());
+                })
+                .expect("backend legacy no-cache fallback")
+        );
+        assert_eq!(seen_legacy_nc.as_deref(), Some(legacy_len.as_slice()));
+
+        // 3. Snapshot views read RocksDB MVCC snapshots directly: pre-snapshot RocksDB metadata
+        //    is visible while post-snapshot commits remain isolated.
+        let snap = backend.begin_snapshot_read().expect("begin_snapshot_read");
+        assert_eq!(
+            snap.get(ACCOUNT_CODE_METADATA, legacy_hash.as_bytes())
+                .expect("snapshot pre-existing metadata"),
+            Some(legacy_len.to_vec())
+        );
+        let post_snap_code = ethrex_common::Bytes::from_static(b"\x60\x01\x60\x00\xf3");
+        let post_snap_hash = ethrex_common::utils::keccak(&post_snap_code);
+        let mut tx3 = backend.begin_write().expect("begin_write post snap");
+        tx3.put(
+            ACCOUNT_CODES,
+            post_snap_hash.as_bytes(),
+            &post_snap_code.encode_to_vec(),
+        )
+        .expect("put post snap code");
+        tx3.put(
+            ACCOUNT_CODE_METADATA,
+            post_snap_hash.as_bytes(),
+            &(post_snap_code.len() as u64).to_be_bytes(),
+        )
+        .expect("put post snap metadata");
+        tx3.commit().expect("commit post snap code");
+        assert_eq!(
+            snap.get(ACCOUNT_CODE_METADATA, post_snap_hash.as_bytes())
+                .expect("snapshot metadata lookup"),
+            None
         );
     }
 

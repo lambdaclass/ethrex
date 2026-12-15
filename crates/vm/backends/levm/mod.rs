@@ -14341,6 +14341,26 @@ impl LEVM {
             let trigger_read_ahead = !is_amsterdam && !is_lstar && matches!(vm_type, VMType::L1);
             ReadAheadWatch::start(w, trigger_read_ahead)
         });
+        // Pre-warm the deterministic EIP-4788 / EIP-2935 protocol ring-buffer slots in one
+        // parallel batch on cold L1 pipeline blocks before `prepare_block` runs serially.
+        // Scoped to `warmed.is_some()` so standalone/witness paths never emit speculative store
+        // reads (and parallel BAL blocks already warm all BAL slots synchronously upfront).
+        #[cfg(feature = "rayon")]
+        if warmed.is_some() && matches!(vm_type, VMType::L1) && store_reads_are_cold() {
+            let fork = chain_config.fork(block.header.timestamp);
+            let (sys_slots, sys_len) = protocol_system_storage_slots(&block.header, fork, vm_type);
+            if sys_len > 0 {
+                let mut uncached: Vec<(Address, H256)> = Vec::with_capacity(sys_len);
+                for (addr, key) in sys_slots[..sys_len].iter().flatten().copied() {
+                    if db.store.cached_storage_value(addr, key).is_none() {
+                        uncached.push((addr, key));
+                    }
+                }
+                if !uncached.is_empty() {
+                    let _ = db.store.prefetch_storage_batched(&uncached, false);
+                }
+            }
+        }
         Self::prepare_block(block, db, vm_type, crypto)?;
         // Publish system-contract writes (EIP-4788 / EIP-2935) into the committed overlay
         // so Wave-2 workers re-warming transactions that read those slots see the updated values.
@@ -17254,6 +17274,18 @@ impl LEVM {
         ] {
             push_a(sys_addr);
         }
+        {
+            let fork = block_chain_config.fork(block.header.timestamp);
+            let (sys_slots, sys_len) = protocol_system_storage_slots(&block.header, fork, vm_type);
+            for (addr, k) in sys_slots[..sys_len].iter().flatten().copied() {
+                if static_slots.len() < MAX_IRA_FEEDER_STATIC_SLOTS
+                    && seen_s.insert((addr, k))
+                    && feeder_store.cached_storage_value(addr, k).is_none()
+                {
+                    static_slots.push((addr, k));
+                }
+            }
+        }
         for w in block.body.withdrawals.iter().flatten() {
             push_a(w.address);
             if seen_dirty.insert(w.address) {
@@ -19067,6 +19099,14 @@ impl LEVM {
                 }
 
                 let mut has_slot_cap = true;
+                let (sys_slots, sys_len) =
+                    protocol_system_storage_slots(&block.header, block_fork, vm_type);
+                for (addr, key) in sys_slots[..sys_len].iter().flatten().copied() {
+                    if !has_slot_cap {
+                        break;
+                    }
+                    has_slot_cap = record_slot(addr, key);
+                }
                 let mut access_entry_visits = 0usize;
                 let mut access_slot_visits = 0usize;
                 let mut auth_visits = 0usize;
@@ -22540,6 +22580,48 @@ impl LEVM {
     }
 }
 
+/// Returns the deterministic protocol-mandated ring-buffer storage slots touched by
+/// [`LEVM::prepare_block`] for EIP-4788 (`BEACON_ROOTS_ADDRESS`) and EIP-2935
+/// (`HISTORY_STORAGE_ADDRESS`). Protocol system contracts ONLY — never user contracts.
+#[cfg(any(feature = "rayon", test))]
+#[inline]
+fn protocol_system_storage_slots(
+    block_header: &BlockHeader,
+    fork: Fork,
+    vm_type: VMType,
+) -> ([Option<(Address, H256)>; 3], usize) {
+    #[inline]
+    fn u64_slot_be(val: u64) -> H256 {
+        let mut be = [0u8; 32];
+        be[24..].copy_from_slice(&val.to_be_bytes());
+        H256::from(be)
+    }
+
+    let mut out = [None; 3];
+    let mut len = 0usize;
+    if !matches!(vm_type, VMType::L1) || block_header.number == 0 {
+        return (out, 0);
+    }
+    if block_header.parent_beacon_block_root.is_some() && fork >= Fork::Cancun {
+        const EIP4788_HISTORY_BUFFER_LENGTH: u64 = 8191;
+        let ts_idx = block_header.timestamp % EIP4788_HISTORY_BUFFER_LENGTH;
+        out[len] = Some((BEACON_ROOTS_ADDRESS.address, u64_slot_be(ts_idx)));
+        len += 1;
+        out[len] = Some((
+            BEACON_ROOTS_ADDRESS.address,
+            u64_slot_be(ts_idx + EIP4788_HISTORY_BUFFER_LENGTH),
+        ));
+        len += 1;
+    }
+    if fork >= Fork::Prague {
+        const EIP2935_HISTORY_SERVE_WINDOW: u64 = 8191;
+        let slot_idx = (block_header.number - 1) % EIP2935_HISTORY_SERVE_WINDOW;
+        out[len] = Some((HISTORY_STORAGE_ADDRESS.address, u64_slot_be(slot_idx)));
+        len += 1;
+    }
+    (out, len)
+}
+
 pub fn generic_system_contract_levm(
     block_header: &BlockHeader,
     calldata: Bytes,
@@ -23459,6 +23541,63 @@ mod system_call_coinbase_tests {
     #[test]
     fn history_address_coinbase_preserves_history_storage_write() {
         assert_history_write_emitted(HISTORY_STORAGE_ADDRESS.address);
+    }
+
+    #[test]
+    fn protocol_system_storage_slots_match_eip4788_and_eip2935() {
+        let header = BlockHeader {
+            number: 26_539_906,
+            timestamp: 1_760_000_000,
+            parent_beacon_block_root: Some(H256::repeat_byte(0x11)),
+            ..Default::default()
+        };
+
+        // Pre-Cancun (Shanghai): neither EIP-4788 nor EIP-2935 is active.
+        let (_, len) = protocol_system_storage_slots(&header, Fork::Shanghai, VMType::L1);
+        assert_eq!(len, 0);
+
+        // Cancun: EIP-4788 only (2 ring-buffer slots).
+        let (slots, len) = protocol_system_storage_slots(&header, Fork::Cancun, VMType::L1);
+        assert_eq!(len, 2);
+        let expected_ts_idx = header.timestamp % 8191;
+        let expected_ts_slot = H256::from(U256::from(expected_ts_idx).to_big_endian());
+        let expected_root_slot = H256::from(U256::from(expected_ts_idx + 8191).to_big_endian());
+        assert_eq!(
+            slots[0],
+            Some((BEACON_ROOTS_ADDRESS.address, expected_ts_slot))
+        );
+        assert_eq!(
+            slots[1],
+            Some((BEACON_ROOTS_ADDRESS.address, expected_root_slot))
+        );
+
+        // Prague+: EIP-4788 (2 slots) + EIP-2935 (1 slot).
+        let (slots, len) = protocol_system_storage_slots(&header, Fork::Prague, VMType::L1);
+        assert_eq!(len, 3);
+        let expected_hist_slot = H256::from(U256::from((header.number - 1) % 8191).to_big_endian());
+        assert_eq!(
+            slots[2],
+            Some((HISTORY_STORAGE_ADDRESS.address, expected_hist_slot))
+        );
+
+        // Block 0 (genesis) on Cancun/Prague produces 0 slots even with a zero beacon root
+        // (neither EIP-4788 nor EIP-2935 runs on genesis, and no underflow on number - 1).
+        let genesis = BlockHeader {
+            number: 0,
+            timestamp: 0,
+            parent_beacon_block_root: Some(H256::zero()),
+            ..Default::default()
+        };
+        let (_, len) = protocol_system_storage_slots(&genesis, Fork::Prague, VMType::L1);
+        assert_eq!(len, 0);
+
+        // L2 VM produces 0 slots.
+        let (_, len) = protocol_system_storage_slots(
+            &header,
+            Fork::Prague,
+            VMType::L2(ethrex_common::types::fee_config::FeeConfig::default()),
+        );
+        assert_eq!(len, 0);
     }
 }
 

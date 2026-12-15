@@ -20,8 +20,8 @@
 //! - RAII pin guards guarantee `active_prepared == 0` on cancel/drop and `active_snapshots == 0` on drop.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;
@@ -45,7 +45,13 @@ pub const DEFAULT_IRA_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Default maximum bytecodes retained in one block's read arena.
 pub const DEFAULT_IRA_MAX_CODES: usize = 512;
 /// Cooperative cancellation chunk size (combined accounts + slots) for `multi_get_mixed_direct_with_stats`.
-pub const DEFAULT_IRA_BATCH_CHUNK: usize = 1_024;
+/// Kept at 256 keys to match `io_uring` `read_pages_streaming` depth while publishing chunks
+/// progressively so colliding readers wake early without head-of-line delay.
+pub const DEFAULT_IRA_BATCH_CHUNK: usize = 256;
+/// Default bounded wait for a reader colliding with an in-flight Ira fetch wave.
+/// Short enough to cap worst-case wait latency (~250 µs approximate bound under
+/// `Condvar::wait_timeout` semantics) while coalescing finishing 256-key `io_uring` chunks.
+pub const DEFAULT_IRA_INFLIGHT_WAIT_TIMEOUT: Duration = Duration::from_micros(250);
 
 const DYNAMIC_SHARDS: usize = 32;
 const APPROX_ACCOUNT_ENTRY_BYTES: usize = 160;
@@ -92,6 +98,9 @@ pub struct IraArenaConfig {
     pub max_codes: usize,
     /// Max combined (accounts + slots) keys per `multi_get_mixed_direct_with_stats` call.
     pub batch_chunk: usize,
+    /// Bounded timeout for single-flight coalescing on an in-flight fetch wave.
+    /// Set to `Duration::ZERO` to disable single-flight waiting.
+    pub inflight_wait_timeout: Duration,
 }
 
 impl Default for IraArenaConfig {
@@ -101,6 +110,7 @@ impl Default for IraArenaConfig {
             max_bytes: DEFAULT_IRA_MAX_BYTES,
             max_codes: DEFAULT_IRA_MAX_CODES,
             batch_chunk: DEFAULT_IRA_BATCH_CHUNK,
+            inflight_wait_timeout: DEFAULT_IRA_INFLIGHT_WAIT_TIMEOUT,
         }
     }
 }
@@ -195,6 +205,8 @@ pub struct IraArenaStats {
     pub cancelled_waves: AtomicU64,
     pub primary_hits: AtomicU64,
     pub dynamic_hits: AtomicU64,
+    pub singleflight_hits: AtomicU64,
+    pub singleflight_timeouts: AtomicU64,
     pub misses: AtomicU64,
     pub prep_us: AtomicU64,
 }
@@ -211,6 +223,8 @@ pub struct IraArenaStatsSnapshot {
     pub cancelled_waves: u64,
     pub primary_hits: u64,
     pub dynamic_hits: u64,
+    pub singleflight_hits: u64,
+    pub singleflight_timeouts: u64,
     pub misses: u64,
     pub prep_us: u64,
 }
@@ -227,6 +241,8 @@ impl IraArenaStats {
             cancelled_waves: self.cancelled_waves.load(Ordering::Relaxed),
             primary_hits: self.primary_hits.load(Ordering::Relaxed),
             dynamic_hits: self.dynamic_hits.load(Ordering::Relaxed),
+            singleflight_hits: self.singleflight_hits.load(Ordering::Relaxed),
+            singleflight_timeouts: self.singleflight_timeouts.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
             prep_us: self.prep_us.load(Ordering::Relaxed),
         }
@@ -248,6 +264,136 @@ struct DynamicShard {
     slots: FxHashMap<([u8; 32], [u8; 32]), Option<CommonU256>>,
 }
 
+/// Completion signal for one active `prepare_primary` or `prepare_mixed_batch` I/O wave.
+///
+/// Lock ordering: `state` is a leaf lock — NEVER held while acquiring `lifecycle`,
+/// `dynamic_shards`, `inflight_shards`, or `codes`.
+struct InFlightWave {
+    done: AtomicBool,
+    state: Mutex<bool>,
+    cv: Condvar,
+    #[cfg(test)]
+    waiters_entered: AtomicUsize,
+}
+
+impl InFlightWave {
+    fn new() -> Self {
+        Self {
+            done: AtomicBool::new(false),
+            state: Mutex::new(false),
+            cv: Condvar::new(),
+            #[cfg(test)]
+            waiters_entered: AtomicUsize::new(0),
+        }
+    }
+
+    fn finish(&self) {
+        self.done.store(true, Ordering::Release);
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *g = true;
+        self.cv.notify_all();
+    }
+
+    /// Waits up to approximately `timeout` (`Condvar::wait_timeout` semantics) for this wave to
+    /// publish/finish or for `arena_cancelled` to trip.
+    /// Returns `true` iff the wave finished before timing out and the arena was not cancelled.
+    fn wait_bounded(&self, timeout: Duration, arena_cancelled: &AtomicBool) -> bool {
+        if self.done.load(Ordering::Acquire) {
+            return !arena_cancelled.load(Ordering::Acquire);
+        }
+        if timeout.is_zero() || arena_cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        let deadline = Instant::now() + timeout;
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(test)]
+        self.waiters_entered.fetch_add(1, Ordering::Release);
+        while !*g && !arena_cancelled.load(Ordering::Acquire) {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if rem.is_zero() {
+                return false;
+            }
+            let (next_g, wait_res) = self
+                .cv
+                .wait_timeout(g, rem)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g = next_g;
+            if wait_res.timed_out() {
+                return *g && !arena_cancelled.load(Ordering::Acquire);
+            }
+        }
+        *g && !arena_cancelled.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Default)]
+struct InFlightShard {
+    accounts: FxHashMap<[u8; 32], Arc<InFlightWave>>,
+    slots: FxHashMap<([u8; 32], [u8; 32]), Arc<InFlightWave>>,
+}
+
+/// RAII cleanup guard for an active in-flight wave registration.
+///
+/// Guarantees that on normal return (AFTER publication), error, cancellation, or panic unwind:
+/// 1. Every key registered by this wave is removed from `inflight_shards` (matched by `Arc::ptr_eq`),
+/// 2. `inflight_entries` is decremented by the exact number of removed keys, and
+/// 3. `wave.finish()` wakes every waiting reader.
+///
+/// Never acquires `lifecycle`, preventing any lock-order cycle with `cancel_and_release()`.
+struct InFlightGuard<'a> {
+    arena: &'a IraReadArena,
+    wave: Arc<InFlightWave>,
+    acct_shards: [Vec<[u8; 32]>; DYNAMIC_SHARDS],
+    slot_shards: [Vec<([u8; 32], [u8; 32])>; DYNAMIC_SHARDS],
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut removed = 0usize;
+        for idx in 0..DYNAMIC_SHARDS {
+            let accts = &self.acct_shards[idx];
+            let slots = &self.slot_shards[idx];
+            if accts.is_empty() && slots.is_empty() {
+                continue;
+            }
+            if let Ok(mut g) = self.arena.inflight_shards[idx].write() {
+                for k in accts {
+                    if g.accounts
+                        .get(k)
+                        .is_some_and(|existing| Arc::ptr_eq(existing, &self.wave))
+                    {
+                        g.accounts.remove(k);
+                        removed += 1;
+                    }
+                }
+                for k in slots {
+                    if g.slots
+                        .get(k)
+                        .is_some_and(|existing| Arc::ptr_eq(existing, &self.wave))
+                    {
+                        g.slots.remove(k);
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        if removed > 0 {
+            self.arena
+                .inflight_entries
+                .fetch_sub(removed, Ordering::AcqRel);
+        }
+        self.wave.finish();
+    }
+}
+
 /// Bounded, snapshot-pinned, cancellable block-local read arena shared across EVM execution,
 /// speculative warming/discovery, and BAL pre-resolution.
 pub struct IraReadArena {
@@ -259,12 +405,15 @@ pub struct IraReadArena {
     _snap_guard: SnapshotPinGuard,
     /// Fast lock-free cancellation check; transitions from `false` -> `true` under `lifecycle`.
     cancelled: AtomicBool,
-    /// Serializes terminal cancellation against final publication of primary, dynamic, and code
-    /// entries. Lock ordering invariant: `lifecycle` is ALWAYS acquired before any shard/code lock.
+    /// Serializes terminal cancellation against final publication of primary, dynamic, code,
+    /// and in-flight entries. Lock ordering invariant: `lifecycle` is ALWAYS acquired before any
+    /// shard/code/inflight lock.
     lifecycle: Mutex<bool>,
     primary: ArcSwapOption<PreparedPrimary>,
     dynamic_shards: Vec<RwLock<DynamicShard>>,
     dynamic_entries: AtomicUsize,
+    inflight_shards: Vec<RwLock<InFlightShard>>,
+    inflight_entries: AtomicUsize,
     codes: RwLock<FxHashMap<[u8; 32], Option<Bytes>>>,
     code_entries: AtomicUsize,
     /// Aggregate retained key count (primary + dynamic) bounded by `config.max_keys`.
@@ -311,8 +460,10 @@ impl IraReadArena {
         let parent_state_root = base_snap.state_root().0;
         let snap_guard = pins.acquire_snapshot();
         let mut dynamic_shards = Vec::with_capacity(DYNAMIC_SHARDS);
+        let mut inflight_shards = Vec::with_capacity(DYNAMIC_SHARDS);
         for _ in 0..DYNAMIC_SHARDS {
             dynamic_shards.push(RwLock::new(DynamicShard::default()));
+            inflight_shards.push(RwLock::new(InFlightShard::default()));
         }
         Self {
             parent_state_root,
@@ -326,6 +477,8 @@ impl IraReadArena {
             primary: ArcSwapOption::empty(),
             dynamic_shards,
             dynamic_entries: AtomicUsize::new(0),
+            inflight_shards,
+            inflight_entries: AtomicUsize::new(0),
             codes: RwLock::new(FxHashMap::default()),
             code_entries: AtomicUsize::new(0),
             retained_keys: AtomicUsize::new(0),
@@ -586,6 +739,42 @@ impl IraReadArena {
             g.clear();
             self.release_budget(0, released_bytes);
         }
+        // Clear all active in-flight registrations under `lifecycle` and wake every waiter
+        // after releasing `lifecycle`.
+        let mut waves_to_wake: Vec<Arc<InFlightWave>> = Vec::new();
+        if self.inflight_entries.load(Ordering::Acquire) > 0 {
+            let mut removed = 0usize;
+            for shard in &self.inflight_shards {
+                if let Ok(mut g) = shard.write() {
+                    removed = removed
+                        .saturating_add(g.accounts.len())
+                        .saturating_add(g.slots.len());
+                    for (_, w) in g.accounts.drain() {
+                        if !waves_to_wake
+                            .iter()
+                            .any(|existing| Arc::ptr_eq(existing, &w))
+                        {
+                            waves_to_wake.push(w);
+                        }
+                    }
+                    for (_, w) in g.slots.drain() {
+                        if !waves_to_wake
+                            .iter()
+                            .any(|existing| Arc::ptr_eq(existing, &w))
+                        {
+                            waves_to_wake.push(w);
+                        }
+                    }
+                }
+            }
+            if removed > 0 {
+                self.inflight_entries.fetch_sub(removed, Ordering::AcqRel);
+            }
+        }
+        drop(guard);
+        for w in waves_to_wake {
+            w.finish();
+        }
     }
 
     /// Prepares the primary immutable `EthrexStateView::prepare_reads` wave (one ascending
@@ -688,11 +877,18 @@ impl IraReadArena {
                 self.stats.cancelled_waves.fetch_add(1, Ordering::Relaxed);
                 return Ok(false);
             }
+            let inflight_guard = self.register_inflight(&accts_vec, &slots_vec);
+            if self.is_cancelled(Some(cancel)) {
+                drop(inflight_guard);
+                self.stats.cancelled_waves.fetch_add(1, Ordering::Relaxed);
+                return Ok(false);
+            }
             let view = EthrexStateView::new(self.base_snap.clone());
             let Some(prepared) = view
                 .prepare_reads(&accts_vec, &slots_vec, avail_keys, cancel)
                 .map_err(map_db_err)?
             else {
+                drop(inflight_guard);
                 self.stats.cancelled_waves.fetch_add(1, Ordering::Relaxed);
                 return Ok(false);
             };
@@ -707,6 +903,7 @@ impl IraReadArena {
             if *lifecycle_guard || self.is_cancelled(Some(cancel)) {
                 drop(lifecycle_guard);
                 drop(prepared);
+                drop(inflight_guard);
                 self.stats.cancelled_waves.fetch_add(1, Ordering::Relaxed);
                 return Ok(false);
             }
@@ -724,6 +921,7 @@ impl IraReadArena {
             if !self.try_reserve_budget(extra_keys, extra_bytes) {
                 drop(lifecycle_guard);
                 drop(prepared);
+                drop(inflight_guard);
                 self.stats
                     .budget_capped_keys
                     .fetch_add(planned_keys as u64, Ordering::Relaxed);
@@ -744,6 +942,8 @@ impl IraReadArena {
             let refund_bytes = old_bytes.saturating_sub(planned_bytes);
             self.release_budget(refund_keys, refund_bytes);
             drop(lifecycle_guard);
+            // Release in-flight guard ONLY AFTER `primary` is visible so waking readers hit it.
+            drop(inflight_guard);
             drop(replaced);
 
             self.stats.waves_prepared.fetch_add(1, Ordering::Relaxed);
@@ -1008,8 +1208,15 @@ impl IraReadArena {
             a_off += a_take;
             s_off += s_take;
 
+            let inflight_guard = self.register_inflight(ac, sc);
+            if self.is_cancelled(cancel) {
+                drop(inflight_guard);
+                self.stats.cancelled_waves.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
             let (a_res, s_res, _stats) = self.base_snap.multi_get_mixed_direct_with_stats(ac, sc);
             if a_res.len() != ac.len() || s_res.len() != sc.len() {
+                drop(inflight_guard);
                 return Err(StoreError::Custom(format!(
                     "ethrexdb ira_arena: mixed batch cardinality mismatch (accts {}!={}, slots {}!={})",
                     a_res.len(),
@@ -1018,6 +1225,8 @@ impl IraReadArena {
                     sc.len()
                 )));
             }
+            let chunk_a_start = fetched_accts.len();
+            let chunk_s_start = fetched_slots.len();
             for r in a_res {
                 fetched_accts.push(r.map_err(map_db_err)?.map(convert_db_account));
             }
@@ -1027,15 +1236,23 @@ impl IraReadArena {
                         .map(|be| CommonU256::from_big_endian(&be)),
                 );
             }
+            if !self.is_cancelled(cancel) {
+                // Publish each completed chunk progressively BEFORE dropping `inflight_guard` so
+                // colliding readers wake immediately into a `dynamic_shards` hit.
+                self.publish_dynamic(
+                    ac,
+                    &fetched_accts[chunk_a_start..],
+                    sc,
+                    &fetched_slots[chunk_s_start..],
+                );
+            }
+            drop(inflight_guard);
         }
 
         if self.is_cancelled(cancel) {
             self.stats.cancelled_waves.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         }
-
-        // Publish newly resolved misses into bounded dynamic shards (serialized with cancel).
-        self.publish_dynamic(&miss_accts, &fetched_accts, &miss_slots, &fetched_slots);
 
         for (out_idx, midx) in acct_miss_pos {
             acct_out[out_idx] = fetched_accts[midx];
@@ -1071,6 +1288,103 @@ impl IraReadArena {
             .read()
             .ok()
             .and_then(|g| g.slots.get(&(*ah, *sh)).copied())
+    }
+
+    #[inline]
+    fn lookup_inflight_account(&self, ah: &[u8; 32]) -> Option<Arc<InFlightWave>> {
+        let shard = &self.inflight_shards[acct_shard_idx(ah)];
+        shard.read().ok().and_then(|g| g.accounts.get(ah).cloned())
+    }
+
+    #[inline]
+    fn lookup_inflight_slot(&self, ah: &[u8; 32], sh: &[u8; 32]) -> Option<Arc<InFlightWave>> {
+        let shard = &self.inflight_shards[slot_shard_idx(ah, sh)];
+        shard
+            .read()
+            .ok()
+            .and_then(|g| g.slots.get(&(*ah, *sh)).cloned())
+    }
+
+    /// Registers a wave's keys into `inflight_shards` serialized with `cancel_and_release()`.
+    /// Returns `None` if single-flight waiting is disabled (`inflight_wait_timeout == 0`),
+    /// the arena is already cancelled, or no vacant keys were registered.
+    fn register_inflight(
+        &self,
+        accts: &[AccountHash],
+        slots: &[(AccountHash, SlotHash)],
+    ) -> Option<InFlightGuard<'_>> {
+        if self.config.inflight_wait_timeout.is_zero()
+            || (accts.is_empty() && slots.is_empty())
+            || self.cancelled.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let lifecycle_guard = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *lifecycle_guard || self.cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+
+        let wave = Arc::new(InFlightWave::new());
+        let mut acct_shards: [Vec<[u8; 32]>; DYNAMIC_SHARDS] = std::array::from_fn(|_| Vec::new());
+        let mut slot_shards: [Vec<([u8; 32], [u8; 32])>; DYNAMIC_SHARDS] =
+            std::array::from_fn(|_| Vec::new());
+
+        for ah in accts {
+            let k = ah.0.0;
+            acct_shards[acct_shard_idx(&k)].push(k);
+        }
+        for &(ah, sh) in slots {
+            let k = (ah.0.0, sh.0.0);
+            slot_shards[slot_shard_idx(&k.0, &k.1)].push(k);
+        }
+
+        let mut inserted = 0usize;
+        for idx in 0..DYNAMIC_SHARDS {
+            if acct_shards[idx].is_empty() && slot_shards[idx].is_empty() {
+                continue;
+            }
+            if let Ok(mut g) = self.inflight_shards[idx].write() {
+                acct_shards[idx].retain(|&k| {
+                    if let std::collections::hash_map::Entry::Vacant(e) = g.accounts.entry(k) {
+                        e.insert(Arc::clone(&wave));
+                        inserted += 1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                slot_shards[idx].retain(|&k| {
+                    if let std::collections::hash_map::Entry::Vacant(e) = g.slots.entry(k) {
+                        e.insert(Arc::clone(&wave));
+                        inserted += 1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            } else {
+                acct_shards[idx].clear();
+                slot_shards[idx].clear();
+            }
+        }
+        if inserted > 0 {
+            self.inflight_entries.fetch_add(inserted, Ordering::Release);
+        }
+        drop(lifecycle_guard);
+
+        if inserted == 0 {
+            wave.finish();
+            return None;
+        }
+        Some(InFlightGuard {
+            arena: self,
+            wave,
+            acct_shards,
+            slot_shards,
+        })
     }
 
     fn publish_dynamic(
@@ -1158,7 +1472,7 @@ impl IraReadArena {
     }
 
     /// Point account lookup served from `dynamic` -> `primary` (`EthrexStateView::prepare_reads`)
-    /// -> pinned `base_snap`.
+    /// -> bounded single-flight coalesce on an in-flight wave -> pinned `base_snap`.
     #[inline]
     pub fn get_account(
         &self,
@@ -1172,19 +1486,54 @@ impl IraReadArena {
             return Ok(cached);
         }
         let primary = self.primary.load();
-        if let Some(ref p) = *primary {
-            if p.acct_keys.contains(hashed_addr) {
-                self.stats.primary_hits.fetch_add(1, Ordering::Relaxed);
-                self.pins.total_primary_hits.fetch_add(1, Ordering::Relaxed);
-            } else {
-                self.stats.misses.fetch_add(1, Ordering::Relaxed);
-            }
+        if let Some(ref p) = *primary
+            && p.acct_keys.contains(hashed_addr)
+        {
+            self.stats.primary_hits.fetch_add(1, Ordering::Relaxed);
+            self.pins.total_primary_hits.fetch_add(1, Ordering::Relaxed);
             return p
                 .view
                 .get_account_direct(AccountHash(DbH256(*hashed_addr)))
                 .map(|opt| opt.map(convert_db_account))
                 .map_err(map_db_err);
         }
+        // Release any loaded primary guard BEFORE potentially blocking on an in-flight wave so
+        // `cancel_and_release()` can drop `active_prepared` immediately.
+        drop(primary);
+
+        if self.inflight_entries.load(Ordering::Acquire) > 0
+            && !self.cancelled.load(Ordering::Acquire)
+            && let Some(wave) = self.lookup_inflight_account(hashed_addr)
+        {
+            if wave.wait_bounded(self.config.inflight_wait_timeout, &self.cancelled) {
+                if self.dynamic_entries.load(Ordering::Acquire) > 0
+                    && let Some(cached) = self.lookup_dynamic_account(hashed_addr)
+                {
+                    self.stats.dynamic_hits.fetch_add(1, Ordering::Relaxed);
+                    self.stats.singleflight_hits.fetch_add(1, Ordering::Relaxed);
+                    self.pins.total_dynamic_hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(cached);
+                }
+                let primary_after = self.primary.load();
+                if let Some(ref p) = *primary_after
+                    && p.acct_keys.contains(hashed_addr)
+                {
+                    self.stats.primary_hits.fetch_add(1, Ordering::Relaxed);
+                    self.stats.singleflight_hits.fetch_add(1, Ordering::Relaxed);
+                    self.pins.total_primary_hits.fetch_add(1, Ordering::Relaxed);
+                    return p
+                        .view
+                        .get_account_direct(AccountHash(DbH256(*hashed_addr)))
+                        .map(|opt| opt.map(convert_db_account))
+                        .map_err(map_db_err);
+                }
+            } else if !self.cancelled.load(Ordering::Acquire) {
+                self.stats
+                    .singleflight_timeouts
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
         self.stats.misses.fetch_add(1, Ordering::Relaxed);
         self.base_snap
             .get_account_direct(AccountHash(DbH256(*hashed_addr)))
@@ -1193,7 +1542,7 @@ impl IraReadArena {
     }
 
     /// Point storage lookup served from `dynamic` -> `primary` (`EthrexStateView::prepare_reads`)
-    /// -> pinned `base_snap`.
+    /// -> bounded single-flight coalesce on an in-flight wave -> pinned `base_snap`.
     #[inline]
     pub fn get_storage(
         &self,
@@ -1208,13 +1557,11 @@ impl IraReadArena {
             return Ok(cached);
         }
         let primary = self.primary.load();
-        if let Some(ref p) = *primary {
-            if p.slot_keys.contains(&(*hashed_addr, *hashed_slot)) {
-                self.stats.primary_hits.fetch_add(1, Ordering::Relaxed);
-                self.pins.total_primary_hits.fetch_add(1, Ordering::Relaxed);
-            } else {
-                self.stats.misses.fetch_add(1, Ordering::Relaxed);
-            }
+        if let Some(ref p) = *primary
+            && p.slot_keys.contains(&(*hashed_addr, *hashed_slot))
+        {
+            self.stats.primary_hits.fetch_add(1, Ordering::Relaxed);
+            self.pins.total_primary_hits.fetch_add(1, Ordering::Relaxed);
             return p
                 .view
                 .get_storage_direct(
@@ -1224,6 +1571,44 @@ impl IraReadArena {
                 .map(|opt| opt.map(|be| CommonU256::from_big_endian(&be)))
                 .map_err(map_db_err);
         }
+        drop(primary);
+
+        if self.inflight_entries.load(Ordering::Acquire) > 0
+            && !self.cancelled.load(Ordering::Acquire)
+            && let Some(wave) = self.lookup_inflight_slot(hashed_addr, hashed_slot)
+        {
+            if wave.wait_bounded(self.config.inflight_wait_timeout, &self.cancelled) {
+                if self.dynamic_entries.load(Ordering::Acquire) > 0
+                    && let Some(cached) = self.lookup_dynamic_slot(hashed_addr, hashed_slot)
+                {
+                    self.stats.dynamic_hits.fetch_add(1, Ordering::Relaxed);
+                    self.stats.singleflight_hits.fetch_add(1, Ordering::Relaxed);
+                    self.pins.total_dynamic_hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(cached);
+                }
+                let primary_after = self.primary.load();
+                if let Some(ref p) = *primary_after
+                    && p.slot_keys.contains(&(*hashed_addr, *hashed_slot))
+                {
+                    self.stats.primary_hits.fetch_add(1, Ordering::Relaxed);
+                    self.stats.singleflight_hits.fetch_add(1, Ordering::Relaxed);
+                    self.pins.total_primary_hits.fetch_add(1, Ordering::Relaxed);
+                    return p
+                        .view
+                        .get_storage_direct(
+                            AccountHash(DbH256(*hashed_addr)),
+                            SlotHash(DbH256(*hashed_slot)),
+                        )
+                        .map(|opt| opt.map(|be| CommonU256::from_big_endian(&be)))
+                        .map_err(map_db_err);
+                }
+            } else if !self.cancelled.load(Ordering::Acquire) {
+                self.stats
+                    .singleflight_timeouts
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
         self.stats.misses.fetch_add(1, Ordering::Relaxed);
         self.base_snap
             .get_storage_direct(
@@ -1789,6 +2174,7 @@ mod tests {
             max_bytes: 4 * APPROX_ACCOUNT_ENTRY_BYTES,
             max_codes: 0,
             batch_chunk: 2,
+            ..IraArenaConfig::default()
         };
         {
             let (arena, fully_covered) = IraReadArena::from_bal(
@@ -1861,5 +2247,217 @@ mod tests {
         assert!(!parse_ira_arena_enabled_value(Some("FALSE")));
         assert!(!parse_ira_arena_enabled_value(Some("off")));
         assert!(!parse_ira_arena_enabled_value(Some("OFF")));
+    }
+
+    #[test]
+    fn ira_arena_singleflight_coalesces_publishes_and_never_deadlocks() {
+        let (_dir, db) = open_test_v2_db();
+        let ah = hash_address(Address::from_low_u64_be(42).as_fixed_bytes());
+        let sh = hash_slot(&CommonU256::from(7u64).to_big_endian());
+        let p0 = db.head_block();
+        commit_block(
+            &db,
+            p0,
+            1,
+            0x77,
+            vec![(ah, Some(mk_acct(9, 900)))],
+            vec![(ah, vec![(sh, Some(mk_u256(12345)))])],
+            vec![],
+        );
+
+        let pins = Arc::new(IraPinMetrics::default());
+
+        // 1. Coalescing hit: reader collides with an in-flight registration, waits until publisher
+        //    publishes + drops guard, and observes a single-flight dynamic hit with exact values.
+        {
+            let cfg = IraArenaConfig {
+                inflight_wait_timeout: Duration::from_millis(200),
+                ..IraArenaConfig::default()
+            };
+            let arena = Arc::new(IraReadArena::new(
+                db.begin_read(At::Head).unwrap(),
+                None,
+                cfg,
+                Arc::clone(&pins),
+            ));
+            let guard = arena
+                .register_inflight(&[ah], &[(ah, sh)])
+                .expect("inflight guard");
+            let wave = Arc::clone(&guard.wave);
+            assert_eq!(arena.inflight_entries.load(Ordering::Acquire), 2);
+
+            let arena_r = Arc::clone(&arena);
+            let reader = std::thread::spawn(move || {
+                let acct = arena_r.get_account(&ah.0.0).expect("get_account").unwrap();
+                let slot = arena_r
+                    .get_storage(&ah.0.0, &sh.0.0)
+                    .expect("get_storage")
+                    .unwrap();
+                (acct, slot)
+            });
+
+            // Deterministically wait until the reader actually enters `wait_bounded`.
+            let spin_deadline = Instant::now() + Duration::from_secs(2);
+            while wave.waiters_entered.load(Ordering::Acquire) == 0 {
+                assert!(
+                    Instant::now() < spin_deadline,
+                    "reader did not enter wait_bounded"
+                );
+                std::thread::yield_now();
+            }
+            // Publish results BEFORE dropping guard (exact production ordering).
+            arena.publish_dynamic(
+                &[ah],
+                &[Some(convert_db_account(mk_acct(9, 900)))],
+                &[(ah, sh)],
+                &[Some(CommonU256::from(12345u64))],
+            );
+            drop(guard);
+            assert_eq!(arena.inflight_entries.load(Ordering::Acquire), 0);
+
+            let (acct, slot) = reader.join().expect("reader join");
+            assert_eq!(acct.nonce, 9);
+            assert_eq!(acct.balance, CommonU256::from(900u64));
+            assert_eq!(slot, CommonU256::from(12345u64));
+            let st = arena.stats().snapshot();
+            assert!(
+                st.singleflight_hits >= 1,
+                "expected >=1 singleflight hit, got {st:?}"
+            );
+            assert_eq!(st.singleflight_timeouts, 0);
+        }
+
+        // 2. Bounded timeout fallback: if a wave never completes in time, reader MUST NOT deadlock
+        //    and MUST fall back conservatively to `base_snap` (never fabricating `None`).
+        {
+            let cfg = IraArenaConfig {
+                inflight_wait_timeout: Duration::from_millis(5),
+                ..IraArenaConfig::default()
+            };
+            let arena = Arc::new(IraReadArena::new(
+                db.begin_read(At::Head).unwrap(),
+                None,
+                cfg,
+                Arc::clone(&pins),
+            ));
+            let guard = arena
+                .register_inflight(&[ah], &[(ah, sh)])
+                .expect("inflight guard");
+            let acct = arena
+                .get_account(&ah.0.0)
+                .expect("fallback get_account")
+                .expect("must not fabricate None on timeout");
+            assert_eq!(acct.nonce, 9);
+            let slot = arena
+                .get_storage(&ah.0.0, &sh.0.0)
+                .expect("fallback get_storage")
+                .expect("must not fabricate None on timeout");
+            assert_eq!(slot, CommonU256::from(12345u64));
+            let st = arena.stats().snapshot();
+            assert_eq!(st.singleflight_timeouts, 2);
+            drop(guard);
+            assert_eq!(arena.inflight_entries.load(Ordering::Acquire), 0);
+        }
+
+        // 3. Cancellation wakes blocked readers immediately and leaves zero leaked entries/pins.
+        {
+            let cfg = IraArenaConfig {
+                inflight_wait_timeout: Duration::from_secs(5),
+                ..IraArenaConfig::default()
+            };
+            let arena = Arc::new(IraReadArena::new(
+                db.begin_read(At::Head).unwrap(),
+                None,
+                cfg,
+                Arc::clone(&pins),
+            ));
+            let guard = arena
+                .register_inflight(&[ah], &[(ah, sh)])
+                .expect("inflight guard");
+            let wave = Arc::clone(&guard.wave);
+            let arena_r = Arc::clone(&arena);
+            let reader = std::thread::spawn(move || {
+                let t0 = Instant::now();
+                let val = arena_r
+                    .get_storage(&ah.0.0, &sh.0.0)
+                    .expect("get_storage after cancel")
+                    .expect("must fall back to base_snap on cancel");
+                (val, t0.elapsed())
+            });
+            let spin_deadline = Instant::now() + Duration::from_secs(2);
+            while wave.waiters_entered.load(Ordering::Acquire) == 0 {
+                assert!(
+                    Instant::now() < spin_deadline,
+                    "reader did not enter wait_bounded before cancel"
+                );
+                std::thread::yield_now();
+            }
+            arena.cancel_and_release();
+            assert_eq!(arena.inflight_entries.load(Ordering::Acquire), 0);
+            let (val, elapsed) = reader.join().expect("reader join");
+            assert_eq!(val, CommonU256::from(12345u64));
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "cancel_and_release must wake waiter immediately (took {elapsed:?})"
+            );
+            // Dropping guard after cancel_and_release must not underflow `inflight_entries`.
+            drop(guard);
+            assert_eq!(arena.inflight_entries.load(Ordering::Acquire), 0);
+            // New registrations after cancel are rejected.
+            assert!(arena.register_inflight(&[ah], &[]).is_none());
+        }
+
+        // 4. Panic unwind safety: a panicking feeder thread drops `InFlightGuard` and wakes waiters.
+        {
+            let cfg = IraArenaConfig {
+                inflight_wait_timeout: Duration::from_secs(5),
+                ..IraArenaConfig::default()
+            };
+            let arena = Arc::new(IraReadArena::new(
+                db.begin_read(At::Head).unwrap(),
+                None,
+                cfg,
+                Arc::clone(&pins),
+            ));
+            let arena_f = Arc::clone(&arena);
+            let ready = Arc::new(Barrier::new(2));
+            let ready_f = Arc::clone(&ready);
+            let feeder = std::thread::spawn(move || {
+                let guard = arena_f
+                    .register_inflight(&[ah], &[])
+                    .expect("inflight guard");
+                let wave = Arc::clone(&guard.wave);
+                ready_f.wait();
+                let spin_deadline = Instant::now() + Duration::from_secs(2);
+                while wave.waiters_entered.load(Ordering::Acquire) == 0 {
+                    assert!(
+                        Instant::now() < spin_deadline,
+                        "reader did not enter wait_bounded before panic"
+                    );
+                    std::thread::yield_now();
+                }
+                panic!("simulated feeder panic");
+            });
+            ready.wait();
+            let t0 = Instant::now();
+            let acct = arena
+                .get_account(&ah.0.0)
+                .expect("get_account after feeder panic")
+                .expect("must fall back to base_snap after feeder panic");
+            assert_eq!(acct.nonce, 9);
+            assert!(
+                t0.elapsed() < Duration::from_secs(1),
+                "feeder panic unwind must wake waiter immediately"
+            );
+            let err = feeder.join().expect_err("feeder must panic");
+            let msg = err
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| err.downcast_ref::<String>().map(String::as_str));
+            assert_eq!(msg, Some("simulated feeder panic"));
+            assert_eq!(arena.inflight_entries.load(Ordering::Acquire), 0);
+        }
+
+        assert_eq!(pins.counts(), (0, 0));
     }
 }
