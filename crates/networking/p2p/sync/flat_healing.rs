@@ -1819,13 +1819,12 @@ fn pop_storage_prep_slot_batches(
 }
 
 /// Maximum aggregate lifetime estimated memory (bytes) held across all retained foreground and
-/// prefetched `FlatStorageHashIndex` structures during storage healing (`224 MiB <= 256 MiB`:
-/// `160 MiB` foreground and `64 MiB` background prefetch, with worst-case dense depth-4 index
-/// size ~28 MiB including fixed 16.5 KiB dirty bitsets). Concurrent in-flight builders are
-/// dynamically capped to `remaining_budget / WORST_CASE_SINGLE_STORAGE_INDEX_BYTES` so even
-/// simultaneous dense-index construction stays strictly within the 256 MiB combined ceiling.
+/// prefetched `FlatStorageHashIndex` structures during storage healing (`256 MiB`: `160 MiB`
+/// foreground + `96 MiB` background prefetch, with worst-case dense depth-4 index size ~28.6 MiB
+/// including fixed 16.5 KiB dirty bitsets). Pre-build atomic reservations (`32 MiB`/builder)
+/// guarantee retained + in-flight construction stay strictly within the 256 MiB combined ceiling.
 const MAX_STORAGE_HEAL_FG_INDEX_BYTES: usize = 160 * 1024 * 1024;
-const MAX_STORAGE_HEAL_PREFETCH_INDEX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_STORAGE_HEAL_PREFETCH_INDEX_BYTES: usize = 96 * 1024 * 1024;
 const WORST_CASE_SINGLE_STORAGE_INDEX_BYTES: usize = 32 * 1024 * 1024;
 
 /// Compute `(outer_wave_width, heavy_nibble_budget)` for storage-healing index prep.
@@ -2878,15 +2877,11 @@ pub async fn heal_flat_storage(
         )
         .await;
 
-        // Always cooperatively cancel (when ready or exiting) and deterministically drain the
-        // background prefetch task BEFORE returning or advancing so zero blocking tasks can leak!
-        if let Some((cancel_guard, ready_count_prefetch, handle)) = active_prefetch.take() {
-            let stop_now = !matches!(wave_res, Ok(true))
-                || escalated_this_pass.len() >= HEAVY_ESCALATION_EARLY_RETURN_BATCH
-                || ready_count_prefetch.load(Ordering::Acquire) >= STORAGE_HEAL_MIN_WAVE_TARGET;
-            if stop_now {
-                cancel_guard.0.store(true, Ordering::Release);
-            }
+        // Always cooperatively cancel once the foreground wave finishes and deterministically
+        // drain the background prefetch task BEFORE returning or advancing so zero blocking tasks
+        // leak and foreground healing never stalls behind an unfinished prefetch mega-contract!
+        if let Some((cancel_guard, _ready_count_prefetch, handle)) = active_prefetch.take() {
+            cancel_guard.0.store(true, Ordering::Release);
             let await_t0 = Instant::now();
             let join_res = handle.await;
             drop(cancel_guard);
@@ -4255,7 +4250,7 @@ mod tests {
                 17,
                 MAX_STORAGE_HEAL_PREFETCH_INDEX_BYTES
             ),
-            (1, 1)
+            (2, 1)
         );
         assert_eq!(
             storage_prep_wave_plan(false, false, 8, 16, 8, 10 * 1024 * 1024),

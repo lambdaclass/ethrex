@@ -4352,7 +4352,14 @@ impl SnapFlatStaging {
         }
 
         let mut idx = FlatStorageHashIndex::empty(depth);
-        idx.nodes.reserve(all_buckets.len().saturating_mul(2));
+        // Reserve space for the leaves plus their bounded ancestor count (capped at the exact
+        // depth-4 radix-16 tree maximum `69,905`, avoiding 2× over-allocation to 229k buckets).
+        let est_nodes = all_buckets
+            .len()
+            .saturating_add(all_buckets.len() / 15)
+            .saturating_add(16)
+            .min(storage_prefix_total_slots(depth));
+        idx.nodes.reserve(est_nodes);
         let mut buf = Vec::with_capacity(512);
         let mut active_parents: HashSet<Nibbles> = HashSet::new();
         for (bucket_path, summary) in all_buckets {
@@ -11906,6 +11913,37 @@ mod tests {
         let (runs, ov) = c2.prepare_shard(&st_stable, shard, lo, hi).unwrap();
         let mut iter = CachedStorageMergeIter::new(runs, ov, lo, hi).unwrap();
         assert_eq!(iter.next().unwrap().unwrap(), (acct_a, s2, U256::from(200)));
+    }
+
+    #[test]
+    fn dense_depth4_storage_hash_index_stays_under_32_mib_reservation() {
+        let depth = STORAGE_HASH_CACHE_DEPTH;
+        let max_slots = storage_prefix_total_slots(depth);
+        assert_eq!(max_slots, 69_905);
+        let mut idx = FlatStorageHashIndex::empty(depth);
+        idx.nodes.reserve(max_slots);
+        // Populate every leaf + ancestor slot to verify the worst-case dense footprint stays
+        // strictly below the 32 MiB pre-build reservation (`WORST_CASE_SINGLE_STORAGE_INDEX_BYTES`).
+        let mut leaf_count = 0usize;
+        for i in 0..(1usize << (depth * 4)) {
+            let p = leaf_idx_to_nibbles(i, depth);
+            idx.nodes.insert(p, (H256::zero(), SubtrieSummary::Empty));
+            leaf_count += 1;
+        }
+        assert_eq!(leaf_count, 65_536);
+        // Add all internal ancestors (depths 0..4 = 4,369 nodes).
+        for d in 0..depth {
+            for i in 0..(1usize << (d * 4)) {
+                let p = leaf_idx_to_nibbles(i, d);
+                idx.nodes.insert(p, (H256::zero(), SubtrieSummary::Empty));
+            }
+        }
+        assert_eq!(idx.nodes.len(), max_slots);
+        assert!(
+            idx.approx_memory_bytes() <= 32 * 1024 * 1024,
+            "dense depth-4 index estimate {} exceeded 32 MiB reservation",
+            idx.approx_memory_bytes()
+        );
     }
 
     #[test]
