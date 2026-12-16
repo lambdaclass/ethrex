@@ -3063,6 +3063,9 @@ async fn snap1_ethrexdb_direct_sync(
     let mut storage_accounts = AccountStorageRoots::default();
     storage_accounts.set_spill_dir(staging.verified_roots_spill_dir());
     storage_accounts.set_storage_response_budget(snap_storage_response_budget(datadir));
+    storage_accounts
+        .verified_storage_roots
+        .attach_staging(&staging);
     let mut history = pending.map(|h| h.hashes);
     let mut account_download_ms = 0u64;
     let mut storage_download_ms = 0u64;
@@ -3081,9 +3084,10 @@ async fn snap1_ethrexdb_direct_sync(
         // and stream ONLY missing code hashes + pending/reused counts — NEVER allocating the
         // 29M-entry `accounts_with_storage_root` `BTreeMap` (~3.13 GiB) because the sliding-window
         // `StagingPendingStorageCursor` streams unverified contracts straight from disk staging.
-        let verified_roots_map = resumed_progress
+        let mut verified_roots_map = resumed_progress
             .map(|p| p.verified_storage_roots)
             .unwrap_or_default();
+        verified_roots_map.attach_staging(&staging);
         let staging_scan = staging.clone();
         let store_scan = store.clone();
         let (code_tx, mut code_rx) = tokio::sync::mpsc::channel::<Vec<H256>>(8);
@@ -3098,8 +3102,8 @@ async fn snap1_ethrexdb_direct_sync(
         }
         let _cancel_resume_guard = CancelResumeOnDrop(cancel_resume.clone());
         let cancel_resume_worker = cancel_resume.clone();
-        let scan_handle = tokio::task::spawn_blocking(
-            move || -> Result<ResumedLists, SyncError> {
+        let scan_handle =
+            tokio::task::spawn_blocking(move || -> Result<ResumedLists, SyncError> {
                 let _guard = resume_guard;
                 const RESUME_CODE_CHUNK: usize = 4_096;
                 const RESUME_VERIFY_BATCH: usize = 16_384;
@@ -3127,20 +3131,27 @@ async fn snap1_ethrexdb_direct_sync(
                             let flush_verify_chunk =
                                 |chunk: &mut Vec<(H256, H256)>,
                                  pending: &mut u64,
-                                 reused: &mut u64|
+                                 reused: &mut u64,
+                                 pre_reserved: bool|
                                  -> Result<(), SyncError> {
                                     if chunk.is_empty() {
                                         return Ok(());
                                     }
-                                    let matches = verified_roots_map
-                                        .try_lookup_sorted_shard_batch(shard, chunk)
-                                        .map_err(|e| {
-                                            SyncError::FileSystem(format!(
-                                                "resumed verified roots batch read shard {shard}: {e}"
-                                            ))
-                                        })?;
-                                    for ((_, storage_root), matched) in
-                                        chunk.drain(..).zip(matches)
+                                    let matches = if pre_reserved {
+                                        verified_roots_map
+                                            .try_lookup_sorted_shard_batch_pre_reserved(
+                                                shard, chunk,
+                                            )
+                                    } else {
+                                        verified_roots_map
+                                            .try_lookup_sorted_shard_batch(shard, chunk)
+                                    }
+                                    .map_err(|e| {
+                                        SyncError::FileSystem(format!(
+                                            "resumed verified roots batch read shard {shard}: {e}"
+                                        ))
+                                    })?;
+                                    for ((_, storage_root), matched) in chunk.drain(..).zip(matches)
                                     {
                                         if matched == Some(storage_root) {
                                             *reused = reused.saturating_add(1);
@@ -3150,8 +3161,9 @@ async fn snap1_ethrexdb_direct_sync(
                                     }
                                     Ok(())
                                 };
-                            for (scanned, entry) in
-                                staging_scan.iter_account_shard_all(shard)?.enumerate()
+                            for (scanned, entry) in staging_scan
+                                .iter_account_shard_all_with_extra_fds(shard, extra_fds_per_shard)?
+                                .enumerate()
                             {
                                 if scanned.is_multiple_of(4_096)
                                     && cancel_resume_worker.load(Ordering::Acquire)
@@ -3166,6 +3178,7 @@ async fn snap1_ethrexdb_direct_sync(
                                             &mut verify_chunk,
                                             &mut shard_pending,
                                             &mut shard_reused,
+                                            true,
                                         )?;
                                     }
                                 }
@@ -3193,6 +3206,7 @@ async fn snap1_ethrexdb_direct_sync(
                                 &mut verify_chunk,
                                 &mut shard_pending,
                                 &mut shard_reused,
+                                false,
                             )?;
                             if !code_chunk.is_empty()
                                 && !cancel_resume_worker.load(Ordering::Acquire)
@@ -3216,8 +3230,7 @@ async fn snap1_ethrexdb_direct_sync(
                     reused = reused.saturating_add(shard_reused);
                 }
                 Ok((verified_roots_map, pending, reused))
-            },
-        );
+            });
 
         while let Some(chunk) = code_rx.recv().await {
             for code_hash in chunk {

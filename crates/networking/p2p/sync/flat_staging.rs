@@ -799,7 +799,7 @@ impl PendingSyncFile {
     }
 }
 
-struct FdReservationGuard {
+pub(crate) struct FdReservationGuard {
     budget: Arc<FdBudget>,
     count: usize,
 }
@@ -1798,6 +1798,16 @@ impl SnapFlatStaging {
     /// `/proc/self/fd` usage, accounts for FDs already reserved by concurrent operations (waiting
     /// on [`FdBudget::notify`] to serialize when tight), and fails explicitly if headroom remains
     /// insufficient after draining all unsynced FDs with zero concurrent reservations.
+    /// Reserve `count` transient FDs on behalf of an external staging collaborator (such as
+    /// `VerifiedStorageRoots` spill lookups and rewrites) so concurrent writers/compactions wait
+    /// cleanly on `reserved_fds > 0` instead of failing with `InsufficientHeadroom`.
+    pub(crate) fn reserve_external_fds(
+        &self,
+        count: usize,
+    ) -> Result<FdReservationGuard, SyncError> {
+        self.reserve_fds(false, 0, count, count)
+    }
+
     fn reserve_fds(
         &self,
         is_storage: bool,
@@ -2959,7 +2969,24 @@ impl SnapFlatStaging {
 
     /// Iterate all live accounts in a single shard in ascending order (for parallel 16-shard scans).
     pub fn iter_account_shard_all(&self, shard: usize) -> Result<LiveAccountIter, SyncError> {
-        self.open_account_shard_range(shard, H256::zero(), H256::repeat_byte(0xff))
+        self.open_account_shard_range_with_extra(shard, H256::zero(), H256::repeat_byte(0xff), 0)
+    }
+
+    /// Iterate all live accounts in a single shard while reserving `extra_fds` additional
+    /// descriptors inside the returned [`LiveAccountIter`]'s waitable streaming lease (e.g. `+1`
+    /// for spilled `VerifiedStorageRoots` batch reads during resume), compacting oversized shards
+    /// so `retained_runs + extra_fds` fits strictly within live headroom even at wave width `1`.
+    pub(crate) fn iter_account_shard_all_with_extra_fds(
+        &self,
+        shard: usize,
+        extra_fds: usize,
+    ) -> Result<LiveAccountIter, SyncError> {
+        self.open_account_shard_range_with_extra(
+            shard,
+            H256::zero(),
+            H256::repeat_byte(0xff),
+            extra_fds,
+        )
     }
 
     /// Iterate live accounts in a single shard starting from inclusive `lo` in ascending order
@@ -2969,7 +2996,7 @@ impl SnapFlatStaging {
         shard: usize,
         lo: H256,
     ) -> Result<LiveAccountIter, SyncError> {
-        self.open_account_shard_range(shard, lo, H256::repeat_byte(0xff))
+        self.open_account_shard_range_with_extra(shard, lo, H256::repeat_byte(0xff), 0)
     }
 
     fn open_account_shard_range(
@@ -2977,6 +3004,16 @@ impl SnapFlatStaging {
         shard: usize,
         lo: H256,
         hi: H256,
+    ) -> Result<LiveAccountIter, SyncError> {
+        self.open_account_shard_range_with_extra(shard, lo, hi, 0)
+    }
+
+    fn open_account_shard_range_with_extra(
+        &self,
+        shard: usize,
+        lo: H256,
+        hi: H256,
+        extra_fds: usize,
     ) -> Result<LiveAccountIter, SyncError> {
         let mut compacted = false;
         loop {
@@ -2991,8 +3028,9 @@ impl SnapFlatStaging {
                     .filter(|r| r.max_key >= lo && r.min_key <= hi)
                     .count()
             };
-            let fd_guard = if needed > 0 {
-                match self.try_reserve_fds(false, shard, needed, needed)? {
+            let reserve_total = needed.saturating_add(extra_fds);
+            let fd_guard = if reserve_total > 0 {
+                match self.try_reserve_fds(false, shard, reserve_total, reserve_total)? {
                     FdReserveOutcome::Granted(guard) => Some(guard),
                     FdReserveOutcome::InsufficientHeadroom {
                         effective_avail,
@@ -3000,8 +3038,10 @@ impl SnapFlatStaging {
                     } => {
                         if !compacted && needed > 1 && effective_avail >= 3 {
                             compacted = true;
+                            let max_runs_fitting = effective_avail.saturating_sub(extra_fds).max(1);
                             let target_cap = effective_avail
                                 .saturating_sub(1)
+                                .min(max_runs_fitting)
                                 .clamp(1, needed.saturating_sub(1));
                             let _io_guard = self
                                 .account_io_lock(shard)?
@@ -3040,11 +3080,11 @@ impl SnapFlatStaging {
             let retained_file_sources = inner.open_file_source_count();
             drop(guard);
             // Atomically convert transient reservation into a streaming reader lease sized
-            // strictly to the retained open file sources (never overcharging filtered-out or
-            // exhausted runs).
-            let fd_lease = fd_guard.and_then(|g| {
-                g.convert_to_reader_lease(retained_file_sources, ReaderLeaseKind::Streaming)
-            });
+            // strictly to retained open file sources plus caller-requested `extra_fds` (never
+            // overcharging filtered-out or exhausted runs).
+            let lease_fds = retained_file_sources.saturating_add(extra_fds);
+            let fd_lease = fd_guard
+                .and_then(|g| g.convert_to_reader_lease(lease_fds, ReaderLeaseKind::Streaming));
             return Ok(LiveAccountIter {
                 inner,
                 _fd_lease: fd_lease,
@@ -10742,14 +10782,19 @@ mod tests {
             drop(persistent_cache);
             drop(occupied);
 
-            // Manifest commit + resume under `effective_avail = 4 < SHARD_COUNT (16)` with BOTH:
-            // (a) a genuinely 16-shard spilled populated `VerifiedStorageRoots`, and
-            // (b) a genuinely spilled, fully-tombstoned (`len() == 0, has_spilled_shards() == true`)
-            //     `VerifiedStorageRoots`.
+            // Manifest commit + resume under tight NOFILE with BOTH:
+            // (a) a genuinely 16-shard spilled populated `VerifiedStorageRoots` at `effective_avail = 4`,
+            // (b) a genuinely spilled, fully-tombstoned (`len() == 0 && has_spilled_shards()`)
+            //     `VerifiedStorageRoots` committed at the EXACT 1-FD boundary (`effective_avail = 1`),
+            //     proving `commit_manifest` reserves 1 FD and skips opening tombstoned spill files,
+            // (c) `iter_account_shard_all_with_extra_fds(shard, 1)` at `effective_avail = 3`
+            //     with a 3-run account shard compacting down to 2 runs so `2 + 1 = 3` fits strictly
+            //     within effective headroom without touching kernel slack!
             {
                 let spill_tmp = tempfile::tempdir().unwrap();
                 let mut verified =
                     VerifiedStorageRoots::with_spill_dir(spill_tmp.path().to_path_buf());
+                verified.attach_staging(&staging);
                 verified.set_test_spill_limits(4, 32);
                 let mut spilled_keys = Vec::new();
                 for shard in 0u8..16 {
@@ -10766,45 +10811,90 @@ mod tests {
                     }
                 }
                 assert!(verified.has_spilled_shards());
-                let _occupied = occupy_until_effective(4);
-                staging
-                    .commit_manifest(
-                        genesis_hash,
-                        true,
-                        999,
-                        H256::repeat_byte(0xAA),
-                        H256::repeat_byte(0xBB),
-                        &verified,
-                    )
-                    .unwrap();
-                let (_reopened, progress) =
-                    SnapFlatStaging::open_or_resume(tmp.path().to_path_buf(), genesis_hash)
+                {
+                    let _occupied = occupy_until_effective(4);
+                    staging
+                        .commit_manifest(
+                            genesis_hash,
+                            true,
+                            999,
+                            H256::repeat_byte(0xAA),
+                            H256::repeat_byte(0xBB),
+                            &verified,
+                        )
                         .unwrap();
-                let progress = progress.unwrap();
-                assert_eq!(progress.pivot_number, 999);
-                assert_eq!(progress.verified_storage_roots.len(), spilled_keys.len());
+                    let (_reopened, progress) =
+                        SnapFlatStaging::open_or_resume(tmp.path().to_path_buf(), genesis_hash)
+                            .unwrap();
+                    let progress = progress.unwrap();
+                    assert_eq!(progress.pivot_number, 999);
+                    assert_eq!(progress.verified_storage_roots.len(), spilled_keys.len());
+                }
 
-                // Tombstone every spilled entry so `len() == 0` while spill files remain on disk.
+                // Raise spill thresholds BEFORE removing every key so removals stay as hot
+                // tombstones while spill files remain physically present on disk.
+                verified.set_test_spill_limits(1_000, 16_000);
                 for k in &spilled_keys {
                     verified.remove(k);
                 }
                 assert!(verified.is_empty());
-                staging
-                    .commit_manifest(
-                        genesis_hash,
-                        true,
-                        1000,
-                        H256::repeat_byte(0xCC),
-                        H256::repeat_byte(0xDD),
-                        &verified,
-                    )
-                    .unwrap();
-                let (_reopened2, progress2) =
-                    SnapFlatStaging::open_or_resume(tmp.path().to_path_buf(), genesis_hash)
+                assert!(
+                    verified.has_spilled_shards(),
+                    "fully tombstoned map must retain physical spill files for 1-FD boundary test"
+                );
+                {
+                    // Exact 1-FD boundary: fails immediately if `commit_manifest` asks for 2 FDs
+                    // or if `try_for_each_entry` opens a tombstoned spill file!
+                    let _occupied = occupy_until_effective(1);
+                    staging
+                        .commit_manifest(
+                            genesis_hash,
+                            true,
+                            1000,
+                            H256::repeat_byte(0xCC),
+                            H256::repeat_byte(0xDD),
+                            &verified,
+                        )
                         .unwrap();
-                let progress2 = progress2.unwrap();
-                assert_eq!(progress2.pivot_number, 1000);
-                assert!(progress2.verified_storage_roots.is_empty());
+                }
+                {
+                    let _occupied = occupy_until_effective(4);
+                    let (_reopened2, progress2) =
+                        SnapFlatStaging::open_or_resume(tmp.path().to_path_buf(), genesis_hash)
+                            .unwrap();
+                    let progress2 = progress2.unwrap();
+                    assert_eq!(progress2.pivot_number, 1000);
+                    assert!(progress2.verified_storage_roots.is_empty());
+                }
+
+                // Verify `iter_account_shard_all_with_extra_fds(shard, 1)` compacts a 3-run shard
+                // down to 2 runs at `effective_avail = 3` so `2 + 1 == 3` fits strictly.
+                for r in 0u64..3 {
+                    let mut acct = keccak(((0xF5u64 << 48) | r).to_be_bytes());
+                    acct.0[0] = (acct.0[0] & 0x0f) | (15u8 << 4);
+                    let state = AccountState {
+                        nonce: r.saturating_add(1),
+                        balance: U256::from(1u64),
+                        storage_root: *EMPTY_TRIE_HASH,
+                        code_hash: *EMPTY_KECCAK_HASH,
+                    };
+                    staging
+                        .write_account_batch(15, vec![(acct, state)])
+                        .unwrap();
+                }
+                staging.drain_all_shards_unsynced_fds_to_cap(0).unwrap();
+                {
+                    let _occupied = occupy_until_effective(3);
+                    let mut count = 0usize;
+                    for item in staging
+                        .iter_account_shard_all_with_extra_fds(15, 1)
+                        .unwrap()
+                    {
+                        item.unwrap();
+                        count += 1;
+                    }
+                    assert_eq!(count, 3);
+                }
             }
             for shard in 6..12 {
                 let guard = staging.storage_shard(shard).unwrap().read().unwrap();

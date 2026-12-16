@@ -1496,14 +1496,17 @@ impl ActiveGroupSlab {
             for &account in entry.group.owners.accounts() {
                 roots.incomplete_bulk_accounts.remove(&account);
                 let was_preexisting = self.preexisting_healed.remove(&account);
-                let had_prior_verified = roots.is_persisted_storage(&account)
-                    || roots.verified_storage_roots.contains_key(&account);
                 if entry.started_from_zero
                     && clean_empty_scope.is_clean_empty(account)
                     && !was_preexisting
-                    && !had_prior_verified
-                    && roots.healed_accounts.remove(&account)
+                    && !roots.is_persisted_storage(&account)
+                    && roots.healed_accounts.contains(&account)
+                    && !roots
+                        .verified_storage_roots
+                        .contains_key_hot(&account)
+                        .unwrap_or_else(|| roots.verified_storage_roots.contains_key(&account))
                 {
+                    roots.healed_accounts.remove(&account);
                     stats.clean_multi_interval_verified =
                         stats.clean_multi_interval_verified.saturating_add(1);
                 }
@@ -1532,14 +1535,70 @@ impl ActiveGroupSlab {
 }
 
 type StorageInterval = (H256, H256);
-type GroupedMemoryAccounts = (Vec<FlatStorageGroup>, Vec<Vec<StorageInterval>>, u64);
+type GroupedMemoryAccounts = (
+    Vec<FlatStorageGroup>,
+    Vec<Vec<StorageInterval>>,
+    u64,
+    Option<FxHashSet<H256>>,
+);
+
+/// Offload a shard-batched `VerifiedStorageRoots` lookup for `accounts` onto
+/// `staging.spawn_blocking_guarded` so Tokio executor threads never perform synchronous spill
+/// file opens/reads. Restores `verified_roots` unconditionally on both `Ok` and `Err`.
+async fn batch_lookup_verified_roots_blocking(
+    staging: &Arc<SnapFlatStaging>,
+    verified_roots: VerifiedStorageRoots,
+    accounts: Vec<H256>,
+) -> Result<(VerifiedStorageRoots, FxHashMap<H256, H256>), SyncError> {
+    if accounts.is_empty() || verified_roots.is_empty() {
+        return Ok((verified_roots, FxHashMap::default()));
+    }
+    let (verified_roots, res) = staging
+        .spawn_blocking_guarded(move |_st| {
+            let mut per_shard: [Vec<H256>; SHARD_COUNT] = Default::default();
+            for acct in accounts {
+                let shard = shard_for_account(acct);
+                if let Some(bucket) = per_shard.get_mut(shard) {
+                    bucket.push(acct);
+                }
+            }
+            let mut found_map: FxHashMap<H256, H256> = FxHashMap::default();
+            for (shard, keys) in per_shard.iter_mut().enumerate() {
+                if keys.is_empty() {
+                    continue;
+                }
+                keys.sort_unstable();
+                keys.dedup();
+                match verified_roots.try_lookup_sorted_shard_keys(shard, keys) {
+                    Ok(matches) => {
+                        for (&acct, val) in keys.iter().zip(matches) {
+                            if let Some(root) = val {
+                                found_map.insert(acct, root);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        return Ok((
+                            verified_roots,
+                            Err(SyncError::FileSystem(format!(
+                                "verified roots shard {shard} batch read: {err}"
+                            ))),
+                        ));
+                    }
+                }
+            }
+            Ok((verified_roots, Ok(found_map)))
+        })
+        .await?;
+    Ok((verified_roots, res?))
+}
 
 /// Pop up to `max_accounts` pending contracts from `roots.accounts_with_storage_root` (preserving
 /// any existing partial intervals), deduplicating identical roots in-place via sorted `Vec`.
 /// Offloads BOTH missing staged-account lookups AND spilled `VerifiedStorageRoots` shard-batch
 /// checks into `staging.spawn_blocking_guarded` so Tokio async executor threads never perform
 /// synchronous disk I/O or FD-budget waits.
-/// Returns `(ordered_groups, group_intervals, reused_count)`.
+/// Returns `(ordered_groups, group_intervals, reused_count, prior_verified_set)`.
 async fn pop_and_group_memory_accounts(
     roots: &mut AccountStorageRoots,
     staging: &Arc<SnapFlatStaging>,
@@ -1549,7 +1608,6 @@ async fn pop_and_group_memory_accounts(
     let cap = roots.accounts_with_storage_root.len().min(max_accounts);
     let mut candidates: Vec<(H256, Option<H256>, Vec<StorageInterval>)> = Vec::with_capacity(cap);
     let mut has_missing_roots = false;
-    let mut has_empty_interval_candidates = false;
 
     for (&account, (known_root, intervals)) in &roots.accounts_with_storage_root {
         if active_accounts.contains(&account) {
@@ -1558,19 +1616,15 @@ async fn pop_and_group_memory_accounts(
         if known_root.is_none() {
             has_missing_roots = true;
         }
-        if intervals.is_empty() {
-            has_empty_interval_candidates = true;
-        }
         candidates.push((account, *known_root, intervals.clone()));
         if candidates.len() >= max_accounts {
             break;
         }
     }
 
-    let need_blocking_io = has_missing_roots
-        || (has_empty_interval_candidates && !roots.verified_storage_roots.is_empty());
+    let need_blocking_io = has_missing_roots || !roots.verified_storage_roots.is_empty();
 
-    let (to_remove, mut pairs, reused) = if !need_blocking_io {
+    let (to_remove, mut pairs, reused, prior_verified) = if !need_blocking_io {
         let mut to_remove = Vec::with_capacity(candidates.len());
         let mut pairs = Vec::with_capacity(candidates.len());
         for (account, known_root, intervals) in candidates {
@@ -1584,7 +1638,7 @@ async fn pop_and_group_memory_accounts(
                 pairs.push((root, account, intervals));
             }
         }
-        (to_remove, pairs, 0u64)
+        (to_remove, pairs, 0u64, Some(FxHashSet::default()))
     } else {
         // Move `verified_storage_roots` into the guarded blocking task and restore it on all
         // normal and lookup-error returns (a blocking-task panic or cancellation aborts the round).
@@ -1621,10 +1675,11 @@ async fn pop_and_group_memory_accounts(
 
                 // Batch spilled verified-root checks per shard in sorted account order (zero
                 // Tokio worker blocking, delegating sparse vs dense spilled-shard scan strategy to
-                // `VerifiedStorageRoots::try_lookup_sorted_shard_batch`).
+                // `VerifiedStorageRoots::try_lookup_sorted_shard_batch`). Also records every
+                // account with ANY prior verified root so `admit_groups` never repeats disk reads.
                 let mut per_shard_queries: [Vec<(H256, H256)>; SHARD_COUNT] = Default::default();
-                for (account, root, intervals) in &resolved {
-                    if intervals.is_empty() && *root != *ethrex_common::constants::EMPTY_TRIE_HASH {
+                for (account, root, _intervals) in &resolved {
+                    if *root != *ethrex_common::constants::EMPTY_TRIE_HASH {
                         let shard = shard_for_account(*account);
                         if let Some(bucket) = per_shard_queries.get_mut(shard) {
                             bucket.push((*account, *root));
@@ -1632,6 +1687,7 @@ async fn pop_and_group_memory_accounts(
                     }
                 }
                 let mut already_verified: FxHashSet<H256> = FxHashSet::default();
+                let mut prior_verified: FxHashSet<H256> = FxHashSet::default();
                 for (shard, queries) in per_shard_queries.iter_mut().enumerate() {
                     if queries.is_empty() {
                         continue;
@@ -1640,8 +1696,11 @@ async fn pop_and_group_memory_accounts(
                     match verified_roots.try_lookup_sorted_shard_batch(shard, queries) {
                         Ok(matches) => {
                             for ((acct, expected_root), found) in queries.iter().zip(matches) {
-                                if found == Some(*expected_root) {
-                                    already_verified.insert(*acct);
+                                if let Some(found_root) = found {
+                                    prior_verified.insert(*acct);
+                                    if found_root == *expected_root {
+                                        already_verified.insert(*acct);
+                                    }
                                 }
                             }
                         }
@@ -1670,7 +1729,10 @@ async fn pop_and_group_memory_accounts(
                     }
                     pairs.push((root, account, intervals));
                 }
-                Ok((verified_roots, Ok((to_remove, pairs, reused))))
+                Ok((
+                    verified_roots,
+                    Ok((to_remove, pairs, reused, Some(prior_verified))),
+                ))
             })
             .await
             .map_err(|e| SnapError::InternalError(e.to_string()))?;
@@ -1730,7 +1792,7 @@ async fn pop_and_group_memory_accounts(
     }
     ordered_groups.rotate_right(shared_count);
     ordered_ivs.rotate_right(shared_count);
-    Ok((ordered_groups, ordered_ivs, reused))
+    Ok((ordered_groups, ordered_ivs, reused, prior_verified))
 }
 
 /// Group raw `(account_hash, storage_root)` pairs streamed from disk staging in-place by
@@ -1830,6 +1892,9 @@ pub async fn stream_storage_ranges_flat_with_cursor(
     let mut slab = ActiveGroupSlab::default();
     let mut shared_root_cache = SharedRootCache::default();
     let mut tasks_queue_not_started = VecDeque::<FlatStorageTask>::new();
+    account_storage_roots
+        .verified_storage_roots
+        .attach_staging(staging);
     let writers = ParallelFlatStorageWriters::spawn(staging.clone()).await;
 
     let mut worker_set: JoinSet<(FlatStorageTaskResult, Arc<OwnedSemaphorePermit>)> =
@@ -1862,6 +1927,7 @@ pub async fn stream_storage_ranges_flat_with_cursor(
     // cached shared proxy roots immediately without wire traffic. On any writer failure partway
     // through admission, restores all unadmitted groups back into `roots.accounts_with_storage_root`
     // so ownership guarantees hold even on error exits (P2-11).
+    #[allow(clippy::too_many_arguments)]
     async fn admit_groups(
         groups: Vec<FlatStorageGroup>,
         mut group_ivs: Vec<Vec<(H256, H256)>>,
@@ -1869,13 +1935,47 @@ pub async fn stream_storage_ranges_flat_with_cursor(
         shared_root_cache: &SharedRootCache,
         tasks_queue: &mut VecDeque<FlatStorageTask>,
         writers: &ParallelFlatStorageWriters,
+        staging: &Arc<SnapFlatStaging>,
         roots: &mut AccountStorageRoots,
+        known_prior_verified: Option<&FxHashSet<H256>>,
         replace_existing_slots: bool,
         clean_empty_scope: CleanEmptyScope<'_>,
         stats: &mut StorageIngestStats,
     ) -> Result<(), SyncError> {
         let mut bulk_batch: Vec<usize> = Vec::with_capacity(MAX_ADAPTIVE_STORAGE_BATCH);
         let check_preexisting = !matches!(clean_empty_scope, CleanEmptyScope::None);
+        // When checking preexisting verified roots on a spilled map without a precomputed set
+        // (e.g. disk-feeder batches), offload ONE shard-batched lookup off the Tokio executor.
+        let fetched_prior_verified: Option<FxHashSet<H256>> = if check_preexisting
+            && known_prior_verified.is_none()
+            && roots.verified_storage_roots.has_spilled_shards()
+        {
+            let mut to_check: Vec<H256> = Vec::new();
+            for group in &groups {
+                for &acct in group.owners.accounts() {
+                    if !roots.healed_accounts.contains(&acct)
+                        && !roots.is_persisted_storage(&acct)
+                        && roots
+                            .verified_storage_roots
+                            .contains_key_hot(&acct)
+                            .is_none()
+                    {
+                        to_check.push(acct);
+                    }
+                }
+            }
+            if to_check.is_empty() {
+                None
+            } else {
+                let verified_roots = std::mem::take(&mut roots.verified_storage_roots);
+                let (verified_roots, found) =
+                    batch_lookup_verified_roots_blocking(staging, verified_roots, to_check).await?;
+                roots.verified_storage_roots = verified_roots;
+                Some(found.into_keys().collect())
+            }
+        } else {
+            None
+        };
         let mut groups_iter = groups.into_iter().enumerate();
 
         while let Some((i, group)) = groups_iter.next() {
@@ -1945,7 +2045,11 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                     .filter(|acct| {
                         roots.healed_accounts.contains(acct)
                             || roots.is_persisted_storage(acct)
-                            || roots.verified_storage_roots.contains_key(acct)
+                            || known_prior_verified.is_some_and(|set| set.contains(acct))
+                            || roots.verified_storage_roots.contains_key_hot(acct) == Some(true)
+                            || fetched_prior_verified
+                                .as_ref()
+                                .is_some_and(|set| set.contains(acct))
                     })
                     .collect()
             } else {
@@ -2118,7 +2222,7 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                 };
                 let mut admitted_from_mem = 0usize;
                 if has_mem && mem_cap > 0 {
-                    let (groups, ivs, reused) = pop_and_group_memory_accounts(
+                    let (groups, ivs, reused, prior_verified) = pop_and_group_memory_accounts(
                         account_storage_roots,
                         staging,
                         &slab.active_accounts,
@@ -2138,7 +2242,9 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                             &shared_root_cache,
                             &mut tasks_queue_not_started,
                             &writers,
+                            staging,
                             account_storage_roots,
+                            prior_verified.as_ref(),
                             replace_existing_slots,
                             clean_empty_scope,
                             &mut stats,
@@ -2188,7 +2294,9 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                             &shared_root_cache,
                             &mut tasks_queue_not_started,
                             &writers,
+                            staging,
                             account_storage_roots,
+                            None,
                             replace_existing_slots,
                             clean_empty_scope,
                             &mut stats,
@@ -3590,6 +3698,7 @@ impl EarlyFlatStoragePipeline {
         response_budget: Arc<tokio::sync::Semaphore>,
     ) -> Self {
         let spill_dir = staging.verified_roots_spill_dir();
+        let staging_worker = staging.clone();
         let writers = ParallelFlatStorageWriters::spawn(staging).await;
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_worker = cancelled.clone();
@@ -3597,8 +3706,10 @@ impl EarlyFlatStoragePipeline {
         let (pivot_tx, mut pivot_rx) = watch::channel((0u64, pivot_header.clone()));
         let (tx, mut rx) = mpsc::channel::<(u64, Vec<(H256, H256)>)>(256);
         let handle = tokio::spawn(async move {
+            let mut verified_roots = VerifiedStorageRoots::with_spill_dir(spill_dir);
+            verified_roots.attach_staging(&staging_worker);
             let mut result = EarlyStorageResult {
-                verified_roots: VerifiedStorageRoots::with_spill_dir(spill_dir),
+                verified_roots,
                 stats: StorageIngestStats::default(),
             };
             // Bounded VecDeque (4 MiB raw `(H256, H256)` pair payload; ~12–16 MiB logical footprint
@@ -3664,46 +3775,82 @@ impl EarlyFlatStoragePipeline {
                     }
                 };
 
-            let handle_enqueue_batch =
-                |batch_epoch: u64,
-                 batch: Vec<(H256, H256)>,
-                 current_epoch: u64,
-                 result: &EarlyStorageResult,
-                 inflight_account_counts: &HashMap<H256, usize>,
-                 latest_desired: &mut HashMap<H256, (u64, H256)>,
-                 pending: &mut VecDeque<(H256, H256)>,
-                 queued_accounts: &mut HashSet<H256>| {
-                    if batch_epoch != current_epoch {
-                        return;
-                    }
-                    let mut avail = MAX_EARLY_PENDING.saturating_sub(pending.len());
-                    for (acct, root) in batch {
-                        let is_active = queued_accounts.contains(&acct)
-                            || inflight_account_counts.contains_key(&acct);
-                        if is_active {
-                            // Keep latest desired `(epoch, root)` fresh for any queued/in-flight
-                            // account (even on cache hits or full queue) so delayed stale
-                            // responses are rejected (P2-2) without unbounded memory growth.
-                            let should_update = latest_desired
-                                .get(&acct)
-                                .is_none_or(|&(prev_ep, _)| batch_epoch >= prev_ep);
-                            if should_update {
-                                latest_desired.insert(acct, (batch_epoch, root));
-                            }
+            #[allow(clippy::too_many_arguments)]
+            async fn handle_enqueue_batch(
+                staging: &Arc<SnapFlatStaging>,
+                batch_epoch: u64,
+                batch: Vec<(H256, H256)>,
+                current_epoch: u64,
+                result: &mut EarlyStorageResult,
+                inflight_account_counts: &HashMap<H256, usize>,
+                latest_desired: &mut HashMap<H256, (u64, H256)>,
+                pending: &mut VecDeque<(H256, H256)>,
+                queued_accounts: &mut HashSet<H256>,
+            ) -> Result<(), SyncError> {
+                if batch_epoch != current_epoch {
+                    return Ok(());
+                }
+                let spilled_matches: Option<FxHashMap<H256, H256>> =
+                    if result.verified_roots.has_spilled_shards() {
+                        let to_check: Vec<H256> = batch
+                            .iter()
+                            .filter_map(|&(acct, _)| {
+                                result
+                                    .verified_roots
+                                    .contains_key_hot(&acct)
+                                    .is_none()
+                                    .then_some(acct)
+                            })
+                            .collect();
+                        if to_check.is_empty() {
+                            None
+                        } else {
+                            let vr = std::mem::take(&mut result.verified_roots);
+                            let (vr, found) =
+                                batch_lookup_verified_roots_blocking(staging, vr, to_check).await?;
+                            result.verified_roots = vr;
+                            Some(found)
                         }
-                        if result.verified_roots.get(&acct) == Some(root) {
-                            continue;
-                        }
-                        if avail == 0 {
-                            continue;
-                        }
-                        if queued_accounts.insert(acct) {
+                    } else {
+                        None
+                    };
+                let mut avail = MAX_EARLY_PENDING.saturating_sub(pending.len());
+                for (acct, root) in batch {
+                    let is_active = queued_accounts.contains(&acct)
+                        || inflight_account_counts.contains_key(&acct);
+                    if is_active {
+                        // Keep latest desired `(epoch, root)` fresh for any queued/in-flight
+                        // account (even on cache hits or full queue) so delayed stale
+                        // responses are rejected (P2-2) without unbounded memory growth.
+                        let should_update = latest_desired
+                            .get(&acct)
+                            .is_none_or(|&(prev_ep, _)| batch_epoch >= prev_ep);
+                        if should_update {
                             latest_desired.insert(acct, (batch_epoch, root));
-                            pending.push_back((acct, root));
-                            avail = avail.saturating_sub(1);
                         }
                     }
-                };
+                    let already_matches = match result.verified_roots.contains_key_hot(&acct) {
+                        Some(false) => false,
+                        Some(true) => result.verified_roots.get(&acct) == Some(root),
+                        None => {
+                            spilled_matches.as_ref().and_then(|m| m.get(&acct).copied())
+                                == Some(root)
+                        }
+                    };
+                    if already_matches {
+                        continue;
+                    }
+                    if avail == 0 {
+                        continue;
+                    }
+                    if queued_accounts.insert(acct) {
+                        latest_desired.insert(acct, (batch_epoch, root));
+                        pending.push_back((acct, root));
+                        avail = avail.saturating_sub(1);
+                    }
+                }
+                Ok(())
+            }
 
             let release_inflight_accounts =
                 |dispatched_accts: Vec<H256>,
@@ -3766,15 +3913,17 @@ impl EarlyFlatStoragePipeline {
                                         );
                                     }
                                     handle_enqueue_batch(
+                                        &staging_worker,
                                         batch_epoch,
                                         batch,
                                         current_epoch,
-                                        &result,
+                                        &mut result,
                                         &inflight_account_counts,
                                         &mut latest_desired,
                                         &mut pending,
                                         &mut queued_accounts,
-                                    );
+                                    )
+                                    .await?;
                                 }
                                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
@@ -3807,6 +3956,7 @@ impl EarlyFlatStoragePipeline {
                                 let apply_res = apply_early_worker_result(
                                     &peers,
                                     &writers,
+                                    &staging_worker,
                                     &mut result,
                                     &latest_desired,
                                     peer_id,
@@ -3958,15 +4108,17 @@ impl EarlyFlatStoragePipeline {
                                         );
                                     }
                                     handle_enqueue_batch(
+                                        &staging_worker,
                                         batch_epoch,
                                         batch,
                                         current_epoch,
-                                        &result,
+                                        &mut result,
                                         &inflight_account_counts,
                                         &mut latest_desired,
                                         &mut pending,
                                         &mut queued_accounts,
-                                    );
+                                    )
+                                    .await?;
                                 }
                                 None => {
                                     channel_closed = true;
@@ -3996,6 +4148,7 @@ impl EarlyFlatStoragePipeline {
                                         let apply_res = apply_early_worker_result(
                                             &peers,
                                             &writers,
+                                            &staging_worker,
                                             &mut result,
                                             &latest_desired,
                                             peer_id,
@@ -4160,6 +4313,7 @@ type EarlyStorageBatchMsg = (
 async fn apply_early_worker_result(
     peers: &PeerHandler,
     writers: &ParallelFlatStorageWriters,
+    staging: &Arc<SnapFlatStaging>,
     result: &mut EarlyStorageResult,
     latest_desired: &HashMap<H256, (u64, H256)>,
     peer_id: H256,
@@ -4173,6 +4327,36 @@ async fn apply_early_worker_result(
     result.stats.verify_cpu_ms = result.stats.verify_cpu_ms.saturating_add(vms);
     let _ = record_worker_feedback(peers, peer_id, worker_outcome);
     if let Ok(completed_list) = outcome {
+        // Offload any spilled-shard owner checks in one blocking batch so Tokio workers never
+        // perform per-account spill opens/reads.
+        let spilled_existing: Option<FxHashMap<H256, H256>> =
+            if result.verified_roots.has_spilled_shards() {
+                let mut to_check: Vec<H256> = Vec::new();
+                for (owners, root, _) in &completed_list {
+                    for &acct in owners {
+                        if let Some(&(desired_ep, desired_root)) = latest_desired.get(&acct)
+                            && (resp_epoch < desired_ep
+                                || (resp_epoch == desired_ep && *root != desired_root))
+                        {
+                            continue;
+                        }
+                        if result.verified_roots.contains_key_hot(&acct).is_none() {
+                            to_check.push(acct);
+                        }
+                    }
+                }
+                if to_check.is_empty() {
+                    None
+                } else {
+                    let vr = std::mem::take(&mut result.verified_roots);
+                    let (vr, found) =
+                        batch_lookup_verified_roots_blocking(staging, vr, to_check).await?;
+                    result.verified_roots = vr;
+                    Some(found)
+                }
+            } else {
+                None
+            };
         for (owners, root, slots) in completed_list {
             let mut fresh_owners: Vec<H256> = Vec::new();
             let mut replace_owners: Vec<H256> = Vec::new();
@@ -4184,11 +4368,16 @@ async fn apply_early_worker_result(
                 {
                     continue;
                 }
-                match result
-                    .verified_roots
-                    .try_get(&acct)
-                    .map_err(|e| SyncError::FileSystem(format!("early verified roots read: {e}")))?
-                {
+                let existing = match result.verified_roots.contains_key_hot(&acct) {
+                    Some(false) => None,
+                    Some(true) => result.verified_roots.try_get(&acct).map_err(|e| {
+                        SyncError::FileSystem(format!("early verified roots read: {e}"))
+                    })?,
+                    None => spilled_existing
+                        .as_ref()
+                        .and_then(|m| m.get(&acct).copied()),
+                };
+                match existing {
                     Some(existing) if existing == root => continue,
                     Some(_) => replace_owners.push(acct),
                     None => fresh_owners.push(acct),

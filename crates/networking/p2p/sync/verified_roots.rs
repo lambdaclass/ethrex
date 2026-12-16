@@ -14,8 +14,8 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use tracing::warn;
 
 /// Number of prefix shards (`acct.0[0] >> 4`), matching `SnapFlatStaging::SHARD_COUNT`.
@@ -110,14 +110,18 @@ impl SpilledShard {
         }
     }
 
-    fn get(&self, acct: &H256) -> io::Result<Option<H256>> {
-        if self.record_count == 0 || self.sparse_index.is_empty() {
-            return Ok(None);
+    fn may_contain(&self, acct: &H256) -> bool {
+        if self.record_count == 0 {
+            return false;
         }
         let Some(&first_key) = self.sparse_index.first() else {
-            return Ok(None);
+            return false;
         };
-        if *acct < first_key || *acct > self.max_key {
+        *acct >= first_key && *acct <= self.max_key
+    }
+
+    fn get(&self, acct: &H256) -> io::Result<Option<H256>> {
+        if !self.may_contain(acct) {
             return Ok(None);
         }
         let file = File::open(&self.path)?;
@@ -207,16 +211,6 @@ struct VerifiedShard {
 }
 
 impl VerifiedShard {
-    fn try_get(&self, acct: &H256) -> io::Result<Option<H256>> {
-        if let Some(entry) = self.hot.get(acct) {
-            return Ok(*entry);
-        }
-        let Some(ref spilled) = self.spilled else {
-            return Ok(None);
-        };
-        spilled.get(acct)
-    }
-
     fn clear(&mut self) {
         self.hot = FxHashMap::default();
         self.hot_ops = 0;
@@ -237,6 +231,10 @@ pub struct VerifiedStorageRoots {
     /// methods so callers calling [`Self::check_healthy`] abort immediately instead of silently
     /// treating I/O failures as missing roots or corrupting checkpoints.
     io_error: Mutex<Option<String>>,
+    /// Optional weak handle to active [`SnapFlatStaging`] so transient spill lookups and rewrites
+    /// reserve their FDs through `FdBudget` (avoiding `InsufficientHeadroom` races with concurrent
+    /// writers/compactions under tight `RLIMIT_NOFILE`).
+    staging: Option<Weak<super::flat_staging::SnapFlatStaging>>,
 }
 
 impl Default for VerifiedStorageRoots {
@@ -256,6 +254,7 @@ impl VerifiedStorageRoots {
             max_hot_per_shard: MAX_HOT_ENTRIES_PER_SHARD,
             max_total_hot: MAX_TOTAL_HOT_ENTRIES,
             io_error: Mutex::new(None),
+            staging: None,
         }
     }
 
@@ -269,6 +268,28 @@ impl VerifiedStorageRoots {
     /// Attach (or replace) the spill directory used for bounded-RAM shard spilling.
     pub fn set_spill_dir(&mut self, spill_dir: PathBuf) {
         self.spill_dir = Some(spill_dir);
+    }
+
+    /// Attach active [`SnapFlatStaging`] so transient spill opens/rewrites coordinate through
+    /// `FdBudget`. Uses a `Weak` reference so no ownership cycle can occur.
+    pub(crate) fn attach_staging(&mut self, staging: &Arc<super::flat_staging::SnapFlatStaging>) {
+        self.staging = Some(Arc::downgrade(staging));
+    }
+
+    fn reserve_spill_fds(
+        &self,
+        count: usize,
+    ) -> io::Result<Option<super::flat_staging::FdReservationGuard>> {
+        if count == 0 {
+            return Ok(None);
+        }
+        let Some(staging) = self.staging.as_ref().and_then(Weak::upgrade) else {
+            return Ok(None);
+        };
+        staging
+            .reserve_external_fds(count)
+            .map(Some)
+            .map_err(|e| io::Error::other(e.to_string()))
     }
 
     fn latch_io_error(&self, ctx: &str, err: &io::Error) {
@@ -332,12 +353,41 @@ impl VerifiedStorageRoots {
         let Some(shard) = self.shards.get(idx) else {
             return Ok(None);
         };
-        match shard.try_get(acct) {
+        if let Some(entry) = shard.hot.get(acct) {
+            return Ok(*entry);
+        }
+        let Some(ref spilled) = shard.spilled else {
+            return Ok(None);
+        };
+        if !spilled.may_contain(acct) {
+            return Ok(None);
+        }
+        let _fd_guard = self.reserve_spill_fds(1).inspect_err(|err| {
+            self.latch_io_error("verified roots point fd reserve", err);
+        })?;
+        match spilled.get(acct) {
             Ok(val) => Ok(val),
             Err(err) => {
                 self.latch_io_error("verified roots point read", &err);
                 Err(err)
             }
+        }
+    }
+
+    /// Fast O(1) hot-only presence check: returns `Some(bool)` when resolved without disk I/O
+    /// (hot hit/tombstone, unspilled shard, or outside `[first_key, max_key]`), or `None` if an
+    /// on-disk spill lookup is required.
+    #[inline]
+    pub fn contains_key_hot(&self, acct: &H256) -> Option<bool> {
+        let idx = verified_shard_for_account(*acct);
+        let shard = self.shards.get(idx)?;
+        if let Some(entry) = shard.hot.get(acct) {
+            return Some(entry.is_some());
+        }
+        match shard.spilled {
+            None => Some(false),
+            Some(ref spilled) if !spilled.may_contain(acct) => Some(false),
+            Some(_) => None,
         }
     }
 
@@ -418,12 +468,7 @@ impl VerifiedStorageRoots {
     pub fn try_insert(&mut self, acct: H256, root: H256) -> io::Result<Option<H256>> {
         self.check_healthy()?;
         let idx = verified_shard_for_account(acct);
-        let prev = match self.shards.get(idx) {
-            Some(shard) => shard.try_get(&acct).inspect_err(|err| {
-                self.latch_io_error("verified roots insert pre-read", err);
-            })?,
-            None => None,
-        };
+        let prev = self.try_get(&acct)?;
         if let Some(shard) = self.shards.get_mut(idx) {
             shard.hot.insert(acct, Some(root));
             shard.hot_ops = shard.hot_ops.saturating_add(1);
@@ -467,10 +512,7 @@ impl VerifiedStorageRoots {
             return Ok(prev);
         }
 
-        let prev_res = match self.shards.get(idx) {
-            Some(shard) => shard.try_get(acct),
-            None => Ok(None),
-        };
+        let prev_res = self.try_get(acct);
         match prev_res {
             Ok(Some(prev_val)) => {
                 if let Some(shard) = self.shards.get_mut(idx) {
@@ -542,16 +584,21 @@ impl VerifiedStorageRoots {
     /// output file via [`UnlinkOnDrop`].
     pub fn spill_shard(&mut self, shard_idx: usize) -> io::Result<()> {
         self.check_healthy()?;
-        let Some(ref spill_dir) = self.spill_dir else {
+        let Some(spill_dir) = self.spill_dir.clone() else {
             return Ok(());
         };
+        let (is_empty, need_fds) = match self.shards.get(shard_idx) {
+            Some(s) => (s.hot.is_empty(), if s.spilled.is_some() { 2 } else { 1 }),
+            None => return Ok(()),
+        };
+        if is_empty {
+            return Ok(());
+        }
+        let _fd_guard = self.reserve_spill_fds(need_fds)?;
         let Some(shard) = self.shards.get_mut(shard_idx) else {
             return Ok(());
         };
-        if shard.hot.is_empty() {
-            return Ok(());
-        }
-        fs::create_dir_all(spill_dir)?;
+        fs::create_dir_all(&spill_dir)?;
 
         // Copy overlay without draining so any I/O failure leaves `shard.hot` 100% intact!
         let mut hot_entries: Vec<(H256, Option<H256>)> =
@@ -682,11 +729,20 @@ impl VerifiedStorageRoots {
     /// Fallible sequential batch lookup for sorted `account_hash` keys belonging to `shard_idx`.
     /// Uses pure `O(1)` HashMap lookups when `shard_idx` is not spilled, or a single sequential
     /// `64 KiB` `BufReader` merge-scan when spilled (zero per-key random `pread` syscalls!).
-    /// Propagates any disk read or truncation error immediately instead of returning `None`.
+    /// Reserves 1 FD via attached `FdBudget` when opening a spill file.
     pub fn try_lookup_sorted_shard_keys(
         &self,
         shard_idx: usize,
         sorted_keys: &[H256],
+    ) -> io::Result<Vec<Option<H256>>> {
+        self.try_lookup_sorted_shard_keys_inner(shard_idx, sorted_keys, true)
+    }
+
+    fn try_lookup_sorted_shard_keys_inner(
+        &self,
+        shard_idx: usize,
+        sorted_keys: &[H256],
+        reserve_fd: bool,
     ) -> io::Result<Vec<Option<H256>>> {
         self.check_healthy()?;
         let mut results = Vec::with_capacity(sorted_keys.len());
@@ -726,6 +782,14 @@ impl VerifiedStorageRoots {
                 results.push(shard.hot.get(acct).copied().flatten());
             }
             return Ok(results);
+        };
+
+        let _fd_guard = if reserve_fd {
+            self.reserve_spill_fds(1).inspect_err(|err| {
+                self.latch_io_error("verified roots batch fd reserve", err);
+            })?
+        } else {
+            None
         };
 
         let (start_rec, seek_off) = spilled.seek_block_for(first_disk_acct);
@@ -831,6 +895,18 @@ impl VerifiedStorageRoots {
     ) -> io::Result<Vec<Option<H256>>> {
         let keys: Vec<H256> = sorted_pairs.iter().map(|&(k, _)| k).collect();
         self.try_lookup_sorted_shard_keys(shard_idx, &keys)
+    }
+
+    /// Variant of [`Self::try_lookup_sorted_shard_batch`] for callers (such as resumed shard scans)
+    /// that ALREADY hold a pre-reserved FD inside an active [`LiveAccountIter`] lease, avoiding
+    /// nested `FdBudget` reservations.
+    pub fn try_lookup_sorted_shard_batch_pre_reserved(
+        &self,
+        shard_idx: usize,
+        sorted_pairs: &[(H256, H256)],
+    ) -> io::Result<Vec<Option<H256>>> {
+        let keys: Vec<H256> = sorted_pairs.iter().map(|&(k, _)| k).collect();
+        self.try_lookup_sorted_shard_keys_inner(shard_idx, &keys, false)
     }
 
     /// Stream every live `(account_hash, verified_storage_root)` entry across all 16 shards in
