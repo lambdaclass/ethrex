@@ -621,6 +621,10 @@ struct Progress {
     last_heartbeat: Instant,
     verified_slots: u64,
     completed_contracts: u64,
+    /// Account leaves committed to the flat state. A batch abandoned at a pivot
+    /// move is served again, so its accounts count when they commit, not when
+    /// they arrive.
+    committed_accounts: u64,
 }
 
 impl Progress {
@@ -632,6 +636,7 @@ impl Progress {
             last_heartbeat: now,
             verified_slots: 0,
             completed_contracts: 0,
+            committed_accounts: 0,
         }
     }
 
@@ -696,6 +701,7 @@ pub async fn download_state(
         datadir,
         diagnostics,
         cancel_token,
+        &mut Progress::new(),
     )
     .await
 }
@@ -711,12 +717,12 @@ async fn download_state_via<N: SnapNetwork>(
     datadir: &Path,
     diagnostics: &Arc<tokio::sync::RwLock<SyncDiagnostics>>,
     cancel_token: &tokio_util::sync::CancellationToken,
+    progress: &mut Progress,
 ) -> Result<BlockHeader, SyncError> {
     let accounts_dir = get_account_state_snapshots_dir(datadir);
     let storages_dir = get_account_storages_snapshots_dir(datadir);
     let mut writer = ChunkWriter::new(accounts_dir.clone(), storages_dir.clone()).await?;
     let mut workers = Workers::default();
-    let mut progress = Progress::new();
     let mut tasks: BTreeMap<RangeId, RangeTask> = cursor
         .pending_account_ranges()
         .iter()
@@ -740,7 +746,7 @@ async fn download_state_via<N: SnapNetwork>(
                 cursor,
                 code_hash_collector,
                 diagnostics,
-                &mut progress,
+                progress,
             )
             .await?;
             // Batches the drain finished are committed now, at the pivot they
@@ -753,7 +759,7 @@ async fn download_state_via<N: SnapNetwork>(
                 cursor,
                 &accounts_dir,
                 &storages_dir,
-                &mut progress,
+                progress,
                 diagnostics,
             )
             .await?;
@@ -761,9 +767,10 @@ async fn download_state_via<N: SnapNetwork>(
             // an access list patches it.
             publish(&mut writer, flat, &accounts_dir, &storages_dir).await?;
 
-            let next = network.next_pivot(&pivot).await?;
-            // Fetching the new pivot's headers reported its own step.
+            // Fetching the new pivot's headers is part of moving the pivot, not
+            // a header download of its own.
             METRICS.current_step.set(CurrentStepValue::Snap2CatchUp);
+            let next = network.next_pivot(&pivot).await?;
             if catch_up_exceeds_retention(&pivot, &next) {
                 // caps/snap.md: past the retention window the access lists the
                 // catch-up needs are gone, and the node "must discard partial
@@ -806,7 +813,7 @@ async fn download_state_via<N: SnapNetwork>(
                 cursor,
                 code_hash_collector,
                 diagnostics,
-                &mut progress,
+                progress,
             )
             .await?
             {
@@ -829,7 +836,7 @@ async fn download_state_via<N: SnapNetwork>(
             cursor,
             &accounts_dir,
             &storages_dir,
-            &mut progress,
+            progress,
             diagnostics,
         )
         .await?
@@ -843,7 +850,7 @@ async fn download_state_via<N: SnapNetwork>(
             // indistinguishable from a slow sync and never resolves, so
             // surface it: the caller discards the partial state and the next
             // cycle picks a fresh pivot and peer set.
-            log_endgame(&tasks, cursor, &progress, &workers);
+            log_endgame(&tasks, cursor, progress, &workers);
             return Err(SyncError::Snap2DownloadStalled(
                 pivot.number,
                 format!(
@@ -855,7 +862,7 @@ async fn download_state_via<N: SnapNetwork>(
         }
         if tasks.len() <= ENDGAME_RANGES && progress.last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL
         {
-            log_endgame(&tasks, cursor, &progress, &workers);
+            log_endgame(&tasks, cursor, progress, &workers);
             progress.last_heartbeat = Instant::now();
         }
 
@@ -881,6 +888,7 @@ async fn download_state_via<N: SnapNetwork>(
         block = pivot.number,
         verified_slots = progress.verified_slots,
         completed_contracts = progress.completed_contracts,
+        committed_accounts = progress.committed_accounts,
         "snap/2 state download complete, pivot frozen"
     );
     Ok(pivot)
@@ -891,9 +899,6 @@ async fn download_state_via<N: SnapNetwork>(
 /// from a discarded attempt would overstate what is on disk.
 #[allow(clippy::as_conversions)]
 async fn begin_download_metrics(pivot: &BlockHeader, ranges: usize) {
-    METRICS
-        .current_step
-        .set(CurrentStepValue::Snap2DownloadingState);
     METRICS.downloaded_account_tries.store(0, Ordering::Relaxed);
     METRICS.storage_leaves_downloaded.reset();
     METRICS
@@ -910,6 +915,11 @@ async fn begin_download_metrics(pivot: &BlockHeader, ranges: usize) {
     *METRICS.storage_tries_download_start_time.lock().await = started;
     *METRICS.account_tries_download_end_time.lock().await = None;
     *METRICS.storage_tries_download_end_time.lock().await = None;
+    // Last, so the progress report sees the step only once the counters it
+    // reads have been reset for this attempt.
+    METRICS
+        .current_step
+        .set(CurrentStepValue::Snap2DownloadingState);
 }
 
 /// Make everything buffered readable through the flat state.
@@ -934,7 +944,11 @@ async fn publish(
 /// frontier move, and a range served to its end is dropped: left in place it
 /// would request a span past its own last hash, and the cursor would apply
 /// that to the range after it.
-#[allow(clippy::as_conversions, clippy::too_many_arguments)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::too_many_arguments
+)]
 async fn commit_ready_batches(
     tasks: &mut BTreeMap<RangeId, RangeTask>,
     writer: &mut ChunkWriter,
@@ -948,10 +962,16 @@ async fn commit_ready_batches(
     if !tasks.values().any(RangeTask::batch_ready) {
         return Ok(false);
     }
+    let mut committed = 0;
     for task in tasks.values_mut().filter(|task| task.batch_ready()) {
+        committed += task.pending_accounts.len() as u64;
         writer.accounts.append(&mut task.pending_accounts);
     }
     publish(writer, flat, accounts_dir, storages_dir).await?;
+    progress.committed_accounts += committed;
+    METRICS
+        .downloaded_account_tries
+        .fetch_add(committed, Ordering::Relaxed);
     for task in tasks.values_mut() {
         if !task.batch_ready() {
             continue;
@@ -1228,9 +1248,6 @@ async fn handle_response<N: SnapNetwork>(
                     }
                 }
             }
-            METRICS
-                .downloaded_account_tries
-                .fetch_add(outcome.accounts.len() as u64, Ordering::Relaxed);
             task.pending_accounts.extend(outcome.accounts);
 
             // The frontier moves to here once this batch's storage is in. A
@@ -1970,6 +1987,8 @@ mod tests {
         collector: CodeHashCollector,
         diagnostics: Arc<tokio::sync::RwLock<SyncDiagnostics>>,
         cursor: DownloadCursor,
+        /// Account leaves the last run committed.
+        committed_accounts: u64,
     }
 
     impl Harness {
@@ -1983,13 +2002,15 @@ mod tests {
                 collector,
                 diagnostics: Arc::new(tokio::sync::RwLock::new(SyncDiagnostics::default())),
                 cursor: DownloadCursor::new(1),
+                committed_accounts: 0,
             }
         }
 
         async fn run(&mut self, network: &mut FakeNetwork) -> Result<BlockHeader, SyncError> {
             let pivot = network.header(0);
             let cancel_token = tokio_util::sync::CancellationToken::new();
-            download_state_via(
+            let mut progress = Progress::new();
+            let result = download_state_via(
                 network,
                 &self.flat,
                 &mut self.cursor,
@@ -1998,8 +2019,11 @@ mod tests {
                 self.dir.path(),
                 &self.diagnostics,
                 &cancel_token,
+                &mut progress,
             )
-            .await
+            .await;
+            self.committed_accounts = progress.committed_accounts;
+            result
         }
     }
 
@@ -2300,7 +2324,8 @@ mod tests {
 
     /// An account leaf from a batch abandoned at a pivot move SHALL not reach
     /// the flat state: if the account is gone at the new pivot, nothing would
-    /// ever remove it.
+    /// ever remove it. Nor SHALL it count as downloaded: the accounts counted
+    /// are the ones committed, each once.
     #[tokio::test(start_paused = true)]
     async fn an_abandoned_batch_leaves_no_leaf_behind() {
         let gone = account(0x20);
@@ -2326,6 +2351,11 @@ mod tests {
             "a leaf from the abandoned batch survived"
         );
         assert_flat_matches(&harness.flat, &after);
+        assert_eq!(
+            harness.committed_accounts,
+            after.accounts.len() as u64,
+            "accounts counted"
+        );
     }
 
     /// A contract whose slots are all cleared while it is part-way through

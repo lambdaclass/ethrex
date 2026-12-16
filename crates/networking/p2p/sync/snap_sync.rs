@@ -2272,6 +2272,9 @@ async fn sequential_snap(
         let _ = peers.peer_table.prune_table();
 
         debug!("Requesting Block Headers from {current_head}");
+        METRICS
+            .current_step
+            .set(CurrentStepValue::DownloadingHeaders);
 
         let fetched_headers = {
             let header_download =

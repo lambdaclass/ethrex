@@ -359,7 +359,7 @@ pub async fn periodically_show_peer_stats(blockchain: Arc<Blockchain>, peer_tabl
 }
 
 /// Tracks metric values at phase start and from the previous interval for rate calculations
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct PhaseCounters {
     headers: u64,
     accounts: u64,
@@ -397,14 +397,11 @@ pub async fn periodically_show_peer_stats_during_syncing(
 ) {
     let start = std::time::Instant::now();
     let sync_start_telemetry = SNAP_TELEMETRY.snapshot();
-    let mut previous_step = CurrentStepValue::None;
-    let mut phase_start_time = std::time::Instant::now();
+    let mut phases = PhaseTracker::new(start);
     let mut last_interval_time = std::time::Instant::now();
     let mut prev_telemetry = sync_start_telemetry;
     let mut sync_started_logged = false;
 
-    // Track metrics at phase start for phase summaries
-    let mut phase_start = PhaseCounters::default();
     // Track metrics from previous interval for rate calculations, and when they were taken
     let mut prev_interval = PhaseCounters::default();
     let mut prev_interval_at = std::time::Instant::now();
@@ -414,6 +411,13 @@ pub async fn periodically_show_peer_stats_during_syncing(
             if !sync_started_logged {
                 info!("Node already has state; following chain via full sync");
                 return;
+            }
+            // The gauges keep the last phase's final values.
+            #[cfg(feature = "metrics")]
+            {
+                if phases.step != CurrentStepValue::None {
+                    push_sync_prometheus_metrics(phases.step);
+                }
             }
             // Log sync complete summary
             let total_duration = start.elapsed();
@@ -544,15 +548,23 @@ pub async fn periodically_show_peer_stats_during_syncing(
         }
 
         // Detect phase transition
-        if current_step != previous_step && current_step != CurrentStepValue::None {
+        let transition = if current_step == CurrentStepValue::None {
+            PhaseTransition::Same
+        } else {
+            phases.observe(
+                current_step,
+                std::time::Instant::now(),
+                PhaseCounters::capture_current(),
+            )
+        };
+        if let PhaseTransition::Began { ended } = &transition {
             // Log completion of previous phase (if any)
-            if previous_step != CurrentStepValue::None {
+            if let Some(ended) = ended {
                 // Force a final progress print so the bar doesn't look incomplete
-                let phase_elapsed = phase_start_time.elapsed();
                 let total_elapsed = format_duration(start.elapsed());
                 log_phase_progress(
-                    previous_step,
-                    phase_elapsed,
+                    ended.step,
+                    ended.elapsed,
                     &total_elapsed,
                     peer_number,
                     &prev_interval,
@@ -560,46 +572,46 @@ pub async fn periodically_show_peer_stats_during_syncing(
                 )
                 .await;
 
-                let phase_elapsed_str = format_duration(phase_start_time.elapsed());
                 log_phase_completion(
-                    previous_step,
-                    phase_elapsed_str,
-                    &phase_metrics(previous_step, &phase_start).await,
+                    ended.step,
+                    format_duration(ended.elapsed),
+                    &phase_metrics(ended.step, &ended.start).await,
                 );
 
                 // Emit final metrics for completed phase
                 #[cfg(feature = "metrics")]
-                push_sync_prometheus_metrics(previous_step);
+                push_sync_prometheus_metrics(ended.step);
             }
 
-            // Start new phase
-            phase_start_time = std::time::Instant::now();
-
-            // Record phase start timestamp for Grafana elapsed panels
+            // Rates restart with the new phase.
+            prev_interval = PhaseCounters::capture_current();
+            prev_interval_at = std::time::Instant::now();
+        }
+        if !matches!(transition, PhaseTransition::Same) {
+            // Record phase start timestamp for Grafana elapsed panels. A snap/2
+            // download resuming after a catch-up keeps the one it started with.
             #[cfg(feature = "metrics")]
             {
-                let (_, phase_name) = phase_info(current_step);
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                ethrex_metrics::sync::METRICS_SYNC
-                    .phase_start_timestamp
-                    .with_label_values(&[phase_name])
-                    .set(now as i64);
+                if matches!(transition, PhaseTransition::Began { .. })
+                    || current_step != CurrentStepValue::Snap2DownloadingState
+                {
+                    let (_, phase_name) = phase_info(current_step);
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    ethrex_metrics::sync::METRICS_SYNC
+                        .phase_start_timestamp
+                        .with_label_values(&[phase_name])
+                        .set(now as i64);
+                }
             }
 
-            // Capture metrics at phase start
-            phase_start = PhaseCounters::capture_current();
-            prev_interval = phase_start;
-            prev_interval_at = std::time::Instant::now();
-
             log_phase_separator(current_step);
-            previous_step = current_step;
         }
 
         // Log phase-specific progress update
-        let phase_elapsed = phase_start_time.elapsed();
+        let phase_elapsed = phases.elapsed(std::time::Instant::now());
         let total_elapsed = format_duration(start.elapsed());
         let telemetry_now_ts = std::time::Instant::now();
         let interval_elapsed = telemetry_now_ts.saturating_duration_since(last_interval_time);
@@ -640,6 +652,113 @@ pub async fn periodically_show_peer_stats_during_syncing(
 
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
+}
+
+/// How the step the progress report just read relates to the phase it was in.
+#[derive(Debug, PartialEq, Eq)]
+enum PhaseTransition {
+    /// Still the same step.
+    Same,
+    /// A new phase began, ending the previous one if there was one.
+    Began { ended: Option<EndedPhase> },
+    /// The snap/2 download moved between downloading and catching up, which
+    /// ends nothing.
+    Resumed,
+}
+
+/// A phase that ended, to summarize.
+#[derive(Debug, PartialEq, Eq)]
+struct EndedPhase {
+    step: CurrentStepValue,
+    elapsed: Duration,
+    /// The counters when the phase began, which its totals are counted from.
+    start: PhaseCounters,
+}
+
+/// Which phase the progress report is in, and where it began.
+///
+/// The snap/2 download stops for a catch-up every time the pivot moves and then
+/// carries on, so its two steps alternate within one download attempt. They are
+/// reported as one phase: no summary until the download ends, its elapsed time
+/// running from the start of the attempt, and its totals counted from zero,
+/// since each attempt starts its counters from zero.
+struct PhaseTracker {
+    step: CurrentStepValue,
+    started: std::time::Instant,
+    counters: PhaseCounters,
+    /// When the snap/2 download under way began, while its steps alternate.
+    snap2_download: Option<std::time::Instant>,
+}
+
+impl PhaseTracker {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            step: CurrentStepValue::None,
+            started: now,
+            counters: PhaseCounters::default(),
+            snap2_download: None,
+        }
+    }
+
+    /// Record that the sync is at `step` as of `now`, with `counters` current.
+    fn observe(
+        &mut self,
+        step: CurrentStepValue,
+        now: std::time::Instant,
+        counters: PhaseCounters,
+    ) -> PhaseTransition {
+        if step == self.step {
+            return PhaseTransition::Same;
+        }
+        let previous = std::mem::replace(&mut self.step, step);
+        if let Some(download_start) = self.snap2_download {
+            if is_snap2_download(step) {
+                self.started = if step == CurrentStepValue::Snap2DownloadingState {
+                    download_start
+                } else {
+                    now
+                };
+                return PhaseTransition::Resumed;
+            }
+            self.snap2_download = None;
+            let ended = EndedPhase {
+                step: CurrentStepValue::Snap2DownloadingState,
+                elapsed: now.saturating_duration_since(download_start),
+                start: PhaseCounters::default(),
+            };
+            self.begin(step, now, counters);
+            return PhaseTransition::Began { ended: Some(ended) };
+        }
+        let ended = (previous != CurrentStepValue::None).then(|| EndedPhase {
+            step: previous,
+            elapsed: now.saturating_duration_since(self.started),
+            start: self.counters,
+        });
+        self.begin(step, now, counters);
+        PhaseTransition::Began { ended }
+    }
+
+    fn begin(&mut self, step: CurrentStepValue, now: std::time::Instant, counters: PhaseCounters) {
+        self.started = now;
+        self.counters = counters;
+        if is_snap2_download(step) {
+            self.snap2_download = Some(now);
+        }
+    }
+
+    /// How long the current phase has run as of `now`.
+    fn elapsed(&self, now: std::time::Instant) -> Duration {
+        now.saturating_duration_since(self.started)
+    }
+}
+
+/// Whether `step` is part of a snap/2 download: downloading, or catching up
+/// after the pivot moved.
+fn is_snap2_download(step: CurrentStepValue) -> bool {
+    matches!(
+        step,
+        CurrentStepValue::Snap2DownloadingState | CurrentStepValue::Snap2CatchUp
+    )
 }
 
 /// Returns (phase_number, phase_name) for the current step
@@ -1065,9 +1184,14 @@ fn push_sync_prometheus_metrics(step: CurrentStepValue) {
 
     let (phase_num, _) = phase_info(step);
     METRICS_SYNC.stage.set(phase_num as i64);
-    METRICS_SYNC
-        .pivot_block
-        .set(METRICS.sync_head_block.load(Relaxed) as i64);
+    // snap/2 moves its own pivot while it downloads; the sync head is not it.
+    let pivot_block = match step {
+        CurrentStepValue::Snap2DownloadingState
+        | CurrentStepValue::Snap2CatchUp
+        | CurrentStepValue::Snap2ReconstructingState => METRICS.snap2_pivot_block.load(Relaxed),
+        _ => METRICS.sync_head_block.load(Relaxed),
+    };
+    METRICS_SYNC.pivot_block.set(pivot_block as i64);
 
     // Push raw pivot timestamp — Grafana computes age via time() - timestamp
     let pivot_ts = METRICS.pivot_timestamp.load(Relaxed);
@@ -1272,6 +1396,124 @@ mod sync_progress_tests {
         assert_eq!(phase_info(CurrentStepValue::RequestingBytecodes).0, 8);
         assert!(phase_header(CurrentStepValue::Snap2CatchUp).starts_with("── SNAP/2 PHASE 2/3"));
         assert!(phase_header(CurrentStepValue::DownloadingHeaders).starts_with("── PHASE 1/8"));
+    }
+
+    fn counters(accounts: u64, storage: u64) -> PhaseCounters {
+        PhaseCounters {
+            accounts,
+            storage,
+            ..PhaseCounters::default()
+        }
+    }
+
+    /// A snap/2 download that stops for catch-ups SHALL be reported as one
+    /// phase: moving to a catch-up and back ends nothing, the download's
+    /// elapsed time runs from its start throughout, and the summary it gets
+    /// when it ends counts the whole attempt.
+    #[test]
+    fn a_snap2_download_is_one_phase_across_its_catch_ups() {
+        use CurrentStepValue::{Snap2CatchUp, Snap2DownloadingState, Snap2ReconstructingState};
+        let t0 = std::time::Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let mut phases = PhaseTracker::new(t0);
+
+        assert_eq!(
+            phases.observe(Snap2DownloadingState, at(0), counters(3, 30)),
+            PhaseTransition::Began { ended: None }
+        );
+        assert_eq!(
+            phases.observe(Snap2DownloadingState, at(10), counters(50, 500)),
+            PhaseTransition::Same
+        );
+        assert_eq!(
+            phases.observe(Snap2CatchUp, at(20), counters(100, 1_000)),
+            PhaseTransition::Resumed
+        );
+        assert_eq!(phases.elapsed(at(25)), Duration::from_secs(5));
+        assert_eq!(
+            phases.observe(Snap2DownloadingState, at(30), counters(100, 1_000)),
+            PhaseTransition::Resumed
+        );
+        assert_eq!(phases.elapsed(at(35)), Duration::from_secs(35));
+        assert_eq!(
+            phases.observe(Snap2ReconstructingState, at(40), counters(300, 3_000)),
+            PhaseTransition::Began {
+                ended: Some(EndedPhase {
+                    step: Snap2DownloadingState,
+                    elapsed: Duration::from_secs(40),
+                    start: PhaseCounters::default(),
+                })
+            }
+        );
+        assert_eq!(phases.elapsed(at(45)), Duration::from_secs(5));
+    }
+
+    /// A snap/2 download that ends while catching up SHALL be summarized as
+    /// the download, from its start.
+    #[test]
+    fn a_snap2_download_ending_in_a_catch_up_is_summarized_whole() {
+        use CurrentStepValue::{DownloadingHeaders, Snap2CatchUp, Snap2DownloadingState};
+        let t0 = std::time::Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let mut phases = PhaseTracker::new(t0);
+
+        phases.observe(DownloadingHeaders, at(0), counters(0, 0));
+        phases.observe(Snap2DownloadingState, at(10), counters(0, 0));
+        phases.observe(Snap2CatchUp, at(50), counters(80, 800));
+        assert_eq!(
+            phases.observe(DownloadingHeaders, at(60), counters(80, 800)),
+            PhaseTransition::Began {
+                ended: Some(EndedPhase {
+                    step: Snap2DownloadingState,
+                    elapsed: Duration::from_secs(50),
+                    start: PhaseCounters::default(),
+                })
+            }
+        );
+        // The next attempt's download is a phase of its own.
+        assert_eq!(
+            phases.observe(Snap2DownloadingState, at(70), counters(0, 0)),
+            PhaseTransition::Began {
+                ended: Some(EndedPhase {
+                    step: DownloadingHeaders,
+                    elapsed: Duration::from_secs(10),
+                    start: counters(80, 800),
+                })
+            }
+        );
+        assert_eq!(phases.elapsed(at(75)), Duration::from_secs(5));
+    }
+
+    /// Any other phase SHALL end when the next one begins, counted from the
+    /// values it began with.
+    #[test]
+    fn other_phases_end_when_the_next_begins() {
+        use CurrentStepValue::{RequestingAccountRanges, RequestingStorageRanges};
+        let t0 = std::time::Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let mut phases = PhaseTracker::new(t0);
+
+        phases.observe(RequestingAccountRanges, at(0), counters(0, 0));
+        assert_eq!(
+            phases.observe(RequestingStorageRanges, at(30), counters(900, 0)),
+            PhaseTransition::Began {
+                ended: Some(EndedPhase {
+                    step: RequestingAccountRanges,
+                    elapsed: Duration::from_secs(30),
+                    start: counters(0, 0),
+                })
+            }
+        );
+        assert_eq!(
+            phases.observe(RequestingAccountRanges, at(40), counters(900, 50)),
+            PhaseTransition::Began {
+                ended: Some(EndedPhase {
+                    step: RequestingStorageRanges,
+                    elapsed: Duration::from_secs(10),
+                    start: counters(900, 0),
+                })
+            }
+        );
     }
 }
 
