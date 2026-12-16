@@ -579,6 +579,69 @@ fn group_by_sender_offset<'a>(
     units
 }
 
+/// Like [`group_by_sender_offset`], but keeps only transactions at `base_position + idx` for which
+/// `include(base_position + idx, sender)` returns `true`. Preserves exact per-sender ascending
+/// position order and deterministic `first_position` ordering across groups.
+#[cfg(feature = "rayon")]
+fn group_by_sender_offset_filtered<'a>(
+    txs_with_sender: &[(&'a Transaction, Address)],
+    base_position: usize,
+    include: impl Fn(usize, Address) -> bool,
+) -> Vec<WarmUnit<'a>> {
+    let mut sender_groups: SeededHashMap<Address, (Vec<&Transaction>, Vec<usize>)> =
+        SeededHashMap::default();
+    for (idx, &(tx, sender)) in txs_with_sender.iter().enumerate() {
+        let pos = base_position + idx;
+        if !include(pos, sender) {
+            continue;
+        }
+        let (txs, positions) = sender_groups.entry(sender).or_default();
+        txs.push(tx);
+        positions.push(pos);
+    }
+    let mut units: Vec<WarmUnit<'a>> = sender_groups
+        .into_iter()
+        .map(|(sender, (txs, positions))| WarmUnit {
+            sender,
+            txs,
+            positions,
+            split: false,
+            prior_head_sender: false,
+            shadow_prewarm: false,
+        })
+        .collect();
+    units.sort_by_key(WarmUnit::first_position);
+    units
+}
+
+/// Computes the exclusive upper bound of the intermediate Stage-2 warm head window
+/// (`head_end..mid_end`) on large warm blocks.
+///
+/// On `> 192`-tx warm blocks, full-tail sender recovery (`32..N`) takes 2–12 ms while Core 0
+/// finishes `0..32` in ~1 ms and executes `32..144` sequentially with zero reuse. Recovering and
+/// warming `32..mid_end` first keeps Wave-1 ahead of Core 0 without fragmenting small blocks or
+/// crowding `ira-feeder` / Tier-3 read-ahead on constrained-CPU (`<= 7`-CPU) cold NVMe hosts.
+#[cfg(feature = "rayon")]
+#[inline]
+fn two_stage_warm_mid_end(
+    n_txs: usize,
+    head_end: usize,
+    fast_cpus: usize,
+    ira_recommended: bool,
+) -> usize {
+    const TWO_STAGE_HEAD_MIN_TXS: usize = 192;
+    const TWO_STAGE_MID_MIN_END: usize = 96;
+    const TWO_STAGE_MID_MAX_END: usize = 144;
+    if n_txs > TWO_STAGE_HEAD_MIN_TXS && (fast_cpus >= 8 || !ira_recommended) {
+        (n_txs / 2)
+            .clamp(TWO_STAGE_MID_MIN_END, TWO_STAGE_MID_MAX_END)
+            .min(n_txs)
+            .max(head_end)
+    } else {
+        head_end
+    }
+}
+
 /// Per-block cap on background EIP-7702 authorization pre-recoveries. Pre-recovered authorities
 /// wait in the authority cache's speculative tier, 16 shards of 64 entries evicted oldest first,
 /// so a block cannot pre-recover much past three quarters of its 1,024 entries before uneven
@@ -18498,11 +18561,12 @@ impl LEVM {
                     }
                     // After an up-front discovery the run neither starts nor keeps
                     // reading once execution has reached the transaction.
-                    let (rounds, upfront) = if allow_upfront && initial_db.is_none() {
-                        head_upfront(unit)
-                    } else {
-                        (0, false)
-                    };
+                    let (rounds, upfront) =
+                        if allow_upfront && initial_db.is_none() && !unit.prior_head_sender {
+                            head_upfront(unit)
+                        } else {
+                            (0, false)
+                        };
                     // After an up-front discovery, the warming run stops as soon as
                     // execution reaches the transaction, even inside a loop over state it
                     // already holds.
@@ -18766,10 +18830,15 @@ impl LEVM {
                                 return;
                             };
                             (run_store, upfront_used_overlay, upfront_spec_db)
-                        } else if !allow_upfront && unit.txs.len() == 1 && !unit.split {
+                        } else if unit.txs.len() == 1
+                            && !unit.split
+                            && !unit.shadow_prewarm
+                            && !unit.prior_head_sender
+                        {
                             // Mirror Wave-1's singleton overlay + speculative forwarding path so
-                            // tail monsters launched after earlier transactions have warmed or
-                            // committed read the freshest available storage values.
+                            // pre-launched mid-window and tail-monster units launched after earlier
+                            // transactions have warmed or committed read the freshest available
+                            // storage values.
                             let (_, cid, committed_through) = results.overlay.snapshot();
                             let (base_after_overlay, used_ov): (Arc<dyn Database>, bool) =
                                 if cid > 1 {
@@ -18913,7 +18982,7 @@ impl LEVM {
                                     base_blob_fee_per_gas,
                                     scratch,
                                     true,
-                                    unit.split || !*chain_valid,
+                                    unit.split || unit.prior_head_sender || !*chain_valid,
                                     crypto,
                                     evm_config,
                                     chain_id,
@@ -19329,260 +19398,477 @@ impl LEVM {
                             });
                         }
 
-                        let Some(tail_with_sender) = (match recover_tx_slice_senders(
-                            &txs[HEAD_PRE_RECOVER_TXS..],
-                            crypto,
+                        let mid_end = two_stage_warm_mid_end(
+                            txs.len(),
                             HEAD_PRE_RECOVER_TXS,
-                            Some(&results.executed),
-                            &head_stopped,
-                        ) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                head_abort.store(true, Ordering::Release);
-                                return Err(e);
-                            }
-                        }) else {
-                            head_abort.store(true, Ordering::Release);
-                            return Ok(());
-                        };
-                        let mut txs_with_sender = Vec::with_capacity(txs.len());
-                        txs_with_sender.extend_from_slice(&head_with_sender);
-                        txs_with_sender.extend_from_slice(&tail_with_sender);
-
-                        let prepare_tail_units = || {
-                            let mut raw_tail_units = group_by_sender_offset(
-                                &txs_with_sender[HEAD_PRE_RECOVER_TXS..],
+                            fast_cpus,
+                            store.ira_arena_recommended(),
+                        );
+                        let mid_with_sender = if mid_end > HEAD_PRE_RECOVER_TXS {
+                            match recover_tx_slice_senders(
+                                &txs[HEAD_PRE_RECOVER_TXS..mid_end],
+                                crypto,
                                 HEAD_PRE_RECOVER_TXS,
-                            );
-                            // Coordinate exclusive ownership with Wave-1:
-                            // - Singleton pre-launched monster (`unit.positions == [mpos]`): Wave-1
-                            //   skips it so the pre-launched worker owns it exclusively.
-                            // - Multi-tx monster sender whose first tail tx IS `mpos`: never abort or
-                            //   discard the pre-launched worker! Hand the remaining suffix `[1..]` to
-                            //   the worker's continuation so it runs the full nonce chain cleanly on
-                            //   its warm `GeneralizedDatabase` (or, if it already finished `mpos`,
-                            //   keep `mpos`'s finished capture and hand only `[1..]` to Wave-1/Wave-2
-                            //   with `prior_head_sender = true`).
-                            // - Multi-tx sender with an earlier light tail tx before `mpos`: abort
-                            //   ONLY that pre-launch worker, invalidate its in-flight slot so Core 0
-                            //   never waits on it, and let Wave-1 own the full sender group in order.
-                            let mut deferred_continuations: Vec<(
-                                WarmUnit<'_>,
-                                Box<GeneralizedDatabase>,
-                                Option<Arc<SpeculativeForwardDb>>,
-                            )> = Vec::new();
-                            let mut forced_split_units: Vec<WarmUnit<'_>> = Vec::new();
-                            raw_tail_units.retain_mut(|unit| {
+                                Some(&results.executed),
+                                &head_stopped,
+                            ) {
+                                Ok(Some(v)) => v,
+                                Ok(None) => {
+                                    head_abort.store(true, Ordering::Release);
+                                    return Ok(());
+                                }
+                                Err(e) => {
+                                    head_abort.store(true, Ordering::Release);
+                                    return Err(e);
+                                }
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        let prelaunch_senders: FxHashSet<Address> =
+                            prelaunch_controls.iter().map(|(s, _, _)| *s).collect();
+                        let mut combined_head_senders = head_senders.clone();
+                        let mut mid_units: Vec<WarmUnit<'_>> = Vec::new();
+                        let mut mid_first_split: FxHashMap<Address, usize> = FxHashMap::default();
+                        let mut mid_heavy: Vec<usize> = Vec::new();
+                        let mut mid_deferred_prelaunch_tx = false;
+                        if !mid_with_sender.is_empty() {
+                            let mut raw_mid_units =
+                                group_by_sender_offset(&mid_with_sender, HEAD_PRE_RECOVER_TXS);
+                            raw_mid_units.retain(|unit| {
+                                if prelaunch_senders.contains(&unit.sender) {
+                                    mid_deferred_prelaunch_tx = true;
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                            for unit in &mut raw_mid_units {
                                 if head_senders.contains(&unit.sender) {
                                     unit.prior_head_sender = true;
                                     for &pos in &unit.positions {
                                         results.mark_needs_overlay_warm(pos);
                                     }
-                                    return true;
-                                }
-                                if let Some((_, mpos, ctrl)) = prelaunch_controls
-                                    .iter()
-                                    .find(|(s, _, _)| *s == unit.sender)
-                                {
-                                    let mpos = *mpos;
-                                    if unit.positions.len() == 1 && unit.positions[0] == mpos {
-                                        return false;
-                                    }
-                                    if unit.positions[0] == mpos {
-                                        match coordinate_prelaunch_lead_sender(
-                                            unit,
-                                            block.header.gas_limit,
-                                            ctrl,
-                                        ) {
-                                            PrelaunchLeadDisposition::QueuedOnWorker => {
-                                                push_warm_chain_shadows(
-                                                    &mut forced_split_units,
-                                                    unit,
-                                                    block.header.gas_limit,
-                                                );
-                                                #[cfg(test)]
-                                                results
-                                                    .test_prelaunch_cont_or_handoff
-                                                    .fetch_add(1, Ordering::Relaxed);
-                                                return false;
-                                            }
-                                            PrelaunchLeadDisposition::DeferredContinuation(
-                                                suffix_unit,
-                                                warm_db,
-                                                spec_db,
-                                            ) => {
-                                                push_warm_chain_shadows(
-                                                    &mut forced_split_units,
-                                                    unit,
-                                                    block.header.gas_limit,
-                                                );
-                                                deferred_continuations.push((
-                                                    suffix_unit,
-                                                    warm_db,
-                                                    spec_db,
-                                                ));
-                                                #[cfg(test)]
-                                                results
-                                                    .test_prelaunch_cont_or_handoff
-                                                    .fetch_add(1, Ordering::Relaxed);
-                                                return false;
-                                            }
-                                            PrelaunchLeadDisposition::SplitSuffix => {
-                                                // Carry the split decision directly to every suffix
-                                                // transaction while preserving any running/finished
-                                                // `mpos` capture.
-                                                for (&tx, &pos) in
-                                                    unit.txs[1..].iter().zip(&unit.positions[1..])
-                                                {
-                                                    results.mark_needs_overlay_warm(pos);
-                                                    forced_split_units.push(WarmUnit {
-                                                        sender: unit.sender,
-                                                        txs: vec![tx],
-                                                        positions: vec![pos],
-                                                        split: true,
-                                                        prior_head_sender: true,
-                                                        shadow_prewarm: false,
-                                                    });
-                                                }
-                                                return false;
-                                            }
-                                            PrelaunchLeadDisposition::KeepGroupedInWave1 {
-                                                revoke_in_flight,
-                                            } => {
-                                                if revoke_in_flight {
-                                                    let _ = results.invalidate_in_flight(mpos);
-                                                }
-                                                return true;
-                                            }
-                                        }
-                                    }
-                                    if unit.positions.contains(&mpos) {
-                                        #[cfg(test)]
-                                        if results.test_hold_prelaunch_pos.load(Ordering::Relaxed)
-                                            == mpos
-                                            && let Some(entry) = results.slots.get(mpos)
-                                        {
-                                            let deadline = std::time::Instant::now()
-                                                + std::time::Duration::from_secs(5);
-                                            let mut slot = entry
-                                                .slot
-                                                .lock()
-                                                .unwrap_or_else(PoisonError::into_inner);
-                                            while !slot.in_flight && !head_stopped() {
-                                                let Some(rem) = deadline.checked_duration_since(
-                                                    std::time::Instant::now(),
-                                                ) else {
-                                                    break;
-                                                };
-                                                let (next_slot, res) = entry
-                                                    .cvar
-                                                    .wait_timeout(slot, rem)
-                                                    .unwrap_or_else(PoisonError::into_inner);
-                                                slot = next_slot;
-                                                if res.timed_out() {
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        ctrl.abort.store(true, Ordering::Release);
-                                        let was_in_flight = results.invalidate_in_flight(mpos);
-                                        results.mark_needs_overlay_warm(mpos);
-                                        #[cfg(test)]
-                                        if was_in_flight {
-                                            results
-                                                .test_prelaunch_revoked
-                                                .fetch_add(1, Ordering::Relaxed);
-                                        }
-                                        #[cfg(not(test))]
-                                        let _ = was_in_flight;
-                                    }
-                                }
-                                true
-                            });
-                            // Seal all remaining prelaunch controls and drop any unclaimed parked DBs
-                            // (e.g. singleton or revoked monsters) immediately instead of retaining
-                            // them for the rest of the block.
-                            for (_, _, ctrl) in &prelaunch_controls {
-                                let mut state =
-                                    ctrl.cont.lock().unwrap_or_else(PoisonError::into_inner);
-                                match &mut *state {
-                                    PrelaunchContState::Running { sealed, .. } => *sealed = true,
-                                    PrelaunchContState::CompletedWithDb(_, _) => {
-                                        *state = PrelaunchContState::Finished;
-                                    }
-                                    PrelaunchContState::Finished => {}
                                 }
                             }
-                            for (suffix_unit, warm_db, spec_db) in deferred_continuations {
+                            mid_units = split_warm_monster_sender_groups(
+                                raw_mid_units,
+                                block.header.gas_limit,
+                                true,
+                            );
+                            for unit in mid_units.iter().filter(|unit| {
+                                unit.split && !unit.shadow_prewarm && !unit.prior_head_sender
+                            }) {
+                                let first =
+                                    mid_first_split.entry(unit.sender).or_insert(usize::MAX);
+                                *first = (*first).min(unit.first_position());
+                            }
+                            for unit in mid_units
+                                .iter()
+                                .filter(|unit| unit.split && !unit.shadow_prewarm)
+                            {
+                                if unit.prior_head_sender
+                                    || mid_first_split.get(&unit.sender)
+                                        != Some(&unit.first_position())
+                                {
+                                    results.mark_needs_overlay_warm(unit.first_position());
+                                }
+                            }
+                            mid_heavy = (0..mid_units.len())
+                                .filter(|&i| {
+                                    let u = &mid_units[i];
+                                    !u.prior_head_sender
+                                        && (head_upfront(u).1 || u.gas_limit() >= HEAD_HEAVY_GAS)
+                                })
+                                .collect();
+                            mid_heavy.sort_by_key(|&i| {
+                                let u = &mid_units[i];
+                                (
+                                    !head_upfront(u).1,
+                                    u.shadow_prewarm,
+                                    std::cmp::Reverse(u.gas_limit()),
+                                    u.first_position(),
+                                )
+                            });
+                            combined_head_senders.extend(mid_units.iter().map(|u| u.sender));
+                        }
+                        let mid_claimed: Vec<AtomicBool> =
+                            mid_units.iter().map(|_| AtomicBool::new(false)).collect();
+                        let mid_next = AtomicUsize::new(0);
+                        let mid_next_heavy = AtomicUsize::new(0);
+                        let mid_workers = if mid_units.is_empty() {
+                            0
+                        } else {
+                            (rayon::current_num_threads() / 3)
+                                .clamp(1, 4)
+                                .min(mid_units.len())
+                        };
+                        let mid_heavy_workers = usize::from(mid_workers >= 2);
+                        let mid_workers_done = AtomicUsize::new(0);
+
+                        scope_maybe(in_place, |mid_scope| -> Result<(), EvmError> {
+                            struct AbortOnUnwind<'a>(&'a AtomicBool);
+                            impl Drop for AbortOnUnwind<'_> {
+                                fn drop(&mut self) {
+                                    if std::thread::panicking() {
+                                        self.0.store(true, Ordering::Release);
+                                    }
+                                }
+                            }
+                            let _mid_abort_on_unwind = AbortOnUnwind(&head_abort);
+                            for mid_lane in 0..mid_workers {
                                 prelaunch_remaining.fetch_add(1, Ordering::AcqRel);
+                                let mid_units_ref = &mid_units;
+                                let mid_heavy_ref = &mid_heavy;
+                                let mid_claimed_ref = &mid_claimed;
+                                let mid_first_split_ref = &mid_first_split;
+                                let mid_next_ref = &mid_next;
+                                let mid_next_heavy_ref = &mid_next_heavy;
+                                let mid_workers_done_ref = &mid_workers_done;
                                 let prelaunch_remaining_ref = &prelaunch_remaining;
                                 let head_store_ref = head_store.clone();
                                 let warm_fn = &warm_prelaunch_unit;
-                                outer_scope.spawn(move |_| {
-                                    let _core0_yield =
-                                        ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
+                                mid_scope.spawn(move |_| {
                                     let _prelaunch_guard = DecrOnDrop(prelaunch_remaining_ref);
-                                    let run_suffix = std::panic::AssertUnwindSafe(|| {
+                                    let run_mid = std::panic::AssertUnwindSafe(|| {
+                                        let _worker_pin =
+                                        ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
                                         let mut worker_scratch =
                                             BlockExecScratchGuard::take_worker();
-                                        warm_fn(
-                                            &suffix_unit,
-                                            true,
-                                            false,
-                                            None,
-                                            None,
-                                            Some((warm_db, 1, spec_db)),
-                                            &head_store_ref,
-                                            worker_scratch.get_mut(),
-                                        );
-                                        if let Some(writes) = writes
-                                            && !head_stopped()
-                                        {
-                                            writes.on_event(WarmWritesEvent::Flush);
+                                        let scratch = worker_scratch.get_mut();
+                                        let mut run_idx = |idx: usize| {
+                                            if mid_claimed_ref[idx].swap(true, Ordering::Relaxed) {
+                                                return;
+                                            }
+                                            let unit = &mid_units_ref[idx];
+                                            let keep_results = !unit.shadow_prewarm
+                                                && !unit.prior_head_sender
+                                                && (!unit.split
+                                                    || mid_first_split_ref.get(&unit.sender)
+                                                        == Some(&unit.first_position()));
+                                            warm_fn(
+                                                unit,
+                                                keep_results,
+                                                true,
+                                                None,
+                                                None,
+                                                None,
+                                                &head_store_ref,
+                                                scratch,
+                                            );
+                                            if unit.gas_limit() >= TAIL_MONSTER_PRELAUNCH_MIN_GAS
+                                                && let Some(writes) = writes
+                                                && !head_stopped()
+                                            {
+                                                writes.on_event(WarmWritesEvent::Flush);
+                                            }
+                                        };
+                                        if mid_lane < mid_heavy_workers {
+                                            while let Some(&idx) = mid_heavy_ref.get(
+                                                mid_next_heavy_ref.fetch_add(1, Ordering::Relaxed),
+                                            ) {
+                                                if head_stopped() {
+                                                    break;
+                                                }
+                                                run_idx(idx);
+                                            }
+                                        }
+                                        loop {
+                                            let idx = mid_next_ref.fetch_add(1, Ordering::Relaxed);
+                                            if idx >= mid_units_ref.len() || head_stopped() {
+                                                break;
+                                            }
+                                            run_idx(idx);
                                         }
                                     });
-                                    if let Err(payload) = std::panic::catch_unwind(run_suffix) {
+                                    if let Err(payload) = std::panic::catch_unwind(run_mid) {
+                                        dispose_panic_payload(payload);
+                                    }
+                                    if mid_workers_done_ref.fetch_add(1, Ordering::AcqRel) + 1
+                                        == mid_workers
+                                        && let Some(writes) = writes
+                                        && !head_stopped()
+                                        && let Err(payload) = std::panic::catch_unwind(
+                                            std::panic::AssertUnwindSafe(|| {
+                                                writes.on_event(WarmWritesEvent::Flush);
+                                            }),
+                                        )
+                                    {
                                         dispose_panic_payload(payload);
                                     }
                                 });
                             }
-                            let mut tail_units = split_warm_monster_sender_groups(
-                                raw_tail_units,
-                                block.header.gas_limit,
-                                true,
-                            );
-                            if !forced_split_units.is_empty() {
-                                tail_units.extend(forced_split_units);
-                                tail_units.sort_by_key(WarmUnit::first_position);
-                            }
-                            tail_units
-                        };
 
-                        Self::warm_units_discovering(
-                            prepare_tail_units,
-                            &txs_with_sender,
-                            &block.header,
-                            store.clone(),
-                            vm_type,
-                            crypto,
-                            cancelled,
-                            writes,
-                            Some(results),
-                            discovery,
-                            false,
-                            sampler,
-                            discovery_gas,
-                            wave1_done,
-                            None,
-                            Some(Eip7702WarmHelper {
-                                txs: &txs[HEAD_PRE_RECOVER_TXS..],
-                                chain_id: block_chain_id,
-                                fork: block_fork,
-                                budget: &auth_budget,
-                                prelaunch_remaining: Some(&prelaunch_remaining),
-                            }),
-                        )
-                        .inspect_err(|_| head_abort.store(true, Ordering::Release))
+                            let Some(tail_with_sender) = (match recover_tx_slice_senders(
+                                &txs[mid_end..],
+                                crypto,
+                                mid_end,
+                                Some(&results.executed),
+                                &head_stopped,
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    head_abort.store(true, Ordering::Release);
+                                    return Err(e);
+                                }
+                            }) else {
+                                head_abort.store(true, Ordering::Release);
+                                return Ok(());
+                            };
+                            let mut txs_with_sender = Vec::with_capacity(txs.len());
+                            txs_with_sender.extend_from_slice(&head_with_sender);
+                            txs_with_sender.extend_from_slice(&mid_with_sender);
+                            txs_with_sender.extend_from_slice(&tail_with_sender);
+
+                            let prepare_tail_units = || {
+                                let mut raw_tail_units = if mid_deferred_prelaunch_tx {
+                                    group_by_sender_offset_filtered(
+                                        &txs_with_sender[HEAD_PRE_RECOVER_TXS..],
+                                        HEAD_PRE_RECOVER_TXS,
+                                        |pos, sender| {
+                                            pos >= mid_end || prelaunch_senders.contains(&sender)
+                                        },
+                                    )
+                                } else {
+                                    group_by_sender_offset(&txs_with_sender[mid_end..], mid_end)
+                                };
+                                // Coordinate exclusive ownership with Wave-1:
+                                // - Singleton pre-launched monster (`unit.positions == [mpos]`): Wave-1
+                                //   skips it so the pre-launched worker owns it exclusively.
+                                // - Multi-tx monster sender whose first tail tx IS `mpos`: never abort or
+                                //   discard the pre-launched worker! Hand the remaining suffix `[1..]` to
+                                //   the worker's continuation so it runs the full nonce chain cleanly on
+                                //   its warm `GeneralizedDatabase` (or, if it already finished `mpos`,
+                                //   keep `mpos`'s finished capture and hand only `[1..]` to Wave-1/Wave-2
+                                //   with `prior_head_sender = true`).
+                                // - Multi-tx sender with an earlier light tail tx before `mpos`: abort
+                                //   ONLY that pre-launch worker, invalidate its in-flight slot so Core 0
+                                //   never waits on it, and let Wave-1 own the full sender group in order.
+                                let mut deferred_continuations: Vec<(
+                                    WarmUnit<'_>,
+                                    Box<GeneralizedDatabase>,
+                                    Option<Arc<SpeculativeForwardDb>>,
+                                )> = Vec::new();
+                                let mut forced_split_units: Vec<WarmUnit<'_>> = Vec::new();
+                                raw_tail_units.retain_mut(|unit| {
+                                    if combined_head_senders.contains(&unit.sender) {
+                                        unit.prior_head_sender = true;
+                                        for &pos in &unit.positions {
+                                            results.mark_needs_overlay_warm(pos);
+                                        }
+                                        return true;
+                                    }
+                                    if let Some((_, mpos, ctrl)) = prelaunch_controls
+                                        .iter()
+                                        .find(|(s, _, _)| *s == unit.sender)
+                                    {
+                                        let mpos = *mpos;
+                                        if unit.positions.len() == 1 && unit.positions[0] == mpos {
+                                            return false;
+                                        }
+                                        if unit.positions[0] == mpos {
+                                            match coordinate_prelaunch_lead_sender(
+                                                unit,
+                                                block.header.gas_limit,
+                                                ctrl,
+                                            ) {
+                                                PrelaunchLeadDisposition::QueuedOnWorker => {
+                                                    push_warm_chain_shadows(
+                                                        &mut forced_split_units,
+                                                        unit,
+                                                        block.header.gas_limit,
+                                                    );
+                                                    #[cfg(test)]
+                                                    results
+                                                        .test_prelaunch_cont_or_handoff
+                                                        .fetch_add(1, Ordering::Relaxed);
+                                                    return false;
+                                                }
+                                                PrelaunchLeadDisposition::DeferredContinuation(
+                                                    suffix_unit,
+                                                    warm_db,
+                                                    spec_db,
+                                                ) => {
+                                                    push_warm_chain_shadows(
+                                                        &mut forced_split_units,
+                                                        unit,
+                                                        block.header.gas_limit,
+                                                    );
+                                                    deferred_continuations.push((
+                                                        suffix_unit,
+                                                        warm_db,
+                                                        spec_db,
+                                                    ));
+                                                    #[cfg(test)]
+                                                    results
+                                                        .test_prelaunch_cont_or_handoff
+                                                        .fetch_add(1, Ordering::Relaxed);
+                                                    return false;
+                                                }
+                                                PrelaunchLeadDisposition::SplitSuffix => {
+                                                    // Carry the split decision directly to every suffix
+                                                    // transaction while preserving any running/finished
+                                                    // `mpos` capture.
+                                                    for (&tx, &pos) in unit.txs[1..]
+                                                        .iter()
+                                                        .zip(&unit.positions[1..])
+                                                    {
+                                                        results.mark_needs_overlay_warm(pos);
+                                                        forced_split_units.push(WarmUnit {
+                                                            sender: unit.sender,
+                                                            txs: vec![tx],
+                                                            positions: vec![pos],
+                                                            split: true,
+                                                            prior_head_sender: true,
+                                                            shadow_prewarm: false,
+                                                        });
+                                                    }
+                                                    return false;
+                                                }
+                                                PrelaunchLeadDisposition::KeepGroupedInWave1 {
+                                                    revoke_in_flight,
+                                                } => {
+                                                    if revoke_in_flight {
+                                                        let _ = results.invalidate_in_flight(mpos);
+                                                    }
+                                                    return true;
+                                                }
+                                            }
+                                        }
+                                        if unit.positions.contains(&mpos) {
+                                            #[cfg(test)]
+                                            if results
+                                                .test_hold_prelaunch_pos
+                                                .load(Ordering::Relaxed)
+                                                == mpos
+                                                && let Some(entry) = results.slots.get(mpos)
+                                            {
+                                                let deadline = std::time::Instant::now()
+                                                    + std::time::Duration::from_secs(5);
+                                                let mut slot = entry
+                                                    .slot
+                                                    .lock()
+                                                    .unwrap_or_else(PoisonError::into_inner);
+                                                while !slot.in_flight && !head_stopped() {
+                                                    let Some(rem) = deadline
+                                                        .checked_duration_since(
+                                                            std::time::Instant::now(),
+                                                        )
+                                                    else {
+                                                        break;
+                                                    };
+                                                    let (next_slot, res) = entry
+                                                        .cvar
+                                                        .wait_timeout(slot, rem)
+                                                        .unwrap_or_else(PoisonError::into_inner);
+                                                    slot = next_slot;
+                                                    if res.timed_out() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            ctrl.abort.store(true, Ordering::Release);
+                                            let was_in_flight = results.invalidate_in_flight(mpos);
+                                            results.mark_needs_overlay_warm(mpos);
+                                            #[cfg(test)]
+                                            if was_in_flight {
+                                                results
+                                                    .test_prelaunch_revoked
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            #[cfg(not(test))]
+                                            let _ = was_in_flight;
+                                        }
+                                    }
+                                    true
+                                });
+                                // Seal all remaining prelaunch controls and drop any unclaimed parked DBs
+                                // (e.g. singleton or revoked monsters) immediately instead of retaining
+                                // them for the rest of the block.
+                                for (_, _, ctrl) in &prelaunch_controls {
+                                    let mut state =
+                                        ctrl.cont.lock().unwrap_or_else(PoisonError::into_inner);
+                                    match &mut *state {
+                                        PrelaunchContState::Running { sealed, .. } => {
+                                            *sealed = true
+                                        }
+                                        PrelaunchContState::CompletedWithDb(_, _) => {
+                                            *state = PrelaunchContState::Finished;
+                                        }
+                                        PrelaunchContState::Finished => {}
+                                    }
+                                }
+                                for (suffix_unit, warm_db, spec_db) in deferred_continuations {
+                                    prelaunch_remaining.fetch_add(1, Ordering::AcqRel);
+                                    let prelaunch_remaining_ref = &prelaunch_remaining;
+                                    let head_store_ref = head_store.clone();
+                                    let warm_fn = &warm_prelaunch_unit;
+                                    outer_scope.spawn(move |_| {
+                                        let _core0_yield =
+                                        ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
+                                        let _prelaunch_guard = DecrOnDrop(prelaunch_remaining_ref);
+                                        let run_suffix = std::panic::AssertUnwindSafe(|| {
+                                            let mut worker_scratch =
+                                                BlockExecScratchGuard::take_worker();
+                                            warm_fn(
+                                                &suffix_unit,
+                                                true,
+                                                false,
+                                                None,
+                                                None,
+                                                Some((warm_db, 1, spec_db)),
+                                                &head_store_ref,
+                                                worker_scratch.get_mut(),
+                                            );
+                                            if let Some(writes) = writes
+                                                && !head_stopped()
+                                            {
+                                                writes.on_event(WarmWritesEvent::Flush);
+                                            }
+                                        });
+                                        if let Err(payload) = std::panic::catch_unwind(run_suffix) {
+                                            dispose_panic_payload(payload);
+                                        }
+                                    });
+                                }
+                                let mut tail_units = split_warm_monster_sender_groups(
+                                    raw_tail_units,
+                                    block.header.gas_limit,
+                                    true,
+                                );
+                                if !forced_split_units.is_empty() {
+                                    tail_units.extend(forced_split_units);
+                                    tail_units.sort_by_key(WarmUnit::first_position);
+                                }
+                                tail_units
+                            };
+
+                            Self::warm_units_discovering(
+                                prepare_tail_units,
+                                &txs_with_sender,
+                                &block.header,
+                                store.clone(),
+                                vm_type,
+                                crypto,
+                                cancelled,
+                                writes,
+                                Some(results),
+                                discovery,
+                                false,
+                                sampler,
+                                discovery_gas,
+                                wave1_done,
+                                None,
+                                Some(Eip7702WarmHelper {
+                                    txs: &txs[HEAD_PRE_RECOVER_TXS..],
+                                    chain_id: block_chain_id,
+                                    fork: block_fork,
+                                    budget: &auth_budget,
+                                    prelaunch_remaining: Some(&prelaunch_remaining),
+                                }),
+                            )
+                            .inspect_err(|_| head_abort.store(true, Ordering::Release))
+                        })
                     },
                 )) {
                     Ok(res) => res,
@@ -36923,6 +37209,40 @@ mod read_ahead_retry_tests {
         assert!(wave2_writes_sink_enabled(true, 7));
         assert!(wave2_writes_sink_enabled(true, 16));
         assert!(wave2_writes_sink_enabled(true, 24));
+        // Two-stage warm head window activates only on `> 192`-tx blocks, caps `mid_end` in
+        // `96..=144`, and stays disabled on constrained (`<= 7`-CPU) hosts when adaptive IRA
+        // cold-feeder admission is active.
+        assert_eq!(two_stage_warm_mid_end(32, 32, 6, false), 32);
+        assert_eq!(two_stage_warm_mid_end(192, 32, 6, false), 32);
+        assert_eq!(two_stage_warm_mid_end(192, 32, 16, false), 32);
+        assert_eq!(two_stage_warm_mid_end(193, 32, 6, false), 96);
+        assert_eq!(two_stage_warm_mid_end(250, 32, 6, false), 125);
+        assert_eq!(two_stage_warm_mid_end(500, 32, 6, false), 144);
+        assert_eq!(two_stage_warm_mid_end(500, 32, 6, true), 32);
+        assert_eq!(two_stage_warm_mid_end(500, 32, 7, true), 32);
+        assert_eq!(two_stage_warm_mid_end(500, 32, 8, true), 144);
+        assert_eq!(two_stage_warm_mid_end(500, 32, 16, true), 144);
+        // Verify filtered tail grouping preserves exact per-sender position ordering across the
+        // `mid_end` boundary when a pre-launched monster sender also has earlier mid-window txs.
+        let tx_a = signed_call(0x41, storage_only_contract, 50_000);
+        let tx_b = signed_call(0x42, storage_only_contract, 50_000);
+        let sender_a = Address::from_low_u64_be(0xA);
+        let sender_b = Address::from_low_u64_be(0xB);
+        let slice = [
+            (&tx_a, sender_a),
+            (&tx_b, sender_b),
+            (&tx_a, sender_a),
+            (&tx_b, sender_b),
+        ];
+        // Positions 32..36, `mid_end = 34`, `sender_a` is deferred as a pre-launched sender:
+        // `sender_a` keeps both pos 32 and pos 34 in order; `sender_b` keeps only tail pos 35.
+        let filtered =
+            group_by_sender_offset_filtered(&slice, 32, |pos, s| pos >= 34 || s == sender_a);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].sender, sender_a);
+        assert_eq!(filtered[0].positions, vec![32, 34]);
+        assert_eq!(filtered[1].sender, sender_b);
+        assert_eq!(filtered[1].positions, vec![35]);
 
         struct SimpleWriteStore {
             contract: Address,
