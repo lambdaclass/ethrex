@@ -45,10 +45,17 @@ const MAX_AWAITED_RESPONSES: usize = 1024;
 
 /// Resolution of a routed response ID checked BEFORE decompressing/decoding the payload.
 #[derive(Debug)]
+struct BudgetRegistration {
+    permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+    expected_kind: Option<crate::rlpx::message::ExpectedResponseKind>,
+}
+
+#[derive(Debug)]
 enum AwaitedStatus {
     /// Request is still live and awaited by a caller holding an optional shared response-budget
-    /// reservation transferred into the decoder + `IncomingMessage` (P1-2).
-    Active(Option<Arc<tokio::sync::OwnedSemaphorePermit>>),
+    /// registration (including expected response variant) transferred into the decoder +
+    /// `IncomingMessage` (P1-2).
+    Active(Option<BudgetRegistration>),
     /// Request timed out or was cancelled (e.g. hedge winner); drop response unread without
     /// decompressing, decoding, or disconnecting the peer (P1-2).
     Cancelled,
@@ -66,7 +73,7 @@ enum AwaitedStatus {
 ///    consumed or dropped (P1-2).
 #[derive(Debug, Default)]
 pub(crate) struct AwaitedResponses {
-    ids: FxHashMap<u64, Option<Arc<tokio::sync::OwnedSemaphorePermit>>>,
+    ids: FxHashMap<u64, Option<BudgetRegistration>>,
     order: VecDeque<u64>,
     cancelled_ids: FxHashSet<u64>,
     cancelled_order: VecDeque<u64>,
@@ -74,18 +81,25 @@ pub(crate) struct AwaitedResponses {
 }
 
 impl AwaitedResponses {
-    /// Register an active request id together with its shared response-budget reservation BEFORE
-    /// sending the request (P1-2).
+    /// Register an active request id together with its expected response variant and shared
+    /// response-budget reservation BEFORE sending the request (P1-2).
     pub(crate) fn register_budget(
         &mut self,
         id: u64,
-        budget: Arc<tokio::sync::OwnedSemaphorePermit>,
+        expected_kind: Option<crate::rlpx::message::ExpectedResponseKind>,
+        permit: Arc<tokio::sync::OwnedSemaphorePermit>,
     ) {
         if self.cancelled_ids.contains(&id) {
             return;
         }
         let is_new = !self.ids.contains_key(&id);
-        self.ids.insert(id, Some(budget));
+        self.ids.insert(
+            id,
+            Some(BudgetRegistration {
+                permit,
+                expected_kind,
+            }),
+        );
         if is_new {
             self.order.push_back(id);
             if self.order.len() > MAX_AWAITED_RESPONSES
@@ -399,8 +413,8 @@ impl Decoder for RLPxCodec {
             // decompression/decoding so they never escape caller response budgets (P1-2).
             let mut active_budget_hold: Option<(u64, Arc<tokio::sync::OwnedSemaphorePermit>)> =
                 None;
-            if let Some(id) =
-                rlpx::Message::routed_response_id(msg_id, msg_data, eth_ver, snap_ver)?
+            if let Some((id, resp_kind)) =
+                rlpx::Message::routed_response_info(msg_id, msg_data, eth_ver, snap_ver)?
             {
                 let status = self
                     .awaited_responses
@@ -408,9 +422,14 @@ impl Decoder for RLPxCodec {
                     .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?
                     .take(id);
                 match status {
-                    AwaitedStatus::Active(budget_opt) => {
-                        if let Some(budget) = budget_opt {
-                            active_budget_hold = Some((id, budget));
+                    AwaitedStatus::Active(reg_opt) => {
+                        if let Some(reg) = reg_opt {
+                            if reg.expected_kind.is_some() && reg.expected_kind != resp_kind {
+                                return Err(PeerConnectionError::InvalidMessageFrame(format!(
+                                    "unexpected response message id {msg_id} for budgeted request id {id}"
+                                )));
+                            }
+                            active_budget_hold = Some((id, reg.permit));
                         }
                     }
                     AwaitedStatus::Cancelled => continue,
@@ -950,12 +969,17 @@ mod tests {
         let caller_budget = Arc::new(Arc::clone(&sem).try_acquire_many_owned(8).expect("acquire"));
         assert_eq!(sem.available_permits(), 8);
 
-        // Register request id=300 with its shared budget hold BEFORE encoding/sending.
+        // Register request id=300 with its expected response kind and shared budget hold BEFORE
+        // encoding/sending.
         local
             .awaited_responses
             .lock()
             .expect("lock awaited")
-            .register_budget(300, Arc::clone(&caller_budget));
+            .register_budget(
+                300,
+                Some(crate::rlpx::message::ExpectedResponseKind::StorageRanges),
+                Arc::clone(&caller_budget),
+            );
         let mut req_wire = BytesMut::new();
         local
             .encode(
@@ -1018,6 +1042,39 @@ mod tests {
             sem.available_permits(),
             16,
             "permits must be freed once decoded message and handed-off budget drop"
+        );
+
+        // P1-2: A mismatched response type (e.g., ByteCodes claiming a budgeted StorageRanges id)
+        // MUST be rejected BEFORE decompression/decoding and release its permit immediately!
+        let caller_budget2 = Arc::new(Arc::clone(&sem).try_acquire_many_owned(8).expect("acquire"));
+        local
+            .awaited_responses
+            .lock()
+            .expect("lock awaited")
+            .register_budget(
+                301,
+                Some(crate::rlpx::message::ExpectedResponseKind::StorageRanges),
+                Arc::clone(&caller_budget2),
+            );
+        let mut wrong_resp_wire = BytesMut::new();
+        peer.encode(
+            Message::ByteCodes(crate::rlpx::snap::ByteCodes {
+                id: 301,
+                codes: Vec::new(),
+            }),
+            &mut wrong_resp_wire,
+        )
+        .expect("encode mismatched ByteCodes");
+        let err = local.decode(&mut wrong_resp_wire);
+        assert!(
+            matches!(err, Err(PeerConnectionError::InvalidMessageFrame(_))),
+            "expected InvalidMessageFrame for mismatched response type, got {err:?}"
+        );
+        drop(caller_budget2);
+        assert_eq!(
+            sem.available_permits(),
+            16,
+            "mismatched response must release codec budget hold immediately"
         );
     }
 }

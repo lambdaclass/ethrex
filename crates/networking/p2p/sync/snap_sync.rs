@@ -66,7 +66,10 @@ use crate::utils::{
     get_code_hashes_snapshots_dir,
 };
 
-use super::{AccountStorageRoots, SyncError, snap_cycle_barrier, wait_for_snap_cycle_barrier};
+use super::{
+    AccountStorageRoots, SyncError, snap_cycle_barrier, snap_storage_response_budget,
+    wait_for_snap_cycle_barrier,
+};
 
 /// Outcome of validating and splicing a refreshed pivot header range into [`SnapBlockSyncState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3007,6 +3010,7 @@ async fn snap1_ethrexdb_direct_sync(
 
     let mut storage_accounts = AccountStorageRoots::default();
     storage_accounts.set_spill_dir(staging.verified_roots_spill_dir());
+    storage_accounts.set_storage_response_budget(snap_storage_response_budget(datadir));
     let mut history = pending.map(|h| h.hashes);
     let mut account_download_ms = 0u64;
     let mut storage_download_ms = 0u64;
@@ -3312,7 +3316,7 @@ async fn snap1_ethrexdb_direct_sync(
     let mut global_state_leafs_healed: u64 = 0;
     let mut global_storage_leafs_healed: u64 = 0;
     let mut prebuilt_account_hash_index: Option<(
-        H256,
+        Option<H256>,
         crate::sync::flat_staging::FlatAccountHashIndex,
     )> = None;
 
@@ -3436,14 +3440,14 @@ async fn snap1_ethrexdb_direct_sync(
                 verify_cpu_ms = verify_cpu_ms
                     .saturating_add(u64::try_from(hash_elapsed.as_millis()).unwrap_or(u64::MAX));
                 SNAP_TELEMETRY.record_verify_cpu(hash_elapsed);
-                pair
+                (Some(pair.0), pair.1)
             };
 
             // Track previously verified accounts invalidated by `mark_account_storage_changed`
             // via `FLAG_DELTA_HEAL_ELIGIBLE` (zero duplicate `HashSet`, P1-5), while keeping
             // `verified_storage_roots` live for `remove_deleted_account`, `mark_empty_storage`,
             // and `is_verified_for_root`.
-            let state_done = if idx_root == pivot_header.state_root {
+            let state_done = if idx_root == Some(pivot_header.state_root) {
                 true
             } else {
                 let _heal_timer = SNAP_TELEMETRY.time_healing();
@@ -3737,7 +3741,9 @@ async fn snap1_ethrexdb_direct_sync(
                     "Completed flat state heal; all remaining bulk storage roots synchronized to fresh pivot"
                 );
             }
-            let updated_root = account_hash_index.root_hash().unwrap_or(*EMPTY_TRIE_HASH);
+            // P2-3: Preserve `Option<H256>` directly from `root_hash()` — never coerce a dirty
+            // index (`None`) into `EMPTY_TRIE_HASH`!
+            let updated_root = account_hash_index.root_hash();
             prebuilt_account_hash_index = Some((updated_root, account_hash_index));
             diagnostics.write().await.current_phase = "storage_ranges".to_string();
         }
@@ -4074,10 +4080,10 @@ async fn snap1_ethrexdb_direct_sync(
             verify_cpu_ms = verify_cpu_ms
                 .saturating_add(u64::try_from(hash_elapsed.as_millis()).unwrap_or(u64::MAX));
             SNAP_TELEMETRY.record_verify_cpu(hash_elapsed);
-            pair
+            (Some(pair.0), pair.1)
         };
 
-    let fast_path_clean = computed_root == pivot_header.state_root
+    let fast_path_clean = computed_root == Some(pivot_header.state_root)
         && !storage_accounts.has_pending_healed_accounts()
         && !block_is_stale(pivot_header);
 

@@ -678,28 +678,39 @@ impl VerifiedStorageRoots {
         let Some(&first_acct) = sorted_keys.first() else {
             return Ok(results);
         };
-        // P2-3: O(1) upper-bound skip when the entire sorted batch sits strictly above the spilled
-        // run's max key — avoids even opening the shard file!
-        if first_acct > spilled.max_key {
+        // P2-3 + P2-4: Evaluate density strictly over unresolved keys inside the spilled range
+        // (`!hot.contains_key && acct <= max_key`) so mixed batches (e.g. 1 in-range key + 2,047
+        // above-max keys) NEVER trigger a 114 MiB full-shard scan!
+        let mut in_range_unresolved: usize = 0;
+        let mut first_unresolved: Option<H256> = None;
+        let mut last_unresolved = first_acct;
+        for &acct in sorted_keys {
+            if acct > spilled.max_key {
+                break;
+            }
+            if !shard.hot.contains_key(&acct) {
+                if first_unresolved.is_none() {
+                    first_unresolved = Some(acct);
+                }
+                last_unresolved = acct;
+                in_range_unresolved = in_range_unresolved.saturating_add(1);
+            }
+        }
+        let Some(first_disk_acct) = first_unresolved else {
             for acct in sorted_keys {
                 results.push(shard.hot.get(acct).copied().flatten());
             }
             return Ok(results);
-        }
+        };
 
-        let (start_rec, seek_off) = spilled.seek_block_for(first_acct);
-        let last_acct = sorted_keys
-            .last()
-            .copied()
-            .unwrap_or(first_acct)
-            .min(spilled.max_key);
-        let (end_rec, _) = spilled.seek_block_for(last_acct);
+        let (start_rec, seek_off) = spilled.seek_block_for(first_disk_acct);
+        let (end_rec, _) = spilled.seek_block_for(last_unresolved);
         let start_block = start_rec / SPARSE_INDEX_STRIDE;
         let end_block = end_rec / SPARSE_INDEX_STRIDE;
         let block_span = end_block.saturating_sub(start_block).saturating_add(1);
-        // P2-3: Sparse batches across widely separated keys jump directly to each key's 16 KiB
-        // sparse-index block instead of linearly streaming up to 114 MiB of intervening records!
-        if sorted_keys.len() <= 64 || block_span > sorted_keys.len().saturating_mul(4) {
+        // Sparse batches across widely separated unresolved keys jump directly to each key's
+        // 16 KiB sparse-index block instead of linearly streaming intervening records!
+        if in_range_unresolved <= 64 || block_span > in_range_unresolved.saturating_mul(4) {
             for &acct in sorted_keys {
                 if let Some(hot_val) = shard.hot.get(&acct) {
                     results.push(*hot_val);
@@ -756,6 +767,10 @@ impl VerifiedStorageRoots {
         for &acct in sorted_keys {
             if let Some(hot_val) = shard.hot.get(&acct) {
                 results.push(*hot_val);
+                continue;
+            }
+            if acct > spilled.max_key {
+                results.push(None);
                 continue;
             }
             while let Some((dk, _)) = disk_rec {
@@ -1191,5 +1206,18 @@ mod tests {
         let dense_res = map.try_lookup_sorted_shard_keys(0, &dense_keys).ok();
         let expected_dense: Vec<Option<H256>> = (1u32..=200).map(|i| Some(make_root(i))).collect();
         assert_eq!(dense_res, Some(expected_dense));
+
+        // 4. P2-4: Mixed sparse batch (1 in-range key + 200 above-max keys) must NOT advance to
+        //    EOF and still resolves every hot + above-max entry accurately:
+        let mut mixed_keys = vec![make_key(0, 1)];
+        mixed_keys.extend((1500u32..1700).map(|i| make_key(0, i)));
+        mixed_keys.push(above_max_hot_key);
+        let mixed_res = map.try_lookup_sorted_shard_keys(0, &mixed_keys).ok();
+        assert!(mixed_res.is_some());
+        if let Some(res) = mixed_res {
+            assert_eq!(res.first().copied(), Some(Some(make_root(1))));
+            assert_eq!(res.last().copied(), Some(Some(above_max_hot_val)));
+            assert_eq!(res.len(), mixed_keys.len());
+        }
     }
 }

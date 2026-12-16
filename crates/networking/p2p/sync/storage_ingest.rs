@@ -27,7 +27,7 @@ use ethrex_storage::store::StorageUpdates;
 use ethrex_trie::{TrieNode, verify_range};
 use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, trace, warn};
 
@@ -1108,7 +1108,7 @@ const MIN_CURSOR_RAW_SCAN_CHUNK: usize = 16_384;
 /// `12,288 × 64 KiB = 768 MiB` supports `48` concurrent workers (`2.5M+ slots/s`) while
 /// mathematically bounding peak decoding + retained memory (P1-2).
 const MAX_INFLIGHT_STORAGE_WORKERS: usize = 48;
-const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 12_288; // 12,288 * 64 KiB = 768 MiB exact peak
+pub(crate) const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 12_288; // 12,288 * 64 KiB = 768 MiB exact peak
 const STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 256; // 16 MiB exact primary + hedge peak
 
 /// Bounded cross-window cache of cryptographically verified small shared proxy storage tries.
@@ -1726,7 +1726,10 @@ pub async fn stream_storage_ranges_flat_with_cursor(
     let mut worker_set: JoinSet<(FlatStorageTaskResult, Arc<OwnedSemaphorePermit>)> =
         JoinSet::new();
     let mut inflight_tasks: FxHashMap<tokio::task::Id, FlatStorageTask> = FxHashMap::default();
-    let response_budget = Arc::new(Semaphore::new(STORAGE_RESPONSE_BUDGET_PERMITS));
+    // P1-3: Share the long-lived pipeline storage response semaphore across initial bulk, pivot
+    // rotations, and post-heal recovery rounds so late decoded frames still draining from peer
+    // mailboxes count against the next round's budget!
+    let response_budget = Arc::clone(&account_storage_roots.storage_response_budget.0);
     let mut outstanding = 0usize;
     let mut consecutive_stale_responses: u32 = 0;
     let mut mass_stale_triggered = false;
@@ -4607,5 +4610,44 @@ mod tests {
         assert_eq!(roots.persisted_storage_count, 0);
         assert!(roots.account_flags.is_empty());
         roots.check_healthy().expect("healthy");
+    }
+
+    #[test]
+    fn shared_storage_response_budget_persists_across_rounds_and_cycles() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sem_round1 = crate::sync::snap_storage_response_budget(tmp.path());
+        let mut roots_round1 = AccountStorageRoots::default();
+        roots_round1.set_storage_response_budget(Arc::clone(&sem_round1));
+
+        // Simulate a late decoded response still sitting in a peer connection mailbox from round 1
+        // holding one full worker reservation (`STORAGE_WORKER_WORST_CASE_PERMITS` = 16 MiB).
+        let retained_mailbox_permit = Arc::clone(&roots_round1.storage_response_budget.0)
+            .try_acquire_many_owned(STORAGE_WORKER_WORST_CASE_PERMITS)
+            .expect("acquire round 1 permit");
+        let expected_remaining = STORAGE_RESPONSE_BUDGET_PERMITS
+            - usize::try_from(STORAGE_WORKER_WORST_CASE_PERMITS).unwrap_or(0);
+        assert_eq!(
+            roots_round1.storage_response_budget.0.available_permits(),
+            expected_remaining
+        );
+
+        // Start a subsequent round / cycle retry on the same datadir while the round-1 mailbox
+        // permit is STILL live: the new round MUST share the exact same semaphore and observe the
+        // reduced budget (P1-3)!
+        let sem_round2 = crate::sync::snap_storage_response_budget(tmp.path());
+        let mut roots_round2 = AccountStorageRoots::default();
+        roots_round2.set_storage_response_budget(sem_round2);
+        assert_eq!(
+            roots_round2.storage_response_budget.0.available_permits(),
+            expected_remaining,
+            "round 2 must share round 1's response budget while late mailbox frames remain live"
+        );
+
+        // Once the late mailbox frame is dropped, round 2 immediately recovers the permits.
+        drop(retained_mailbox_permit);
+        assert_eq!(
+            roots_round2.storage_response_budget.0.available_permits(),
+            STORAGE_RESPONSE_BUDGET_PERMITS
+        );
     }
 }
