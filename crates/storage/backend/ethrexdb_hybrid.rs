@@ -14,7 +14,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
 use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
@@ -971,46 +971,827 @@ fn try_load_sflt_from_path(db: &Database, sflt_path: &Path, explicit_env: bool) 
     }
 }
 
-/// Optional opt-in bounded `.sflt` Ribbon build (`ETHREXDB_AUTO_SFLT=1`, budget controlled by
-/// `ETHREXDB_AUTO_SFLT_BUDGET_MIB`, default `64` MiB L3-resident `r = 7`).
-///
-/// Runs ONLY before the database is exposed to live commits/FCU (either on private `new_db`
-/// during snap-sync pivot activation or during `open` before returning the backend), and persists
-/// strictly to `default_sflt_path(&live_path)` so it NEVER stalls live head-following checkpoints,
-/// reorgs, or shutdown, NEVER races with subsequent pivot swaps, and NEVER overwrites user-supplied
-/// paths.
-fn maybe_build_opt_in_sflt(db: &Database, save_path: Option<&Path>) {
-    if !env_bool_default("ETHREXDB_AUTO_SFLT", false)
-        || !db.is_format_v2()
-        || db.durable_head().block.state_root == EMPTY_TRIE_HASH
-        || db.storage_filter_stats().is_some()
-    {
-        return;
+const DEFAULT_AUTO_SFLT_BUDGET_MIB: usize = 64;
+const MAX_AUTO_SFLT_BUDGET_MIB: usize = 64;
+const DEFAULT_AUTO_SFLT_FP_BITS: u8 = 7;
+const DEFAULT_AUTO_SFLT_TRIGGER_BLOCKS: u64 = 32;
+const MAX_AUTO_SFLT_ATTEMPTS: u32 = 2;
+const MAX_AUTO_SFLT_CANCELLATIONS: u32 = 2;
+const AUTO_SFLT_OVERFLOW_COOLDOWN_MULT: u64 = 4;
+const AUTO_SFLT_MIN_HEADROOM_BYTES: usize = 1024 * 1024 * 1024;
+
+const AUTO_SFLT_OUTCOME_RUNNING: u8 = 0;
+const AUTO_SFLT_OUTCOME_DONE: u8 = 1;
+const AUTO_SFLT_OUTCOME_CANCELLED: u8 = 2;
+const AUTO_SFLT_OUTCOME_ERR: u8 = 3;
+const AUTO_SFLT_OUTCOME_OVERFLOW: u8 = 4;
+
+#[inline]
+fn default_auto_sflt_workers_for(cpus: usize) -> usize {
+    if cpus <= 6 { 1 } else { 2 }
+}
+
+#[inline]
+fn parse_bool_str(raw: Option<&str>, default: bool) -> bool {
+    match raw.map(str::trim) {
+        Some("1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON") => true,
+        Some("0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF") => false,
+        _ => default,
     }
-    let budget_mib = env_usize("ETHREXDB_AUTO_SFLT_BUDGET_MIB")
-        .unwrap_or(64)
-        .clamp(1, 2048);
-    let t0 = std::time::Instant::now();
-    match db.build_storage_filter_ribbon(budget_mib * 1024 * 1024, 7) {
-        Ok(st) => {
-            let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            info!(
-                build_ms = format_args!("{:.2}", build_ms),
-                memory_bytes = st.memory_bytes,
-                covered_contracts = st.covered_contracts,
-                covered_slots = st.covered_slots,
-                is_ribbon = st.is_ribbon,
-                "Built and attached opt-in ethrexdb .sflt Ribbon filter"
+}
+
+#[inline]
+fn memory_headroom_sufficient(
+    mem_available: Option<usize>,
+    cgroup_headroom: Option<usize>,
+) -> bool {
+    if let Some(avail) = mem_available
+        && avail < AUTO_SFLT_MIN_HEADROOM_BYTES
+    {
+        return false;
+    }
+    if let Some(cg) = cgroup_headroom
+        && cg < AUTO_SFLT_MIN_HEADROOM_BYTES
+    {
+        return false;
+    }
+    true
+}
+
+#[inline]
+fn is_snapshot_delta_overflow_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("delta capacity exceeded") || lower.contains("overflow")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_headroom_up_to_root(
+    mount: &Path,
+    relative: &str,
+    limit_file: &str,
+    usage_file: &str,
+) -> Option<usize> {
+    let mut dir = mount.join(relative.trim_start_matches('/'));
+    let mut min_headroom: Option<usize> = None;
+    loop {
+        if let Some(limit) = std::fs::read_to_string(dir.join(limit_file))
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            && let Some(usage) = std::fs::read_to_string(dir.join(usage_file))
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            let rem = limit.saturating_sub(usage);
+            min_headroom = Some(min_headroom.map_or(rem, |cur| cur.min(rem)));
+        }
+        if dir == mount || !dir.pop() {
+            return min_headroom;
+        }
+    }
+}
+
+fn has_auto_sflt_memory_headroom() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let mem_available = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
+            s.lines().find_map(|line| {
+                let rest = line.strip_prefix("MemAvailable:")?;
+                let kib = rest.split_whitespace().next()?.parse::<usize>().ok()?;
+                kib.checked_mul(1024)
+            })
+        });
+        let cgroup_headroom =
+            std::fs::read_to_string("/proc/self/cgroup")
+                .ok()
+                .and_then(|cgroups| {
+                    let v2 = cgroups
+                        .lines()
+                        .find_map(|line| line.strip_prefix("0::"))
+                        .and_then(|relative| {
+                            cgroup_headroom_up_to_root(
+                                Path::new("/sys/fs/cgroup"),
+                                relative,
+                                "memory.max",
+                                "memory.current",
+                            )
+                        });
+                    v2.or_else(|| {
+                        let relative = cgroups.lines().find_map(|line| {
+                            let mut fields = line.splitn(3, ':');
+                            let controllers = fields.nth(1)?;
+                            let path = fields.next()?;
+                            controllers
+                                .split(',')
+                                .any(|controller| controller == "memory")
+                                .then_some(path)
+                        })?;
+                        cgroup_headroom_up_to_root(
+                            Path::new("/sys/fs/cgroup/memory"),
+                            relative,
+                            "memory.limit_in_bytes",
+                            "memory.usage_in_bytes",
+                        )
+                    })
+                });
+        memory_headroom_sufficient(mem_available, cgroup_headroom)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutoSfltConfig {
+    enabled: bool,
+    budget_bytes: usize,
+    trigger_blocks: u64,
+    max_workers: usize,
+}
+
+impl AutoSfltConfig {
+    fn from_env_values(
+        enabled_raw: Option<&str>,
+        budget_mib_raw: Option<&str>,
+        trigger_blocks_raw: Option<&str>,
+        workers_raw: Option<&str>,
+        cpus: usize,
+    ) -> Self {
+        let enabled = parse_bool_str(enabled_raw, true);
+        let budget_mib = budget_mib_raw
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_AUTO_SFLT_BUDGET_MIB)
+            .clamp(1, MAX_AUTO_SFLT_BUDGET_MIB);
+        let trigger_blocks = trigger_blocks_raw
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| (v as u64).max(1))
+            .unwrap_or(DEFAULT_AUTO_SFLT_TRIGGER_BLOCKS);
+        let default_workers = default_auto_sflt_workers_for(cpus);
+        let max_workers = workers_raw
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(default_workers)
+            .clamp(1, 2);
+        Self {
+            enabled,
+            budget_bytes: budget_mib * 1024 * 1024,
+            trigger_blocks,
+            max_workers,
+        }
+    }
+
+    fn from_env() -> Self {
+        let cpus = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        Self::from_env_values(
+            std::env::var("ETHREXDB_AUTO_SFLT").ok().as_deref(),
+            std::env::var("ETHREXDB_AUTO_SFLT_BUDGET_MIB")
+                .ok()
+                .as_deref(),
+            std::env::var("ETHREXDB_AUTO_SFLT_TRIGGER_BLOCKS")
+                .ok()
+                .as_deref(),
+            std::env::var("ETHREXDB_AUTO_SFLT_WORKERS").ok().as_deref(),
+            cpus,
+        )
+    }
+}
+
+#[cfg(test)]
+struct AutoSfltTestHook {
+    entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    /// When true, the test worker stays parked until `release_rx` fires even after `cancel` is set,
+    /// allowing deterministic tests to verify that `flush_for_shutdown()` finishes the canonical
+    /// durability flush BEFORE joining a stalled worker.
+    ignore_cancel_until_release: bool,
+}
+
+struct ActiveAutoSfltJob {
+    generation: u64,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    outcome: Arc<std::sync::atomic::AtomicU8>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+struct AutoSfltInner {
+    config: AutoSfltConfig,
+    generation: u64,
+    live_commits: u64,
+    next_trigger_blocks: u64,
+    paused: usize,
+    shutting_down: bool,
+    triggered: bool,
+    completed: bool,
+    failures: u32,
+    cancellations: u32,
+    job: Option<ActiveAutoSfltJob>,
+    #[cfg(test)]
+    test_hook: Option<Arc<AutoSfltTestHook>>,
+    #[cfg(test)]
+    headroom_override: Option<bool>,
+}
+
+/// Coordinates automatic, non-blocking, snapshot-based background `l3hot64m` `.sflt` construction
+/// after live blocks have trained `Database`'s `EmptySloadTracker`.
+///
+/// Strict concurrency & persistence invariants:
+/// - Live automatic builds are **in-memory only**: `Database::save_storage_filter` is NEVER called
+///   from the background worker (so live FCU `checkpoint_through` never blocks on filter
+///   serialization/fsync, and no stale mid-run sidecar is written). EthrexDB's snapshot builder
+///   still briefly takes its internal `checkpoint_lock` only for snapshot registration and final
+///   publication, running all scanning, solving, and delta replay outside the lock.
+///   Automatic sidecar persistence runs ONLY at `flush_for_shutdown()` strictly AFTER the
+///   authoritative canonical durability flush completes, binding it to the exact final durable
+///   generation. (The pre-existing opt-in benchmark fixture env hook
+///   `ETHREXDB_BUILD_L3_HOT_SFLT_AT_BLOCK` is unset by default.)
+/// - `signal_shutdown()` is **100% lock-free**: it sets `shutting_down` and signals the active
+///   cancellation token via `ArcSwapOption` without acquiring any mutex, so optional filter work
+///   can NEVER delay `flush_or_checkpoint_canonical()`.
+/// - `state` is a **pure leaf lock**: NEVER held across `pub_fence`, `handle.join()`, `/proc` or
+///   cgroup I/O, or `thread::spawn()`. Callers of `on_live_commit()` may hold `v2_branch_lock`;
+///   `on_live_commit()` uses non-blocking `try_lock()` on the admission path (taking the brief
+///   leaf `state.lock()` only to record an already-finished job outcome or newly spawned handle)
+///   and NEVER joins an unfinished worker.
+/// - `join_lock` serializes `pause_and_join()` / `join_after_shutdown()` (and non-blocking
+///   `try_lock()` during spawn registration) outside `state`, and is NEVER acquired blockingly
+///   while holding `ckpt_lock`, `v2_branch_lock`, or `pub_fence`.
+/// - The background worker thread NEVER acquires `state`, `join_lock`, `swap_lock`, `ckpt_lock`,
+///   `v2_branch_lock`, or `pub_fence`.
+struct AutoSfltCoordinator {
+    enabled: std::sync::atomic::AtomicBool,
+    shutting_down: std::sync::atomic::AtomicBool,
+    paused: std::sync::atomic::AtomicUsize,
+    /// Generation for which auto-sflt is already attached/terminal (read-only 1-ns fast path;
+    /// `u64::MAX` means not terminal for the active generation).
+    fast_done_gen: AtomicU64,
+    /// Lock-free pointer to the currently active worker's cancellation token so `signal_shutdown()`
+    /// never blocks on any mutex before the authoritative durability flush.
+    active_cancel: ArcSwapOption<std::sync::atomic::AtomicBool>,
+    pub_fence: Arc<PublicationFence>,
+    state: Mutex<AutoSfltInner>,
+    join_lock: Mutex<()>,
+}
+
+struct AutoSfltPauseGuard<'a> {
+    coord: &'a AutoSfltCoordinator,
+    reset_generation: Option<u64>,
+    cancelled_active_job: bool,
+}
+
+impl AutoSfltPauseGuard<'_> {
+    fn reset_for_new_generation(&mut self, new_gen: u64) {
+        self.reset_generation = Some(new_gen);
+    }
+}
+
+impl Drop for AutoSfltPauseGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut st = self.coord.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(new_gen) = self.reset_generation {
+                st.generation = new_gen;
+                st.live_commits = 0;
+                st.next_trigger_blocks = st.config.trigger_blocks;
+                st.triggered = false;
+                st.completed = false;
+                st.failures = 0;
+                st.cancellations = 0;
+                self.coord.fast_done_gen.store(u64::MAX, Ordering::Release);
+            } else if self.cancelled_active_job
+                && !st.completed
+                && !st.shutting_down
+                && st.job.is_none()
+            {
+                if st.cancellations < MAX_AUTO_SFLT_CANCELLATIONS
+                    && st.failures < MAX_AUTO_SFLT_ATTEMPTS
+                {
+                    st.live_commits = 0;
+                    st.next_trigger_blocks = st.config.trigger_blocks;
+                    st.triggered = false;
+                } else {
+                    st.triggered = true;
+                    self.coord
+                        .fast_done_gen
+                        .store(st.generation, Ordering::Release);
+                }
+            }
+            st.paused = st.paused.saturating_sub(1);
+        }
+        self.coord.paused.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl AutoSfltCoordinator {
+    fn new(
+        pub_fence: Arc<PublicationFence>,
+        config: AutoSfltConfig,
+        already_attached: bool,
+    ) -> Self {
+        let initial_gen = pub_fence.current_generation();
+        let fast_done = if already_attached {
+            initial_gen
+        } else {
+            u64::MAX
+        };
+        Self {
+            enabled: std::sync::atomic::AtomicBool::new(config.enabled),
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
+            paused: std::sync::atomic::AtomicUsize::new(0),
+            fast_done_gen: AtomicU64::new(fast_done),
+            active_cancel: ArcSwapOption::from(None),
+            pub_fence,
+            state: Mutex::new(AutoSfltInner {
+                next_trigger_blocks: config.trigger_blocks,
+                config,
+                generation: initial_gen,
+                live_commits: 0,
+                paused: 0,
+                shutting_down: false,
+                triggered: already_attached,
+                completed: already_attached,
+                failures: 0,
+                cancellations: 0,
+                job: None,
+                #[cfg(test)]
+                test_hook: None,
+                #[cfg(test)]
+                headroom_override: None,
+            }),
+            join_lock: Mutex::new(()),
+        }
+    }
+
+    #[inline]
+    fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    fn apply_job_outcome(
+        &self,
+        st: &mut AutoSfltInner,
+        job_gen: u64,
+        outcome: u8,
+        joined_ok: bool,
+    ) -> bool {
+        if !joined_ok {
+            warn!(
+                "Background ethrexdb L3-hot .sflt worker panicked; continuing with authoritative reads"
             );
-            if let Some(out_path) = save_path {
-                save_sflt_best_effort(db, out_path);
+        }
+        if st.generation != job_gen {
+            return false;
+        }
+        if !joined_ok {
+            st.failures = st.failures.saturating_add(1);
+            if st.failures < MAX_AUTO_SFLT_ATTEMPTS && !st.shutting_down && !st.completed {
+                st.live_commits = 0;
+                st.next_trigger_blocks = st.config.trigger_blocks;
+                st.triggered = false;
+            } else {
+                st.triggered = true;
+                self.fast_done_gen.store(st.generation, Ordering::Release);
+            }
+            return false;
+        }
+        match outcome {
+            AUTO_SFLT_OUTCOME_DONE => {
+                st.completed = true;
+                st.triggered = true;
+                self.fast_done_gen.store(st.generation, Ordering::Release);
+                false
+            }
+            AUTO_SFLT_OUTCOME_CANCELLED => {
+                st.cancellations = st.cancellations.saturating_add(1);
+                true
+            }
+            AUTO_SFLT_OUTCOME_OVERFLOW => {
+                st.failures = st.failures.saturating_add(1);
+                if st.failures < MAX_AUTO_SFLT_ATTEMPTS && !st.shutting_down {
+                    st.live_commits = 0;
+                    st.next_trigger_blocks = st
+                        .config
+                        .trigger_blocks
+                        .saturating_mul(AUTO_SFLT_OVERFLOW_COOLDOWN_MULT);
+                    st.triggered = false;
+                } else {
+                    st.triggered = true;
+                    self.fast_done_gen.store(st.generation, Ordering::Release);
+                }
+                false
+            }
+            _ => {
+                st.failures = st.failures.saturating_add(1);
+                if st.failures < MAX_AUTO_SFLT_ATTEMPTS && !st.shutting_down {
+                    st.live_commits = 0;
+                    st.next_trigger_blocks = st.config.trigger_blocks;
+                    st.triggered = false;
+                } else {
+                    st.triggered = true;
+                    self.fast_done_gen.store(st.generation, Ordering::Release);
+                }
+                false
             }
         }
-        Err(e) => {
-            warn!(
-                error = %e,
-                "Opt-in ethrexdb .sflt Ribbon build failed; continuing with authoritative reads"
+    }
+
+    #[cfg(test)]
+    fn configure_for_test(&self, cfg: AutoSfltConfig, already_attached: bool) {
+        let _join_guard = self.join_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_job = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.job.take()
+        };
+        if let Some(job) = prev_job {
+            job.cancel.store(true, Ordering::Release);
+            let _ = job.handle.join();
+            self.active_cancel.store(None);
+        }
+        let cur_gen = self.pub_fence.current_generation();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.config = cfg;
+        st.generation = cur_gen;
+        st.live_commits = 0;
+        st.next_trigger_blocks = cfg.trigger_blocks.max(1);
+        st.failures = 0;
+        st.cancellations = 0;
+        st.completed = already_attached;
+        st.triggered = already_attached;
+        st.test_hook = None;
+        // Decouple integration tests from host memory availability while keeping the real Linux
+        // headroom parser unit-tested separately.
+        st.headroom_override = Some(true);
+        self.enabled.store(cfg.enabled, Ordering::Release);
+        self.fast_done_gen.store(
+            if already_attached { cur_gen } else { u64::MAX },
+            Ordering::Release,
+        );
+    }
+
+    #[cfg(test)]
+    fn set_test_hook(&self, hook: Option<Arc<AutoSfltTestHook>>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.test_hook = hook;
+    }
+
+    #[cfg(test)]
+    fn wait_for_idle_for_test(&self) {
+        let _join_guard = self.join_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let job = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.job.take()
+        };
+        if let Some(job) = job {
+            let job_gen = job.generation;
+            let outcome_ref = Arc::clone(&job.outcome);
+            job.handle
+                .join()
+                .expect("auto-sflt background worker panicked in test");
+            self.active_cancel.store(None);
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let _ =
+                self.apply_job_outcome(&mut st, job_gen, outcome_ref.load(Ordering::Acquire), true);
+        }
+    }
+
+    /// Pause new auto-sflt spawns and join any active worker outside `state` lock.
+    /// NEVER call while holding `ckpt_lock`, `v2_branch_lock`, or `pub_fence`.
+    fn pause_and_join(&self) -> AutoSfltPauseGuard<'_> {
+        self.paused.fetch_add(1, Ordering::AcqRel);
+        let _join_guard = self.join_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let job = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.paused = st.paused.saturating_add(1);
+            st.job.take()
+        };
+        let mut cancelled_active_job = false;
+        if let Some(job) = job {
+            let job_gen = job.generation;
+            let outcome_ref = Arc::clone(&job.outcome);
+            job.cancel.store(true, Ordering::Release);
+            let joined_ok = job.handle.join().is_ok();
+            self.active_cancel.store(None);
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            cancelled_active_job = self.apply_job_outcome(
+                &mut st,
+                job_gen,
+                outcome_ref.load(Ordering::Acquire),
+                joined_ok,
             );
+        }
+        AutoSfltPauseGuard {
+            coord: self,
+            reset_generation: None,
+            cancelled_active_job,
+        }
+    }
+
+    /// 100% lock-free shutdown signal: permanently closes future auto-sflt spawns and requests
+    /// cooperative cancellation of any active worker without acquiring any mutex.
+    fn signal_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        if let Some(cancel) = self.active_cancel.load_full() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+
+    /// Reap any active background worker after `signal_shutdown()`. Called strictly AFTER the
+    /// authoritative canonical durability flush in `flush_for_shutdown()` (and in `Drop`).
+    fn join_after_shutdown(&self) {
+        self.signal_shutdown();
+        let _join_guard = self.join_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let job = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutting_down = true;
+            st.job.take()
+        };
+        if let Some(job) = job {
+            let job_gen = job.generation;
+            let outcome_ref = Arc::clone(&job.outcome);
+            job.cancel.store(true, Ordering::Release);
+            let joined_ok = job.handle.join().is_ok();
+            self.active_cancel.store(None);
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self.apply_job_outcome(
+                &mut st,
+                job_gen,
+                outcome_ref.load(Ordering::Acquire),
+                joined_ok,
+            );
+        }
+    }
+
+    /// Non-blocking live-commit admission hook invoked strictly AFTER dropping `pub_fence`.
+    /// Callers may hold `v2_branch_lock`; `state` is held ONLY for pure in-memory bookkeeping
+    /// (never across `pub_fence`, `handle.join()`, `/proc`/cgroup I/O, or `thread::spawn()`).
+    fn on_live_commit(&self, store: &Arc<EthrexStateStore>, commit_gen: u64) {
+        if !self.enabled.load(Ordering::Relaxed)
+            || self.shutting_down.load(Ordering::Acquire)
+            || self.paused.load(Ordering::Acquire) > 0
+            || self.fast_done_gen.load(Ordering::Acquire) == commit_gen
+        {
+            return;
+        }
+        // Check `pub_fence` generation strictly OUTSIDE `state`.
+        if self.pub_fence.current_generation() != commit_gen {
+            return;
+        }
+
+        // Step 1: Extract any already-finished job without blocking and join it OUTSIDE `state`.
+        let finished_job = {
+            let Ok(mut st) = self.state.try_lock() else {
+                return;
+            };
+            if st.job.as_ref().is_some_and(|j| j.handle.is_finished()) {
+                st.job.take()
+            } else {
+                None
+            }
+        };
+        if let Some(prev) = finished_job {
+            let job_gen = prev.generation;
+            let outcome_ref = Arc::clone(&prev.outcome);
+            let joined_ok = prev.handle.join().is_ok();
+            self.active_cancel.store(None);
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self.apply_job_outcome(
+                &mut st,
+                job_gen,
+                outcome_ref.load(Ordering::Acquire),
+                joined_ok,
+            );
+        }
+
+        // Step 2: Advance generation-scoped counter and check if threshold is met (pure leaf lock).
+        let (cfg, headroom_override) = {
+            let Ok(mut st) = self.state.try_lock() else {
+                return;
+            };
+            if !st.config.enabled
+                || st.shutting_down
+                || self.shutting_down.load(Ordering::Acquire)
+                || st.paused > 0
+                || st.generation != commit_gen
+                || st.triggered
+                || st.completed
+                || st.job.is_some()
+            {
+                return;
+            }
+            st.live_commits = st.live_commits.saturating_add(1);
+            if st.live_commits < st.next_trigger_blocks {
+                return;
+            }
+            #[cfg(test)]
+            let hr = st.headroom_override;
+            #[cfg(not(test))]
+            let hr: Option<bool> = None;
+            (st.config, hr)
+        };
+
+        // Step 3: Check DB state and host/cgroup memory headroom strictly OUTSIDE `state`.
+        let db = store.database();
+        if db.storage_filter_stats().is_some() {
+            if let Ok(mut st) = self.state.try_lock()
+                && st.generation == commit_gen
+            {
+                st.completed = true;
+                st.triggered = true;
+                self.fast_done_gen.store(commit_gen, Ordering::Release);
+            }
+            return;
+        }
+        if !db.is_format_v2()
+            || db.durable_head().block.state_root == EMPTY_TRIE_HASH
+            || db.empty_sload_total_misses() == 0
+        {
+            return;
+        }
+        let has_headroom = headroom_override.unwrap_or_else(has_auto_sflt_memory_headroom);
+        if !has_headroom {
+            if let Ok(mut st) = self.state.try_lock()
+                && st.generation == commit_gen
+                && !st.triggered
+            {
+                st.live_commits = 0;
+            }
+            return;
+        }
+
+        // Step 4: Non-blocking `join_lock.try_lock()` serializes thread registration against
+        // `pause_and_join()` / `join_after_shutdown()` without ever blocking live commits.
+        let Ok(_spawn_guard) = self.join_lock.try_lock() else {
+            return;
+        };
+        if self.shutting_down.load(Ordering::Acquire)
+            || self.paused.load(Ordering::Acquire) > 0
+            || self.pub_fence.current_generation() != commit_gen
+        {
+            return;
+        }
+
+        // Reserve launch slot under pure leaf `state` lock, then drop `state` BEFORE spawning.
+        #[cfg(test)]
+        let test_hook: Option<Arc<AutoSfltTestHook>>;
+        {
+            let Ok(mut st) = self.state.try_lock() else {
+                return;
+            };
+            if !st.config.enabled
+                || st.shutting_down
+                || st.paused > 0
+                || st.generation != commit_gen
+                || st.triggered
+                || st.completed
+                || st.job.is_some()
+            {
+                return;
+            }
+            #[cfg(test)]
+            {
+                test_hook = st.test_hook.clone();
+            }
+            st.triggered = true;
+        }
+
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.active_cancel.store(Some(Arc::clone(&cancel)));
+        // Re-check `shutting_down` AFTER publishing `active_cancel` so a concurrent lock-free
+        // `signal_shutdown()` can never miss this token.
+        if self.shutting_down.load(Ordering::Acquire) {
+            cancel.store(true, Ordering::Release);
+            self.active_cancel.store(None);
+            return;
+        }
+
+        let worker_cancel = Arc::clone(&cancel);
+        let outcome = Arc::new(std::sync::atomic::AtomicU8::new(AUTO_SFLT_OUTCOME_RUNNING));
+        let worker_outcome = Arc::clone(&outcome);
+        let target_store = Arc::clone(store);
+
+        let spawn_res = std::thread::Builder::new()
+            .name("ethrexdb-auto-sflt".to_string())
+            .spawn(move || {
+                #[cfg(test)]
+                if let Some(hook) = test_hook {
+                    if let Some(tx) = hook
+                        .entered_tx
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = hook
+                        .release_rx
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        while hook.ignore_cancel_until_release
+                            || !worker_cancel.load(Ordering::Acquire)
+                        {
+                            match rx.recv_timeout(std::time::Duration::from_millis(5)) {
+                                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    break;
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            }
+                        }
+                    }
+                }
+                if worker_cancel.load(Ordering::Acquire) {
+                    worker_outcome.store(AUTO_SFLT_OUTCOME_CANCELLED, Ordering::Release);
+                    return;
+                }
+                let t0 = std::time::Instant::now();
+                let misses = target_store.database().empty_sload_total_misses();
+                let hot_contracts = target_store
+                    .database()
+                    .empty_sload_hot_contracts(1024)
+                    .len();
+                match target_store
+                    .database()
+                    .build_storage_filter_l3_hot_from_snapshot(
+                        cfg.budget_bytes,
+                        DEFAULT_AUTO_SFLT_FP_BITS,
+                        cfg.max_workers,
+                        &worker_cancel,
+                    ) {
+                    Ok(st_stats) => {
+                        let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        info!(
+                            build_ms = format_args!("{:.2}", build_ms),
+                            empty_sload_misses = misses,
+                            hot_contracts,
+                            max_workers = cfg.max_workers,
+                            memory_bytes = st_stats.memory_bytes,
+                            covered_contracts = st_stats.covered_contracts,
+                            covered_slots = st_stats.covered_slots,
+                            is_ribbon = st_stats.is_ribbon,
+                            fp_bits = st_stats.fingerprint_bits,
+                            "Built and attached background ethrexdb L3-hot .sflt Ribbon filter (in-memory; sidecar persists on graceful shutdown)"
+                        );
+                        worker_outcome.store(AUTO_SFLT_OUTCOME_DONE, Ordering::Release);
+                    }
+                    Err(ethrexdb::DbError::StorageFilterCancelled)
+                    | Err(ethrexdb::DbError::Shutdown) => {
+                        info!(
+                            elapsed_ms = format_args!("{:.2}", t0.elapsed().as_secs_f64() * 1000.0),
+                            "Cancelled background ethrexdb L3-hot .sflt build cleanly"
+                        );
+                        worker_outcome.store(AUTO_SFLT_OUTCOME_CANCELLED, Ordering::Release);
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let is_overflow = is_snapshot_delta_overflow_error(&msg);
+                        warn!(
+                            error = %msg,
+                            is_overflow,
+                            "Background ethrexdb L3-hot .sflt build failed; continuing with authoritative reads"
+                        );
+                        worker_outcome.store(
+                            if is_overflow {
+                                AUTO_SFLT_OUTCOME_OVERFLOW
+                            } else {
+                                AUTO_SFLT_OUTCOME_ERR
+                            },
+                            Ordering::Release,
+                        );
+                    }
+                }
+            });
+
+        match spawn_res {
+            Ok(handle) => {
+                // `_spawn_guard` (`join_lock`) is held, so `join_after_shutdown` / `pause_and_join`
+                // cannot race past us; store the handle under leaf `state` lock.
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.job = Some(ActiveAutoSfltJob {
+                    generation: commit_gen,
+                    cancel,
+                    outcome,
+                    handle,
+                });
+            }
+            Err(e) => {
+                self.active_cancel.store(None);
+                warn!(
+                    error = %e,
+                    "Failed to spawn background ethrexdb .sflt builder thread; continuing with authoritative reads"
+                );
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.generation == commit_gen {
+                    st.failures = st.failures.saturating_add(1);
+                    if st.failures < MAX_AUTO_SFLT_ATTEMPTS && !st.shutting_down {
+                        st.live_commits = 0;
+                        st.next_trigger_blocks = st.config.trigger_blocks;
+                        st.triggered = false;
+                    } else {
+                        self.fast_done_gen.store(commit_gen, Ordering::Release);
+                    }
+                }
+            }
         }
     }
 }
@@ -2240,7 +3021,7 @@ fn cleanup_stale_staging_files(dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         if let Some(s) = name.to_str()
-            && crate::is_ethrexdb_staging_or_sidecar_filename(s)
+            && (crate::is_ethrexdb_staging_or_sidecar_filename(s) || s == "ethrexdb.dat.sflt.tmp")
         {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -2354,6 +3135,13 @@ pub struct EthrexDbHybridBackend {
     /// Test-only runtime overrides (0 = default, 1 = force off, 2 = force on).
     ira_enabled_override: std::sync::atomic::AtomicU8,
     ira_recommended_override: std::sync::atomic::AtomicU8,
+    auto_sflt: Arc<AutoSfltCoordinator>,
+}
+
+impl Drop for EthrexDbHybridBackend {
+    fn drop(&mut self) {
+        self.auto_sflt.join_after_shutdown();
+    }
 }
 
 impl fmt::Debug for EthrexDbHybridBackend {
@@ -2554,13 +3342,10 @@ impl EthrexDbHybridBackend {
         }
 
         // Automatically load any bound `.sflt` sidecar if present (zero startup delay if missing;
-        // fail-closed on stale/corrupt/legacy-unkeyed sidecars), and if explicitly opted in
-        // (`ETHREXDB_AUTO_SFLT=1`) build a bounded L3-resident Ribbon filter before returning.
+        // fail-closed on stale/corrupt/legacy-unkeyed sidecars). When absent, `AutoSfltCoordinator`
+        // builds a non-blocking snapshot-based L3-hot 64 MiB Ribbon filter in the background after
+        // live blocks train `EmptySloadTracker` (disable with `ETHREXDB_AUTO_SFLT=0`).
         let sflt_loaded = try_load_bound_storage_filter(state_store.database(), &state_path);
-        if !sflt_loaded {
-            let sflt_out = default_sflt_path(&state_path);
-            maybe_build_opt_in_sflt(state_store.database(), Some(&sflt_out));
-        }
 
         let pin_base_snapshot = std::env::var("ETHREXDB_PIN_BASE_SNAPSHOT")
             .ok()
@@ -2728,12 +3513,19 @@ impl EthrexDbHybridBackend {
             "Opened EthrexDbHybridBackend"
         );
 
+        let pub_fence = Arc::new(PublicationFence::new());
+        let auto_sflt = Arc::new(AutoSfltCoordinator::new(
+            Arc::clone(&pub_fence),
+            AutoSfltConfig::from_env(),
+            sflt_loaded,
+        ));
+
         Ok(Self {
             dir,
             rocks,
             state_store: ArcSwap::new(state_store),
             swap_lock: Mutex::new(()),
-            pub_fence: Arc::new(PublicationFence::new()),
+            pub_fence,
             base_cfg: cfg,
             io_mode,
             queue_depth,
@@ -2755,6 +3547,7 @@ impl EthrexDbHybridBackend {
             ira_prev_cache_misses: Arc::new(AtomicU64::new(0)),
             ira_enabled_override: std::sync::atomic::AtomicU8::new(0),
             ira_recommended_override: std::sync::atomic::AtomicU8::new(0),
+            auto_sflt,
         })
     }
 
@@ -3212,6 +4005,9 @@ impl EthrexDbHybridBackend {
             Option<H256>,
         ) -> Result<(Database, ethrexdb::BulkLoadStats, H256), StoreError>,
     {
+        // Pause any background `.sflt` scan while staging a bulk-load pivot so it cannot overlap
+        // peak snap-sync RSS/I/O on memory-constrained nodes.
+        let _sflt_pause = self.auto_sflt.pause_and_join();
         let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
         let staging_path = self.dir.join(format!(
             "{ETHREXDB_STATE_FILENAME}.staging.{}.{nonce}",
@@ -3317,19 +4113,18 @@ impl EthrexDbHybridBackend {
                 "runtime-opened staging head mismatch: expected {expected_head:?}, got {actual:?}"
             )));
         }
-        // Build, attach, and stage the 1-hop `.lidx` leaf directory (and opt-in `.sflt` if
-        // enabled) on the private `new_db` BEFORE acquiring `excl_fence` so:
+        // Build, attach, and stage the 1-hop `.lidx` leaf directory on the private `new_db` BEFORE
+        // acquiring `excl_fence` so:
         // (1) the very first post-snap read/commit gets full M58 1-hop speed with zero race window,
         // (2) serialization & fsync happen strictly before publication, never holding
         //     `checkpoint_lock` after live traffic resumes!
+        // `.sflt` is intentionally NOT built statically here (0-history static Ribbon covers only a
+        // few largest contracts); instead `AutoSfltCoordinator` builds a hot L3-resident Ribbon
+        // filter non-blockingly from a live snapshot once live blocks train `EmptySloadTracker`.
         let staging_lidx_path = default_lidx_path(&staging_path);
-        let staging_sflt_path = default_sflt_path(&staging_path);
         let staging_lidx_guard = StagingFileGuard::new(staging_lidx_path.clone());
-        let staging_sflt_guard = StagingFileGuard::new(staging_sflt_path.clone());
         attach_or_build_leaf_directory(&new_db, &staging_lidx_path, false, true);
         let staged_lidx_ready = staging_lidx_path.exists();
-        maybe_build_opt_in_sflt(&new_db, Some(&staging_sflt_path));
-        let staged_sflt_ready = staging_sflt_path.exists();
         let new_state_store = Arc::new(EthrexStateStore::with_shared_code_slab(
             new_db,
             existing_code_slab,
@@ -3339,12 +4134,9 @@ impl EthrexDbHybridBackend {
             new_state_store,
             staging_path,
             staging_lidx_path,
-            staging_sflt_path,
             staging_guard,
             staging_lidx_guard,
-            staging_sflt_guard,
             staged_lidx_ready,
-            staged_sflt_ready,
             block_number,
             block_hash,
             computed_h256,
@@ -3364,13 +4156,15 @@ impl EthrexDbHybridBackend {
             .swap_lock
             .lock()
             .map_err(|_| StoreError::Custom("ethrexdb swap_lock poisoned".to_string()))?;
+        // Cancel and join any background `.sflt` build BEFORE taking `ckpt_lock` / `pub_fence` so
+        // the old generation cannot race its sidecar save against the pivot swap or deadlock.
+        let mut sflt_pause = self.auto_sflt.pause_and_join();
 
         let block_number = staged.block_number;
         let block_hash = staged.block_hash;
         let computed_h256 = staged.computed_h256;
         let live_path = self.dir.join(ETHREXDB_STATE_FILENAME);
         let lidx_path = default_lidx_path(&live_path);
-        let sflt_path = default_sflt_path(&live_path);
         let prev_path = prev_state_path(&self.dir);
         let manifest_path = pivot_manifest_path(&self.dir);
 
@@ -3609,7 +4403,8 @@ impl EthrexDbHybridBackend {
                             existing_code_slab,
                         ));
                         let old = self.state_store.swap(restored_store);
-                        let _ = excl_fence.bump_generation()?;
+                        let restored_gen = excl_fence.bump_generation()?;
+                        sflt_pause.reset_for_new_generation(restored_gen);
                         drop(old);
                         fsync_file_and_parent(&live_path, &self.dir)?;
                         remove_file_if_exists(&manifest_path)?;
@@ -3638,6 +4433,7 @@ impl EthrexDbHybridBackend {
         let prev_sealed_floor = self.sealed_rollback_floor.load(Ordering::Acquire);
         let old_store = self.state_store.swap(staged.new_state_store.clone());
         let new_gen = excl_fence.bump_generation()?;
+        sflt_pause.reset_for_new_generation(new_gen);
         self.commit_seq.store(block_number, Ordering::SeqCst);
         self.in_flight_ckpt_floor.store(0, Ordering::Release);
         self.sealed_rollback_floor.store(0, Ordering::Release);
@@ -3688,22 +4484,6 @@ impl EthrexDbHybridBackend {
                 }
             }
         }
-        if staged.staged_sflt_ready {
-            match std::fs::rename(&staged.staging_sflt_path, &sflt_path) {
-                Ok(()) => {
-                    staged.staging_sflt_guard.disarm();
-                    let _ = fsync_dir(&self.dir);
-                }
-                Err(e) => {
-                    warn!(
-                        src = %staged.staging_sflt_path.display(),
-                        dst = %sflt_path.display(),
-                        error = %e,
-                        "Failed to install staged .sflt sidecar; in-memory filter remains active"
-                    );
-                }
-            }
-        }
 
         info!(
             block_number,
@@ -3733,12 +4513,9 @@ struct StagedEthrexDbPivot {
     new_state_store: Arc<EthrexStateStore>,
     staging_path: PathBuf,
     staging_lidx_path: PathBuf,
-    staging_sflt_path: PathBuf,
     staging_guard: StagingFileGuard,
     staging_lidx_guard: StagingFileGuard,
-    staging_sflt_guard: StagingFileGuard,
     staged_lidx_ready: bool,
-    staged_sflt_ready: bool,
     block_number: u64,
     block_hash: ethrex_common::H256,
     computed_h256: ethrex_common::H256,
@@ -5329,6 +6106,7 @@ impl StorageBackend for EthrexDbHybridBackend {
             .swap_lock
             .lock()
             .map_err(|_| StoreError::Custom("ethrexdb swap_lock poisoned".to_string()))?;
+        let mut sflt_pause = self.auto_sflt.pause_and_join();
         let _ckpt_guard = self
             .ckpt_lock
             .lock()
@@ -5429,7 +6207,8 @@ impl StorageBackend for EthrexDbHybridBackend {
         // Commit the in-memory swap immediately once `prev_path -> live_path` rename succeeded so
         // an `fsync` error below can never leave disk restored while memory holds the abandoned pivot.
         let old_store = self.state_store.swap(restored_store);
-        let _ = excl_fence.bump_generation()?;
+        let restored_gen = excl_fence.bump_generation()?;
+        sflt_pause.reset_for_new_generation(restored_gen);
         self.commit_seq
             .store(manifest.prev_block_number, Ordering::SeqCst);
         self.in_flight_ckpt_floor.store(0, Ordering::Release);
@@ -5607,6 +6386,7 @@ impl StorageBackend for EthrexDbHybridBackend {
             })
             .map_err(map_db_err)?;
 
+        let commit_gen = fence.generation;
         let state_root = ethrex_common::H256::from(receipt.state_root.0);
         let updated_storage_roots = receipt
             .updated_storage_roots
@@ -5618,6 +6398,8 @@ impl StorageBackend for EthrexDbHybridBackend {
                 )
             })
             .collect();
+        drop(fence);
+        self.auto_sflt.on_live_commit(&store, commit_gen);
         Ok((
             state_root,
             updated_storage_roots,
@@ -5777,6 +6559,7 @@ impl StorageBackend for EthrexDbHybridBackend {
             io_is_direct: matches!(self.io_mode, EthrexDbIoMode::UringDirect),
             ira_cold_recommended: Arc::clone(&self.ira_cold_recommended),
             ira_prev_cache_misses: Arc::clone(&self.ira_prev_cache_misses),
+            auto_sflt: Arc::clone(&self.auto_sflt),
         }))
     }
 
@@ -5929,6 +6712,9 @@ impl StorageBackend for EthrexDbHybridBackend {
     }
 
     fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
+        // Pause and join any background `.sflt` build BEFORE taking `ckpt_lock` / `pub_fence` so
+        // its sidecar save cannot deadlock against `pub_fence(exclusive)`.
+        let _sflt_pause = self.auto_sflt.pause_and_join();
         // Strict lock order: ckpt_lock -> v2_branch_lock -> pub_fence(exclusive).
         // Holding `v2_branch_lock` + `pub_fence(exclusive)` across the durable flush, RocksDB
         // checkpoint, and `ethrexdb.dat` copy guarantees that canonical RocksDB metadata and
@@ -6023,10 +6809,16 @@ impl StorageBackend for EthrexDbHybridBackend {
     }
 
     fn flush_for_shutdown(&self) -> Result<(), StoreError> {
-        // On graceful SIGTERM/SIGINT shutdown, seal through the exact canonical tip by default so
-        // Docker upgrades restart with a 0-block gap (< 3s). Operators who explicitly want to keep
-        // `ETHREXDB_FCU_CHECKPOINT_LAG` unsealed across restarts may set
-        // `ETHREXDB_SHUTDOWN_PRESERVE_LAG=1`.
+        // 1. Non-blocking shutdown signal FIRST: permanently close future auto-sflt spawns and
+        //    request cooperative cancellation of any active build WITHOUT delaying the
+        //    authoritative canonical durability flush below.
+        self.auto_sflt.signal_shutdown();
+        // 2. Authoritative canonical durability flush runs FIRST so a container SIGKILL deadline
+        //    can never lose canonical state while waiting on an optional `.sflt` accelerator.
+        //    On graceful SIGTERM/SIGINT shutdown, seal through the exact canonical tip by default
+        //    so Docker upgrades restart with a 0-block gap (< 3s). Operators who explicitly want to
+        //    keep `ETHREXDB_FCU_CHECKPOINT_LAG` unsealed across restarts may set
+        //    `ETHREXDB_SHUTDOWN_PRESERVE_LAG=1`.
         let started = std::time::Instant::now();
         let preserve_lag = std::env::var("ETHREXDB_SHUTDOWN_PRESERVE_LAG")
             .ok()
@@ -6034,6 +6826,15 @@ impl StorageBackend for EthrexDbHybridBackend {
         let res = self.flush_or_checkpoint_canonical(preserve_lag, None, true);
         let store = self.state_store();
         let db = store.database();
+        // 3. Reap any cancelled background builder AFTER canonical state is already durable.
+        self.auto_sflt.join_after_shutdown();
+        // 4. If an L3-hot `.sflt` filter is already attached in memory and the canonical flush
+        //    succeeded, persist the sidecar bound to the exact final durable head so the next
+        //    restart reloads it in ~15 ms with zero rebuild.
+        if res.is_ok() && self.auto_sflt.is_enabled() && db.storage_filter_stats().is_some() {
+            let live_sflt_path = default_sflt_path(&self.dir.join(ETHREXDB_STATE_FILENAME));
+            save_sflt_best_effort(db, &live_sflt_path);
+        }
         let head = db.head_block();
         let durable = db.durable_head().block;
         info!(
@@ -6135,6 +6936,7 @@ struct EthrexDbV2Session<'a> {
     io_is_direct: bool,
     ira_cold_recommended: Arc<std::sync::atomic::AtomicBool>,
     ira_prev_cache_misses: Arc<AtomicU64>,
+    auto_sflt: Arc<AutoSfltCoordinator>,
 }
 
 impl EthrexDbV2Session<'_> {
@@ -6508,6 +7310,21 @@ impl InlineMerkleV2Session for EthrexDbV2Session<'_> {
             );
         }
 
+        let commit_gen = self.fence_guard.generation;
+        let state_root = ethrex_common::H256::from(receipt.state_root.0);
+        let updated_storage_roots = receipt
+            .updated_storage_roots
+            .into_iter()
+            .map(|(a, r)| {
+                (
+                    ethrex_common::H256::from(a.0.0),
+                    ethrex_common::H256::from(r.0),
+                )
+            })
+            .collect();
+        drop(self.fence_guard);
+        // Optional offline benchmark fixture hook (unset by default; runs strictly outside
+        // `pub_fence`). Live production persistence runs only in `flush_for_shutdown()`.
         if let Ok(spec) = std::env::var("ETHREXDB_BUILD_L3_HOT_SFLT_AT_BLOCK") {
             let parts: Vec<&str> = spec.trim().splitn(3, ':').collect();
             if parts.len() == 3
@@ -6571,18 +7388,7 @@ impl InlineMerkleV2Session for EthrexDbV2Session<'_> {
                 }
             }
         }
-
-        let state_root = ethrex_common::H256::from(receipt.state_root.0);
-        let updated_storage_roots = receipt
-            .updated_storage_roots
-            .into_iter()
-            .map(|(a, r)| {
-                (
-                    ethrex_common::H256::from(a.0.0),
-                    ethrex_common::H256::from(r.0),
-                )
-            })
-            .collect();
+        self.auto_sflt.on_live_commit(&self.state_store, commit_gen);
         Ok((
             state_root,
             updated_storage_roots,
@@ -6804,12 +7610,10 @@ mod tests {
             );
             assert!(lidx_path.exists(), "rebuilt .lidx must be persisted");
         }
-        if !env_bool_default("ETHREXDB_AUTO_SFLT", false) {
-            assert!(
-                backend3.storage_filter_stats().is_none(),
-                "corrupted .sflt must fail closed cleanly on open"
-            );
-        }
+        assert!(
+            backend3.storage_filter_stats().is_none(),
+            "corrupted .sflt must fail closed cleanly on open"
+        );
     }
 
     #[test]
@@ -7623,5 +8427,732 @@ mod tests {
                 "expected datadir-traversal rejection, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn auto_sflt_config_parsing_worker_sizing_and_headroom_gate() {
+        assert_eq!(default_auto_sflt_workers_for(1), 1);
+        assert_eq!(default_auto_sflt_workers_for(4), 1);
+        assert_eq!(default_auto_sflt_workers_for(6), 1);
+        assert_eq!(default_auto_sflt_workers_for(7), 2);
+        assert_eq!(default_auto_sflt_workers_for(8), 2);
+        assert_eq!(default_auto_sflt_workers_for(16), 2);
+        assert_eq!(default_auto_sflt_workers_for(32), 2);
+
+        // Default ON, 64 MiB cap, 32-block warmup, 1 worker on 6c SIGMA, 2 workers on 16c UTILITY.
+        let sigma = AutoSfltConfig::from_env_values(None, None, None, None, 6);
+        assert!(sigma.enabled);
+        assert_eq!(sigma.budget_bytes, 64 * 1024 * 1024);
+        assert_eq!(sigma.trigger_blocks, 32);
+        assert_eq!(sigma.max_workers, 1);
+
+        let utility = AutoSfltConfig::from_env_values(None, Some("512"), Some("0"), Some("8"), 16);
+        assert!(utility.enabled);
+        assert_eq!(utility.budget_bytes, 64 * 1024 * 1024);
+        assert_eq!(utility.trigger_blocks, 1);
+        assert_eq!(utility.max_workers, 2);
+
+        // Kill switch disables cleanly.
+        let off = AutoSfltConfig::from_env_values(Some("0"), None, None, None, 16);
+        assert!(!off.enabled);
+        let off_false = AutoSfltConfig::from_env_values(Some("false"), None, None, None, 16);
+        assert!(!off_false.enabled);
+
+        // Memory headroom gate rejects < 1 GiB available host or cgroup headroom, including
+        // nested parent-slice limits traversed up to the cgroup mount root.
+        assert!(memory_headroom_sufficient(None, None));
+        assert!(memory_headroom_sufficient(
+            Some(2 * AUTO_SFLT_MIN_HEADROOM_BYTES),
+            Some(AUTO_SFLT_MIN_HEADROOM_BYTES),
+        ));
+        assert!(!memory_headroom_sufficient(
+            Some(AUTO_SFLT_MIN_HEADROOM_BYTES - 1),
+            Some(4 * AUTO_SFLT_MIN_HEADROOM_BYTES),
+        ));
+        assert!(!memory_headroom_sufficient(
+            Some(4 * AUTO_SFLT_MIN_HEADROOM_BYTES),
+            Some(AUTO_SFLT_MIN_HEADROOM_BYTES - 1),
+        ));
+
+        let cg_root = tempfile::tempdir().expect("cg tempdir");
+        let parent_slice = cg_root.path().join("system.slice");
+        let leaf_service = parent_slice.join("ethrex.service");
+        std::fs::create_dir_all(&leaf_service).expect("mkdir nested cgroup");
+        // Leaf is unlimited (`max`), parent slice has only 512 MiB remaining -> must catch parent!
+        std::fs::write(leaf_service.join("memory.max"), "max\n").expect("write leaf max");
+        std::fs::write(leaf_service.join("memory.current"), "1048576\n").expect("write leaf cur");
+        std::fs::write(
+            parent_slice.join("memory.max"),
+            format!("{}\n", 4usize * 1024 * 1024 * 1024),
+        )
+        .expect("write parent max");
+        std::fs::write(
+            parent_slice.join("memory.current"),
+            format!("{}\n", 4usize * 1024 * 1024 * 1024 - 512 * 1024 * 1024),
+        )
+        .expect("write parent cur");
+        let rem = cgroup_headroom_up_to_root(
+            cg_root.path(),
+            "/system.slice/ethrex.service",
+            "memory.max",
+            "memory.current",
+        );
+        assert_eq!(rem, Some(512 * 1024 * 1024));
+        assert!(!memory_headroom_sufficient(
+            Some(8 * AUTO_SFLT_MIN_HEADROOM_BYTES),
+            rem,
+        ));
+
+        // Exact pinned ethrexdb 8d96299 overflow error string must classify as overflow and apply
+        // 4x cooldown (128 blocks for default 32).
+        assert!(is_snapshot_delta_overflow_error(
+            "storage filter: snapshot delta capacity exceeded"
+        ));
+        assert!(is_snapshot_delta_overflow_error(
+            "snapshot delta capacity exceeded"
+        ));
+        assert!(!is_snapshot_delta_overflow_error(
+            "storage filter build already running"
+        ));
+        let fence = Arc::new(PublicationFence::new());
+        let coord = AutoSfltCoordinator::new(
+            fence,
+            AutoSfltConfig {
+                enabled: true,
+                budget_bytes: 64 * 1024 * 1024,
+                trigger_blocks: 32,
+                max_workers: 1,
+            },
+            false,
+        );
+        {
+            let mut st = coord.state.lock().unwrap_or_else(|e| e.into_inner());
+            let cur_gen = st.generation;
+            st.triggered = true;
+            st.live_commits = 32;
+            let _ = coord.apply_job_outcome(&mut st, cur_gen, AUTO_SFLT_OUTCOME_OVERFLOW, true);
+            assert_eq!(st.failures, 1);
+            assert!(!st.triggered);
+            assert_eq!(st.live_commits, 0);
+            assert_eq!(st.next_trigger_blocks, 128);
+            // Second failure exhausts `MAX_AUTO_SFLT_ATTEMPTS = 2` and latches terminal.
+            st.triggered = true;
+            let _ = coord.apply_job_outcome(&mut st, cur_gen, AUTO_SFLT_OUTCOME_OVERFLOW, true);
+            assert_eq!(st.failures, MAX_AUTO_SFLT_ATTEMPTS);
+            assert!(st.triggered);
+        }
+    }
+
+    #[test]
+    fn auto_sflt_triggers_across_live_checkpoints_persists_on_shutdown_and_reloads_exact_values() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend =
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid");
+        let (accts, slot_opener, _) = sample_bulk_accounts();
+        let mut parent_hash = ethrex_common::H256::from([0x11; 32]);
+        let mut parent_root = backend
+            .bulk_load_inline_merkle_v2(
+                100,
+                parent_hash,
+                None,
+                true,
+                Box::new(accts.iter().cloned().map(Ok)),
+                &slot_opener,
+            )
+            .expect("bulk load");
+
+        backend.auto_sflt.configure_for_test(
+            AutoSfltConfig {
+                enabled: true,
+                budget_bytes: 1024 * 1024,
+                trigger_blocks: 3,
+                max_workers: 1,
+            },
+            false,
+        );
+
+        let addr_a = Address::from_slice(&[0x01; 20]);
+        let acct_hash_a = ethrexdb::keccak256(addr_a.as_bytes()).0;
+        let view = backend.begin_read().expect("begin_read");
+        for i in 0u8..8 {
+            let slot_hash = ethrexdb::keccak256(&[0xD0 + i; 32]).0;
+            let val = view
+                .get_flat_storage_typed(&acct_hash_a, &slot_hash)
+                .expect("flat storage supported")
+                .expect("read missing slot");
+            assert!(val.is_none());
+        }
+        drop(view);
+        assert!(
+            backend.state_store().database().empty_sload_total_misses() > 0,
+            "expected empty SLOAD misses to be tracked"
+        );
+
+        let sflt_path = default_sflt_path(&dir.path().join(ETHREXDB_STATE_FILENAME));
+
+        // Blocks 101 and 102 (below threshold=3): must NOT trigger auto-sflt yet.
+        for step in 1u64..=2 {
+            let blk_num = 100 + step;
+            let blk_hash = ethrex_common::H256::from([0x20 + step as u8; 32]);
+            let upd = make_update(
+                addr_a,
+                Some(AccountInfo {
+                    nonce: 10 + step,
+                    balance: CommonU256::from(1000 + step),
+                    code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+                }),
+                &[(
+                    ethrex_common::H256::from([0x30 + step as u8; 32]),
+                    CommonU256::from(step * 11),
+                )],
+                false,
+            );
+            let (root, _, _) = backend
+                .commit_flat_v2_block(
+                    blk_num - 1,
+                    parent_hash,
+                    parent_root,
+                    blk_num,
+                    blk_hash,
+                    None,
+                    &[upd],
+                )
+                .expect("commit below threshold");
+            parent_hash = blk_hash;
+            parent_root = root;
+        }
+        backend.auto_sflt.wait_for_idle_for_test();
+        assert!(backend.storage_filter_stats().is_none());
+
+        // Block 103 via streaming `EthrexDbV2Session::finish()` reaches threshold=3: must attach
+        // filter in-memory WITHOUT writing `.sflt` to disk during live execution.
+        let b103_hash = ethrex_common::H256::from([0x23; 32]);
+        let upd103 = make_update(
+            addr_a,
+            Some(AccountInfo {
+                nonce: 13,
+                balance: CommonU256::from(1003),
+                code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+            }),
+            &[(
+                ethrex_common::H256::from([0x33; 32]),
+                CommonU256::from(333u64),
+            )],
+            false,
+        );
+        let mut session = backend
+            .begin_inline_merkle_v2_session(102, parent_hash, parent_root, 103, b103_hash, None)
+            .expect("begin v2 session");
+        session.push_updates(&[upd103]);
+        let (b103_root, _, _) = session.finish().expect("finish v2 session");
+        backend.auto_sflt.wait_for_idle_for_test();
+
+        let st = backend
+            .storage_filter_stats()
+            .expect("auto-sflt must attach in-memory L3-hot Ribbon filter after trigger_blocks");
+        assert!(st.is_ribbon);
+        assert_eq!(st.fingerprint_bits, DEFAULT_AUTO_SFLT_FP_BITS);
+        assert!(
+            !sflt_path.exists(),
+            "live background build must stay in-memory and never block FCU with live disk save"
+        );
+
+        // Commit block 104 and record canonical tip in RocksDB WITHOUT manually calling
+        // `checkpoint_through` so `flush_for_shutdown()` ITSELF advances durability 100 -> 104
+        // and binds `.sflt` to the new durable head!
+        let b104_hash = ethrex_common::H256::from([0x24; 32]);
+        let live_slot_key = ethrex_common::H256::from([0x34; 32]);
+        let upd104 = make_update(
+            addr_a,
+            Some(AccountInfo {
+                nonce: 14,
+                balance: CommonU256::from(1004),
+                code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+            }),
+            &[(live_slot_key, CommonU256::from(4444u64))],
+            false,
+        );
+        let _ = backend
+            .commit_flat_v2_block(103, b103_hash, b103_root, 104, b104_hash, None, &[upd104])
+            .expect("commit 104");
+        {
+            let mut rtx = backend.rocks.begin_write().expect("rocks tx");
+            rtx.put(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                &104u64.to_le_bytes(),
+            )
+            .expect("put latest");
+            rtx.put(
+                CANONICAL_BLOCK_HASHES,
+                &104u64.to_le_bytes(),
+                &b104_hash.encode_to_vec(),
+            )
+            .expect("put canon hash");
+            rtx.put(HEADERS, &b104_hash.encode_to_vec(), &[1u8])
+                .expect("put header marker");
+            rtx.commit().expect("commit rocks canon 104");
+        }
+        assert_eq!(
+            backend.state_store().database().durable_head().block.number,
+            100,
+            "durable head must still be at pivot 100 before flush_for_shutdown"
+        );
+
+        // Graceful shutdown advances durability to 104 and binds `.sflt` to durable block 104.
+        backend.flush_for_shutdown().expect("flush_for_shutdown");
+        assert_eq!(
+            backend.state_store().database().durable_head().block.number,
+            104,
+            "flush_for_shutdown itself must advance durable head to canonical tip 104"
+        );
+        assert!(
+            sflt_path.exists(),
+            "flush_for_shutdown must persist bound .sflt for final durable head"
+        );
+        drop(backend);
+
+        // Cold reopen against the advanced durable head must reload `.sflt` immediately AND serve
+        // exact present + absent storage values through the attached filter.
+        let backend2 =
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("reopen with sflt");
+        let st2 = backend2
+            .storage_filter_stats()
+            .expect("bound .sflt must reload immediately after durable head advancement");
+        assert!(st2.is_ribbon);
+        assert_eq!(st2.fingerprint_bits, DEFAULT_AUTO_SFLT_FP_BITS);
+        let view2 = backend2.begin_read().expect("begin_read after reopen");
+        let live_slot_hash = ethrexdb::keccak256(live_slot_key.as_bytes()).0;
+        let present = view2
+            .get_flat_storage_typed(&acct_hash_a, &live_slot_hash)
+            .expect("flat storage supported")
+            .expect("read present slot");
+        assert_eq!(present, Some(CommonU256::from(4444u64)));
+        let absent_hash = ethrexdb::keccak256(&[0xEE; 32]).0;
+        let absent = view2
+            .get_flat_storage_typed(&acct_hash_a, &absent_hash)
+            .expect("flat storage supported")
+            .expect("read absent slot");
+        assert!(absent.is_none());
+    }
+
+    #[test]
+    fn auto_sflt_kill_switch_disables_background_build() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend =
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid");
+        let (accts, slot_opener, _) = sample_bulk_accounts();
+        let mut parent_hash = ethrex_common::H256::from([0x12; 32]);
+        let mut parent_root = backend
+            .bulk_load_inline_merkle_v2(
+                100,
+                parent_hash,
+                None,
+                true,
+                Box::new(accts.iter().cloned().map(Ok)),
+                &slot_opener,
+            )
+            .expect("bulk load");
+
+        let cfg = AutoSfltConfig::from_env_values(Some("0"), None, Some("1"), None, 6);
+        assert!(!cfg.enabled);
+        backend.auto_sflt.configure_for_test(cfg, false);
+
+        let addr_a = Address::from_slice(&[0x01; 20]);
+        let acct_hash_a = ethrexdb::keccak256(addr_a.as_bytes()).0;
+        let view = backend.begin_read().expect("begin_read");
+        let slot_hash = ethrexdb::keccak256(&[0xE1; 32]).0;
+        assert!(
+            view.get_flat_storage_typed(&acct_hash_a, &slot_hash)
+                .expect("flat storage supported")
+                .expect("read missing slot")
+                .is_none()
+        );
+        drop(view);
+        assert!(backend.state_store().database().empty_sload_total_misses() > 0);
+
+        for step in 1u64..=3 {
+            let blk_num = 100 + step;
+            let blk_hash = ethrex_common::H256::from([0x40 + step as u8; 32]);
+            let upd = make_update(
+                addr_a,
+                Some(AccountInfo {
+                    nonce: 20 + step,
+                    balance: CommonU256::from(2000 + step),
+                    code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+                }),
+                &[],
+                false,
+            );
+            let (root, _, _) = backend
+                .commit_flat_v2_block(
+                    blk_num - 1,
+                    parent_hash,
+                    parent_root,
+                    blk_num,
+                    blk_hash,
+                    None,
+                    &[upd],
+                )
+                .expect("commit");
+            parent_hash = blk_hash;
+            parent_root = root;
+        }
+        backend.auto_sflt.wait_for_idle_for_test();
+        backend.flush_for_shutdown().expect("shutdown");
+        assert!(backend.storage_filter_stats().is_none());
+        let sflt_path = default_sflt_path(&dir.path().join(ETHREXDB_STATE_FILENAME));
+        assert!(!sflt_path.exists());
+    }
+
+    #[test]
+    fn auto_sflt_deterministic_in_flight_shutdown_and_concurrent_commits_progress() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = Arc::new(
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid"),
+        );
+        let (accts, slot_opener, _) = sample_bulk_accounts();
+        let mut parent_hash = ethrex_common::H256::from([0x13; 32]);
+        let mut parent_root = backend
+            .bulk_load_inline_merkle_v2(
+                100,
+                parent_hash,
+                None,
+                true,
+                Box::new(accts.iter().cloned().map(Ok)),
+                &slot_opener,
+            )
+            .expect("bulk load");
+
+        backend.auto_sflt.configure_for_test(
+            AutoSfltConfig {
+                enabled: true,
+                budget_bytes: 1024 * 1024,
+                trigger_blocks: 1,
+                max_workers: 1,
+            },
+            false,
+        );
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        backend
+            .auto_sflt
+            .set_test_hook(Some(Arc::new(AutoSfltTestHook {
+                entered_tx: Mutex::new(Some(entered_tx)),
+                release_rx: Mutex::new(Some(release_rx)),
+                ignore_cancel_until_release: true,
+            })));
+
+        let addr_a = Address::from_slice(&[0x01; 20]);
+        let acct_hash_a = ethrexdb::keccak256(addr_a.as_bytes()).0;
+        let view = backend.begin_read().expect("begin_read");
+        let slot_hash = ethrexdb::keccak256(&[0xE2; 32]).0;
+        let _ = view
+            .get_flat_storage_typed(&acct_hash_a, &slot_hash)
+            .expect("flat storage supported")
+            .expect("read missing slot");
+        drop(view);
+
+        // Block 101 triggers background worker; wait deterministically until worker is IN-FLIGHT.
+        let b101_hash = ethrex_common::H256::from([0x51; 32]);
+        let upd = make_update(
+            addr_a,
+            Some(AccountInfo {
+                nonce: 31,
+                balance: CommonU256::from(3001),
+                code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+            }),
+            &[],
+            false,
+        );
+        let (b101_root, _, _) = backend
+            .commit_flat_v2_block(100, parent_hash, parent_root, 101, b101_hash, None, &[upd])
+            .expect("commit 101");
+        parent_hash = b101_hash;
+        parent_root = b101_root;
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("background auto-sflt worker must deterministically enter");
+
+        // While worker is parked in-flight, concurrent commits + hybrid `flush()` MUST progress
+        // under a bounded watchdog without blocking!
+        let (prog_tx, prog_rx) = std::sync::mpsc::channel();
+        let b_clone = Arc::clone(&backend);
+        let prog_handle = std::thread::spawn(move || {
+            let b102_hash = ethrex_common::H256::from([0x52; 32]);
+            let upd2 = make_update(
+                addr_a,
+                Some(AccountInfo {
+                    nonce: 32,
+                    balance: CommonU256::from(3002),
+                    code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+                }),
+                &[(
+                    ethrex_common::H256::from([0x72; 32]),
+                    CommonU256::from(202u64),
+                )],
+                false,
+            );
+            let (b102_root, _, _) = b_clone
+                .commit_flat_v2_block(101, parent_hash, parent_root, 102, b102_hash, None, &[upd2])
+                .expect("concurrent commit 102");
+            b_clone.flush().expect("concurrent hybrid flush");
+            prog_tx.send((b102_hash, b102_root)).expect("send progress");
+        });
+        let (b102_hash, b102_root) = prog_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("concurrent commit + hybrid flush blocked by in-flight auto-sflt");
+        prog_handle.join().expect("progress thread joined");
+
+        // Record canonical tip 102 in RocksDB while durable head is still 100.
+        {
+            let mut rtx = backend.rocks.begin_write().expect("rocks tx");
+            rtx.put(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                &102u64.to_le_bytes(),
+            )
+            .expect("put latest");
+            rtx.put(
+                CANONICAL_BLOCK_HASHES,
+                &102u64.to_le_bytes(),
+                &b102_hash.encode_to_vec(),
+            )
+            .expect("put canon hash");
+            rtx.put(HEADERS, &b102_hash.encode_to_vec(), &[1u8])
+                .expect("put header marker");
+            rtx.commit().expect("commit rocks canon 102");
+        }
+        assert_eq!(
+            backend.state_store().database().durable_head().block.number,
+            100
+        );
+
+        // Now invoke `flush_for_shutdown()` on a separate thread while the worker is parked on a
+        // CANCELLATION-RESISTANT barrier (`ignore_cancel_until_release = true`). This proves
+        // deterministically that:
+        //   (a) lock-free `signal_shutdown()` sets `cancel` immediately, AND
+        //   (b) `flush_or_checkpoint_canonical()` advances durable head to 102 BEFORE
+        //       `join_after_shutdown()` waits for the stalled worker!
+        let (shut_tx, shut_rx) = std::sync::mpsc::channel();
+        let b_shut = Arc::clone(&backend);
+        let shut_handle = std::thread::spawn(move || {
+            b_shut.flush_for_shutdown().expect("flush_for_shutdown");
+            shut_tx.send(()).expect("send shutdown done");
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while backend.state_store().database().durable_head().block.number < 102 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "flush_for_shutdown failed to advance durable head to 102 while worker was parked"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Durable head reached 102 WHILE worker is still stalled (shutdown has not returned yet)!
+        assert!(
+            backend.auto_sflt.shutting_down.load(Ordering::Acquire),
+            "signal_shutdown must have set shutting_down"
+        );
+        assert!(
+            matches!(
+                shut_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "worker barrier should still be parked before release_tx"
+        );
+        // Release the parked worker and confirm clean teardown under external watchdog.
+        release_tx.send(()).expect("release parked worker");
+        shut_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("flush_for_shutdown stalled after releasing parked worker");
+        shut_handle.join().expect("shutdown thread joined");
+
+        // Subsequent commits after shutdown must never spawn a new job.
+        let b103_hash = ethrex_common::H256::from([0x53; 32]);
+        let upd3 = make_update(
+            addr_a,
+            Some(AccountInfo {
+                nonce: 33,
+                balance: CommonU256::from(3003),
+                code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+            }),
+            &[],
+            false,
+        );
+        let _ = backend
+            .commit_flat_v2_block(102, b102_hash, b102_root, 103, b103_hash, None, &[upd3])
+            .expect("commit 103");
+        assert!(
+            backend
+                .auto_sflt
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .job
+                .is_none(),
+            "no auto-sflt job may spawn after flush_for_shutdown"
+        );
+    }
+
+    #[test]
+    fn auto_sflt_retired_generation_isolation_and_cancellation_retry_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend =
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid");
+        let (accts, slot_opener, _) = sample_bulk_accounts();
+        let mut parent_hash = ethrex_common::H256::from([0x15; 32]);
+        let mut parent_root = backend
+            .bulk_load_inline_merkle_v2(
+                100,
+                parent_hash,
+                None,
+                true,
+                Box::new(accts.iter().cloned().map(Ok)),
+                &slot_opener,
+            )
+            .expect("bulk load");
+
+        backend.auto_sflt.configure_for_test(
+            AutoSfltConfig {
+                enabled: true,
+                budget_bytes: 1024 * 1024,
+                trigger_blocks: 1,
+                max_workers: 1,
+            },
+            false,
+        );
+
+        let addr_a = Address::from_slice(&[0x01; 20]);
+        let acct_hash_a = ethrexdb::keccak256(addr_a.as_bytes()).0;
+        let view = backend.begin_read().expect("begin_read");
+        let slot_hash = ethrexdb::keccak256(&[0xE9; 32]).0;
+        let _ = view
+            .get_flat_storage_typed(&acct_hash_a, &slot_hash)
+            .expect("flat storage supported")
+            .expect("read missing slot");
+        drop(view);
+
+        // 1. Cancellation retry cap: cancel an in-flight job `MAX_AUTO_SFLT_CANCELLATIONS` times
+        //    via `pause_and_join()`, and verify further commits no longer launch unbounded scans.
+        for cancel_round in 0..MAX_AUTO_SFLT_CANCELLATIONS {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (_release_tx, release_rx) = std::sync::mpsc::channel();
+            backend
+                .auto_sflt
+                .set_test_hook(Some(Arc::new(AutoSfltTestHook {
+                    entered_tx: Mutex::new(Some(entered_tx)),
+                    release_rx: Mutex::new(Some(release_rx)),
+                    ignore_cancel_until_release: false,
+                })));
+            let blk_num = 101 + cancel_round as u64;
+            let blk_hash = ethrex_common::H256::from([0x80 + cancel_round as u8; 32]);
+            let upd = make_update(
+                addr_a,
+                Some(AccountInfo {
+                    nonce: 50 + cancel_round as u64,
+                    balance: CommonU256::from(5000 + cancel_round as u64),
+                    code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+                }),
+                &[],
+                false,
+            );
+            let (root, _, _) = backend
+                .commit_flat_v2_block(
+                    blk_num - 1,
+                    parent_hash,
+                    parent_root,
+                    blk_num,
+                    blk_hash,
+                    None,
+                    &[upd],
+                )
+                .expect("commit triggering cancellable build");
+            parent_hash = blk_hash;
+            parent_root = root;
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("worker must enter before pause_and_join");
+            let pause = backend.auto_sflt.pause_and_join();
+            drop(pause);
+        }
+        // After reaching `MAX_AUTO_SFLT_CANCELLATIONS`, subsequent commits must NOT spawn again.
+        backend.auto_sflt.set_test_hook(None);
+        let blk_num = 101 + MAX_AUTO_SFLT_CANCELLATIONS as u64;
+        let blk_hash = ethrex_common::H256::from([0x8F; 32]);
+        let upd = make_update(
+            addr_a,
+            Some(AccountInfo {
+                nonce: 99,
+                balance: CommonU256::from(9999),
+                code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+            }),
+            &[],
+            false,
+        );
+        let _ = backend
+            .commit_flat_v2_block(
+                blk_num - 1,
+                parent_hash,
+                parent_root,
+                blk_num,
+                blk_hash,
+                None,
+                &[upd],
+            )
+            .expect("post-cap commit");
+        assert!(
+            backend
+                .auto_sflt
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .job
+                .is_none(),
+            "cancellation retry cap must prevent unbounded rescan loops"
+        );
+
+        // 2. Retired-generation isolation: bump generation cleanly via a pivot swap, then invoke
+        //    `on_live_commit` with the OLD store & OLD generation -> must NOT touch the new
+        //    generation's counters or flags!
+        let old_store = backend.state_store();
+        let old_gen = backend.pub_fence.current_generation();
+        let _ = old_store
+            .database()
+            .build_storage_filter_l3_hot_from_snapshot(
+                1024 * 1024,
+                DEFAULT_AUTO_SFLT_FP_BITS,
+                1,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .expect("attach filter on old_store");
+        assert!(old_store.database().storage_filter_stats().is_some());
+
+        let new_pivot_hash = ethrex_common::H256::from([0x99; 32]);
+        let _ = backend
+            .bulk_load_inline_merkle_v2(
+                200,
+                new_pivot_hash,
+                None,
+                true,
+                Box::new(accts.iter().cloned().map(Ok)),
+                &slot_opener,
+            )
+            .expect("pivot to new generation");
+        let new_gen = backend.pub_fence.current_generation();
+        assert_ne!(old_gen, new_gen);
+
+        // Late retired-generation callback with a filter-attached `old_store` must be ignored.
+        backend.auto_sflt.on_live_commit(&old_store, old_gen);
+        let st = backend
+            .auto_sflt
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(st.generation, new_gen);
+        assert_eq!(st.live_commits, 0);
+        assert!(!st.completed);
+        assert!(!st.triggered);
+        assert_eq!(st.cancellations, 0);
     }
 }

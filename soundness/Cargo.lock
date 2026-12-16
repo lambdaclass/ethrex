@@ -1518,7 +1518,7 @@ dependencies = [
 [[package]]
 name = "ethrexdb"
 version = "0.5.0"
-source = "git+https://github.com/lambdaclass/ethrexdb.git?rev=5df2a4aa36787e24f9fd7f2685ddb4c4d2bfa798#5df2a4aa36787e24f9fd7f2685ddb4c4d2bfa798"
+source = "git+https://github.com/lambdaclass/ethrexdb.git?rev=109dca48f2ac95c1221e9a7501695874833e654d#109dca48f2ac95c1221e9a7501695874833e654d"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -4529,7 +4529,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.2",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
