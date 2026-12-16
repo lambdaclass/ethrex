@@ -829,6 +829,20 @@ pub struct HashedReceiptChunk {
     bloom: Bloom,
 }
 
+impl HashedReceiptChunk {
+    /// Combines two disjointly-hashed halves of the same [`ReceiptsOrderedLayout`] chunk.
+    pub fn merge(mut self, other: Self) -> Self {
+        assert_eq!(
+            self.layout_len, other.layout_len,
+            "HashedReceiptChunk layout mismatch: {} vs {}",
+            self.layout_len, other.layout_len
+        );
+        self.entries.extend(other.entries);
+        self.bloom |= other.bloom;
+        self
+    }
+}
+
 /// Shared, immutable precomputed trie layout for hashing ordered receipts concurrently across a
 /// background streaming worker and a non-blocking work-stealing Core-0 finisher.
 pub struct ReceiptsOrderedLayout {
