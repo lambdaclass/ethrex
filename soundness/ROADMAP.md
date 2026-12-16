@@ -51,12 +51,12 @@ Audited against live `main` (`aea3a3a8`, post-`#7955`). Ethrex already has an un
 | Block-STM parallel execution equivalence | Implemented |
 | EthrexDB crash consistency and recovery | Implemented, bounded |
 | Full multi-transaction differential testing | Partial |
-| Real hybrid EthrexDB crash testing | Incomplete |
+| Real hybrid EthrexDB crash testing | Implemented (CI-gated via `P0.G4`) |
 | Continuous 24/7 simulation | Planned |
 | Formal verification of critical arithmetic | Planned |
 | Live Mainnet differential validation | Planned |
 
-#### Three Immediate P0 Gaps (Top Priority)
+#### Immediate P0 Gaps (Top Priority)
 
 1. **[x] P0.G1 — Make Core `soundness/Makefile` Gate Mandatory in PR CI (`.github/workflows/pr_soundness.yaml`):**
    - Wired `.github/workflows/pr_soundness.yaml` on `ubuntu-26.04` running two fast parallel deterministic PR jobs (`Soundness (core & equiv)`: `fmt-check`, `clippy`, `drift-guard`, `tla` Rust BFS, `parallel-equiv`, `backend-equiv`, and root `cargo tree` zero-leakage check; `Soundness (VOPR & sim)`: `vopr` + `vopr-sim`), skipping docs/metadata-only (`inert_only`) PRs, plus a nightly/dispatch job running `planted` + `vopr-soak`.
@@ -70,6 +70,12 @@ Audited against live `main` (`aea3a3a8`, post-`#7955`). Ethrex already has an un
      - Pre-cancelled (`0` warmed), deterministic read-gated mid-flight `warm_block` cancel (`0 < partial < total`), single-threaded per-JUMP `vm_should_stop` cancel (prefix captured, interrupted tx excluded), and `IraReadArena::cancel_ira_arena()`.
      - Live multi-block reorgs overlapping an unwind-safe `BoundedPauseGate`-held `A2` speculative warmer, pinned `A2` `IraReadArena` (verified snapshot-isolated post-reorg), and stale `FlatStateView::try_fill_storage(..., &|| false)` (`WarmFillOutcome::Stale`), audited via `assert_flat_cache_matches_store_non_vacuously`.
      - Targeted `BATCH_CLAIM_ADDR` storage-slot read faults (`ChainError::EvmError(EvmError::DB(..))` containing our fault marker, `is_local_failure() == true`, `!is_invalid_block()`) vs consensus-invalid corrupted `state_root` (`StateRootMismatch`, `is_invalid_block() == true`), and clean recovery on retry.
+4. **[x] P0.G4 — Real Hybrid OS-Process `SIGKILL` & Failpoint Crash-Recovery, Sidecar-Corruption & Invalid-Block Parity Suite (`soundness/backend_equiv/tests/hybrid_sigkill_crash.rs`):**
+   - Wired 3 self-re-exec real-OS-`SIGKILL` (`Child::kill()` -> `signal == Some(9)`, `#![forbid(unsafe_code)]`) & deterministic `ethrex_storage::failpoint` (`SIGABRT` -> `signal == Some(6)`) crash-recovery tests plus 1 in-process full-block invalid-block parity test into `make -C soundness backend-equiv` & `Soundness (core & equiv)` PR CI covering:
+     - **Repeated `SIGKILL` pre-checkpoint & deterministic mid-commit (`BlockDataBeforeWrite` at `B10`) kill-restart storm (3 cycles on the same `EthrexDbHybrid` datadir):** inspects pre-anchoring RocksDB durability (`read_flushed_upto_opt() == Some(9)`, `B9` present, interrupted `B10` absent), verifies `ReplayableLag` + `Rewound` Two-DB reconciliation, `verify_inline_merkle_v2()` on durable recovered heads, full `0..=12` canonical header/body/hash-index verification (including genesis body), post-shutdown cold-reopen `InSync`, independent Prague semantic controls, and bit-identical convergence at `B12` vs unkilled `RocksDB`.
+     - **Real `SIGKILL` staged-fork + deterministic canonical `A -> B` FCU reorg failpoints (`ForkchoiceBeforeWrite` on Prague & Amsterdam + `ForkchoiceAfterWrite` on Prague) across BOTH Prague (`C1 -> A2..A4` -> `C1 -> B2..B5` with `CREATE2` + EIP-6780 `SELFDESTRUCT` + `EIP-7702` + withdrawals) AND Amsterdam (`C1 -> A2..A3` -> `C1 -> B2..B4` with persisted BALs):** asserts complete pre-rewind canonical fork identity, both Fork A poison positive controls (`slot 99` & `FORK_A_FEE_RECIPIENT`) before crash and absence after convergence, recovered `C1` Merkle root, all pre-replay staged Amsterdam BALs, and bit-identical final state + both-store persisted `BlockAccessList` parity vs unkilled `RocksDB`.
+     - **Genuine `AutoSfltCoordinator` positive control + clean `shutdown()` (`flush_for_shutdown()` 0-block gap) + `SIGKILL` + sidecar hazards (via `Store::from_backend_for_test` over `EthrexDbHybridBackend` for direct accelerator-stats inspection):** verifies genuine `.sflt` & `.lidx` attachment on clean cold reopen (`storage_filter_stats().is_some()` & `leaf_directory_stats().is_some()`), **same-generation B34** in-place 1-bit payload flip -> fail-closed detachment + clean restore re-attachment (proving CRC rejection independent of generation), stale-generation B34 `.sflt` rejection against B36, truncated `.lidx` -> rebuild & **same-generation B36 cold-reopen reuse** (unchanged file bytes & `(ino, mtime)`), cleanup of `ethrexdb.dat.sflt.tmp`, `ethrexdb.code` parity, and bit-identical B40 convergence vs unkilled `RocksDB`.
+     - **Full-block invalid-block rejection parity across `EthrexDbHybrid` & `RocksDB` (start of `P0.G5`):** verifies 7 consensus-invalid mutations (`state_root`, `receipts_root`, `gas_used`, `logs_bloom`, invalid tx nonce, invalid tx signature, corrupted Amsterdam `block_access_list_hash`) reject identically (`is_invalid_block() == true` + exact inner error class parity), leave canonical tip, hybrid speculative head (`inline_merkle_v2_head_block()`), rejected-block artifacts, and B1 state untouched immediately after EACH mutation, and cleanly accept the valid sibling block afterward.
 
 #### Ultimate Soundness Priority Matrix (`P0`–`P2`)
 
