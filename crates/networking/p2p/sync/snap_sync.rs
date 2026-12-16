@@ -850,7 +850,8 @@ async fn anchored_history(
     head: &BlockHeader,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
     sync_target: &super::full::SyncTargetGuard,
-) -> Result<Vec<H256>, SyncError> {
+    mut tx: tokio::sync::oneshot::Sender<Vec<H256>>,
+) -> Result<(), SyncError> {
     /// Maximum duration `request_headers_at_height` may make zero header progress before we cancel
     /// the stalled fetch and retry (prevents unbounded livelock while completed flat accounts wait
     /// on the oneshot barrier, without falsely aborting slow-but-making-progress 500k batches).
@@ -940,9 +941,17 @@ async fn anchored_history(
         Ok(())
     }
 
+    enum FetchOutcome {
+        Batch(Option<Vec<BlockHeader>>),
+        Cancelled,
+    }
+
     let mut pending_write: Option<PendingHeaderWrite> = None;
 
     while next <= head.number {
+        if tx.is_closed() {
+            return Ok(());
+        }
         if sync_target.is_cancelled()
             || store.fcu_epoch() != sync_target.target_fcu_epoch
             || !store.is_snap_sync_active()
@@ -953,7 +962,8 @@ async fn anchored_history(
         let write_in_flight = pending_write.take();
         // Overlap persisting the validated prior 500k-header batch into RocksDB concurrently
         // with fetching the next 500k-header batch from peers (bounded to 1 in-flight batch via
-        // structured `tokio::try_join!`: zero detached tasks, strict sequential checkpoints!).
+        // cooperative `tx.closed()` + `tokio::join!`: zero detached blocking writes even when
+        // account download fails mid-write, strict sequential checkpoints!).
         let fetch_fut = async {
             let mut req_fut = Box::pin(peers.request_headers_at_height(
                 next,
@@ -965,7 +975,8 @@ async fn anchored_history(
             let mut last_progress = Instant::now();
             loop {
                 tokio::select! {
-                    res = &mut req_fut => break res.map_err(SyncError::from),
+                    _ = tx.closed() => break Ok(FetchOutcome::Cancelled),
+                    res = &mut req_fut => break res.map(FetchOutcome::Batch).map_err(SyncError::from),
                     _ = tokio::time::sleep(ANCHORED_HEADER_POLL_INTERVAL) => {
                         if sync_target.is_cancelled()
                             || store.fcu_epoch() != sync_target.target_fcu_epoch
@@ -984,7 +995,7 @@ async fn anchored_history(
                                 stalled_secs = last_progress.elapsed().as_secs(),
                                 "Anchored header download made zero progress; cancelling stalled fetch"
                             );
-                            break Ok(None);
+                            break Ok(FetchOutcome::Batch(None));
                         }
                     }
                 }
@@ -996,11 +1007,14 @@ async fn anchored_history(
             }
             Ok::<_, SyncError>(())
         };
-        // Wait for BOTH branches via `tokio::join!` so an error in `fetch_fut` never drops or
-        // detaches an already-started blocking header write in `persist_fut`.
+        // Wait for BOTH branches via `tokio::join!` so neither a fetch error nor consumer
+        // cancellation (`tx.closed()`) can drop or detach an already-started blocking header write.
         let (fetch_res, persist_res) = tokio::join!(fetch_fut, persist_fut);
         persist_res?;
-        let batch_opt = fetch_res?;
+        let batch_opt = match fetch_res? {
+            FetchOutcome::Cancelled => return Ok(()),
+            FetchOutcome::Batch(b) => b,
+        };
         let Some(batch) = batch_opt else {
             attempts = attempts.saturating_add(1);
             if attempts >= MAX_HEADER_FETCH_ATTEMPTS {
@@ -1018,7 +1032,10 @@ async fn anchored_history(
                 max_attempts = MAX_HEADER_FETCH_ATTEMPTS,
                 "Anchored header batch returned empty; retrying"
             );
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::select! {
+                _ = tx.closed() => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
             continue;
         };
         let Some((retained, new_parent, new_next, reached)) =
@@ -1040,7 +1057,10 @@ async fn anchored_history(
                 invalid_batches,
                 "Anchored header batch failed contiguous parent-hash validation; retrying"
             );
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::select! {
+                _ = tx.closed() => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
             continue;
         };
         attempts = 0;
@@ -1102,6 +1122,9 @@ async fn anchored_history(
             break;
         }
     }
+    if tx.is_closed() {
+        return Ok(());
+    }
     if let Some(pw) = pending_write.take() {
         flush_pending_header_write(pw, &mut state, store, diagnostics, sync_target).await?;
     }
@@ -1112,7 +1135,8 @@ async fn anchored_history(
         height = head.number,
         "Historical headers reached the snap pivot"
     );
-    Ok(state.block_hashes)
+    let _ = tx.send(state.block_hashes);
+    Ok(())
 }
 
 fn eligible_probe(header: &BlockHeader, target: H256) -> bool {
@@ -1185,17 +1209,7 @@ async fn run_overlapped_snap_cycle_with_target(
         height = head.number,
         "Downloading snap/1 accounts alongside historical headers"
     );
-    let history = async {
-        // Stop the history walk if a local failure ends account download.
-        let mut tx = tx;
-        tokio::select! {
-            _ = tx.closed() => {},
-            result = anchored_history(&mut history_peers, store, &head, diagnostics, target) => {
-                let _ = tx.send(result?);
-            }
-        }
-        Ok::<_, SyncError>(())
-    };
+    let history = anchored_history(&mut history_peers, store, &head, diagnostics, target, tx);
     // History errors close the sender. Drain account file writers before
     // returning, so a new cycle cannot race the previous cycle's writes.
     let (history, accounts) = tokio::join!(

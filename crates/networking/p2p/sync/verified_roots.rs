@@ -878,6 +878,22 @@ impl VerifiedStorageRoots {
                                 chunk.push((dk, dv));
                             }
                         }
+                        if offset_recs == spilled.record_count {
+                            let trailing = read_next_record(&mut reader).inspect_err(|err| {
+                                other.latch_io_error("verified roots extend_from eof verify", err);
+                            })?;
+                            if trailing.is_some() {
+                                let err = io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "verified root merge shard {shard_idx} has trailing records beyond {}",
+                                        spilled.record_count
+                                    ),
+                                );
+                                other.latch_io_error("verified roots extend_from trailing", &err);
+                                return Err(err);
+                            }
+                        }
                     }
                     for (acct, root) in chunk {
                         self.try_insert_no_prev(acct, root)?;
