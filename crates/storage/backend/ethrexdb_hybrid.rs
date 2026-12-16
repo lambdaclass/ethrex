@@ -4704,15 +4704,15 @@ impl StorageReadView for EthrexDbHybridReadView {
         &self,
         hashed_address: &[u8; 32],
     ) -> Option<Result<Option<ethrex_common::types::AccountState>, StoreError>> {
+        if let Some(arena) = self.active_arena() {
+            return Some(arena.get_account(hashed_address));
+        }
         let probe = self.begin_buffered_point_probe();
-        let res = if let Some(arena) = self.active_arena() {
-            arena.get_account(hashed_address)
-        } else {
-            self.state_snap
-                .get_account_direct(AccountHash(H256(*hashed_address)))
-                .map(|opt| opt.map(convert_account_state))
-                .map_err(map_db_err)
-        };
+        let res = self
+            .state_snap
+            .get_account_direct(AccountHash(H256(*hashed_address)))
+            .map(|opt| opt.map(convert_account_state))
+            .map_err(map_db_err);
         self.finish_buffered_point_probe(probe);
         Some(res)
     }
@@ -4723,18 +4723,18 @@ impl StorageReadView for EthrexDbHybridReadView {
         hashed_address: &[u8; 32],
         hashed_slot: &[u8; 32],
     ) -> Option<Result<Option<ethrex_common::U256>, StoreError>> {
+        if let Some(arena) = self.active_arena() {
+            return Some(arena.get_storage(hashed_address, hashed_slot));
+        }
         let probe = self.begin_buffered_point_probe();
-        let res = if let Some(arena) = self.active_arena() {
-            arena.get_storage(hashed_address, hashed_slot)
-        } else {
-            self.state_snap
-                .get_storage_direct(
-                    AccountHash(H256(*hashed_address)),
-                    SlotHash(H256(*hashed_slot)),
-                )
-                .map(|opt| opt.map(|be| ethrex_common::U256::from_big_endian(&be)))
-                .map_err(map_db_err)
-        };
+        let res = self
+            .state_snap
+            .get_storage_direct(
+                AccountHash(H256(*hashed_address)),
+                SlotHash(H256(*hashed_slot)),
+            )
+            .map(|opt| opt.map(|be| ethrex_common::U256::from_big_endian(&be)))
+            .map_err(map_db_err);
         self.finish_buffered_point_probe(probe);
         Some(res)
     }
@@ -7304,6 +7304,8 @@ impl InlineMerkleV2Session for EthrexDbV2Session<'_> {
             .take()
             .unwrap_or_else(|| self.build_flat_block_update());
 
+        let receipt = self.session.finish(update).map_err(map_db_err)?;
+
         let fast_cpus = ethrex_common::utils::effective_fast_cpus();
         let slow_points = self
             .ira_buffered_slow_point_reads
@@ -7326,7 +7328,6 @@ impl InlineMerkleV2Session for EthrexDbV2Session<'_> {
             );
             self.ira_cold_recommended.store(next_rec, Ordering::Relaxed);
         }
-        let receipt = self.session.finish(update).map_err(map_db_err)?;
 
         if std::env::var_os("ETHREXDB_M28_TELEMETRY").is_some() {
             let t = &receipt.session_telemetry;

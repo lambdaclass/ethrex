@@ -5295,8 +5295,8 @@ const NONZERO_SLOT_ANSWER: [u8; 32] = [0x01; 32];
 const MAX_DISCOVERY_ROUND_RERUNS: usize = 4;
 
 /// Maximum distinct `(address, code_hash, pc)` `SLOAD` sites tracked in each observation table
-/// (`hits`, `missed`, and `ordered_missed`) during a single discovery rerun for the per-site
-/// stable-hit and Seer-Lite oracles. Bounds memory and lookup work on huge contracts.
+/// (`hits` and `missed`) during a tracked discovery rerun for the per-site stable-hit and
+/// Seer-Lite oracles. Bounds memory and lookup work on huge contracts.
 #[cfg(feature = "rayon")]
 const MAX_DISCOVERY_SITE_OBSERVATIONS: usize = 256;
 
@@ -6637,14 +6637,18 @@ impl ReadAhead {
             let current_strategy =
                 std::mem::replace(&mut strategy, MissingSlotStrategy::Constant(U256::one()));
             let (view, fallback_answer, was_site_oracle) = match current_strategy {
-                MissingSlotStrategy::Constant(answer) if rerun_index == 0 || answer.is_zero() => (
-                    Arc::new(DiscoveryDb::answering_missing_slots_tracking_sites(
-                        view_base(),
+                MissingSlotStrategy::Constant(answer)
+                    if rerun_index == 0 || (answer.is_zero() && !tried_seer_lite) =>
+                {
+                    (
+                        Arc::new(DiscoveryDb::answering_missing_slots_tracking_sites(
+                            view_base(),
+                            answer,
+                        )),
                         answer,
-                    )),
-                    answer,
-                    false,
-                ),
+                        false,
+                    )
+                }
                 MissingSlotStrategy::Constant(answer) => (
                     Arc::new(DiscoveryDb::answering_missing_slots(view_base(), answer)),
                     answer,
@@ -6707,15 +6711,11 @@ impl ReadAhead {
                 let seer_eligible = !tried_seer_lite
                     && missed_slot
                     && unseen < READ_AHEAD_MIN_ROUND_MISSES
-                    && rerun_failed(&report)
-                    && !halted_on_invalid(&report)
-                    && !reverted_on_division_by_zero(&report)
-                    && !reverted_on_arithmetic_panic(&report);
+                    && reverted_on_ordinary_guard(&report);
                 if seer_eligible
                     && fallback_answer == U256::one()
-                    && let Some((oracle, last_site, distinct_missed)) =
-                        view.extract_seer_lite_oracle(U256::from(SEER_LARGE_SLOT_ANSWER))
-                    && distinct_missed >= 2
+                    && let Some((oracle, last_site)) =
+                        view.extract_seer_lite_oracle(U256::from(SEER_LARGE_SLOT_ANSWER), 2)
                 {
                     // Earlier missed sites already passed under `1`, and `last_site` tripped the
                     // guard before reverting: probe `last_site -> (1 << 96)` while preserving `1`
@@ -6737,8 +6737,8 @@ impl ReadAhead {
                     }
                     _ if seer_eligible
                         && fallback_answer.is_zero()
-                        && let Some((oracle, _, _)) =
-                            view.extract_seer_lite_oracle(U256::from(SEER_LARGE_SLOT_ANSWER)) =>
+                        && let Some((oracle, _)) = view
+                            .extract_seer_lite_oracle(U256::from(SEER_LARGE_SLOT_ANSWER), 1) =>
                     {
                         // Both `1` and `0` failed (or `0` passed earlier unset guards and tripped
                         // a downstream magnitude guard at `last_site`): flip ONLY `last_site` to
@@ -6765,6 +6765,7 @@ impl ReadAhead {
                 }
                 if let Some(last_site) = seer_zero_flip_site.take()
                     && missed_slot
+                    && reverted_on_ordinary_guard(&report)
                 {
                     // `last_site` failed both `1` and `1 << 96` while earlier sites passed under
                     // `1`: flip ONLY `last_site -> 0` before falling back to `Constant(0)`.
@@ -9980,10 +9981,39 @@ fn halted_on_invalid(report: &RerunReport) -> bool {
     )
 }
 
-/// Whether a rerun's report ends with a revert carrying Solidity's `Panic(code)` payload.
+/// Whether a rerun's report ends with a revert carrying Solidity's `Panic(uint256)` selector.
 #[cfg(feature = "rayon")]
-fn reverted_on_solidity_panic_code(report: &RerunReport, code: u8) -> bool {
+fn reverted_on_any_solidity_panic(report: &RerunReport) -> bool {
     const PANIC_SELECTOR: [u8; 4] = [0x4e, 0x48, 0x7b, 0x71];
+    matches!(
+        report,
+        Ok(Ok(ExecutionReport {
+            result: TxResult::Revert(VMError::RevertOpcode),
+            output,
+            ..
+        })) if output.len() == 36 && output[..4] == PANIC_SELECTOR
+    )
+}
+
+/// Whether a rerun's report ends with an ordinary `REVERT` guard (excluding all `ExceptionalHalt`s
+/// such as `OutOfGas`/`InvalidOpcode` and all Solidity `Panic(code)` payloads).
+#[cfg(feature = "rayon")]
+fn reverted_on_ordinary_guard(report: &RerunReport) -> bool {
+    matches!(
+        report,
+        Ok(Ok(ExecutionReport {
+            result: TxResult::Revert(VMError::RevertOpcode),
+            ..
+        }))
+    ) && !reverted_on_any_solidity_panic(report)
+}
+
+/// Whether a rerun's report ends with a revert carrying Solidity's division-by-zero panic,
+/// `Panic(0x12)`.
+#[cfg(feature = "rayon")]
+fn reverted_on_division_by_zero(report: &RerunReport) -> bool {
+    const PANIC_SELECTOR: [u8; 4] = [0x4e, 0x48, 0x7b, 0x71];
+    const DIVISION_BY_ZERO: u8 = 0x12;
     matches!(
         report,
         Ok(Ok(ExecutionReport {
@@ -9993,22 +10023,8 @@ fn reverted_on_solidity_panic_code(report: &RerunReport, code: u8) -> bool {
         })) if output.len() == 36
             && output[..4] == PANIC_SELECTOR
             && output[4..35].iter().all(|byte| *byte == 0)
-            && output[35] == code
+            && output[35] == DIVISION_BY_ZERO
     )
-}
-
-/// Whether a rerun's report ends with a revert carrying Solidity's division-by-zero panic,
-/// `Panic(0x12)`.
-#[cfg(feature = "rayon")]
-fn reverted_on_division_by_zero(report: &RerunReport) -> bool {
-    reverted_on_solidity_panic_code(report, 0x12)
-}
-
-/// Whether a rerun's report ends with a revert carrying Solidity's arithmetic overflow/underflow
-/// panic, `Panic(0x11)`.
-#[cfg(feature = "rayon")]
-fn reverted_on_arithmetic_panic(report: &RerunReport) -> bool {
-    reverted_on_solidity_panic_code(report, 0x11)
 }
 
 /// Whether a rerun missed an account other than the transaction's `sender` and the block's fee
@@ -10108,9 +10124,6 @@ enum SiteObservation {
 struct SiteObservations {
     hits: SeededHashMap<StorageSite, SiteObservation>,
     missed: SeededHashSet<StorageSite>,
-    /// Distinct missed `SLOAD` sites in first-seen chronological order, strictly capped at
-    /// [`MAX_DISCOVERY_SITE_OBSERVATIONS`] with zero allocations on cache hits.
-    ordered_missed: Vec<StorageSite>,
     /// Most recent missed `SLOAD` site before rerun termination (the guard site most likely to
     /// have triggered an immediate revert).
     last_missed: Option<StorageSite>,
@@ -10152,9 +10165,11 @@ impl SiteObservations {
     }
 
     fn record_miss(&mut self, site: StorageSite) {
-        self.last_missed = Some(site);
-        if self.missed.len() < MAX_DISCOVERY_SITE_OBSERVATIONS && self.missed.insert(site) {
-            self.ordered_missed.push(site);
+        if self.missed.len() < MAX_DISCOVERY_SITE_OBSERVATIONS {
+            self.missed.insert(site);
+            self.last_missed = Some(site);
+        } else if self.missed.contains(&site) {
+            self.last_missed = Some(site);
         }
     }
 
@@ -10180,19 +10195,23 @@ impl SiteObservations {
 
     /// Seer-Lite: builds a 1-entry per-site oracle flipping ONLY the last missed `SLOAD` site
     /// (`last_missed`) to `probe_value`, keeping all earlier missed sites at the rerun's fallback
-    /// answer. Refuses sites already classified as [`SiteObservation::Varying`] (e.g., linked-list
-    /// pointers) so pointer-chasing loops never receive synthetic non-zero values.
+    /// answer. Refuses sites classified as [`SiteObservation::Varying`] (within the observation
+    /// table cap).
     fn extract_seer_lite_oracle(
         &self,
         probe_value: U256,
-    ) -> Option<(SeededHashMap<StorageSite, U256>, StorageSite, usize)> {
+        min_distinct_missed: usize,
+    ) -> Option<(SeededHashMap<StorageSite, U256>, StorageSite)> {
+        if self.missed.len() < min_distinct_missed {
+            return None;
+        }
         let site = self.last_missed?;
         if matches!(self.hits.get(&site), Some(SiteObservation::Varying)) {
             return None;
         }
         let mut oracle = SeededHashMap::default();
         oracle.insert(site, probe_value);
-        Some((oracle, site, self.ordered_missed.len()))
+        Some((oracle, site))
     }
 }
 
@@ -10310,13 +10329,14 @@ impl DiscoveryDb {
     fn extract_seer_lite_oracle(
         &self,
         probe_value: U256,
-    ) -> Option<(SeededHashMap<StorageSite, U256>, StorageSite, usize)> {
+        min_distinct_missed: usize,
+    ) -> Option<(SeededHashMap<StorageSite, U256>, StorageSite)> {
         let obs = self
             .site_observations
             .as_ref()?
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        obs.extract_seer_lite_oracle(probe_value)
+        obs.extract_seer_lite_oracle(probe_value, min_distinct_missed)
     }
 
     /// This view, answering the accounts the cache lacks other than `sender` as callable stubs
@@ -10455,7 +10475,7 @@ impl Database for DiscoveryDb {
         }
         if let Some(oracle) = &self.site_oracle
             && let Some(&predicted) = oracle.get(&site)
-            && predicted != U256::from_big_endian(key.as_bytes())
+            && (predicted.is_zero() || predicted != U256::from_big_endian(key.as_bytes()))
         {
             return Ok(predicted);
         }
@@ -33120,9 +33140,10 @@ mod read_ahead_retry_tests {
         );
     }
 
-    /// Seer-Lite: `SiteObservations::ordered_missed` MUST remain capped at
-    /// [`MAX_DISCOVERY_SITE_OBSERVATIONS`], perform ZERO allocations on cache hits, and refuse to
-    /// build a Seer-Lite oracle for a site already classified as `Varying`.
+    /// Seer-Lite: `SiteObservations::missed` MUST remain capped at
+    /// [`MAX_DISCOVERY_SITE_OBSERVATIONS`], perform zero miss-table allocations on cache hits,
+    /// allow explicit zero predictions on slot 0 (never blocked by the non-zero self-pointer
+    /// guard), and refuse to build a Seer-Lite oracle for a site classified as `Varying`.
     #[test]
     fn seer_lite_site_observations_cap_and_zero_alloc_on_hits() {
         let mut obs = SiteObservations::default();
@@ -33134,44 +33155,68 @@ mod read_ahead_retry_tests {
             };
             obs.record_hit(site, H256::from_low_u64_be(i as u64), U256::from(i as u64));
         }
-        assert!(obs.ordered_missed.is_empty());
+        assert!(obs.missed.is_empty());
         assert_eq!(
-            obs.ordered_missed.capacity(),
+            obs.missed.capacity(),
             0,
-            "zero allocations in ordered_missed on cache hits"
+            "zero miss-table allocations on cache hits"
         );
         assert!(obs.last_missed.is_none());
         assert!(
-            obs.extract_seer_lite_oracle(U256::from(SEER_LARGE_SLOT_ANSWER))
+            obs.extract_seer_lite_oracle(U256::from(SEER_LARGE_SLOT_ANSWER), 1)
                 .is_none()
         );
 
-        let mut last_site = StorageSite {
+        let mut capped_last_site = StorageSite {
             address: MAGNITUDE_GUARD_LOOP,
             code_hash: H256::repeat_byte(0x33),
             pc: 0,
         };
         for i in 0..400usize {
-            last_site = StorageSite {
+            let site = StorageSite {
                 address: MAGNITUDE_GUARD_LOOP,
                 code_hash: H256::repeat_byte(0x33),
                 pc: i,
             };
-            obs.record_miss(last_site);
+            if i < MAX_DISCOVERY_SITE_OBSERVATIONS {
+                capped_last_site = site;
+            }
+            obs.record_miss(site);
         }
         assert_eq!(obs.missed.len(), MAX_DISCOVERY_SITE_OBSERVATIONS);
-        assert_eq!(obs.ordered_missed.len(), MAX_DISCOVERY_SITE_OBSERVATIONS);
-        assert_eq!(obs.last_missed, Some(last_site));
+        assert_eq!(obs.last_missed, Some(capped_last_site));
 
-        let (oracle, site, distinct) = obs
-            .extract_seer_lite_oracle(U256::from(SEER_LARGE_SLOT_ANSWER))
+        let (oracle, site) = obs
+            .extract_seer_lite_oracle(
+                U256::from(SEER_LARGE_SLOT_ANSWER),
+                MAX_DISCOVERY_SITE_OBSERVATIONS,
+            )
             .expect("non-varying last missed site yields 1-entry Seer-Lite oracle");
-        assert_eq!(site, last_site);
-        assert_eq!(distinct, MAX_DISCOVERY_SITE_OBSERVATIONS);
+        assert_eq!(site, capped_last_site);
         assert_eq!(oracle.len(), 1);
         assert_eq!(
-            oracle.get(&last_site),
+            oracle.get(&capped_last_site),
             Some(&U256::from(SEER_LARGE_SLOT_ANSWER))
+        );
+
+        // Explicit zero prediction on slot 0 MUST succeed (not blocked by non-zero self-pointer
+        // loop guard).
+        let mut zero_oracle = SeededHashMap::default();
+        zero_oracle.insert(capped_last_site, U256::zero());
+        let zero_view =
+            DiscoveryDb::answering_missing_slots(cache(MAGNITUDE_GUARD_LOOP), U256::one())
+                .with_site_oracle(zero_oracle);
+        assert_eq!(
+            zero_view
+                .get_storage_value_at_site(
+                    capped_last_site.address,
+                    H256::zero(),
+                    capped_last_site.code_hash,
+                    capped_last_site.pc,
+                )
+                .unwrap(),
+            U256::zero(),
+            "explicit zero prediction on slot 0 must not fall back to 1"
         );
 
         // Varying site suppresses Seer-Lite oracle cleanly.
@@ -33186,7 +33231,7 @@ mod read_ahead_retry_tests {
         obs_var.record_miss(var_site);
         assert!(
             obs_var
-                .extract_seer_lite_oracle(U256::from(SEER_LARGE_SLOT_ANSWER))
+                .extract_seer_lite_oracle(U256::from(SEER_LARGE_SLOT_ANSWER), 1)
                 .is_none(),
             "varying site must not produce Seer-Lite oracle"
         );
