@@ -1875,6 +1875,10 @@ pub enum SyncError {
     FlatStatePoisoned,
     #[error("snap/2 catch-up stalled at block {0}: {1}")]
     Snap2CatchUpStalled(u64, String),
+    /// The snap/2 range download went too long without verified forward
+    /// progress at pivot block `.0`.
+    #[error("snap/2 state download stalled at pivot block {0}: {1}")]
+    Snap2DownloadStalled(u64, String),
     #[error("Bytecode file error")]
     BytecodeFileError,
     #[error("Error in Peer Table: {0}")]
@@ -1956,6 +1960,10 @@ impl SyncError {
             // synchronization". The snap/2 path discards before returning
             // these, so retrying the cycle is the restart.
             SyncError::Snap2CatchUpStalled(_, _) => true,
+            // Same remedy for a download that stopped advancing: the partial
+            // state is discarded and the next cycle starts from a fresh pivot
+            // and peer set.
+            SyncError::Snap2DownloadStalled(_, _) => true,
             SyncError::ChainReorgDetected { .. } => true,
             // A timed-out actor request is transient (mailbox pressure or a
             // slow handler — requests use spawned-concurrency's 5s default
