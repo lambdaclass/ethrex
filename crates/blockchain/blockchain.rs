@@ -333,6 +333,7 @@ impl KzgVerifyLimiter {
         let task_job = Arc::clone(&job_slot);
         let handle = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             tokio::task::spawn_blocking(move || {
+                let _worker_pin = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
                 let (_permit, f) = task_job.lock().unwrap_or_else(|e| e.into_inner()).take()?;
                 Some(f())
             })
@@ -356,7 +357,15 @@ impl KzgVerifyLimiter {
 pub fn kzg_verify_limiter() -> &'static KzgVerifyLimiter {
     static LIMITER: OnceLock<KzgVerifyLimiter> = OnceLock::new();
     LIMITER.get_or_init(|| {
-        let active_permits = (ethrex_common::utils::effective_fast_cpus() / 2).clamp(1, 4);
+        let fast_cpus = ethrex_common::utils::effective_fast_cpus();
+        // On low-core (`<= 8`-CPU, e.g. 6-core SIGMA) hosts, cap concurrent background C-KZG FFI
+        // verifications to `fast_cpus / 4` (1 on 6c, 2 on 8c) so P2P/mempool high-blob bursts
+        // never consume 50% of host CPUs concurrently with `engine_newPayload`.
+        let active_permits = if fast_cpus <= 8 {
+            (fast_cpus / 4).max(1)
+        } else {
+            (fast_cpus / 2).clamp(1, 4)
+        };
         KzgVerifyLimiter::new(active_permits, KZG_VERIFY_MAX_PENDING)
     })
 }
