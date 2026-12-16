@@ -5056,8 +5056,8 @@ impl Store {
         self.write_async(HEADERS, hash_key, header_value).await
     }
 
-    /// Add a batch of block headers
-    pub async fn add_block_headers(
+    /// Add a batch of block headers synchronously (safe to invoke from `tokio::task::spawn_blocking`).
+    pub fn add_block_headers_sync(
         &self,
         block_headers: Vec<BlockHeader>,
     ) -> Result<(), StoreError> {
@@ -5076,6 +5076,14 @@ impl Store {
         }
         txn.commit()?;
         Ok(())
+    }
+
+    /// Add a batch of block headers
+    pub async fn add_block_headers(
+        &self,
+        block_headers: Vec<BlockHeader>,
+    ) -> Result<(), StoreError> {
+        self.add_block_headers_sync(block_headers)
     }
 
     /// Obtain canonical block header

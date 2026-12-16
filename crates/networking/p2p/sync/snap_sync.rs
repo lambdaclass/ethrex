@@ -885,42 +885,53 @@ async fn anchored_history(
         diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
         sync_target: &super::full::SyncTargetGuard,
     ) -> Result<(), SyncError> {
+        let store_bg = store.clone();
+        let retained = pw.retained;
+        // Offload the synchronous RLP-encoding + RocksDB WriteBatch commit to the blocking pool
+        // so concurrent header network fetches and account downloads never stall on Tokio workers.
+        tokio::task::spawn_blocking(move || store_bg.add_block_headers_sync(retained))
+            .await
+            .map_err(|e| {
+                SyncError::Store(StoreError::Custom(format!("header write join: {e}")))
+            })??;
+
+        let hard_superseded = || {
+            sync_target.is_cancelled()
+                || store.fcu_epoch() != sync_target.target_fcu_epoch
+                || !store.is_snap_sync_active()
+                || sync_target.current_rev_and_head().1.is_zero()
+        };
+
         if pw.checkpoint_authorized {
-            // Save the same durable checkpoints as a sequential sync, bound to `approved_rev`.
-            match state
-                .process_incoming_headers_for_rev(pw.retained.into_iter(), Some(pw.approved_rev))
-                .await
-            {
-                Ok(()) => {}
-                Err(SyncError::TargetSuperseded) => {
-                    if sync_target.is_cancelled()
-                        || store.fcu_epoch() != sync_target.target_fcu_epoch
-                        || !store.is_snap_sync_active()
-                        || sync_target.current_rev_and_head().1.is_zero()
-                    {
-                        return Err(SyncError::TargetSuperseded);
-                    }
-                    // Target rev ticked during `add_block_headers` at the same `fcu_epoch`:
-                    // headers are already persisted in `HEADERS`; retain hashes & contiguity
-                    // in memory without advancing `HeaderDownloadCheckpoint`.
-                    state.apply_header_contiguity(
-                        &pw.batch_hashes,
-                        pw.next_base_parent,
-                        pw.next_tip,
-                        pw.next_contiguous,
-                    );
+            let checkpoint = *pw
+                .batch_hashes
+                .last()
+                .ok_or(SyncError::InvalidRangeReceived)?;
+            let fcu_guard = store.lock_fcu().await;
+            let authorized = !sync_target.is_cancelled()
+                && store.is_snap_sync_active()
+                && sync_target.is_explicit_fcu_under_fcu_lock(&fcu_guard)
+                && sync_target.revalidate_under_fcu_lock(store, &fcu_guard, pw.approved_rev);
+            if authorized {
+                store
+                    .set_header_download_checkpoint_locked(fcu_guard, checkpoint)
+                    .await?;
+            } else {
+                drop(fcu_guard);
+                if hard_superseded() {
+                    return Err(SyncError::TargetSuperseded);
                 }
-                Err(err) => return Err(err),
             }
-        } else {
-            store.add_block_headers(pw.retained).await?;
-            state.apply_header_contiguity(
-                &pw.batch_hashes,
-                pw.next_base_parent,
-                pw.next_tip,
-                pw.next_contiguous,
-            );
+        } else if hard_superseded() {
+            return Err(SyncError::TargetSuperseded);
         }
+
+        state.apply_header_contiguity(
+            &pw.batch_hashes,
+            pw.next_base_parent,
+            pw.next_tip,
+            pw.next_contiguous,
+        );
         diagnostics
             .write()
             .await
@@ -985,7 +996,11 @@ async fn anchored_history(
             }
             Ok::<_, SyncError>(())
         };
-        let (batch_opt, ()) = tokio::try_join!(fetch_fut, persist_fut)?;
+        // Wait for BOTH branches via `tokio::join!` so an error in `fetch_fut` never drops or
+        // detaches an already-started blocking header write in `persist_fut`.
+        let (fetch_res, persist_res) = tokio::join!(fetch_fut, persist_fut);
+        persist_res?;
+        let batch_opt = fetch_res?;
         let Some(batch) = batch_opt else {
             attempts = attempts.saturating_add(1);
             if attempts >= MAX_HEADER_FETCH_ATTEMPTS {
@@ -3380,7 +3395,7 @@ async fn snap1_ethrexdb_direct_sync(
             wait_peer_ms = wait_peer_ms.saturating_add(early_out.stats.wait_peer_ms);
             verify_cpu_ms = verify_cpu_ms.saturating_add(early_out.stats.verify_cpu_ms);
             disk_write_ms = disk_write_ms.saturating_add(early_out.stats.disk_write_ms);
-            let early_verified_accounts = early_out.verified_roots.len();
+            let early_verified_accounts = early_out.stats.accounts_completed;
             let early_slots = early_out.stats.slots_downloaded;
             storage_accounts
                 .verified_storage_roots

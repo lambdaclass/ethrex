@@ -1565,14 +1565,23 @@ impl SnapFlatStaging {
 
         let tmp = self.root_dir.join("manifest.bin.tmp");
         let dst = self.root_dir.join("manifest.bin");
+        // Compute exact verified-root cardinality BEFORE acquiring `_manifest_fd_guard` so any
+        // dirty-shard spill reconciliation never performs a nested `FdBudget` reservation while
+        // the manifest reservation is held (P0-1).
+        let verified_count = u64::try_from(
+            verified_storage_roots
+                .try_len()
+                .map_err(|e| io_err(format!("count manifest verified roots: {e}")))?,
+        )
+        .map_err(|_| io_err("manifest verified count overflow"))?;
         // Reserve 1 FD for `manifest.bin.tmp` plus 1 FD when `verified_storage_roots` has
         // non-empty spilled shards so `try_for_each_entry()` stays within `FdBudget`.
-        let manifest_min_fds =
-            if verified_storage_roots.has_spilled_shards() && !verified_storage_roots.is_empty() {
-                2
-            } else {
-                1
-            };
+        let manifest_min_fds = if verified_storage_roots.has_spilled_shards() && verified_count > 0
+        {
+            2
+        } else {
+            1
+        };
         let _manifest_fd_guard = self.reserve_fds(false, 0, manifest_min_fds, 2)?;
         let mut f = File::create(&tmp).map_err(|e| io_err(format!("create manifest tmp: {e}")))?;
         let mut w = BufWriter::with_capacity(WRITE_IO_BUF_CAPACITY, Sha256Writer::new(&mut f));
@@ -1622,19 +1631,19 @@ impl SnapFlatStaging {
         }
 
         // Stream verified_storage_roots directly without cloning into a temporary Vec (P1-12).
-        let verified_count = u64::try_from(verified_storage_roots.len())
-            .map_err(|_| io_err("manifest verified count overflow"))?;
         w.write_all(&verified_count.to_le_bytes())
             .map_err(|e| io_err(format!("write manifest verified count: {e}")))?;
         let mut written_verified = 0u64;
-        verified_storage_roots
-            .try_for_each_entry(|acct, root| {
-                w.write_all(&acct.0)?;
-                w.write_all(&root.0)?;
-                written_verified = written_verified.saturating_add(1);
-                Ok(())
-            })
-            .map_err(|e| io_err(format!("write manifest verified entry: {e}")))?;
+        if verified_count > 0 {
+            verified_storage_roots
+                .try_for_each_entry(|acct, root| {
+                    w.write_all(&acct.0)?;
+                    w.write_all(&root.0)?;
+                    written_verified = written_verified.saturating_add(1);
+                    Ok(())
+                })
+                .map_err(|e| io_err(format!("write manifest verified entry: {e}")))?;
+        }
         if written_verified != verified_count {
             return Err(io_err(format!(
                 "manifest verified count mismatch: expected {verified_count}, wrote {written_verified}"

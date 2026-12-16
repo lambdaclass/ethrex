@@ -335,34 +335,43 @@ impl VerifiedStorageRoots {
         self.try_len().unwrap_or(0)
     }
 
-    pub fn is_empty(&self) -> bool {
+    /// Fallible emptiness check that propagates spilled-shard reconciliation I/O errors instead
+    /// of masking them as empty (P0-2).
+    pub fn try_is_empty(&self) -> io::Result<bool> {
+        self.check_healthy()?;
         let mut has_ambiguous_dirty = false;
         for shard in &self.shards {
             if !shard.len_dirty {
                 if shard.exact_len > 0 {
-                    return false;
+                    return Ok(false);
                 }
                 continue;
             }
             if shard.hot.values().any(Option::is_some) {
-                return false;
+                return Ok(false);
             }
             if shard
                 .spilled
                 .as_ref()
                 .is_some_and(|sp| sp.record_count > shard.hot.len())
             {
-                return false;
+                return Ok(false);
             }
             if shard.spilled.is_some() {
                 has_ambiguous_dirty = true;
             }
         }
         if has_ambiguous_dirty {
-            self.len() == 0
+            Ok(self.try_len()? == 0)
         } else {
-            true
+            Ok(true)
         }
+    }
+
+    /// Conservative infallible emptiness check: returns `false` if dirty-shard reconciliation
+    /// fails so an unreadable spill can never be treated as an empty map.
+    pub fn is_empty(&self) -> bool {
+        self.try_is_empty().unwrap_or(false)
     }
 
     fn shard_exact_len(&self, shard_idx: usize) -> io::Result<usize> {
@@ -803,14 +812,17 @@ impl VerifiedStorageRoots {
     }
 
     /// Merge another [`VerifiedStorageRoots`] into `self`. If `self` is empty, performs an `O(1)`
-    /// zero-copy move (preserving spill files and avoiding any map reallocation!).
+    /// zero-copy move (preserving spill files and avoiding any map reallocation!). When merging
+    /// into a non-empty destination, reads source spill shards in bounded FD-budgeted chunks
+    /// (closing each source descriptor before inserting into `self`) so source reads never nest
+    /// with destination auto-spills.
     pub fn extend_from(&mut self, other: VerifiedStorageRoots) -> io::Result<()> {
         self.check_healthy()?;
         other.check_healthy()?;
-        if other.is_empty() {
+        if other.try_is_empty()? {
             return Ok(());
         }
-        if self.is_empty() {
+        if self.try_is_empty()? {
             let preferred_spill = self.spill_dir.clone().or(other.spill_dir.clone());
             *self = other;
             if self.spill_dir.is_none() {
@@ -818,7 +830,67 @@ impl VerifiedStorageRoots {
             }
             return Ok(());
         }
-        other.try_for_each_entry(|acct, root| self.try_insert_no_prev(acct, root))
+        const MERGE_CHUNK_RECORDS: usize = 16_384;
+        for (shard_idx, shard) in other.shards.iter().enumerate() {
+            if shard.hot.is_empty() && shard.spilled.is_none() {
+                continue;
+            }
+            if let Some(ref spilled) = shard.spilled {
+                let mut offset_recs: usize = 0;
+                while offset_recs < spilled.record_count {
+                    let take = spilled
+                        .record_count
+                        .saturating_sub(offset_recs)
+                        .min(MERGE_CHUNK_RECORDS);
+                    let mut chunk = Vec::with_capacity(take);
+                    {
+                        let _fd_guard = other.reserve_spill_fds(1).inspect_err(|err| {
+                            other.latch_io_error("verified roots extend_from fd reserve", err);
+                        })?;
+                        let mut file = File::open(&spilled.path).inspect_err(|err| {
+                            other.latch_io_error("verified roots extend_from open", err);
+                        })?;
+                        let byte_off = u64::try_from(offset_recs.saturating_mul(RECORD_BYTES))
+                            .map_err(|_| {
+                                io::Error::new(io::ErrorKind::InvalidData, "offset overflow")
+                            })?;
+                        file.seek(SeekFrom::Start(byte_off)).inspect_err(|err| {
+                            other.latch_io_error("verified roots extend_from seek", err);
+                        })?;
+                        let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
+                        for _ in 0..take {
+                            let Some((dk, dv)) =
+                                read_next_record(&mut reader).inspect_err(|err| {
+                                    other.latch_io_error("verified roots extend_from read", err);
+                                })?
+                            else {
+                                let err = io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    format!(
+                                        "verified root merge shard {shard_idx} truncated at record {offset_recs}"
+                                    ),
+                                );
+                                other.latch_io_error("verified roots extend_from eof", &err);
+                                return Err(err);
+                            };
+                            offset_recs = offset_recs.saturating_add(1);
+                            if !shard.hot.contains_key(&dk) {
+                                chunk.push((dk, dv));
+                            }
+                        }
+                    }
+                    for (acct, root) in chunk {
+                        self.try_insert_no_prev(acct, root)?;
+                    }
+                }
+            }
+            for (&acct, &root_opt) in &shard.hot {
+                if let Some(root) = root_opt {
+                    self.try_insert_no_prev(acct, root)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Atomically spill `shard_idx`'s hot overlay merged with any prior spilled run to a compact
@@ -1166,10 +1238,10 @@ impl VerifiedStorageRoots {
         mut f: impl FnMut(H256, H256) -> io::Result<()>,
     ) -> io::Result<()> {
         self.check_healthy()?;
-        if self.is_empty() {
-            return Ok(());
-        }
         for (shard_idx, shard) in self.shards.iter().enumerate() {
+            if shard.hot.is_empty() && shard.spilled.is_none() {
+                continue;
+            }
             let mut hot_entries: Vec<(H256, Option<H256>)> =
                 shard.hot.iter().map(|(&k, &v)| (k, v)).collect();
             hot_entries.sort_unstable_by_key(|(k, _)| *k);
@@ -1634,5 +1706,77 @@ mod tests {
         }
         assert_eq!(map.len(), 0);
         assert!(map.is_empty());
+    }
+
+    #[test]
+    fn dense_reconciliation_unreadable_spill_and_nonempty_extend_from() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Dense sequential reconciliation (> 64 dirty hot keys across adjacent spilled blocks).
+        let mut dense = VerifiedStorageRoots::with_spill_dir(dir.path().join("dense"));
+        dense.set_test_spill_limits(512, 1024);
+        let mut expected = BTreeMap::new();
+        for i in 1u32..=600 {
+            let k = make_key(0, i);
+            let r = make_root(i);
+            dense.try_insert_no_prev(k, r).expect("seed");
+            expected.insert(k, r);
+        }
+        assert!(dense.has_spilled_shard(0));
+        // Overwrite 100 existing keys and insert 80 brand-new keys inside `[1..=600]` -> dense
+        // sequential scan branch in `spilled_presence_for_sorted_keys`.
+        for i in 1u32..=100 {
+            let k = make_key(0, i);
+            let r = make_root(20_000 + i);
+            dense.try_insert_no_prev(k, r).expect("overwrite");
+            expected.insert(k, r);
+        }
+        for i in 601u32..=680 {
+            let k = make_key(0, i);
+            let r = make_root(i);
+            dense.try_insert_no_prev(k, r).expect("new");
+            expected.insert(k, r);
+        }
+        assert_eq!(dense.try_len().expect("dense try_len"), expected.len());
+
+        // 2. Non-empty spilled `extend_from` merges source spill + hot without losing or duplicating keys.
+        let mut dst = VerifiedStorageRoots::with_spill_dir(dir.path().join("dst"));
+        dst.set_test_spill_limits(128, 256);
+        for i in 1u32..=200 {
+            let k = make_key(0, i);
+            let r = make_root(50_000 + i);
+            dst.try_insert_no_prev(k, r).expect("dst seed");
+        }
+        assert!(dst.has_spilled_shard(0));
+        dst.extend_from(dense).expect("non-empty extend_from");
+        assert_eq!(dst.try_len().expect("merged len"), expected.len());
+        for (&k, &v) in &expected {
+            assert_eq!(dst.get(&k), Some(v));
+        }
+
+        // 3. P0-2 regression: unreadable spill during ambiguous dirty-shard reconciliation MUST
+        //    return `Err` from `try_is_empty()` and conservative `false` from `is_empty()`!
+        let mut corrupt = VerifiedStorageRoots::with_spill_dir(dir.path().join("corrupt"));
+        corrupt.set_test_spill_limits(10, 20);
+        let ka = make_key(0, 1);
+        let kb = make_key(0, 2);
+        let kc = make_key(0, 3);
+        corrupt.try_insert_no_prev(ka, make_root(1)).expect("a");
+        corrupt.try_insert_no_prev(kc, make_root(3)).expect("c");
+        corrupt.spill_shard(0).expect("spill");
+        corrupt.try_insert_no_prev(kb, make_root(2)).expect("b");
+        let _ = corrupt.try_remove(&ka).expect("rm a");
+        let _ = corrupt.try_remove(&kb).expect("rm b");
+        // Now `kc` is still live on disk, while `hot` has 2 tombstones (== `spilled.record_count`),
+        // forcing reconciliation on `try_is_empty()`! Remove the spill file to simulate I/O error.
+        let spill_path = corrupt.shards[0]
+            .spilled
+            .as_ref()
+            .expect("spilled")
+            .path
+            .clone();
+        fs::remove_file(&spill_path).expect("unlink spill");
+        assert!(corrupt.try_is_empty().is_err());
+        assert!(!corrupt.is_empty());
     }
 }
