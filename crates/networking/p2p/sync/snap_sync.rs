@@ -1294,12 +1294,19 @@ pub(crate) async fn sync_cycle_snap_with_target(
                 {
                     probe = Some(pending.header);
                 } else {
-                    // Wait up to 20s (40 × 500ms) for cold peer discovery to yield an eligible
-                    // head header, adopting normal same-epoch Lighthouse 12s slot ticks along the
-                    // way so cold EthrexDB snap sync reliably enters overlapped Header + Account
-                    // download instead of falling back to 15-minute sequential headers!
-                    const OVERLAP_REPROBE_ATTEMPTS: usize = 40;
-                    for attempt in 0..OVERLAP_REPROBE_ATTEMPTS {
+                    // Wait up to an absolute 20s wall-clock budget for cold peer discovery to
+                    // yield an eligible head header, adopting normal same-epoch Lighthouse 12s
+                    // slot ticks along the way so cold EthrexDB snap sync reliably enters
+                    // overlapped Header + Account download instead of falling back to 15-minute
+                    // sequential headers! Every network wait is bounded by the remaining deadline
+                    // and `cancel_token` so total probe time can never exceed 20s (P1-3).
+                    const OVERLAP_REPROBE_MAX_WALL_TIME: Duration = Duration::from_secs(20);
+                    const OVERLAP_REPROBE_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+                    let probe_deadline = tokio::time::Instant::now()
+                        .checked_add(OVERLAP_REPROBE_MAX_WALL_TIME)
+                        .unwrap_or_else(tokio::time::Instant::now);
+                    let mut attempts = 0usize;
+                    loop {
                         if cancel_token.is_cancelled()
                             || store.fcu_epoch() != target.target_fcu_epoch
                             || !store.is_snap_sync_active()
@@ -1330,26 +1337,44 @@ pub(crate) async fn sync_cycle_snap_with_target(
                             probe = Some(pending.header);
                             break;
                         }
-                        if let Ok(HeaderFetchOutcome::Headers(headers)) = peers
-                            .request_block_headers_from_hash(sync_head, BlockRequestOrder::NewToOld)
-                            .await
+                        let remaining =
+                            probe_deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        attempts = attempts.saturating_add(1);
+                        let req_outcome = tokio::select! {
+                            biased;
+                            _ = cancel_token.cancelled() => break,
+                            _ = tokio::time::sleep(remaining) => break,
+                            res = peers.request_block_headers_from_hash(
+                                sync_head,
+                                BlockRequestOrder::NewToOld,
+                            ) => res,
+                        };
+                        if let Ok(HeaderFetchOutcome::Headers(headers)) = req_outcome
                             && let Some(hdr) = headers.into_iter().find(|h| h.hash() == sync_head)
                         {
                             probe = Some(hdr);
                             break;
                         }
-                        if attempt.saturating_add(1) < OVERLAP_REPROBE_ATTEMPTS {
-                            tokio::select! {
-                                _ = cancel_token.cancelled() => break,
-                                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                            }
+                        let sleep_for = probe_deadline
+                            .saturating_duration_since(tokio::time::Instant::now())
+                            .min(OVERLAP_REPROBE_RETRY_INTERVAL);
+                        if sleep_for.is_zero() {
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = cancel_token.cancelled() => break,
+                            _ = tokio::time::sleep(sleep_for) => {}
                         }
                     }
                     if probe.is_none() {
                         info!(
                             %sync_head,
-                            attempts = OVERLAP_REPROBE_ATTEMPTS,
-                            "Cold EthrexDB overlap probe did not obtain head header; falling back to sequential snap"
+                            attempts,
+                            "Cold EthrexDB overlap probe did not obtain head header within 20s; falling back to sequential snap"
                         );
                     }
                 }

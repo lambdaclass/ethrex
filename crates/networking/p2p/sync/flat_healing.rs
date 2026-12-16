@@ -64,6 +64,8 @@ pub struct FlatHealingTimings {
     pub state_leafs_healed: u64,
     pub storage_leafs_healed: u64,
     pub storage_accounts_reused: u64,
+    #[cfg(test)]
+    pub peak_storage_pending_nodes: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -1458,6 +1460,26 @@ pub const HEAVY_STORAGE_HEAL_LEAF_THRESHOLD: u64 = 2_048;
 /// slots and forces a 7-minute 230M-slot re-download that triggers a pivot-rotation loop!
 pub const HEAVY_DELTA_STORAGE_HEAL_PENDING_THRESHOLD: usize = 65_536;
 pub const HEAVY_DELTA_STORAGE_HEAL_LEAF_THRESHOLD: u64 = 131_072;
+
+/// Return `(pending_node_limit, leaf_limit)` for heavy-contract escalation from `GetTrieNodes` to
+/// bulk `GetStorageRanges`. Contracts with a complete verified storage base (`is_delta_base`) use
+/// the higher delta-healing thresholds so routine multi-hundred-node pivot mutations never discard
+/// and re-download 100M+ local slots; incomplete/partial contracts keep the tight `(512, 2_048)`
+/// limits.
+#[inline]
+pub(crate) const fn heavy_storage_heal_limits(is_delta_base: bool) -> (usize, u64) {
+    if is_delta_base {
+        (
+            HEAVY_DELTA_STORAGE_HEAL_PENDING_THRESHOLD,
+            HEAVY_DELTA_STORAGE_HEAL_LEAF_THRESHOLD,
+        )
+    } else {
+        (
+            HEAVY_STORAGE_HEAL_PENDING_THRESHOLD,
+            HEAVY_STORAGE_HEAL_LEAF_THRESHOLD,
+        )
+    }
+}
 
 /// Flush escalated heavy contracts back to bulk `GetStorageRanges` early once this many accumulate.
 const HEAVY_ESCALATION_EARLY_RETURN_BATCH: usize = 64;
@@ -2884,18 +2906,14 @@ async fn heal_flat_storage_wave(
                     }
                     let pending_nodes = pending_per_account.get(&acct).copied().unwrap_or(0);
                     let account_leafs = leafs_per_account.get(&acct).copied().unwrap_or(0);
-                    let is_delta_base = storage_accounts.is_delta_heal_eligible(&acct);
-                    let (pending_limit, leaf_limit) = if is_delta_base {
-                        (
-                            HEAVY_DELTA_STORAGE_HEAL_PENDING_THRESHOLD,
-                            HEAVY_DELTA_STORAGE_HEAL_LEAF_THRESHOLD,
-                        )
-                    } else {
-                        (
-                            HEAVY_STORAGE_HEAL_PENDING_THRESHOLD,
-                            HEAVY_STORAGE_HEAL_LEAF_THRESHOLD,
-                        )
-                    };
+                    #[cfg(test)]
+                    {
+                        timings.peak_storage_pending_nodes =
+                            timings.peak_storage_pending_nodes.max(pending_nodes);
+                    }
+                    let is_delta_base = storage_accounts.is_delta_heal_eligible(&acct)
+                        && !storage_accounts.incomplete_bulk_accounts.contains(&acct);
+                    let (pending_limit, leaf_limit) = heavy_storage_heal_limits(is_delta_base);
                     if pending_nodes > pending_limit || account_leafs > leaf_limit {
                         evicted_accounts.insert(acct);
                         escalated_set.insert(acct);

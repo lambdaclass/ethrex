@@ -1102,18 +1102,19 @@ const MIN_CURSOR_RAW_SCAN_CHUNK: usize = 16_384;
 
 /// Decoupled in-flight network worker cap + codec-enforced peak decoding & response budget:
 /// `rlpx/snap/codec.rs` pre-counts every `StorageRanges` and calls `reserve_exact` once (zero
-/// reallocations!). Outgoing `GetStorageRanges.response_bytes` is clamped to `896 KiB`
-/// (`MAX_STORAGE_RANGE_REQUEST_BYTES`), bounding decompressed payload to `1.125 MiB`, slots to
-/// `28,672` (`1.75 MiB`), lists to `1,024` (`0.024 MiB`), and proof to `256 KiB` (`0.3125 MiB`):
-/// exact worst-case peak INCLUDING live decompressed buffer is `3.2115 MiB <= 3.25 MiB` per
-/// message (`<= 6.50 MiB` for simultaneous primary + hedge). Charging exact peak `104 × 64 KiB =
-/// 6.50 MiB` per hedged worker (`52 × 64 KiB = 3.25 MiB` per unhedged early worker) against the
-/// shared `12,288 × 64 KiB = 768 MiB` per-datadir budget unlocks **118 concurrent workers** with
-/// ZERO extra RAM!
-const MAX_INFLIGHT_STORAGE_WORKERS: usize = 118;
-pub(crate) const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 12_288; // 12,288 * 64 KiB = 768 MiB exact peak
-const STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 104; // 6.50 MiB exact primary + hedge peak
-const EARLY_STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 52; // 3.25 MiB exact unhedged peak
+/// reallocations!). Outgoing `GetStorageRanges.response_bytes` is clamped to `700 KiB`
+/// (`MAX_STORAGE_RANGE_REQUEST_BYTES`), bounding compressed payload to `1.1875 MiB` (`1.25 MiB`
+/// jemalloc class), decompressed payload to `1.00 MiB`, slots to `24,576` (`<= 1.903 MiB` with
+/// worst-case 25% jemalloc rounding across `<= 1,024` lists), and proof to `256 KiB` (`<= 0.38 MiB`
+/// strict jemalloc-inclusive worst-case peak INCLUDING live compressed frame & decompressed
+/// buffer is `4.533 MiB <= 4.75 MiB` per message (`<= 9.50 MiB` simultaneous primary and hedge).
+/// Charging `152 × 64 KiB = 9.50 MiB` per hedged worker (`76 × 64 KiB = 4.75 MiB` per unhedged
+/// early worker) against the shared `12,288 × 64 KiB = 768 MiB` per-datadir budget unlocks **80
+/// concurrent hedged workers** (`760 MiB <= 768 MiB`) with ZERO extra RAM!
+const MAX_INFLIGHT_STORAGE_WORKERS: usize = 80;
+pub(crate) const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 12_288; // 12,288 * 64 KiB = 768 MiB strict peak
+const STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 152; // 9.50 MiB jemalloc-inclusive primary + hedge peak
+const EARLY_STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 76; // 4.75 MiB jemalloc-inclusive unhedged peak
 
 /// Bounded cross-window cache of cryptographically verified small shared proxy storage tries.
 /// Pre-allocates a fixed `16_384`-entry table (~1.53 MiB buckets + control bytes) and caps
@@ -3682,6 +3683,7 @@ impl EarlyFlatStoragePipeline {
                                     worker_outcome,
                                     wms,
                                     vms,
+                                    response_budget_hold,
                                 ),
                             )) => {
                                 let tracked =
@@ -3699,6 +3701,7 @@ impl EarlyFlatStoragePipeline {
                                     vms,
                                 )
                                 .await;
+                                drop(response_budget_hold);
                                 release_inflight_accounts(
                                     tracked,
                                     &mut inflight_account_counts,
@@ -3860,6 +3863,7 @@ impl EarlyFlatStoragePipeline {
                                             worker_outcome,
                                             wms,
                                             vms,
+                                            response_budget_hold,
                                         ),
                                     )) => {
                                         let tracked = inflight_by_task
@@ -3878,6 +3882,7 @@ impl EarlyFlatStoragePipeline {
                                             vms,
                                         )
                                         .await;
+                                        drop(response_budget_hold);
                                         release_inflight_accounts(
                                             tracked,
                                             &mut inflight_account_counts,
@@ -4023,6 +4028,7 @@ type EarlyStorageBatchMsg = (
     WorkerOutcome,
     u64,
     u64,
+    Arc<OwnedSemaphorePermit>,
 );
 
 #[allow(clippy::too_many_arguments)]
@@ -4223,6 +4229,7 @@ async fn run_early_storage_batch(
         worker_outcome,
         wait_ms,
         verify_ms,
+        response_budget,
     )
 }
 
@@ -4444,8 +4451,8 @@ mod tests {
         use crate::snap::client::{
             MAX_ACCEPTED_ACCOUNT_PROOF_BYTES, MAX_ACCEPTED_ACCOUNTS_PER_RESP,
             MAX_ACCEPTED_PROOF_ELEMENTS, MAX_ACCEPTED_STORAGE_LISTS_PER_RESP,
-            MAX_ACCEPTED_STORAGE_PROOF_BYTES, MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP,
-            estimate_snap_verify_permits,
+            MAX_ACCEPTED_STORAGE_PROOF_BYTES, MAX_ACCEPTED_STORAGE_PROOF_ELEMENTS,
+            MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP, estimate_snap_verify_permits,
         };
         use bytes::Bytes;
 
@@ -4466,9 +4473,9 @@ mod tests {
         let normal_permits = estimate_snap_verify_permits(&normal_msg).expect("normal fits");
         assert_eq!(normal_permits, 256);
 
-        // 2. Maximum codec-accepted StorageRanges payload (`28,672` slots + `256 KiB` proof =
-        //    ~59 MiB) fits cleanly inside the 128 MiB per-call verify ceiling (zero false peer
-        //    rejections for honest 896 KiB responses!).
+        // 2. Maximum codec-accepted StorageRanges payload (`24,576` slots + `256 KiB` proof) fits
+        //    cleanly inside the 128 MiB per-call verify ceiling (zero false peer rejections for
+        //    honest 700 KiB + 10% Geth-slack responses!).
         let max_slots = vec![
             (0..MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP)
                 .map(|i| StorageSlot {
@@ -4486,7 +4493,28 @@ mod tests {
             estimate_snap_verify_permits(&max_valid_storage).expect("max valid storage fits");
         assert!(max_valid_permits > normal_permits && max_valid_permits <= 2_048);
 
-        // 3. Oversized slot count (> 65,536) is rejected cleanly as TimeoutOrEmpty (no false peer ban).
+        // 2b. Honest Geth worst-case response for a 700 KiB request with full 10% finish-account
+        //     slack (23,894 1-byte slots) round-trips cleanly through the Snappy/RLP wire codec!
+        let geth_max_slots: Vec<StorageSlot> = (1usize..=23_894)
+            .map(|i| StorageSlot {
+                hash: H256::from_low_u64_be(u64::try_from(i).unwrap_or(0)),
+                data: U256::from(1u64),
+            })
+            .collect();
+        let geth_resp = StorageRanges {
+            id: 22,
+            slots: vec![geth_max_slots],
+            proof: Vec::new(),
+        };
+        let mut geth_wire = Vec::new();
+        crate::rlpx::message::RLPxMessage::encode(&geth_resp, &mut geth_wire)
+            .expect("encode geth response");
+        let geth_decoded: StorageRanges = crate::rlpx::message::RLPxMessage::decode(&geth_wire)
+            .expect("honest Geth 10%-slack response must decode cleanly");
+        assert_eq!(geth_decoded.slots[0].len(), 23_894);
+        assert!(estimate_snap_verify_permits(&RLPxMessage::StorageRanges(geth_decoded)).is_ok());
+
+        // 3. Oversized slot count (> 24,576) is rejected cleanly as TimeoutOrEmpty (no false peer ban).
         let oversized_slots = vec![
             (0..=MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP)
                 .map(|i| StorageSlot {
@@ -4505,8 +4533,8 @@ mod tests {
             Err(VerifyFailure::TimeoutOrEmpty)
         ));
 
-        // 4. Oversized outer storage lists (> 2,048) & oversized proof element count (> 4,096)
-        //    are rejected even with 0 slots / 0 payload bytes (P1-1).
+        // 4. Oversized outer storage lists (> 1,024) & storage proof elements (2,048 ok / 2,049
+        //    rejected) & account proof elements (4,096 ok / 4,097 rejected) are enforced cleanly.
         let too_many_lists = RLPxMessage::StorageRanges(StorageRanges {
             id: 4,
             slots: vec![Vec::new(); MAX_ACCEPTED_STORAGE_LISTS_PER_RESP.saturating_add(1)],
@@ -4516,13 +4544,34 @@ mod tests {
             estimate_snap_verify_permits(&too_many_lists),
             Err(VerifyFailure::TimeoutOrEmpty)
         ));
-        let too_many_proof_elems = RLPxMessage::StorageRanges(StorageRanges {
+        let exact_storage_proof_elems = RLPxMessage::StorageRanges(StorageRanges {
+            id: 50,
+            slots: Vec::new(),
+            proof: vec![Bytes::new(); MAX_ACCEPTED_STORAGE_PROOF_ELEMENTS],
+        });
+        assert!(estimate_snap_verify_permits(&exact_storage_proof_elems).is_ok());
+        let too_many_storage_proof_elems = RLPxMessage::StorageRanges(StorageRanges {
             id: 5,
             slots: Vec::new(),
+            proof: vec![Bytes::new(); MAX_ACCEPTED_STORAGE_PROOF_ELEMENTS.saturating_add(1)],
+        });
+        assert!(matches!(
+            estimate_snap_verify_permits(&too_many_storage_proof_elems),
+            Err(VerifyFailure::TimeoutOrEmpty)
+        ));
+        let exact_acct_proof_elems = RLPxMessage::AccountRange(AccountRange {
+            id: 51,
+            accounts: Vec::new(),
+            proof: vec![Bytes::new(); MAX_ACCEPTED_PROOF_ELEMENTS],
+        });
+        assert!(estimate_snap_verify_permits(&exact_acct_proof_elems).is_ok());
+        let too_many_acct_proof_elems = RLPxMessage::AccountRange(AccountRange {
+            id: 52,
+            accounts: Vec::new(),
             proof: vec![Bytes::new(); MAX_ACCEPTED_PROOF_ELEMENTS.saturating_add(1)],
         });
         assert!(matches!(
-            estimate_snap_verify_permits(&too_many_proof_elems),
+            estimate_snap_verify_permits(&too_many_acct_proof_elems),
             Err(VerifyFailure::TimeoutOrEmpty)
         ));
 

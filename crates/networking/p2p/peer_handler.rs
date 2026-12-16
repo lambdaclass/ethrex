@@ -392,15 +392,20 @@ impl PeerHandler {
         *METRICS.headers_download_start_time.lock().await = Some(SystemTime::now());
 
         const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 512;
-        const MAX_NO_FREE_PEERS_POLLS: usize = 3_000; // ~30s with 10ms sleep
+        const MAX_NO_FREE_PEERS_POLLS: usize = 3_000; // ~30s when no peer is in cooldown
+        const MAX_HEADER_BATCH_STALL_DURATION: Duration = Duration::from_secs(90);
         let mut consecutive_empty_chunks = 0usize;
         let mut no_free_peers_polls = 0usize;
+        let mut last_progress = Instant::now();
         let mut peers_busy = false;
         let mut inflight_tasks = 0usize;
         // Per-batch exponential cooldown for peers returning empty/failed header chunks (e.g.
-        // EIP-4444 history-pruned peers returning empty pre-Merge headers) so they are benched for
-        // the rest of the batch instead of spinning out `MAX_CONSECUTIVE_EMPTY_CHUNKS` and
-        // discarding hundreds of thousands of already-downloaded headers.
+        // EIP-4444 history-pruned peers returning empty pre-Merge headers):
+        // - Preserves `failure_count` across cooldown expiry (cleared only when the peer serves
+        //   headers) so repeatedly empty peers escalate `5 -> 15 -> 45 -> 120s` instead of
+        //   resetting to the shortest backoff.
+        // - Ignores sibling failures arriving while a peer is ALREADY in an active cooldown so
+        //   concurrent in-flight chunks don't double-penalize one transient burst (P1-4).
         let mut peer_cooldowns: HashMap<H256, (u32, Instant)> = HashMap::new();
         while downloaded_count < block_count || !tasks_queue_not_started.is_empty() {
             // Once all ranges are in flight, there is no work for another
@@ -418,22 +423,27 @@ impl PeerHandler {
                     self.peer_table.record_failure(peer_id)?;
                     let now = Instant::now();
                     let entry = peer_cooldowns.entry(peer_id).or_insert((0, now));
-                    entry.0 = entry.0.saturating_add(1);
-                    let backoff_secs = match entry.0 {
-                        1 => 15,
-                        2 => 60,
-                        3 => 300,
-                        _ => 900,
-                    };
-                    if let Some(until) = now.checked_add(Duration::from_secs(backoff_secs)) {
-                        entry.1 = until;
+                    if now >= entry.1 {
+                        entry.0 = entry.0.saturating_add(1);
+                        let backoff_secs = match entry.0 {
+                            1 => 5,
+                            2 => 15,
+                            3 => 45,
+                            _ => 120,
+                        };
+                        if let Some(until) = now.checked_add(Duration::from_secs(backoff_secs)) {
+                            entry.1 = until;
+                        }
                     }
                     consecutive_empty_chunks = consecutive_empty_chunks.saturating_add(1);
-                    if consecutive_empty_chunks >= MAX_CONSECUTIVE_EMPTY_CHUNKS {
+                    if consecutive_empty_chunks >= MAX_CONSECUTIVE_EMPTY_CHUNKS
+                        || last_progress.elapsed() >= MAX_HEADER_BATCH_STALL_DURATION
+                    {
                         warn!(
                             startblock,
                             previous_chunk_limit,
                             consecutive_empty_chunks,
+                            stall_secs = last_progress.elapsed().as_secs(),
                             "Aborting block header download after repeated empty chunk responses"
                         );
                         return Ok(None);
@@ -449,6 +459,7 @@ impl PeerHandler {
                 peer_cooldowns.remove(&peer_id);
                 consecutive_empty_chunks = 0;
                 no_free_peers_polls = 0;
+                last_progress = Instant::now();
 
                 let downloaded_headers = u64::try_from(headers.len()).unwrap_or(u64::MAX);
                 downloaded_count = downloaded_count.saturating_add(downloaded_headers);
@@ -487,8 +498,12 @@ impl PeerHandler {
                 continue;
             };
             let now = Instant::now();
-            peer_cooldowns.retain(|_, (_, until)| *until > now);
-            let excluded: Vec<H256> = peer_cooldowns.keys().copied().collect();
+            // Keep expired entries in `peer_cooldowns` to preserve escalating failure counts,
+            // while excluding only peers whose cooldown has not yet elapsed.
+            let excluded: Vec<H256> = peer_cooldowns
+                .iter()
+                .filter_map(|(&id, &(_, until))| (until > now).then_some(id))
+                .collect();
             let Some((peer_id, mut connection, permit)) = self
                 .peer_table
                 .get_best_peer_excluding(SUPPORTED_ETH_CAPABILITIES.to_vec(), excluded)
@@ -496,8 +511,26 @@ impl PeerHandler {
             else {
                 if inflight_tasks == 0 {
                     no_free_peers_polls = no_free_peers_polls.saturating_add(1);
-                    if no_free_peers_polls >= MAX_NO_FREE_PEERS_POLLS {
-                        warn!("Aborting block header download after waiting without free peers");
+                    let stall_elapsed = last_progress.elapsed();
+                    let next_cooldown_ready = peer_cooldowns
+                        .values()
+                        .filter_map(|&(_, until)| (until > now).then_some(until))
+                        .min();
+                    // If peers are merely cooling down and one will wake well within the 90s
+                    // batch stall window, don't discard the accumulated 500k batch at 30s;
+                    // conversely, always abort once the 90s no-progress wall-clock ceiling hits!
+                    let wait_for_cooldown = next_cooldown_ready.is_some_and(|wake| {
+                        stall_elapsed.saturating_add(wake.saturating_duration_since(now))
+                            < MAX_HEADER_BATCH_STALL_DURATION
+                    });
+                    if stall_elapsed >= MAX_HEADER_BATCH_STALL_DURATION
+                        || (!wait_for_cooldown && no_free_peers_polls >= MAX_NO_FREE_PEERS_POLLS)
+                    {
+                        warn!(
+                            no_free_peers_polls,
+                            stall_secs = stall_elapsed.as_secs(),
+                            "Aborting block header download after waiting without free peers"
+                        );
                         return Ok(None);
                     }
                 }

@@ -144,9 +144,9 @@ const SNAP_VERIFY_BYTES_PER_ENTRY: usize = 2_048;
 /// Hard acceptance bounds on decoded `StorageRanges` / `AccountRange` responses enforced BEFORE
 /// allocating `verify_range` key/value/trie scratch (aligned with `rlpx/snap/codec.rs` streaming
 /// decode limits, `MAX_ACCOUNT_RANGE_REQUEST_BYTES = 1 MiB`, and
-/// `MAX_STORAGE_RANGE_REQUEST_BYTES = 896 KiB` so honest fast peers never hit the ceiling or get
-/// banned, P1-1 + P1-3 + P1-4).
-pub(crate) const MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP: usize = 28_672;
+/// `MAX_STORAGE_RANGE_REQUEST_BYTES = 700 KiB` so honest fast peers — including Geth with its 10%
+/// finish-account slack and 33 B minimum per-slot charge — never hit the ceiling or get banned).
+pub(crate) const MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP: usize = 24_576;
 pub(crate) const MAX_ACCEPTED_STORAGE_LISTS_PER_RESP: usize = 1_024;
 pub(crate) const MAX_ACCEPTED_STORAGE_PROOF_ELEMENTS: usize = 2_048;
 pub(crate) const MAX_ACCEPTED_STORAGE_PROOF_BYTES: usize = 256 * 1024;
@@ -159,10 +159,11 @@ pub(crate) const MAX_ACCEPTED_PROOF_ELEMENTS: usize = 4_096;
 /// and `CODEC_MAX_ACCOUNTS_PER_RESP`, P1-4).
 pub(crate) const MAX_ACCOUNT_RANGE_REQUEST_BYTES: u64 = 1_048_576;
 
-/// Soft byte cap for outgoing `GetStorageRanges` requests (`896 KiB`), ensuring even minimum-size
-/// 35-byte storage slots yield <= 26,214 slots (< `CODEC_MAX_STORAGE_SLOTS_PER_RESP = 28,672`) and
-/// bounding exact primary+hedge peak memory to `<= 6.50 MiB` (`118` workers in `768 MiB`!).
-pub(crate) const MAX_STORAGE_RANGE_REQUEST_BYTES: u64 = 917_504;
+/// Soft byte cap for outgoing `GetStorageRanges` requests (`700 KiB`), ensuring even Geth's
+/// worst-case 10% finish-account slack (`700 KiB × 1.10 = 788,480 B`) at minimum 33 B/slot yields
+/// `<= 23,894` slots (`< CODEC_MAX_STORAGE_SLOTS_PER_RESP = 24,576`) and bounding jemalloc-inclusive
+/// primary+hedge peak memory (including compressed frames) to `<= 9.50 MiB` (`80` workers in `768 MiB`).
+pub(crate) const MAX_STORAGE_RANGE_REQUEST_BYTES: u64 = 716_800;
 
 /// Validate decoded response size bounds and compute weighted `SNAP_VERIFY_MEM_BUDGET` permits
 /// (in 64 KiB units) from conservative worst-case trie-verification allocation bounds.

@@ -3521,10 +3521,12 @@ async fn delta_heal_eligible_contract_above_512_nodes_stays_in_delta_heal_withou
     let mega_hash = keccak(mega_addr.as_bytes());
     let code_mega: Bytes = vec![0x60, 0xdd, 0x60, 0x00, 0xf3].into();
 
-    // 1,600 slots guarantees > 512 mutated internal branch/leaf nodes when 800 slots change across
-    // a pivot, reproducing Mainnet's USDT/USDC 543..1,407 pending_nodes delta window!
-    const TOTAL_SLOTS: u64 = 1_600;
-    const MUTATED_SLOTS: u64 = 800;
+    // 3,200 slots with 2,200 mutated leaves guarantees BOTH `account_leafs > 2,048`
+    // (`HEAVY_STORAGE_HEAL_LEAF_THRESHOLD`) regardless of scheduling order AND multi-hundred-node
+    // internal branch fanout, proving Fix #1 keeps `delta_heal_eligible` contracts in fast
+    // `GetTrieNodes` delta healing without bulk escalation!
+    const TOTAL_SLOTS: u64 = 3_200;
+    const MUTATED_SLOTS: u64 = 2_200;
     let server_storage: BTreeMap<U256, U256> = (1u64..=TOTAL_SLOTS)
         .map(|i| {
             let v = if i <= MUTATED_SLOTS {
@@ -3665,7 +3667,31 @@ async fn delta_heal_eligible_contract_above_512_nodes_stays_in_delta_heal_withou
     );
     assert!(storage_accounts.healed_accounts.is_empty());
     assert!(storage_accounts.incomplete_bulk_accounts.is_empty());
-    assert!(storage_leafs >= MUTATED_SLOTS);
+    assert!(
+        storage_leafs > super::flat_healing::HEAVY_STORAGE_HEAL_LEAF_THRESHOLD,
+        "test must strictly exceed the non-delta 2,048 leaf limit (got {storage_leafs})"
+    );
+    assert!(
+        timings.peak_storage_pending_nodes > 0,
+        "test must observe active pending storage trie nodes"
+    );
+
+    // Deterministic threshold check (P2-1 + P2-3): `is_delta_base` selects (65_536, 131_072),
+    // while incomplete/non-delta contracts keep (512, 2_048).
+    assert_eq!(
+        super::flat_healing::heavy_storage_heal_limits(true),
+        (
+            super::flat_healing::HEAVY_DELTA_STORAGE_HEAL_PENDING_THRESHOLD,
+            super::flat_healing::HEAVY_DELTA_STORAGE_HEAL_LEAF_THRESHOLD,
+        )
+    );
+    assert_eq!(
+        super::flat_healing::heavy_storage_heal_limits(false),
+        (
+            super::flat_healing::HEAVY_STORAGE_HEAL_PENDING_THRESHOLD,
+            super::flat_healing::HEAVY_STORAGE_HEAL_LEAF_THRESHOLD,
+        )
+    );
 
     let computed = staging
         .ingest_into_ethrexdb_v6(&client_store, 1, pivot_hash, pivot.header.state_root)
