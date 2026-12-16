@@ -10,7 +10,10 @@ use ethrex_common::{
     serde_utils::{self},
     types::{BYTES_PER_BLOB, BYTES_PER_CELL, Blob, BlobsBundle, CELLS_PER_EXT_BLOB, Proof},
 };
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer as _, Serialize,
+    de::{self, IgnoredAny, SeqAccess, Visitor},
+};
 use serde_json::{Value, value::RawValue};
 use tracing::debug;
 
@@ -759,10 +762,7 @@ impl RpcHandler for BlobsV4Request {
         if params.len() != 2 {
             return Err(RpcErr::BadParams("Expected 2 params".to_owned()));
         }
-        let versioned_blob_hashes = serde_json::from_str::<Vec<String>>(params[0].get())?
-            .iter()
-            .map(|hash| parse_fixed_data("versioned_blob_hashes item", hash).map(H256))
-            .collect::<Result<_, _>>()?;
+        let versioned_blob_hashes = parse_versioned_blob_hashes(&params[0])?;
         let indices_bitarray = parse_indices_bitarray(&params[1])?;
         Ok(BlobsV4Request {
             versioned_blob_hashes,
@@ -816,15 +816,84 @@ impl RpcHandler for BlobsV4Request {
 }
 
 /// Parses `value` as an Engine API `DATA` of `N` bytes: a lowercase `0x`, then two hex digits
-/// per byte, in either case.
-fn parse_fixed_data<const N: usize>(name: &str, value: &str) -> Result<[u8; N], RpcErr> {
+/// per byte, in either case. The error says what is wrong with the param `name`.
+fn parse_fixed_data<const N: usize>(name: &str, value: &str) -> Result<[u8; N], String> {
     let digits = value
         .strip_prefix("0x")
-        .ok_or_else(|| RpcErr::BadParams(format!("{name} must start with 0x")))?;
+        .ok_or_else(|| format!("{name} must start with 0x"))?;
     let mut bytes = [0u8; N];
     hex::decode_to_slice(digits, &mut bytes)
-        .map_err(|error| RpcErr::BadParams(format!("{name} must be {N} bytes of hex: {error}")))?;
+        .map_err(|error| format!("{name} must be {N} bytes of hex: {error}"))?;
     Ok(bytes)
+}
+
+/// Parses the `versioned_blob_hashes` param: an array of Engine API `DATA` hashes of 32 bytes.
+///
+/// The hashes are decoded as they are read, and no more than [`GET_BLOBS_V1_REQUEST_MAX_SIZE`]
+/// are kept: an array with more is refused as too large (-38004), the elements past the limit
+/// read to the end of the array but neither decoded nor kept. Elements are checked in order, so
+/// a malformed hash within the limit makes the params invalid (-32602) even in an array that is
+/// also too long.
+fn parse_versioned_blob_hashes(value: &RawValue) -> Result<Vec<H256>, RpcErr> {
+    /// The hashes of the array, or `None` when it holds more than the limit.
+    struct BoundedHashes;
+
+    impl<'de> Visitor<'de> for BoundedHashes {
+        type Value = Option<Vec<H256>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("an array of versioned blob hashes")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut hashes = Vec::with_capacity(
+                seq.size_hint()
+                    .unwrap_or(0)
+                    .min(GET_BLOBS_V1_REQUEST_MAX_SIZE),
+            );
+            while hashes.len() < GET_BLOBS_V1_REQUEST_MAX_SIZE {
+                match seq.next_element::<DataHash>()? {
+                    Some(DataHash(hash)) => hashes.push(hash),
+                    None => return Ok(Some(hashes)),
+                }
+            }
+            if seq.next_element::<IgnoredAny>()?.is_none() {
+                return Ok(Some(hashes));
+            }
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_str(value.get());
+    (&mut deserializer)
+        .deserialize_seq(BoundedHashes)?
+        .ok_or(RpcErr::TooLargeRequest)
+}
+
+/// A versioned blob hash read as an Engine API `DATA` of 32 bytes.
+struct DataHash(H256);
+
+impl<'de> Deserialize<'de> for DataHash {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct HashText;
+
+        impl Visitor<'_> for HashText {
+            type Value = DataHash;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a versioned blob hash: 0x, then 64 hex digits")
+            }
+
+            fn visit_str<E: de::Error>(self, text: &str) -> Result<DataHash, E> {
+                parse_fixed_data("versioned_blob_hashes item", text)
+                    .map(|bytes| DataHash(H256(bytes)))
+                    .map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(HashText)
+    }
 }
 
 /// Parse the 16-byte little-endian hex `indices_bitarray` param (column `i` →
@@ -832,7 +901,9 @@ fn parse_fixed_data<const N: usize>(name: &str, value: &str) -> Result<[u8; N], 
 pub(crate) fn parse_indices_bitarray(value: &RawValue) -> Result<u128, RpcErr> {
     let hex_str = serde_json::from_str::<String>(value.get())
         .map_err(|_| RpcErr::BadParams("indices_bitarray must be a hex string".into()))?;
-    parse_fixed_data("indices_bitarray", &hex_str).map(u128::from_le_bytes)
+    parse_fixed_data("indices_bitarray", &hex_str)
+        .map(u128::from_le_bytes)
+        .map_err(RpcErr::BadParams)
 }
 
 #[cfg(test)]
@@ -2159,6 +2230,67 @@ mod tests {
             blobs_v4(&context, &hashes, mask_of(&[5])).await,
             Value::Null
         );
+    }
+
+    fn raw(value: Value) -> Box<RawValue> {
+        RawValue::from_string(value.to_string()).unwrap()
+    }
+
+    fn hash_texts(count: usize) -> Vec<String> {
+        (0..count)
+            .map(|index| format!("{:#x}", H256::from_low_u64_be(index as u64)))
+            .collect()
+    }
+
+    /// An array longer than the limit is too large, an array within it is decoded hash by hash,
+    /// and a malformed hash within the limit is an invalid param even in an array that is also
+    /// too long. What follows the limit is not decoded.
+    #[test]
+    fn blobs_v4_parse_bounds_the_versioned_hashes() {
+        let code = |hashes: Vec<String>| {
+            parse_versioned_blob_hashes(&raw(serde_json::json!(hashes)))
+                .map_err(|error| crate::utils::RpcErrorMetadata::from(error).code)
+        };
+        for count in [0, 1, GET_BLOBS_V1_REQUEST_MAX_SIZE] {
+            let parsed = code(hash_texts(count)).expect("within the limit");
+            let expected: Vec<_> = (0..count as u64).map(H256::from_low_u64_be).collect();
+            assert_eq!(parsed, expected);
+        }
+        for count in [GET_BLOBS_V1_REQUEST_MAX_SIZE + 1, 10_000] {
+            assert_eq!(code(hash_texts(count)), Err(-38004), "{count} hashes");
+        }
+
+        let malformed = |index: usize, count: usize| {
+            let mut hashes = hash_texts(count);
+            hashes[index] = "0x01".to_string();
+            hashes
+        };
+        assert_eq!(code(malformed(5, 10)), Err(-32602));
+        assert_eq!(
+            code(malformed(5, GET_BLOBS_V1_REQUEST_MAX_SIZE + 1)),
+            Err(-32602)
+        );
+        let past_the_limit = malformed(
+            GET_BLOBS_V1_REQUEST_MAX_SIZE,
+            GET_BLOBS_V1_REQUEST_MAX_SIZE + 1,
+        );
+        assert_eq!(code(past_the_limit), Err(-38004));
+        let mut not_a_hash = serde_json::json!(hash_texts(GET_BLOBS_V1_REQUEST_MAX_SIZE + 1));
+        not_a_hash[GET_BLOBS_V1_REQUEST_MAX_SIZE] = serde_json::json!({"a": [1, null]});
+        assert_eq!(
+            parse_versioned_blob_hashes(&raw(not_a_hash))
+                .map_err(|error| crate::utils::RpcErrorMetadata::from(error).code),
+            Err(-38004)
+        );
+    }
+
+    /// Hashes written with escapes in their JSON text are read like any other.
+    #[test]
+    fn blobs_v4_parse_reads_escaped_hash_text() {
+        let hash = H256::from_low_u64_be(0xab);
+        let text = format!("{hash:#x}").replace('a', "\\u0061");
+        let raw = RawValue::from_string(format!("[\"{text}\"]")).unwrap();
+        assert_eq!(parse_versioned_blob_hashes(&raw).unwrap(), [hash]);
     }
 
     #[tokio::test]

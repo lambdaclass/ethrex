@@ -61,14 +61,14 @@ async fn blobs_v4_pre_amsterdam_returns_null() {
 
 #[tokio::test]
 async fn blobs_v4_rejects_over_cap() {
-    let ctx = amsterdam_context().await;
+    // The params are refused as they are read, before the request reaches the node.
     let hashes: Vec<H256> = (0..=128).map(H256::from_low_u64_be).collect();
-    let req = BlobsV4Request::parse(&raw_params(&Some(vec![
+    let err = BlobsV4Request::parse(&raw_params(&Some(vec![
         serde_json::to_value(&hashes).unwrap(),
         json!(hex_mask(1u128)),
     ])))
-    .unwrap();
-    let err = req.handle(ctx.clone()).await.unwrap_err();
+    .err()
+    .expect("over-cap params must be refused");
     assert!(
         matches!(err, RpcErr::TooLargeRequest),
         "over-cap must return TooLargeRequest, got {err:?}"
