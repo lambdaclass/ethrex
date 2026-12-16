@@ -1294,12 +1294,40 @@ pub(crate) async fn sync_cycle_snap_with_target(
                 {
                     probe = Some(pending.header);
                 } else {
-                    const OVERLAP_REPROBE_ATTEMPTS: usize = 6;
+                    // Wait up to 20s (40 × 500ms) for cold peer discovery to yield an eligible
+                    // head header, adopting normal same-epoch Lighthouse 12s slot ticks along the
+                    // way so cold EthrexDB snap sync reliably enters overlapped Header + Account
+                    // download instead of falling back to 15-minute sequential headers!
+                    const OVERLAP_REPROBE_ATTEMPTS: usize = 40;
                     for attempt in 0..OVERLAP_REPROBE_ATTEMPTS {
                         if cancel_token.is_cancelled()
                             || store.fcu_epoch() != target.target_fcu_epoch
                             || !store.is_snap_sync_active()
                         {
+                            break;
+                        }
+                        {
+                            let auth_guard = store.lock_fcu().await;
+                            if store.fcu_epoch() == target.target_fcu_epoch
+                                && target.is_explicit_fcu_under_fcu_lock(&auth_guard)
+                            {
+                                let (cur_rev, cur_head) = target.current_rev_and_head();
+                                if cur_rev != target.target_rev && !cur_head.is_zero() {
+                                    target.rebind_target(cur_rev, cur_head);
+                                    sync_head = cur_head;
+                                }
+                            }
+                        }
+                        if let Some(hdr) = store.get_block_header_by_hash(sync_head)?
+                            && hdr.hash() == sync_head
+                        {
+                            probe = Some(hdr);
+                            break;
+                        }
+                        if let Ok(Some(pending)) = store.get_pending_block(sync_head).await
+                            && pending.header.hash() == sync_head
+                        {
+                            probe = Some(pending.header);
                             break;
                         }
                         if let Ok(HeaderFetchOutcome::Headers(headers)) = peers
@@ -1316,6 +1344,13 @@ pub(crate) async fn sync_cycle_snap_with_target(
                                 _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                             }
                         }
+                    }
+                    if probe.is_none() {
+                        info!(
+                            %sync_head,
+                            attempts = OVERLAP_REPROBE_ATTEMPTS,
+                            "Cold EthrexDB overlap probe did not obtain head header; falling back to sequential snap"
+                        );
                     }
                 }
             }
@@ -3196,6 +3231,7 @@ async fn snap1_ethrexdb_direct_sync(
                     peers.clone(),
                     pivot_header.clone(),
                     staging.clone(),
+                    snap_storage_response_budget(datadir),
                 )
                 .await,
             )

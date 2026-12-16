@@ -1444,12 +1444,20 @@ pub async fn partition_healed_storage_for_bulk_redownload(
     })
 }
 
-/// Evict a single contract from slow `GetTrieNodes` healing and escalate it to fast bulk
-/// `GetStorageRanges` (2M+ slots/s) once its pending node fanout OR healed leaf count exceeds
+/// Evict an incomplete/unfetched contract from slow `GetTrieNodes` healing and escalate it to fast
+/// bulk `GetStorageRanges` (2M+ slots/s) once its pending node fanout OR healed leaf count exceeds
 /// these thresholds (e.g., partially downloaded mega-contracts left behind by a prior pivot
 /// switch or restart).
 pub const HEAVY_STORAGE_HEAL_PENDING_THRESHOLD: usize = 512;
 pub const HEAVY_STORAGE_HEAL_LEAF_THRESHOLD: u64 = 2_048;
+
+/// Much higher escalation ceiling for `delta_heal_eligible` contracts that ALREADY hold a complete
+/// verified storage base on disk: a 100M-slot Mainnet contract (USDT/USDC/WETH) mutates 500–1,500
+/// internal trie branch nodes in a single 20-minute pivot window (<0.002% of its trie). Delta-
+/// healing ~1,000 nodes takes <2s, whereas escalating it to bulk `GetStorageRanges` discards 100M
+/// slots and forces a 7-minute 230M-slot re-download that triggers a pivot-rotation loop!
+pub const HEAVY_DELTA_STORAGE_HEAL_PENDING_THRESHOLD: usize = 65_536;
+pub const HEAVY_DELTA_STORAGE_HEAL_LEAF_THRESHOLD: u64 = 131_072;
 
 /// Flush escalated heavy contracts back to bulk `GetStorageRanges` early once this many accumulate.
 const HEAVY_ESCALATION_EARLY_RETURN_BATCH: usize = 64;
@@ -2876,9 +2884,19 @@ async fn heal_flat_storage_wave(
                     }
                     let pending_nodes = pending_per_account.get(&acct).copied().unwrap_or(0);
                     let account_leafs = leafs_per_account.get(&acct).copied().unwrap_or(0);
-                    if pending_nodes > HEAVY_STORAGE_HEAL_PENDING_THRESHOLD
-                        || account_leafs > HEAVY_STORAGE_HEAL_LEAF_THRESHOLD
-                    {
+                    let is_delta_base = storage_accounts.is_delta_heal_eligible(&acct);
+                    let (pending_limit, leaf_limit) = if is_delta_base {
+                        (
+                            HEAVY_DELTA_STORAGE_HEAL_PENDING_THRESHOLD,
+                            HEAVY_DELTA_STORAGE_HEAL_LEAF_THRESHOLD,
+                        )
+                    } else {
+                        (
+                            HEAVY_STORAGE_HEAL_PENDING_THRESHOLD,
+                            HEAVY_STORAGE_HEAL_LEAF_THRESHOLD,
+                        )
+                    };
+                    if pending_nodes > pending_limit || account_leafs > leaf_limit {
                         evicted_accounts.insert(acct);
                         escalated_set.insert(acct);
                         escalated_accounts.push(acct);

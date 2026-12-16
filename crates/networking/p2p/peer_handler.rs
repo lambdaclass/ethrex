@@ -37,7 +37,7 @@ use std::{
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant, SystemTime},
 };
-use tracing::{debug, error, trace, warn};
+use tracing::{debug, trace, warn};
 
 // Re-export constants from snap::constants for backward compatibility
 pub use crate::snap::constants::{
@@ -391,15 +391,16 @@ impl PeerHandler {
 
         *METRICS.headers_download_start_time.lock().await = Some(SystemTime::now());
 
-        const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 256;
+        const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 512;
         const MAX_NO_FREE_PEERS_POLLS: usize = 3_000; // ~30s with 10ms sleep
         let mut consecutive_empty_chunks = 0usize;
         let mut no_free_peers_polls = 0usize;
         let mut peers_busy = false;
         let mut inflight_tasks = 0usize;
-        // Per-batch exponential cooldown for peers returning empty/failed header chunks so
-        // fast-failing pruned or rate-limiting peers cannot spin out `MAX_CONSECUTIVE_EMPTY_CHUNKS`
-        // and discard hundreds of thousands of already-downloaded headers.
+        // Per-batch exponential cooldown for peers returning empty/failed header chunks (e.g.
+        // EIP-4444 history-pruned peers returning empty pre-Merge headers) so they are benched for
+        // the rest of the batch instead of spinning out `MAX_CONSECUTIVE_EMPTY_CHUNKS` and
+        // discarding hundreds of thousands of already-downloaded headers.
         let mut peer_cooldowns: HashMap<H256, (u32, Instant)> = HashMap::new();
         while downloaded_count < block_count || !tasks_queue_not_started.is_empty() {
             // Once all ranges are in flight, there is no work for another
@@ -419,10 +420,10 @@ impl PeerHandler {
                     let entry = peer_cooldowns.entry(peer_id).or_insert((0, now));
                     entry.0 = entry.0.saturating_add(1);
                     let backoff_secs = match entry.0 {
-                        1 => 2,
-                        2 => 5,
-                        3 => 15,
-                        _ => 30,
+                        1 => 15,
+                        2 => 60,
+                        3 => 300,
+                        _ => 900,
                     };
                     if let Some(until) = now.checked_add(Duration::from_secs(backoff_secs)) {
                         entry.1 = until;
@@ -531,7 +532,7 @@ impl PeerHandler {
                 tx.send((headers, peer_id, startblock, chunk_limit))
                     .await
                     .inspect_err(|err| {
-                        error!("Failed to send headers result through channel. Error: {err}")
+                        debug!("Header chunk receiver closed before reply arrived: {err}")
                     })
             });
         }

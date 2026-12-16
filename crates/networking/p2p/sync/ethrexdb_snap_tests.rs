@@ -3500,6 +3500,183 @@ async fn partially_downloaded_heavy_contract_escalates_to_bulk_ranges_and_conver
     );
 }
 
+/// Regression test proving Fix #1: a `delta_heal_eligible` contract that ALREADY holds a complete
+/// verified storage base on disk does NOT get escalated to bulk `GetStorageRanges` when its
+/// pending `GetTrieNodes` fanout exceeds `HEAVY_STORAGE_HEAL_PENDING_THRESHOLD` (512) — it stays
+/// in fast delta-healing (`HEAVY_DELTA_STORAGE_HEAL_PENDING_THRESHOLD = 65,536`) and converges to
+/// the exact EthrexDB v6 `state_root` without discarding and re-downloading its local storage!
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delta_heal_eligible_contract_above_512_nodes_stays_in_delta_heal_without_bulk_escalation()
+{
+    use super::AccountStorageRoots;
+    use super::code_collector::CodeHashCollector;
+    use super::flat_healing::{FlatHealingTimings, FlatStorageHealOutcome, heal_flat_storage};
+    use super::flat_staging::{SnapFlatStaging, shard_for_account};
+    use std::collections::HashSet;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let genesis = load_l1_genesis_clean();
+
+    let mega_addr = Address::from_low_u64_be(0x9911);
+    let mega_hash = keccak(mega_addr.as_bytes());
+    let code_mega: Bytes = vec![0x60, 0xdd, 0x60, 0x00, 0xf3].into();
+
+    // 1,600 slots guarantees > 512 mutated internal branch/leaf nodes when 800 slots change across
+    // a pivot, reproducing Mainnet's USDT/USDC 543..1,407 pending_nodes delta window!
+    const TOTAL_SLOTS: u64 = 1_600;
+    const MUTATED_SLOTS: u64 = 800;
+    let server_storage: BTreeMap<U256, U256> = (1u64..=TOTAL_SLOTS)
+        .map(|i| {
+            let v = if i <= MUTATED_SLOTS {
+                U256::from(200_000 + i)
+            } else {
+                U256::from(100_000 + i)
+            };
+            (U256::from(i), v)
+        })
+        .collect();
+
+    let mut server_alloc = BTreeMap::new();
+    server_alloc.insert(
+        mega_addr,
+        GenesisAccount {
+            balance: U256::from(1_000),
+            nonce: 1,
+            code: code_mega.clone(),
+            storage: server_storage,
+        },
+    );
+
+    let mut provider = Store::new("", EngineType::InMemory).expect("provider");
+    provider
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("provider genesis");
+    let mut pivot = genesis.get_block();
+    pivot.header.parent_hash = pivot.hash();
+    pivot.header.number = 1;
+    pivot.header.timestamp = current_unix_time();
+    pivot.header.state_root = provider
+        .setup_genesis_state_trie(server_alloc)
+        .await
+        .expect("seed server trie");
+    pivot.header.hash = Default::default();
+    let pivot_hash = pivot.hash();
+    provider
+        .add_block(pivot.clone())
+        .await
+        .expect("add pivot block");
+    provider
+        .forkchoice_update(vec![(1, pivot_hash)], 1, pivot_hash, None, None)
+        .await
+        .expect("fcu");
+
+    let staging = Arc::new(
+        SnapFlatStaging::open_fresh(dir.path().join("flat_staging")).expect("open staging"),
+    );
+    let mega_acct_state = provider
+        .get_account_state_by_root_and_acc_hash(pivot.header.state_root, mega_hash)
+        .expect("read mega acct")
+        .expect("mega acct present");
+    staging
+        .write_account_batch(
+            shard_for_account(mega_hash),
+            vec![(mega_hash, mega_acct_state)],
+        )
+        .expect("write mega acct");
+    // Seed complete previous-pivot storage base locally (1,600 slots with pre-mutation values).
+    let local_base: Vec<(H256, H256, U256)> = (1u64..=TOTAL_SLOTS)
+        .map(|i| {
+            (
+                mega_hash,
+                keccak(U256::from(i).to_big_endian()),
+                U256::from(100_000 + i),
+            )
+        })
+        .collect();
+    staging
+        .write_storage_batch(shard_for_account(mega_hash), local_base)
+        .expect("write local base");
+
+    // Mark `mega_hash` as `delta_heal_eligible` (simulating a previously verified contract whose
+    // storage root mutated across a pivot update).
+    let mut storage_accounts = AccountStorageRoots::default();
+    storage_accounts.healed_accounts.insert(mega_hash);
+    storage_accounts.mark_delta_heal_eligible(mega_hash);
+
+    let server = p2p_context(96, provider.clone());
+    server.blockchain.set_synced();
+    let server_node = server.local_node.clone();
+    let server_handle = tokio::spawn(serve_p2p_requests(server));
+
+    let client_dir = dir.path().join("ethrexdb_client");
+    let mut client_store = open_hybrid_store(&client_dir);
+    client_store
+        .add_initial_state(genesis)
+        .await
+        .expect("client genesis");
+    let mut code_collector = CodeHashCollector::new(dir.path().join("codes"));
+    std::fs::create_dir_all(dir.path().join("codes")).expect("codes dir");
+    code_collector.add(keccak(&code_mega));
+
+    let client_ctx = p2p_context(97, client_store.clone());
+    client_ctx.blockchain.set_state_sync_needs_trie_nodes(true);
+    let initiator = RLPxInitiator::spawn(client_ctx.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    initiator.initiate(server_node).expect("dial");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while client_ctx.table.peer_count().await.expect("count") < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("peer connect");
+    let mut peers = PeerHandler::new(client_ctx.table.clone(), initiator);
+
+    let mut timings = FlatHealingTimings::default();
+    let no_escalate = HashSet::new();
+    let mut storage_leafs = 0u64;
+    let deadline = current_unix_time() + 30;
+    let mut start_group = 0usize;
+    let outcome = heal_flat_storage(
+        pivot.header.state_root,
+        &staging,
+        &mut storage_accounts,
+        &no_escalate,
+        &mut start_group,
+        &mut peers,
+        deadline,
+        &mut storage_leafs,
+        &mut timings,
+    )
+    .await
+    .expect("delta heal mega contract");
+    code_collector
+        .download_pending(&mut peers, &client_store)
+        .await
+        .expect("download codes");
+    server_handle.abort();
+
+    // MUST complete via GetTrieNodes delta healing WITHOUT escalating to bulk GetStorageRanges!
+    assert_eq!(
+        outcome,
+        FlatStorageHealOutcome::Complete,
+        "delta_heal_eligible contract with >512 mutated nodes must NOT escalate to bulk!"
+    );
+    assert!(storage_accounts.healed_accounts.is_empty());
+    assert!(storage_accounts.incomplete_bulk_accounts.is_empty());
+    assert!(storage_leafs >= MUTATED_SLOTS);
+
+    let computed = staging
+        .ingest_into_ethrexdb_v6(&client_store, 1, pivot_hash, pivot.header.state_root)
+        .expect("ingest into ethrexdb v6");
+    assert_eq!(computed, pivot.header.state_root);
+    assert_eq!(
+        client_store.verify_inline_merkle_v2().expect("verify v2"),
+        Some(pivot.header.state_root)
+    );
+}
+
 /// Regression test proving that under `FreshRootsBoundedDeferral`, a multi-interval contract
 /// encountering >= 2 transient `EmptyResponse` failures from pruned/flaky peers interleaved
 /// with valid range responses resets its consecutive failure counters and completes 100% via
@@ -5719,9 +5896,15 @@ async fn early_flat_storage_pipeline_streams_and_handles_mid_overlap_pivot_refre
             .unwrap()
     };
 
-    let early =
-        EarlyFlatStoragePipeline::spawn(peers.clone(), p1_block.header.clone(), staging.clone())
-            .await;
+    let early = EarlyFlatStoragePipeline::spawn(
+        peers.clone(),
+        p1_block.header.clone(),
+        staging.clone(),
+        Arc::new(tokio::sync::Semaphore::new(
+            super::storage_ingest::STORAGE_RESPONSE_BUDGET_PERMITS,
+        )),
+    )
+    .await;
 
     // Stream Pivot 1 contracts (including shared-root proxy1 & proxy2 + changing contract).
     early.try_enqueue(vec![

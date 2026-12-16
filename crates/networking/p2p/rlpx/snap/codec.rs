@@ -14,24 +14,27 @@ use crate::rlpx::{
 };
 
 /// Upper bounds on decompressed `AccountRange` (1.5 MiB, 1.5× the 1 MiB request cap) and
-/// `StorageRanges` (2.5 MiB, 1.25× the 2 MiB max request cap) RLP payloads. Combined with
+/// `StorageRanges` (1.125 MiB, 1.29× the 896 KiB request cap) RLP payloads. Combined with
 /// zero-reallocation pre-counting below (single `reserve_exact(exact_count)` allocation per
 /// container — zero doubling/reallocation spikes!), this establishes strict peak decoding ceilings
 /// INCLUDING the live decompressed buffer:
 /// - `AccountRange`: `1.5 MiB` decompressed + `4.25 MiB` (`32,768 × 136 B`) + `1.125 MiB` proof
 ///   = `6.875 MiB <= 8.0 MiB` peak during decode (`<= 5.375 MiB` retained after decode).
-/// - `StorageRanges`: `2.5 MiB` decompressed + `4.0 MiB` (`65,536 × 64 B`) + `0.05 MiB` lists +
-///   `1.125 MiB` proof = `7.675 MiB <= 8.0 MiB` peak during decode (`<= 5.175 MiB` retained).
+/// - `StorageRanges`: `1.125 MiB` decompressed + `1.75 MiB` (`28,672 × 64 B`) + `0.024 MiB` lists
+///   + `0.3125 MiB` (`256 KiB` proof + `<= 2,048` `Bytes` headers) = `3.2115 MiB <= 3.25 MiB` peak
+///     during decode (`<= 6.50 MiB` simultaneous primary + hedge -> 118 concurrent workers in 768 MiB).
 const MAX_ACCOUNT_RANGE_DECOMPRESSED_LEN: usize = 1_572_864;
-const MAX_STORAGE_RANGES_DECOMPRESSED_LEN: usize = 2_621_440;
+const MAX_STORAGE_RANGES_DECOMPRESSED_LEN: usize = 1_179_648;
 
 /// Streaming codec bounds enforced during zero-allocation pre-scan BEFORE allocating any output
 /// `Vec` container (P1-1 + P1-2).
 pub(crate) const CODEC_MAX_ACCOUNTS_PER_RESP: usize = 32_768;
-pub(crate) const CODEC_MAX_STORAGE_SLOTS_PER_RESP: usize = 65_536;
-pub(crate) const CODEC_MAX_STORAGE_LISTS_PER_RESP: usize = 2_048;
+pub(crate) const CODEC_MAX_STORAGE_SLOTS_PER_RESP: usize = 28_672;
+pub(crate) const CODEC_MAX_STORAGE_LISTS_PER_RESP: usize = 1_024;
 pub(crate) const CODEC_MAX_PROOF_ELEMENTS: usize = 4_096;
+pub(crate) const CODEC_MAX_STORAGE_PROOF_ELEMENTS: usize = 2_048;
 pub(crate) const CODEC_MAX_PROOF_BYTES: usize = 1024 * 1024;
+pub(crate) const CODEC_MAX_STORAGE_PROOF_BYTES: usize = 256 * 1024;
 
 /// Zero-allocation pre-scan counting RLP list elements up to `max_items`.
 fn count_bounded_rlp_items(
@@ -362,8 +365,11 @@ impl RLPxMessage for StorageRanges {
             CODEC_MAX_STORAGE_LISTS_PER_RESP,
             CODEC_MAX_STORAGE_SLOTS_PER_RESP,
         )?;
-        let (proof, decoder) =
-            decode_bounded_proof(decoder, CODEC_MAX_PROOF_ELEMENTS, CODEC_MAX_PROOF_BYTES)?;
+        let (proof, decoder) = decode_bounded_proof(
+            decoder,
+            CODEC_MAX_STORAGE_PROOF_ELEMENTS,
+            CODEC_MAX_STORAGE_PROOF_BYTES,
+        )?;
         decoder.finish()?;
 
         Ok(Self { id, slots, proof })

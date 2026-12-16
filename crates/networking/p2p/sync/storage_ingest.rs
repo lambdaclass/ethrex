@@ -1102,14 +1102,18 @@ const MIN_CURSOR_RAW_SCAN_CHUNK: usize = 16_384;
 
 /// Decoupled in-flight network worker cap + codec-enforced peak decoding & response budget:
 /// `rlpx/snap/codec.rs` pre-counts every `StorageRanges` and calls `reserve_exact` once (zero
-/// reallocations!). Peak memory INCLUDING the live `2.5 MiB` decompressed buffer during decode is
-/// `2.5 + 4.0 + 0.05 + 1.125 = 7.675 MiB <= 8.0 MiB` per message (`<= 16.0 MiB` for simultaneous
-/// primary + hedge). Charging exact peak `256 × 64 KiB = 16 MiB` per worker against
-/// `12,288 × 64 KiB = 768 MiB` supports `48` concurrent workers (`2.5M+ slots/s`) while
-/// mathematically bounding peak decoding + retained memory (P1-2).
-const MAX_INFLIGHT_STORAGE_WORKERS: usize = 48;
+/// reallocations!). Outgoing `GetStorageRanges.response_bytes` is clamped to `896 KiB`
+/// (`MAX_STORAGE_RANGE_REQUEST_BYTES`), bounding decompressed payload to `1.125 MiB`, slots to
+/// `28,672` (`1.75 MiB`), lists to `1,024` (`0.024 MiB`), and proof to `256 KiB` (`0.3125 MiB`):
+/// exact worst-case peak INCLUDING live decompressed buffer is `3.2115 MiB <= 3.25 MiB` per
+/// message (`<= 6.50 MiB` for simultaneous primary + hedge). Charging exact peak `104 × 64 KiB =
+/// 6.50 MiB` per hedged worker (`52 × 64 KiB = 3.25 MiB` per unhedged early worker) against the
+/// shared `12,288 × 64 KiB = 768 MiB` per-datadir budget unlocks **118 concurrent workers** with
+/// ZERO extra RAM!
+const MAX_INFLIGHT_STORAGE_WORKERS: usize = 118;
 pub(crate) const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 12_288; // 12,288 * 64 KiB = 768 MiB exact peak
-const STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 256; // 16 MiB exact primary + hedge peak
+const STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 104; // 6.50 MiB exact primary + hedge peak
+const EARLY_STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 52; // 3.25 MiB exact unhedged peak
 
 /// Bounded cross-window cache of cryptographically verified small shared proxy storage tries.
 /// Pre-allocates a fixed `16_384`-entry table (~1.53 MiB buckets + control bytes) and caps
@@ -3162,7 +3166,8 @@ async fn request_flat_storage_worker(
                 account_hashes: chunk_account_hashes.clone(),
                 starting_hash: start_hash,
                 limit_hash,
-                response_bytes,
+                response_bytes: response_bytes
+                    .min(crate::snap::client::MAX_STORAGE_RANGE_REQUEST_BYTES),
             })
         },
         |msg| {
@@ -3468,6 +3473,7 @@ impl EarlyFlatStoragePipeline {
         peers: PeerHandler,
         pivot_header: BlockHeader,
         staging: Arc<SnapFlatStaging>,
+        response_budget: Arc<tokio::sync::Semaphore>,
     ) -> Self {
         let spill_dir = staging.verified_roots_spill_dir();
         let writers = ParallelFlatStorageWriters::spawn(staging).await;
@@ -3500,10 +3506,11 @@ impl EarlyFlatStoragePipeline {
             let mut current_epoch: u64 = 0;
             let mut worker_set: tokio::task::JoinSet<EarlyStorageBatchMsg> =
                 tokio::task::JoinSet::new();
-            // P1-2: Explicit 24-slot early response budget (`24 × 8 MiB <= 192 MiB`) held across
-            // both the worker AND any mid-decode frame in `RLPxCodec` / actor mailbox so a timed-out
-            // early worker cannot spawn a 25th worker until its late decoded frame is freed.
-            let early_response_budget = Arc::new(tokio::sync::Semaphore::new(24));
+            // Charge unhedged early storage requests (`3.25 MiB` = 52 permits) against the SAME
+            // shared per-datadir `768 MiB` storage response semaphore used by bulk & recovery
+            // rounds (while keeping the separate 24-worker concurrency limit), guaranteeing early
+            // late-draining mailbox frames count against bulk's budget across handoff!
+            let early_response_budget = response_budget;
             let mut cached_snap_peers = peers
                 .peer_table
                 .peer_count_by_capabilities(SUPPORTED_SNAP_CAPABILITIES.to_vec())
@@ -3747,8 +3754,8 @@ impl EarlyFlatStoragePipeline {
                                 .is_some_and(|t| t.elapsed() >= Duration::from_millis(50));
                         if worker_set.len() < inflight_cap
                             && ready_to_dispatch
-                            && let Ok(early_budget_permit) =
-                                Arc::clone(&early_response_budget).try_acquire_owned()
+                            && let Ok(early_budget_permit) = Arc::clone(&early_response_budget)
+                                .try_acquire_many_owned(EARLY_STORAGE_WORKER_WORST_CASE_PERMITS)
                             && let Ok(Some((peer_id, connection, permit, tuning, sched_guard))) =
                                 peers.select_snap_peer(&SUPPORTED_SNAP_CAPABILITIES).await
                         {
@@ -4119,7 +4126,9 @@ async fn run_early_storage_batch(
         account_hashes,
         starting_hash: H256::zero(),
         limit_hash: HASH_MAX,
-        response_bytes: tuning.response_bytes,
+        response_bytes: tuning
+            .response_bytes
+            .min(crate::snap::client::MAX_STORAGE_RANGE_REQUEST_BYTES),
     });
 
     let peer_t0 = Instant::now();
@@ -4457,8 +4466,9 @@ mod tests {
         let normal_permits = estimate_snap_verify_permits(&normal_msg).expect("normal fits");
         assert_eq!(normal_permits, 256);
 
-        // 2. Combined maximum payload (65,536 slots + 2 MiB proof = ~136 MiB > 128 MiB ceiling)
-        //    actually activates the per-call ceiling rejection WITHOUT banning as InvalidProof (P1-3 + P1-4)!
+        // 2. Maximum codec-accepted StorageRanges payload (`28,672` slots + `256 KiB` proof =
+        //    ~59 MiB) fits cleanly inside the 128 MiB per-call verify ceiling (zero false peer
+        //    rejections for honest 896 KiB responses!).
         let max_slots = vec![
             (0..MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP)
                 .map(|i| StorageSlot {
@@ -4467,15 +4477,14 @@ mod tests {
                 })
                 .collect(),
         ];
-        let combined_over_ceiling = RLPxMessage::StorageRanges(StorageRanges {
+        let max_valid_storage = RLPxMessage::StorageRanges(StorageRanges {
             id: 2,
             slots: max_slots,
             proof: vec![Bytes::from(vec![0u8; MAX_ACCEPTED_STORAGE_PROOF_BYTES])],
         });
-        assert!(matches!(
-            estimate_snap_verify_permits(&combined_over_ceiling),
-            Err(VerifyFailure::TimeoutOrEmpty)
-        ));
+        let max_valid_permits =
+            estimate_snap_verify_permits(&max_valid_storage).expect("max valid storage fits");
+        assert!(max_valid_permits > normal_permits && max_valid_permits <= 2_048);
 
         // 3. Oversized slot count (> 65,536) is rejected cleanly as TimeoutOrEmpty (no false peer ban).
         let oversized_slots = vec![

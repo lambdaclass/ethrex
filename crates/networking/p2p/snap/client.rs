@@ -143,11 +143,13 @@ const SNAP_VERIFY_BYTES_PER_ENTRY: usize = 2_048;
 
 /// Hard acceptance bounds on decoded `StorageRanges` / `AccountRange` responses enforced BEFORE
 /// allocating `verify_range` key/value/trie scratch (aligned with `rlpx/snap/codec.rs` streaming
-/// decode limits and `MAX_ACCOUNT_RANGE_REQUEST_BYTES = 1 MiB` so honest fast peers never hit the
-/// ceiling or get banned, P1-1 + P1-3 + P1-4).
-pub(crate) const MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP: usize = 65_536;
-pub(crate) const MAX_ACCEPTED_STORAGE_LISTS_PER_RESP: usize = 2_048;
-pub(crate) const MAX_ACCEPTED_STORAGE_PROOF_BYTES: usize = 1024 * 1024;
+/// decode limits, `MAX_ACCOUNT_RANGE_REQUEST_BYTES = 1 MiB`, and
+/// `MAX_STORAGE_RANGE_REQUEST_BYTES = 896 KiB` so honest fast peers never hit the ceiling or get
+/// banned, P1-1 + P1-3 + P1-4).
+pub(crate) const MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP: usize = 28_672;
+pub(crate) const MAX_ACCEPTED_STORAGE_LISTS_PER_RESP: usize = 1_024;
+pub(crate) const MAX_ACCEPTED_STORAGE_PROOF_ELEMENTS: usize = 2_048;
+pub(crate) const MAX_ACCEPTED_STORAGE_PROOF_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_ACCEPTED_ACCOUNTS_PER_RESP: usize = 32_768;
 pub(crate) const MAX_ACCEPTED_ACCOUNT_PROOF_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_ACCEPTED_PROOF_ELEMENTS: usize = 4_096;
@@ -156,6 +158,11 @@ pub(crate) const MAX_ACCEPTED_PROOF_ELEMENTS: usize = 4_096;
 /// EOA ranges (~41 B/acct) yield <= ~26,000 accounts (well below `MAX_ACCEPTED_ACCOUNTS_PER_RESP`
 /// and `CODEC_MAX_ACCOUNTS_PER_RESP`, P1-4).
 pub(crate) const MAX_ACCOUNT_RANGE_REQUEST_BYTES: u64 = 1_048_576;
+
+/// Soft byte cap for outgoing `GetStorageRanges` requests (`896 KiB`), ensuring even minimum-size
+/// 35-byte storage slots yield <= 26,214 slots (< `CODEC_MAX_STORAGE_SLOTS_PER_RESP = 28,672`) and
+/// bounding exact primary+hedge peak memory to `<= 6.50 MiB` (`118` workers in `768 MiB`!).
+pub(crate) const MAX_STORAGE_RANGE_REQUEST_BYTES: u64 = 917_504;
 
 /// Validate decoded response size bounds and compute weighted `SNAP_VERIFY_MEM_BUDGET` permits
 /// (in 64 KiB units) from conservative worst-case trie-verification allocation bounds.
@@ -167,7 +174,7 @@ pub(crate) fn estimate_snap_verify_permits(msg: &RLPxMessage) -> Result<u32, Ver
     let est_bytes = match msg {
         RLPxMessage::StorageRanges(r) => {
             if r.slots.len() > MAX_ACCEPTED_STORAGE_LISTS_PER_RESP
-                || r.proof.len() > MAX_ACCEPTED_PROOF_ELEMENTS
+                || r.proof.len() > MAX_ACCEPTED_STORAGE_PROOF_ELEMENTS
             {
                 return Err(VerifyFailure::TimeoutOrEmpty);
             }
@@ -3763,7 +3770,7 @@ async fn request_storage_ranges_worker(
                 account_hashes: chunk_account_hashes.clone(),
                 starting_hash: start_hash,
                 limit_hash,
-                response_bytes,
+                response_bytes: response_bytes.min(MAX_STORAGE_RANGE_REQUEST_BYTES),
             })
         },
         |msg| {

@@ -204,7 +204,9 @@ pub async fn request_storage_ranges(
                 account_hashes: accounts.clone(),
                 starting_hash: start,
                 limit_hash: HASH_MAX,
-                response_bytes: tuning.response_bytes,
+                response_bytes: tuning
+                    .response_bytes
+                    .min(crate::snap::client::MAX_STORAGE_RANGE_REQUEST_BYTES),
             }),
             tuning.timeout,
         )
