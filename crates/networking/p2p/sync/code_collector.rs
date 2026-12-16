@@ -3,12 +3,12 @@ use crate::snap::telemetry::SNAP_TELEMETRY;
 use crate::snap::{
     async_fs,
     constants::{BYTECODE_CHUNK_SIZE, CODE_HASH_WRITE_BUFFER_SIZE},
-    request_bytecodes, request_bytecodes_speculative_streaming, request_bytecodes_streaming,
+    request_bytecodes_speculative_streaming, request_bytecodes_streaming,
 };
 use crate::sync::SyncError;
 use crate::sync::flat_staging::VerifiedCodeSet;
 use crate::utils::{dump_to_file, get_code_hashes_snapshot_file};
-use ethrex_common::{H256, types::Code};
+use ethrex_common::H256;
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::Store;
 use rustc_hash::FxHashSet;
@@ -27,6 +27,10 @@ const BG_CODE_CHANNEL_CAPACITY: usize = 64;
 /// Maximum consecutive empty/failed retries per chunk in speculative background mode.
 /// Prevents obsolete/abandoned-fork bytecode hashes from stalling sync.
 const SPECULATIVE_BYTECODE_MAX_RETRIES: u8 = 3;
+
+/// Batches of pending code hashes buffered between the spill-file reader and the bytecode
+/// downloader, so reading the spill files never runs far ahead of the network.
+const PENDING_CODE_CHANNEL_CAPACITY: usize = 4;
 
 /// Cap the in-memory dedup set inside the background producer so memory remains strictly bounded.
 const BG_SEEN_CAP: usize = 512_000;
@@ -89,39 +93,61 @@ impl CodeHashCollector {
 
     /// Drain known hashes, skipping any bytecode already persisted in `store`.
     /// Healing can register more code after this pass.
+    ///
+    /// Every hash collected here is required, so the download runs until each is stored. It
+    /// is the bounded streaming downloader that does it: a code hash no peer serves fails the
+    /// call once the download stops making progress, instead of being re-requested forever.
     pub async fn download_pending(
         &mut self,
         peers: &mut PeerHandler,
         store: &Store,
     ) -> Result<(), SyncError> {
+        self.download_pending_via(|first_batch, rx| {
+            download_required_codes_stream(peers, store, first_batch, rx, true)
+        })
+        .await
+    }
+
+    /// [`Self::download_pending`] with the downloader injected. It is handed the hashes not
+    /// seen before, in batches, and is expected to skip those already in the store.
+    async fn download_pending_via<F, Fut>(&mut self, download: F) -> Result<(), SyncError>
+    where
+        F: FnOnce(Vec<H256>, mpsc::Receiver<Vec<H256>>) -> Fut,
+        Fut: std::future::Future<Output = Result<u64, SyncError>>,
+    {
         while !self.disk_tasks.is_empty() {
             self.check_previous_task().await?;
         }
         let files = async_fs::read_dir_paths(&self.snapshots_dir).await?;
-        // The last partial buffer is already in memory. Drain it before
-        // reading the spill files, keeping one network batch across files.
-        let mut pending = std::mem::take(&mut self.buffer)
-            .into_iter()
-            .collect::<Vec<_>>();
-        let mut paths = files.iter();
-        let mut batch = Vec::with_capacity(BYTECODE_CHUNK_SIZE);
-        loop {
-            for hash in pending {
-                if self.seen.insert(hash) && !store.has_account_code(hash)? {
-                    batch.push(hash);
-                    if batch.len() == BYTECODE_CHUNK_SIZE {
-                        download_batch(peers, store, &mut batch).await?;
+        // The last partial buffer is already in memory. It goes first, then the spill files
+        // one at a time, so at most one file is decoded in memory at once.
+        let buffered: Vec<H256> = std::mem::take(&mut self.buffer).into_iter().collect();
+        let (tx, rx) = mpsc::channel::<Vec<H256>>(PENDING_CODE_CHANNEL_CAPACITY);
+        let seen = &mut self.seen;
+        let paths = &files;
+        let feed = async move {
+            let mut pending = buffered;
+            let mut paths = paths.iter();
+            loop {
+                let unseen: Vec<H256> = pending
+                    .into_iter()
+                    .filter(|hash| seen.insert(*hash))
+                    .collect();
+                for batch in unseen.chunks(BYTECODE_CHUNK_SIZE) {
+                    // A closed receiver means the download already ended; its result says why.
+                    if tx.send(batch.to_vec()).await.is_err() {
+                        return Ok::<(), SyncError>(());
                     }
                 }
+                let Some(path) = paths.next() else {
+                    return Ok::<(), SyncError>(());
+                };
+                let contents = async_fs::read_file(path).await?;
+                pending = RLPDecode::decode(&contents)
+                    .map_err(|_| SyncError::CodeHashesSnapshotDecodeError(path.clone()))?;
             }
-            let Some(path) = paths.next() else { break };
-            let contents = async_fs::read_file(path).await?;
-            pending = RLPDecode::decode(&contents)
-                .map_err(|_| SyncError::CodeHashesSnapshotDecodeError(path.clone()))?;
-        }
-        if !batch.is_empty() {
-            download_batch(peers, store, &mut batch).await?;
-        }
+        };
+        tokio::try_join!(feed, download(Vec::new(), rx))?;
         for path in files {
             async_fs::remove_file(&path).await?;
         }
@@ -239,29 +265,6 @@ pub(crate) async fn download_required_codes_stream(
     check_store_presence: bool,
 ) -> Result<u64, SyncError> {
     request_bytecodes_streaming(peers, store, first_batch, rx, check_store_presence).await
-}
-
-async fn download_batch(
-    peers: &mut PeerHandler,
-    store: &Store,
-    hashes: &mut Vec<H256>,
-) -> Result<(), SyncError> {
-    let bytecodes = request_bytecodes(peers, hashes)
-        .await?
-        .ok_or(SyncError::BytecodesNotFound)?;
-    let write_start = Instant::now();
-    store
-        .write_account_code_batch(
-            hashes
-                .drain(..)
-                .zip(bytecodes)
-                // The download worker verified each hash.
-                .map(|(hash, code)| (hash, Code::from_bytecode_unchecked(code, hash)))
-                .collect(),
-        )
-        .await?;
-    SNAP_TELEMETRY.record_disk_write(write_start.elapsed());
-    Ok(())
 }
 
 /// Abort-on-drop guard ensuring an externally aborted `BackgroundCodeDownloader` also aborts
@@ -609,7 +612,11 @@ impl BackgroundCodeDownloader {
 mod tests {
     use super::*;
     use crate::peer_table::PeerTableServer;
+    use crate::snap::client::request_bytecodes_streaming_with_limits;
+    use bytes::Bytes;
+    use ethrex_common::types::Code;
     use ethrex_storage::EngineType;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn streaming_background_code_downloader_respects_gate_dedup_and_clean_cancel() {
@@ -696,5 +703,145 @@ mod tests {
             "spill file must be removed when delete_spilled_after_read == true"
         );
         assert_eq!(bg.cancel_and_drain().await.expect("clean drain"), 0);
+    }
+
+    /// A peer handler whose peer table never gains a peer.
+    fn peerless_handler(store: &Store) -> PeerHandler {
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let node = crate::types::Node::new(
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            30303,
+            30303,
+            crate::utils::public_key_from_signing_key(&signer),
+        );
+        let peer_table = crate::peer_table::PeerTableServer::spawn(
+            node.node_id(),
+            crate::peer_table::TARGET_PEERS,
+            store.clone(),
+        );
+        let blockchain = Arc::new(ethrex_blockchain::Blockchain::default_with_store(
+            store.clone(),
+        ));
+        let ctx = crate::network::P2PContext::new(
+            node.clone(),
+            crate::types::NetworkConfig::from_node(&node),
+            tokio_util::task::TaskTracker::new(),
+            signer,
+            peer_table.clone(),
+            store.clone(),
+            blockchain,
+            "ethrex/pending-code-test".into(),
+            None,
+            1000,
+            100.0,
+        )
+        .expect("ctx");
+        let initiator = crate::rlpx::initiator::RLPxInitiator::spawn(ctx);
+        PeerHandler::new(peer_table, initiator)
+    }
+
+    async fn stored_code(store: &Store) -> H256 {
+        let code = Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xf3]);
+        let code_hash = ethrex_common::utils::keccak(&code);
+        store
+            .write_account_code_batch(vec![(
+                code_hash,
+                Code::from_bytecode_unchecked(code, code_hash),
+            )])
+            .await
+            .expect("seed code");
+        code_hash
+    }
+
+    /// A required code hash that no peer can serve SHALL end the download with a
+    /// recoverable error once it stops making progress, instead of being re-requested
+    /// forever. The spill files stay, since their hashes were not all stored.
+    #[tokio::test]
+    async fn unavailable_code_ends_the_download_instead_of_retrying_forever() {
+        let store = Store::new("", EngineType::InMemory).expect("store");
+        let present = stored_code(&store).await;
+        let missing = H256::repeat_byte(0x42);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut collector = CodeHashCollector::new(dir.path().to_path_buf());
+        collector.add(present);
+        collector.add(missing);
+        let spilled = std::mem::take(&mut collector.buffer);
+        collector.flush_buffer(spilled).await;
+        collector.add(missing);
+        let mut peers = peerless_handler(&store);
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(30),
+            collector.download_pending_via(|first_batch, rx| {
+                request_bytecodes_streaming_with_limits(
+                    &mut peers,
+                    &store,
+                    first_batch,
+                    rx,
+                    true,
+                    4,
+                    Duration::from_millis(50),
+                )
+            }),
+        )
+        .await
+        .expect("the download must give up instead of retrying forever")
+        .expect_err("a code hash no peer serves cannot complete the download");
+        assert!(err.is_recoverable(), "{err:?}");
+        assert!(
+            !async_fs::read_dir_paths(dir.path())
+                .await
+                .expect("read dir")
+                .is_empty(),
+            "spill files are kept when the download fails"
+        );
+    }
+
+    /// Hashes whose code is already stored need no peer: the download completes,
+    /// removes the spill files, and does not hand the same hashes over again.
+    #[tokio::test]
+    async fn stored_codes_complete_without_peers_and_are_not_requested_twice() {
+        let store = Store::new("", EngineType::InMemory).expect("store");
+        let present = stored_code(&store).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut collector = CodeHashCollector::new(dir.path().to_path_buf());
+        collector.add(present);
+        let spilled = std::mem::take(&mut collector.buffer);
+        collector.flush_buffer(spilled).await;
+        collector.add(present);
+        let mut peers = peerless_handler(&store);
+
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            collector.download_pending(&mut peers, &store),
+        )
+        .await
+        .expect("stored codes need no peer")
+        .expect("download completes");
+        assert!(
+            async_fs::read_dir_paths(dir.path())
+                .await
+                .expect("read dir")
+                .is_empty(),
+            "spill files are removed once every hash is stored"
+        );
+
+        // A second pass over the same hash hands the downloader nothing.
+        collector.add(present);
+        let handed = std::sync::Mutex::new(Vec::new());
+        collector
+            .download_pending_via(|first_batch, mut rx| {
+                let handed = &handed;
+                async move {
+                    handed.lock().expect("handed").extend(first_batch);
+                    while let Some(batch) = rx.recv().await {
+                        handed.lock().expect("handed").extend(batch);
+                    }
+                    Ok(0)
+                }
+            })
+            .await
+            .expect("download completes");
+        assert!(handed.into_inner().expect("handed").is_empty());
     }
 }
