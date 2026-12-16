@@ -24,6 +24,7 @@ tokio.workspace = true
 
 [dev-dependencies]
 ethrex-p2p = { path = "../../crates/networking/p2p", features = ["rocksdb", "sync-test"] }
+revm = { version = "43.0.3", default-features = false, features = ["std", "secp256k1", "portable", "blst"] }
 tempfile.workspace = true
 tokio-util = { version = "0.7.15", features = ["rt"] }
 
