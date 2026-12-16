@@ -396,6 +396,14 @@ pub struct NodeRecordPairs {
     pub secp256k1: Option<H264>,
     // https://github.com/ethereum/devp2p/blob/master/enr-entries/eth.md
     pub eth: Option<ForkId>,
+    /// The `eth` entry as a decoded record carried it, RLP-encoded, when that is not what
+    /// [`Self::eth`] alone encodes to.
+    ///
+    /// The entry-value is a list whose first element is the fork id. A reader skips the
+    /// elements after it, but the record's signature covers them, so while its first element
+    /// is still [`Self::eth`], [`Self::encode_pairs`] emits this instead of rebuilding the
+    /// entry, and the record is verified and re-encoded as it was signed.
+    pub eth_entry: Option<Box<[u8]>>,
     // Served snap versions; an empty list means snap/1 only (ethereum/devp2p#286).
     pub snap: Option<Vec<u32>>,
     /// Entries outside the predefined dictionary, kept verbatim.
@@ -444,10 +452,14 @@ impl NodeRecordPairs {
                     // entry-value = [[ forkHash, forkNext ], ...]
                     let decoder = Decoder::new(&value)?;
                     // Here we decode fork-id = [ forkHash, forkNext ]
-                    let (fork_id, decoder) = decoder.decode_field("forkId")?;
+                    let (fork_id, decoder): (ForkId, _) = decoder.decode_field("forkId")?;
 
                     // As per the spec, we should ignore any additional list elements in entry-value
                     decoder.finish_unchecked();
+                    // but the signature covers them, so the entry is kept as it came.
+                    if value != vec![fork_id.clone()].encode_to_vec() {
+                        decoded_pairs.eth_entry = Some(Box::from(value.as_ref()));
+                    }
                     decoded_pairs.eth = Some(fork_id);
                 }
                 // Any other key. Kept verbatim so an entry in a shape we did
@@ -466,12 +478,18 @@ impl NodeRecordPairs {
         // The key/value pairs must be sorted by key and must be unique
         let mut pairs = vec![];
         if let Some(eth) = &self.eth {
-            // Without the Vec wrapper, RLP encoding fork_id directly would produce:
-            // [forkHash, forkNext]
-            // But the spec requires nested lists:
-            // [[forkHash, forkNext]]
-            let eth = vec![eth.clone()];
-            pairs.push(("eth".into(), eth.encode_to_vec().into()));
+            let entry = match &self.eth_entry {
+                // The entry as it was signed, while it still names this fork id.
+                Some(entry) if first_fork_id(entry).as_ref() == Some(eth) => {
+                    Bytes::copy_from_slice(entry)
+                }
+                // Without the Vec wrapper, RLP encoding fork_id directly would produce:
+                // [forkHash, forkNext]
+                // But the spec requires nested lists:
+                // [[forkHash, forkNext]]
+                _ => vec![eth.clone()].encode_to_vec().into(),
+            };
+            pairs.push(("eth".into(), entry));
         }
         if let Some(id) = self.id.as_ref() {
             pairs.push(("id".into(), id.encode_to_vec().into()));
@@ -848,6 +866,12 @@ fn validate_rlp_items(mut items: &[u8]) -> Result<(), RLPDecodeError> {
     Ok(())
 }
 
+/// The fork id an `eth` entry-value starts with, or `None` when it does not start with one.
+fn first_fork_id(entry: &[u8]) -> Option<ForkId> {
+    let (fork_id, _) = Decoder::new(entry).ok()?.decode_field("forkId").ok()?;
+    Some(fork_id)
+}
+
 impl RLPEncode for NodeRecord {
     fn encode(&self, buf: &mut dyn BufMut) {
         structs::Encoder::new(buf)
@@ -1061,6 +1085,13 @@ mod tests {
 
     fn signed_record_of_len(encoded_len: usize) -> NodeRecord {
         sign_unchecked(Some("v4"), pairs_with_filler(filler_for(encoded_len)))
+    }
+
+    /// The `enr:` text of `bytes`, whatever they hold.
+    fn text_of_bytes(bytes: &[u8]) -> String {
+        let text = ethrex_common::base64::encode(bytes);
+        let text = std::str::from_utf8(&text).unwrap();
+        format!("enr:{}", text.trim_end_matches('='))
     }
 
     #[test]
@@ -1422,5 +1453,101 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The bytes of a record of `pairs`, given as they go on the wire, signed by `signer` over
+    /// exactly those bytes: built from the raw pairs, not from [`NodeRecordPairs`].
+    fn wire_record(signer: &SecretKey, seq: u64, pairs: &[(Bytes, Bytes)]) -> Vec<u8> {
+        let mut content = Vec::new();
+        Encoder::new(&mut content)
+            .encode_field(&seq)
+            .encode_key_value_list::<Bytes>(&pairs.to_vec())
+            .finish();
+        let message = secp256k1::Message::from_digest(keccak_hash(&content));
+        let signature = secp256k1::SECP256K1
+            .sign_ecdsa(&message, signer)
+            .serialize_compact();
+        let mut record = Vec::new();
+        Encoder::new(&mut record)
+            .encode_field(&H512(signature))
+            .encode_field(&seq)
+            .encode_key_value_list::<Bytes>(&pairs.to_vec())
+            .finish();
+        record
+    }
+
+    /// The pairs of a v4 record of `signer` at 127.0.0.1:30303, with `extra` added, sorted.
+    fn raw_pairs(signer: &SecretKey, extra: &[(&'static [u8], Vec<u8>)]) -> Vec<(Bytes, Bytes)> {
+        let public_key = PublicKey::from_secret_key(secp256k1::SECP256K1, signer).serialize();
+        let mut pairs: Vec<(Bytes, Bytes)> = vec![
+            ("id".into(), "v4".to_string().encode_to_vec().into()),
+            ("ip".into(), Ipv4Addr::LOCALHOST.encode_to_vec().into()),
+            ("secp256k1".into(), H264(public_key).encode_to_vec().into()),
+            ("udp".into(), 30303u16.encode_to_vec().into()),
+        ];
+        pairs.extend(
+            extra
+                .iter()
+                .map(|(key, value)| (Bytes::from_static(key), Bytes::from(value.clone()))),
+        );
+        pairs.sort_by(|(left, _), (right, _)| left.cmp(right));
+        pairs
+    }
+
+    /// An `eth` entry-value with an element after the fork id, which readers skip.
+    fn extended_eth_entry(fork_id: &ForkId, extension: u64) -> Vec<u8> {
+        let mut entry = Vec::new();
+        Encoder::new(&mut entry)
+            .encode_field(fork_id)
+            .encode_field(&extension)
+            .finish();
+        entry
+    }
+
+    /// A record whose `eth` entry has elements after the fork id verifies over, and re-encodes
+    /// to, the bytes it was signed with; changing those elements breaks the signature.
+    #[test]
+    fn an_extended_eth_entry_is_kept_as_signed() {
+        let signer = test_signer();
+        let fork_id = ForkId {
+            fork_hash: ethrex_common::H32([0xfc, 0x64, 0xec, 0x04]),
+            fork_next: 1_150_000,
+        };
+        let pairs = raw_pairs(&signer, &[(b"eth", extended_eth_entry(&fork_id, 7))]);
+        let wire = wire_record(&signer, 3, &pairs);
+
+        let record = NodeRecord::decode(&wire).unwrap();
+        assert_eq!(record.get_fork_id(), Some(&fork_id));
+        assert!(record.verify_signature());
+        assert_eq!(record.encode_to_vec(), wire);
+        assert!(Node::from_enr_url(&text_of_bytes(&wire)).is_ok());
+        assert_eq!(record.enr_url().unwrap(), text_of_bytes(&wire));
+
+        let mut tampered_pairs = pairs;
+        for (key, value) in &mut tampered_pairs {
+            if key.as_ref() == b"eth" {
+                *value = extended_eth_entry(&fork_id, 8).into();
+            }
+        }
+        // The signature of the original, over the changed entry.
+        let mut tampered = NodeRecord::decode(&wire_record(&signer, 3, &tampered_pairs)).unwrap();
+        tampered.signature = record.signature;
+        assert_eq!(tampered.get_fork_id(), Some(&fork_id));
+        assert!(!tampered.verify_signature());
+
+        // A record that names another fork id no longer carries the entry it received.
+        let other = ForkId {
+            fork_next: 0,
+            ..fork_id
+        };
+        let mut edited = record.pairs().clone();
+        edited.eth = Some(other.clone());
+        let entry = edited
+            .encode_pairs()
+            .into_iter()
+            .find(|(key, _)| key.as_ref() == b"eth")
+            .unwrap()
+            .1;
+        assert_eq!(entry.as_ref(), vec![other].encode_to_vec());
     }
 }
