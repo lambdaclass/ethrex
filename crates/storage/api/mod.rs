@@ -654,10 +654,8 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(())
     }
 
-    /// Durably flushes buffered metadata/WAL writes on graceful shutdown while
-    /// preserving the backend's configured shallow-reorg rollback window (never
-    /// force-committing the non-finalized state tip when doing so would destroy
-    /// post-restart reorg capability).
+    /// Durably flushes buffered metadata/WAL and canonical state on graceful
+    /// shutdown so restarts minimize recovery work. Defaults to [`Self::flush`].
     fn flush_for_shutdown(&self) -> Result<(), StoreError> {
         self.flush()
     }

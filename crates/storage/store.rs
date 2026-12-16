@@ -5013,8 +5013,8 @@ impl Store {
             ack_rx
                 .recv()
                 .map_err(|e| StoreError::Custom(format!("shutdown ack: {e}")))??;
-            // Worker has flushed block data to the WAL/memtables; make it durable
-            // and recovery-free while preserving the configured shallow-reorg window.
+            // Worker has flushed block data to the WAL/memtables; make canonical
+            // metadata and state durable for a clean restart.
             backend.flush_for_shutdown()
         })
         .await
@@ -8920,17 +8920,13 @@ impl Store {
         self.backend.inline_merkle_v2_unsealed_depth()
     }
 
-    /// Configured FCU durable checkpoint lag (in blocks) behind `min(head, flushed_upto)`,
+    /// Default FCU durable checkpoint lag (in blocks) behind `min(head, flushed_upto)`,
     /// strictly bounded below `inline_merkle_v2_rollback_window` so FCU always advances durable
     /// checkpoints before speculative execution can exhaust the rollback window.
     pub fn inline_merkle_v2_fcu_checkpoint_lag(&self) -> u64 {
+        const DEFAULT_ETHREXDB_FCU_CHECKPOINT_LAG: u64 = 16;
         let max_fcu_lag = self.inline_merkle_v2_rollback_window().saturating_sub(1) as u64;
-        std::env::var("ETHREXDB_FCU_CHECKPOINT_LAG")
-            .or_else(|_| std::env::var("ETHREXDB_CHECKPOINT_LAG"))
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(16)
-            .min(max_fcu_lag)
+        DEFAULT_ETHREXDB_FCU_CHECKPOINT_LAG.min(max_fcu_lag)
     }
 
     /// Acquire the exclusive Format v2 branch-mutation lock when running on inline-Merkle v2
