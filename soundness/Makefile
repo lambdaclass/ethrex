@@ -1,5 +1,5 @@
 SHELL := /usr/bin/env bash
-.PHONY: help fmt-check drift-guard tla parallel-equiv backend-equiv vopr vopr-sim vopr-soak planted unsafe-inventory miri fuzz-diff clippy check-all
+.PHONY: help fmt-check drift-guard tla bounded-proofs kani parallel-equiv backend-equiv vopr vopr-sim vopr-soak planted unsafe-inventory miri fuzz-diff clippy check-all
 
 ROOT_DIR := $(abspath $(CURDIR)/..)
 MANIFEST := $(CURDIR)/Cargo.toml
@@ -36,7 +36,9 @@ help:
 	@echo "  fmt-check         Check rustfmt formatting across the soundness workspace"
 	@echo "  drift-guard       Run compile-time enum/constant locks, syn protocol-ordering anchors, TLA+ registry lock, and unsafe-inventory check"
 	@echo "  tla               Run Rust BFS & trace validation tests + real TLA+ TLC model checker (set REQUIRE_TLC=1 to fail closed)"
-	@echo "  parallel-equiv    Run Optimized (pipeline / FlatStateCache / BAL) == Naive Serial equivalence & live reorg suite (incl. RocksDB)"
+	@echo "  bounded-proofs    Run P1.1 bounded arithmetic (u256_div / BN254 Barrett / CLZ / SDIV / EXP) & LEVM BB-IR translation validation suite"
+	@echo "  kani              Run #[cfg(kani)] formal CBMC harnesses in soundness/kani (requires cargo-kani)"
+	@echo "  parallel-equiv    Run P1.1 bounded-proofs + Optimized (pipeline / FlatStateCache / BAL) == Naive Serial equivalence & live reorg suite"
 	@echo "  backend-equiv     Run Cross-Backend Metamorphic Equivalence (P0.G2), Optimization-Independence Matrix (P0.G3), & Real OS SIGKILL Crash Suite (P0.G4)"
 	@echo "  vopr              Run TigerBeetle-style multi-node deterministic VOPR integration tests & 5/5 planted-bug gate"
 	@echo "  vopr-sim          Run spawned 0.9.2 --cfg spawned_sim deterministic L2<->L1 actor simulation tests"
@@ -49,7 +51,7 @@ help:
 	@echo "  check-all         Run fmt-check, drift-guard, tla, parallel-equiv, backend-equiv, vopr, vopr-sim, planted, and clippy"
 
 fmt-check:
-	@$(TOOLCHAIN_ENV); cargo fmt --manifest-path "$(MANIFEST)" -p ethrex-soundness-drift-guard -p ethrex-soundness-tla -p ethrex-soundness-parallel-equiv -p ethrex-soundness-backend-equiv -p ethrex-soundness-vopr --check
+	@$(TOOLCHAIN_ENV); cargo fmt --manifest-path "$(MANIFEST)" -p ethrex-soundness-drift-guard -p ethrex-soundness-tla -p ethrex-soundness-parallel-equiv -p ethrex-soundness-backend-equiv -p ethrex-soundness-vopr -p ethrex-soundness-kani --check
 
 drift-guard:
 	@set -euo pipefail; $(TOOLCHAIN_ENV); \
@@ -70,7 +72,68 @@ drift-guard:
 tla:
 	@$(TOOLCHAIN_ENV); REQUIRE_TLC=$(REQUIRE_TLC) bash "$(CURDIR)/tla/verify_tla.sh"
 
-parallel-equiv:
+bounded-proofs:
+	@set -euo pipefail; $(TOOLCHAIN_ENV); \
+	log=$$(mktemp "$${TMPDIR:-/tmp}/ethrex-bounded-proofs.XXXXXX"); \
+	trap 'rm -f "$$log"' EXIT; \
+	cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-kani --test bounded_arithmetic_proofs | tee "$$log"; \
+	grep -Fq "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;" "$$log" || { echo "ERROR: bounded_arithmetic_proofs did not run all 3 expected tests!" >&2; exit 1; }; \
+	for t in \
+		u256_div_rem_exhaustive_boundaries_and_euclid_identity \
+		u256_addmod_mulmod_and_bn254_barrett_exact_512bit_oracle \
+		levm_arithmetic_opcodes_vs_independent_oracle_and_revm; do \
+		grep -Fxq "test $$t ... ok" "$$log" || { echo "ERROR: required bounded_arithmetic_proofs test did not pass: $$t" >&2; exit 1; }; \
+	done; \
+	ETHREX_REQUIRE_BB_IR=1 env -u ETHREX_REQUIRE_TCO cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-kani --test basic_block_translation_validation | tee "$$log"; \
+	grep -Fq "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;" "$$log" || { echo "ERROR: basic_block_translation_validation (Compiled BB-IR) did not run all 3 expected tests!" >&2; exit 1; }; \
+	for t in \
+		bb_ir_all_microop_fusions_and_peepholes_translation_validation \
+		bb_ir_exact_gas_and_stack_1024_boundary_bailout_parity \
+		bb_ir_seeded_random_program_translation_validation; do \
+		grep -Fxq "test $$t ... ok" "$$log" || { echo "ERROR: required Compiled BB-IR test did not pass: $$t" >&2; exit 1; }; \
+	done; \
+	ETHREX_REQUIRE_TCO=1 env -u ETHREX_REQUIRE_BB_IR cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-kani --features tco --test basic_block_translation_validation | tee "$$log"; \
+	grep -Fq "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;" "$$log" || { echo "ERROR: basic_block_translation_validation (nightly-tco) did not run all 3 expected tests!" >&2; exit 1; }; \
+	for t in \
+		bb_ir_all_microop_fusions_and_peepholes_translation_validation \
+		bb_ir_exact_gas_and_stack_1024_boundary_bailout_parity \
+		bb_ir_seeded_random_program_translation_validation; do \
+		grep -Fxq "test $$t ... ok" "$$log" || { echo "ERROR: required nightly-tco test did not pass: $$t" >&2; exit 1; }; \
+	done; \
+	cargo test --locked --manifest-path "$(ROOT_DIR)/Cargo.toml" -p ethrex-levm --no-default-features --features secp256k1 --lib basic_block::tests::dispatcher_5way_parity_matrix_proves_bb_ir_and_tco_exact_equivalence | tee "$$log"; \
+	grep -Fq "test basic_block::tests::dispatcher_5way_parity_matrix_proves_bb_ir_and_tco_exact_equivalence ... ok" "$$log" || { echo "ERROR: instrumented Compiled BB-IR execution-counter witness test did not pass!" >&2; exit 1; }; \
+	cargo test --locked --manifest-path "$(ROOT_DIR)/Cargo.toml" -p ethrex-levm --lib -- memory::miri_growth_tests::mstore_growth_then_cached_mload_and_mstore tco_dispatch::tests::tco_matches_canonical_on_all_fused_pairs_and_stack_limits | tee "$$log"; \
+	grep -Fq "test result: ok. 2 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: TCO probe & fused-pair differential witness tests did not both pass!" >&2; exit 1; }; \
+	for t in \
+		memory::miri_growth_tests::mstore_growth_then_cached_mload_and_mstore \
+		tco_dispatch::tests::tco_matches_canonical_on_all_fused_pairs_and_stack_limits; do \
+		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required TCO witness test did not pass: $$t" >&2; exit 1; }; \
+	done
+
+kani:
+	@set -euo pipefail; $(TOOLCHAIN_ENV); \
+	if ! command -v cargo-kani >/dev/null 2>&1; then \
+		echo 'ERROR: cargo-kani is not installed on PATH. Install Kani (cargo install --locked kani-verifier && cargo kani setup) to run formal CBMC harnesses.' >&2; \
+		exit 2; \
+	fi; \
+	log=$$(mktemp "$${TMPDIR:-/tmp}/ethrex-kani.XXXXXX"); \
+	trap 'rm -f "$$log"' EXIT; \
+	cargo kani --manifest-path "$(MANIFEST)" -p ethrex-soundness-kani | tee "$$log"; \
+	arch=$$(uname -m); \
+	if [ "$$arch" = "x86_64" ]; then \
+		harnesses="proof_u256_mul_mod_bn254_barrett_exact proof_basic_block_analyze_envelope_soundness"; \
+		expected_count=2; \
+	else \
+		harnesses="proof_u256_div_rem_euclid_identity proof_u256_add_mod_bounds_and_commutativity proof_u256_mul_mod_bn254_barrett_exact proof_u256_mul_mod_general_exact proof_basic_block_analyze_envelope_soundness"; \
+		expected_count=5; \
+	fi; \
+	for h in $$harnesses; do \
+		grep -Fq "$$h" "$$log" || { echo "ERROR: required Kani harness did not run: $$h" >&2; exit 1; }; \
+	done; \
+	passed=$$(grep -c "VERIFICATION:- SUCCESSFUL" "$$log" || true); \
+	[ "$$passed" -eq "$$expected_count" ] || { echo "ERROR: expected $$expected_count Kani VERIFICATION:- SUCCESSFUL results, got $$passed!" >&2; exit 1; }
+
+parallel-equiv: bounded-proofs
 	@set -euo pipefail; $(TOOLCHAIN_ENV); \
 	log=$$(mktemp "$${TMPDIR:-/tmp}/ethrex-parallel-equiv.XXXXXX"); \
 	trap 'rm -f "$$log"' EXIT; \
@@ -241,4 +304,4 @@ fuzz-diff:
 		echo "fuzz-diff planted check script not found"; exit 1; \
 	fi
 
-check-all: fmt-check drift-guard tla parallel-equiv backend-equiv vopr vopr-sim planted clippy
+check-all: fmt-check drift-guard tla bounded-proofs parallel-equiv backend-equiv vopr vopr-sim planted clippy

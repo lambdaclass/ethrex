@@ -115,7 +115,6 @@ use ethrex_soundness_parallel_equiv::{
 use ethrex_storage::api::StorageBackend;
 use ethrex_storage::api::tables::{ACCOUNT_CODE_METADATA, ACCOUNT_CODES, BODIES, HEADERS};
 use ethrex_storage::backend::ethrexdb_hybrid::EthrexDbHybridBackend;
-use ethrex_storage::backend::rocksdb::RocksDBBackend;
 use ethrex_storage::{
     ETHREXDB_CODE_FILENAME, ETHREXDB_PIVOT_MANIFEST_FILENAME, ETHREXDB_PREV_STATE_FILENAME,
     ETHREXDB_STATE_FILENAME, EngineType, Store, StoreConfig,
@@ -579,8 +578,10 @@ fn recompute_storage_mpt_from_scratch(slots: &BTreeMap<H256, U256>) -> H256 {
 }
 
 /// Verify hash-addressed physical `CodeSlab` residency for EVERY live contract code hash:
-/// 1. Opens RocksDB read-only on `ethrexdb_dir` and proves `ACCOUNT_CODES` has `None` for EVERY
-///    live `code_hash` (making RocksDB fallback mathematically impossible).
+/// 1. Queries the live RocksDB `ACCOUNT_CODES` column family directly via
+///    `ethrexdb_backend.begin_locked(ACCOUNT_CODES)` (which delegates straight to RocksDB without
+///    CodeSlab fallback and avoids competing `open_read_only` handles racing against RocksDB
+///    background compaction!) and proves `ACCOUNT_CODES` has `None` for EVERY live `code_hash`.
 /// 2. Queries `ethrexdb_backend.get_raw_code_typed` + `get_pinned_with(ACCOUNT_CODE_METADATA)`
 ///    for EVERY live `code_hash` and asserts exact byte-for-byte, length, and keccak match.
 /// 3. Verifies the managed `ethrexdb.code` file size covers all live bytecodes.
@@ -590,24 +591,18 @@ fn assert_codeslab_hash_addressed_residency(
     ethrexdb_backend: &EthrexDbHybridBackend,
     live_codes: &BTreeMap<H256, Bytes>,
 ) {
-    let rocks_ro = RocksDBBackend::open_read_only(ethrexdb_dir).unwrap_or_else(|e| {
-        panic!(
-            "{label}: RocksDBBackend::open_read_only({}) failed: {e}",
-            ethrexdb_dir.display()
-        )
-    });
-    let rocks_ro_view = rocks_ro
-        .begin_read()
-        .unwrap_or_else(|e| panic!("{label}: rocks_ro.begin_read: {e}"));
+    let rocks_codes_view = ethrexdb_backend
+        .begin_locked(ACCOUNT_CODES)
+        .unwrap_or_else(|e| panic!("{label}: ethrexdb_backend.begin_locked(ACCOUNT_CODES): {e}"));
 
     let mut total_live_bytes = 0u64;
     for (&code_hash, expected_bytes) in live_codes {
         total_live_bytes = total_live_bytes.saturating_add(expected_bytes.len() as u64);
 
         // 1. Prove RocksDB `ACCOUNT_CODES` CF holds NONE of the live bytecodes (zero fallback!).
-        let rocks_entry = rocks_ro_view
-            .get(ACCOUNT_CODES, code_hash.as_bytes())
-            .unwrap_or_else(|e| panic!("{label}: rocks_ro ACCOUNT_CODES({code_hash:#x}): {e}"));
+        let rocks_entry = rocks_codes_view
+            .get(code_hash.as_bytes())
+            .unwrap_or_else(|e| panic!("{label}: rocks ACCOUNT_CODES({code_hash:#x}): {e}"));
         assert!(
             rocks_entry.is_none(),
             "{label}: live bytecode {code_hash:#x} unexpectedly persisted in RocksDB ACCOUNT_CODES instead of CodeSlab-only storage"
@@ -2517,7 +2512,7 @@ fn snap1_real_sync_ethrexdb_v6_lidx_vs_full_sync_metamorphic_equiv() {
 
     // Cold-cache CodeSlab physical residency check: all live stores & P2P actors have exited,
     // so reopening `EthrexDbHybridBackend` starts with 100% empty in-memory caches while
-    // `RocksDBBackend::open_read_only` proves RocksDB `ACCOUNT_CODES` is completely empty!
+    // `begin_locked(ACCOUNT_CODES)` proves RocksDB `ACCOUNT_CODES` is completely empty!
     let (_cold_store, cold_backend) = open_hybrid_store(snap_dir.path());
     assert_codeslab_hash_addressed_residency(
         "snap1_cold_reopen_codeslab_residency",
