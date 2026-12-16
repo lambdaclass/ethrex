@@ -109,8 +109,18 @@ async fn catch_up_via<F>(
 where
     F: Future<Output = Result<ServedBals, PeerHandlerError>>,
 {
-    if to.number <= from.number {
+    if to.hash() == from.hash() {
         return Ok(());
+    }
+    // A different block at the same height or below cannot be reached by
+    // rolling forward: the flat state was built against `from`, and a new
+    // pivot that does not descend from it is a reorg, as `gap_headers` reports
+    // when the walk back from `to` misses `from`.
+    if to.number <= from.number {
+        return Err(SyncError::ChainReorgDetected {
+            expected_parent: from.hash(),
+            actual_parent: to.hash(),
+        });
     }
     let headers = gap_headers(store, from, to)?;
     info!(
@@ -574,6 +584,72 @@ mod tests {
         let diagnostics = diagnostics.read().await;
         assert_eq!(diagnostics.snap2_peer_failures, 1);
         assert_eq!(diagnostics.snap2_blocks_replayed, 3);
+    }
+
+    /// A new pivot that is the old one SHALL need no catch-up. A different
+    /// block at the same height, or one below it, does not descend from the
+    /// block the flat state was built against, and SHALL be reported as a
+    /// reorg instead of being taken as already caught up.
+    #[tokio::test]
+    async fn a_pivot_that_does_not_descend_from_the_old_one_is_a_reorg() {
+        let store = Store::new("memory", EngineType::InMemory).expect("in-memory store");
+        let (_genesis, headers, _bals) = chain(&store, 3).await;
+        let from = headers[1].clone();
+        // A fresh hash cache: the one cloned from `from` would keep its hash.
+        let sibling = BlockHeader {
+            hash: Default::default(),
+            gas_limit: from.gas_limit + 1,
+            ..from.clone()
+        };
+        assert_eq!(sibling.number, from.number);
+        assert_ne!(sibling.hash(), from.hash());
+        let below = headers[0].clone();
+        let table = table_with(&store, &[]).await;
+        let (_dir, flat) = flat_state();
+        let (cursor, diagnostics) = (DownloadCursor::new(1), diagnostics());
+        // No access list is needed in any of these cases; a request would
+        // find no peer and stall the catch-up instead.
+        let no_request = |_pending: Vec<H256>, _exclude: Vec<H256>| async {
+            Ok::<ServedBals, PeerHandlerError>(None)
+        };
+
+        let same = catch_up_via(
+            &store,
+            &table,
+            no_request,
+            &flat,
+            &cursor,
+            &from,
+            &from,
+            &diagnostics,
+        )
+        .await;
+        assert!(same.is_ok(), "{same:?}");
+
+        for to in [&sibling, &below] {
+            let result = catch_up_via(
+                &store,
+                &table,
+                no_request,
+                &flat,
+                &cursor,
+                &from,
+                to,
+                &diagnostics,
+            )
+            .await;
+            match result {
+                Err(SyncError::ChainReorgDetected {
+                    expected_parent,
+                    actual_parent,
+                }) => {
+                    assert_eq!(expected_parent, from.hash());
+                    assert_eq!(actual_parent, to.hash());
+                }
+                other => panic!("expected a reorg for block {}, got {other:?}", to.number),
+            }
+        }
+        assert_eq!(diagnostics.read().await.snap2_bal_requests_sent, 0);
     }
 
     /// With the only peer reporting the first pending list unavailable every
