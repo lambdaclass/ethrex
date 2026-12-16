@@ -390,6 +390,16 @@ impl PhaseCounters {
     }
 }
 
+/// Whether this process has run a sync: a sync step is set, or a sync counter moved.
+fn sync_activity_recorded() -> bool {
+    recorded_sync_activity(METRICS.current_step.get(), PhaseCounters::capture_current())
+}
+
+/// [`sync_activity_recorded`] with the step and counters given.
+fn recorded_sync_activity(step: CurrentStepValue, counters: PhaseCounters) -> bool {
+    step != CurrentStepValue::None || counters != PhaseCounters::default()
+}
+
 #[allow(clippy::as_conversions)]
 pub async fn periodically_show_peer_stats_during_syncing(
     blockchain: Arc<Blockchain>,
@@ -408,7 +418,9 @@ pub async fn periodically_show_peer_stats_during_syncing(
 
     loop {
         if blockchain.is_synced() {
-            if !sync_started_logged {
+            // A sync can start and finish between two samples, before the started banner is
+            // logged; its counters still tell it apart from a node that already had state.
+            if !sync_started_logged && !sync_activity_recorded() {
                 info!("Node already has state; following chain via full sync");
                 return;
             }
@@ -1475,6 +1487,55 @@ mod sync_progress_tests {
         // A near-zero interval is clamped to a second rather than inflating the rate.
         assert_eq!(per_second(500, Duration::from_millis(1)), 500);
         assert_eq!(per_second(0, Duration::ZERO), 0);
+    }
+
+    /// A sync that starts and finishes before the progress loop first samples
+    /// it SHALL still count as a sync that ran, so its final snapshot is
+    /// published: a set step or any moved sync counter tells it apart from a
+    /// node that already had its state, which has neither.
+    #[test]
+    fn a_sync_finished_before_the_first_sample_is_told_apart_from_an_idle_node() {
+        let idle = PhaseCounters::default();
+        assert!(!recorded_sync_activity(CurrentStepValue::None, idle));
+        assert!(recorded_sync_activity(
+            CurrentStepValue::Snap2ReconstructingState,
+            idle
+        ));
+
+        let moved = [
+            PhaseCounters { headers: 1, ..idle },
+            PhaseCounters {
+                accounts: 1,
+                ..idle
+            },
+            PhaseCounters {
+                accounts_inserted: 1,
+                ..idle
+            },
+            PhaseCounters { storage: 1, ..idle },
+            PhaseCounters {
+                storage_inserted: 1,
+                ..idle
+            },
+            PhaseCounters {
+                healed_accounts: 1,
+                ..idle
+            },
+            PhaseCounters {
+                healed_storage: 1,
+                ..idle
+            },
+            PhaseCounters {
+                bytecodes: 1,
+                ..idle
+            },
+        ];
+        for counters in moved {
+            assert!(
+                recorded_sync_activity(CurrentStepValue::None, counters),
+                "{counters:?}"
+            );
+        }
     }
 
     /// Each snap/2 step reports a phase of its own, past the snap/1 numbering
