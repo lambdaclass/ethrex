@@ -9,7 +9,9 @@
 
 use super::test_db::TestDatabase;
 use bytes::Bytes;
-use ethrex_common::tracing::{PrestateResult, StructLoggerEmit, StructLoggerResult};
+use ethrex_common::tracing::{
+    CallTraceFrame, PrestateResult, StructLoggerEmit, StructLoggerResult,
+};
 use ethrex_common::{
     Address, H256, U256,
     types::{
@@ -397,6 +399,93 @@ fn trace_call_calls_decodes_revert_reason() {
     assert_eq!(frame.error.as_deref(), Some("execution reverted"));
     assert_eq!(frame.revert_reason.as_deref(), Some("boom"));
     assert!(!frame.output.is_empty(), "revert data must be surfaced");
+}
+
+/// Bytecode that CODECOPYs a trailing `payload` into memory and REVERTs it.
+fn revert_with_payload_bytecode(payload: &[u8]) -> Vec<u8> {
+    let len = u8::try_from(payload.len()).expect("payload fits in one PUSH1");
+    // 12-byte prologue: CODECOPY(dest=0, off=0x0c, len); REVERT(0, len).
+    let mut code = vec![
+        0x60, len, // PUSH1 len
+        0x60, 0x0c, // PUSH1 12   (code offset where payload starts)
+        0x60, 0x00, // PUSH1 0    (dest)
+        0x39, // CODECOPY
+        0x60, len, // PUSH1 len
+        0x60, 0x00, // PUSH1 0
+        0xfd, // REVERT
+    ];
+    code.extend_from_slice(payload);
+    code
+}
+
+/// ABI-encoded `Error(string)` with `message` (at most 32 bytes): selector, offset
+/// (0x20), length, data padded to one word.
+fn error_string_payload(message: &[u8]) -> Vec<u8> {
+    let mut payload = vec![0x08, 0xc3, 0x79, 0xa0];
+    let mut word = [0u8; 32];
+    word[31] = 0x20;
+    payload.extend_from_slice(&word);
+    word[31] = u8::try_from(message.len()).expect("message fits in one word");
+    payload.extend_from_slice(&word);
+    let mut data = [0u8; 32];
+    data[..message.len()].copy_from_slice(message);
+    payload.extend_from_slice(&data);
+    payload
+}
+
+/// Traces a call into a contract that reverts with `payload` and returns the top frame.
+fn trace_revert(payload: &[u8]) -> CallTraceFrame {
+    let mut db = db_with_contract(revert_with_payload_bytecode(payload));
+    let header = default_header();
+    let tx = call_tx();
+
+    let mut trace = LEVM::trace_call_calls(
+        &mut db,
+        &header,
+        &tx,
+        false,
+        false,
+        0,
+        VMType::L1,
+        &NativeCrypto,
+    )
+    .expect("trace_call_calls should succeed");
+    trace.remove(0)
+}
+
+/// A `Panic(uint256)` revert is reported with a short description of its code.
+/// Code 0x11 is the arithmetic underflow or overflow panic.
+#[test]
+fn trace_call_calls_decodes_panic_revert_reason() {
+    let mut payload = vec![0x4e, 0x48, 0x7b, 0x71];
+    let mut code = [0u8; 32];
+    code[31] = 0x11;
+    payload.extend_from_slice(&code);
+
+    let frame = trace_revert(&payload);
+    assert_eq!(frame.error.as_deref(), Some("execution reverted"));
+    assert_eq!(
+        frame.revert_reason.as_deref(),
+        Some("arithmetic underflow or overflow")
+    );
+}
+
+/// An `Error(string)` revert with an empty message carries no reason, so the frame
+/// must not report a `revertReason`, not even an empty one.
+#[test]
+fn trace_call_calls_omits_empty_error_revert_reason() {
+    let frame = trace_revert(&error_string_payload(b""));
+    assert_eq!(frame.error.as_deref(), Some("execution reverted"));
+    assert!(frame.revert_reason.is_none());
+    let json = serde_json::to_value(&frame).expect("serialize");
+    assert!(json.get("revertReason").is_none());
+}
+
+/// An `Error(string)` revert with a non-empty message still reports that message.
+#[test]
+fn trace_call_calls_keeps_non_empty_error_revert_reason() {
+    let frame = trace_revert(&error_string_payload(b"x"));
+    assert_eq!(frame.revert_reason.as_deref(), Some("x"));
 }
 
 /// A non-revert exceptional halt maps to geth's error wording. `INVALID` (0xfe) →
