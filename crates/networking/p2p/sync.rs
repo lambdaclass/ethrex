@@ -59,6 +59,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 // Re-export types used by submodules
+pub(crate) use snap_sync::AnchoredHistoryResult;
 pub use snap_sync::{
     SnapBlockSyncState, block_is_stale, calculate_staleness_timestamp, update_pivot,
     validate_bytecodes, validate_state_root, validate_storage_root,

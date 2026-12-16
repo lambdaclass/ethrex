@@ -177,6 +177,17 @@ impl SnapBlockSyncState {
         self.verified_canonical_anchor = anchor;
     }
 
+    /// Installs the complete verified header chain and contiguity metadata produced by
+    /// `anchored_history` atomically so subsequent pivot refreshes never fall back to allocating
+    /// a multi-hundred-MiB `HashMap<H256, usize>` over 25M+ headers (P1-2).
+    pub(crate) fn install_anchored_history(&mut self, history: AnchoredHistoryResult) {
+        self.block_hashes = history.block_hashes;
+        self.verified_base_parent = history.verified_base_parent;
+        self.verified_tip = history.verified_tip;
+        self.verified_canonical_anchor = history.verified_canonical_anchor;
+        self.verified_contiguous = history.verified_contiguous;
+    }
+
     /// Seeds a single verified pivot header when recovery targets the current head or retained
     /// checkpoint with no forward header suffix.
     pub(crate) fn seed_single_pivot(&mut self, header: &BlockHeader) {
@@ -836,12 +847,23 @@ fn should_fallback_to_full_sync(
     Ok(head_found || head_close_to_0)
 }
 
+/// Complete verified header chain plus incremental contiguity metadata transferred from
+/// [`anchored_history`] to the active [`SnapBlockSyncState`] on handoff (P1-2).
+#[derive(Debug, Clone)]
+pub(crate) struct AnchoredHistoryResult {
+    pub(crate) block_hashes: Vec<H256>,
+    pub(crate) verified_base_parent: Option<(u64, H256)>,
+    pub(crate) verified_tip: Option<(u64, H256)>,
+    pub(crate) verified_canonical_anchor: Option<(u64, H256)>,
+    pub(crate) verified_contiguous: bool,
+}
+
 /// Account proofs can be fetched before historical headers arrive. No
 /// header checkpoint can be advanced by a pivot change until the original
 /// chain has reached the exact hash supplied by the consensus client.
 struct PendingHistory {
     head: BlockHeader,
-    hashes: tokio::sync::oneshot::Receiver<Vec<H256>>,
+    hashes: tokio::sync::oneshot::Receiver<AnchoredHistoryResult>,
 }
 
 async fn anchored_history(
@@ -850,7 +872,7 @@ async fn anchored_history(
     head: &BlockHeader,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
     sync_target: &super::full::SyncTargetGuard,
-    mut tx: tokio::sync::oneshot::Sender<Vec<H256>>,
+    mut tx: tokio::sync::oneshot::Sender<AnchoredHistoryResult>,
 ) -> Result<(), SyncError> {
     /// Maximum duration `request_headers_at_height` may make zero header progress before we cancel
     /// the stalled fetch and retry (prevents unbounded livelock while completed flat accounts wait
@@ -1135,7 +1157,13 @@ async fn anchored_history(
         height = head.number,
         "Historical headers reached the snap pivot"
     );
-    let _ = tx.send(state.block_hashes);
+    let _ = tx.send(AnchoredHistoryResult {
+        block_hashes: state.block_hashes,
+        verified_base_parent: state.verified_base_parent,
+        verified_tip: state.verified_tip,
+        verified_canonical_anchor: state.verified_canonical_anchor,
+        verified_contiguous: state.verified_contiguous,
+    });
     Ok(())
 }
 
@@ -2733,15 +2761,14 @@ async fn snap_sync_with_history(
             .ok_or(SyncError::CorruptDB)?
     };
 
-    if block_is_stale(&pivot_header)
-        && let Some(history) = pending.take()
-    {
-        block_sync_state.block_hashes = history
-            .hashes
-            .await
-            .map_err(|_| SyncError::NoBlockHeaders)?;
-    }
     while block_is_stale(&pivot_header) {
+        if let Some(history) = pending.take() {
+            let hist = history
+                .hashes
+                .await
+                .map_err(|_| SyncError::NoBlockHeaders)?;
+            block_sync_state.install_anchored_history(hist);
+        }
         pivot_header = update_pivot(
             pivot_header.number,
             pivot_header.timestamp,
@@ -3406,22 +3433,53 @@ async fn snap1_ethrexdb_direct_sync(
         });
 
         if let Some(early_out) = early_res {
-            let early_out = early_out?;
+            let early_out = match early_out {
+                Ok(out) => out,
+                Err(err) => {
+                    if has_pending_history
+                        && !manifest_saved
+                        && let Ok(st) = Arc::try_unwrap(staging)
+                    {
+                        let _ = st.destroy().await;
+                    }
+                    return Err(err);
+                }
+            };
             wait_peer_ms = wait_peer_ms.saturating_add(early_out.stats.wait_peer_ms);
             verify_cpu_ms = verify_cpu_ms.saturating_add(early_out.stats.verify_cpu_ms);
             disk_write_ms = disk_write_ms.saturating_add(early_out.stats.disk_write_ms);
             let early_verified_accounts = early_out.stats.accounts_completed;
             let early_slots = early_out.stats.slots_downloaded;
-            storage_accounts
+            if let Err(e) = storage_accounts
                 .verified_storage_roots
                 .extend_from(early_out.verified_roots)
-                .map_err(|e| SyncError::FileSystem(format!("merge early verified roots: {e}")))?;
+            {
+                if has_pending_history
+                    && !manifest_saved
+                    && let Ok(st) = Arc::try_unwrap(staging)
+                {
+                    let _ = st.destroy().await;
+                }
+                return Err(SyncError::FileSystem(format!(
+                    "merge early verified roots: {e}"
+                )));
+            }
             if !early_out.incomplete_accounts.is_empty() {
                 let incomplete_vec: Vec<H256> = early_out.incomplete_accounts.into_iter().collect();
                 let incomplete_count = incomplete_vec.len();
                 let mut clear_timings = FlatHealingTimings::default();
-                clear_escalated_storage_accounts(&staging, incomplete_vec, &mut clear_timings)
-                    .await?;
+                if let Err(err) =
+                    clear_escalated_storage_accounts(&staging, incomplete_vec, &mut clear_timings)
+                        .await
+                {
+                    if has_pending_history
+                        && !manifest_saved
+                        && let Ok(st) = Arc::try_unwrap(staging)
+                    {
+                        let _ = st.destroy().await;
+                    }
+                    return Err(err);
+                }
                 disk_write_ms = disk_write_ms.saturating_add(clear_timings.disk_write_ms);
                 info!(
                     incomplete_count,
@@ -3439,16 +3497,16 @@ async fn snap1_ethrexdb_direct_sync(
         }
 
         // Do NOT block Bulk Storage waiting for `anchored_history` (`0..pivot` historical headers):
-        // Bulk Storage writes strictly to isolated `snap1_flat_staging` (never touching `store`),
-        // so starting Bulk Storage immediately while headers finish in parallel eliminates 7+ min
-        // of idle wait and keeps the fresh pivot alive. We still poll `history` non-blockingly
-        // (aborting immediately on failure), gate `bg_codes` and `manifest.bin` until `history`
-        // completes, and unconditionally `await` `history` before any `update_pivot`, bytecode
-        // reconciliation, pivot body fetch, or pivot activation.
+        // Bulk Storage writes strictly to isolated `snap1_flat_staging` (leaving incremental
+        // header persistence to `anchored_history` while keeping speculative bytecodes and state
+        // publication strictly gated until headers reach the anchor). We poll `history`
+        // non-blockingly during storage/healing and unconditionally `await` `history` before any
+        // `update_pivot`, first durable manifest on late completion, bytecode reconciliation,
+        // pivot body fetch, or pivot activation.
         if let Some(rx) = history.as_mut() {
             match rx.try_recv() {
-                Ok(hashes) => {
-                    block_sync_state.block_hashes = hashes;
+                Ok(hist) => {
+                    block_sync_state.install_anchored_history(hist);
                     history = None;
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
@@ -3479,8 +3537,8 @@ async fn snap1_ethrexdb_direct_sync(
     // Detached speculative background bytecode downloader: bounded, cancellable, and never
     // blocks pivot refreshes or final activation on obsolete/abandoned-fork code hashes (P0-2).
     // When `anchored_history` is still running concurrently with Bulk Storage, gate `bg_codes`
-    // behind `history_gate_rx` so zero reads/writes touch `store` until headers reach the anchor,
-    // while waking immediately mid-storage the instant headers complete!
+    // behind `history_gate_rx` so zero speculative bytecode reads/writes touch `store` until
+    // headers reach the anchor, waking once headers complete.
     *METRICS.bytecode_download_start_time.lock().await = Some(SystemTime::now());
     let (mut history_gate_tx, history_gate_rx) = if history.is_some() {
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -3488,12 +3546,24 @@ async fn snap1_ethrexdb_direct_sync(
     } else {
         (None, None)
     };
-    let bg_codes = code_hash_collector
+    let bg_codes = match code_hash_collector
         .spawn_background_download_gated(peers.clone(), store.clone(), true, history_gate_rx)
-        .await?;
+        .await
+    {
+        Ok(bg) => bg,
+        Err(err) => {
+            if has_pending_history
+                && !manifest_saved
+                && let Ok(st) = Arc::try_unwrap(staging)
+            {
+                let _ = st.destroy().await;
+            }
+            return Err(err);
+        }
+    };
 
     async fn await_pending_history_ready(
-        history: &mut Option<tokio::sync::oneshot::Receiver<Vec<H256>>>,
+        history: &mut Option<tokio::sync::oneshot::Receiver<AnchoredHistoryResult>>,
         block_sync_state: &mut SnapBlockSyncState,
         history_gate_tx: &mut Option<tokio::sync::oneshot::Sender<()>>,
         diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
@@ -3503,8 +3573,8 @@ async fn snap1_ethrexdb_direct_sync(
         };
         diagnostics.write().await.current_phase = "headers".into();
         match rx.await {
-            Ok(hashes) => {
-                block_sync_state.block_hashes = hashes;
+            Ok(hist) => {
+                block_sync_state.install_anchored_history(hist);
                 if let Some(gate) = history_gate_tx.take() {
                     let _ = gate.send(());
                 }
@@ -4135,7 +4205,7 @@ async fn snap1_ethrexdb_direct_sync(
             initial_clean_empty,
             Some(PendingHistoryBridge::new(
                 &mut history,
-                &mut block_sync_state.block_hashes,
+                block_sync_state,
                 &mut history_gate_tx,
             )),
         )
@@ -4296,6 +4366,12 @@ async fn snap1_ethrexdb_direct_sync(
             }
             Err(err) => {
                 let _ = bg_codes.cancel_and_drain().await;
+                if has_pending_history
+                    && !manifest_saved
+                    && let Ok(st) = Arc::try_unwrap(staging)
+                {
+                    let _ = st.destroy().await;
+                }
                 return Err(err);
             }
         }
@@ -4315,12 +4391,35 @@ async fn snap1_ethrexdb_direct_sync(
             let hash_t0 = Instant::now();
             let staging_for_idx = staging.clone();
             let idx_guard = snap_cycle_barrier(datadir).read_owned().await;
-            let pair = tokio::task::spawn_blocking(move || {
+            let pair = match tokio::task::spawn_blocking(move || {
                 let _guard = idx_guard;
                 staging_for_idx.flush_all_overlays()?;
                 staging_for_idx.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
             })
-            .await??;
+            .await
+            {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    if has_pending_history
+                        && !manifest_saved
+                        && let Ok(st) = Arc::try_unwrap(staging)
+                    {
+                        let _ = st.destroy().await;
+                    }
+                    return Err(err);
+                }
+                Err(join_err) => {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    if has_pending_history
+                        && !manifest_saved
+                        && let Ok(st) = Arc::try_unwrap(staging)
+                    {
+                        let _ = st.destroy().await;
+                    }
+                    return Err(SyncError::from(join_err));
+                }
+            };
             let hash_elapsed = hash_t0.elapsed();
             verify_cpu_ms = verify_cpu_ms
                 .saturating_add(u64::try_from(hash_elapsed.as_millis()).unwrap_or(u64::MAX));
@@ -4339,12 +4438,8 @@ async fn snap1_ethrexdb_direct_sync(
         let mut consecutive_zero_progress_bulk_rounds: u8 = 0;
         let mut heal_group_cursor: usize = 0;
         while !healing_done {
-            if !PendingHistoryBridge::new(
-                &mut history,
-                &mut block_sync_state.block_hashes,
-                &mut history_gate_tx,
-            )
-            .poll_nonblocking()
+            if !PendingHistoryBridge::new(&mut history, block_sync_state, &mut history_gate_tx)
+                .poll_nonblocking()
             {
                 let _ = bg_codes.cancel_and_drain().await;
                 if has_pending_history
@@ -4886,27 +4981,11 @@ async fn snap1_ethrexdb_direct_sync(
             "verified storage roots I/O error during final healing: {err}"
         )));
     }
-    // Reclaim the 16-shard `verified_storage_roots` map (both hot RAM & temporary spill files)
-    // and auxiliary healing sets now that healing is complete and before bytecode reconciliation
-    // + 256-bucket EthrexDB v6 bulk build begin.
-    storage_accounts.verified_storage_roots =
-        crate::sync::verified_roots::VerifiedStorageRoots::new();
-    storage_accounts.clear_auxiliary_flags();
-
-    // Crash-atomic pivot installation ordering (identical guarantees to `b22e5bfc`):
-    // 1. P0-3 + P1-7: Cancel any in-flight speculative bytecode fetches, discard speculative spill
-    //    files (best-effort, NEVER a correctness dependency), stream exact missing required
-    //    bytecodes directly from the final healed flat accounts in bounded 1,000-hash batches,
-    //    download the pivot body, and flush CodeSlab + RocksDB.
-    // 2. Enforce release-mode bytecode completeness while streaming sorted flat shards directly
-    //    into `EthrexDbHybrid::bulk_load_inline_merkle_v2_staged_pivot` (exact root verification +
-    //    post-load Merkle verify + durable pivot manifest).
-    // 3. Commit RocksDB canonical mappings + `flushed_upto` + earliest frontier, complete manifest,
-    //    and only then delete `snap1_flat_staging`.
-    // Strictly await `anchored_history` BEFORE any bytecode reconciliation, pivot body fetch,
-    // EthrexDB v6 bulk build, or canonical pivot activation so `block_sync_state.block_hashes`
-    // holds the complete contiguous `1..=anchor` chain and zero `store` writes occur if header
-    // sync failed or was superseded.
+    // Strictly await `anchored_history` BEFORE committing any late first durable manifest,
+    // reclaiming `verified_storage_roots`, bytecode reconciliation, pivot body fetch, EthrexDB v6
+    // bulk build, or canonical pivot activation (P1-1: guarantees a resumable `manifest.bin`
+    // exists even when history finishes after the final bulk storage round, while preserving
+    // clean unmanifested staging cleanup if header download fails).
     if let Err(err) = await_pending_history_ready(
         &mut history,
         block_sync_state,
@@ -4924,7 +5003,38 @@ async fn snap1_ethrexdb_direct_sync(
         }
         return Err(err);
     }
+    if !manifest_saved
+        && let Err(err) = save_flat_staging_progress(
+            &staging,
+            datadir,
+            genesis_hash,
+            pivot_header,
+            &mut storage_accounts,
+            true,
+        )
+        .await
+    {
+        let _ = bg_codes.cancel_and_drain().await;
+        return Err(err);
+    }
 
+    // Reclaim the 16-shard `verified_storage_roots` map (both hot RAM & temporary spill files)
+    // and auxiliary healing sets now that healing is complete and a durable manifest is committed,
+    // before bytecode reconciliation + 256-bucket EthrexDB v6 bulk build begin.
+    storage_accounts.verified_storage_roots =
+        crate::sync::verified_roots::VerifiedStorageRoots::new();
+    storage_accounts.clear_auxiliary_flags();
+
+    // Crash-atomic pivot installation ordering (identical guarantees to `b22e5bfc`):
+    // 1. P0-3 + P1-7: Cancel any in-flight speculative bytecode fetches, discard speculative spill
+    //    files (best-effort, NEVER a correctness dependency), stream exact missing required
+    //    bytecodes directly from the final healed flat accounts in bounded 1,000-hash batches,
+    //    download the pivot body, and flush CodeSlab + RocksDB.
+    // 2. Enforce release-mode bytecode completeness while streaming sorted flat shards directly
+    //    into `EthrexDbHybrid::bulk_load_inline_merkle_v2_staged_pivot` (exact root verification +
+    //    post-load Merkle verify + durable pivot manifest).
+    // 3. Commit RocksDB canonical mappings + `flushed_upto` + earliest frontier, complete manifest,
+    //    and only then delete `snap1_flat_staging`.
     let bg_verified_codes = bg_codes.verified_codes();
     let spec_codes = bg_codes.cancel_and_drain().await?;
     if let Err(err) = code_hash_collector.clear_spilled().await {
@@ -5589,7 +5699,8 @@ async fn snap1_download_and_heal(
         // before the original history is anchored to the consensus head.
         if let Some(rx) = history {
             diagnostics.write().await.current_phase = "headers".into();
-            block_sync_state.block_hashes = rx.await.map_err(|_| SyncError::NoBlockHeaders)?;
+            let hist = rx.await.map_err(|_| SyncError::NoBlockHeaders)?;
+            block_sync_state.install_anchored_history(hist);
         }
         debug!("Finished downloading account ranges from peers");
 

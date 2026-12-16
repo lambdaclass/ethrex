@@ -1070,7 +1070,7 @@ pub(crate) async fn download_account_ranges(
     block_sync_state: &mut SnapBlockSyncState,
     diagnostics: &std::sync::Arc<tokio::sync::RwLock<crate::sync::SyncDiagnostics>>,
     metadata: Option<(&mut AccountStorageRoots, &mut CodeHashCollector)>,
-    history: &mut Option<tokio::sync::oneshot::Receiver<Vec<H256>>>,
+    history: &mut Option<tokio::sync::oneshot::Receiver<crate::sync::AnchoredHistoryResult>>,
 ) -> Result<bool, SnapError> {
     download_account_ranges_inner(
         peers,
@@ -1103,7 +1103,7 @@ pub(crate) async fn download_account_ranges_to_flat_staging(
     block_sync_state: &mut SnapBlockSyncState,
     diagnostics: &std::sync::Arc<tokio::sync::RwLock<crate::sync::SyncDiagnostics>>,
     metadata: Option<(Option<&mut AccountStorageRoots>, &mut CodeHashCollector)>,
-    history: &mut Option<tokio::sync::oneshot::Receiver<Vec<H256>>>,
+    history: &mut Option<tokio::sync::oneshot::Receiver<crate::sync::AnchoredHistoryResult>>,
 ) -> Result<bool, SnapError> {
     download_account_ranges_inner(
         peers,
@@ -1137,7 +1137,7 @@ async fn download_account_ranges_inner(
     block_sync_state: &mut SnapBlockSyncState,
     diagnostics: &std::sync::Arc<tokio::sync::RwLock<crate::sync::SyncDiagnostics>>,
     mut metadata: Option<(Option<&mut AccountStorageRoots>, &mut CodeHashCollector)>,
-    history: &mut Option<tokio::sync::oneshot::Receiver<Vec<H256>>>,
+    history: &mut Option<tokio::sync::oneshot::Receiver<crate::sync::AnchoredHistoryResult>>,
 ) -> Result<bool, SnapError> {
     let mut single_pivot = true;
     let (start, limit) = range.into_inner();
@@ -1225,8 +1225,8 @@ async fn download_account_ranges_inner(
     loop {
         if let Some(rx) = history.as_mut() {
             match rx.try_recv() {
-                Ok(hashes) => {
-                    block_sync_state.block_hashes = hashes;
+                Ok(hist) => {
+                    block_sync_state.install_anchored_history(hist);
                     *history = None;
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
@@ -1476,7 +1476,7 @@ async fn download_account_ranges_inner(
         if block_is_stale(pivot_header) {
             debug!("Pivot became stale during account range download, updating pivot");
             if let Some(rx) = history.take() {
-                let Ok(hashes) = rx.await else {
+                let Ok(hist) = rx.await else {
                     while let Some(result) = write_set.join_next().await {
                         result??;
                     }
@@ -1484,7 +1484,7 @@ async fn download_account_ranges_inner(
                         "snap header download failed".into(),
                     ));
                 };
-                block_sync_state.block_hashes = hashes;
+                block_sync_state.install_anchored_history(hist);
             }
             single_pivot = false;
             *pivot_header = update_pivot(

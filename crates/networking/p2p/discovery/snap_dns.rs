@@ -337,7 +337,7 @@ pub(crate) async fn bootstrap_and_maintain(table: PeerTable, blockchain: Arc<Blo
             } else {
                 (TOPUP_MAX_QUERIES, TOPUP_MAX_RECORDS, 20)
             };
-            // Single shared round deadline across both trees and any zero-result re-probe.
+            // Single shared round deadline across the walk and any zero-result re-probe.
             let now = Instant::now();
             let round_deadline = now
                 .checked_add(Duration::from_secs(timeout_secs))
@@ -362,8 +362,8 @@ pub(crate) async fn bootstrap_and_maintain(table: PeerTable, blockchain: Arc<Blo
                 .await
             };
 
-            // If both signed trees yielded zero new/newer records without caller cancellation,
-            // clear the identity dedup map (preserving per-domain root sequence rollback guards!),
+            // If the signed tree yielded zero new/newer records without caller cancellation,
+            // clear the identity dedup map (preserving the root sequence rollback guard!),
             // re-prioritize eligible snap contacts, and re-probe strictly within the remaining
             // round query budget and shared round deadline.
             let remaining_round_queries = max_queries.saturating_sub(first_res.queries_used);
@@ -456,7 +456,7 @@ mod tests {
 
     #[test]
     fn seen_reset_and_fast_topup_cadence_prevent_peer_starvation() {
-        // Exhausting the combined trees (`submitted=0, total_seen>0`) MUST reset immediately.
+        // Exhausting the signed tree (`submitted=0, total_seen>0`) MUST reset immediately.
         assert!(should_reset_seen_identities(0, 1_000));
         assert!(should_reset_seen_identities(10, SEEN_RESET_THRESHOLD));
         assert!(!should_reset_seen_identities(10, 500));
