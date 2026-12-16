@@ -534,9 +534,10 @@ async fn init_rpc_api_with_prebound(
     };
 
     // Create SyncManager
-    let syncer = SyncManager::new(
+    let syncer = SyncManager::new_with_snap_version(
         peer_handler.clone(),
         syncmode,
+        opts.snap_version,
         cancel_token.clone(),
         blockchain.clone(),
         store.clone(),

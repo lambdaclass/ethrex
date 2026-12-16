@@ -211,6 +211,7 @@ async fn snap_loopback() {
                 enabled.clone(),
                 recovery,
                 false,
+                crate::sync::SnapVersion::Auto,
                 tokio_util::sync::CancellationToken::new(),
                 hash,
                 Some(probe),

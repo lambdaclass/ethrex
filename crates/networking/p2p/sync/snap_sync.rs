@@ -67,7 +67,7 @@ use crate::utils::{
 };
 
 use super::{
-    AccountStorageRoots, SyncError, snap_cycle_barrier, snap_storage_response_budget,
+    AccountStorageRoots, SnapVersion, SyncError, snap_cycle_barrier, snap_storage_response_budget,
     wait_for_snap_cycle_barrier,
 };
 
@@ -125,6 +125,8 @@ pub struct SnapBlockSyncState {
     /// Tip header of the most recent forward batch staged into `FULLSYNC_HEADERS` while
     /// `persist_checkpoint == false`.
     staged_tip_header: Option<BlockHeader>,
+    /// The snap protocol version this sync uses for state (`--snap-version`).
+    snap_version: SnapVersion,
     store: Store,
 }
 
@@ -145,8 +147,14 @@ impl SnapBlockSyncState {
             publication_cleanup: None,
             persist_checkpoint: true,
             staged_tip_header: None,
+            snap_version: SnapVersion::Auto,
             store,
         }
+    }
+
+    pub(crate) fn with_snap_version(mut self, snap_version: SnapVersion) -> Self {
+        self.snap_version = snap_version;
+        self
     }
 
     pub(crate) fn with_persist_checkpoint(mut self, persist: bool) -> Self {
@@ -1666,6 +1674,7 @@ pub(super) async fn run_overlapped_snap_cycle(
         peers,
         blockchain,
         None,
+        SnapVersion::Auto,
         head,
         store,
         datadir,
@@ -1684,6 +1693,7 @@ async fn run_overlapped_snap_cycle_with_target(
         Arc<std::sync::atomic::AtomicBool>,
         Arc<std::sync::atomic::AtomicBool>,
     )>,
+    snap_version: SnapVersion,
     head: BlockHeader,
     store: &Store,
     datadir: &Path,
@@ -1694,7 +1704,8 @@ async fn run_overlapped_snap_cycle_with_target(
     let mut history_peers = peers.clone();
     let mut state =
         SnapBlockSyncState::with_max_reorg_depth(store.clone(), blockchain.options.max_reorg_depth)
-            .with_target(target.clone());
+            .with_target(target.clone())
+            .with_snap_version(snap_version);
     if let Some((snap_enabled, snap_recovery)) = publication_cleanup {
         state = state.with_publication_cleanup(snap_enabled, snap_recovery, blockchain.clone());
     }
@@ -1766,6 +1777,7 @@ pub(crate) async fn sync_cycle_snap_with_target(
     snap_enabled: Arc<std::sync::atomic::AtomicBool>,
     snap_recovery_in_progress: Arc<std::sync::atomic::AtomicBool>,
     is_escalation_attempt: bool,
+    snap_version: SnapVersion,
     cancel_token: tokio_util::sync::CancellationToken,
     sync_head: H256,
     probe: Option<BlockHeader>,
@@ -1831,6 +1843,7 @@ pub(crate) async fn sync_cycle_snap_with_target(
     // pre-Amsterdam chains.
     let desired_needs_trie_nodes = crate::sync_manager::state_sync_needs_trie_nodes(
         true,
+        snap_version,
         &store.get_chain_config(),
         crate::utils::current_unix_time(),
     );
@@ -1879,6 +1892,7 @@ pub(crate) async fn sync_cycle_snap_with_target(
                     peers,
                     blockchain.clone(),
                     Some((snap_enabled.clone(), snap_recovery_in_progress.clone())),
+                    snap_version,
                     head,
                     &store,
                     datadir,
@@ -1911,6 +1925,7 @@ pub(crate) async fn sync_cycle_snap_with_target(
         is_escalation_attempt,
         uncommitted_escalation,
         desired_needs_trie_nodes,
+        snap_version,
         cancel_token,
         sync_head,
         store,
@@ -2001,6 +2016,7 @@ async fn sequential_snap(
     is_escalation_attempt: bool,
     uncommitted_escalation: bool,
     desired_needs_trie_nodes: bool,
+    snap_version: SnapVersion,
     cancel_token: tokio_util::sync::CancellationToken,
     sync_head: H256,
     store: Store,
@@ -2016,6 +2032,7 @@ async fn sequential_snap(
         SnapBlockSyncState::with_max_reorg_depth(store.clone(), blockchain.options.max_reorg_depth)
             .with_target(target.clone())
             .with_persist_checkpoint(!uncommitted_escalation)
+            .with_snap_version(snap_version)
             .with_publication_cleanup(
                 snap_enabled.clone(),
                 snap_recovery_in_progress.clone(),
@@ -3226,7 +3243,7 @@ async fn snap_sync_with_history(
     // snap/1 or snap/2 for state sync; running both simultaneously is not
     // recommended". snap/2 needs access lists, so it needs a post-Amsterdam
     // pivot and a peer that speaks it.
-    if pivot_header.block_access_list_hash.is_some() && wait_for_snap2_peer(peers).await {
+    if use_snap2_for_state(block_sync_state.snap_version, &pivot_header, peers).await? {
         return snap2_sync(
             peers,
             store,
@@ -8760,7 +8777,6 @@ fn staleness_window() -> u64 {
 /// A post-Amsterdam network is expected to have snap/2 peers, so reaching the
 /// deadline is the unusual case and snap/1 is the fallback.
 async fn wait_for_snap2_peer(peers: &PeerHandler) -> bool {
-    const DEADLINE: Duration = Duration::from_secs(30);
     const POLL: Duration = Duration::from_millis(500);
 
     let start = SystemTime::now();
@@ -8768,14 +8784,75 @@ async fn wait_for_snap2_peer(peers: &PeerHandler) -> bool {
         if snap2_peer_available(peers).await {
             return true;
         }
-        if start.elapsed().is_ok_and(|elapsed| elapsed >= DEADLINE) {
-            warn!(
-                "No snap/2 peer after {}s; falling back to snap/1 trie healing",
-                DEADLINE.as_secs()
-            );
+        if start
+            .elapsed()
+            .is_ok_and(|elapsed| elapsed >= SNAP2_PEER_WAIT)
+        {
             return false;
         }
         tokio::time::sleep(POLL).await;
+    }
+}
+
+/// How long a snap sync waits for a snap/2 peer before deciding there is none.
+const SNAP2_PEER_WAIT: Duration = Duration::from_secs(30);
+
+/// Whether this snap sync downloads state with snap/2 rather than snap/1.
+async fn use_snap2_for_state(
+    snap_version: SnapVersion,
+    pivot_header: &BlockHeader,
+    peers: &PeerHandler,
+) -> Result<bool, SyncError> {
+    select_snap2_for_state(snap_version, pivot_header, || wait_for_snap2_peer(peers)).await
+}
+
+/// [`use_snap2_for_state`] with the wait for a snap/2 peer injected.
+///
+/// Under [`SnapVersion::Auto`] snap/2 is used when the pivot carries a block
+/// access list commitment and a snap/2 peer shows up, and snap/1 otherwise.
+/// The operator pins skip that choice: [`SnapVersion::V1`] never uses snap/2,
+/// and [`SnapVersion::V2`] fails the cycle instead of falling back, so a node
+/// told to use snap/2 never ends up healing tries without saying so.
+async fn select_snap2_for_state<F, Fut>(
+    snap_version: SnapVersion,
+    pivot_header: &BlockHeader,
+    wait_for_peer: F,
+) -> Result<bool, SyncError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let has_access_lists = pivot_header.block_access_list_hash.is_some();
+    match snap_version {
+        SnapVersion::V1 => Ok(false),
+        SnapVersion::Auto => {
+            if !has_access_lists {
+                return Ok(false);
+            }
+            if wait_for_peer().await {
+                return Ok(true);
+            }
+            warn!(
+                "No snap/2 peer after {}s; falling back to snap/1 trie healing",
+                SNAP2_PEER_WAIT.as_secs()
+            );
+            Ok(false)
+        }
+        SnapVersion::V2 => {
+            if !has_access_lists {
+                return Err(SyncError::Snap2Unavailable(format!(
+                    "pivot block {} predates Amsterdam and carries no block access lists",
+                    pivot_header.number
+                )));
+            }
+            if !wait_for_peer().await {
+                return Err(SyncError::Snap2Unavailable(format!(
+                    "no snap/2 peer connected within {}s",
+                    SNAP2_PEER_WAIT.as_secs()
+                )));
+            }
+            Ok(true)
+        }
     }
 }
 
@@ -10628,6 +10705,107 @@ mod block_sync_state_tests {
             out_fresh_stale,
             ColdOverlapProbeOutcome::SupersededOrCancelled
         );
+    }
+}
+
+#[cfg(test)]
+mod snap_version_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn pivot(post_amsterdam: bool) -> BlockHeader {
+        BlockHeader {
+            number: 7,
+            block_access_list_hash: post_amsterdam.then(H256::zero),
+            ..Default::default()
+        }
+    }
+
+    /// Selects the state protocol with a scripted peer wait, returning the
+    /// decision and how many times the wait ran.
+    async fn select(
+        snap_version: SnapVersion,
+        post_amsterdam: bool,
+        peer_arrives: bool,
+    ) -> (Result<bool, SyncError>, usize) {
+        let waits = AtomicUsize::new(0);
+        let decision = select_snap2_for_state(snap_version, &pivot(post_amsterdam), || {
+            waits.fetch_add(1, Ordering::Relaxed);
+            std::future::ready(peer_arrives)
+        })
+        .await;
+        (decision, waits.into_inner())
+    }
+
+    /// The default picks snap/2 only for a post-Amsterdam pivot with a snap/2
+    /// peer, and otherwise falls back to snap/1 as it always has.
+    #[tokio::test]
+    async fn auto_uses_snap2_only_with_access_lists_and_a_peer() {
+        assert!(matches!(
+            select(SnapVersion::Auto, true, true).await,
+            (Ok(true), 1)
+        ));
+        assert!(matches!(
+            select(SnapVersion::Auto, true, false).await,
+            (Ok(false), 1)
+        ));
+        assert!(matches!(
+            select(SnapVersion::Auto, false, true).await,
+            (Ok(false), 0)
+        ));
+    }
+
+    /// Pinned to snap/1, the sync never waits for or uses a snap/2 peer, even
+    /// past Amsterdam.
+    #[tokio::test]
+    async fn v1_never_uses_snap2() {
+        for (post_amsterdam, peer_arrives) in [(true, true), (true, false), (false, true)] {
+            assert!(matches!(
+                select(SnapVersion::V1, post_amsterdam, peer_arrives).await,
+                (Ok(false), 0)
+            ));
+        }
+    }
+
+    /// Pinned to snap/2, the sync uses it when it can and fails the cycle with
+    /// a recoverable error when it cannot, instead of falling back to snap/1.
+    #[tokio::test]
+    async fn v2_fails_instead_of_falling_back() {
+        assert!(matches!(
+            select(SnapVersion::V2, true, true).await,
+            (Ok(true), 1)
+        ));
+
+        let (no_peer, waits) = select(SnapVersion::V2, true, false).await;
+        assert_eq!(waits, 1);
+        let err = no_peer.expect_err("no snap/2 peer must fail the cycle");
+        assert!(matches!(err, SyncError::Snap2Unavailable(_)), "{err:?}");
+        assert!(err.is_recoverable());
+
+        let (pre_fork, waits) = select(SnapVersion::V2, false, true).await;
+        assert_eq!(waits, 0, "a pre-Amsterdam pivot fails before waiting");
+        let err = pre_fork.expect_err("a pre-Amsterdam pivot must fail the cycle");
+        assert!(matches!(err, SyncError::Snap2Unavailable(_)), "{err:?}");
+        assert!(err.is_recoverable());
+    }
+
+    /// The parser accepts exactly the values `--snap-version` documents, and
+    /// prints them back the same way.
+    #[test]
+    fn snap_version_parses_its_cli_values() {
+        for (arg, expected) in [
+            ("auto", SnapVersion::Auto),
+            ("1", SnapVersion::V1),
+            ("2", SnapVersion::V2),
+        ] {
+            let parsed: SnapVersion = arg.parse().expect("valid snap version");
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.to_string(), arg);
+        }
+        for invalid in ["", "0", "3", "v1", "snap/2", "Auto"] {
+            assert!(invalid.parse::<SnapVersion>().is_err(), "{invalid:?}");
+        }
+        assert_eq!(SnapVersion::default(), SnapVersion::Auto);
     }
 }
 

@@ -92,6 +92,47 @@ pub enum SyncMode {
     Snap,
 }
 
+/// Which snap protocol version a snap sync uses for state.
+///
+/// EIP-8189 has a node use either snap/1 or snap/2 for a state sync, not both.
+/// `Auto` picks snap/2 when the pivot is post-Amsterdam and a snap/2 peer
+/// connects, and snap/1 otherwise. The other two pin the choice, for operators
+/// who need one protocol whatever the peer set looks like.
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+pub enum SnapVersion {
+    #[default]
+    Auto,
+    /// snap/1 with trie healing, even on a post-Amsterdam chain.
+    V1,
+    /// snap/2 with block access lists, and no fallback to snap/1.
+    V2,
+}
+
+impl std::fmt::Display for SnapVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SnapVersion::Auto => write!(f, "auto"),
+            SnapVersion::V1 => write!(f, "1"),
+            SnapVersion::V2 => write!(f, "2"),
+        }
+    }
+}
+
+impl std::str::FromStr for SnapVersion {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(SnapVersion::Auto),
+            "1" => Ok(SnapVersion::V1),
+            "2" => Ok(SnapVersion::V2),
+            other => Err(format!(
+                "invalid snap version {other:?}, expected one of auto, 1 or 2"
+            )),
+        }
+    }
+}
+
 /// Controls optional backfill of historical chain data (block bodies + receipts)
 /// for blocks below the snap-sync pivot. Snap sync itself only stores headers
 /// below the pivot; when enabled, a background task fills bodies and receipts
@@ -235,6 +276,8 @@ pub struct Syncer {
     /// committed on disk) and cleared atomically inside the pivot publication commit callback.
     /// Suppresses Snap->Full short-chain fallbacks until Snap finishes publishing a pivot.
     snap_recovery_in_progress: Arc<AtomicBool>,
+    /// The snap protocol version state syncs use (`--snap-version`).
+    snap_version: SnapVersion,
     peers: PeerHandler,
     // Used for cancelling long-living tasks upon shutdown
     cancel_token: CancellationToken,
@@ -246,10 +289,12 @@ pub struct Syncer {
 }
 
 impl Syncer {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         peers: PeerHandler,
         snap_enabled: Arc<AtomicBool>,
         snap_permitted: bool,
+        snap_version: SnapVersion,
         cancel_token: CancellationToken,
         blockchain: Arc<Blockchain>,
         datadir: PathBuf,
@@ -259,12 +304,18 @@ impl Syncer {
             snap_enabled,
             snap_permitted,
             snap_recovery_in_progress: Arc::new(AtomicBool::new(false)),
+            snap_version,
             peers,
             cancel_token,
             blockchain,
             datadir,
             diagnostics,
         }
+    }
+
+    /// The snap protocol version this syncer's state syncs use.
+    pub(crate) fn snap_version(&self) -> SnapVersion {
+        self.snap_version
     }
 
     pub(crate) fn set_snap_recovery_in_progress(&self, active: bool) {
@@ -678,6 +729,7 @@ impl Syncer {
             self.snap_enabled.clone(),
             self.snap_recovery_in_progress.clone(),
             is_escalation_attempt,
+            self.snap_version,
             self.cancel_token.clone(),
             sync_head,
             probe,
@@ -1911,6 +1963,9 @@ pub enum SyncError {
         expected_parent: H256,
         actual_parent: H256,
     },
+    /// `--snap-version 2` pins state sync to snap/2, and this cycle cannot run it.
+    #[error("snap/2 state sync required by --snap-version 2 but unavailable: {0}")]
+    Snap2Unavailable(String),
 }
 
 impl SyncError {
@@ -1986,6 +2041,9 @@ impl SyncError {
             // Retry rather than exit: killing the process does not restore the missing
             // state, and the restart path refuses to boot without it.
             SyncError::StateUnrecoverable | SyncError::TargetSuperseded => true,
+            // Pinned to snap/2 with no way to run it yet: the next cycle tries
+            // again, with a newer pivot and whatever peers have connected.
+            SyncError::Snap2Unavailable(_) => true,
             // PeerHandler handled above by delegation
             SyncError::PeerHandler(_) => unreachable!(),
         }
