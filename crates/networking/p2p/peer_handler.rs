@@ -379,9 +379,9 @@ impl PeerHandler {
 
         let mut downloaded_count = 0_u64;
 
-        // channel to send the tasks to the peers
+        // channel to send the tasks to the peers: (headers, peer_id, startblock, limit, dispatch_gen)
         let (task_sender, mut task_receiver) =
-            tokio::sync::mpsc::channel::<(Vec<BlockHeader>, H256, u64, u64)>(1000);
+            tokio::sync::mpsc::channel::<(Vec<BlockHeader>, H256, u64, u64, u64)>(1000);
 
         let mut current_show = 0;
 
@@ -392,61 +392,91 @@ impl PeerHandler {
         *METRICS.headers_download_start_time.lock().await = Some(SystemTime::now());
 
         const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 512;
-        const MAX_NO_FREE_PEERS_POLLS: usize = 3_000; // ~30s when no peer is in cooldown
+        const MAX_NO_FREE_PEERS_WAIT: Duration = Duration::from_secs(30);
         const MAX_HEADER_BATCH_STALL_DURATION: Duration = Duration::from_secs(90);
         let mut consecutive_empty_chunks = 0usize;
-        let mut no_free_peers_polls = 0usize;
+        let mut no_free_peers_since: Option<Instant> = None;
         let mut last_progress = Instant::now();
         let mut peers_busy = false;
         let mut inflight_tasks = 0usize;
         // Per-batch exponential cooldown for peers returning empty/failed header chunks (e.g.
         // EIP-4444 history-pruned peers returning empty pre-Merge headers):
+        // `(dispatch_gen, failure_count, cooldown_until)`.
         // - Preserves `failure_count` across cooldown expiry (cleared only when the peer serves
-        //   headers) so repeatedly empty peers escalate `5 -> 15 -> 45 -> 120s` instead of
-        //   resetting to the shortest backoff.
-        // - Ignores sibling failures arriving while a peer is ALREADY in an active cooldown so
-        //   concurrent in-flight chunks don't double-penalize one transient burst (P1-4).
-        let mut peer_cooldowns: HashMap<H256, (u32, Instant)> = HashMap::new();
+        //   headers) so repeatedly empty peers escalate `5 -> 15 -> 45 -> 120s`.
+        // - Tags each dispatched chunk with `dispatch_gen`: concurrent sibling failures or delayed
+        //   failures from an already-penalized generation requeue their chunk WITHOUT repeating
+        //   `record_failure`, cooldown escalation, or `consecutive_empty_chunks` (P1-3).
+        let mut peer_cooldowns: HashMap<H256, (u64, u32, Instant)> = HashMap::new();
         while downloaded_count < block_count || !tasks_queue_not_started.is_empty() {
-            // Once all ranges are in flight, there is no work for another
-            // peer. A partial reply will put its suffix back on the queue.
-            if let Some((headers, peer_id, startblock, previous_chunk_limit)) = next_response(
-                &mut task_receiver,
-                tasks_queue_not_started.is_empty(),
-                peers_busy,
+            let stall_elapsed = last_progress.elapsed();
+            if stall_elapsed >= MAX_HEADER_BATCH_STALL_DURATION {
+                warn!(
+                    stall_secs = stall_elapsed.as_secs(),
+                    inflight_tasks,
+                    remaining_chunks = tasks_queue_not_started.len(),
+                    "Aborting block header download after 90s without progress"
+                );
+                return Ok(None);
+            }
+            let remaining_stall = MAX_HEADER_BATCH_STALL_DURATION.saturating_sub(stall_elapsed);
+            // Once all ranges are in flight, wait bounded by `remaining_stall` so a stalled
+            // in-flight worker can never bypass the 90s no-progress ceiling (P2-1).
+            let recv_opt = match tokio::time::timeout(
+                remaining_stall,
+                next_response(
+                    &mut task_receiver,
+                    tasks_queue_not_started.is_empty(),
+                    peers_busy,
+                ),
             )
             .await
+            {
+                Ok(msg) => msg,
+                Err(_) => {
+                    warn!(
+                        stall_secs = last_progress.elapsed().as_secs(),
+                        inflight_tasks,
+                        remaining_chunks = tasks_queue_not_started.len(),
+                        "Aborting block header download after 90s waiting for in-flight chunks"
+                    );
+                    return Ok(None);
+                }
+            };
+            if let Some((headers, peer_id, startblock, previous_chunk_limit, dispatch_gen)) =
+                recv_opt
             {
                 inflight_tasks = inflight_tasks.saturating_sub(1);
                 trace!("We received a download chunk from peer");
                 if headers.is_empty() {
-                    self.peer_table.record_failure(peer_id)?;
                     let now = Instant::now();
-                    let entry = peer_cooldowns.entry(peer_id).or_insert((0, now));
-                    if now >= entry.1 {
+                    let entry = peer_cooldowns.entry(peer_id).or_insert((0, 0, now));
+                    // Only penalize once per dispatch generation so N concurrent in-flight chunks
+                    // to one history-pruned peer count as ONE failure (P1-3).
+                    if dispatch_gen == entry.0 {
+                        self.peer_table.record_failure(peer_id)?;
                         entry.0 = entry.0.saturating_add(1);
-                        let backoff_secs = match entry.0 {
+                        entry.1 = entry.1.saturating_add(1);
+                        let backoff_secs = match entry.1 {
                             1 => 5,
                             2 => 15,
                             3 => 45,
                             _ => 120,
                         };
                         if let Some(until) = now.checked_add(Duration::from_secs(backoff_secs)) {
-                            entry.1 = until;
+                            entry.2 = until;
                         }
-                    }
-                    consecutive_empty_chunks = consecutive_empty_chunks.saturating_add(1);
-                    if consecutive_empty_chunks >= MAX_CONSECUTIVE_EMPTY_CHUNKS
-                        || last_progress.elapsed() >= MAX_HEADER_BATCH_STALL_DURATION
-                    {
-                        warn!(
-                            startblock,
-                            previous_chunk_limit,
-                            consecutive_empty_chunks,
-                            stall_secs = last_progress.elapsed().as_secs(),
-                            "Aborting block header download after repeated empty chunk responses"
-                        );
-                        return Ok(None);
+                        consecutive_empty_chunks = consecutive_empty_chunks.saturating_add(1);
+                        if consecutive_empty_chunks >= MAX_CONSECUTIVE_EMPTY_CHUNKS {
+                            warn!(
+                                startblock,
+                                previous_chunk_limit,
+                                consecutive_empty_chunks,
+                                stall_secs = last_progress.elapsed().as_secs(),
+                                "Aborting block header download after repeated empty chunk responses"
+                            );
+                            return Ok(None);
+                        }
                     }
 
                     debug!("Failed to download chunk from peer. Downloader {peer_id} freed");
@@ -458,7 +488,7 @@ impl PeerHandler {
                 }
                 peer_cooldowns.remove(&peer_id);
                 consecutive_empty_chunks = 0;
-                no_free_peers_polls = 0;
+                no_free_peers_since = None;
                 last_progress = Instant::now();
 
                 let downloaded_headers = u64::try_from(headers.len()).unwrap_or(u64::MAX);
@@ -498,40 +528,64 @@ impl PeerHandler {
                 continue;
             };
             let now = Instant::now();
-            // Keep expired entries in `peer_cooldowns` to preserve escalating failure counts,
-            // while excluding only peers whose cooldown has not yet elapsed.
+            // Keep expired entries in `peer_cooldowns` to preserve escalating failure counts and
+            // dispatch generations, while excluding only peers whose cooldown has not elapsed.
             let excluded: Vec<H256> = peer_cooldowns
                 .iter()
-                .filter_map(|(&id, &(_, until))| (until > now).then_some(id))
+                .filter_map(|(&id, &(_, _, until))| (until > now).then_some(id))
                 .collect();
-            let Some((peer_id, mut connection, permit)) = self
-                .peer_table
-                .get_best_peer_excluding(SUPPORTED_ETH_CAPABILITIES.to_vec(), excluded)
-                .await?
-            else {
+            let remaining_stall =
+                MAX_HEADER_BATCH_STALL_DURATION.saturating_sub(last_progress.elapsed());
+            if remaining_stall.is_zero() {
+                warn!("Aborting block header download after 90s without progress");
+                return Ok(None);
+            }
+            let selected = match tokio::time::timeout(
+                remaining_stall,
+                self.peer_table
+                    .get_best_peer_excluding(SUPPORTED_ETH_CAPABILITIES.to_vec(), excluded),
+            )
+            .await
+            {
+                Ok(res) => res?,
+                Err(_) => {
+                    warn!("Aborting block header download after 90s waiting for peer selection");
+                    return Ok(None);
+                }
+            };
+            let Some((peer_id, mut connection, permit)) = selected else {
                 if inflight_tasks == 0 {
-                    no_free_peers_polls = no_free_peers_polls.saturating_add(1);
+                    let wait_start = *no_free_peers_since.get_or_insert(now);
                     let stall_elapsed = last_progress.elapsed();
                     let next_cooldown_ready = peer_cooldowns
                         .values()
-                        .filter_map(|&(_, until)| (until > now).then_some(until))
+                        .filter_map(|&(_, _, until)| (until > now).then_some(until))
                         .min();
-                    // If peers are merely cooling down and one will wake well within the 90s
-                    // batch stall window, don't discard the accumulated 500k batch at 30s;
-                    // conversely, always abort once the 90s no-progress wall-clock ceiling hits!
+                    // If peers are cooling down and one will wake well within the 90s batch stall
+                    // window, sleep up to that wakeup (capped at 250ms so newly connected peers are
+                    // picked up promptly) instead of discarding the accumulated 500k batch at 30s.
                     let wait_for_cooldown = next_cooldown_ready.is_some_and(|wake| {
                         stall_elapsed.saturating_add(wake.saturating_duration_since(now))
                             < MAX_HEADER_BATCH_STALL_DURATION
                     });
                     if stall_elapsed >= MAX_HEADER_BATCH_STALL_DURATION
-                        || (!wait_for_cooldown && no_free_peers_polls >= MAX_NO_FREE_PEERS_POLLS)
+                        || (!wait_for_cooldown && wait_start.elapsed() >= MAX_NO_FREE_PEERS_WAIT)
                     {
                         warn!(
-                            no_free_peers_polls,
+                            wait_secs = wait_start.elapsed().as_secs(),
                             stall_secs = stall_elapsed.as_secs(),
                             "Aborting block header download after waiting without free peers"
                         );
                         return Ok(None);
+                    }
+                    let sleep_for = next_cooldown_ready
+                        .map_or(Duration::from_millis(50), |wake| {
+                            wake.saturating_duration_since(now)
+                                .min(Duration::from_millis(250))
+                        })
+                        .min(MAX_HEADER_BATCH_STALL_DURATION.saturating_sub(stall_elapsed));
+                    if !sleep_for.is_zero() {
+                        tokio::time::sleep(sleep_for).await;
                     }
                 }
                 if !peers_busy {
@@ -540,9 +594,10 @@ impl PeerHandler {
                 peers_busy = true;
                 continue;
             };
-            no_free_peers_polls = 0;
+            no_free_peers_since = None;
             peers_busy = false;
             inflight_tasks = inflight_tasks.saturating_add(1);
+            let dispatch_gen = peer_cooldowns.get(&peer_id).map_or(0, |&(g, _, _)| g);
             tasks_queue_not_started.pop_front();
             let tx = task_sender.clone();
             debug!("Downloader {peer_id} is now busy");
@@ -562,7 +617,7 @@ impl PeerHandler {
                 .inspect_err(|err| trace!("Sync Log 6: {peer_id} failed to download chunk: {err}"))
                 .unwrap_or_default();
 
-                tx.send((headers, peer_id, startblock, chunk_limit))
+                tx.send((headers, peer_id, startblock, chunk_limit, dispatch_gen))
                     .await
                     .inspect_err(|err| {
                         debug!("Header chunk receiver closed before reply arrived: {err}")

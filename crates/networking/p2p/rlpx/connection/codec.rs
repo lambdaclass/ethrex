@@ -14,7 +14,7 @@ use aes::{
     Aes256Enc,
     cipher::{BlockEncrypt as _, KeyInit as _, KeyIvInit, StreamCipher as _},
 };
-use bytes::{Buf, BytesMut};
+use bytes::BytesMut;
 use ethrex_common::{
     H128, H256,
     utils::{keccak, truncate_array},
@@ -348,18 +348,23 @@ impl Decoder for RLPxCodec {
                 return Ok(None);
             }
 
-            // Use advance to modify src such that it no longer contains
-            // this frame.
-            let mut frame_data = src
-                .get(32..total_message_size)
-                .ok_or_else(|| {
-                    PeerConnectionError::CryptographyError("Invalid frame data length".to_owned())
-                })?
-                .to_vec();
-            src.advance(total_message_size);
+            // Split the complete frame out of `src` in place (zero copy!) so we never retain BOTH
+            // a multi-MiB `BytesMut` receive buffer AND a duplicate `.to_vec()` frame copy during
+            // snappy decompression + RLP decoding (P1-1).
+            let mut raw_frame = src.split_to(total_message_size);
             if src.is_empty() && src.capacity() > MAX_IDLE_BUFFER_CAPACITY {
                 *src = BytesMut::new();
+            } else if !src.is_empty()
+                && src.len() <= MAX_IDLE_BUFFER_CAPACITY
+                && src.capacity() > MAX_IDLE_BUFFER_CAPACITY
+            {
+                // Detach a small trailing partial frame from the oversized backing buffer so
+                // dropping `raw_frame` immediately releases the multi-MiB allocation.
+                *src = BytesMut::from(src.as_ref());
             }
+            let frame_data = raw_frame.get_mut(32..total_message_size).ok_or_else(|| {
+                PeerConnectionError::CryptographyError("Invalid frame data length".to_owned())
+            })?;
 
             // The buffer contains the full message and will be consumed; update the ingress_mac and aes values
             self.ingress_mac = temp_ingress_mac.clone();

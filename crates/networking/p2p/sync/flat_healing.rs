@@ -1481,6 +1481,19 @@ pub(crate) const fn heavy_storage_heal_limits(is_delta_base: bool) -> (usize, u6
     }
 }
 
+#[inline]
+pub(crate) fn should_escalate_heavy_storage_contract(
+    storage_accounts: &AccountStorageRoots,
+    acct: &H256,
+    pending_nodes: usize,
+    account_leafs: u64,
+) -> bool {
+    let is_delta_base = storage_accounts.is_delta_heal_eligible(acct)
+        && !storage_accounts.incomplete_bulk_accounts.contains(acct);
+    let (pending_limit, leaf_limit) = heavy_storage_heal_limits(is_delta_base);
+    pending_nodes > pending_limit || account_leafs > leaf_limit
+}
+
 /// Flush escalated heavy contracts back to bulk `GetStorageRanges` early once this many accumulate.
 const HEAVY_ESCALATION_EARLY_RETURN_BATCH: usize = 64;
 
@@ -2911,10 +2924,12 @@ async fn heal_flat_storage_wave(
                         timings.peak_storage_pending_nodes =
                             timings.peak_storage_pending_nodes.max(pending_nodes);
                     }
-                    let is_delta_base = storage_accounts.is_delta_heal_eligible(&acct)
-                        && !storage_accounts.incomplete_bulk_accounts.contains(&acct);
-                    let (pending_limit, leaf_limit) = heavy_storage_heal_limits(is_delta_base);
-                    if pending_nodes > pending_limit || account_leafs > leaf_limit {
+                    if should_escalate_heavy_storage_contract(
+                        storage_accounts,
+                        &acct,
+                        pending_nodes,
+                        account_leafs,
+                    ) {
                         evicted_accounts.insert(acct);
                         escalated_set.insert(acct);
                         escalated_accounts.push(acct);

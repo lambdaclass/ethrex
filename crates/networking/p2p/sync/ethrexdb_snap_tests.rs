@@ -3676,22 +3676,78 @@ async fn delta_heal_eligible_contract_above_512_nodes_stays_in_delta_heal_withou
         "test must observe active pending storage trie nodes"
     );
 
-    // Deterministic threshold check (P2-1 + P2-3): `is_delta_base` selects (65_536, 131_072),
-    // while incomplete/non-delta contracts keep (512, 2_048).
-    assert_eq!(
-        super::flat_healing::heavy_storage_heal_limits(true),
-        (
+    // Deterministic escalation predicate tests (P2-1 + P2-2):
+    // 1. Ordinary non-delta contract escalates at >512 pending nodes or >2,048 leaves.
+    let ordinary = H256::repeat_byte(0x11);
+    let mut flags = AccountStorageRoots::default();
+    assert!(
+        !super::flat_healing::should_escalate_heavy_storage_contract(&flags, &ordinary, 512, 2_048)
+    );
+    assert!(super::flat_healing::should_escalate_heavy_storage_contract(
+        &flags, &ordinary, 513, 0
+    ));
+    assert!(super::flat_healing::should_escalate_heavy_storage_contract(
+        &flags, &ordinary, 0, 2_049
+    ));
+
+    // 2. Clean `delta_heal_eligible` contract does NOT escalate at 513 pending or 2,049 leaves,
+    //    and only escalates above (65,536 pending / 131,072 leaves).
+    let delta_only = H256::repeat_byte(0x22);
+    flags.mark_delta_heal_eligible(delta_only);
+    assert!(
+        !super::flat_healing::should_escalate_heavy_storage_contract(
+            &flags,
+            &delta_only,
+            513,
+            2_049
+        )
+    );
+    assert!(
+        !super::flat_healing::should_escalate_heavy_storage_contract(
+            &flags,
+            &delta_only,
             super::flat_healing::HEAVY_DELTA_STORAGE_HEAL_PENDING_THRESHOLD,
             super::flat_healing::HEAVY_DELTA_STORAGE_HEAL_LEAF_THRESHOLD,
         )
     );
-    assert_eq!(
-        super::flat_healing::heavy_storage_heal_limits(false),
-        (
-            super::flat_healing::HEAVY_STORAGE_HEAL_PENDING_THRESHOLD,
-            super::flat_healing::HEAVY_STORAGE_HEAL_LEAF_THRESHOLD,
+    assert!(super::flat_healing::should_escalate_heavy_storage_contract(
+        &flags,
+        &delta_only,
+        super::flat_healing::HEAVY_DELTA_STORAGE_HEAL_PENDING_THRESHOLD + 1,
+        0,
+    ));
+    assert!(super::flat_healing::should_escalate_heavy_storage_contract(
+        &flags,
+        &delta_only,
+        0,
+        super::flat_healing::HEAVY_DELTA_STORAGE_HEAL_LEAF_THRESHOLD + 1,
+    ));
+
+    // 3. When BOTH `delta_heal_eligible` AND `incomplete_bulk_accounts` are set simultaneously,
+    //    incomplete provenance overrides delta eligibility and enforces strict (512 / 2,048)!
+    let both_flags = H256::repeat_byte(0x33);
+    flags.mark_delta_heal_eligible(both_flags);
+    flags.incomplete_bulk_accounts.insert(both_flags);
+    assert!(
+        !super::flat_healing::should_escalate_heavy_storage_contract(
+            &flags,
+            &both_flags,
+            512,
+            2_048
         )
     );
+    assert!(super::flat_healing::should_escalate_heavy_storage_contract(
+        &flags,
+        &both_flags,
+        513,
+        0
+    ));
+    assert!(super::flat_healing::should_escalate_heavy_storage_contract(
+        &flags,
+        &both_flags,
+        0,
+        2_049
+    ));
 
     let computed = staging
         .ingest_into_ethrexdb_v6(&client_store, 1, pivot_hash, pivot.header.state_root)

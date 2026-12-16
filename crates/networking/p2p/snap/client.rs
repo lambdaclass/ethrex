@@ -162,7 +162,8 @@ pub(crate) const MAX_ACCOUNT_RANGE_REQUEST_BYTES: u64 = 1_048_576;
 /// Soft byte cap for outgoing `GetStorageRanges` requests (`700 KiB`), ensuring even Geth's
 /// worst-case 10% finish-account slack (`700 KiB × 1.10 = 788,480 B`) at minimum 33 B/slot yields
 /// `<= 23,894` slots (`< CODEC_MAX_STORAGE_SLOTS_PER_RESP = 24,576`) and bounding jemalloc-inclusive
-/// primary+hedge peak memory (including compressed frames) to `<= 9.50 MiB` (`80` workers in `768 MiB`).
+/// primary+hedge peak memory (including in-place 2 MiB receive buffer) to `<= 11.00 MiB` (`69`
+/// workers in `768 MiB`).
 pub(crate) const MAX_STORAGE_RANGE_REQUEST_BYTES: u64 = 716_800;
 
 /// Validate decoded response size bounds and compute weighted `SNAP_VERIFY_MEM_BUDGET` permits

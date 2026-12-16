@@ -1101,20 +1101,22 @@ pub(crate) const MAX_BULK_HEALED_CAP: usize = 1_000_000;
 const MIN_CURSOR_RAW_SCAN_CHUNK: usize = 16_384;
 
 /// Decoupled in-flight network worker cap + codec-enforced peak decoding & response budget:
-/// `rlpx/snap/codec.rs` pre-counts every `StorageRanges` and calls `reserve_exact` once (zero
-/// reallocations!). Outgoing `GetStorageRanges.response_bytes` is clamped to `700 KiB`
-/// (`MAX_STORAGE_RANGE_REQUEST_BYTES`), bounding compressed payload to `1.1875 MiB` (`1.25 MiB`
-/// jemalloc class), decompressed payload to `1.00 MiB`, slots to `24,576` (`<= 1.903 MiB` with
+/// `rlpx/connection/codec.rs` decrypts frames in place via `split_to` (zero `.to_vec()` copy!) and
+/// `rlpx/snap/codec.rs` pre-counts every `StorageRanges` and calls `reserve_exact` once. Outgoing
+/// `GetStorageRanges.response_bytes` is clamped to `700 KiB` (`MAX_STORAGE_RANGE_REQUEST_BYTES`),
+/// bounding the in-place receive `BytesMut` backing buffer to `2.00 MiB` (`<= 1.1875 MiB`
+/// compressed payload), decompressed payload to `1.00 MiB`, slots to `24,576` (`<= 1.903 MiB` with
 /// worst-case 25% jemalloc rounding across `<= 1,024` lists), and proof to `256 KiB` (`<= 0.38 MiB`
-/// strict jemalloc-inclusive worst-case peak INCLUDING live compressed frame & decompressed
-/// buffer is `4.533 MiB <= 4.75 MiB` per message (`<= 9.50 MiB` simultaneous primary and hedge).
-/// Charging `152 × 64 KiB = 9.50 MiB` per hedged worker (`76 × 64 KiB = 4.75 MiB` per unhedged
-/// early worker) against the shared `12,288 × 64 KiB = 768 MiB` per-datadir budget unlocks **80
-/// concurrent hedged workers** (`760 MiB <= 768 MiB`) with ZERO extra RAM!
-const MAX_INFLIGHT_STORAGE_WORKERS: usize = 80;
+/// with rounding): strict jemalloc-inclusive worst-case peak INCLUDING the live `BytesMut` receive
+/// buffer and decompressed buffer is `5.283 MiB <= 5.50 MiB` per message (`<= 11.00 MiB`
+/// simultaneous primary and hedge). Charging `176 × 64 KiB = 11.00 MiB` per hedged worker
+/// (`88 × 64 KiB = 5.50 MiB` per unhedged early worker) against the shared `12,288 × 64 KiB =
+/// 768 MiB` per-datadir budget unlocks **69 concurrent hedged workers** (`759 MiB <= 768 MiB`)
+/// with ZERO extra RAM!
+const MAX_INFLIGHT_STORAGE_WORKERS: usize = 69;
 pub(crate) const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 12_288; // 12,288 * 64 KiB = 768 MiB strict peak
-const STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 152; // 9.50 MiB jemalloc-inclusive primary + hedge peak
-const EARLY_STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 76; // 4.75 MiB jemalloc-inclusive unhedged peak
+const STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 176; // 11.00 MiB jemalloc + BytesMut hedged peak
+const EARLY_STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 88; // 5.50 MiB jemalloc + BytesMut unhedged peak
 
 /// Bounded cross-window cache of cryptographically verified small shared proxy storage tries.
 /// Pre-allocates a fixed `16_384`-entry table (~1.53 MiB buckets + control bytes) and caps
