@@ -180,13 +180,15 @@ pub async fn heal_flat_state_wrap(
                     None,
                     |acct| {
                         idx.invalidate_key(acct);
-                        st.delete_slot_range_cached(
+                        let res = st.delete_slot_range_cached(
                             &mut stor_cache,
                             acct,
                             H256::zero(),
                             H256::repeat_byte(0xff),
                             None,
-                        )
+                        );
+                        stor_cache.clear();
+                        res
                     },
                 )?;
                 Ok(idx)
@@ -634,27 +636,37 @@ fn apply_healed_state_node_cached(
                     |del| {
                         hash_index.invalidate_key(del);
                         deleted_accounts.push(del);
-                        staging.delete_slot_range_cached(
+                        let res = staging.delete_slot_range_cached(
                             stor_cache,
                             del,
                             H256::zero(),
                             H256::repeat_byte(0xff),
                             None,
-                        )
+                        );
+                        stor_cache.clear();
+                        res
                     },
                 )?;
             }
 
-            staging.upsert_account(account_hash, account)?;
+            staging.upsert_account_releasing_caches(
+                acct_cache,
+                stor_cache,
+                account_hash,
+                account,
+            )?;
             hash_index.invalidate_key(account_hash);
             if account.storage_root == *EMPTY_TRIE_HASH {
-                staging.delete_slot_range_cached(
+                acct_cache.clear();
+                let res = staging.delete_slot_range_cached(
                     stor_cache,
                     account_hash,
                     H256::zero(),
                     H256::repeat_byte(0xff),
                     None,
-                )?;
+                );
+                stor_cache.clear();
+                res?;
             }
             upserted_accounts.push((account_hash, account));
             *write_elapsed = write_elapsed.saturating_add(w0.elapsed());
@@ -679,13 +691,15 @@ fn apply_healed_state_node_cached(
                         |del| {
                             hash_index.invalidate_key(del);
                             deleted_accounts.push(del);
-                            staging.delete_slot_range_cached(
+                            let res = staging.delete_slot_range_cached(
                                 stor_cache,
                                 del,
                                 H256::zero(),
                                 H256::repeat_byte(0xff),
                                 None,
-                            )
+                            );
+                            stor_cache.clear();
+                            res
                         },
                     )?;
                 }
@@ -700,13 +714,15 @@ fn apply_healed_state_node_cached(
                         |del| {
                             hash_index.invalidate_key(del);
                             deleted_accounts.push(del);
-                            staging.delete_slot_range_cached(
+                            let res = staging.delete_slot_range_cached(
                                 stor_cache,
                                 del,
                                 H256::zero(),
                                 H256::repeat_byte(0xff),
                                 None,
-                            )
+                            );
+                            stor_cache.clear();
+                            res
                         },
                     )?;
                 }
@@ -747,13 +763,15 @@ fn apply_healed_state_node_cached(
                     staging.inspect_account_branch_cached(acct_cache, path, &actions, |del| {
                         hash_index.invalidate_key(del);
                         deleted_accounts.push(del);
-                        staging.delete_slot_range_cached(
+                        let res = staging.delete_slot_range_cached(
                             stor_cache,
                             del,
                             H256::zero(),
                             H256::repeat_byte(0xff),
                             None,
-                        )
+                        );
+                        stor_cache.clear();
+                        res
                     })?;
                 *verify_elapsed = verify_elapsed.saturating_add(scan_t0.elapsed());
 
@@ -812,13 +830,15 @@ fn apply_healed_state_node_cached(
                         staging.delete_account_range_cached(acct_cache, lo, hi, None, |del| {
                             hash_index.invalidate_key(del);
                             deleted_accounts.push(del);
-                            staging.delete_slot_range_cached(
+                            let res = staging.delete_slot_range_cached(
                                 stor_cache,
                                 del,
                                 H256::zero(),
                                 H256::repeat_byte(0xff),
                                 None,
-                            )
+                            );
+                            stor_cache.clear();
+                            res
                         })?;
                         *write_elapsed = write_elapsed.saturating_add(w0.elapsed());
                         continue;
@@ -2810,6 +2830,9 @@ async fn heal_flat_storage_wave(
                                 processed_deltas.push((acct, added));
                             }
 
+                            // Release cached storage readers BEFORE flushing the final write batch
+                            // so tight `RLIMIT_NOFILE` never starves overlay flushes.
+                            drop(stor_cache);
                             let w0 = Instant::now();
                             st.apply_storage_heal_write_batch(&mut write_batch)?;
                             write_elapsed = write_elapsed.saturating_add(w0.elapsed());
@@ -3056,6 +3079,9 @@ fn apply_healed_storage_node(
         pending_reqs,
         &mut verify_elapsed,
     )?;
+    // Release cached storage readers BEFORE flushing the final write batch so tight
+    // `RLIMIT_NOFILE` never starves overlay flushes.
+    drop(stor_cache);
     let w0 = Instant::now();
     staging.apply_storage_heal_write_batch(&mut write_batch)?;
     timings.verify_cpu_ms += verify_elapsed.as_millis() as u64;
