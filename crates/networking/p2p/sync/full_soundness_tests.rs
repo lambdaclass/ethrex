@@ -1056,3 +1056,174 @@ async fn full_sync_download_hint_cannot_replace_canonical_head() {
         "non-explicit newPayload download hint must never replace canonical head"
     );
 }
+
+#[tokio::test]
+async fn acquire_fcu_for_snap_pivot_retries_transient_inconclusive_and_honors_cancel_and_epoch() {
+    use crate::network::P2PContext;
+    use crate::peer_table::PeerTableServer;
+    use crate::rlpx::initiator::RLPxInitiator;
+    use crate::sync_manager::SyncTargetState;
+    use crate::types::{NetworkConfig, Node};
+    use crate::utils::public_key_from_signing_key;
+    use bytes::Bytes;
+    use ethrex_common::types::Genesis;
+    use ethrex_storage::EngineType;
+    use std::net::Ipv4Addr;
+    use tokio_util::task::TaskTracker;
+
+    let mut store = Store::new("", EngineType::InMemory).expect("in-memory store");
+    store
+        .add_initial_state(Genesis::default())
+        .await
+        .expect("genesis");
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    let pivot = BlockHeader {
+        parent_hash: genesis.hash(),
+        number: 1,
+        state_root: genesis.state_root,
+        timestamp: genesis.timestamp + 12,
+        extra_data: Bytes::from(vec![0x11]),
+        ..Default::default()
+    };
+    let tip = BlockHeader {
+        parent_hash: pivot.hash(),
+        number: 2,
+        state_root: genesis.state_root,
+        timestamp: pivot.timestamp + 12,
+        extra_data: Bytes::from(vec![0x22]),
+        ..Default::default()
+    };
+    // Only seed `pivot` initially; `tip` is temporarily missing (simulating a peer miss on a
+    // brand-new head block right after EthrexDB finished building & verifying).
+    store
+        .add_block_headers(vec![pivot.clone()])
+        .await
+        .expect("seed pivot");
+
+    let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+    let node = Node::new(
+        Ipv4Addr::LOCALHOST.into(),
+        30303,
+        30303,
+        public_key_from_signing_key(&signer),
+    );
+    let table = PeerTableServer::spawn(node.node_id(), 10, store.clone());
+    let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
+    let ctx = P2PContext::new(
+        node.clone(),
+        NetworkConfig::from_node(&node),
+        TaskTracker::new(),
+        signer,
+        table.clone(),
+        store.clone(),
+        blockchain,
+        "ethrex/snap-pivot-retry-test".into(),
+        None,
+        1000,
+        100.0,
+    )
+    .expect("ctx");
+    let initiator = RLPxInitiator::spawn(ctx);
+    let mut peers = PeerHandler::new(table, initiator);
+
+    let epoch = store.fcu_epoch();
+    let shared = Arc::new(arc_swap::ArcSwap::from_pointee(SyncTargetState {
+        rev: 1,
+        epoch,
+        head: tip.hash(),
+        is_explicit_fcu: true,
+    }));
+    let target = SyncTargetGuard::with_shared_target(epoch, 1, pivot.hash(), true, shared.clone());
+
+    // 1. Offline peerless lookup (`peers = None`) with unchanged rev returns immediately.
+    let t0 = Instant::now();
+    let offline = target
+        .acquire_fcu_for_snap_pivot(&store, None, pivot.hash(), pivot.number)
+        .await
+        .expect("offline lookup");
+    assert!(matches!(offline, SnapPivotLockOutcome::Inconclusive));
+    assert!(
+        t0.elapsed() < Duration::from_millis(150),
+        "peerless unchanged-rev Inconclusive must not sleep"
+    );
+
+    // 2. With peers present, transient missing head recovers cleanly once available on retry
+    // instead of immediately discarding a verified Snap DB on attempt 0.
+    let store_writer = store.clone();
+    let tip_clone = tip.clone();
+    let writer_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        store_writer
+            .add_block_headers(vec![tip_clone])
+            .await
+            .expect("insert tip");
+    });
+    let recovered = target
+        .acquire_fcu_for_snap_pivot(&store, Some(&mut peers), pivot.hash(), pivot.number)
+        .await
+        .expect("transient retry lookup");
+    writer_task.await.expect("writer task");
+    match recovered {
+        SnapPivotLockOutcome::Approved(guard, rev) => {
+            assert_eq!(rev, 1);
+            drop(guard);
+        }
+        other => panic!(
+            "expected Approved after transient Inconclusive recovery, got {}",
+            match other {
+                SnapPivotLockOutcome::Approved(_, _) => "Approved",
+                SnapPivotLockOutcome::CompetingBranch(_) => "CompetingBranch",
+                SnapPivotLockOutcome::Inconclusive => "Inconclusive",
+            }
+        ),
+    }
+
+    // 3. Cancellation exits backoff promptly (well under full retry budget).
+    let missing_hash = H256::from_low_u64_be(0xdead_beef);
+    shared.store(Arc::new(SyncTargetState {
+        rev: 2,
+        epoch,
+        head: missing_hash,
+        is_explicit_fcu: true,
+    }));
+    let cancel_token = CancellationToken::new();
+    let cancel_target = target.clone().with_cancel_token(cancel_token.clone());
+    let cancel_clone = cancel_token.clone();
+    let cancel_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel_clone.cancel();
+    });
+    let t_cancel = Instant::now();
+    let cancelled = cancel_target
+        .acquire_fcu_for_snap_pivot(&store, Some(&mut peers), pivot.hash(), pivot.number)
+        .await
+        .expect("cancelled lookup");
+    cancel_task.await.expect("cancel task");
+    assert!(matches!(cancelled, SnapPivotLockOutcome::Inconclusive));
+    assert!(
+        t_cancel.elapsed() < Duration::from_millis(500),
+        "cancellation must abort Inconclusive retry backoff promptly"
+    );
+
+    // 4. Authoritative `fcu_epoch` advance exits backoff promptly.
+    let store_epoch = store.clone();
+    let pivot_hash = pivot.hash();
+    let epoch_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        store_epoch
+            .forkchoice_update(vec![(1, pivot_hash)], 1, pivot_hash, None, None)
+            .await
+            .expect("bump fcu_epoch");
+    });
+    let t_epoch = Instant::now();
+    let epoch_out = target
+        .acquire_fcu_for_snap_pivot(&store, Some(&mut peers), pivot.hash(), pivot.number)
+        .await
+        .expect("epoch-bumped lookup");
+    epoch_task.await.expect("epoch task");
+    assert!(matches!(epoch_out, SnapPivotLockOutcome::Inconclusive));
+    assert!(
+        t_epoch.elapsed() < Duration::from_millis(500),
+        "fcu_epoch advance must abort Inconclusive retry backoff promptly"
+    );
+}

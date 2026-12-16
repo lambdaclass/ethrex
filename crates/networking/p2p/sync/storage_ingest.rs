@@ -1358,7 +1358,7 @@ impl StagingPendingStorageCursor {
     /// exhausts, reuses `cycle_guard` when supplied (avoiding nested `snap_cycle_barrier` read
     /// acquisition behind a queued barrier writer, P2-5), and commits cursor advancement ONLY on
     /// `Ok` return (P2-5). Streaming 8 wave shards per refill spreads active work across up to 8
-    /// `ParallelFlatStorageWriters` shard tasks without extra pre-grouping copies (P2-6).
+    /// `ParallelFlatStorageWriters` shard tasks per wave without extra pre-grouping copies (P2-6).
     async fn next_pending_batch(
         &mut self,
         staging: &Arc<SnapFlatStaging>,
