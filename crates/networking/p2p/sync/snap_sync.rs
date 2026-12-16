@@ -57,9 +57,9 @@ use crate::sync::snap2::{
     generate::{reconstruct_and_stage_ethrexdb_pivot, reconstruct_and_verify_staged_pivot},
 };
 use crate::sync::storage_ingest::{
-    CleanEmptyScope, EarlyFlatStoragePipeline, ParallelFlatAccountWriters,
+    CleanEmptyScope, EarlyFlatStoragePipeline, ParallelFlatAccountWriters, PendingHistoryBridge,
     StagingPendingStorageCursor, StorageRangeDeferralMode, stream_storage_ranges_flat,
-    stream_storage_ranges_flat_with_cursor,
+    stream_storage_ranges_flat_with_cursor_and_history,
 };
 use crate::utils::{
     current_unix_time, get_account_state_snapshots_dir, get_account_storages_snapshots_dir,
@@ -3151,6 +3151,7 @@ async fn snap1_ethrexdb_direct_sync(
     let mut single_pivot = true;
 
     let has_resumed_manifest = resumed_progress.is_some();
+    let mut manifest_saved = has_resumed_manifest;
     let resumed_accounts = resumed_progress
         .as_ref()
         .is_some_and(|p| p.accounts_complete);
@@ -3437,12 +3438,21 @@ async fn snap1_ethrexdb_direct_sync(
             }
         }
 
-        // Wait for history anchor before writing anything into the target `store`.
-        if let Some(rx) = history {
-            diagnostics.write().await.current_phase = "headers".into();
-            match rx.await {
-                Ok(hashes) => block_sync_state.block_hashes = hashes,
-                Err(_) => {
+        // Do NOT block Bulk Storage waiting for `anchored_history` (`0..pivot` historical headers):
+        // Bulk Storage writes strictly to isolated `snap1_flat_staging` (never touching `store`),
+        // so starting Bulk Storage immediately while headers finish in parallel eliminates 7+ min
+        // of idle wait and keeps the fresh pivot alive. We still poll `history` non-blockingly
+        // (aborting immediately on failure), gate `bg_codes` and `manifest.bin` until `history`
+        // completes, and unconditionally `await` `history` before any `update_pivot`, bytecode
+        // reconciliation, pivot body fetch, or pivot activation.
+        if let Some(rx) = history.as_mut() {
+            match rx.try_recv() {
+                Ok(hashes) => {
+                    block_sync_state.block_hashes = hashes;
+                    history = None;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                     if let Ok(st) = Arc::try_unwrap(staging) {
                         let _ = st.destroy().await;
                     }
@@ -3452,23 +3462,60 @@ async fn snap1_ethrexdb_direct_sync(
         }
 
         account_download_ms = u64::try_from(acct_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-        save_flat_staging_progress(
-            &staging,
-            datadir,
-            genesis_hash,
-            pivot_header,
-            &mut storage_accounts,
-            true,
-        )
-        .await?;
+        if history.is_none() {
+            save_flat_staging_progress(
+                &staging,
+                datadir,
+                genesis_hash,
+                pivot_header,
+                &mut storage_accounts,
+                true,
+            )
+            .await?;
+            manifest_saved = true;
+        }
     }
 
     // Detached speculative background bytecode downloader: bounded, cancellable, and never
     // blocks pivot refreshes or final activation on obsolete/abandoned-fork code hashes (P0-2).
+    // When `anchored_history` is still running concurrently with Bulk Storage, gate `bg_codes`
+    // behind `history_gate_rx` so zero reads/writes touch `store` until headers reach the anchor,
+    // while waking immediately mid-storage the instant headers complete!
     *METRICS.bytecode_download_start_time.lock().await = Some(SystemTime::now());
+    let (mut history_gate_tx, history_gate_rx) = if history.is_some() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let bg_codes = code_hash_collector
-        .spawn_background_download(peers.clone(), store.clone(), true)
+        .spawn_background_download_gated(peers.clone(), store.clone(), true, history_gate_rx)
         .await?;
+
+    async fn await_pending_history_ready(
+        history: &mut Option<tokio::sync::oneshot::Receiver<Vec<H256>>>,
+        block_sync_state: &mut SnapBlockSyncState,
+        history_gate_tx: &mut Option<tokio::sync::oneshot::Sender<()>>,
+        diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+    ) -> Result<(), SyncError> {
+        let Some(rx) = history.take() else {
+            return Ok(());
+        };
+        diagnostics.write().await.current_phase = "headers".into();
+        match rx.await {
+            Ok(hashes) => {
+                block_sync_state.block_hashes = hashes;
+                if let Some(gate) = history_gate_tx.take() {
+                    let _ = gate.send(());
+                }
+                Ok(())
+            }
+            Err(_) => {
+                *history_gate_tx = None;
+                Err(SyncError::NoBlockHeaders)
+            }
+        }
+    }
 
     // P0 #1 + P0 #3 + P1: Pivot-decoupled parallel 16-shard flat storage download loop.
     let stor_t0 = Instant::now();
@@ -3502,9 +3549,27 @@ async fn snap1_ethrexdb_direct_sync(
     while !disk_cursor.is_exhausted() || !storage_accounts.accounts_with_storage_root.is_empty() {
         let is_stale = block_is_stale(pivot_header) || last_round_pivot_went_stale;
         let proactive_entry_refresh = !is_stale
+            && history.is_none()
             && storage_attempts == 0
             && pivot_needs_proactive_storage_refresh(pivot_header, current_unix_time());
         if is_stale {
+            if let Err(err) = await_pending_history_ready(
+                &mut history,
+                block_sync_state,
+                &mut history_gate_tx,
+                diagnostics,
+            )
+            .await
+            {
+                let _ = bg_codes.cancel_and_drain().await;
+                if has_pending_history
+                    && !manifest_saved
+                    && let Ok(st) = Arc::try_unwrap(staging)
+                {
+                    let _ = st.destroy().await;
+                }
+                return Err(err);
+            }
             let old_pivot = pivot_header.number;
             let pivot_age_s = current_unix_time().saturating_sub(pivot_header.timestamp);
             info!(
@@ -3617,9 +3682,8 @@ async fn snap1_ethrexdb_direct_sync(
                 // P1-3: Bind the active cursor position during mid-storage state heal so untouched
                 // ahead-of-cursor accounts are NOT inserted into `healed_accounts` only to be
                 // discarded during reconciliation.
-                let (c_shard, c_key) = disk_cursor.position();
                 storage_accounts.initial_bulk_cursor =
-                    Some((c_shard, c_key, !has_resumed_manifest));
+                    Some((disk_cursor.position(), !has_resumed_manifest));
                 let state_res = heal_flat_state_wrap(
                     pivot_header.state_root,
                     &staging,
@@ -4060,7 +4124,7 @@ async fn snap1_ethrexdb_direct_sync(
             CleanEmptyScope::None
         };
         let cursor_before = disk_cursor.position();
-        match stream_storage_ranges_flat_with_cursor(
+        match stream_storage_ranges_flat_with_cursor_and_history(
             peers,
             &mut storage_accounts,
             Some(&mut disk_cursor),
@@ -4069,10 +4133,25 @@ async fn snap1_ethrexdb_direct_sync(
             deferral_mode,
             replace_existing,
             initial_clean_empty,
+            Some(PendingHistoryBridge::new(
+                &mut history,
+                &mut block_sync_state.block_hashes,
+                &mut history_gate_tx,
+            )),
         )
         .await
         {
             Ok(round_stats) => {
+                if round_stats.history_failed {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    if has_pending_history
+                        && !manifest_saved
+                        && let Ok(st) = Arc::try_unwrap(staging)
+                    {
+                        let _ = st.destroy().await;
+                    }
+                    return Err(SyncError::NoBlockHeaders);
+                }
                 wait_peer_ms = wait_peer_ms.saturating_add(round_stats.wait_peer_ms);
                 verify_cpu_ms = verify_cpu_ms.saturating_add(round_stats.verify_cpu_ms);
                 disk_write_ms = disk_write_ms.saturating_add(round_stats.disk_write_ms);
@@ -4080,18 +4159,21 @@ async fn snap1_ethrexdb_direct_sync(
                     downloaded_storage_accounts.saturating_add(round_stats.accounts_completed);
                 downloaded_storage_slots =
                     downloaded_storage_slots.saturating_add(round_stats.slots_downloaded);
-                if let Err(err) = save_flat_staging_progress(
-                    &staging,
-                    datadir,
-                    genesis_hash,
-                    pivot_header,
-                    &mut storage_accounts,
-                    true,
-                )
-                .await
-                {
-                    let _ = bg_codes.cancel_and_drain().await;
-                    return Err(err);
+                if history.is_none() {
+                    if let Err(err) = save_flat_staging_progress(
+                        &staging,
+                        datadir,
+                        genesis_hash,
+                        pivot_header,
+                        &mut storage_accounts,
+                        true,
+                    )
+                    .await
+                    {
+                        let _ = bg_codes.cancel_and_drain().await;
+                        return Err(err);
+                    }
+                    manifest_saved = true;
                 }
                 last_round_pivot_went_stale = round_stats.pivot_went_stale;
                 let mut flush_drained_healed = false;
@@ -4257,7 +4339,40 @@ async fn snap1_ethrexdb_direct_sync(
         let mut consecutive_zero_progress_bulk_rounds: u8 = 0;
         let mut heal_group_cursor: usize = 0;
         while !healing_done {
+            if !PendingHistoryBridge::new(
+                &mut history,
+                &mut block_sync_state.block_hashes,
+                &mut history_gate_tx,
+            )
+            .poll_nonblocking()
+            {
+                let _ = bg_codes.cancel_and_drain().await;
+                if has_pending_history
+                    && !manifest_saved
+                    && let Ok(st) = Arc::try_unwrap(staging)
+                {
+                    let _ = st.destroy().await;
+                }
+                return Err(SyncError::NoBlockHeaders);
+            }
             if block_is_stale(pivot_header) {
+                if let Err(err) = await_pending_history_ready(
+                    &mut history,
+                    block_sync_state,
+                    &mut history_gate_tx,
+                    diagnostics,
+                )
+                .await
+                {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    if has_pending_history
+                        && !manifest_saved
+                        && let Ok(st) = Arc::try_unwrap(staging)
+                    {
+                        let _ = st.destroy().await;
+                    }
+                    return Err(err);
+                }
                 let old_pivot = pivot_header.number;
                 let pivot_age_s = current_unix_time().saturating_sub(pivot_header.timestamp);
                 info!(
@@ -4546,9 +4661,11 @@ async fn snap1_ethrexdb_direct_sync(
                     }
                 }
 
-                if (round_stats.accounts_completed >= 100
-                    || round_stats.slots_downloaded >= 100_000)
-                    && let Err(err) = save_flat_staging_progress(
+                if history.is_none()
+                    && (round_stats.accounts_completed >= 100
+                        || round_stats.slots_downloaded >= 100_000)
+                {
+                    if let Err(err) = save_flat_staging_progress(
                         &staging,
                         datadir,
                         genesis_hash,
@@ -4557,9 +4674,11 @@ async fn snap1_ethrexdb_direct_sync(
                         true,
                     )
                     .await
-                {
-                    let _ = bg_codes.cancel_and_drain().await;
-                    return Err(err);
+                    {
+                        let _ = bg_codes.cancel_and_drain().await;
+                        return Err(err);
+                    }
+                    manifest_saved = true;
                 }
 
                 let bulk_made_progress = round_stats.accounts_completed > 0
@@ -4784,6 +4903,28 @@ async fn snap1_ethrexdb_direct_sync(
     //    post-load Merkle verify + durable pivot manifest).
     // 3. Commit RocksDB canonical mappings + `flushed_upto` + earliest frontier, complete manifest,
     //    and only then delete `snap1_flat_staging`.
+    // Strictly await `anchored_history` BEFORE any bytecode reconciliation, pivot body fetch,
+    // EthrexDB v6 bulk build, or canonical pivot activation so `block_sync_state.block_hashes`
+    // holds the complete contiguous `1..=anchor` chain and zero `store` writes occur if header
+    // sync failed or was superseded.
+    if let Err(err) = await_pending_history_ready(
+        &mut history,
+        block_sync_state,
+        &mut history_gate_tx,
+        diagnostics,
+    )
+    .await
+    {
+        let _ = bg_codes.cancel_and_drain().await;
+        if has_pending_history
+            && !manifest_saved
+            && let Ok(st) = Arc::try_unwrap(staging)
+        {
+            let _ = st.destroy().await;
+        }
+        return Err(err);
+    }
+
     let bg_verified_codes = bg_codes.verified_codes();
     let spec_codes = bg_codes.cancel_and_drain().await?;
     if let Err(err) = code_hash_collector.clear_spilled().await {

@@ -188,11 +188,15 @@ const SEG_FOOTER_LEN: u64 = 16;
 
 const IO_BUF_CAPACITY: usize = 128 * 1024;
 /// Total combined account + storage `BufReader` memory budget per parallel bulk-ingestion worker
-/// (`16 MiB`/worker -> `<= 256 MiB` strict ceiling across all 16 concurrent EthrexDB v6 bulk
+/// (`8 MiB`/worker -> `<= 128 MiB` strict ceiling across all 16 concurrent EthrexDB v6 bulk
 /// workers regardless of whether a shard has 4 runs or 64 account + 64 storage runs).
-const BULK_WORKER_READ_BUF_BUDGET: usize = 16 * 1024 * 1024;
-const MIN_BULK_READ_IO_BUF_CAPACITY: usize = 64 * 1024;
-const MAX_BULK_READ_IO_BUF_CAPACITY: usize = 512 * 1024;
+const BULK_WORKER_READ_BUF_BUDGET: usize = 8 * 1024 * 1024;
+const MIN_BULK_READ_IO_BUF_CAPACITY: usize = 32 * 1024;
+const MAX_BULK_READ_IO_BUF_CAPACITY: usize = 128 * 1024;
+/// Seek-friendly per-run `BufReader` ceiling for `OpenStorageRun` (`64 KiB`): avoids 8× read
+/// amplification on Pass 2a/2b random seeks across storage runs while still buffering same-bucket
+/// rewinds in RAM via `BufReader::seek_relative`.
+const STORAGE_RUN_SEEK_READ_BUF_CAPACITY: usize = 64 * 1024;
 const WRITE_IO_BUF_CAPACITY: usize = 1024 * 1024;
 const RANGE_READ_BUF_CAPACITY: usize = 16 * 1024;
 
@@ -200,16 +204,23 @@ const RANGE_READ_BUF_CAPACITY: usize = 16 * 1024;
 const REWIND_SLOT_CACHE_CAP: usize = 131_072;
 
 /// Compute per-run `BufReader` capacity from the fixed per-worker budget
-/// (`BULK_WORKER_READ_BUF_BUDGET = 16 MiB`) given the worker's combined open account + storage run
-/// count. Typical shards (`<= 32` combined runs) get the full `512 KiB` buffer; dense shards (up
-/// to `64 + 64 = 128` runs) scale smoothly down to `128 KiB` so aggregate bulk-reader buffers
-/// NEVER exceed `256 MiB` across all 16 workers.
+/// (`BULK_WORKER_READ_BUF_BUDGET = 8 MiB`) given the worker's combined open account + storage run
+/// count. Sequential account shards (`<= 64` combined runs) get up to `128 KiB`; dense shards (up
+/// to `64 + 64 = 128` runs) scale smoothly down to `64 KiB` so aggregate bulk-reader buffers
+/// NEVER exceed `128 MiB` across all 16 workers.
 #[inline]
 fn bulk_read_buf_capacity_for_runs(combined_open_runs: usize) -> usize {
     BULK_WORKER_READ_BUF_BUDGET
         .checked_div(combined_open_runs.max(1))
         .unwrap_or(MAX_BULK_READ_IO_BUF_CAPACITY)
         .clamp(MIN_BULK_READ_IO_BUF_CAPACITY, MAX_BULK_READ_IO_BUF_CAPACITY)
+}
+
+/// Seek-friendly `BufReader` capacity for `OpenStorageRun`, capped at `64 KiB` to eliminate
+/// large-buffer discard/refill amplification during Pass 2a/2b random seeks.
+#[inline]
+fn bulk_storage_read_buf_capacity_for_runs(combined_open_runs: usize) -> usize {
+    bulk_read_buf_capacity_for_runs(combined_open_runs).min(STORAGE_RUN_SEEK_READ_BUF_CAPACITY)
 }
 
 /// Safety cap for per-D3-bucket exact run-offset memo entries in `ActiveShardCursor`.
@@ -6554,10 +6565,23 @@ impl OpenStorageRun {
     }
 
     fn seek_to_offset(&mut self, offset: u64) -> Result<(), StoreError> {
-        self.reader
-            .seek(SeekFrom::Start(offset))
-            .map_err(|e| store_io_err(format!("seek storage run: {e}")))?;
-        self.pos = offset;
+        if offset != self.pos {
+            // Preserve `BufReader`'s already-buffered bytes on same-bucket forward/backward seeks
+            // via `seek_relative` (0 syscalls when `offset` falls inside the active 64 KiB buffer;
+            // exact seek fallback when outside).
+            if let Some(delta_i128) = i128::from(offset).checked_sub(i128::from(self.pos))
+                && let Ok(delta) = i64::try_from(delta_i128)
+            {
+                self.reader
+                    .seek_relative(delta)
+                    .map_err(|e| store_io_err(format!("seek_relative storage run: {e}")))?;
+            } else {
+                self.reader
+                    .seek(SeekFrom::Start(offset))
+                    .map_err(|e| store_io_err(format!("seek storage run: {e}")))?;
+            }
+            self.pos = offset;
+        }
         self.prev_account = None;
         self.read_next_into_peeked()
     }
@@ -6679,8 +6703,9 @@ impl ActiveShardCursor {
                 })
                 .count()
         };
-        let read_buf_cap =
-            bulk_read_buf_capacity_for_runs(metas.len().saturating_add(account_runs_in_shard));
+        let read_buf_cap = bulk_storage_read_buf_capacity_for_runs(
+            metas.len().saturating_add(account_runs_in_shard),
+        );
         let mut runs = Vec::with_capacity(metas.len());
         let start_account = range_filter.map(|(lo, _)| lo);
         for meta in metas {
@@ -11827,26 +11852,117 @@ mod tests {
 
     #[test]
     fn bulk_read_buf_capacity_respects_per_worker_budget_up_to_128_runs() {
-        // <= 32 combined runs get the full 512 KiB read buffer.
+        // <= 64 combined runs get the full 128 KiB sequential read buffer; storage seek runs cap at 64 KiB.
         assert_eq!(
             bulk_read_buf_capacity_for_runs(1),
             MAX_BULK_READ_IO_BUF_CAPACITY
         );
         assert_eq!(
-            bulk_read_buf_capacity_for_runs(32),
+            bulk_read_buf_capacity_for_runs(64),
             MAX_BULK_READ_IO_BUF_CAPACITY
         );
-        // Up to 64 account + 64 storage = 128 combined runs stay strictly <= 16 MiB/worker
-        // (<= 256 MiB across all 16 concurrent EthrexDB bulk workers).
+        assert_eq!(
+            bulk_storage_read_buf_capacity_for_runs(1),
+            STORAGE_RUN_SEEK_READ_BUF_CAPACITY
+        );
+        assert_eq!(
+            bulk_storage_read_buf_capacity_for_runs(64),
+            STORAGE_RUN_SEEK_READ_BUF_CAPACITY
+        );
+        // Up to 64 account + 64 storage = 128 combined runs stay strictly <= 8 MiB/worker
+        // (<= 128 MiB across all 16 concurrent EthrexDB bulk workers).
         for combined_runs in 1..=128 {
             let cap = bulk_read_buf_capacity_for_runs(combined_runs);
+            let stor_cap = bulk_storage_read_buf_capacity_for_runs(combined_runs);
             assert!(cap >= MIN_BULK_READ_IO_BUF_CAPACITY);
             assert!(cap <= MAX_BULK_READ_IO_BUF_CAPACITY);
+            assert!(stor_cap <= STORAGE_RUN_SEEK_READ_BUF_CAPACITY);
+            assert!(stor_cap <= cap);
             assert!(
                 combined_runs.saturating_mul(cap) <= BULK_WORKER_READ_BUF_BUDGET,
                 "combined_runs={combined_runs} cap={cap} exceeded per-worker budget"
             );
         }
+    }
+
+    #[test]
+    fn open_storage_run_seek_relative_preserves_exact_records_inside_and_across_buffers() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = SnapFlatStaging::open_fresh(dir.path().join("staging")).unwrap();
+        // Write > 160 KiB of v3 storage records across 3 accounts in shard 0 so we test BOTH
+        // in-buffer (`< 64 KiB`) and cross-buffer (`> 64 KiB`) forward/backward `seek_to_offset`.
+        let mut a1_bytes = [0u8; 32];
+        a1_bytes[0] = 0x01;
+        let a1 = H256::from(a1_bytes);
+        let mut a2_bytes = [0u8; 32];
+        a2_bytes[0] = 0x02;
+        let a2 = H256::from(a2_bytes);
+        let mut a3_bytes = [0u8; 32];
+        a3_bytes[0] = 0x03;
+        let a3 = H256::from(a3_bytes);
+        let shard = shard_for_account(a1);
+        let mut batch = Vec::new();
+        for i in 1u64..=100 {
+            batch.push((a1, H256::from_low_u64_be(i), U256::from(1000 + i)));
+        }
+        for i in 1u64..=3000 {
+            batch.push((a2, H256::from_low_u64_be(i), U256::from(10_000 + i)));
+        }
+        for i in 1u64..=100 {
+            batch.push((a3, H256::from_low_u64_be(i), U256::from(50_000 + i)));
+        }
+        st.write_storage_batch_sorted_mode(shard, batch, false)
+            .unwrap();
+        let meta = st.storage_shards[shard].read().unwrap().runs[0].clone();
+        let mut run = OpenStorageRun::open_at(meta, None, STORAGE_RUN_SEEK_READ_BUF_CAPACITY)
+            .expect("open storage run");
+        let off_a1 = run.peeked_offset;
+        assert!(run.position_at_forward(a2).unwrap());
+        let off_a2 = run.peeked_offset;
+        assert!(run.position_at_forward(a3).unwrap());
+        let off_a3 = run.peeked_offset;
+        assert!(
+            off_a3.saturating_sub(off_a1)
+                > u64::try_from(STORAGE_RUN_SEEK_READ_BUF_CAPACITY).unwrap(),
+            "test fixture must span multiple 64 KiB read buffers"
+        );
+
+        // Cross-buffer backward seek to a1, then in-buffer forward seek to a2, then back to a1, then cross-buffer forward to a3.
+        assert!(run.seek_exact_account(off_a1, a1).unwrap());
+        let mut a1_slots = Vec::new();
+        while run.peeked.is_some_and(|(a, _, _)| a == a1) {
+            let (_, s, v) = run.advance().unwrap().unwrap();
+            a1_slots.push((s, v.unwrap()));
+        }
+        assert_eq!(a1_slots.len(), 100);
+        assert_eq!(a1_slots[0], (H256::from_low_u64_be(1), U256::from(1001)));
+        assert_eq!(a1_slots[99], (H256::from_low_u64_be(100), U256::from(1100)));
+
+        // Rewind back inside the same 64 KiB buffer to a1 again!
+        assert!(run.seek_exact_account(off_a1, a1).unwrap());
+        assert_eq!(
+            run.advance().unwrap(),
+            Some((a1, H256::from_low_u64_be(1), Some(U256::from(1001))))
+        );
+
+        // Jump inside buffer to a2, verify first slot, then jump across buffers to a3!
+        assert!(run.seek_exact_account(off_a2, a2).unwrap());
+        assert_eq!(
+            run.advance().unwrap(),
+            Some((a2, H256::from_low_u64_be(1), Some(U256::from(10_001))))
+        );
+        assert!(run.seek_exact_account(off_a3, a3).unwrap());
+        let mut a3_slots = Vec::new();
+        while run.peeked.is_some_and(|(a, _, _)| a == a3) {
+            let (_, s, v) = run.advance().unwrap().unwrap();
+            a3_slots.push((s, v.unwrap()));
+        }
+        assert_eq!(a3_slots.len(), 100);
+        assert_eq!(a3_slots[0], (H256::from_low_u64_be(1), U256::from(50_001)));
+        assert_eq!(
+            a3_slots[99],
+            (H256::from_low_u64_be(100), U256::from(50_100))
+        );
     }
 
     #[test]

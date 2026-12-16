@@ -20,15 +20,11 @@ use std::{
 use tracing::{debug, info};
 
 const DOMAIN: &str = "snap.mainnet.ethdisco.net.";
-/// Secondary official `ethereum/discv4-dns-lists` Mainnet tree (same publisher key `KEY`),
-/// filtered strictly to ENRs advertising `snap` so cold sync ramps past the ~1,000-node
-/// `snap.` tree immediately to 120+ healthy snap peers.
-const ALL_DOMAIN: &str = "all.mainnet.ethdisco.net.";
 // ethereum/discv4-dns-lists publisher key, also pinned by geth in params/bootnodes.go.
 const KEY: &str = "AKA3AM6LPBYEUDMVNU3BSVQJ5AD45Y7YPOHJLEF6W26QOE4VTUDPE";
-const MAX_QUERIES: usize = 2_048;
+const MAX_QUERIES: usize = 1_536;
 const MAX_RECORDS: usize = 1_536;
-const TOPUP_MAX_QUERIES: usize = 1_024;
+const TOPUP_MAX_QUERIES: usize = 768;
 const TOPUP_MAX_RECORDS: usize = 768;
 const DNS_CONCURRENCY: usize = 64;
 const TARGET_HEALTHY_SNAP_PEERS: usize = 144;
@@ -37,9 +33,9 @@ const TARGET_HEALTHY_SNAP_PEERS: usize = 144;
 const FAST_RAMP_HEALTHY_SNAP_PEERS: usize = 120;
 const FAST_TOPUP_INTERVAL: Duration = Duration::from_secs(5);
 const TOPUP_INTERVAL: Duration = Duration::from_secs(20);
-/// Reset the dedup set once we have walked the combined `snap.` + `all.` Mainnet snap lists (or
-/// whenever a walk yields zero new identities) so discovery never stalls at `submitted=0`.
-const SEEN_RESET_THRESHOLD: usize = 3_072;
+/// Reset the dedup set once we have walked the Mainnet snap list (or whenever a walk yields zero
+/// new identities) so discovery never stalls at `submitted=0`.
+const SEEN_RESET_THRESHOLD: usize = 1_536;
 
 fn should_reset_seen_identities(submitted: usize, total_seen: usize) -> bool {
     total_seen >= SEEN_RESET_THRESHOLD || (submitted == 0 && total_seen > 0)
@@ -85,24 +81,21 @@ struct WalkResult {
 
 #[derive(Debug, Default)]
 struct DnsWalkState {
-    /// Highest accepted ENR sequence per verified secp256k1 identity so newer ENRs from a
-    /// secondary tree or later round (e.g. advertising `snap` or updated IP/port) always reach
-    /// `PeerTable` rather than being masked by an older record.
+    /// Highest accepted ENR sequence per verified secp256k1 identity so newer ENRs from a later
+    /// round (e.g. updated IP/port) always reach `PeerTable` rather than being masked by an older
+    /// record.
     seen_identities: HashMap<ethrex_common::H256, u64>,
-    /// Independent highest authenticated EIP-1459 root sequence per domain (persisted across
-    /// identity dedup resets to enforce rollback protection on both `DOMAIN` and `ALL_DOMAIN`).
-    highest_root_seq: [u64; 2],
+    /// Highest authenticated EIP-1459 root sequence for `DOMAIN` (persisted across identity dedup
+    /// resets to enforce rollback protection).
+    highest_root_seq: u64,
 }
 
 impl DnsWalkState {
-    fn accept_root_seq(&mut self, domain_idx: usize, seq: u64) -> bool {
-        let Some(slot) = self.highest_root_seq.get_mut(domain_idx) else {
-            return false;
-        };
-        if seq < *slot {
+    fn accept_root_seq(&mut self, seq: u64) -> bool {
+        if seq < self.highest_root_seq {
             return false;
         }
-        *slot = seq;
+        self.highest_root_seq = seq;
         true
     }
 
@@ -187,25 +180,12 @@ async fn walk(mut emit: impl FnMut(NodeRecord) -> bool) -> usize {
     let mut state = DnsWalkState::default();
     let now = Instant::now();
     let deadline = now.checked_add(Duration::from_secs(30)).unwrap_or(now);
-    walk_domain_bounded(
-        DOMAIN,
-        0,
-        false,
-        MAX_QUERIES,
-        MAX_RECORDS,
-        deadline,
-        &mut state,
-        &mut emit,
-    )
-    .await
-    .submitted
+    walk_bounded(MAX_QUERIES, MAX_RECORDS, deadline, &mut state, &mut emit)
+        .await
+        .submitted
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn walk_domain_bounded(
-    domain: &str,
-    domain_idx: usize,
-    require_snap_enr: bool,
+async fn walk_bounded(
     max_queries: usize,
     max_records: usize,
     deadline: Instant,
@@ -223,7 +203,7 @@ async fn walk_domain_bounded(
     let Ok(resolver) = builder.build() else {
         return WalkResult::default();
     };
-    let roots = lookup_before(&resolver, domain.into(), deadline).await;
+    let roots = lookup_before(&resolver, DOMAIN.into(), deadline).await;
     let mut queries_used: usize = 1;
     let mut budget = max_queries.saturating_sub(1);
     let Some((root, root_seq)) = roots.iter().find_map(|s| root_label(s, KEY)) else {
@@ -233,8 +213,11 @@ async fn walk_domain_bounded(
             stopped_by_caller: false,
         };
     };
-    if !state.accept_root_seq(domain_idx, root_seq) {
-        debug!(domain, root_seq, "Rejected rolled-back EIP-1459 DNS root");
+    if !state.accept_root_seq(root_seq) {
+        debug!(
+            domain = DOMAIN,
+            root_seq, "Rejected rolled-back EIP-1459 DNS root"
+        );
         return WalkResult {
             submitted: 0,
             queries_used,
@@ -254,7 +237,7 @@ async fn walk_domain_bounded(
             .map(|label| {
                 let resolver = &resolver;
                 async move {
-                    lookup_before(resolver, format!("{label}.{domain}"), deadline)
+                    lookup_before(resolver, format!("{label}.{DOMAIN}"), deadline)
                         .await
                         .into_iter()
                         .find(|txt| matches_label(&label, txt))
@@ -275,9 +258,6 @@ async fn walk_domain_bounded(
                 children.shuffle(&mut rand::thread_rng());
                 pending.extend(children);
             } else if let Some(record) = candidate(&txt) {
-                if require_snap_enr && record.pairs().snap.is_none() {
-                    continue;
-                }
                 let Some(pk) = record.pairs().secp256k1 else {
                     continue;
                 };
@@ -306,66 +286,6 @@ async fn walk_domain_bounded(
         submitted: count,
         queries_used,
         stopped_by_caller: false,
-    }
-}
-
-async fn walk_bounded(
-    max_queries: usize,
-    max_records: usize,
-    round_deadline: Instant,
-    state: &mut DnsWalkState,
-    emit: &mut impl FnMut(NodeRecord) -> bool,
-) -> WalkResult {
-    let now = Instant::now();
-    if max_queries == 0 || max_records == 0 || now >= round_deadline {
-        return WalkResult::default();
-    }
-    // Split query budget and time budget across `DOMAIN` and `ALL_DOMAIN` so a slow primary tree
-    // can never starve `ALL_DOMAIN` within the single shared round deadline.
-    let primary_queries = max_queries.div_ceil(2);
-    let secondary_queries = max_queries.saturating_sub(primary_queries);
-    let remaining_time = round_deadline.saturating_duration_since(now);
-    let primary_deadline = if secondary_queries > 0 {
-        let half = remaining_time.checked_div(2).unwrap_or(Duration::ZERO);
-        now.checked_add(half).unwrap_or(round_deadline)
-    } else {
-        round_deadline
-    };
-
-    let primary = walk_domain_bounded(
-        DOMAIN,
-        0,
-        false,
-        primary_queries,
-        max_records,
-        primary_deadline,
-        state,
-        emit,
-    )
-    .await;
-    if primary.stopped_by_caller {
-        return primary;
-    }
-    let remaining_records = max_records.saturating_sub(primary.submitted);
-    let remaining_queries = max_queries.saturating_sub(primary.queries_used);
-    if remaining_records == 0 || remaining_queries == 0 || Instant::now() >= round_deadline {
-        return primary;
-    }
-    let secondary = walk_domain_bounded(
-        ALL_DOMAIN,
-        1,
-        true,
-        remaining_queries,
-        remaining_records,
-        round_deadline,
-        state,
-        emit,
-    )
-    .await;
-    WalkResult {
-        submitted: primary.submitted.saturating_add(secondary.submitted),
-        queries_used: primary.queries_used.saturating_add(secondary.queries_used),
-        stopped_by_caller: secondary.stopped_by_caller,
     }
 }
 
@@ -520,21 +440,18 @@ mod tests {
         assert!(root_label("", &key).is_none());
         assert!(candidate("enr:AAAA").is_none());
 
-        // Independent per-domain EIP-1459 root sequence rollback protection + seq-aware dedup.
+        // EIP-1459 root sequence rollback protection + seq-aware dedup.
         let mut st = DnsWalkState::default();
-        assert!(st.accept_root_seq(0, 10));
-        assert!(st.accept_root_seq(0, 10));
-        assert!(!st.accept_root_seq(0, 9));
-        assert!(st.accept_root_seq(1, 5));
-        assert!(!st.accept_root_seq(1, 4));
+        assert!(st.accept_root_seq(10));
+        assert!(st.accept_root_seq(10));
+        assert!(!st.accept_root_seq(9));
         let id = ethrex_common::H256::from_low_u64_be(42);
         assert!(st.should_emit_record(id, 1));
         assert!(!st.should_emit_record(id, 1));
         assert!(st.should_emit_record(id, 2));
-        // Clearing identity dedup preserves root sequence rollback guards.
+        // Clearing identity dedup preserves root sequence rollback guard.
         st.seen_identities.clear();
-        assert!(!st.accept_root_seq(0, 9));
-        assert!(!st.accept_root_seq(1, 4));
+        assert!(!st.accept_root_seq(9));
     }
 
     #[test]

@@ -202,6 +202,57 @@ pub struct StorageIngestStats {
     /// accounts remain on disk so the caller immediately drains a bounded healing pass before
     /// resuming the disk cursor (prevents recovery-set saturation stalls, P1-1).
     pub needs_healing_flush: bool,
+    /// Set to `true` when overlapped `anchored_history` failed/closed while Bulk Storage was
+    /// running concurrently so the caller aborts immediately without activating state.
+    pub history_failed: bool,
+}
+
+/// Non-blocking bridge allowing Bulk Storage to run concurrently with `anchored_history`
+/// (`0..pivot` historical headers) while immediately populating `block_sync_state.block_hashes`
+/// and waking the gated background bytecode downloader the instant headers arrive — or aborting
+/// Bulk Storage immediately if header download fails.
+pub struct PendingHistoryBridge<'a> {
+    rx: &'a mut Option<tokio::sync::oneshot::Receiver<Vec<H256>>>,
+    block_hashes_out: &'a mut Vec<H256>,
+    on_ready_gate: &'a mut Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl<'a> PendingHistoryBridge<'a> {
+    pub fn new(
+        rx: &'a mut Option<tokio::sync::oneshot::Receiver<Vec<H256>>>,
+        block_hashes_out: &'a mut Vec<H256>,
+        on_ready_gate: &'a mut Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Self {
+        Self {
+            rx,
+            block_hashes_out,
+            on_ready_gate,
+        }
+    }
+
+    /// Poll `anchored_history` non-blockingly. Returns `true` if headers are still pending or
+    /// already arrived cleanly; returns `false` if the header task failed/closed.
+    pub fn poll_nonblocking(&mut self) -> bool {
+        let Some(rx) = self.rx.as_mut() else {
+            return true;
+        };
+        match rx.try_recv() {
+            Ok(hashes) => {
+                *self.block_hashes_out = hashes;
+                *self.rx = None;
+                if let Some(gate) = self.on_ready_gate.take() {
+                    let _ = gate.send(());
+                }
+                true
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => true,
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                *self.rx = None;
+                *self.on_ready_gate = None;
+                false
+            }
+        }
+    }
 }
 
 // =============================================================================
@@ -738,14 +789,34 @@ impl ParallelFlatStorageWriters {
         slots: Arc<[(H256, U256)]>,
         replace_account: bool,
     ) -> Result<(), SnapError> {
-        if slots.is_empty() && !replace_account {
-            return Ok(());
-        }
-        let Some((&last, others)) = accounts.split_last() else {
+        self.push_shared_with_per_account_replace(accounts, slots, |_| replace_account)
+            .await
+    }
+
+    /// Same as [`Self::push_shared_with_replace`], evaluating per-account replacement provenance
+    /// so brand-new cold-sync contracts skip pointless on-disk replacement scans while any
+    /// preexisting/persisted/resumed contract still tombstones prior slots before writing.
+    pub async fn push_shared_with_per_account_replace(
+        &self,
+        accounts: &[H256],
+        slots: Arc<[(H256, U256)]>,
+        mut replace_for: impl FnMut(H256) -> bool,
+    ) -> Result<(), SnapError> {
+        if accounts.is_empty() {
             return Err(SnapError::NoAccountHashes);
+        }
+        let mut to_send: Vec<(H256, bool)> = Vec::with_capacity(accounts.len());
+        for &account in accounts {
+            let replace_account = replace_for(account);
+            if !slots.is_empty() || replace_account {
+                to_send.push((account, replace_account));
+            }
+        }
+        let Some((&(last, last_replace), others)) = to_send.split_last() else {
+            return Ok(());
         };
         // Charge the shared `Arc<[(H256, U256)]>` allocation ONCE across all shared owners,
-        // bounding aggregate queued payload RAM across all 16 channels to `<= 128 MiB`.
+        // bounding aggregate queued payload RAM across all 16 channels to `<= 256 MiB`.
         let payload_kib = u32::try_from(
             slots
                 .len()
@@ -761,7 +832,7 @@ impl ParallelFlatStorageWriters {
                 .await
                 .map_err(|_| SnapError::InternalError("flat storage writer closed".into()))?,
         );
-        for &account in others {
+        for &(account, replace_account) in others {
             self.send_one(
                 account,
                 Arc::clone(&slots),
@@ -770,7 +841,7 @@ impl ParallelFlatStorageWriters {
             )
             .await?;
         }
-        self.send_one(last, slots, payload_permit, replace_account)
+        self.send_one(last, slots, payload_permit, last_replace)
             .await
     }
 
@@ -1214,14 +1285,22 @@ impl SharedRootCache {
     }
 }
 
-/// Zero-RAM streaming cursor over the 16 sorted account shards of [`SnapFlatStaging`].
-/// Eliminates the 29M-entry `accounts_with_storage_root` `BTreeMap` (~3.13 GiB RSS) during cold
-/// Account+Headers download, Pre-Storage State Heal, and Bulk Storage while preserving exact
-/// key-order boundaries for incremental mid-storage pivot refreshes.
+/// Number of flat account shards streamed concurrently per wave (2 waves: `0..8`, then `8..16`)
+/// so 8 `ParallelFlatStorageWriters` shard tasks sort, compact, and flush in parallel instead of
+/// bottlenecking all 224 download workers onto 1 active shard writer at a time while keeping
+/// aggregate active staging buffers (`8 × 18 MiB = 144 MiB`) strictly bounded.
+const CURSOR_SHARD_WAVE_WIDTH: usize = 8;
+
+/// Zero-RAM wave-interleaved streaming cursor over the 16 sorted account shards of
+/// [`SnapFlatStaging`]. Eliminates both the 29M-entry `accounts_with_storage_root` `BTreeMap`
+/// (~3.13 GiB RSS) AND the single-shard writer bottleneck by streaming 8 shards concurrently per
+/// wave while preserving exact per-shard key-order boundaries for mid-storage pivot refreshes.
 #[derive(Debug, Clone)]
 pub struct StagingPendingStorageCursor {
-    current_shard: usize,
-    next_key: Option<H256>,
+    /// Per-shard next unscanned key (`None` once that shard is completely streamed).
+    shard_next_keys: [Option<H256>; SHARD_COUNT],
+    /// Round-robin shard offset within the active wave so small refill budgets rotate fairly.
+    round_robin_idx: usize,
     /// Alternation bit persisted across refill ticks and pivot rounds so `heal_headroom == 1`
     /// strictly alternates between in-memory retries and unscanned disk accounts (P1-4).
     prefer_disk_on_tie: bool,
@@ -1236,48 +1315,44 @@ impl Default for StagingPendingStorageCursor {
 impl StagingPendingStorageCursor {
     pub fn new() -> Self {
         Self {
-            current_shard: 0,
-            next_key: Some(H256::zero()),
+            shard_next_keys: [Some(H256::zero()); SHARD_COUNT],
+            round_robin_idx: 0,
             prefer_disk_on_tie: false,
         }
     }
 
-    /// Current logical scan position `(shard, next_key)` for durable cursor-progress tracking.
+    /// Current exact per-shard logical scan positions for durable progress & mid-heal bounds.
     #[inline]
-    pub fn position(&self) -> (usize, Option<H256>) {
-        (self.current_shard, self.next_key)
+    pub fn position(&self) -> [Option<H256>; SHARD_COUNT] {
+        self.shard_next_keys
     }
 
     /// Returns `true` once all 16 flat account shards have been completely streamed.
     #[inline]
     pub fn is_exhausted(&self) -> bool {
-        self.current_shard >= SHARD_COUNT
+        self.shard_next_keys.iter().all(Option::is_none)
     }
 
-    /// Returns `true` if `acct` lies strictly before the cursor's current scan position (i.e. it
+    /// Returns `true` if `acct` lies strictly before its shard's current scan position (i.e. it
     /// was already streamed out of flat account staging).
     #[inline]
     pub fn has_passed(&self, acct: H256) -> bool {
         let s = shard_for_account(acct);
-        if s < self.current_shard {
-            true
-        } else if s > self.current_shard {
-            false
-        } else {
-            match self.next_key {
-                None => true,
-                Some(lo) => acct < lo,
-            }
+        match self.shard_next_keys.get(s).copied().flatten() {
+            None => true,
+            Some(lo) => acct < lo,
         }
     }
 
     /// Stream up to `target_accounts` pending `(account_hash, storage_root)` contract entries
-    /// from on-disk flat account shards, skipping EOAs, already-verified roots, active slab
-    /// accounts, pending in-memory accounts, and delta-healing candidates.
+    /// interleaved across up to `CURSOR_SHARD_WAVE_WIDTH` (`8`) active flat account shards per
+    /// wave, skipping EOAs, already-verified roots, active slab accounts, pending in-memory
+    /// accounts, and delta-healing candidates.
     ///
-    /// Automatically spills each completed shard of `roots.verified_storage_roots` as the cursor
-    /// crosses shard boundaries, and moves any mismatched prior verified entry into
-    /// `roots.persisted_storage_accounts` so stale prior slots can never qualify as clean-empty.
+    /// Automatically spills each completed shard of `roots.verified_storage_roots` as each shard
+    /// exhausts, interleaves output in `MAX_ADAPTIVE_STORAGE_BATCH`-sized per-shard strides so
+    /// consecutive `FlatStorageTask` batches fan out uniformly across all 8 active shard writers,
+    /// and commits cursor advancement ONLY on `Ok` return (P2-5).
     async fn next_pending_batch(
         &mut self,
         staging: &Arc<SnapFlatStaging>,
@@ -1287,148 +1362,214 @@ impl StagingPendingStorageCursor {
         target_accounts: usize,
     ) -> Result<(Vec<(H256, H256)>, u64), SyncError> {
         const ASYNC_YIELD_CADENCE: usize = 4_096;
-        let mut out: Vec<(H256, H256)> = Vec::new();
+        let mut per_shard_out: [Vec<(H256, H256)>; SHARD_COUNT] = Default::default();
+        let mut collected = 0usize;
         let mut reused = 0u64;
         // Track logical cursor locally and commit to `self` only upon Ok return so an I/O error on
-        // a later chunk never loses earlier collected accounts while advancing `self` (P2-5).
-        let mut cur_shard = self.current_shard;
-        let mut cur_key = self.next_key;
+        // a later shard never loses earlier collected accounts while advancing `self` (P2-5).
+        let mut local_keys = self.shard_next_keys;
+        let mut local_rr = self.round_robin_idx;
 
-        while out.len() < target_accounts && cur_shard < SHARD_COUNT {
+        'outer: while collected < target_accounts {
             if current_unix_time() > staleness_timestamp {
                 break;
             }
-            let shard = cur_shard;
-            let Some(lo) = cur_key else {
-                roots
-                    .verified_storage_roots
-                    .spill_shard(shard)
-                    .map_err(|e| {
-                        SyncError::FileSystem(format!("spill verified roots shard {shard}: {e}"))
-                    })?;
-                cur_shard = cur_shard.saturating_add(1);
-                cur_key = Some(H256::zero());
-                continue;
+            // Pick the first 8-shard wave that still has at least one unexhausted shard.
+            let Some(wave_start) = (0..SHARD_COUNT)
+                .step_by(CURSOR_SHARD_WAVE_WIDTH)
+                .find(|&ws| {
+                    let we = ws.saturating_add(CURSOR_SHARD_WAVE_WIDTH).min(SHARD_COUNT);
+                    local_keys
+                        .get(ws..we)
+                        .is_some_and(|slice| slice.iter().any(Option::is_some))
+                })
+            else {
+                break;
             };
-            // P2-2: Scale raw shard read window proportionally to `remaining` when near-saturated
-            // so tiny `disk_budget` ticks (e.g. 1..64) do not rescan 16,384 contracts repeatedly.
-            let remaining = target_accounts.saturating_sub(out.len());
-            let raw_want = if remaining >= MIN_CURSOR_RAW_SCAN_CHUNK {
-                remaining
-            } else {
-                remaining
-                    .saturating_mul(2)
-                    .clamp(64, MIN_CURSOR_RAW_SCAN_CHUNK)
-            };
-            let (raw_contracts, chunk_end_shard, chunk_end_key, hit_stale) = staging
-                .spawn_blocking_guarded(move |st| {
-                    let mut contracts = Vec::with_capacity(raw_want.min(65_536));
-                    let mut iter = st.iter_account_shard_from(shard, lo)?;
-                    let mut scanned = 0usize;
-                    let mut last_key: Option<H256> = None;
-                    let mut stopped_early = false;
-                    let mut hit_stale = false;
-                    for entry in &mut iter {
-                        let (acct_hash, acct) = entry?;
-                        last_key = Some(acct_hash);
-                        scanned = scanned.saturating_add(1);
-                        if acct.storage_root != *ethrex_common::constants::EMPTY_TRIE_HASH {
-                            contracts.push((acct_hash, acct.storage_root));
-                            if contracts.len() >= raw_want {
+            let wave_end = wave_start
+                .saturating_add(CURSOR_SHARD_WAVE_WIDTH)
+                .min(SHARD_COUNT);
+            let wave_len = wave_end.saturating_sub(wave_start);
+            let active_in_wave = local_keys
+                .get(wave_start..wave_end)
+                .map_or(0, |slice| slice.iter().filter(|k| k.is_some()).count());
+            if active_in_wave == 0 {
+                break;
+            }
+            let wave_remaining = target_accounts.saturating_sub(collected);
+            let per_shard_goal = wave_remaining.div_ceil(active_in_wave).max(1);
+            let start_offset = local_rr.checked_rem(wave_len).unwrap_or(0);
+
+            for step in 0..wave_len {
+                if collected >= target_accounts || current_unix_time() > staleness_timestamp {
+                    break 'outer;
+                }
+                let shard = wave_start.saturating_add(
+                    start_offset
+                        .saturating_add(step)
+                        .checked_rem(wave_len)
+                        .unwrap_or(0),
+                );
+                let Some(lo) = local_keys.get(shard).copied().flatten() else {
+                    continue;
+                };
+                local_rr = shard.saturating_add(1);
+                let shard_budget = per_shard_goal.min(target_accounts.saturating_sub(collected));
+                if shard_budget == 0 {
+                    break 'outer;
+                }
+                // P2-2: Scale raw shard read window proportionally to `shard_budget` when
+                // near-saturated so tiny `disk_budget` ticks do not rescan 16,384 contracts.
+                let raw_want = if shard_budget >= MIN_CURSOR_RAW_SCAN_CHUNK {
+                    shard_budget
+                } else {
+                    shard_budget
+                        .saturating_mul(2)
+                        .clamp(64, MIN_CURSOR_RAW_SCAN_CHUNK)
+                };
+                let (raw_contracts, chunk_end_key, hit_stale) = staging
+                    .spawn_blocking_guarded(move |st| {
+                        let mut contracts = Vec::with_capacity(raw_want.min(65_536));
+                        let mut iter = st.iter_account_shard_from(shard, lo)?;
+                        let mut scanned = 0usize;
+                        let mut last_key: Option<H256> = None;
+                        let mut stopped_early = false;
+                        let mut hit_stale = false;
+                        for entry in &mut iter {
+                            let (acct_hash, acct) = entry?;
+                            last_key = Some(acct_hash);
+                            scanned = scanned.saturating_add(1);
+                            if acct.storage_root != *ethrex_common::constants::EMPTY_TRIE_HASH {
+                                contracts.push((acct_hash, acct.storage_root));
+                                if contracts.len() >= raw_want {
+                                    stopped_early = true;
+                                    break;
+                                }
+                            }
+                            if scanned.is_multiple_of(16_384)
+                                && current_unix_time() > staleness_timestamp
+                            {
                                 stopped_early = true;
+                                hit_stale = true;
                                 break;
                             }
                         }
-                        if scanned.is_multiple_of(16_384)
-                            && current_unix_time() > staleness_timestamp
-                        {
-                            stopped_early = true;
-                            hit_stale = true;
-                            break;
+                        let new_key = if stopped_early {
+                            last_key
+                                .and_then(next_h256_key)
+                                .filter(|&nk| shard_for_account(nk) == shard)
+                        } else {
+                            None
+                        };
+                        Ok((contracts, new_key, hit_stale))
+                    })
+                    .await?;
+
+                // Sequential merge-lookup against `verified_storage_roots` for this sorted slice.
+                let verified_matches = roots
+                    .verified_storage_roots
+                    .try_lookup_sorted_shard_batch(shard, &raw_contracts)
+                    .map_err(|e| {
+                        SyncError::FileSystem(format!("lookup verified roots shard {shard}: {e}"))
+                    })?;
+
+                let mut consumed_all = true;
+                let mut shard_added = 0usize;
+                for (idx, ((acct, storage_root), verified_opt)) in
+                    raw_contracts.into_iter().zip(verified_matches).enumerate()
+                {
+                    if shard_added >= shard_budget || collected >= target_accounts {
+                        if let Some(slot) = local_keys.get_mut(shard) {
+                            *slot = Some(acct);
                         }
+                        consumed_all = false;
+                        break;
                     }
-                    let (new_shard, new_key) = if stopped_early {
-                        match last_key.and_then(next_h256_key) {
-                            Some(nk) => (shard, Some(nk)),
-                            None => (shard.saturating_add(1), Some(H256::zero())),
+                    if idx > 0 && idx.is_multiple_of(ASYNC_YIELD_CADENCE) {
+                        tokio::task::yield_now().await;
+                    }
+                    if let Some(verified_root) = verified_opt {
+                        if verified_root == storage_root {
+                            reused = reused.saturating_add(1);
+                            continue;
                         }
-                    } else {
-                        (shard.saturating_add(1), Some(H256::zero()))
-                    };
-                    Ok((contracts, new_shard, new_key, hit_stale))
-                })
-                .await?;
-
-            // Sequential merge-lookup against `verified_storage_roots` for this sorted shard slice.
-            let verified_matches = roots
-                .verified_storage_roots
-                .try_lookup_sorted_shard_batch(shard, &raw_contracts)
-                .map_err(|e| {
-                    SyncError::FileSystem(format!("lookup verified roots shard {shard}: {e}"))
-                })?;
-
-            let mut consumed_all = true;
-            for (idx, ((acct, storage_root), verified_opt)) in
-                raw_contracts.into_iter().zip(verified_matches).enumerate()
-            {
-                if out.len() >= target_accounts {
-                    // Stop cleanly with logical cursor positioned at the first unconsumed contract.
-                    cur_shard = shard;
-                    cur_key = Some(acct);
-                    consumed_all = false;
-                    break;
-                }
-                if idx > 0 && idx.is_multiple_of(ASYNC_YIELD_CADENCE) {
-                    tokio::task::yield_now().await;
-                }
-                if let Some(verified_root) = verified_opt {
-                    if verified_root == storage_root {
-                        reused = reused.saturating_add(1);
+                        // Stale verified root on disk (e.g. account range updated across pivot
+                        // after early storage): remove stale entry and permanently mark persisted
+                        // so clean-empty promotion can never leave old slots behind.
+                        roots
+                            .verified_storage_roots
+                            .try_remove(&acct)
+                            .map_err(|e| {
+                                SyncError::FileSystem(format!("remove stale verified root: {e}"))
+                            })?;
+                        roots.mark_persisted_storage(acct);
+                    }
+                    if active_accounts.contains(&acct)
+                        || roots.accounts_with_storage_root.contains_key(&acct)
+                        || roots.healed_accounts.contains(&acct)
+                        || roots.is_post_heal_deferred(&acct)
+                    {
                         continue;
                     }
-                    // Stale verified root on disk (e.g. account range updated across pivot after
-                    // early storage): remove stale entry and permanently mark persisted so
-                    // clean-empty promotion can never leave old slots behind.
-                    roots
-                        .verified_storage_roots
-                        .try_remove(&acct)
-                        .map_err(|e| {
-                            SyncError::FileSystem(format!("remove stale verified root: {e}"))
-                        })?;
-                    roots.mark_persisted_storage(acct);
+                    if let Some(bucket) = per_shard_out.get_mut(shard) {
+                        bucket.push((acct, storage_root));
+                    }
+                    shard_added = shard_added.saturating_add(1);
+                    collected = collected.saturating_add(1);
                 }
-                if active_accounts.contains(&acct)
-                    || roots.accounts_with_storage_root.contains_key(&acct)
-                    || roots.healed_accounts.contains(&acct)
-                    || roots.is_post_heal_deferred(&acct)
-                {
+
+                if consumed_all {
+                    if let Some(slot) = local_keys.get_mut(shard) {
+                        *slot = chunk_end_key;
+                    }
+                    if chunk_end_key.is_none() {
+                        roots
+                            .verified_storage_roots
+                            .spill_shard(shard)
+                            .map_err(|e| {
+                                SyncError::FileSystem(format!(
+                                    "spill completed verified roots shard {shard}: {e}"
+                                ))
+                            })?;
+                    }
+                }
+
+                if hit_stale {
+                    break 'outer;
+                }
+            }
+        }
+
+        // Interleave per-shard output in `MAX_ADAPTIVE_STORAGE_BATCH`-sized strides so consecutive
+        // `FlatStorageTask` batches fan out uniformly across all 8 active shard writers while
+        // keeping each individual worker batch within a single shard.
+        let mut out: Vec<(H256, H256)> = Vec::with_capacity(collected);
+        let mut offsets = [0usize; SHARD_COUNT];
+        loop {
+            let mut progressed = false;
+            for (shard, bucket) in per_shard_out.iter().enumerate() {
+                let start = offsets.get(shard).copied().unwrap_or(0);
+                if start >= bucket.len() {
                     continue;
                 }
-                out.push((acct, storage_root));
-            }
-
-            if consumed_all {
-                cur_shard = chunk_end_shard;
-                cur_key = chunk_end_key;
-                if chunk_end_shard > shard {
-                    roots
-                        .verified_storage_roots
-                        .spill_shard(shard)
-                        .map_err(|e| {
-                            SyncError::FileSystem(format!(
-                                "spill completed verified roots shard {shard}: {e}"
-                            ))
-                        })?;
+                let end = start
+                    .saturating_add(MAX_ADAPTIVE_STORAGE_BATCH)
+                    .min(bucket.len());
+                if let Some(slice) = bucket.get(start..end) {
+                    out.extend_from_slice(slice);
                 }
+                if let Some(off) = offsets.get_mut(shard) {
+                    *off = end;
+                }
+                progressed = true;
             }
-
-            if hit_stale {
+            if !progressed {
                 break;
             }
         }
 
-        self.current_shard = cur_shard;
-        self.next_key = cur_key;
+        self.shard_next_keys = local_keys;
+        self.round_robin_idx = local_rr;
         Ok((out, reused))
     }
 }
@@ -1922,13 +2063,42 @@ pub async fn stream_storage_ranges_flat(
 /// [`StagingPendingStorageCursor`]. When `disk_cursor` is `Some`, contract accounts are streamed
 /// directly from on-disk flat account shards in bounded 250k batches instead of holding a 29M-entry
 /// in-memory `BTreeMap` (~3.13 GiB).
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_storage_ranges_flat_with_cursor(
+    peers: &mut PeerHandler,
+    account_storage_roots: &mut AccountStorageRoots,
+    disk_cursor: Option<&mut StagingPendingStorageCursor>,
+    pivot_header: &BlockHeader,
+    staging: &Arc<SnapFlatStaging>,
+    deferral_mode: StorageRangeDeferralMode,
+    replace_existing_slots: bool,
+    clean_empty_scope: CleanEmptyScope<'_>,
+) -> Result<StorageIngestStats, SyncError> {
+    stream_storage_ranges_flat_with_cursor_and_history(
+        peers,
+        account_storage_roots,
+        disk_cursor,
+        pivot_header,
+        staging,
+        deferral_mode,
+        replace_existing_slots,
+        clean_empty_scope,
+        None,
+    )
+    .await
+}
+
+/// Same as [`stream_storage_ranges_flat_with_cursor`], optionally polling an overlapped
+/// [`PendingHistoryBridge`] non-blockingly so `0..pivot` historical header downloads overlap
+/// completely with Bulk Storage while immediately waking the background bytecode downloader once
+/// headers arrive (or aborting Bulk Storage immediately if header download fails).
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::as_conversions,
     clippy::indexing_slicing,
     clippy::too_many_arguments
 )]
-pub async fn stream_storage_ranges_flat_with_cursor(
+pub async fn stream_storage_ranges_flat_with_cursor_and_history(
     peers: &mut PeerHandler,
     account_storage_roots: &mut AccountStorageRoots,
     mut disk_cursor: Option<&mut StagingPendingStorageCursor>,
@@ -1937,6 +2107,7 @@ pub async fn stream_storage_ranges_flat_with_cursor(
     deferral_mode: StorageRangeDeferralMode,
     replace_existing_slots: bool,
     clean_empty_scope: CleanEmptyScope<'_>,
+    mut pending_history: Option<PendingHistoryBridge<'_>>,
 ) -> Result<StorageIngestStats, SyncError> {
     let allow_bounded_deferral = deferral_mode.allow_bounded_deferral();
     let roots_may_be_stale = deferral_mode.roots_may_be_stale();
@@ -2065,7 +2236,19 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                 let owners = group.owners.accounts();
                 let slot_len = cached_slots.len();
                 if let Err(err) = writers
-                    .push_shared_with_replace(owners, cached_slots, replace_existing_slots)
+                    .push_shared_with_per_account_replace(owners, cached_slots, |acct| {
+                        replace_existing_slots
+                            && (!clean_empty_scope.is_clean_empty(acct)
+                                || roots.healed_accounts.contains(&acct)
+                                || roots.is_persisted_storage(&acct)
+                                || roots.incomplete_bulk_accounts.contains(&acct)
+                                || known_prior_verified.is_some_and(|set| set.contains(&acct))
+                                || roots.verified_storage_roots.contains_key_hot(&acct)
+                                    == Some(true)
+                                || fetched_prior_verified
+                                    .as_ref()
+                                    .is_some_and(|set| set.contains(&acct)))
+                    })
                     .await
                 {
                     // Flush any already-allocated slab IDs in `bulk_batch` and restore this +
@@ -2118,6 +2301,7 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                     .filter(|acct| {
                         roots.healed_accounts.contains(acct)
                             || roots.is_persisted_storage(acct)
+                            || roots.incomplete_bulk_accounts.contains(acct)
                             || known_prior_verified.is_some_and(|set| set.contains(acct))
                             || roots.verified_storage_roots.contains_key_hot(acct) == Some(true)
                             || fetched_prior_verified
@@ -2238,6 +2422,12 @@ pub async fn stream_storage_ranges_flat_with_cursor(
 
     let loop_res: Result<(), SyncError> = async {
         loop {
+            if let Some(bridge) = pending_history.as_mut()
+                && !bridge.poll_nonblocking()
+            {
+                stats.history_failed = true;
+                break;
+            }
             // Continuous sliding-window refill: keep `tasks_queue_not_started` well above
             // `SLIDING_WINDOW_LOW_WATER_TASKS` while strictly enforcing:
             // 1. Active slab `<= SLIDING_WINDOW_MAX_ACCOUNTS` (500k),
@@ -2360,6 +2550,11 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                     stats.accounts_reused = stats.accounts_reused.saturating_add(reused);
                     if !raw_pairs.is_empty() {
                         let groups = group_raw_storage_pairs(raw_pairs);
+                        // `next_pending_batch` already checked every returned contract against
+                        // `verified_storage_roots` (skipping matches and removing mismatches while
+                        // setting `FLAG_PERSISTED_STORAGE`), so no contract in `groups` exists in
+                        // `verified_storage_roots` — skip redundant spilled-shard disk lookups.
+                        let empty_prior_verified = FxHashSet::default();
                         admit_groups(
                             groups,
                             Vec::new(),
@@ -2368,7 +2563,7 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                             &mut tasks_queue_not_started,
                             &writers,
                             account_storage_roots,
-                            None,
+                            Some(&empty_prior_verified),
                             replace_existing_slots,
                             clean_empty_scope,
                             &mut stats,
@@ -2971,10 +3166,24 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                                     stats.touched_accounts.extend(accounts.iter().copied());
                                 }
                                 if let Err(err) = writers
-                                    .push_shared_with_replace(
+                                    .push_shared_with_per_account_replace(
                                         accounts,
                                         storage.slots,
-                                        replace_existing_slots && is_complete_range,
+                                        |acct| {
+                                            replace_existing_slots
+                                                && is_complete_range
+                                                && (!clean_empty_scope.is_clean_empty(acct)
+                                                    || slab.preexisting_healed.contains(&acct)
+                                                    || account_storage_roots
+                                                        .is_persisted_storage(&acct)
+                                                    || account_storage_roots
+                                                        .healed_accounts
+                                                        .contains(&acct)
+                                                    || account_storage_roots
+                                                        .incomplete_bulk_accounts
+                                                        .contains(&acct)
+                                                    || stats.touched_accounts.contains(&acct))
+                                        },
                                     )
                                     .await
                                 {
@@ -5754,31 +5963,30 @@ mod tests {
             H256::from_slice(&b)
         };
 
-        // At fresh start (shard 0, key 0x00..00), nothing has been passed yet.
+        // At fresh start (all 16 shards at key 0x00..00), nothing has been passed yet.
         assert!(!cursor.has_passed(s0_lo));
         assert!(!cursor.has_passed(s0_mid));
         assert!(!cursor.has_passed(s1_lo));
 
-        // Advance cursor right past `s0_mid`.
-        cursor.next_key = next_h256_key(s0_mid);
+        // Advance shard 0 right past `s0_mid` (independent of shard 1).
+        cursor.shard_next_keys[0] = next_h256_key(s0_mid);
         assert!(cursor.has_passed(s0_lo));
         assert!(cursor.has_passed(s0_mid));
         assert!(!cursor.has_passed(s0_hi));
         assert!(!cursor.has_passed(s1_lo));
 
-        // Advance cursor past shard 0 boundary (`s0_hi` -> `0x1000..00`).
-        cursor.next_key = next_h256_key(s0_hi);
+        // Advance shard 0 past its boundary (`s0_hi` -> exhausted `None`).
+        cursor.shard_next_keys[0] = None;
         assert!(cursor.has_passed(s0_hi));
         assert!(!cursor.has_passed(s1_lo));
+        assert!(!cursor.is_exhausted());
 
-        // Advance cursor to shard 1, key 0x00..00.
-        cursor.current_shard = 1;
-        cursor.next_key = Some(H256::zero());
-        assert!(cursor.has_passed(s0_hi));
-        assert!(!cursor.has_passed(s1_lo));
+        // Advance shard 1 partway independently.
+        cursor.shard_next_keys[1] = next_h256_key(s1_lo);
+        assert!(cursor.has_passed(s1_lo));
 
-        // Exhausted cursor has passed every key.
-        cursor.current_shard = SHARD_COUNT;
+        // Exhausted cursor (all 16 shards `None`) has passed every key.
+        cursor.shard_next_keys = [None; SHARD_COUNT];
         assert!(cursor.is_exhausted());
         assert!(cursor.has_passed(H256::repeat_byte(0xff)));
 
@@ -5994,8 +6202,10 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         roots.set_spill_dir(tmp.path().to_path_buf());
 
-        // Cursor at shard 1, key 0x00..00 -> shard 0 is BEHIND, shard 2 is AHEAD.
-        roots.initial_bulk_cursor = Some((1, Some(H256::zero()), true));
+        // Shard 0 is exhausted (BEHIND); shards 1..16 start at 0x00..00 (AHEAD).
+        let mut cursor_keys = [Some(H256::zero()); SHARD_COUNT];
+        cursor_keys[0] = None;
+        roots.initial_bulk_cursor = Some((cursor_keys, true));
 
         let mut b_behind = [0u8; 32];
         b_behind[0] = 0x05; // shard 0 (behind)
@@ -6357,5 +6567,114 @@ mod tests {
         assert!(result.incomplete_accounts.contains(&acct_c));
         assert_eq!(result.verified_roots.try_get(&acct_c).unwrap(), None);
         writers.finish().await.expect("finish writers");
+    }
+
+    #[tokio::test]
+    async fn staging_cursor_interleaves_wave_shards_and_completes_all_16_shards() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).unwrap());
+        let mut expected = HashSet::new();
+        for shard in 0..SHARD_COUNT {
+            let mut batch = Vec::new();
+            for i in 1u8..=4 {
+                let mut key_bytes = [0u8; 32];
+                key_bytes[0] = (u8::try_from(shard).unwrap() << 4) | i;
+                let acct = H256::from(key_bytes);
+                let root = keccak(key_bytes);
+                expected.insert((acct, root));
+                batch.push((
+                    acct,
+                    AccountState {
+                        nonce: 1,
+                        balance: U256::zero(),
+                        storage_root: root,
+                        code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                    },
+                ));
+            }
+            staging.write_account_batch(shard, batch).unwrap();
+        }
+        let mut cursor = StagingPendingStorageCursor::new();
+        let mut roots = AccountStorageRoots::default();
+        roots.set_spill_dir(staging.verified_roots_spill_dir());
+        let active = FxHashSet::default();
+
+        // First batch of 16 must draw strictly from Wave 0 (shards 0..8), 2 contracts per shard!
+        let (batch1, reused1) = cursor
+            .next_pending_batch(&staging, &mut roots, &active, u64::MAX, 16)
+            .await
+            .unwrap();
+        assert_eq!(reused1, 0);
+        assert_eq!(batch1.len(), 16);
+        let shards_in_batch1: HashSet<usize> =
+            batch1.iter().map(|(a, _)| shard_for_account(*a)).collect();
+        assert_eq!(
+            shards_in_batch1,
+            (0..CURSOR_SHARD_WAVE_WIDTH).collect::<HashSet<_>>()
+        );
+
+        // Drain the rest across both waves and confirm exact 64/64 coverage with zero duplicates.
+        let mut seen: HashSet<(H256, H256)> = batch1.into_iter().collect();
+        while !cursor.is_exhausted() {
+            let (batch, _) = cursor
+                .next_pending_batch(&staging, &mut roots, &active, u64::MAX, 24)
+                .await
+                .unwrap();
+            for item in batch {
+                assert!(seen.insert(item), "duplicate contract yielded by cursor");
+            }
+        }
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn pending_history_bridge_wakes_gate_on_hashes_and_signals_closed() {
+        // Ready path: populates block_hashes and fires gate.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (gate_tx, mut gate_rx) = tokio::sync::oneshot::channel();
+        let mut opt_rx = Some(rx);
+        let mut hashes_out = Vec::new();
+        let mut opt_gate = Some(gate_tx);
+        assert!(
+            PendingHistoryBridge::new(&mut opt_rx, &mut hashes_out, &mut opt_gate)
+                .poll_nonblocking()
+        );
+        assert!(hashes_out.is_empty());
+        assert!(gate_rx.try_recv().is_err());
+
+        let h1 = H256::from_low_u64_be(1);
+        tx.send(vec![h1]).unwrap();
+        assert!(
+            PendingHistoryBridge::new(&mut opt_rx, &mut hashes_out, &mut opt_gate)
+                .poll_nonblocking()
+        );
+        assert_eq!(hashes_out, vec![h1]);
+        assert_eq!(gate_rx.try_recv(), Ok(()));
+        assert!(
+            PendingHistoryBridge::new(&mut opt_rx, &mut hashes_out, &mut opt_gate)
+                .poll_nonblocking()
+        );
+        assert!(opt_rx.is_none());
+        assert!(opt_gate.is_none());
+
+        // Failure path: closed sender drops gate without firing and returns `false`.
+        let (tx2, rx2) = tokio::sync::oneshot::channel::<Vec<H256>>();
+        drop(tx2);
+        let (gate_tx2, mut gate_rx2) = tokio::sync::oneshot::channel();
+        let mut opt_rx2 = Some(rx2);
+        let mut hashes_out2 = Vec::new();
+        let mut opt_gate2 = Some(gate_tx2);
+        {
+            let mut bridge =
+                PendingHistoryBridge::new(&mut opt_rx2, &mut hashes_out2, &mut opt_gate2);
+            assert!(!bridge.poll_nonblocking());
+        }
+        assert!(opt_rx2.is_none());
+        assert!(opt_gate2.is_none());
+        assert!(hashes_out2.is_empty());
+        assert!(matches!(
+            gate_rx2.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
     }
 }

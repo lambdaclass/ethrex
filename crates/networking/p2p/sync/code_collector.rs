@@ -153,6 +153,21 @@ impl CodeHashCollector {
         store: Store,
         delete_spilled_after_read: bool,
     ) -> Result<BackgroundCodeDownloader, SyncError> {
+        self.spawn_background_download_gated(peers, store, delete_spilled_after_read, None)
+            .await
+    }
+
+    /// Same as [`Self::spawn_background_download`], optionally waiting on `start_gate` before
+    /// reading from or writing to `store` (used during overlapped cold sync so zero bytecodes are
+    /// persisted to `store` before `anchored_history` reaches the consensus anchor hash, while
+    /// still starting immediately once headers finish during Bulk Storage).
+    pub async fn spawn_background_download_gated(
+        &mut self,
+        peers: PeerHandler,
+        store: Store,
+        delete_spilled_after_read: bool,
+        start_gate: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Result<BackgroundCodeDownloader, SyncError> {
         while !self.disk_tasks.is_empty() {
             self.check_previous_task().await?;
         }
@@ -162,12 +177,13 @@ impl CodeHashCollector {
             self.buffer.iter().copied().collect()
         };
         let spill_files = async_fs::read_dir_paths(&self.snapshots_dir).await?;
-        Ok(BackgroundCodeDownloader::spawn(
+        Ok(BackgroundCodeDownloader::spawn_gated(
             peers,
             store,
             initial_buf,
             spill_files,
             delete_spilled_after_read,
+            start_gate,
         ))
     }
 
@@ -313,12 +329,13 @@ impl Drop for BackgroundCodeDownloader {
 }
 
 impl BackgroundCodeDownloader {
-    pub fn spawn(
+    pub fn spawn_gated(
         mut peers: PeerHandler,
         store: Store,
         initial_buf: Vec<H256>,
         spill_files: Vec<PathBuf>,
         delete_spilled_after_read: bool,
+        start_gate: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Self {
         let (tx, mut rx) = mpsc::channel::<Vec<H256>>(BG_CODE_CHANNEL_CAPACITY);
         let cancel = CancellationToken::new();
@@ -327,6 +344,17 @@ impl BackgroundCodeDownloader {
         let worker_verified = Arc::clone(&verified_codes);
 
         let handle = tokio::spawn(async move {
+            if let Some(gate) = start_gate {
+                tokio::select! {
+                    biased;
+                    _ = worker_cancel.cancelled() => return Ok(0),
+                    res = gate => {
+                        if res.is_err() {
+                            return Ok(0);
+                        }
+                    }
+                }
+            }
             let mut total_downloaded = 0u64;
             let mut batch = Vec::with_capacity(SPECULATIVE_BYTECODE_BATCH_SIZE);
             let mut seen = HashSet::new();
