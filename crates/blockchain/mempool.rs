@@ -2231,22 +2231,32 @@ impl Mempool {
         )
     }
 
-    /// Return a cell for a specific `(tx_hash, blob_idx, column)` triple, or `None`
-    /// if not available locally.
-    pub fn get_cell(
+    /// Invokes `f` under a single read lock with every transaction that holds the blob
+    /// `versioned_hash` in a cell-proof sidecar, lowest transaction hash first, each as its hash,
+    /// the index of the blob in its sidecar, the sidecar, and the cells held for it.
+    ///
+    /// Fails when the pool cannot be read, rather than answering as if it held nothing.
+    #[allow(clippy::type_complexity)]
+    pub fn with_cell_proof_holders<T>(
         &self,
-        tx_hash: H256,
-        blob_idx: usize,
-        col: usize,
-    ) -> Option<Box<[u8; BYTES_PER_CELL]>> {
-        let Ok(inner) = self.read() else {
-            return None;
-        };
-        inner
-            .cells
-            .get(&tx_hash)
-            .and_then(|tc| tc.cells.get(&(blob_idx * CELLS_PER_EXT_BLOB + col)))
-            .cloned()
+        versioned_hash: H256,
+        f: impl FnOnce(&[(H256, usize, &BlobsBundle, Option<&TxCells>)]) -> T,
+    ) -> Result<T, StoreError> {
+        let inner = self.read()?;
+        let mut holders: Vec<_> = inner
+            .blobs_bundle_by_versioned_hash
+            .get(&versioned_hash)
+            .into_iter()
+            .flatten()
+            .filter_map(|(tx_hash, &blob_index)| {
+                let bundle = inner.blobs_bundle_pool.get(tx_hash)?;
+                BlobProofKind::Cell
+                    .carried_by(bundle)
+                    .then(|| (*tx_hash, blob_index, bundle, inner.cells.get(tx_hash)))
+            })
+            .collect();
+        holders.sort_unstable_by_key(|(tx_hash, ..)| *tx_hash);
+        Ok(f(&holders))
     }
 
     /// Look up the `(tx_hash, blob_index)` pair for a versioned blob hash.
