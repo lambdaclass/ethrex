@@ -1,5 +1,5 @@
 SHELL := /usr/bin/env bash
-.PHONY: help fmt-check drift-guard tla parallel-equiv vopr vopr-sim vopr-soak planted unsafe-inventory miri fuzz-diff clippy check-all
+.PHONY: help fmt-check drift-guard tla parallel-equiv backend-equiv vopr vopr-sim vopr-soak planted unsafe-inventory miri fuzz-diff clippy check-all
 
 ROOT_DIR := $(abspath $(CURDIR)/..)
 MANIFEST := $(CURDIR)/Cargo.toml
@@ -37,6 +37,7 @@ help:
 	@echo "  drift-guard       Run compile-time enum/constant locks, syn protocol-ordering anchors, TLA+ registry lock, and unsafe-inventory check"
 	@echo "  tla               Run Rust BFS & trace validation tests + real TLA+ TLC model checker (set REQUIRE_TLC=1 to fail closed)"
 	@echo "  parallel-equiv    Run Optimized (pipeline / FlatStateCache / BAL) == Naive Serial equivalence & live reorg suite (incl. RocksDB)"
+	@echo "  backend-equiv     Run 6-way Cross-Backend Metamorphic Equivalence (RocksDB == EthrexDB v6 == restart == reorg == build_payload == stateless guest + IraReadArena/CodeSlab parity)"
 	@echo "  vopr              Run TigerBeetle-style multi-node deterministic VOPR integration tests & 5/5 planted-bug gate"
 	@echo "  vopr-sim          Run spawned 0.9.2 --cfg spawned_sim deterministic L2<->L1 actor simulation tests"
 	@echo "  vopr-soak         Run 200-seed release ethrex-vopr soak + planted-bug + determinism verification"
@@ -45,10 +46,10 @@ help:
 	@echo "  unsafe-inventory  Verify .github/unsafe-inventory.txt matches crates/"
 	@echo "  miri              Run repo Miri suite (.github/scripts/miri.sh)"
 	@echo "  fuzz-diff         Opt-in wrapper for upstream fuzz-diff planted check (requires ALLOW_IN_PLACE_MUTATION=1; not part of check-all)"
-	@echo "  check-all         Run fmt-check, drift-guard, tla, parallel-equiv, planted, and clippy"
+	@echo "  check-all         Run fmt-check, drift-guard, tla, parallel-equiv, backend-equiv, vopr, vopr-sim, planted, and clippy"
 
 fmt-check:
-	@$(TOOLCHAIN_ENV); cargo fmt --manifest-path "$(MANIFEST)" -p ethrex-soundness-drift-guard -p ethrex-soundness-tla -p ethrex-soundness-parallel-equiv -p ethrex-soundness-vopr --check
+	@$(TOOLCHAIN_ENV); cargo fmt --manifest-path "$(MANIFEST)" -p ethrex-soundness-drift-guard -p ethrex-soundness-tla -p ethrex-soundness-parallel-equiv -p ethrex-soundness-backend-equiv -p ethrex-soundness-vopr --check
 
 drift-guard:
 	@set -euo pipefail; $(TOOLCHAIN_ENV); \
@@ -97,6 +98,20 @@ parallel-equiv:
 	done; \
 	cargo test --locked --manifest-path "$(ROOT_DIR)/Cargo.toml" -p ethrex-vm --no-default-features --features secp256k1,rayon --lib block_stm_compiled_bb_ir_speculative_reuse | tee "$$log"; \
 	grep -Fq "test backends::levm::cross_sender_speculative_forwarding_tests::block_stm_compiled_bb_ir_speculative_reuse ... ok" "$$log" || { echo "ERROR: non-TCO Compiled BB-IR + Block-STM cross-feature test did not pass!" >&2; exit 1; }
+
+backend-equiv:
+	@set -euo pipefail; $(TOOLCHAIN_ENV); \
+	log=$$(mktemp "$${TMPDIR:-/tmp}/ethrex-backend-equiv.XXXXXX"); \
+	trap 'rm -f "$$log"' EXIT; \
+	ETHREXDB_CODE_SLAB=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test backend_equiv -- --test-threads=1 | tee "$$log"; \
+	grep -Fq "test result: ok. 4 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: backend-equiv did not run all 4 expected tests!" >&2; exit 1; }; \
+	for t in \
+		six_way_cross_backend_metamorphic_equivalence_prague \
+		ira_read_arena_on_vs_off_and_codeslab_metadata_parity_on_ethrexdb \
+		ethrexdb_amsterdam_bal_pipeline_matches_rocksdb_and_stateless_guest \
+		ethrexdb_rejects_corrupted_state_root_and_preserves_canonical_state; do \
+		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required backend-equiv test did not pass: $$t" >&2; exit 1; }; \
+	done
 
 # NOTE: Every new soundness integration test (including VOPR and future Block-STM
 # adversarial suites) MUST be explicitly listed by exact test identity in its gate
@@ -178,4 +193,4 @@ fuzz-diff:
 		echo "fuzz-diff planted check script not found"; exit 1; \
 	fi
 
-check-all: fmt-check drift-guard tla parallel-equiv vopr vopr-sim planted clippy
+check-all: fmt-check drift-guard tla parallel-equiv backend-equiv vopr vopr-sim planted clippy

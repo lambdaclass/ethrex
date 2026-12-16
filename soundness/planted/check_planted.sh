@@ -411,13 +411,17 @@ python3 - "$M1B/crates/storage/store.rs" <<'PY'
 import sys
 p = sys.argv[1]
 src = open(p).read()
-old = """                let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
-                    b.rollback_staged(&staged_entries);
-                });
+old = """                if let PersistMessage::Block(returned_job) = e.0 {
+                    let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
+                        b.rollback_staged(&returned_job.staged_entries);
+                    });
+                }
                 self.pending_trie_roots.clear(last_state_root);"""
-new = """                let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
-                    b.rollback_staged(&staged_entries);
-                });
+new = """                if let PersistMessage::Block(returned_job) = e.0 {
+                    let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
+                        b.rollback_staged(&returned_job.staged_entries);
+                    });
+                }
                 if tracked {
                     self.pending_trie_roots.clear(last_state_root);
                 }"""
@@ -445,14 +449,14 @@ python3 - "$M1C/crates/storage/store.rs" <<'PY'
 import sys
 p = sys.argv[1]
 src = open(p).read()
-old = """                let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
-                    b.rollback_staged(&staged_entries);
-                });"""
-new = """                let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
-                    if tracked {
-                        b.rollback_staged(&staged_entries);
-                    }
-                });"""
+old = """                    let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
+                        b.rollback_staged(&returned_job.staged_entries);
+                    });"""
+new = """                    let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
+                        if tracked {
+                            b.rollback_staged(&returned_job.staged_entries);
+                        }
+                    });"""
 assert src.count(old) == 1, f"expected unique mutate_block_buffer closure in store.rs, found {src.count(old)}"
 open(p, "w").write(src.replace(old, new, 1))
 PY
