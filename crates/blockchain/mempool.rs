@@ -2231,9 +2231,10 @@ impl Mempool {
         )
     }
 
-    /// Invokes `f` under a single read lock with every transaction that holds the blob
-    /// `versioned_hash` in a cell-proof sidecar, lowest transaction hash first, each as its hash,
-    /// the index of the blob in its sidecar, the sidecar, and the cells held for it.
+    /// Invokes `f` under a single read lock with every position of the blob `versioned_hash` in
+    /// the cell-proof sidecar of a transaction that holds it, lowest transaction hash first and
+    /// then lowest index, each as the transaction hash, the index of the blob in its sidecar, the
+    /// sidecar, and the cells held for the transaction.
     ///
     /// Fails when the pool cannot be read, rather than answering as if it held nothing.
     #[allow(clippy::type_complexity)]
@@ -2243,19 +2244,35 @@ impl Mempool {
         f: impl FnOnce(&[(H256, usize, &BlobsBundle, Option<&TxCells>)]) -> T,
     ) -> Result<T, StoreError> {
         let inner = self.read()?;
-        let mut holders: Vec<_> = inner
+        let mut holders = Vec::new();
+        for (tx_hash, &indexed) in inner
             .blobs_bundle_by_versioned_hash
             .get(&versioned_hash)
             .into_iter()
             .flatten()
-            .filter_map(|(tx_hash, &blob_index)| {
-                let bundle = inner.blobs_bundle_pool.get(tx_hash)?;
-                BlobProofKind::Cell
-                    .carried_by(bundle)
-                    .then(|| (*tx_hash, blob_index, bundle, inner.cells.get(tx_hash)))
-            })
-            .collect();
-        holders.sort_unstable_by_key(|(tx_hash, ..)| *tx_hash);
+        {
+            let Some(bundle) = inner.blobs_bundle_pool.get(tx_hash) else {
+                continue;
+            };
+            let Some(commitment) = bundle.commitments.get(indexed) else {
+                continue;
+            };
+            if !BlobProofKind::Cell.carried_by(bundle) {
+                continue;
+            }
+            // The index keeps one position per transaction, but a sidecar can repeat a
+            // commitment, and cells are held by position: each occurrence is visited.
+            let cells = inner.cells.get(tx_hash);
+            for (blob_index, _) in bundle
+                .commitments
+                .iter()
+                .enumerate()
+                .filter(|(_, other)| *other == commitment)
+            {
+                holders.push((*tx_hash, blob_index, bundle, cells));
+            }
+        }
+        holders.sort_unstable_by_key(|&(tx_hash, blob_index, ..)| (tx_hash, blob_index));
         Ok(f(&holders))
     }
 

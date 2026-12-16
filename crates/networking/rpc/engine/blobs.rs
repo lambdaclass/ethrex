@@ -1997,6 +1997,32 @@ mod tests {
         }
     }
 
+    /// A sidecar can repeat a commitment, and the cells of a transaction are held by position:
+    /// a cell held only at the first position of the blob is served, with the proof of that
+    /// position.
+    #[tokio::test]
+    async fn blobs_v4_serves_a_cell_held_at_the_first_of_repeated_positions() {
+        let context = context_with_chain_config(true).await;
+        let (mut bundle, hashes) = sample_bundle_elided(2);
+        bundle.commitments[1] = bundle.commitments[0];
+        let tx_hash = H256::from_low_u64_be(1);
+        context
+            .blockchain
+            .mempool
+            .add_blobs_bundle(tx_hash, bundle)
+            .unwrap();
+        seed_blob_cells(&context, tx_hash, 2, 0, &[3]);
+
+        let result = blobs_v4(&context, &hashes[..1], mask_of(&[3])).await;
+        let (cells, proofs) = v4_entry(&result, 0).expect("blob is available");
+        assert_eq!(cells, [Some(tagged_cell(0, 3).to_vec())]);
+        let tags: Vec<_> = proofs
+            .iter()
+            .map(|proof| proof.as_ref().map(|proof| (proof[0], proof[1])))
+            .collect();
+        assert_eq!(tags, [Some((0, 3))]);
+    }
+
     /// A holder of the full blob does not hide the cells another transaction holds for it.
     /// Without KZG cell support the full blob serves nothing; with it, it serves the columns no
     /// transaction holds a cell for.
