@@ -1,5 +1,9 @@
 use crate::{
-    discovery::ip_predictor::IpPredictor,
+    discovery::{
+        MAX_DISCOVERY_PACKET_SIZE,
+        codec::{IngressDatagram, MAX_BUFFERED_DISCOVERY_PACKETS},
+        ip_predictor::IpPredictor,
+    },
     discv4::{
         messages::Packet as Discv4Packet,
         server::{Discv4Message, Discv4State},
@@ -11,18 +15,17 @@ use crate::{
     peer_table::{DiscoveryProtocol, PeerTable, PeerTableServerProtocol as _},
     types::{Node, NodeRecord, SharedLocalNode},
 };
-use bytes::BytesMut;
 use ethrex_common::types::ForkId;
 use ethrex_common::utils::keccak;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use secp256k1::SecretKey;
 use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
     tasks::{
-        Actor, ActorStart as _, Context, Handler, send_after, send_interval, send_message_on,
-        spawn_listener,
+        Actor, ActorRef, ActorStart as _, Context, Handler, send_after, send_interval,
+        send_message_on, spawn_listener,
     },
 };
 use std::{
@@ -32,7 +35,7 @@ use std::{
 };
 use thiserror::Error;
 use tokio::net::UdpSocket;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio_util::udp::UdpFramed;
 use tracing::{debug, error, info, trace, warn};
 
@@ -74,11 +77,13 @@ pub enum DiscoveryServerError {
     CryptographyError(String),
     #[error(transparent)]
     RlpDecode(#[from] ethrex_rlp::error::RLPDecodeError),
+    #[error("Outbound discovery packet of {0} bytes exceeds the maximum datagram size")]
+    OversizedPacket(usize),
 }
 
 #[protocol]
 pub trait DiscoveryServerProtocol: Send + Sync {
-    fn raw_packet(&self, data: BytesMut, from: SocketAddr) -> Result<(), ActorError>;
+    fn raw_packet(&self, packet: IngressDatagram, from: SocketAddr) -> Result<(), ActorError>;
     fn revalidate_v4(&self) -> Result<(), ActorError>;
     fn revalidate_v5(&self) -> Result<(), ActorError>;
     fn lookup_v4(&self) -> Result<(), ActorError>;
@@ -111,6 +116,8 @@ pub struct DiscoveryServer {
     /// the `eth` ENR entry goes stale the moment the chain crosses a fork, and geth's
     /// dial-candidate filter (`NewNodeFilter`) drops us outright.
     pub(crate) fork_id: watch::Receiver<Option<ForkId>>,
+    /// Ingress permits bounding the received datagrams outstanding at once.
+    pub(crate) ingress_permits: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for DiscoveryServer {
@@ -144,6 +151,40 @@ impl DiscoveryServer {
         shared_local_node: SharedLocalNode,
         fork_id: watch::Receiver<Option<ForkId>>,
     ) -> Result<(), DiscoveryServerError> {
+        Self::spawn_with_ingress_permits(
+            local_node,
+            local_node_record,
+            signer,
+            udp_socket,
+            peer_table,
+            bootnodes,
+            config,
+            shared_local_node,
+            fork_id,
+            Arc::new(Semaphore::new(MAX_BUFFERED_DISCOVERY_PACKETS)),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Starts the discovery actor with an externally owned ingress permit pool, so
+    /// the caller can observe how many received datagrams are outstanding.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "caller-supplied values; bundling them would only hide the call site"
+    )]
+    pub async fn spawn_with_ingress_permits(
+        local_node: Node,
+        local_node_record: NodeRecord,
+        signer: SecretKey,
+        udp_socket: Arc<UdpSocket>,
+        peer_table: PeerTable,
+        bootnodes: Vec<Node>,
+        config: DiscoveryConfig,
+        shared_local_node: SharedLocalNode,
+        fork_id: watch::Receiver<Option<ForkId>>,
+        ingress_permits: Arc<Semaphore>,
+    ) -> Result<ActorRef<DiscoveryServer>, DiscoveryServerError> {
         debug!("Starting discovery server");
 
         let discv4 = if config.discv4_enabled {
@@ -184,18 +225,23 @@ impl DiscoveryServer {
             discv5,
             shared_local_node,
             fork_id,
+            ingress_permits,
         };
 
-        // Ping discv4 bootnodes
+        // Ping the discv4 bootnodes the table admitted, at the endpoint it holds for
+        // them. One that cannot be reached does not stop the others or the server.
         if server.discv4.is_some() {
             for bootnode in &bootnodes {
-                server.discv4_send_ping(bootnode).await?;
+                let Some(contact) = peer_table.get_contact(bootnode.node_id()).await? else {
+                    continue;
+                };
+                if let Err(err) = server.discv4_send_ping(&contact.node).await {
+                    warn!(%bootnode, ?err, "Could not ping a bootnode");
+                }
             }
         }
 
-        server.start();
-
-        Ok(())
+        Ok(server.start())
     }
 
     #[started]
@@ -208,19 +254,15 @@ impl DiscoveryServer {
             "Discovery server started, listening for UDP packets"
         );
 
-        // Set up UDP listener
-        let stream = UdpFramed::new(self.udp_socket.clone(), DiscriminatingCodec::new());
+        // Set up the bounded UDP listener: the codec admits a datagram only while one
+        // of the ingress permits is free, and each admitted datagram keeps its permit
+        // until its handler finishes, so the actor mailbox never holds more than
+        // `MAX_BUFFERED_DISCOVERY_PACKETS` datagrams.
+        let codec = DiscriminatingCodec::with_permits(self.ingress_permits.clone());
         spawn_listener(
             ctx.clone(),
-            stream.filter_map(|result| async move {
-                match result {
-                    Ok((data, from)) => Some(discovery_server_protocol::RawPacket { data, from }),
-                    Err(e) => {
-                        debug!(error=?e, "Error receiving packet in discovery server");
-                        None
-                    }
-                }
-            }),
+            ingress_stream(self.udp_socket.clone(), codec)
+                .map(|(packet, from)| discovery_server_protocol::RawPacket { packet, from }),
         );
 
         // Discv4 timers
@@ -265,7 +307,7 @@ impl DiscoveryServer {
         msg: discovery_server_protocol::RawPacket,
         _ctx: &Context<Self>,
     ) {
-        self.route_packet(&msg.data, msg.from).await;
+        self.handle_ingress_datagram(msg.packet, msg.from).await;
     }
 
     #[send_handler]
@@ -354,6 +396,20 @@ impl DiscoveryServer {
 
     // --- Shared logic ---
 
+    /// Routes one admitted datagram, holding its ingress permit until routing has
+    /// finished so the permit bounds work in progress as well as queued work.
+    pub(crate) async fn handle_ingress_datagram(
+        &mut self,
+        packet: IngressDatagram,
+        from: SocketAddr,
+    ) {
+        let (data, permit) = packet.into_parts();
+
+        self.route_packet(&data, from).await;
+
+        drop(permit);
+    }
+
     async fn route_packet(&mut self, data: &[u8], from: SocketAddr) {
         if is_discv4_packet(data) {
             self.route_to_discv4(data, from).await;
@@ -407,39 +463,67 @@ impl DiscoveryServer {
     async fn prune(&mut self) -> Result<(), DiscoveryServerError> {
         self.peer_table.prune_table()?;
         if let Some(discv4) = &mut self.discv4 {
-            let expiration = Duration::from_secs(crate::discv4::server::EXPIRATION_SECONDS);
-            discv4
-                .pending_find_node
-                .retain(|_, sent_at| sent_at.elapsed() < expiration);
+            for owner in discv4.expire_find_nodes(std::time::Instant::now()) {
+                self.discv4_complete_lookup_query(owner, false);
+            }
         }
         if let Some(discv5) = &mut self.discv5 {
             discv5.cleanup_stale_entries();
         }
         self.refresh_fork_id();
-        if let Some(ip) = self.ip_predictor.check_timeout() {
+        if !self.ip_override_locked
+            && let Some(ip) = self.ip_predictor.check_timeout()
+        {
             self.apply_predicted_ip(ip, "timeout");
+        }
+        Ok(())
+    }
+
+    /// Feeds a correlated PONG observation into the external-address predictor:
+    /// `source` is the UDP source the PONG came from and `reported` the address it
+    /// says our PING came from. Nothing is collected while `--nat.extip` pins the
+    /// address.
+    pub(crate) fn observe_external_address(
+        &mut self,
+        source: IpAddr,
+        reported: IpAddr,
+        label: &str,
+    ) {
+        if self.ip_override_locked {
+            return;
+        }
+        if let Some(ip) = self
+            .ip_predictor
+            .record(source, reported, self.local_node.ip)
+        {
+            self.apply_predicted_ip(ip, label);
+        }
+    }
+
+    /// Refuses to send a datagram larger than either discovery protocol accepts.
+    pub(crate) fn ensure_outbound_size(buf: &[u8]) -> Result<(), DiscoveryServerError> {
+        if buf.len() > MAX_DISCOVERY_PACKET_SIZE {
+            return Err(DiscoveryServerError::OversizedPacket(buf.len()));
         }
         Ok(())
     }
 
     /// `source` names the protocol/path that produced the winning vote
     /// ("discv4", "discv5", or "timeout"), purely for the convergence log line.
+    ///
+    /// `winning_ip` is public: the predictor only counts public observations, so a
+    /// locally detected private address is never replaced by another private one.
+    /// The shared identity is updated only after the record was re-signed.
     #[allow(clippy::expect_used)]
     pub fn apply_predicted_ip(&mut self, winning_ip: IpAddr, source: &str) {
-        // `winning_ip` is already routability-filtered upstream: `record_ip_vote`
-        // drops only unroutable addresses (loopback/link-local/unspecified) via
-        // `is_unroutable_ip`. RFC1918 / IPv6 unique-local are intentionally kept
-        // and may be advertised — on a flat private network (e.g. a kurtosis
-        // enclave) the private IP is the address peers actually reach us at, and
-        // a public winner still takes precedence when one reaches quorum (see
-        // a49c779cc). Do not add an `is_private_ip` guard here.
         if self.ip_override_locked {
             return;
         }
-        if winning_ip == self.local_node.ip {
+        let winning_ip = winning_ip.to_canonical();
+        if winning_ip == self.local_node.ip.to_canonical() {
             return;
         }
-        if winning_ip.is_ipv4() != self.local_node.ip.is_ipv4() {
+        if !crate::discovery::address::same_family(winning_ip, self.local_node.ip) {
             warn!(
                 predicted_ip = %winning_ip,
                 local_ip = %self.local_node.ip,
@@ -447,17 +531,25 @@ impl DiscoveryServer {
             );
             return;
         }
-        info!(
-            source,
-            old_ip = %self.local_node.ip,
-            new_ip = %winning_ip,
-            "External IP detected via PONG voting, updating local ENR"
-        );
-        update_local_ip(
+        let old_ip = self.local_node.ip;
+        match update_local_ip(
             &mut self.local_node,
             &mut self.local_node_record,
             &self.signer,
             winning_ip,
+        ) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(err) => {
+                error!(%winning_ip, %err, "Failed to re-sign ENR for IP update");
+                return;
+            }
+        }
+        info!(
+            source,
+            %old_ip,
+            new_ip = %winning_ip,
+            "External IP detected via PONG voting, updating local ENR"
         );
         // Propagate to the shared Arc so RPC and shutdown see the current identity.
         let mut guard = self
@@ -517,6 +609,25 @@ impl DiscoveryServer {
     }
 }
 
+/// The bounded stream of admitted datagrams received on `socket`.
+///
+/// Receive errors are logged and skipped; rejected and dropped datagrams never
+/// appear. Each item keeps one of `codec`'s ingress permits until it is dropped.
+pub fn ingress_stream(
+    socket: Arc<UdpSocket>,
+    codec: DiscriminatingCodec,
+) -> impl Stream<Item = (IngressDatagram, SocketAddr)> + Send + 'static {
+    UdpFramed::new(socket, codec).filter_map(|result| async move {
+        match result {
+            Ok(admitted) => Some(admitted),
+            Err(e) => {
+                debug!(error=?e, "Error receiving packet in discovery server");
+                None
+            }
+        }
+    })
+}
+
 /// Check if a packet is a discv4 packet by verifying the hash.
 #[allow(clippy::indexing_slicing)]
 pub fn is_discv4_packet(data: &[u8]) -> bool {
@@ -565,7 +676,28 @@ impl DiscoveryServer {
             // Tests drive the ENR directly; there is no publisher to listen to. The
             // sender is dropped, so `has_changed` errs and the refresh is a no-op.
             fork_id: watch::channel(None).1,
+            ingress_permits: Arc::new(Semaphore::new(MAX_BUFFERED_DISCOVERY_PACKETS)),
         }
+    }
+
+    /// Like [`Self::new_for_discv5_test`], with discv4 enabled as well.
+    pub fn new_for_dual_protocol_test(
+        local_node: Node,
+        local_node_record: NodeRecord,
+        signer: SecretKey,
+        udp_socket: Arc<UdpSocket>,
+        peer_table: PeerTable,
+    ) -> Self {
+        let mut server = Self::new_for_discv5_test(
+            local_node,
+            local_node_record,
+            signer,
+            udp_socket,
+            peer_table,
+        );
+        server.config.discv4_enabled = true;
+        server.discv4 = Some(Discv4State::default());
+        server
     }
 }
 
@@ -616,6 +748,7 @@ mod tests {
             // No publisher in these tests; the dropped sender makes refresh a no-op.
             fork_id: tokio::sync::watch::channel(None).1,
             shared_local_node,
+            ingress_permits: Arc::new(Semaphore::new(MAX_BUFFERED_DISCOVERY_PACKETS)),
         }
     }
 
@@ -676,5 +809,216 @@ mod tests {
             guard.node.ip, unspecified,
             "shared Arc must not be updated when locked"
         );
+    }
+
+    /// A discv4 PING from `remote_key`, as it arrives from `from` at `to`.
+    fn discv4_ping_datagram(
+        remote_key: &SecretKey,
+        from: SocketAddr,
+        to: SocketAddr,
+    ) -> bytes::BytesMut {
+        use crate::{
+            discv4::messages::{Message, PingMessage},
+            types::Endpoint,
+            utils::get_msg_expiration_from_seconds,
+        };
+        let endpoint = |addr: SocketAddr| Endpoint {
+            ip: addr.ip(),
+            udp_port: addr.port(),
+            tcp_port: addr.port(),
+        };
+        let ping = Message::Ping(PingMessage::new(
+            endpoint(from),
+            endpoint(to),
+            get_msg_expiration_from_seconds(20),
+        ));
+        let mut buf = bytes::BytesMut::new();
+        ping.encode_with_header(&mut buf, remote_key);
+        buf
+    }
+
+    #[tokio::test]
+    async fn ingress_holds_permit() {
+        let signer = SecretKey::from_slice(&[3u8; 32]).unwrap();
+        let local_node = Node::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            30303,
+            30303,
+            crate::utils::public_key_from_signing_key(&signer),
+        );
+        let local_node_record =
+            NodeRecord::from_node(&local_node, INITIAL_ENR_SEQ, &signer).unwrap();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let local_addr = socket.local_addr().unwrap();
+        let remote_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let remote_addr = remote_socket.local_addr().unwrap();
+        let peer_table = PeerTableServer::spawn(local_node.node_id(), TARGET_PEERS, {
+            ethrex_storage::Store::new("", ethrex_storage::EngineType::InMemory).unwrap()
+        });
+        let mut server = DiscoveryServer::new_for_dual_protocol_test(
+            local_node,
+            local_node_record,
+            signer,
+            socket,
+            peer_table,
+        );
+
+        let permits = Arc::new(Semaphore::new(1));
+        let mut codec = DiscriminatingCodec::with_permits(permits.clone());
+        let remote_key = SecretKey::from_slice(&[4u8; 32]).unwrap();
+        let mut wire = discv4_ping_datagram(&remote_key, remote_addr, local_addr);
+        let datagram = codec
+            .decode_datagram(&mut wire)
+            .expect("a valid PING must be admitted");
+        assert_eq!(permits.available_permits(), 0);
+
+        let routing = server.handle_ingress_datagram(datagram, remote_addr);
+        tokio::pin!(routing);
+        // Routing a PING from an unknown node awaits the peer table, which cannot
+        // run before this single-threaded test yields: the first poll stops there.
+        assert!(
+            futures::poll!(&mut routing).is_pending(),
+            "INGRESS_PERMIT_LIFETIME: routing must reach its peer-table round trip"
+        );
+        assert_eq!(
+            permits.available_permits(),
+            0,
+            "INGRESS_PERMIT_LIFETIME: the permit must be held while routing is in progress"
+        );
+        routing.await;
+        assert_eq!(
+            permits.available_permits(),
+            1,
+            "INGRESS_PERMIT_LIFETIME: the permit must return once routing has finished"
+        );
+
+        // The PING was answered with a PONG.
+        let mut buf = [0u8; 1280];
+        let (len, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            remote_socket.recv_from(&mut buf),
+        )
+        .await
+        .expect("a PONG must arrive")
+        .unwrap();
+        let pong = crate::discv4::messages::Packet::decode(&buf[..len]).unwrap();
+        assert!(matches!(
+            pong.get_message(),
+            crate::discv4::messages::Message::Pong(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn startup_pings_only_admitted_bootnodes_and_survives_a_failed_ping() {
+        let signer = SecretKey::from_slice(&[7u8; 32]).unwrap();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = socket.local_addr().unwrap();
+        let local_node = Node::new(
+            addr.ip(),
+            addr.port(),
+            addr.port(),
+            crate::utils::public_key_from_signing_key(&signer),
+        );
+        let record = NodeRecord::from_node(&local_node, INITIAL_ENR_SEQ, &signer).unwrap();
+        let shared = Arc::new(RwLock::new(LocalNode {
+            node: local_node.clone(),
+            record: record.clone(),
+        }));
+        let peer_table = PeerTableServer::spawn(local_node.node_id(), TARGET_PEERS, {
+            ethrex_storage::Store::new("", ethrex_storage::EngineType::InMemory).unwrap()
+        });
+        let bootnode = |seed: u8, addr: SocketAddr| {
+            let key = SecretKey::from_slice(&[seed; 32]).unwrap();
+            let public_key = crate::utils::public_key_from_signing_key(&key);
+            Node::new(addr.ip(), addr.port(), addr.port(), public_key)
+        };
+        let reachable = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bootnodes = vec![
+            // Documentation space: refused by admission, and unreachable from loopback.
+            bootnode(8, "192.0.2.1:30303".parse().unwrap()),
+            // Admitted, but a socket bound to loopback cannot send to it.
+            bootnode(9, "1.1.1.1:30303".parse().unwrap()),
+            bootnode(10, reachable.local_addr().unwrap()),
+        ];
+        let config = DiscoveryConfig {
+            discv4_enabled: true,
+            discv5_enabled: false,
+            nat_extip_set: false,
+        };
+        DiscoveryServer::spawn(
+            local_node,
+            record,
+            signer,
+            socket,
+            peer_table.clone(),
+            bootnodes,
+            config,
+            shared,
+            watch::channel(None).1,
+        )
+        .await
+        .expect("an unreachable bootnode must not stop discovery");
+        assert!(
+            peer_table
+                .get_contact(bootnode(8, "192.0.2.1:30303".parse().unwrap()).node_id())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mut buf = [0u8; 1280];
+        let (len, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reachable.recv_from(&mut buf),
+        )
+        .await
+        .expect("the admitted bootnode must be pinged")
+        .unwrap();
+        let ping = crate::discv4::messages::Packet::decode(&buf[..len]).unwrap();
+        assert!(matches!(
+            ping.get_message(),
+            crate::discv4::messages::Message::Ping(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn oversized_outbound_datagrams_are_refused() {
+        assert!(DiscoveryServer::ensure_outbound_size(&[0u8; MAX_DISCOVERY_PACKET_SIZE]).is_ok());
+        assert!(matches!(
+            DiscoveryServer::ensure_outbound_size(&[0u8; MAX_DISCOVERY_PACKET_SIZE + 1]),
+            Err(DiscoveryServerError::OversizedPacket(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn locked_address_collects_no_observations() {
+        let mut server = make_server("10.0.0.2".parse().unwrap(), true).await;
+        for i in 0..20u8 {
+            server.observe_external_address(
+                IpAddr::V4(Ipv4Addr::new(8, 8, i, 1)),
+                "81.2.69.160".parse().unwrap(),
+                "test",
+            );
+        }
+        assert_eq!(server.ip_predictor.voter_count(), 0);
+        assert_eq!(server.local_node.ip, "10.0.0.2".parse::<IpAddr>().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_public_quorum_upgrades_a_private_start_once() {
+        let mut server = make_server("10.0.0.2".parse().unwrap(), false).await;
+        let original_seq = server.local_node_record.seq;
+        let public: IpAddr = "81.2.69.160".parse().unwrap();
+        for i in 0..crate::discovery::ip_predictor::IP_VOTE_THRESHOLD {
+            let third = u8::try_from(i).unwrap();
+            server.observe_external_address(
+                IpAddr::V4(Ipv4Addr::new(8, 8, third, 1)),
+                public,
+                "test",
+            );
+        }
+        assert_eq!(server.local_node.ip, public);
+        assert_eq!(server.local_node_record.seq, original_seq + 1);
+        assert!(server.local_node_record.verify_signature());
+        assert_eq!(server.shared_local_node.read().unwrap().node.ip, public);
     }
 }

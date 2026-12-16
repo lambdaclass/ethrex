@@ -27,51 +27,21 @@ use secp256k1::SecretKey;
 
 use crate::take;
 
-/// A record's encoding split into its raw items: signature, seq and each (key, value).
-type RawRecord<'a> = (&'a [u8], &'a [u8], Vec<(Bytes, &'a [u8])>);
-
-fn raw_record(bytes: &[u8]) -> Option<RawRecord<'_>> {
+/// The keys of an encoded record, in the order they appear.
+fn record_keys(bytes: &[u8]) -> Option<Vec<Bytes>> {
     let decoder = Decoder::new(bytes).ok()?;
-    let (signature, decoder) = decoder.get_encoded_item_ref().ok()?;
-    let (seq, mut decoder) = decoder.get_encoded_item_ref().ok()?;
-    let mut pairs = vec![];
+    let (_signature, decoder) = decoder.get_encoded_item_ref().ok()?;
+    let (_seq, mut decoder) = decoder.get_encoded_item_ref().ok()?;
+    let mut keys = vec![];
     loop {
         let (key, next): (Option<Bytes>, _) = decoder.decode_optional_field();
         let Some(key) = key else {
-            return Some((signature, seq, pairs));
+            return Some(keys);
         };
-        let (value, next) = next.get_encoded_item_ref().ok()?;
-        pairs.push((key, value));
+        let (_value, next) = next.get_encoded_item_ref().ok()?;
+        keys.push(key);
         decoder = next;
     }
-}
-
-/// Whether two encodings of a record differ only in the value of their `eth` entry. That
-/// difference is known and left as is (see #7779): the node keeps only the fork id of an
-/// `eth` entry, dropping later list elements as the eth ENR spec allows, and verifies the
-/// signature over the rebuilt entry, so such a record verifies in a form other than the
-/// one received. The target tolerates exactly that difference and fails on any other.
-fn only_eth_entry_differs(received: &[u8], rebuilt: &[u8]) -> bool {
-    let (Some(received), Some(rebuilt)) = (raw_record(received), raw_record(rebuilt)) else {
-        return false;
-    };
-    let eth = |(_, _, pairs): &RawRecord<'_>| {
-        pairs
-            .iter()
-            .find(|(key, _)| key.as_ref() == b"eth")
-            .map(|(_, value)| value.to_vec())
-    };
-    let without_eth = |(signature, seq, pairs): &RawRecord<'_>| {
-        let pairs: Vec<(Bytes, Vec<u8>)> = pairs
-            .iter()
-            .filter(|(key, _)| key.as_ref() != b"eth")
-            .map(|(key, value)| (key.clone(), value.to_vec()))
-            .collect();
-        (signature.to_vec(), seq.to_vec(), pairs)
-    };
-    eth(&received).is_some()
-        && eth(&received) != eth(&rebuilt)
-        && without_eth(&received) == without_eth(&rebuilt)
 }
 
 /// The `discv4_packet` target: `mode || rest`. With an even `mode`, `rest` is `packet-type ||
@@ -254,10 +224,11 @@ pub fn resign(record: &[u8], signer: &SecretKey) -> Option<Vec<u8>> {
 ///
 /// A record is decoded, its signature verified, converted to a node, its fork id judged by
 /// the node's peer filter, and turned into an `enr:` URL. Checks:
+/// - an accepted record's keys are sorted and unique, as EIP-778 requires;
 /// - decoding the node's own encoding of a record yields the same record;
-/// - a record whose signature verifies is the canonical encoding of its content. The
-///   signature covers the content, re-encoded: a decoder that accepts another encoding
-///   accepts bytes nobody signed.
+/// - a record whose signature verifies is re-encoded as the bytes received, entries the
+///   node only understands in part included: those are the bytes its owner signed, and
+///   the ones other nodes have to be able to verify.
 pub fn enr(filter: &EthForkIdFilter, data: &[u8]) -> Option<EnrOutcome> {
     let (mode, rest) = data.split_first()?;
     let bytes = match mode % 3 {
@@ -272,6 +243,11 @@ pub fn enr(filter: &EthForkIdFilter, data: &[u8]) -> Option<EnrOutcome> {
         }
     };
     let record = NodeRecord::decode(&bytes).ok()?;
+    let keys = record_keys(&bytes).expect("the items of a decoded record split");
+    assert!(
+        keys.is_sorted_by(|left, right| left < right),
+        "ENR encoding check failed: accepted a record with unsorted or repeated keys: {keys:?}"
+    );
     let encoded = record.encode_to_vec();
     let again = NodeRecord::decode(&encoded)
         .unwrap_or_else(|err| panic!("a record's own encoding does not decode: {err}"));
@@ -281,10 +257,11 @@ pub fn enr(filter: &EthForkIdFilter, data: &[u8]) -> Option<EnrOutcome> {
     );
 
     let verified = record.verify_signature();
-    if verified && encoded != bytes && !only_eth_entry_differs(&bytes, &encoded) {
-        panic!(
-            "ENR encoding check failed: accepted a validly signed record in a non-canonical \
-             encoding: {record:?}"
+    if verified {
+        assert_eq!(
+            encoded, bytes,
+            "ENR encoding check failed: a validly signed record is re-encoded as other bytes \
+             than its owner signed: {record:?}"
         );
     }
     if let Ok(node) = Node::from_enr(&record) {

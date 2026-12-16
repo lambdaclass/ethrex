@@ -150,10 +150,10 @@ pub fn discv4_sample_messages() -> Vec<v4::Message> {
         v4::Message::FindNode(v4::FindNodeMessage::new(H512::repeat_byte(2), expiration)),
         v4::Message::Neighbors(v4::NeighborsMessage::new(vec![node], expiration)),
         v4::Message::ENRRequest(v4::ENRRequestMessage::new(expiration)),
-        v4::Message::ENRResponse(v4::ENRResponseMessage::new(
+        v4::Message::ENRResponse(Box::new(v4::ENRResponseMessage::new(
             H256::repeat_byte(3),
             sample_record(&key(31)),
-        )),
+        ))),
     ]
 }
 
@@ -469,10 +469,10 @@ impl Discv5Harness {
                     return Ok(Discv5Received::Ignored);
                 };
                 if let Some(record) = &authdata.record {
-                    // What the peer table does with it (`new_contact_records`).
-                    if record.verify_signature() {
-                        let _ = Node::from_enr(record);
-                    }
+                    // What admission does with it: verify the `v4` identity once and
+                    // build a candidate from its endpoint.
+                    let _ =
+                        crate::discovery::admission::VerifiedCandidate::from_record(record.clone());
                 }
                 let mut message = packet.encrypted_message.clone();
                 decrypt_message(&session.inbound_key, &packet, &mut message)

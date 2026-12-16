@@ -20,15 +20,15 @@ impl Decoder for Discv5Codec {
     type Item = Packet;
     type Error = PacketCodecError;
 
+    /// Decodes the datagram in place and always consumes it, valid or not, so the
+    /// receive buffer is reused for the next datagram instead of being split off.
     fn decode(&mut self, buf: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        if !buf.is_empty() {
-            Ok(Some(Packet::decode(
-                &self.local_node_id,
-                &buf.split_to(buf.len()),
-            )?))
-        } else {
-            Ok(None)
+        if buf.is_empty() {
+            return Ok(None);
         }
+        let decoded = Packet::decode(&self.local_node_id, buf.as_ref());
+        buf.clear();
+        decoded.map(Some)
     }
 }
 
