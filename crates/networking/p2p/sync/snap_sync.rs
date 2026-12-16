@@ -3245,7 +3245,14 @@ async fn snap_sync_with_history(
     // snap/1 or snap/2 for state sync; running both simultaneously is not
     // recommended". snap/2 needs access lists, so it needs a post-Amsterdam
     // pivot and a peer that speaks it.
-    if use_snap2_for_state(block_sync_state.snap_version, &pivot_header, peers).await? {
+    if use_snap2_for_state(
+        block_sync_state.snap_version,
+        &pivot_header,
+        peers,
+        &blockchain,
+    )
+    .await?
+    {
         return snap2_sync(
             peers,
             store,
@@ -8781,15 +8788,13 @@ fn staleness_window() -> u64 {
 async fn wait_for_snap2_peer(peers: &PeerHandler) -> bool {
     const POLL: Duration = Duration::from_millis(500);
 
-    let start = SystemTime::now();
+    // Monotonic, so a wall-clock step cannot cut the wait short or stretch it.
+    let start = tokio::time::Instant::now();
     loop {
         if snap2_peer_available(peers).await {
             return true;
         }
-        if start
-            .elapsed()
-            .is_ok_and(|elapsed| elapsed >= SNAP2_PEER_WAIT)
-        {
+        if start.elapsed() >= SNAP2_PEER_WAIT {
             return false;
         }
         tokio::time::sleep(POLL).await;
@@ -8804,8 +8809,12 @@ async fn use_snap2_for_state(
     snap_version: SnapVersion,
     pivot_header: &BlockHeader,
     peers: &PeerHandler,
+    blockchain: &Blockchain,
 ) -> Result<bool, SyncError> {
-    select_snap2_for_state(snap_version, pivot_header, || wait_for_snap2_peer(peers)).await
+    select_snap2_for_state(snap_version, pivot_header, blockchain, || {
+        wait_for_snap2_peer(peers)
+    })
+    .await
 }
 
 /// [`use_snap2_for_state`] with the wait for a snap/2 peer injected.
@@ -8815,29 +8824,33 @@ async fn use_snap2_for_state(
 /// The operator pins skip that choice: [`SnapVersion::V1`] never uses snap/2,
 /// and [`SnapVersion::V2`] fails the cycle instead of falling back, so a node
 /// told to use snap/2 never ends up healing tries without saying so.
+///
+/// Choosing snap/1 also marks the sync as needing trie nodes. Past Amsterdam a
+/// cycle starts out offering snap/2 to the peers that connect, in case it runs
+/// snap/2; once it heals with snap/1, a peer that negotiated snap/2 could not
+/// serve the trie nodes it asks for.
 async fn select_snap2_for_state<F, Fut>(
     snap_version: SnapVersion,
     pivot_header: &BlockHeader,
+    blockchain: &Blockchain,
     wait_for_peer: F,
 ) -> Result<bool, SyncError>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    match snap_version {
-        SnapVersion::V1 => Ok(false),
+    let use_snap2 = match snap_version {
+        SnapVersion::V1 => false,
+        SnapVersion::Auto if !carries_access_lists(pivot_header) => false,
         SnapVersion::Auto => {
-            if !carries_access_lists(pivot_header) {
-                return Ok(false);
+            let peer_arrived = wait_for_peer().await;
+            if !peer_arrived {
+                warn!(
+                    "No snap/2 peer after {}s; falling back to snap/1 trie healing",
+                    SNAP2_PEER_WAIT.as_secs()
+                );
             }
-            if wait_for_peer().await {
-                return Ok(true);
-            }
-            warn!(
-                "No snap/2 peer after {}s; falling back to snap/1 trie healing",
-                SNAP2_PEER_WAIT.as_secs()
-            );
-            Ok(false)
+            peer_arrived
         }
         SnapVersion::V2 => {
             ensure_snap2_can_sync(snap_version, pivot_header)?;
@@ -8847,9 +8860,13 @@ where
                     SNAP2_PEER_WAIT.as_secs()
                 )));
             }
-            Ok(true)
+            true
         }
+    };
+    if !use_snap2 && !blockchain.state_sync_needs_trie_nodes() {
+        blockchain.set_state_sync_needs_trie_nodes(true);
     }
+    Ok(use_snap2)
 }
 
 /// Whether `pivot_header` commits to a block access list, which a snap/2 sync
@@ -10769,12 +10786,113 @@ mod snap_version_tests {
         peer_arrives: bool,
     ) -> (Result<bool, SyncError>, usize) {
         let waits = AtomicUsize::new(0);
-        let decision = select_snap2_for_state(snap_version, &pivot(post_amsterdam), || {
-            waits.fetch_add(1, Ordering::Relaxed);
-            std::future::ready(peer_arrives)
-        })
-        .await;
+        let decision =
+            select_snap2_for_state(snap_version, &pivot(post_amsterdam), &blockchain(), || {
+                waits.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(peer_arrives)
+            })
+            .await;
         (decision, waits.into_inner())
+    }
+
+    fn blockchain() -> Blockchain {
+        Blockchain::default_with_store(
+            Store::new("", ethrex_storage::EngineType::InMemory).expect("in-memory store"),
+        )
+    }
+
+    /// A peer handler whose peer table never gains a peer.
+    fn peerless_handler() -> PeerHandler {
+        let store = Store::new("", ethrex_storage::EngineType::InMemory).expect("store");
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let node = crate::types::Node::new(
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            30303,
+            30303,
+            crate::utils::public_key_from_signing_key(&signer),
+        );
+        let peer_table = crate::peer_table::PeerTableServer::spawn(
+            node.node_id(),
+            crate::peer_table::TARGET_PEERS,
+            store.clone(),
+        );
+        let ctx = crate::network::P2PContext::new(
+            node.clone(),
+            crate::types::NetworkConfig::from_node(&node),
+            tokio_util::task::TaskTracker::new(),
+            signer,
+            peer_table.clone(),
+            store.clone(),
+            Arc::new(Blockchain::default_with_store(store)),
+            "ethrex/snap-version-test".into(),
+            None,
+            1000,
+            100.0,
+        )
+        .expect("ctx");
+        PeerHandler::new(
+            peer_table,
+            crate::rlpx::initiator::RLPxInitiator::spawn(ctx),
+        )
+    }
+
+    /// Falling back to snap/1 past Amsterdam SHALL mark the sync as needing
+    /// trie nodes, so a peer speaking both versions that connects afterwards is
+    /// offered snap/1 alone and can serve the healing. Choosing snap/2, or
+    /// failing a snap/2 pin, leaves snap/2 on offer.
+    #[tokio::test]
+    async fn falling_back_to_snap1_stops_offering_snap2() {
+        use crate::rlpx::p2p::{Capability, advertised_snap_capabilities};
+
+        for (snap_version, peer_arrives, needs_trie_nodes) in [
+            (SnapVersion::Auto, false, true),
+            (SnapVersion::V1, true, true),
+            (SnapVersion::Auto, true, false),
+            (SnapVersion::V2, true, false),
+            (SnapVersion::V2, false, false),
+        ] {
+            let blockchain = blockchain();
+            // What a cycle starting past Amsterdam sets, before it picks a protocol.
+            blockchain.set_state_sync_needs_trie_nodes(false);
+
+            let _ = select_snap2_for_state(snap_version, &pivot(true), &blockchain, || {
+                std::future::ready(peer_arrives)
+            })
+            .await;
+
+            let case = format!("{snap_version}, snap/2 peer: {peer_arrives}");
+            assert_eq!(
+                blockchain.state_sync_needs_trie_nodes(),
+                needs_trie_nodes,
+                "{case}"
+            );
+            let offered = advertised_snap_capabilities(blockchain.state_sync_needs_trie_nodes());
+            assert!(offered.contains(&Capability::snap(1)), "{case}");
+            assert_eq!(
+                offered.contains(&Capability::snap(2)),
+                !needs_trie_nodes,
+                "{case}"
+            );
+        }
+    }
+
+    /// The wait for a snap/2 peer SHALL run on the runtime's monotonic clock:
+    /// with the clock paused it gives up as soon as the virtual deadline passes,
+    /// where a wall-clock deadline would hold it for the full wait in real time.
+    #[tokio::test(start_paused = true)]
+    async fn the_snap2_peer_wait_runs_on_the_monotonic_clock() {
+        let peers = peerless_handler();
+        let real_start = std::time::Instant::now();
+        let virtual_start = tokio::time::Instant::now();
+
+        assert!(!wait_for_snap2_peer(&peers).await);
+
+        assert!(virtual_start.elapsed() >= SNAP2_PEER_WAIT);
+        assert!(
+            real_start.elapsed() < SNAP2_PEER_WAIT / 3,
+            "the wait took {:?} of real time",
+            real_start.elapsed()
+        );
     }
 
     /// The default picks snap/2 only for a post-Amsterdam pivot with a snap/2
