@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    time::{Duration, Instant},
+};
 
 use bytes::Bytes;
 use ethrex_blockchain::mempool::{BlobProofKind, Mempool, TxCells};
@@ -696,25 +699,55 @@ pub struct BlobsV4Request {
 
 impl BlobsV4Request {
     /// The response for the blobs in `mempool`: one entry per requested hash, or `null` when
-    /// `deadline` passes before every hash is resolved.
+    /// the clock `now` reads `deadline` or later before the response is ready.
     ///
     /// Resolving a blob never yields to the runtime, so a timer could not interrupt the loop:
-    /// it checks the clock itself before each blob.
-    fn respond_by(&self, mempool: &Mempool, deadline: Instant) -> Result<Value, RpcErr> {
-        let mut responses: Vec<Option<BlobCellsAndProofsV1>> =
-            Vec::with_capacity(self.versioned_blob_hashes.len());
-
-        for versioned_hash in &self.versioned_blob_hashes {
-            if Instant::now() >= deadline {
+    /// the clock is read on entry, after each blob is resolved, and once the response is
+    /// serialized. A hash the request repeats is resolved once and answered at each of its
+    /// positions.
+    fn respond_by(
+        &self,
+        mempool: &Mempool,
+        deadline: Instant,
+        now: impl Fn() -> Instant,
+    ) -> Result<Value, RpcErr> {
+        let expired = || {
+            let expired = now() >= deadline;
+            if expired {
                 debug!("getBlobsV4 ran out of time, returning null");
-                return Ok(Value::Null);
             }
-
-            let response = blob_cells_and_proofs(mempool, *versioned_hash, self.indices_bitarray)?;
-            responses.push(response);
+            expired
+        };
+        if expired() {
+            return Ok(Value::Null);
         }
 
-        serde_json::to_value(responses).map_err(|e| RpcErr::Internal(e.to_string()))
+        let mut resolved: HashMap<H256, Option<BlobCellsAndProofsV1>> =
+            HashMap::with_capacity(self.versioned_blob_hashes.len());
+        for versioned_hash in &self.versioned_blob_hashes {
+            if let Entry::Vacant(slot) = resolved.entry(*versioned_hash) {
+                slot.insert(blob_cells_and_proofs(
+                    mempool,
+                    *versioned_hash,
+                    self.indices_bitarray,
+                )?);
+                if expired() {
+                    return Ok(Value::Null);
+                }
+            }
+        }
+
+        let responses: Vec<Option<&BlobCellsAndProofsV1>> = self
+            .versioned_blob_hashes
+            .iter()
+            .map(|versioned_hash| resolved.get(versioned_hash).and_then(Option::as_ref))
+            .collect();
+        let response =
+            serde_json::to_value(responses).map_err(|e| RpcErr::Internal(e.to_string()))?;
+        if expired() {
+            return Ok(Value::Null);
+        }
+        Ok(response)
     }
 }
 
@@ -739,6 +772,7 @@ impl RpcHandler for BlobsV4Request {
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
         debug!("Received new engine request: getBlobsV4");
+        let deadline = Instant::now() + GET_BLOBS_V4_BUDGET;
 
         // Spec (execution-apis amsterdam.md, getBlobsV4 §5): clients MUST support at
         // least 128 hashes, so exactly MAX must be accepted; reject only above it. This is a
@@ -777,10 +811,7 @@ impl RpcHandler for BlobsV4Request {
             return Ok(Value::Null);
         }
 
-        self.respond_by(
-            &context.blockchain.mempool,
-            Instant::now() + GET_BLOBS_V4_BUDGET,
-        )
+        self.respond_by(&context.blockchain.mempool, deadline, Instant::now)
     }
 }
 
@@ -816,6 +847,7 @@ mod tests {
         },
     };
     use ethrex_storage::{EngineType, Store};
+    use std::cell::Cell;
 
     fn sample_bundle(count: usize) -> (BlobsBundle, Vec<H256>) {
         let blobs = vec![[1u8; BYTES_PER_BLOB]; count];
@@ -891,6 +923,10 @@ mod tests {
     /// A node whose canonical head is the genesis block of `chain_config(osaka_active)`, and
     /// which reports itself as syncing until its blockchain is marked synced.
     async fn context_at_genesis(osaka_active: bool) -> TestContext {
+        // Load the KZG trusted setup up front, as a node does at startup: loading it within a
+        // request takes longer than the request's time budget.
+        #[cfg(feature = "c-kzg")]
+        ethrex_crypto::kzg::compute_cells(&[0; BYTES_PER_BLOB]).expect("a zero blob extends");
         let mut storage =
             Store::new("test-blobs", EngineType::InMemory).expect("Failed to create test store");
         storage
@@ -1958,11 +1994,113 @@ mod tests {
         let mempool = &context.blockchain.mempool;
 
         let expired = Instant::now();
-        assert_eq!(request.respond_by(mempool, expired).unwrap(), Value::Null);
+        assert_eq!(
+            request.respond_by(mempool, expired, Instant::now).unwrap(),
+            Value::Null
+        );
 
         let distant = Instant::now() + Duration::from_secs(3600);
-        let result = request.respond_by(mempool, distant).unwrap();
+        let result = request.respond_by(mempool, distant, Instant::now).unwrap();
         assert!(v4_entry(&result, 0).is_some());
+    }
+
+    /// A clock that reads `start`, then one second later each time it is read again.
+    fn ticking_clock(start: Instant) -> impl Fn() -> Instant {
+        let reads = Cell::new(0u64);
+        move || {
+            let now = start + Duration::from_secs(reads.get());
+            reads.set(reads.get() + 1);
+            now
+        }
+    }
+
+    /// Two held blobs of one transaction and a request for both. With [`ticking_clock`],
+    /// answering it reads the clock at 0 s on entry, at 1 s and 2 s after each blob, and at 3 s
+    /// once the response is serialized.
+    fn two_blob_request(context: &TestContext) -> BlobsV4Request {
+        let tx_hash = H256::from_low_u64_be(1);
+        let hashes = add_elided_bundle(context, tx_hash, 2);
+        seed_cells(context, tx_hash, 2, &[5]);
+        BlobsV4Request {
+            versioned_blob_hashes: hashes,
+            indices_bitarray: mask_of(&[5]),
+        }
+    }
+
+    /// A request is answered only before its deadline, which the clock may pass on entry, while
+    /// the last blob is resolved, or while the response is serialized.
+    #[tokio::test]
+    async fn blobs_v4_deadline_holds_from_entry_to_the_serialized_response() {
+        let context = context_with_chain_config(true).await;
+        let mempool = &context.blockchain.mempool;
+        let start = Instant::now();
+
+        let empty = BlobsV4Request {
+            versioned_blob_hashes: vec![],
+            indices_bitarray: 0,
+        };
+        assert_eq!(
+            empty
+                .respond_by(mempool, start, ticking_clock(start))
+                .unwrap(),
+            Value::Null,
+            "already expired"
+        );
+        let result = empty
+            .respond_by(
+                mempool,
+                start + Duration::from_secs(5),
+                ticking_clock(start),
+            )
+            .unwrap();
+        assert_eq!(result, serde_json::json!([]));
+
+        let request = two_blob_request(&context);
+        for (deadline_ms, answered) in [(1_500, false), (2_500, false), (3_500, true)] {
+            let deadline = start + Duration::from_millis(deadline_ms);
+            let result = request
+                .respond_by(mempool, deadline, ticking_clock(start))
+                .unwrap();
+            assert_eq!(
+                result != Value::Null,
+                answered,
+                "deadline at {deadline_ms} ms"
+            );
+        }
+    }
+
+    /// A hash the request repeats is resolved once, so it takes from the time budget once.
+    #[tokio::test]
+    async fn blobs_v4_resolves_a_repeated_hash_once() {
+        let context = context_with_chain_config(true).await;
+        let mempool = &context.blockchain.mempool;
+        let mut request = two_blob_request(&context);
+        let (first, second) = (
+            request.versioned_blob_hashes[0],
+            request.versioned_blob_hashes[1],
+        );
+        request.versioned_blob_hashes = vec![first, first, second, first, second];
+
+        // Two blobs resolved, as in `two_blob_request`, however many times each is asked for.
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(3_500);
+        let result = request
+            .respond_by(mempool, deadline, ticking_clock(start))
+            .unwrap();
+        let blobs: Vec<_> = (0..5)
+            .map(|index| v4_entry(&result, index).expect("blob is available").0[0].clone())
+            .collect();
+        let [a, b] = [tagged_cell(0, 5).to_vec(), tagged_cell(1, 5).to_vec()];
+        assert_eq!(
+            blobs,
+            [
+                Some(a.clone()),
+                Some(a.clone()),
+                Some(b.clone()),
+                Some(a),
+                Some(b)
+            ]
+        );
     }
 
     /// A blob held by an Amsterdam node.
