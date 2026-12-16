@@ -5444,6 +5444,17 @@ const HEAVY_UPFRONT_DISCOVERY_RERUNS: usize = 16;
 #[cfg(feature = "rayon")]
 const FAILED_LOW_YIELD_ROUNDS: usize = 3;
 
+/// Maximum expensive (`>=` [`DISCOVERY_YIELD_GATE_MIN_ROUND_GAS`]) failed low-yield guard-stepping
+/// rounds a proven-cold transaction may continue across while its cumulative yield remains healthy.
+#[cfg(feature = "rayon")]
+const MAX_EXPENSIVE_FAILED_LOW_YIELD_ROUNDS: usize = 2;
+
+/// Per-round work-gas admission ceiling for post-ladder callable-stub admission on a warm-prefix
+/// transaction and for expensive mid-tx `REVERT` guard continuations on a proven-cold transaction
+/// (the admitted stub rerun itself remains bounded by the transaction gas limit and lane budget).
+#[cfg(feature = "rayon")]
+const DISCOVERY_WARM_PREFIX_MAX_ROUND_GAS: u64 = DISCOVERY_ROUND_RETRY_MAX_GAS * 2;
+
 /// Most later heavy transactions of the same sender a read-ahead discovers after finding a
 /// transaction cold (see [`chain_lookahead_candidates`]).
 #[cfg(feature = "rayon")]
@@ -5932,34 +5943,64 @@ fn discovery_yield_too_low(found: usize, gas_used: u64, min_gas: u64) -> bool {
     gas_used > found_u64.saturating_mul(DISCOVERY_MAX_GAS_PER_KEY)
 }
 
+/// Tracks follow-up failed low-yield rounds for one transaction's discovery invocation.
+///
+/// Cheap failed low-yield rounds and expensive mid-tx `REVERT` guard step-overs share the overall
+/// [`FAILED_LOW_YIELD_ROUNDS`] ceiling, while expensive step-overs are additionally bounded by
+/// [`MAX_EXPENSIVE_FAILED_LOW_YIELD_ROUNDS`].
+#[cfg(feature = "rayon")]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct FailedLowYieldBudget {
+    total: usize,
+    expensive: usize,
+}
+
 /// Whether a discovery, up front or reading ahead of execution, runs another round after its
 /// `round`th (from 0) found `found` new keys while spending `round_gas_used` gas, all of which
 /// the key and slot budgets granted or not. An expensive low-yield round (spending at least
 /// [`DISCOVERY_YIELD_GATE_MIN_ROUND_GAS`] at more than [`DISCOVERY_MAX_GAS_PER_KEY`] gas/key)
-/// ends discovery immediately instead of spinning on a compute-heavy or already-warm reverting
-/// transaction. Cheap early-revert guard checks stay below that gas floor: the first round goes
-/// on whatever it found, and later failed low-yield rounds continue up to
+/// ends discovery immediately on round 0, on any exceptional halt (such as `OutOfGas` or
+/// `InvalidOpcode`), above [`DISCOVERY_WARM_PREFIX_MAX_ROUND_GAS`], or whenever cumulative yield is
+/// unhealthy; on a follow-up round of a proven-cold transaction whose cumulative yield is still
+/// healthy (`cumulative_yield_healthy`), a bounded mid-transaction `REVERT` guard step-over is
+/// allowed up to [`MAX_EXPENSIVE_FAILED_LOW_YIELD_ROUNDS`] times within
+/// [`FAILED_LOW_YIELD_ROUNDS`]. Cheap early-revert guard checks stay below the gas floor: the
+/// first round goes on whatever it found, and later failed low-yield rounds continue up to
 /// [`FAILED_LOW_YIELD_ROUNDS`] times.
 #[cfg(feature = "rayon")]
+#[allow(clippy::too_many_arguments)]
 fn discovery_round_continues(
     round: usize,
     found: usize,
     round_gas_used: u64,
+    cumulative_yield_healthy: bool,
     all_granted: bool,
     every_rerun_failed: bool,
-    failed_low_yield_rounds: &mut usize,
+    every_rerun_revert_opcode: bool,
+    budget: &mut FailedLowYieldBudget,
 ) -> bool {
     if !all_granted {
         return false;
     }
     if discovery_yield_too_low(found, round_gas_used, DISCOVERY_YIELD_GATE_MIN_ROUND_GAS) {
+        if round > 0
+            && every_rerun_revert_opcode
+            && cumulative_yield_healthy
+            && round_gas_used <= DISCOVERY_WARM_PREFIX_MAX_ROUND_GAS
+            && budget.total < FAILED_LOW_YIELD_ROUNDS
+            && budget.expensive < MAX_EXPENSIVE_FAILED_LOW_YIELD_ROUNDS
+        {
+            budget.total += 1;
+            budget.expensive += 1;
+            return true;
+        }
         return false;
     }
     if round == 0 || found >= READ_AHEAD_MIN_ROUND_MISSES {
         return true;
     }
-    if every_rerun_failed && *failed_low_yield_rounds < FAILED_LOW_YIELD_ROUNDS {
-        *failed_low_yield_rounds += 1;
+    if every_rerun_failed && budget.total < FAILED_LOW_YIELD_ROUNDS {
+        budget.total += 1;
         return true;
     }
     false
@@ -6665,8 +6706,10 @@ impl ReadAhead {
         let mut round = DiscoveryRound {
             misses: WarmMisses::default(),
             every_rerun_failed: true,
+            every_rerun_revert_opcode: true,
         };
         let mut missed_account = false;
+        let mut max_slot_rerun_work_gas = 0u64;
         let mut strategy = MissingSlotStrategy::Constant(U256::one());
         let mut fallback_next_answer: Option<U256> = None;
         let mut tried_site_oracle = false;
@@ -6732,7 +6775,7 @@ impl ReadAhead {
             charge.settle(used);
             let found = view.take_misses();
             let missed_slot = !found.slots.is_empty();
-            *round_work_gas = round_work_gas.saturating_add(self.rerun_work_gas_used(
+            let rerun_work_gas = self.rerun_work_gas_used(
                 position,
                 &report,
                 gas_limit,
@@ -6740,11 +6783,16 @@ impl ReadAhead {
                 tx_intrinsic_gas,
                 missed_slot,
                 is_frame_tx,
-            ));
+            );
+            max_slot_rerun_work_gas = max_slot_rerun_work_gas.max(rerun_work_gas);
+            *round_work_gas = round_work_gas.saturating_add(rerun_work_gas);
             if stopped() {
                 return None;
             }
             round.every_rerun_failed &= rerun_failed(&report);
+            // Conservatively exclude EIP-8141 frame transactions because `vm.rs` synthesizes
+            // `VMError::RevertOpcode` for failed or skipped frames (including exceptional halts).
+            round.every_rerun_revert_opcode &= !is_frame_tx && reverted_with_opcode(&report);
             missed_account |= missed_a_callee(&found, sender, self.coinbase.get().copied());
             round.misses.extend(found);
             let unseen = round.misses.unseen_len(seen);
@@ -6852,9 +6900,19 @@ impl ReadAhead {
                 }
             }
         }
+        // When a heavy warm-prefix transaction runs a slot-answer retry that pushes
+        // `round_work_gas` across `DISCOVERY_ROUND_RETRY_MAX_GAS` while every individual slot
+        // rerun stayed below `DISCOVERY_ROUND_RETRY_MAX_GAS` (e.g. two 2.5M-gas `REVERT`s hitting
+        // the same missing callee account), still admit the single callable-stub rerun within
+        // `DISCOVERY_WARM_PREFIX_MAX_ROUND_GAS` so the slot ladder never starves callable-stub
+        // discovery while any >=4M individual rerun, frame tx, or exceptional halt remains blocked.
+        let stub_gas_admitted = *round_work_gas < DISCOVERY_ROUND_RETRY_MAX_GAS
+            || (max_slot_rerun_work_gas < DISCOVERY_ROUND_RETRY_MAX_GAS
+                && round.every_rerun_revert_opcode
+                && *round_work_gas < DISCOVERY_WARM_PREFIX_MAX_ROUND_GAS);
         if slot_reruns_used >= MAX_DISCOVERY_ROUND_RERUNS
             || !(round.every_rerun_failed && missed_account)
-            || *round_work_gas >= DISCOVERY_ROUND_RETRY_MAX_GAS
+            || !stub_gas_admitted
         {
             return Some(round);
         }
@@ -6894,6 +6952,7 @@ impl ReadAhead {
             return None;
         }
         round.every_rerun_failed &= rerun_failed(&report);
+        round.every_rerun_revert_opcode &= !is_frame_tx && reverted_with_opcode(&report);
         round.misses.extend(found);
         Some(round)
     }
@@ -6931,7 +6990,7 @@ impl ReadAhead {
         let mut found_total = 0;
         let mut tx_gas_used = 0u64;
         let mut completed_round = false;
-        let mut failed_low_yield_rounds = 0;
+        let mut failed_low_yield_rounds = FailedLowYieldBudget::default();
         for round in 0..max_rounds {
             if stopped() {
                 break;
@@ -6955,6 +7014,7 @@ impl ReadAhead {
             let Some(DiscoveryRound {
                 mut misses,
                 every_rerun_failed,
+                every_rerun_revert_opcode,
             }) = outcome
             else {
                 break;
@@ -6990,12 +7050,20 @@ impl ReadAhead {
             }
             add_stat(&stats.slots, attempted_slots);
             add_stat(&stats.accounts, attempted_accounts);
+            let cumulative_yield_healthy = round > 0
+                && !discovery_yield_too_low(
+                    found_total,
+                    tx_gas_used,
+                    DISCOVERY_YIELD_GATE_MIN_ROUND_GAS,
+                );
             if !discovery_round_continues(
                 round,
                 found,
                 round_work_gas,
+                cumulative_yield_healthy,
                 all_granted,
                 every_rerun_failed,
+                every_rerun_revert_opcode,
                 &mut failed_low_yield_rounds,
             ) || (round > 0
                 && discovery_yield_too_low(found_total, tx_gas_used, DISCOVERY_ROUND_RETRY_MAX_GAS))
@@ -10103,6 +10171,19 @@ fn missed_a_callee(found: &WarmMisses, sender: Address, coinbase: Option<Address
         .any(|account| *account != sender && Some(*account) != coinbase)
 }
 
+/// Whether a discovery rerun ended in an explicit EVM `REVERT` opcode (excluding exceptional
+/// halts such as `OutOfGas` or `InvalidOpcode` that forfeit the frame's remaining gas).
+#[cfg(feature = "rayon")]
+fn reverted_with_opcode(report: &RerunReport) -> bool {
+    matches!(
+        report,
+        Ok(Ok(ExecutionReport {
+            result: TxResult::Revert(VMError::RevertOpcode),
+            ..
+        }))
+    )
+}
+
 /// Whether a discovery rerun ended in a revert or an exceptional halt.
 #[cfg(feature = "rayon")]
 fn rerun_failed(report: &RerunReport) -> bool {
@@ -10115,12 +10196,14 @@ fn rerun_failed(report: &RerunReport) -> bool {
     )
 }
 
-/// The keys one discovery round found ([`ReadAhead::discovery_round`]), and whether every rerun
-/// of the round failed.
+/// The keys one discovery round found ([`ReadAhead::discovery_round`]), whether every rerun
+/// of the round failed, and whether every rerun ended specifically in `REVERT` (no exceptional
+/// halts).
 #[cfg(feature = "rayon")]
 struct DiscoveryRound {
     misses: WarmMisses,
     every_rerun_failed: bool,
+    every_rerun_revert_opcode: bool,
 }
 
 /// What the next rerun of a discovery round answers for missing slots, after a rerun that
@@ -20474,7 +20557,7 @@ impl LEVM {
         let mut seen = WarmMisses::default();
         let mut found_total = 0usize;
         let mut tx_gas_used = 0u64;
-        let mut failed_low_yield_rounds = 0;
+        let mut failed_low_yield_rounds = FailedLowYieldBudget::default();
         for round in 0..rounds {
             if overtaken() {
                 return UpfrontOutcome::Overtaken;
@@ -20503,6 +20586,7 @@ impl LEVM {
             let Some(DiscoveryRound {
                 mut misses,
                 every_rerun_failed,
+                every_rerun_revert_opcode,
             }) = outcome
             else {
                 return finish();
@@ -20523,12 +20607,20 @@ impl LEVM {
             if !fetch_misses_in_chunks(&fetch_store, misses, &overtaken) {
                 return UpfrontOutcome::Overtaken;
             }
+            let cumulative_yield_healthy = round > 0
+                && !discovery_yield_too_low(
+                    found_total,
+                    tx_gas_used,
+                    DISCOVERY_YIELD_GATE_MIN_ROUND_GAS,
+                );
             if !discovery_round_continues(
                 round,
                 found,
                 round_work_gas,
+                cumulative_yield_healthy,
                 all_granted,
                 every_rerun_failed,
+                every_rerun_revert_opcode,
                 &mut failed_low_yield_rounds,
             ) || (round > 0
                 && discovery_yield_too_low(found_total, tx_gas_used, DISCOVERY_ROUND_RETRY_MAX_GAS))
@@ -32154,12 +32246,14 @@ mod read_ahead_retry_tests {
     /// that a budget cut short.
     #[test]
     fn an_up_front_discovery_ends_on_a_low_yield_follow_up_round() {
-        let mut failed_low_yield = 0;
+        let mut failed_low_yield = FailedLowYieldBudget::default();
         assert!(discovery_round_continues(
             0,
             1,
             100_000,
+            false,
             true,
+            false,
             false,
             &mut failed_low_yield
         ));
@@ -32167,7 +32261,9 @@ mod read_ahead_retry_tests {
             1,
             READ_AHEAD_MIN_ROUND_MISSES - 1,
             100_000,
+            false,
             true,
+            false,
             false,
             &mut failed_low_yield
         ));
@@ -32175,7 +32271,9 @@ mod read_ahead_retry_tests {
             1,
             READ_AHEAD_MIN_ROUND_MISSES,
             100_000,
+            false,
             true,
+            false,
             false,
             &mut failed_low_yield
         ));
@@ -32184,28 +32282,42 @@ mod read_ahead_retry_tests {
             1_000,
             100_000,
             false,
+            false,
+            true,
             true,
             &mut failed_low_yield
         ));
-        assert_eq!(failed_low_yield, 0);
+        assert_eq!(failed_low_yield, FailedLowYieldBudget::default());
     }
 
     /// A follow-up round with a low yield in which every rerun failed SHALL not end an up-front
     /// discovery, at most [`FAILED_LOW_YIELD_ROUNDS`] times; the next one SHALL.
     #[test]
     fn an_up_front_discovery_goes_on_after_a_few_failed_low_yield_rounds() {
-        let mut failed_low_yield = 0;
+        let mut failed_low_yield = FailedLowYieldBudget::default();
         for round in 1..=FAILED_LOW_YIELD_ROUNDS {
             assert!(
-                discovery_round_continues(round, 1, 100_000, true, true, &mut failed_low_yield),
+                discovery_round_continues(
+                    round,
+                    1,
+                    100_000,
+                    false,
+                    true,
+                    true,
+                    true,
+                    &mut failed_low_yield
+                ),
                 "failed low-yield round {round}"
             );
         }
-        assert_eq!(failed_low_yield, FAILED_LOW_YIELD_ROUNDS);
+        assert_eq!(failed_low_yield.total, FAILED_LOW_YIELD_ROUNDS);
+        assert_eq!(failed_low_yield.expensive, 0);
         assert!(!discovery_round_continues(
             FAILED_LOW_YIELD_ROUNDS + 1,
             1,
             100_000,
+            false,
+            true,
             true,
             true,
             &mut failed_low_yield
@@ -32214,21 +32326,31 @@ mod read_ahead_retry_tests {
             FAILED_LOW_YIELD_ROUNDS + 1,
             READ_AHEAD_MIN_ROUND_MISSES,
             100_000,
+            false,
+            true,
             true,
             true,
             &mut failed_low_yield
         ));
         assert!(!discovery_round_continues(
-            1, 1, 100_000, false, true, &mut 0
+            1,
+            1,
+            100_000,
+            false,
+            false,
+            true,
+            true,
+            &mut FailedLowYieldBudget::default()
         ));
     }
 
-    /// An expensive low-yield round SHALL abort discovery immediately (even on round 0 or when
-    /// every rerun failed), whereas cheap guard checks and genuinely high-yield cold rounds SHALL
-    /// continue.
+    /// An expensive low-yield round SHALL abort discovery immediately on round 0, on exceptional
+    /// halts, above [`DISCOVERY_WARM_PREFIX_MAX_ROUND_GAS`], or when cumulative yield is
+    /// unhealthy, whereas cheap guard checks, genuinely high-yield cold rounds, and bounded mid-tx
+    /// `REVERT` guard step-overs on proven-cold transactions SHALL continue.
     #[test]
     fn discovery_yield_gate_aborts_high_gas_low_yield_and_preserves_high_yield() {
-        let mut failed_low_yield = 0;
+        let mut failed_low_yield = FailedLowYieldBudget::default();
         // Expensive round 0 discovering only 2 keys (4M gas = 2M gas/key > 500k) MUST stop.
         assert!(!discovery_round_continues(
             0,
@@ -32236,13 +32358,63 @@ mod read_ahead_retry_tests {
             4_000_000,
             true,
             true,
+            true,
+            true,
             &mut failed_low_yield
         ));
-        // Expensive follow-up round discovering 4 keys at 3M gas (750k gas/key > 500k) MUST stop.
+        // Expensive follow-up round without proven cumulative yield MUST stop.
         assert!(!discovery_round_continues(
             1,
             4,
             3_000_000,
+            false,
+            true,
+            true,
+            true,
+            &mut failed_low_yield
+        ));
+        // Expensive follow-up round that succeeded cleanly (no guard) MUST stop even with healthy
+        // cumulative yield.
+        assert!(!discovery_round_continues(
+            1,
+            5,
+            4_600_000,
+            true,
+            true,
+            false,
+            false,
+            &mut failed_low_yield
+        ));
+        // Expensive follow-up round ending in an exceptional halt (e.g. OutOfGas / InvalidOpcode,
+        // `every_rerun_revert_opcode == false`) MUST stop even with healthy cumulative yield.
+        assert!(!discovery_round_continues(
+            1,
+            5,
+            4_600_000,
+            true,
+            true,
+            true,
+            false,
+            &mut failed_low_yield
+        ));
+        // Exact `DISCOVERY_WARM_PREFIX_MAX_ROUND_GAS` (8M) boundary is accepted; 8M+1 stops.
+        let mut exact_8m = FailedLowYieldBudget::default();
+        assert!(discovery_round_continues(
+            1,
+            5,
+            DISCOVERY_WARM_PREFIX_MAX_ROUND_GAS,
+            true,
+            true,
+            true,
+            true,
+            &mut exact_8m
+        ));
+        assert!(!discovery_round_continues(
+            1,
+            5,
+            DISCOVERY_WARM_PREFIX_MAX_ROUND_GAS + 1,
+            true,
+            true,
             true,
             true,
             &mut failed_low_yield
@@ -32254,6 +32426,8 @@ mod read_ahead_retry_tests {
             4_000_000,
             true,
             true,
+            true,
+            true,
             &mut failed_low_yield
         ));
         // Cheap guard check below floor: 1 key for 400k gas MUST continue.
@@ -32261,6 +32435,8 @@ mod read_ahead_retry_tests {
             0,
             1,
             400_000,
+            false,
+            true,
             true,
             true,
             &mut failed_low_yield
@@ -32269,11 +32445,97 @@ mod read_ahead_retry_tests {
             1,
             1,
             400_000,
+            false,
+            true,
             true,
             true,
             &mut failed_low_yield
         ));
-        assert_eq!(failed_low_yield, 1);
+        assert_eq!(
+            failed_low_yield,
+            FailedLowYieldBudget {
+                total: 1,
+                expensive: 0
+            }
+        );
+
+        // Proven-cold follow-up round hitting a mid-tx `REVERT` guard after replaying a warm
+        // prefix (e.g. 5 keys in 4.6M gas after 161 keys in round 0) SHALL step past the guard up
+        // to `MAX_EXPENSIVE_FAILED_LOW_YIELD_ROUNDS` times, then stop.
+        let mut guard_rounds = FailedLowYieldBudget::default();
+        for round in 1..=MAX_EXPENSIVE_FAILED_LOW_YIELD_ROUNDS {
+            assert!(discovery_round_continues(
+                round,
+                5,
+                4_600_000,
+                true,
+                true,
+                true,
+                true,
+                &mut guard_rounds
+            ));
+        }
+        assert_eq!(
+            guard_rounds,
+            FailedLowYieldBudget {
+                total: MAX_EXPENSIVE_FAILED_LOW_YIELD_ROUNDS,
+                expensive: MAX_EXPENSIVE_FAILED_LOW_YIELD_ROUNDS
+            }
+        );
+        assert!(!discovery_round_continues(
+            MAX_EXPENSIVE_FAILED_LOW_YIELD_ROUNDS + 1,
+            5,
+            4_600_000,
+            true,
+            true,
+            true,
+            true,
+            &mut guard_rounds
+        ));
+        // One remaining cheap failed round is still allowed up to the shared `FAILED_LOW_YIELD_ROUNDS` cap.
+        assert!(discovery_round_continues(
+            MAX_EXPENSIVE_FAILED_LOW_YIELD_ROUNDS + 1,
+            1,
+            400_000,
+            true,
+            true,
+            true,
+            true,
+            &mut guard_rounds
+        ));
+        assert_eq!(guard_rounds.total, FAILED_LOW_YIELD_ROUNDS);
+        assert!(!discovery_round_continues(
+            MAX_EXPENSIVE_FAILED_LOW_YIELD_ROUNDS + 2,
+            1,
+            400_000,
+            true,
+            true,
+            true,
+            true,
+            &mut guard_rounds
+        ));
+
+        // Mixed sequence `cheap -> cheap -> expensive` still grants 1 expensive step within `total == 3`.
+        let mut mixed = FailedLowYieldBudget::default();
+        assert!(discovery_round_continues(
+            1, 1, 400_000, true, true, true, true, &mut mixed
+        ));
+        assert!(discovery_round_continues(
+            2, 1, 400_000, true, true, true, true, &mut mixed
+        ));
+        assert!(discovery_round_continues(
+            3, 5, 4_600_000, true, true, true, true, &mut mixed
+        ));
+        assert_eq!(
+            mixed,
+            FailedLowYieldBudget {
+                total: FAILED_LOW_YIELD_ROUNDS,
+                expensive: 1
+            }
+        );
+        assert!(!discovery_round_continues(
+            4, 5, 4_600_000, true, true, true, true, &mut mixed
+        ));
     }
 
     /// A heavy discovery rerun that already burns at least [`DISCOVERY_ROUND_RETRY_MAX_GAS`] SHALL
@@ -32326,6 +32588,503 @@ mod read_ahead_retry_tests {
         assert_eq!(stat(&ra.stats.retries), 0);
         assert_eq!(stat(&ra.stats.stub_reruns), 0);
         assert_eq!(stat(&ra.stats.gas_used), 6_000_000);
+    }
+
+    /// When a warm-prefix transaction (`first_rerun_work_gas < 4M`) runs a slot-answer retry that
+    /// pushes `round_work_gas` into `[4M, 8M)` while every rerun ended in `REVERT` after missing a
+    /// callee account, [`ReadAhead::discovery_round`] SHALL run the slot retry first (so an
+    /// unrelated uncached account lookup never starves a `Constant(0)` slot guard) and still admit
+    /// the single callable-stub rerun if the slot ladder also reverts.
+    #[test]
+    fn callable_stub_admitted_after_warm_prefix_slot_retry_without_preempting_slot_ladder() {
+        // Subcase 1: warm-prefix missing-callee loop (2.5M idx=0 + 2.5M slot retry = 5M) still
+        // runs callable stub, populates the cache with callees, and unlocks round 1 slots.
+        let ra = ReadAhead::new(Arc::new(CommittedOverlay::default()));
+        ra.set_gas(120_000_000);
+        let store1 = cache(GUARDED);
+        let callee0 = Address::from_low_u64_be(0xa100);
+        let reruns1 = AtomicUsize::new(0);
+        let outcome1 = ra.read_ahead_rounds(
+            false,
+            MAX_READ_AHEAD_ROUNDS,
+            190,
+            12_000_000,
+            0,
+            false,
+            SENDER,
+            &|| store1.clone(),
+            &mut |view| {
+                reruns1.fetch_add(1, Ordering::Relaxed);
+                let callee_cached = store1.cached_account_state(callee0).is_some();
+                let acct = view.get_account_state(callee0).unwrap();
+                if !callee_cached && acct.code_hash != CALLABLE_STUB.hash {
+                    // Missing callee (empty code): also reads 5 cold slots, then REVERTs at 2.5M.
+                    for i in 0..5u64 {
+                        let _ = view.get_storage_value(GUARDED, H256::from_low_u64_be(0xb000 + i));
+                    }
+                    return Ok(Ok(ExecutionReport {
+                        result: TxResult::Revert(VMError::RevertOpcode),
+                        gas_used: 2_500_000,
+                        gas_spent: 2_500_000,
+                        gas_refunded: 0,
+                        state_gas_used: 0,
+                        output: Bytes::new(),
+                        logs: Vec::new(),
+                        payer_address: None,
+                        frame_results: None,
+                    }));
+                }
+                if !callee_cached {
+                    // CallableStub answers `callee0` with stub code: walk 40 missing callees.
+                    for i in 1..=40u64 {
+                        let _ = view.get_account_state(Address::from_low_u64_be(0xa100 + i));
+                    }
+                    return Ok(Ok(ExecutionReport {
+                        result: TxResult::Success,
+                        gas_used: 2_500_000,
+                        gas_spent: 2_500_000,
+                        gas_refunded: 0,
+                        state_gas_used: 0,
+                        output: Bytes::new(),
+                        logs: Vec::new(),
+                        payer_address: None,
+                        frame_results: None,
+                    }));
+                }
+                // Round 1+: callees are now resident in `store1`; read 100 cold slots.
+                for i in 0..100u64 {
+                    let _ = view.get_storage_value(GUARDED, H256::from_low_u64_be(0xc000 + i));
+                }
+                Ok(Ok(ExecutionReport {
+                    result: TxResult::Success,
+                    gas_used: 5_000_000,
+                    gas_spent: 5_000_000,
+                    gas_refunded: 0,
+                    state_gas_used: 0,
+                    output: Bytes::new(),
+                    logs: Vec::new(),
+                    payer_address: None,
+                    frame_results: None,
+                }))
+            },
+            &store1,
+            &|| false,
+        );
+        assert_eq!(stat(&ra.stats.retries), 1, "slot retry runs before stub");
+        assert_eq!(
+            stat(&ra.stats.stub_reruns),
+            1,
+            "callable-stub rerun MUST still run after 2.5M+2.5M slot retry"
+        );
+        assert_eq!(reruns1.load(Ordering::Relaxed), 5);
+        assert!(
+            outcome1.found >= 140,
+            "found={} expected >= 140",
+            outcome1.found
+        );
+        assert!(store1.cached_account_state(callee0).is_some());
+        assert!(
+            store1
+                .cached_storage_value(GUARDED, H256::from_low_u64_be(0xc063))
+                .is_some()
+        );
+
+        // Subcase 2 (expensive CLAIM_AFTER_LOOKUP): 2.5M warm prefix reads an unrelated uncached
+        // account (e.g. BALANCE), then reverts if SLOAD(0) != 0, else reads 100 slots. The
+        // `Constant(0)` slot retry MUST run first, succeed, and discover all 100 slots with ZERO
+        // callable-stub reruns.
+        let ra_claim = ReadAhead::new(Arc::new(CommittedOverlay::default()));
+        ra_claim.set_gas(120_000_000);
+        let store2 = cache(GUARDED);
+        let unrelated = Address::from_low_u64_be(0xd100);
+        let guard_slot = H256::from_low_u64_be(0xd200);
+        let reruns2 = AtomicUsize::new(0);
+        let outcome2 = ra_claim.read_ahead_rounds(
+            false,
+            1,
+            191,
+            12_000_000,
+            0,
+            false,
+            SENDER,
+            &|| store2.clone(),
+            &mut |view| {
+                reruns2.fetch_add(1, Ordering::Relaxed);
+                let _ = view.get_account_state(unrelated);
+                let claimed = view.get_storage_value(GUARDED, guard_slot).unwrap();
+                if !claimed.is_zero() {
+                    return Ok(Ok(ExecutionReport {
+                        result: TxResult::Revert(VMError::RevertOpcode),
+                        gas_used: 2_500_000,
+                        gas_spent: 2_500_000,
+                        gas_refunded: 0,
+                        state_gas_used: 0,
+                        output: Bytes::new(),
+                        logs: Vec::new(),
+                        payer_address: None,
+                        frame_results: None,
+                    }));
+                }
+                for i in 0..100u64 {
+                    let _ = view.get_storage_value(GUARDED, H256::from_low_u64_be(0xd300 + i));
+                }
+                Ok(Ok(ExecutionReport {
+                    result: TxResult::Success,
+                    gas_used: 2_600_000,
+                    gas_spent: 2_600_000,
+                    gas_refunded: 0,
+                    state_gas_used: 0,
+                    output: Bytes::new(),
+                    logs: Vec::new(),
+                    payer_address: None,
+                    frame_results: None,
+                }))
+            },
+            &store2,
+            &|| false,
+        );
+        assert_eq!(reruns2.load(Ordering::Relaxed), 2);
+        assert_eq!(stat(&ra_claim.stats.retries), 1);
+        assert_eq!(
+            stat(&ra_claim.stats.stub_reruns),
+            0,
+            "Constant(0) must succeed without preempting to callable stub"
+        );
+        assert_eq!(outcome2.found, 102);
+        assert!(
+            store2
+                .cached_storage_value(GUARDED, H256::from_low_u64_be(0xd363))
+                .is_some()
+        );
+
+        // Subcase 3: a later individual slot rerun burning >= 4M (e.g. 1M + 5M) MUST NOT admit a
+        // callable-stub rerun above `DISCOVERY_ROUND_RETRY_MAX_GAS`, and a frame transaction
+        // (`is_frame_tx == true`) burning 2.5M + 2.5M MUST NOT qualify either.
+        for (is_frame_tx, gas_pair) in [
+            (false, [1_000_000u64, 5_000_000u64]),
+            (true, [2_500_000, 2_500_000]),
+        ] {
+            let ra_block = ReadAhead::new(Arc::new(CommittedOverlay::default()));
+            ra_block.set_gas(120_000_000);
+            let store_block = cache(GUARDED);
+            let idx = AtomicUsize::new(0);
+            let _ = ra_block.read_ahead_rounds(
+                false,
+                1,
+                192,
+                12_000_000,
+                0,
+                is_frame_tx,
+                SENDER,
+                &|| store_block.clone(),
+                &mut |view| {
+                    let i = idx.fetch_add(1, Ordering::Relaxed);
+                    let _ = view.get_account_state(Address::from_low_u64_be(0xd400));
+                    let _ = view.get_storage_value(GUARDED, H256::from_low_u64_be(0xd401));
+                    let g = gas_pair[i.min(1)];
+                    Ok(Ok(ExecutionReport {
+                        result: TxResult::Revert(VMError::RevertOpcode),
+                        gas_used: g,
+                        gas_spent: g,
+                        gas_refunded: 0,
+                        state_gas_used: 0,
+                        output: Bytes::new(),
+                        logs: Vec::new(),
+                        payer_address: None,
+                        frame_results: None,
+                    }))
+                },
+                &store_block,
+                &|| false,
+            );
+            assert_eq!(idx.load(Ordering::Relaxed), 2);
+            assert_eq!(stat(&ra_block.stats.stub_reruns), 0);
+        }
+    }
+
+    /// A proven-cold transaction (high-yield round 0) that hits an expensive mid-tx `REVERT` guard
+    /// after replaying its warm prefix SHALL step over the guard and discover the remaining cold
+    /// state (in both `read_ahead_rounds` and `discover_heavy_tx_up_front`), while permanently
+    /// stuck `REVERT` guards stay bounded by [`MAX_EXPENSIVE_FAILED_LOW_YIELD_ROUNDS`] and
+    /// exceptional halts (`OutOfGas` / `InvalidOpcode`) after round 0 stop immediately.
+    #[test]
+    fn proven_cold_tx_steps_over_expensive_mid_tx_guard_and_stays_bounded() {
+        let ra = ReadAhead::new(Arc::new(CommittedOverlay::default()));
+        ra.set_gas(120_000_000);
+        let store1 = cache(GUARDED);
+        let guard_slot = H256::from_low_u64_be(0xe100);
+        let reruns1 = AtomicUsize::new(0);
+        let outcome = ra.read_ahead_rounds(
+            false,
+            MAX_READ_AHEAD_ROUNDS,
+            64,
+            9_000_000,
+            0,
+            false,
+            SENDER,
+            &|| store1.clone(),
+            &mut |view| {
+                reruns1.fetch_add(1, Ordering::Relaxed);
+                // Phase 1: 160 slots (warmed in round 0).
+                if store1
+                    .cached_storage_value(GUARDED, H256::from_low_u64_be(0xe000))
+                    .is_none()
+                {
+                    for i in 0..160u64 {
+                        let _ = view.get_storage_value(GUARDED, H256::from_low_u64_be(0xe000 + i));
+                    }
+                    return Ok(Ok(ExecutionReport {
+                        result: TxResult::Revert(VMError::RevertOpcode),
+                        gas_used: 2_300_000,
+                        gas_spent: 2_300_000,
+                        gas_refunded: 0,
+                        state_gas_used: 0,
+                        output: Bytes::new(),
+                        logs: Vec::new(),
+                        payer_address: None,
+                        frame_results: None,
+                    }));
+                }
+                // Phase 2: mid-tx 5-slot REVERT guard (replays 2.3M warm prefix twice = 4.6M).
+                if store1.cached_storage_value(GUARDED, guard_slot).is_none() {
+                    for i in 0..5u64 {
+                        let _ = view.get_storage_value(GUARDED, H256::from_low_u64_be(0xe100 + i));
+                    }
+                    return Ok(Ok(ExecutionReport {
+                        result: TxResult::Revert(VMError::RevertOpcode),
+                        gas_used: 2_300_000,
+                        gas_spent: 2_300_000,
+                        gas_refunded: 0,
+                        state_gas_used: 0,
+                        output: Bytes::new(),
+                        logs: Vec::new(),
+                        payer_address: None,
+                        frame_results: None,
+                    }));
+                }
+                // Phase 3: guard slots resident in cache, unlock 160 remaining slots.
+                for i in 0..160u64 {
+                    let _ = view.get_storage_value(GUARDED, H256::from_low_u64_be(0xe200 + i));
+                }
+                Ok(Ok(ExecutionReport {
+                    result: TxResult::Success,
+                    gas_used: 4_000_000,
+                    gas_spent: 4_000_000,
+                    gas_refunded: 0,
+                    state_gas_used: 0,
+                    output: Bytes::new(),
+                    logs: Vec::new(),
+                    payer_address: None,
+                    frame_results: None,
+                }))
+            },
+            &store1,
+            &|| false,
+        );
+        assert_eq!(
+            outcome.found, 325,
+            "must continue past mid-tx guard to unlock round 2"
+        );
+        assert_eq!(stat(&ra.stats.rounds), 3);
+        assert_eq!(reruns1.load(Ordering::Relaxed), 5);
+        assert!(
+            store1
+                .cached_storage_value(GUARDED, H256::from_low_u64_be(0xe29f))
+                .is_some()
+        );
+
+        // Permanently stuck expensive REVERT guard after a high-yield round 0 SHALL stop after
+        // `MAX_EXPENSIVE_FAILED_LOW_YIELD_ROUNDS` follow-up rounds instead of running all rounds.
+        let ra_stuck = ReadAhead::new(Arc::new(CommittedOverlay::default()));
+        ra_stuck.set_gas(120_000_000);
+        let store_stuck = cache(GUARDED);
+        let stuck_reruns = AtomicUsize::new(0);
+        let stuck_outcome = ra_stuck.read_ahead_rounds(
+            false,
+            MAX_READ_AHEAD_ROUNDS,
+            65,
+            9_000_000,
+            0,
+            false,
+            SENDER,
+            &|| store_stuck.clone(),
+            &mut |view| {
+                let s = stuck_reruns.fetch_add(1, Ordering::Relaxed);
+                if s == 0 {
+                    for i in 0..160u64 {
+                        let _ = view.get_storage_value(GUARDED, H256::from_low_u64_be(0xf000 + i));
+                    }
+                } else {
+                    let _ =
+                        view.get_storage_value(GUARDED, H256::from_low_u64_be(0xf500 + s as u64));
+                }
+                Ok(Ok(ExecutionReport {
+                    result: TxResult::Revert(VMError::RevertOpcode),
+                    gas_used: 4_100_000,
+                    gas_spent: 4_100_000,
+                    gas_refunded: 0,
+                    state_gas_used: 0,
+                    output: Bytes::new(),
+                    logs: Vec::new(),
+                    payer_address: None,
+                    frame_results: None,
+                }))
+            },
+            &store_stuck,
+            &|| false,
+        );
+        assert_eq!(
+            stuck_reruns.load(Ordering::Relaxed),
+            1 + MAX_EXPENSIVE_FAILED_LOW_YIELD_ROUNDS + 1
+        );
+        assert_eq!(
+            stat(&ra_stuck.stats.rounds) as usize,
+            1 + MAX_EXPENSIVE_FAILED_LOW_YIELD_ROUNDS + 1,
+            "round 0 + MAX_EXPENSIVE_FAILED_LOW_YIELD_ROUNDS continuing rounds + final stopping round"
+        );
+        assert_eq!(
+            stuck_outcome.work_gas,
+            (1 + MAX_EXPENSIVE_FAILED_LOW_YIELD_ROUNDS as u64 + 1) * 4_100_000
+        );
+
+        // Exceptional halt (`OutOfGas`) after a productive round 0 MUST stop immediately on round 1
+        // with zero additional guard-stepping rounds.
+        let ra_oog = ReadAhead::new(Arc::new(CommittedOverlay::default()));
+        ra_oog.set_gas(120_000_000);
+        let store_oog = cache(GUARDED);
+        let oog_reruns = AtomicUsize::new(0);
+        let oog_outcome = ra_oog.read_ahead_rounds(
+            false,
+            MAX_READ_AHEAD_ROUNDS,
+            66,
+            12_000_000,
+            0,
+            false,
+            SENDER,
+            &|| store_oog.clone(),
+            &mut |view| {
+                let s = oog_reruns.fetch_add(1, Ordering::Relaxed);
+                if s == 0 {
+                    for i in 0..160u64 {
+                        let _ = view.get_storage_value(GUARDED, H256::from_low_u64_be(0xf800 + i));
+                    }
+                    return Ok(Ok(ExecutionReport {
+                        result: TxResult::Revert(VMError::RevertOpcode),
+                        gas_used: 2_300_000,
+                        gas_spent: 2_300_000,
+                        gas_refunded: 0,
+                        state_gas_used: 0,
+                        output: Bytes::new(),
+                        logs: Vec::new(),
+                        payer_address: None,
+                        frame_results: None,
+                    }));
+                }
+                let _ = view.get_storage_value(GUARDED, H256::from_low_u64_be(0xf900 + s as u64));
+                Ok(Ok(ExecutionReport {
+                    result: TxResult::Revert(ethrex_levm::errors::ExceptionalHalt::OutOfGas.into()),
+                    gas_used: 6_000_000,
+                    gas_spent: 6_000_000,
+                    gas_refunded: 0,
+                    state_gas_used: 0,
+                    output: Bytes::new(),
+                    logs: Vec::new(),
+                    payer_address: None,
+                    frame_results: None,
+                }))
+            },
+            &store_oog,
+            &|| false,
+        );
+        assert_eq!(oog_reruns.load(Ordering::Relaxed), 2);
+        assert_eq!(stat(&ra_oog.stats.rounds), 2);
+        assert_eq!(oog_outcome.work_gas, 2_300_000 + 6_000_000);
+
+        // Parity check: `discover_heavy_tx_up_front` also steps past a proven-cold mid-tx `REVERT`
+        // guard and populates round 2's keys into the cache.
+        let results_upf = WarmedTxs::new(1);
+        let store_upf = cache(GUARDED);
+        let tx_upf = call(GUARDED, 12_000_000);
+        let unit_upf = WarmUnit {
+            sender: SENDER,
+            txs: vec![&tx_upf],
+            positions: vec![0],
+            split: false,
+            prior_head_sender: false,
+            shadow_prewarm: false,
+        };
+        let disc_gas = DiscoveryGas::new(120_000_000);
+        let upf_guard_slot = H256::from_low_u64_be(0xfa00);
+        let upf_outcome = LEVM::discover_heavy_tx_up_front(
+            &results_upf,
+            &unit_upf,
+            HEAVY_UPFRONT_DISCOVERY_ROUNDS,
+            0,
+            &store_upf,
+            &disc_gas,
+            &|| false,
+            &mut |view, _stopped| {
+                if store_upf
+                    .cached_storage_value(GUARDED, H256::from_low_u64_be(0xfb00))
+                    .is_none()
+                {
+                    for i in 0..160u64 {
+                        let _ = view.get_storage_value(GUARDED, H256::from_low_u64_be(0xfb00 + i));
+                    }
+                    return Ok(Ok(ExecutionReport {
+                        result: TxResult::Revert(VMError::RevertOpcode),
+                        gas_used: 2_300_000,
+                        gas_spent: 2_300_000,
+                        gas_refunded: 0,
+                        state_gas_used: 0,
+                        output: Bytes::new(),
+                        logs: Vec::new(),
+                        payer_address: None,
+                        frame_results: None,
+                    }));
+                }
+                if store_upf
+                    .cached_storage_value(GUARDED, upf_guard_slot)
+                    .is_none()
+                {
+                    for i in 0..5u64 {
+                        let _ = view.get_storage_value(GUARDED, H256::from_low_u64_be(0xfa00 + i));
+                    }
+                    return Ok(Ok(ExecutionReport {
+                        result: TxResult::Revert(VMError::RevertOpcode),
+                        gas_used: 2_300_000,
+                        gas_spent: 2_300_000,
+                        gas_refunded: 0,
+                        state_gas_used: 0,
+                        output: Bytes::new(),
+                        logs: Vec::new(),
+                        payer_address: None,
+                        frame_results: None,
+                    }));
+                }
+                for i in 0..160u64 {
+                    let _ = view.get_storage_value(GUARDED, H256::from_low_u64_be(0xfc00 + i));
+                }
+                Ok(Ok(ExecutionReport {
+                    result: TxResult::Success,
+                    gas_used: 4_000_000,
+                    gas_spent: 4_000_000,
+                    gas_refunded: 0,
+                    state_gas_used: 0,
+                    output: Bytes::new(),
+                    logs: Vec::new(),
+                    payer_address: None,
+                    frame_results: None,
+                }))
+            },
+        );
+        assert_eq!(upf_outcome, UpfrontOutcome::Done);
+        assert_eq!(stat(&results_upf.read_ahead.stats.upfront_rounds), 3);
+        assert!(
+            store_upf
+                .cached_storage_value(GUARDED, H256::from_low_u64_be(0xfc9f))
+                .is_some()
+        );
     }
 
     /// Repeated expensive `InvalidOpcode` halts beyond [`MAX_UNMETERED_INVALID_HALTS`] SHALL
