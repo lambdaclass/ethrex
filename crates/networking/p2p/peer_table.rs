@@ -592,12 +592,14 @@ pub trait PeerTableServerProtocol: Send + Sync {
         scheduler: Arc<SnapPeerScheduler>,
         excluded: Vec<H256>,
     ) -> Response<Option<SnapPeerSelection>>;
-    /// Selects a strictly higher-ranked peer than `primary_peer` to hedge a lingering snap request.
+    /// Selects a strictly higher-ranked peer than `primary_peer` to hedge a lingering snap request
+    /// evaluated at `probe_bytes` (e.g. 1 MiB for AccountRange, 512 KiB for StorageRanges).
     fn get_snap_hedge_peer(
         &self,
         capabilities: Vec<Capability>,
         scheduler: Arc<SnapPeerScheduler>,
         primary_peer: H256,
+        probe_bytes: u64,
     ) -> Response<Option<SnapHedgeSelection>>;
     /// Read-only predicate: is there any eligible peer matching `capabilities`?
     /// Does not reserve a slot; use for capacity/rotation probes only.
@@ -1218,9 +1220,12 @@ impl PeerTableServer {
         ctx: &Context<Self>,
     ) -> Option<SnapHedgeSelection> {
         let candidates = self.snap_candidate_ids(&msg.capabilities, &[]);
-        let (peer_id, tuning, guard, hedge_guard) =
-            msg.scheduler
-                .select_hedge_peer(&candidates, msg.primary_peer, Instant::now())?;
+        let (peer_id, tuning, guard, hedge_guard) = msg.scheduler.select_hedge_peer_for_bytes(
+            &candidates,
+            msg.primary_peer,
+            msg.probe_bytes,
+            Instant::now(),
+        )?;
         let peer_data = self.peers.get_mut(&peer_id)?;
         let conn = peer_data.connection.clone()?;
         let connection_id = peer_data.connection_id;

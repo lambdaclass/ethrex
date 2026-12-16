@@ -310,9 +310,9 @@ where
         };
     }
 
-    // Straggler path: try to hedge onto a strictly higher-ranked peer.
+    // Straggler path: try to hedge onto a strictly higher-ranked peer for this request size.
     let hedge_selection = peers
-        .select_snap_hedge_peer(capabilities, primary_peer_id)
+        .select_snap_hedge_peer(capabilities, primary_peer_id, primary_tuning.response_bytes)
         .await
         .ok()
         .flatten();
@@ -3754,6 +3754,9 @@ async fn request_storage_ranges_worker(
             VerifyFailure::InvalidProof
         }
     };
+
+    let mut tuning = tuning;
+    tuning.response_bytes = tuning.response_bytes.min(MAX_STORAGE_RANGE_REQUEST_BYTES);
 
     tracing::trace!(peer_id = %peer_id, msg_type = "GetStorageRanges", "Sending storage range request");
 

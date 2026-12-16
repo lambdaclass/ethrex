@@ -266,24 +266,62 @@ impl PeerSnapStats {
         }
     }
 
+    /// Bounded per-peer pipelining concurrency proportional to proven verified throughput,
+    /// latency, and the size of the healthy proven peer pool.
+    ///
+    /// When only a few peers are connected (cold startup), allows strong pipelining (up to 16)
+    /// so initial account/storage download saturates early links immediately. Once a large healthy
+    /// pool is available (`> 48` proven peers), tightens per-peer concurrency to `<= 3` so 80+
+    /// storage workers fan out across 30–80 distinct peers instead of piling 15–48 requests onto
+    /// 6–18 peers behind single-connection remote TCP/serving queues.
+    #[allow(clippy::as_conversions)] // f64 throughput-to-slot count conversion, clamped to [1, MAX_PIPELINED_PER_PEER]
+    pub fn max_concurrency_for_pool(&self, proven_pool_size: usize, now: Instant) -> usize {
+        let base = self.max_concurrency(now);
+        let pool_cap = if proven_pool_size <= 8 {
+            16
+        } else if proven_pool_size <= 24 {
+            8
+        } else if proven_pool_size <= 48 {
+            4
+        } else {
+            3
+        };
+        base.min(pool_cap)
+    }
+
     /// Expected completion time (seconds) for dispatching one more request of `target_bytes`.
+    ///
+    /// Models real remote snap-server per-connection queueing: remote clients process inbound
+    /// snap requests sequentially or with narrow per-peer concurrency (~2), so each already
+    /// in-flight request adds `service_s = (rtt_s * 0.5).max(transfer_s)` to expected completion
+    /// time rather than assuming unbounded server parallelism.
     #[allow(clippy::as_conversions)] // f64 bandwidth/latency estimator
     pub fn expected_completion_secs(&self, target_bytes: u64) -> f64 {
         let effective_bps = self.verified_bytes_per_sec.max(16.0 * 1024.0);
         let rtt_s = (self.ewma_rtt_ms / 1_000.0).max(0.005);
         let transfer_s = (target_bytes as f64) / effective_bps;
-        // Pipelined requests overlap RTT while sharing link bandwidth.
-        rtt_s + (1.0 + 0.65 * self.in_flight_requests as f64) * transfer_s
+        let service_s = (rtt_s * 0.5).max(transfer_s);
+        rtt_s + (1.0 + self.in_flight_requests as f64) * service_s
     }
 
-    /// Ranking score (higher is better): expected verified bytes delivered per second
-    /// of completion time for this dispatch.
+    /// Ranking score (higher is better): expected verified bytes delivered per second of
+    /// completion time for a request of `probe_bytes` (clamped at `MIN_ADAPTIVE_RESPONSE_BYTES`).
+    ///
+    /// Evaluating both primary and candidate peers at the SAME request size prevents peers whose
+    /// uncapped `tuning.response_bytes` is 2 MiB (clamped on the wire) from receiving an artificial
+    /// ranking bonus, while letting larger requests (e.g. 1 MiB `GetAccountRange`) accurately
+    /// weight bandwidth against RTT when selecting hedges.
     #[allow(clippy::as_conversions)] // f64 peer ranking heuristic
-    pub fn rank_score(&self) -> f64 {
-        let tuning = self.tuning();
-        let completion = self.expected_completion_secs(tuning.response_bytes);
+    pub fn rank_score_for_bytes(&self, probe_bytes: u64) -> f64 {
+        let probe_bytes = probe_bytes.max(MIN_ADAPTIVE_RESPONSE_BYTES);
+        let completion = self.expected_completion_secs(probe_bytes);
         let streak_penalty = 1.0 / (1.0 + self.timeout_or_empty_streak as f64);
-        (tuning.response_bytes as f64 / completion) * streak_penalty
+        (probe_bytes as f64 / completion) * streak_penalty
+    }
+
+    /// Ranking score (higher is better) at the default `512 KiB` request size.
+    pub fn rank_score(&self) -> f64 {
+        self.rank_score_for_bytes(DEFAULT_ADAPTIVE_RESPONSE_BYTES)
     }
 }
 
@@ -360,15 +398,34 @@ impl SnapPeerScheduler {
         candidates: &[H256],
         now: Instant,
     ) -> Option<(H256, PeerRequestTuning, SnapInFlightGuard)> {
-        self.select_peer_internal(candidates, None, now)
+        self.select_peer_internal(candidates, None, DEFAULT_ADAPTIVE_RESPONSE_BYTES, now)
     }
 
-    /// Select a strictly higher-ranked peer than `primary_peer` to hedge a lingering straggler.
+    /// Select a strictly higher-ranked peer than `primary_peer` to hedge a lingering straggler
+    /// evaluated at the default `512 KiB` request size.
     /// Enforces the global concurrent-hedge cap to prevent retry amplification storms.
     pub fn select_hedge_peer(
         self: &Arc<Self>,
         candidates: &[H256],
         primary_peer: H256,
+        now: Instant,
+    ) -> Option<(H256, PeerRequestTuning, SnapInFlightGuard, HedgeGuard)> {
+        self.select_hedge_peer_for_bytes(
+            candidates,
+            primary_peer,
+            DEFAULT_ADAPTIVE_RESPONSE_BYTES,
+            now,
+        )
+    }
+
+    /// Select a strictly higher-ranked peer than `primary_peer` to hedge a lingering straggler
+    /// for a request of `probe_bytes` (e.g. `1 MiB` for `GetAccountRange`, `512 KiB` for
+    /// `GetStorageRanges`). Enforces the global concurrent-hedge cap.
+    pub fn select_hedge_peer_for_bytes(
+        self: &Arc<Self>,
+        candidates: &[H256],
+        primary_peer: H256,
+        probe_bytes: u64,
         now: Instant,
     ) -> Option<(H256, PeerRequestTuning, SnapInFlightGuard, HedgeGuard)> {
         // Atomically acquire a global hedge slot before taking the mutex.
@@ -392,7 +449,7 @@ impl SnapPeerScheduler {
         };
 
         let (peer_id, tuning, in_flight_guard) =
-            self.select_peer_internal(candidates, Some(primary_peer), now)?;
+            self.select_peer_internal(candidates, Some(primary_peer), probe_bytes, now)?;
         Some((peer_id, tuning, in_flight_guard, hedge_guard))
     }
 
@@ -400,6 +457,7 @@ impl SnapPeerScheduler {
         self: &Arc<Self>,
         candidates: &[H256],
         hedge_against: Option<H256>,
+        probe_bytes: u64,
         now: Instant,
     ) -> Option<(H256, PeerRequestTuning, SnapInFlightGuard)> {
         if candidates.is_empty() {
@@ -444,7 +502,7 @@ impl SnapPeerScheduler {
                     // proven peer (or healthier peer) beats it.
                     UNPROVEN_DEFAULT_BPS * 0.5
                 } else {
-                    s.rank_score()
+                    s.rank_score_for_bytes(probe_bytes)
                 }
             })
         });
@@ -477,7 +535,7 @@ impl SnapPeerScheduler {
                         && s.probe_preemptions == 0
                         && !s.is_banned(now)
                         && !s.is_in_cooldown(now)
-                        && s.in_flight_requests < s.max_concurrency(now)
+                        && s.in_flight_requests < s.max_concurrency_for_pool(proven_count, now)
                     {
                         Some((id, s.first_seen))
                     } else {
@@ -500,7 +558,7 @@ impl SnapPeerScheduler {
                 if stats.is_banned(now) || stats.is_in_cooldown(now) {
                     continue;
                 }
-                if stats.in_flight_requests >= stats.max_concurrency(now) {
+                if stats.in_flight_requests >= stats.max_concurrency_for_pool(proven_count, now) {
                     continue;
                 }
                 // For hedging, prefer proven peers and require beating the primary peer.
@@ -508,7 +566,7 @@ impl SnapPeerScheduler {
                     if stats.success_count == 0 {
                         continue;
                     }
-                    let score = stats.rank_score();
+                    let score = stats.rank_score_for_bytes(probe_bytes);
                     if score <= min_score {
                         continue;
                     }
@@ -516,7 +574,7 @@ impl SnapPeerScheduler {
                         best = Some((peer_id, score));
                     }
                 } else {
-                    let score = stats.rank_score();
+                    let score = stats.rank_score_for_bytes(probe_bytes);
                     if best.is_none_or(|(_, best_score)| score > best_score) {
                         best = Some((peer_id, score));
                     }
@@ -1313,5 +1371,107 @@ mod tests {
         let recovered = sched.stats_for(p).unwrap();
         assert!(!recovered.is_in_cooldown(t_after));
         assert_eq!(recovered.timeout_or_empty_streak, 0);
+    }
+
+    #[test]
+    fn large_healthy_pool_spreads_80_workers_across_many_distinct_peers() {
+        let sched = Arc::new(SnapPeerScheduler::new());
+        let now = Instant::now();
+        let mut candidates = Vec::with_capacity(100);
+        for i in 1u64..=100 {
+            let id = peer(i);
+            candidates.push(id);
+            // 6 blazing-fast peers (18 MiB/s, 80ms) + 94 solid peers (2 MiB/s, 200ms).
+            if i <= 6 {
+                for _ in 0..3 {
+                    sched.record_success(id, 512 * 1024, Duration::from_millis(28), now);
+                }
+            } else {
+                for _ in 0..3 {
+                    sched.record_success(id, 512 * 1024, Duration::from_millis(250), now);
+                }
+            }
+        }
+
+        let mut guards = Vec::with_capacity(80);
+        let mut distinct_peers = std::collections::HashSet::new();
+        for _ in 0..80 {
+            let (picked, _tuning, guard) = sched
+                .select_peer(&candidates, now)
+                .expect("pool of 100 peers must satisfy 80 concurrent workers");
+            distinct_peers.insert(picked);
+            guards.push(guard);
+        }
+
+        // Pool-aware concurrency cap (`<= 3` per peer when `proven > 48`) + queueing-aware
+        // ranking MUST spread 80 workers across at least 27 distinct peers (typically 40-80),
+        // never piling all 80 onto the top 6 peers!
+        assert!(
+            distinct_peers.len() >= 27,
+            "expected >= 27 distinct peers serving 80 workers, got {}",
+            distinct_peers.len()
+        );
+        for &id in &candidates {
+            let in_flight = sched.stats_for(id).unwrap().in_flight_requests;
+            assert!(
+                in_flight <= 3,
+                "peer {id:?} exceeded pool-aware cap of 3 (in_flight={in_flight})"
+            );
+        }
+        drop(guards);
+    }
+
+    #[test]
+    fn hedge_ranking_respects_request_size_for_1mib_account_ranges() {
+        let sched = Arc::new(SnapPeerScheduler::new());
+        let now = Instant::now();
+        let low_rtt_narrow = peer(1);
+        let high_bw_backup = peer(2);
+
+        // Primary: low RTT (50ms), 4 MiB/s throughput (200 KiB in 50ms), 1 request in flight.
+        //   - At 512 KiB: completion = 0.05 + 2 * 0.125 = 0.300s (score = 1,706.7 KiB/s)
+        //   - At 1 MiB:   completion = 0.05 + 2 * 0.250 = 0.550s (score = 1,861.8 KiB/s)
+        // Backup: higher RTT (280ms), 8 MiB/s throughput (2.24 MiB in 280ms), 0 in flight.
+        //   - At 512 KiB: completion = 0.28 + 0.140 = 0.420s (score = 1,219.0 KiB/s < primary)
+        //   - At 1 MiB:   completion = 0.28 + 0.140 = 0.420s (score = 2,438.1 KiB/s > primary)
+        for _ in 0..16 {
+            sched.record_success(low_rtt_narrow, 204_800, Duration::from_millis(50), now);
+            sched.record_success(high_bw_backup, 2_348_810, Duration::from_millis(280), now);
+        }
+
+        // Hold 1 in-flight request on `low_rtt_narrow` (the lingering primary request).
+        let (picked, _, _primary_guard) = sched
+            .select_peer(&[low_rtt_narrow], now)
+            .expect("select primary");
+        assert_eq!(picked, low_rtt_narrow);
+
+        // At 512 KiB (GetStorageRanges cap), low_rtt_narrow still outranks high_bw_backup so
+        // hedging MUST be skipped.
+        assert!(
+            sched
+                .select_hedge_peer_for_bytes(
+                    &[low_rtt_narrow, high_bw_backup],
+                    low_rtt_narrow,
+                    DEFAULT_ADAPTIVE_RESPONSE_BYTES,
+                    now,
+                )
+                .is_none(),
+            "512 KiB StorageRanges hedge should NOT pick higher-RTT peer predicted slower at 512 KiB"
+        );
+
+        // At 1 MiB (GetAccountRange cap), high_bw_backup finishes substantially faster and MUST
+        // be selected as the hedge peer.
+        let one_mib = 1_048_576;
+        let hedge = sched.select_hedge_peer_for_bytes(
+            &[low_rtt_narrow, high_bw_backup],
+            low_rtt_narrow,
+            one_mib,
+            now,
+        );
+        assert_eq!(
+            hedge.map(|(id, _, _, _)| id),
+            Some(high_bw_backup),
+            "1 MiB AccountRange hedge should select higher-bandwidth peer over lower-RTT narrow primary"
+        );
     }
 }

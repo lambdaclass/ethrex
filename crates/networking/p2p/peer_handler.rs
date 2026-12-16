@@ -247,11 +247,13 @@ impl PeerHandler {
             .await?)
     }
 
-    /// Select a strictly higher-ranked peer than `primary_peer` to hedge a lingering snap request.
+    /// Select a strictly higher-ranked peer than `primary_peer` to hedge a lingering snap request
+    /// of size `probe_bytes`.
     pub async fn select_snap_hedge_peer(
         &self,
         capabilities: &[Capability],
         primary_peer: H256,
+        probe_bytes: u64,
     ) -> Result<Option<SnapHedgeSelection>, PeerHandlerError> {
         Ok(self
             .peer_table
@@ -259,6 +261,7 @@ impl PeerHandler {
                 capabilities.to_vec(),
                 Arc::clone(&self.snap_scheduler),
                 primary_peer,
+                probe_bytes,
             )
             .await?)
     }

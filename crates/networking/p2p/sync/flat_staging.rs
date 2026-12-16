@@ -48,6 +48,7 @@ use ethrex_storage::error::StoreError;
 use ethrex_trie::node::{BranchNode, ExtensionNode, LeafNode, Node};
 use ethrex_trie::{Nibbles, NodeHash};
 use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
 use crate::sync::SyncError;
@@ -92,10 +93,63 @@ const TIER_COMPACT_MIN_RUNS: usize = 4;
 /// Maximum contiguous runs merged in a single compaction step (bounds compaction latency).
 const MAX_COMPACT_FAN_IN: usize = 8;
 
-/// Maximum open unsynced segment file descriptors retained per shard before flushing the
-/// oldest descriptor via `sync_data()` (preserves Linux VFS `errseq_t` writeback-error
-/// reporting on the original writing FD while strictly bounding open FDs <= 32 * 8 = 256).
+/// Baseline open unsynced segment file descriptors retained per shard on low-FD environments
+/// (`ulimit -n < 8192`, bounding total unsynced FDs to `<= 32 * 8 = 256`).
 const MAX_UNSYNCED_FDS_PER_SHARD: usize = 8;
+
+/// Whether live open-FD enumeration (`/proc/self/fd`) is supported on this platform.
+const FD_PROBE_SUPPORTED: bool = cfg!(target_os = "linux");
+
+/// Compute the per-shard unsynced segment FD cap from live `RLIMIT_NOFILE` headroom
+/// (`soft_limit - open_fds`).
+///
+/// When `soft_limit >= 8,192` and at least `4,096` free FDs remain available for RocksDB, P2P
+/// sockets, EthrexDB, and compaction bursts, allows holding up to `MAX_RUNS_PER_SHARD` (`48`)
+/// original writing FDs per shard (`<= 1,536` FDs across 32 shards), eliminating thousands of
+/// mid-download `fdatasync()` barriers while still checking every surviving segment's original
+/// writing FD (`errseq_t`) in parallel during `save_manifest()`. If free FD headroom shrinks
+/// below the safety reserve — or if `/proc/self/fd` enumeration fails on Linux (which can itself
+/// signal `EMFILE`) — tightens immediately down to `0..=8` and triggers a cross-shard drain BEFORE
+/// creating new segments or opening compaction inputs.
+#[inline]
+fn unsynced_fd_cap_for_headroom(
+    soft_limit: u64,
+    open_fds: Option<u64>,
+    fd_probe_supported: bool,
+) -> usize {
+    const HIGH_FD_RESERVE: u64 = 4_096;
+    const CRITICAL_FD_FLOOR: u64 = 1_024;
+    const LOW_LIMIT_FD_FLOOR: u64 = 512;
+
+    match open_fds {
+        Some(open) => {
+            let available = soft_limit.saturating_sub(open);
+            if soft_limit >= 8_192 {
+                if available >= HIGH_FD_RESERVE {
+                    MAX_RUNS_PER_SHARD
+                } else if available < CRITICAL_FD_FLOOR {
+                    0
+                } else {
+                    usize::try_from(available / 256)
+                        .unwrap_or(MAX_UNSYNCED_FDS_PER_SHARD)
+                        .min(MAX_UNSYNCED_FDS_PER_SHARD)
+                }
+            } else if available < LOW_LIMIT_FD_FLOOR {
+                0
+            } else {
+                MAX_UNSYNCED_FDS_PER_SHARD
+            }
+        }
+        None => {
+            if fd_probe_supported {
+                // On Linux, failing to open `/proc/self/fd` can mean `EMFILE`: drain immediately.
+                0
+            } else {
+                MAX_UNSYNCED_FDS_PER_SHARD
+            }
+        }
+    }
+}
 
 /// Flush in-memory healing overlay to a disk segment once it grows past this many entries.
 const ACCOUNT_OVERLAY_FLUSH_LIMIT: usize = 200_000;
@@ -218,13 +272,15 @@ fn process_nofile_soft_limit() -> u64 {
 }
 
 /// Count currently open file descriptors for this process without `unsafe`.
-/// Returns `None` on non-Linux or if `/proc/self/fd` cannot be read.
+/// Returns `None` on non-Linux or if `/proc/self/fd` cannot be opened or enumerated completely.
 fn process_open_fd_count() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         std::fs::read_dir("/proc/self/fd")
             .ok()
-            .map(|iter| u64::try_from(iter.count()).unwrap_or(u64::MAX))
+            .and_then(|mut iter| {
+                iter.try_fold(0u64, |acc, entry| entry.ok().map(|_| acc.saturating_add(1)))
+            })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -346,6 +402,9 @@ struct AccountRunMeta {
     min_key: H256,
     max_key: H256,
     sparse_index: Arc<[(H256, u64)]>,
+    /// Full-file SHA-256 digest computed while writing or resume-indexing this segment
+    /// (verified end-to-end when compacting runs without intermediate `sync_data()`).
+    content_sha256: [u8; 32],
     /// Original writing file descriptor held until `sync_data()` completes so Linux VFS
     /// asynchronous writeback errors (`errseq_t`) can never be lost by closing & reopening.
     pending_sync_file: Option<Arc<File>>,
@@ -432,6 +491,9 @@ struct StorageRunMeta {
     sparse_index: Arc<[(H256, H256, u64)]>,
     /// Optional 4 KiB per-run account Bloom filter (`None` for runs with >8,192 distinct accounts).
     account_bloom: Option<Arc<AccountBloom>>,
+    /// Full-file SHA-256 digest computed while writing or resume-indexing this segment
+    /// (verified end-to-end when compacting runs without intermediate `sync_data()`).
+    content_sha256: [u8; 32],
     /// Original writing file descriptor held until `sync_data()` completes.
     pending_sync_file: Option<Arc<File>>,
 }
@@ -525,6 +587,10 @@ pub struct SnapFlatStaging {
     storage_io_locks: [Mutex<()>; SHARD_COUNT],
     /// Serializes manifest publication and retired-file garbage collection.
     manifest_lock: Mutex<()>,
+    /// Serializes cross-shard unsynced-FD drains so concurrent writers under FD pressure never
+    /// issue redundant `sync_data()` calls on the same descriptors. Always ordered AFTER
+    /// per-shard `io_locks` and BEFORE leaf `account_shards`/`storage_shards` locks.
+    fd_drain_lock: Mutex<()>,
     /// Paths of compacted segments that belonged to the previous committed manifest generation.
     /// Retained on disk until the replacement `manifest.bin` is durably fsynced & renamed (P1-1).
     retired_committed_files: Mutex<Vec<PathBuf>>,
@@ -667,6 +733,7 @@ impl SnapFlatStaging {
             account_io_locks: std::array::from_fn(|_| Mutex::new(())),
             storage_io_locks: std::array::from_fn(|_| Mutex::new(())),
             manifest_lock: Mutex::new(()),
+            fd_drain_lock: Mutex::new(()),
             retired_committed_files: Mutex::new(Vec::new()),
         })
     }
@@ -791,6 +858,7 @@ impl SnapFlatStaging {
             account_io_locks: std::array::from_fn(|_| Mutex::new(())),
             storage_io_locks: std::array::from_fn(|_| Mutex::new(())),
             manifest_lock: Mutex::new(()),
+            fd_drain_lock: Mutex::new(()),
             retired_committed_files: Mutex::new(Vec::new()),
         }))
     }
@@ -1124,7 +1192,11 @@ impl SnapFlatStaging {
         Ok(())
     }
 
-    fn flush_excess_unsynced_account_fds_locked(&self, shard: usize) -> Result<(), SyncError> {
+    fn drain_account_shard_unsynced_fds_to_cap(
+        &self,
+        shard: usize,
+        fd_cap: usize,
+    ) -> Result<(), SyncError> {
         let to_sync: Vec<(u64, Arc<File>)> = {
             let guard = self
                 .account_shard(shard)?
@@ -1139,10 +1211,10 @@ impl SnapFlatStaging {
                         .map(|f| (r.file_id, Arc::clone(f)))
                 })
                 .collect();
-            if unsynced.len() <= MAX_UNSYNCED_FDS_PER_SHARD {
+            if unsynced.len() <= fd_cap {
                 return Ok(());
             }
-            let excess = unsynced.len().saturating_sub(MAX_UNSYNCED_FDS_PER_SHARD);
+            let excess = unsynced.len().saturating_sub(fd_cap);
             unsynced.into_iter().take(excess).collect()
         };
         for (fid, file) in &to_sync {
@@ -1162,7 +1234,11 @@ impl SnapFlatStaging {
         Ok(())
     }
 
-    fn flush_excess_unsynced_storage_fds_locked(&self, shard: usize) -> Result<(), SyncError> {
+    fn drain_storage_shard_unsynced_fds_to_cap(
+        &self,
+        shard: usize,
+        fd_cap: usize,
+    ) -> Result<(), SyncError> {
         let to_sync: Vec<(u64, Arc<File>)> = {
             let guard = self
                 .storage_shard(shard)?
@@ -1177,10 +1253,10 @@ impl SnapFlatStaging {
                         .map(|f| (r.file_id, Arc::clone(f)))
                 })
                 .collect();
-            if unsynced.len() <= MAX_UNSYNCED_FDS_PER_SHARD {
+            if unsynced.len() <= fd_cap {
                 return Ok(());
             }
-            let excess = unsynced.len().saturating_sub(MAX_UNSYNCED_FDS_PER_SHARD);
+            let excess = unsynced.len().saturating_sub(fd_cap);
             unsynced.into_iter().take(excess).collect()
         };
         for (fid, file) in &to_sync {
@@ -1198,6 +1274,93 @@ impl SnapFlatStaging {
             }
         }
         Ok(())
+    }
+
+    /// Drain excess retained unsynced writing FDs across ALL 16 account + 16 storage shards down
+    /// to `fd_cap` per shard. Acquires only brief leaf shard read/write locks (never `io_locks`),
+    /// so it is deadlock-free even when invoked while holding another shard's `io_lock`.
+    fn drain_all_shards_unsynced_fds_to_cap(&self, fd_cap: usize) -> Result<(), SyncError> {
+        for s in 0..SHARD_COUNT {
+            self.drain_account_shard_unsynced_fds_to_cap(s, fd_cap)?;
+        }
+        for s in 0..SHARD_COUNT {
+            self.drain_storage_shard_unsynced_fds_to_cap(s, fd_cap)?;
+        }
+        Ok(())
+    }
+
+    /// Proactively enforce process FD headroom BEFORE opening new segment files or compaction
+    /// inputs (and after flushes). When free FDs are abundant (`fd_cap == MAX_RUNS_PER_SHARD`),
+    /// checks only the active shard in O(1); whenever headroom tightens (`fd_cap < MAX_RUNS_PER_SHARD`),
+    /// serializes a deadlock-free drain across all 32 shards under `fd_drain_lock` (re-sampling
+    /// headroom after acquiring the lock to avoid redundant concurrent sync storms).
+    fn ensure_unsynced_fd_headroom(
+        &self,
+        is_storage: bool,
+        active_shard: usize,
+    ) -> Result<(), SyncError> {
+        let fd_cap = unsynced_fd_cap_for_headroom(
+            process_nofile_soft_limit(),
+            process_open_fd_count(),
+            FD_PROBE_SUPPORTED,
+        );
+        if fd_cap < MAX_RUNS_PER_SHARD {
+            let _drain_guard = self
+                .fd_drain_lock
+                .lock()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            let fresh_cap = unsynced_fd_cap_for_headroom(
+                process_nofile_soft_limit(),
+                process_open_fd_count(),
+                FD_PROBE_SUPPORTED,
+            );
+            if fresh_cap < MAX_RUNS_PER_SHARD {
+                return self.drain_all_shards_unsynced_fds_to_cap(fresh_cap);
+            }
+            if is_storage {
+                return self.drain_storage_shard_unsynced_fds_to_cap(active_shard, fresh_cap);
+            }
+            return self.drain_account_shard_unsynced_fds_to_cap(active_shard, fresh_cap);
+        }
+        let has_excess = if is_storage {
+            self.storage_shard(active_shard)?
+                .read()
+                .map_err(|_| SyncError::FlatStatePoisoned)?
+                .runs
+                .iter()
+                .filter(|r| r.pending_sync_file.is_some())
+                .count()
+                > fd_cap
+        } else {
+            self.account_shard(active_shard)?
+                .read()
+                .map_err(|_| SyncError::FlatStatePoisoned)?
+                .runs
+                .iter()
+                .filter(|r| r.pending_sync_file.is_some())
+                .count()
+                > fd_cap
+        };
+        if !has_excess {
+            return Ok(());
+        }
+        let _drain_guard = self
+            .fd_drain_lock
+            .lock()
+            .map_err(|_| SyncError::FlatStatePoisoned)?;
+        if is_storage {
+            self.drain_storage_shard_unsynced_fds_to_cap(active_shard, fd_cap)
+        } else {
+            self.drain_account_shard_unsynced_fds_to_cap(active_shard, fd_cap)
+        }
+    }
+
+    fn flush_excess_unsynced_account_fds_locked(&self, shard: usize) -> Result<(), SyncError> {
+        self.ensure_unsynced_fd_headroom(false, shard)
+    }
+
+    fn flush_excess_unsynced_storage_fds_locked(&self, shard: usize) -> Result<(), SyncError> {
+        self.ensure_unsynced_fd_headroom(true, shard)
     }
 
     /// Write a batch of verified accounts belonging to `shard` as one sorted segment.
@@ -1231,6 +1394,7 @@ impl SnapFlatStaging {
             (file_id, seq)
         };
 
+        self.ensure_unsynced_fd_headroom(false, shard)?;
         let dir = account_shard_dir(&self.root_dir, shard);
         let meta = write_account_run_file(
             &dir,
@@ -1288,6 +1452,7 @@ impl SnapFlatStaging {
             (file_id, seq)
         };
 
+        self.ensure_unsynced_fd_headroom(true, shard)?;
         let dir = storage_shard_dir(&self.root_dir, shard);
         let meta = write_storage_run_file(
             &dir,
@@ -1641,6 +1806,18 @@ impl SnapFlatStaging {
     }
 
     fn flush_account_overlay_locked(&self, shard: usize) -> Result<(), SyncError> {
+        {
+            let guard = self
+                .account_shard(shard)?
+                .read()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            if guard.overlay.is_empty() {
+                return Ok(());
+            }
+        }
+        // Check FD headroom BEFORE extracting `guard.overlay` so an unrelated shard's sync error
+        // can never discard accepted overlay mutations.
+        self.ensure_unsynced_fd_headroom(false, shard)?;
         let (overlay, file_id, seq) = {
             let mut guard = self
                 .account_shard(shard)?
@@ -1657,7 +1834,21 @@ impl SnapFlatStaging {
             (overlay, file_id, seq)
         };
         let dir = account_shard_dir(&self.root_dir, shard);
-        let meta = write_account_run_file(&dir, file_id, seq, overlay.into_iter())?;
+        let meta =
+            match write_account_run_file(&dir, file_id, seq, overlay.iter().map(|(&k, &v)| (k, v)))
+            {
+                Ok(meta) => meta,
+                Err(err) => {
+                    if let Ok(lock) = self.account_shard(shard)
+                        && let Ok(mut guard) = lock.write()
+                    {
+                        for (k, v) in overlay {
+                            guard.overlay.entry(k).or_insert(v);
+                        }
+                    }
+                    return Err(err);
+                }
+            };
         let should_compact = {
             let mut guard = self
                 .account_shard(shard)?
@@ -1686,6 +1877,16 @@ impl SnapFlatStaging {
     }
 
     fn flush_storage_overlay_locked(&self, shard: usize) -> Result<(), SyncError> {
+        {
+            let guard = self
+                .storage_shard(shard)?
+                .read()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            if guard.overlay.is_empty() {
+                return Ok(());
+            }
+        }
+        self.ensure_unsynced_fd_headroom(true, shard)?;
         let (flushing, file_id, seq) = {
             let mut guard = self
                 .storage_shard(shard)?
@@ -1781,11 +1982,16 @@ impl SnapFlatStaging {
                     } else {
                         pick_tiered_compaction_window(&sizes)
                     };
-                let slice = guard
+                let mut slice = guard
                     .runs
                     .get(s..=e)
                     .ok_or(SyncError::FlatStatePoisoned)?
                     .to_vec();
+                // Drop cloned `pending_sync_file` handles from the compaction snapshot immediately
+                // so `ensure_unsynced_fd_headroom()` can close those OS FDs before opening inputs.
+                for r in &mut slice {
+                    r.pending_sync_file = None;
+                }
                 let file_id = guard.next_file_id;
                 guard.next_file_id = guard.next_file_id.saturating_add(1);
                 (slice, s, file_id)
@@ -1793,25 +1999,16 @@ impl SnapFlatStaging {
 
             let keep_tombstones = start_idx > 0;
             let logical_seq = window.last().map_or(0, |r| r.seq);
-            // Check original-FD writeback errors on any unsynced compaction inputs before
-            // merging and discarding their descriptors (P1-2).
-            for run in &window {
-                if let Some(ref file) = run.pending_sync_file {
-                    file.sync_data().map_err(|e| {
-                        io_err(format!(
-                            "fsync account compaction input seg {}: {e}",
-                            run.file_id
-                        ))
-                    })?;
-                }
-            }
-            let mut merged = AccountMergeIter::from_runs(
-                &window,
-                None,
-                H256::zero(),
-                H256::repeat_byte(0xff),
-                keep_tombstones,
-            )?;
+            // Release excess unsynced FDs across all shards BEFORE opening compaction inputs
+            // and creating the replacement segment so tight `RLIMIT_NOFILE` cannot hit `EMFILE`.
+            self.ensure_unsynced_fd_headroom(false, shard)?;
+            // Compaction reads every byte of each input run (header + records + footer + EOF)
+            // through a streaming SHA-256 verifier checked against `run.content_sha256` before
+            // replacing `guard.runs` or unlinking any input. This detects silent page-cache
+            // eviction/writeback corruption without issuing thousands of NVMe `fdatasync()`
+            // barriers on doomed temporary input runs; `new_meta`'s own writing FD is
+            // `sync_data()`ed before any manifest references it.
+            let mut merged = AccountMergeIter::from_runs_for_compaction(&window, keep_tombstones)?;
 
             let old_file_ids: HashSet<u64> = window.iter().map(|r| r.file_id).collect();
             let old_entries: Vec<(u64, PathBuf)> =
@@ -1819,6 +2016,12 @@ impl SnapFlatStaging {
             let dir = account_shard_dir(&self.root_dir, shard);
             let new_meta =
                 write_account_run_file_fallible_opt(&dir, new_file_id, logical_seq, &mut merged)?;
+            if let Err(e) = merged.verify_all_compaction_inputs() {
+                if let Some(meta) = &new_meta {
+                    let _ = fs::remove_file(&meta.path);
+                }
+                return Err(e);
+            }
 
             let mut defer_unlink = Vec::new();
             let mut immediate_unlink = Vec::new();
@@ -1887,11 +2090,16 @@ impl SnapFlatStaging {
                     } else {
                         pick_tiered_compaction_window(&sizes)
                     };
-                let slice = guard
+                let mut slice = guard
                     .runs
                     .get(s..=e)
                     .ok_or(SyncError::FlatStatePoisoned)?
                     .to_vec();
+                // Drop cloned `pending_sync_file` handles from the compaction snapshot immediately
+                // so `ensure_unsynced_fd_headroom()` can close those OS FDs before opening inputs.
+                for r in &mut slice {
+                    r.pending_sync_file = None;
+                }
                 let file_id = guard.next_file_id;
                 guard.next_file_id = guard.next_file_id.saturating_add(1);
                 (slice, s, file_id)
@@ -1899,25 +2107,16 @@ impl SnapFlatStaging {
 
             let keep_tombstones = start_idx > 0;
             let logical_seq = window.last().map_or(0, |r| r.seq);
-            // Check original-FD writeback errors on any unsynced compaction inputs before
-            // merging and discarding their descriptors (P1-2).
-            for run in &window {
-                if let Some(ref file) = run.pending_sync_file {
-                    file.sync_data().map_err(|e| {
-                        io_err(format!(
-                            "fsync storage compaction input seg {}: {e}",
-                            run.file_id
-                        ))
-                    })?;
-                }
-            }
-            let mut merged = StorageMergeIter::from_runs(
-                &window,
-                None,
-                (H256::zero(), H256::zero()),
-                (H256::repeat_byte(0xff), H256::repeat_byte(0xff)),
-                keep_tombstones,
-            )?;
+            // Release excess unsynced FDs across all shards BEFORE opening compaction inputs
+            // and creating the replacement segment so tight `RLIMIT_NOFILE` cannot hit `EMFILE`.
+            self.ensure_unsynced_fd_headroom(true, shard)?;
+            // Compaction reads every byte of each input run (header + records + footer + EOF)
+            // through a streaming SHA-256 verifier checked against `run.content_sha256` before
+            // replacing `guard.runs` or unlinking any input. This detects silent page-cache
+            // eviction/writeback corruption without issuing thousands of NVMe `fdatasync()`
+            // barriers on doomed temporary input runs; `new_meta`'s own writing FD is
+            // `sync_data()`ed before any manifest references it.
+            let mut merged = StorageMergeIter::from_runs_for_compaction(&window, keep_tombstones)?;
 
             let old_file_ids: HashSet<u64> = window.iter().map(|r| r.file_id).collect();
             let old_entries: Vec<(u64, PathBuf)> =
@@ -1925,6 +2124,12 @@ impl SnapFlatStaging {
             let dir = storage_shard_dir(&self.root_dir, shard);
             let new_meta =
                 write_storage_run_file_fallible_opt(&dir, new_file_id, logical_seq, &mut merged)?;
+            if let Err(e) = merged.verify_all_compaction_inputs() {
+                if let Some(meta) = &new_meta {
+                    let _ = fs::remove_file(&meta.path);
+                }
+                return Err(e);
+            }
 
             let mut defer_unlink = Vec::new();
             let mut immediate_unlink = Vec::new();
@@ -5699,8 +5904,133 @@ fn dedup_keep_last<T>(items: &mut Vec<T>, same_key: impl Fn(&T, &T) -> bool) {
     items.truncate(write_idx);
 }
 
+/// RAII guard that removes a temporary `.seg.tmp` file on drop unless disarmed after rename.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+struct Sha256Writer<W> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W: Write> Sha256Writer<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn into_parts(self) -> (W, [u8; 32]) {
+        let digest: [u8; 32] = self.hasher.finalize().into();
+        (self.inner, digest)
+    }
+}
+
+impl<W: Write> Write for Sha256Writer<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        if let Some(written) = buf.get(..n) {
+            self.hasher.update(written);
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct Sha256Reader<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> Sha256Reader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finalize_digest(&self) -> [u8; 32] {
+        self.hasher.clone().finalize().into()
+    }
+}
+
+impl<R: Read> Read for Sha256Reader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if let Some(read_bytes) = buf.get(..n) {
+            self.hasher.update(read_bytes);
+        }
+        Ok(n)
+    }
+}
+
+fn verify_streaming_footer_and_digest(
+    reader: &mut BufReader<Sha256Reader<File>>,
+    expected_records: u64,
+    expected_sha256: [u8; 32],
+    kind: &str,
+) -> Result<(), SyncError> {
+    let mut ftr = [0u8; 16];
+    reader
+        .read_exact(&mut ftr)
+        .map_err(|e| io_err(format!("read {kind} compaction footer: {e}")))?;
+    if &ftr[8..16] != SEG_END_MAGIC {
+        return Err(io_err(format!(
+            "corrupt {kind} compaction segment: invalid end magic"
+        )));
+    }
+    let ftr_count = u64::from_le_bytes([
+        ftr[0], ftr[1], ftr[2], ftr[3], ftr[4], ftr[5], ftr[6], ftr[7],
+    ]);
+    if ftr_count != expected_records {
+        return Err(io_err(format!(
+            "corrupt {kind} compaction segment: record count mismatch (footer={ftr_count}, read={expected_records})"
+        )));
+    }
+    let mut trailing = [0u8; 1];
+    let extra = reader
+        .read(&mut trailing)
+        .map_err(|e| io_err(format!("check {kind} compaction EOF: {e}")))?;
+    if extra != 0 {
+        return Err(io_err(format!(
+            "corrupt {kind} compaction segment: unexpected trailing bytes past footer"
+        )));
+    }
+    let actual = reader.get_ref().finalize_digest();
+    if actual != expected_sha256 {
+        return Err(io_err(format!(
+            "corrupt {kind} compaction segment: SHA-256 content mismatch (possible writeback error or page corruption)"
+        )));
+    }
+    Ok(())
+}
+
 fn write_seg_header_with_version(
-    w: &mut BufWriter<File>,
+    w: &mut impl Write,
     magic: &[u8; 8],
     version: u32,
 ) -> Result<(), SyncError> {
@@ -5711,11 +6041,11 @@ fn write_seg_header_with_version(
     Ok(())
 }
 
-fn write_seg_header(w: &mut BufWriter<File>, magic: &[u8; 8]) -> Result<(), SyncError> {
+fn write_seg_header(w: &mut impl Write, magic: &[u8; 8]) -> Result<(), SyncError> {
     write_seg_header_with_version(w, magic, SEG_VERSION)
 }
 
-fn write_seg_footer(w: &mut BufWriter<File>, count: u64) -> Result<(), SyncError> {
+fn write_seg_footer(w: &mut impl Write, count: u64) -> Result<(), SyncError> {
     w.write_all(&count.to_le_bytes())
         .map_err(|e| io_err(format!("write segment count: {e}")))?;
     w.write_all(SEG_END_MAGIC)
@@ -5803,8 +6133,10 @@ fn write_account_run_file_fallible_opt(
 ) -> Result<Option<AccountRunMeta>, SyncError> {
     let tmp_path = dir.join(format!("run_{file_id:06}.seg.tmp"));
     let final_path = seg_path(dir, file_id);
+    // Declared BEFORE `file`/`w` so any early error drops/closes `w` before unlinking `tmp_path`.
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
     let file = File::create(&tmp_path).map_err(|e| io_err(format!("create account seg: {e}")))?;
-    let mut w = BufWriter::with_capacity(WRITE_IO_BUF_CAPACITY, file);
+    let mut w = BufWriter::with_capacity(WRITE_IO_BUF_CAPACITY, Sha256Writer::new(file));
     write_seg_header(&mut w, ACCOUNT_SEG_MAGIC)?;
 
     let mut offset: u64 = SEG_HEADER_LEN;
@@ -5847,16 +6179,16 @@ fn write_account_run_file_fallible_opt(
     }
 
     if count == 0 {
-        drop(w);
-        let _ = fs::remove_file(&tmp_path);
         return Ok(None);
     }
 
     write_seg_footer(&mut w, count)?;
-    let file = w
+    let hw = w
         .into_inner()
         .map_err(|e| io_err(format!("flush account seg: {}", e.error())))?;
+    let (file, content_sha256) = hw.into_parts();
     fs::rename(&tmp_path, &final_path).map_err(|e| io_err(format!("rename account seg: {e}")))?;
+    tmp_guard.disarm();
     let size_bytes = offset.saturating_add(SEG_FOOTER_LEN);
 
     Ok(Some(AccountRunMeta {
@@ -5867,6 +6199,7 @@ fn write_account_run_file_fallible_opt(
         min_key,
         max_key,
         sparse_index: sparse_index.into(),
+        content_sha256,
         pending_sync_file: Some(Arc::new(file)),
     }))
 }
@@ -5887,7 +6220,7 @@ impl From<SegReadError> for SyncError {
 }
 
 fn read_account_record_checked(
-    reader: &mut BufReader<File>,
+    reader: &mut impl BufRead,
     pos: &mut u64,
     data_end: u64,
 ) -> Result<Option<(H256, Option<AccountState>)>, SegReadError> {
@@ -5949,7 +6282,7 @@ fn read_account_record_checked(
 }
 
 fn read_account_record(
-    reader: &mut BufReader<File>,
+    reader: &mut impl BufRead,
     pos: &mut u64,
     data_end: u64,
 ) -> Result<Option<(H256, Option<AccountState>)>, SyncError> {
@@ -5977,9 +6310,17 @@ fn index_account_run_file(
     if expected_count == 0 {
         return Ok(None);
     }
-    file.seek(SeekFrom::Start(SEG_HEADER_LEN))
-        .map_err(|e| io_err(format!("seek account data: {e}")))?;
-    let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| io_err(format!("seek account start: {e}")))?;
+    let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, Sha256Reader::new(file));
+    let mut hdr = [0u8; 12];
+    match reader.read_exact(&mut hdr) {
+        Ok(()) => {}
+        Err(e) if is_operational_io_error(&e) => {
+            return Err(io_err(format!("read account seg header: {e}")));
+        }
+        Err(_) => return Ok(None),
+    }
     let mut pos = SEG_HEADER_LEN;
     let mut count = 0u64;
     let mut min_key = H256::repeat_byte(0xff);
@@ -6014,6 +6355,27 @@ fn index_account_run_file(
     if count != expected_count || pos != data_end {
         return Ok(None);
     }
+    let mut ftr = [0u8; 16];
+    match reader.read_exact(&mut ftr) {
+        Ok(()) => {}
+        Err(e) if is_operational_io_error(&e) => {
+            return Err(io_err(format!("read account seg footer: {e}")));
+        }
+        Err(_) => return Ok(None),
+    }
+    if &ftr[8..16] != SEG_END_MAGIC {
+        return Ok(None);
+    }
+    let mut trailing = [0u8; 1];
+    match reader.read(&mut trailing) {
+        Ok(0) => {}
+        Ok(_) => return Ok(None),
+        Err(e) if is_operational_io_error(&e) => {
+            return Err(io_err(format!("check account seg EOF: {e}")));
+        }
+        Err(_) => return Ok(None),
+    }
+    let content_sha256 = reader.get_ref().finalize_digest();
     Ok(Some(AccountRunMeta {
         file_id,
         seq,
@@ -6022,6 +6384,7 @@ fn index_account_run_file(
         min_key,
         max_key,
         sparse_index: sparse_index.into(),
+        content_sha256,
         pending_sync_file: None,
     }))
 }
@@ -6084,8 +6447,10 @@ fn write_storage_run_file_fallible_opt(
 ) -> Result<Option<StorageRunMeta>, SyncError> {
     let tmp_path = dir.join(format!("run_{file_id:06}.seg.tmp"));
     let final_path = seg_path(dir, file_id);
+    // Declared BEFORE `file`/`w` so any early error drops/closes `w` before unlinking `tmp_path`.
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
     let file = File::create(&tmp_path).map_err(|e| io_err(format!("create storage seg: {e}")))?;
-    let mut w = BufWriter::with_capacity(WRITE_IO_BUF_CAPACITY, file);
+    let mut w = BufWriter::with_capacity(WRITE_IO_BUF_CAPACITY, Sha256Writer::new(file));
     write_seg_header_with_version(&mut w, STORAGE_SEG_MAGIC, STORAGE_SEG_VERSION_V3)?;
 
     let mut offset: u64 = SEG_HEADER_LEN;
@@ -6162,16 +6527,16 @@ fn write_storage_run_file_fallible_opt(
     }
 
     if count == 0 {
-        drop(w);
-        let _ = fs::remove_file(&tmp_path);
         return Ok(None);
     }
 
     write_seg_footer(&mut w, count)?;
-    let file = w
+    let hw = w
         .into_inner()
         .map_err(|e| io_err(format!("flush storage seg: {}", e.error())))?;
+    let (file, content_sha256) = hw.into_parts();
     fs::rename(&tmp_path, &final_path).map_err(|e| io_err(format!("rename storage seg: {e}")))?;
+    tmp_guard.disarm();
     let size_bytes = offset.saturating_add(SEG_FOOTER_LEN);
 
     Ok(Some(StorageRunMeta {
@@ -6184,6 +6549,7 @@ fn write_storage_run_file_fallible_opt(
         max_account,
         sparse_index: sparse_index.into(),
         account_bloom: account_bloom.map(Arc::new),
+        content_sha256,
         pending_sync_file: Some(Arc::new(file)),
     }))
 }
@@ -6197,7 +6563,7 @@ fn map_seg_read_err(ctx: &'static str, e: std::io::Error) -> SegReadError {
 }
 
 fn read_storage_record_checked(
-    reader: &mut BufReader<File>,
+    reader: &mut impl BufRead,
     pos: &mut u64,
     data_end: u64,
     compact_v3: bool,
@@ -6453,7 +6819,7 @@ fn read_storage_record_checked(
 
 #[inline]
 fn read_storage_record(
-    reader: &mut BufReader<File>,
+    reader: &mut impl BufRead,
     pos: &mut u64,
     data_end: u64,
     compact_v3: bool,
@@ -6485,9 +6851,17 @@ fn index_storage_run_file(
     if expected_count == 0 {
         return Ok(None);
     }
-    file.seek(SeekFrom::Start(SEG_HEADER_LEN))
-        .map_err(|e| io_err(format!("seek storage data: {e}")))?;
-    let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| io_err(format!("seek storage start: {e}")))?;
+    let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, Sha256Reader::new(file));
+    let mut hdr = [0u8; 12];
+    match reader.read_exact(&mut hdr) {
+        Ok(()) => {}
+        Err(e) if is_operational_io_error(&e) => {
+            return Err(io_err(format!("read storage seg header: {e}")));
+        }
+        Err(_) => return Ok(None),
+    }
     let mut pos = SEG_HEADER_LEN;
     let mut count = 0u64;
     let mut min_account = H256::repeat_byte(0xff);
@@ -6548,6 +6922,27 @@ fn index_storage_run_file(
     if count != expected_count || pos != data_end {
         return Ok(None);
     }
+    let mut ftr = [0u8; 16];
+    match reader.read_exact(&mut ftr) {
+        Ok(()) => {}
+        Err(e) if is_operational_io_error(&e) => {
+            return Err(io_err(format!("read storage seg footer: {e}")));
+        }
+        Err(_) => return Ok(None),
+    }
+    if &ftr[8..16] != SEG_END_MAGIC {
+        return Ok(None);
+    }
+    let mut trailing = [0u8; 1];
+    match reader.read(&mut trailing) {
+        Ok(0) => {}
+        Ok(_) => return Ok(None),
+        Err(e) if is_operational_io_error(&e) => {
+            return Err(io_err(format!("check storage seg EOF: {e}")));
+        }
+        Err(_) => return Ok(None),
+    }
+    let content_sha256 = reader.get_ref().finalize_digest();
     Ok(Some(StorageRunMeta {
         file_id,
         seq,
@@ -6558,6 +6953,7 @@ fn index_storage_run_file(
         max_account,
         sparse_index: sparse_index.into(),
         account_bloom: account_bloom.map(Arc::new),
+        content_sha256,
         pending_sync_file: None,
     }))
 }
@@ -6578,6 +6974,14 @@ enum AccountSource {
         pos: u64,
         data_end: u64,
     },
+    VerifiedFile {
+        reader: BufReader<Sha256Reader<File>>,
+        pos: u64,
+        data_end: u64,
+        records_read: u64,
+        expected_sha256: [u8; 32],
+        verified: bool,
+    },
     Overlay {
         iter: std::vec::IntoIter<(H256, Option<AccountState>)>,
     },
@@ -6591,6 +6995,29 @@ impl AccountSource {
                 pos,
                 data_end,
             } => read_account_record(reader, pos, *data_end),
+            Self::VerifiedFile {
+                reader,
+                pos,
+                data_end,
+                records_read,
+                expected_sha256,
+                verified,
+            } => {
+                if let Some(rec) = read_account_record(reader, pos, *data_end)? {
+                    *records_read = records_read.saturating_add(1);
+                    return Ok(Some(rec));
+                }
+                if !*verified {
+                    verify_streaming_footer_and_digest(
+                        reader,
+                        *records_read,
+                        *expected_sha256,
+                        "account",
+                    )?;
+                    *verified = true;
+                }
+                Ok(None)
+            }
             Self::Overlay { iter } => Ok(iter.next()),
         }
     }
@@ -6711,6 +7138,94 @@ impl AccountMergeIter {
         })
     }
 
+    /// Open a full-file compaction merge over `runs` with end-to-end streaming header, record-count,
+    /// end-magic, EOF, and SHA-256 verification on every input run.
+    fn from_runs_for_compaction(
+        runs: &[AccountRunMeta],
+        keep_tombstones: bool,
+    ) -> Result<Self, SyncError> {
+        let mut sources = Vec::with_capacity(runs.len());
+        let mut heap = BinaryHeap::with_capacity(runs.len());
+
+        for run in runs {
+            let file = File::open(&run.path)
+                .map_err(|e| io_err(format!("open account compaction run: {e}")))?;
+            let file_len = file
+                .metadata()
+                .map_err(|e| io_err(format!("stat account compaction run: {e}")))?
+                .len();
+            if file_len != run.size_bytes
+                || file_len < SEG_HEADER_LEN.saturating_add(SEG_FOOTER_LEN)
+            {
+                return Err(io_err(format!(
+                    "corrupt account compaction segment {}: size mismatch (disk={file_len}, expected={})",
+                    run.path.display(),
+                    run.size_bytes
+                )));
+            }
+            let data_end = file_len.saturating_sub(SEG_FOOTER_LEN);
+            let mut reader =
+                BufReader::with_capacity(BULK_READ_IO_BUF_CAPACITY, Sha256Reader::new(file));
+            let mut hdr = [0u8; 12];
+            reader
+                .read_exact(&mut hdr)
+                .map_err(|e| io_err(format!("read account compaction header: {e}")))?;
+            if &hdr[..8] != ACCOUNT_SEG_MAGIC {
+                return Err(io_err("corrupt account compaction segment: invalid magic"));
+            }
+            let ver = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+            if ver != SEG_VERSION {
+                return Err(io_err(format!(
+                    "corrupt account compaction segment: unexpected version {ver}"
+                )));
+            }
+            let mut src = AccountSource::VerifiedFile {
+                reader,
+                pos: SEG_HEADER_LEN,
+                data_end,
+                records_read: 0,
+                expected_sha256: run.content_sha256,
+                verified: false,
+            };
+            let Some((k, v)) = src.next_entry()? else {
+                return Err(io_err("corrupt account compaction segment: empty run"));
+            };
+            let source_idx = sources.len();
+            sources.push((run.seq, src));
+            heap.push(AccountHeapItem {
+                key: k,
+                seq: run.seq,
+                source_idx,
+                value: v,
+            });
+        }
+
+        Ok(Self {
+            sources,
+            heap,
+            hi: H256::repeat_byte(0xff),
+            keep_tombstones,
+            failed: false,
+        })
+    }
+
+    fn verify_all_compaction_inputs(&self) -> Result<(), SyncError> {
+        if self.failed {
+            return Err(io_err("account compaction merge failed"));
+        }
+        for (_, src) in &self.sources {
+            if let AccountSource::VerifiedFile {
+                verified: false, ..
+            } = src
+            {
+                return Err(io_err(
+                    "account compaction input did not complete integrity verification",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn refill(&mut self, source_idx: usize) -> Result<(), SyncError> {
         let (seq, src) = self
             .sources
@@ -6780,31 +7295,39 @@ impl Iterator for LiveAccountIter {
 // Storage K-Way Merge Iterator
 // -----------------------------------------------------------------------------
 
-enum StorageSource {
-    File {
-        reader: BufReader<File>,
-        pos: u64,
-        data_end: u64,
-        compact_v3: bool,
-        prev_account: Option<H256>,
-    },
-    Overlay {
-        iter: std::vec::IntoIter<(H256, H256, Option<U256>)>,
-    },
+struct StorageSource {
+    reader: BufReader<Sha256Reader<File>>,
+    pos: u64,
+    data_end: u64,
+    compact_v3: bool,
+    prev_account: Option<H256>,
+    records_read: u64,
+    expected_sha256: [u8; 32],
+    verified: bool,
 }
 
 impl StorageSource {
     fn next_entry(&mut self) -> Result<Option<(H256, H256, Option<U256>)>, SyncError> {
-        match self {
-            Self::File {
-                reader,
-                pos,
-                data_end,
-                compact_v3,
-                prev_account,
-            } => read_storage_record(reader, pos, *data_end, *compact_v3, prev_account),
-            Self::Overlay { iter } => Ok(iter.next()),
+        if let Some(rec) = read_storage_record(
+            &mut self.reader,
+            &mut self.pos,
+            self.data_end,
+            self.compact_v3,
+            &mut self.prev_account,
+        )? {
+            self.records_read = self.records_read.saturating_add(1);
+            return Ok(Some(rec));
         }
+        if !self.verified {
+            verify_streaming_footer_and_digest(
+                &mut self.reader,
+                self.records_read,
+                self.expected_sha256,
+                "storage",
+            )?;
+            self.verified = true;
+        }
+        Ok(None)
     }
 }
 
@@ -6847,82 +7370,95 @@ struct StorageMergeIter {
 }
 
 impl StorageMergeIter {
-    fn from_runs(
+    /// Open a full-file compaction merge over `runs` with end-to-end streaming header, record-count,
+    /// end-magic, EOF, and SHA-256 verification on every input run.
+    fn from_runs_for_compaction(
         runs: &[StorageRunMeta],
-        overlay: Option<Vec<(H256, H256, Option<U256>)>>,
-        lo: (H256, H256),
-        hi: (H256, H256),
         keep_tombstones: bool,
     ) -> Result<Self, SyncError> {
-        let mut sources = Vec::new();
-        let mut heap = BinaryHeap::new();
+        let mut sources = Vec::with_capacity(runs.len());
+        let mut heap = BinaryHeap::with_capacity(runs.len());
 
         for run in runs {
-            if run.max_account < lo.0 || run.min_account > hi.0 {
-                continue;
-            }
-            let mut file = File::open(&run.path)
-                .map_err(|e| io_err(format!("open storage merge run: {e}")))?;
-            let data_end = file
+            let file = File::open(&run.path)
+                .map_err(|e| io_err(format!("open storage compaction run: {e}")))?;
+            let file_len = file
                 .metadata()
-                .map_err(|e| io_err(format!("stat storage merge run: {e}")))?
-                .len()
-                .saturating_sub(SEG_FOOTER_LEN);
-            let start_offset = seek_offset_for_storage(&run.sparse_index, lo);
-            file.seek(SeekFrom::Start(start_offset))
-                .map_err(|e| io_err(format!("seek storage merge run: {e}")))?;
-            let mut src = StorageSource::File {
-                reader: BufReader::with_capacity(IO_BUF_CAPACITY, file),
-                pos: start_offset,
+                .map_err(|e| io_err(format!("stat storage compaction run: {e}")))?
+                .len();
+            if file_len != run.size_bytes
+                || file_len < SEG_HEADER_LEN.saturating_add(SEG_FOOTER_LEN)
+            {
+                return Err(io_err(format!(
+                    "corrupt storage compaction segment {}: size mismatch (disk={file_len}, expected={})",
+                    run.path.display(),
+                    run.size_bytes
+                )));
+            }
+            let data_end = file_len.saturating_sub(SEG_FOOTER_LEN);
+            let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, Sha256Reader::new(file));
+            let mut hdr = [0u8; 12];
+            reader
+                .read_exact(&mut hdr)
+                .map_err(|e| io_err(format!("read storage compaction header: {e}")))?;
+            if &hdr[..8] != STORAGE_SEG_MAGIC {
+                return Err(io_err("corrupt storage compaction segment: invalid magic"));
+            }
+            let ver = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+            let expected_ver = if run.compact_v3 {
+                STORAGE_SEG_VERSION_V3
+            } else {
+                STORAGE_SEG_VERSION_V2
+            };
+            if ver != expected_ver {
+                return Err(io_err(format!(
+                    "corrupt storage compaction segment: unexpected version {ver} (expected {expected_ver})"
+                )));
+            }
+            let mut src = StorageSource {
+                reader,
+                pos: SEG_HEADER_LEN,
                 data_end,
                 compact_v3: run.compact_v3,
                 prev_account: None,
+                records_read: 0,
+                expected_sha256: run.content_sha256,
+                verified: false,
             };
-            while let Some((a, s, v)) = src.next_entry()? {
-                if (a, s) < lo {
-                    continue;
-                }
-                if (a, s) <= hi {
-                    let source_idx = sources.len();
-                    sources.push((run.seq, src));
-                    heap.push(StorageHeapItem {
-                        key: (a, s),
-                        seq: run.seq,
-                        source_idx,
-                        value: v,
-                    });
-                }
-                break;
-            }
-        }
-
-        if let Some(ov) = overlay
-            && !ov.is_empty()
-        {
-            let mut src = StorageSource::Overlay {
-                iter: ov.into_iter(),
+            let Some((a, s, v)) = src.next_entry()? else {
+                return Err(io_err("corrupt storage compaction segment: empty run"));
             };
-            if let Some((a, s, v)) = src.next_entry()?
-                && (a, s) <= hi
-            {
-                let source_idx = sources.len();
-                sources.push((u64::MAX, src));
-                heap.push(StorageHeapItem {
-                    key: (a, s),
-                    seq: u64::MAX,
-                    source_idx,
-                    value: v,
-                });
-            }
+            let source_idx = sources.len();
+            sources.push((run.seq, src));
+            heap.push(StorageHeapItem {
+                key: (a, s),
+                seq: run.seq,
+                source_idx,
+                value: v,
+            });
         }
 
         Ok(Self {
             sources,
             heap,
-            hi,
+            hi: (H256::repeat_byte(0xff), H256::repeat_byte(0xff)),
             keep_tombstones,
             failed: false,
         })
+    }
+
+    fn verify_all_compaction_inputs(&self) -> Result<(), SyncError> {
+        if self.failed {
+            return Err(io_err("storage compaction merge failed"));
+        }
+        for (_, src) in &self.sources {
+            if !src.verified {
+                return Err(io_err(
+                    "storage compaction input did not complete integrity verification",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn refill(&mut self, source_idx: usize) -> Result<(), SyncError> {
@@ -7776,15 +8312,10 @@ mod tests {
             .expect("index v2")
             .expect("valid v2 meta");
         assert!(!meta.compact_v3);
-        let mut iter = StorageMergeIter::from_runs(
-            &[meta],
-            None,
-            (acct, H256::zero()),
-            (acct, H256::repeat_byte(0xff)),
-            false,
-        )
-        .expect("merge v2");
+        let mut iter =
+            StorageMergeIter::from_runs_for_compaction(&[meta], false).expect("merge v2");
         let got: Vec<(H256, H256, Option<U256>)> = iter.by_ref().map(|r| r.expect("rec")).collect();
+        iter.verify_all_compaction_inputs().expect("verified v2");
         assert_eq!(
             got,
             vec![
@@ -8110,5 +8641,160 @@ mod tests {
         );
         assert_eq!(compute_ingest_run_limit(1_024, None), Some(1));
         assert_eq!(compute_ingest_run_limit(64, None), None);
+        // Verify live FD-headroom budgeting for retained unsynced segment FDs.
+        assert_eq!(
+            unsynced_fd_cap_for_headroom(65_536, Some(2_000), true),
+            MAX_RUNS_PER_SHARD
+        );
+        assert_eq!(
+            unsynced_fd_cap_for_headroom(8_192, Some(2_000), true),
+            MAX_RUNS_PER_SHARD
+        );
+        assert_eq!(
+            unsynced_fd_cap_for_headroom(8_192, Some(4_500), true),
+            MAX_UNSYNCED_FDS_PER_SHARD
+        );
+        assert_eq!(unsynced_fd_cap_for_headroom(8_192, Some(7_500), true), 0);
+        assert_eq!(
+            unsynced_fd_cap_for_headroom(1_024, Some(200), true),
+            MAX_UNSYNCED_FDS_PER_SHARD
+        );
+        assert_eq!(unsynced_fd_cap_for_headroom(1_024, Some(700), true), 0);
+        // When `/proc/self/fd` enumeration fails on Linux (which can indicate EMFILE), cap MUST
+        // drop to 0 immediately; non-Linux platforms without `/proc/self/fd` keep the conservative
+        // baseline cap of 8.
+        assert_eq!(unsynced_fd_cap_for_headroom(65_536, None, true), 0);
+        assert_eq!(
+            unsynced_fd_cap_for_headroom(65_536, None, false),
+            MAX_UNSYNCED_FDS_PER_SHARD
+        );
+
+        // Verify cross-shard drain clears retained unsynced FDs across ALL shards, not only the
+        // currently active shard. Attach `pending_sync_file` explicitly so the test is
+        // deterministic regardless of the host environment's `RLIMIT_NOFILE`.
+        let mut acct_s1 = keccak(b"cross-shard-drain-s1");
+        acct_s1.0[0] = (acct_s1.0[0] & 0x0f) | 0x10;
+        let mut acct_s2 = keccak(b"cross-shard-drain-s2");
+        acct_s2.0[0] = (acct_s2.0[0] & 0x0f) | 0x20;
+        let slot = keccak(b"slot-0");
+        reopened
+            .write_storage_batch(1, vec![(acct_s1, slot, U256::from(1))])
+            .unwrap();
+        reopened
+            .write_storage_batch(2, vec![(acct_s2, slot, U256::from(2))])
+            .unwrap();
+        for s in [1usize, 2usize] {
+            let mut guard = reopened.storage_shard(s).unwrap().write().unwrap();
+            let path = guard.runs[0].path.clone();
+            guard.runs[0].pending_sync_file = Some(Arc::new(File::open(&path).unwrap()));
+        }
+        reopened.drain_all_shards_unsynced_fds_to_cap(0).unwrap();
+        assert!(
+            reopened.storage_shard(1).unwrap().read().unwrap().runs[0]
+                .pending_sync_file
+                .is_none()
+        );
+        assert!(
+            reopened.storage_shard(2).unwrap().read().unwrap().runs[0]
+                .pending_sync_file
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn compaction_rejects_corrupted_uncommitted_account_and_storage_runs() {
+        use std::io::Write as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let genesis_hash = H256::repeat_byte(0x44);
+        let (staging, _) =
+            SnapFlatStaging::open_or_resume(tmp.path().to_path_buf(), genesis_hash).unwrap();
+
+        // Write 5 uncommitted account runs and 5 uncommitted storage runs into shard 0.
+        for run_idx in 0u64..5 {
+            let mut acct = keccak((0xA1u64 << 48 | run_idx).to_be_bytes());
+            acct.0[0] &= 0x0f;
+            let state = AccountState {
+                nonce: run_idx.saturating_add(1),
+                balance: U256::from(1_000_000u64.saturating_add(run_idx)),
+                storage_root: *EMPTY_TRIE_HASH,
+                code_hash: *EMPTY_KECCAK_HASH,
+            };
+            staging.write_account_batch(0, vec![(acct, state)]).unwrap();
+
+            let slot = keccak((0xB2u64 << 48 | run_idx).to_be_bytes());
+            staging
+                .write_storage_batch(0, vec![(acct, slot, U256::from(0x1234_5678u64 + run_idx))])
+                .unwrap();
+        }
+
+        // Flip 1 byte inside an account balance payload of uncommitted run 1 while preserving
+        // exact file size, framing, header, and footer — simulating silent page-cache/writeback
+        // corruption that framing-only checks would miss!
+        let acct_run_path = {
+            let guard = staging.account_shard(0).unwrap().read().unwrap();
+            assert_eq!(guard.runs.len(), 5);
+            guard.runs[1].path.clone()
+        };
+        {
+            let mut f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&acct_run_path)
+                .unwrap();
+            // Offset 12 (header) + 1 (tag) + 32 (key) + 8 (nonce) + 31 (balance LSB) = 84.
+            f.seek(SeekFrom::Start(84)).unwrap();
+            let mut b = [0u8; 1];
+            f.read_exact(&mut b).unwrap();
+            b[0] ^= 0x01;
+            f.seek(SeekFrom::Start(84)).unwrap();
+            f.write_all(&b).unwrap();
+        }
+        {
+            let _io = staging.account_io_lock(0).unwrap().lock().unwrap();
+            let err = staging.compact_account_shard_to_limit_locked(0, false, 1);
+            assert!(
+                err.is_err(),
+                "account compaction MUST fail when an uncommitted input run fails SHA-256 verification"
+            );
+        }
+        // Original 5 runs must remain untouched (none unlinked on failed compaction).
+        {
+            let guard = staging.account_shard(0).unwrap().read().unwrap();
+            assert_eq!(guard.runs.len(), 5);
+        }
+
+        // Now flip 1 byte inside a storage value payload of uncommitted storage run 1!
+        let stor_run_path = {
+            let guard = staging.storage_shard(0).unwrap().read().unwrap();
+            assert_eq!(guard.runs.len(), 5);
+            guard.runs[1].path.clone()
+        };
+        {
+            let mut f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&stor_run_path)
+                .unwrap();
+            // Offset 12 (header) + 65 (v3 full record head) + 3 (value LSB) = 80.
+            f.seek(SeekFrom::Start(80)).unwrap();
+            let mut b = [0u8; 1];
+            f.read_exact(&mut b).unwrap();
+            b[0] ^= 0x01;
+            f.seek(SeekFrom::Start(80)).unwrap();
+            f.write_all(&b).unwrap();
+        }
+        {
+            let _io = staging.storage_io_lock(0).unwrap().lock().unwrap();
+            let err = staging.compact_storage_shard_to_limit_locked(0, false, 1);
+            assert!(
+                err.is_err(),
+                "storage compaction MUST fail when an uncommitted input run fails SHA-256 verification"
+            );
+        }
+        {
+            let guard = staging.storage_shard(0).unwrap().read().unwrap();
+            assert_eq!(guard.runs.len(), 5);
+        }
     }
 }

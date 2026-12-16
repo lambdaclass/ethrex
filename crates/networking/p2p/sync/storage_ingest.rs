@@ -58,7 +58,7 @@ use crate::sync::{
 use crate::utils::current_unix_time;
 
 /// Bounded per-shard channel depth for storage writers (16 shards × 64, independently
-/// byte-capped to `MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB = 32 MiB`).
+/// byte-capped to `MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB = 96 MiB`).
 pub const WRITER_SHARD_QUEUE_DEPTH: usize = 64;
 
 /// Bounded per-shard channel depth for flat account writers (16 shards × 4, independently
@@ -72,9 +72,11 @@ const MAX_ACCOUNT_WRITER_QUEUE_KIB: usize = 64 * 1024;
 /// Number of flat account entries buffered per shard before flushing a sorted segment (~9 MiB).
 const ACCOUNT_SHARD_FLUSH_ENTRIES: usize = 65_536;
 
-/// Number of flat storage slots buffered per shard before flushing a sorted segment (`3.0 MiB`
-/// exact capacity via `reserve_exact` + chunked ingestion — never doubles; `16 * 3 = 48 MiB`).
-const STORAGE_SHARD_FLUSH_SLOTS: usize = 32_768;
+/// Number of flat storage slots buffered per shard before flushing a sorted segment (`9.0 MiB`
+/// exact capacity via `reserve_exact` + chunked ingestion — never doubles; `16 * 9 = 144 MiB`).
+/// 3× larger than the 32K setting, cutting segment flush count and size-tiered compaction write
+/// amplification by ~3× while keeping total writer RAM well within the 5.5 GiB SIGMA envelope.
+const STORAGE_SHARD_FLUSH_SLOTS: usize = 98_304;
 
 /// Maximum queued replacement-account tombstones per shard before triggering a flush
 /// (`16 * (65,536 + 8,192) * 33 B <= 38 MiB` worst-case HashSet tables across all 16 shards,
@@ -82,18 +84,19 @@ const STORAGE_SHARD_FLUSH_SLOTS: usize = 32_768;
 const MAX_STORAGE_SHARD_PENDING_REPLACES: usize = 4_096;
 
 /// Aggregate RAM ceiling (in KiB) for unique queued `Arc<[(H256, U256)]>` payloads across all 16
-/// shard writer channels (`32 MiB`). Charged once per shared-root `Arc` (preserving deduplication).
-const MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB: usize = 32 * 1024;
+/// shard writer channels (`96 MiB`). Charged once per shared-root `Arc` (preserving deduplication)
+/// so 80 concurrent network workers never stall waiting on channel payload permits.
+const MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB: usize = 96 * 1024;
 
 /// Aggregate RAM ceiling (in KiB) across all concurrent in-flight storage shard flush vectors,
 /// `sort_by` stable-sort scratch (`2x` vector capacity), 256 KiB write buffers, and replacement
-/// scratch (`48 MiB`, including shutdown tail flushes).
-/// Combined worst-case transient RAM across `ParallelFlatStorageWriters` + 4 concurrent replace
-/// overlays (excluding persistent per-shard sparse indexes owned by `SnapFlatStaging`):
-/// `32 MiB` queued `Arc`s + `48 MiB` active `buf`s + `~54 MiB` active HashSets (incl. transient
-/// resize) + `48 MiB` in-flight flushes/sorts + `~19 MiB` replacement overlays/flush snapshots
-/// = `~201 MiB < 256 MiB`.
-const MAX_STORAGE_WRITER_INFLIGHT_FLUSH_KIB: usize = 48 * 1024;
+/// scratch (`192 MiB`, allowing 10 concurrent 9 MiB shard flushes across 16 shards simultaneously).
+/// Logical payload/capacity budget across `ParallelFlatStorageWriters` + 4 concurrent replace
+/// overlays (excluding persistent per-shard sparse indexes, jemalloc size-class rounding, and
+/// concurrent compaction reader buffers): `96 MiB` queued `Arc`s + `144 MiB` active `buf`s +
+/// `~70–103 MiB` active HashSets + `192 MiB` in-flight flushes/sorts + `~19 MiB` replacement
+/// overlays/flush snapshots = `~521–554 MiB` logical transient budget.
+const MAX_STORAGE_WRITER_INFLIGHT_FLUSH_KIB: usize = 192 * 1024;
 
 /// Number of trie nodes buffered per shard before issuing a RocksDB/Store write batch.
 const TRIE_SHARD_FLUSH_NODES: usize = 20_000;
@@ -401,7 +404,7 @@ struct FlatStorageWriteMsg {
     slots: Arc<[(H256, U256)]>,
     /// Shared byte-budget permit charged once per unique `Arc<[(H256, U256)]>` payload in
     /// `push_shared_with_replace` and released when the last owner's shard worker finishes
-    /// ingesting `slots` (bounds aggregate queued payload RAM across all 16 channels to <= 64 MiB).
+    /// ingesting `slots` (bounds aggregate queued payload RAM across all 16 channels to <= 96 MiB).
     _payload_permit: Arc<tokio::sync::OwnedSemaphorePermit>,
     /// When true, clear any previously staged slots for `account` before writing this complete
     /// storage range so stale slots from a prior pivot/crash can never survive (P1-2).
@@ -446,8 +449,8 @@ impl ParallelFlatStorageWriters {
         // (<= 4 * 64 = 256 open segment FDs) so `ulimit -n 1024` can never hit EMFILE.
         let replace_scan_sem = Arc::new(tokio::sync::Semaphore::new(4));
         // Shared byte-budget semaphores (1 KiB permits):
-        // - `queue_mem_sem`: <= 64 MiB unique queued `Arc<[(H256, U256)]>` payloads across 16 channels
-        // - `flush_mem_sem`: <= 64 MiB concurrent in-flight flush vectors + write buffers + replaces
+        // - `queue_mem_sem`: <= 96 MiB unique queued `Arc<[(H256, U256)]>` payloads across 16 channels
+        // - `flush_mem_sem`: <= 192 MiB concurrent in-flight flush vectors + write buffers + replaces
         let queue_mem_sem = Arc::new(tokio::sync::Semaphore::new(
             MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB,
         ));
@@ -500,7 +503,7 @@ impl ParallelFlatStorageWriters {
                         pending_replaces.insert(msg.account);
                     }
                     // Chunk incoming slots so `buf` NEVER exceeds `STORAGE_SHARD_FLUSH_SLOTS`
-                    // (`3.0 MiB` exact capacity, zero Vec doubling beyond 3 MiB).
+                    // (`9.0 MiB` exact capacity, zero Vec doubling beyond 9 MiB).
                     let mut offset = 0usize;
                     let mut force_replace_flush =
                         pending_replaces.len() >= MAX_STORAGE_SHARD_PENDING_REPLACES;
@@ -702,7 +705,7 @@ impl ParallelFlatStorageWriters {
             return Err(SnapError::NoAccountHashes);
         };
         // Charge the shared `Arc<[(H256, U256)]>` allocation ONCE across all shared owners,
-        // bounding aggregate queued payload RAM across all 16 channels to `<= 64 MiB`.
+        // bounding aggregate queued payload RAM across all 16 channels to `<= 96 MiB`.
         let payload_kib = u32::try_from(
             slots
                 .len()
@@ -3151,6 +3154,11 @@ async fn request_flat_storage_worker(
         }
     };
 
+    let mut tuning = tuning;
+    tuning.response_bytes = tuning
+        .response_bytes
+        .min(crate::snap::client::MAX_STORAGE_RANGE_REQUEST_BYTES);
+
     let verify_cpu_us = AtomicU64::new(0);
     let hedged = send_hedged_snap_request(
         &peers,
@@ -3413,20 +3421,21 @@ async fn request_flat_storage_worker(
 
 /// Compute a non-starving concurrent batch cap for early Account -> Storage overlap based on the
 /// live snap peer count so cold startup's initial account + header ramp always keeps priority,
-/// while spare peers saturate storage downloads once `>= 16` peers connect.
+/// smoothly scaling up to `48` concurrent early batches as spare snap peers arrive (`>= 56` peers).
 #[inline]
 pub(crate) fn early_storage_inflight_cap(snap_peers: usize) -> usize {
-    // Cap early unhedged workers at 24 (`24 × 4.75 MiB = 114 MiB` against the shared 768 MiB
-    // response budget, P1-2).
-    const MAX_EARLY_INFLIGHT: usize = 24;
+    // Cap early unhedged workers at 48 (`48 × 4.75 MiB = 228 MiB` against the shared 768 MiB
+    // response budget): reserves >= 50% of connected peers below 16 peers and leaves at least 8
+    // nominal connected peers of headroom at `snap_peers >= 16` for concurrent AccountRange traffic.
+    const MAX_EARLY_INFLIGHT: usize = 48;
     if snap_peers == 0 {
         0
     } else if snap_peers < 4 {
         1
     } else if snap_peers < 16 {
-        snap_peers
+        snap_peers / 2
     } else {
-        snap_peers.saturating_mul(3).min(MAX_EARLY_INFLIGHT)
+        snap_peers.saturating_sub(8).min(MAX_EARLY_INFLIGHT)
     }
 }
 
@@ -3489,9 +3498,9 @@ impl EarlyFlatStoragePipeline {
                 verified_roots: VerifiedStorageRoots::with_spill_dir(spill_dir),
                 stats: StorageIngestStats::default(),
             };
-            // Bounded VecDeque (~8 MiB RAM) holds incoming contracts while grouping duplicate
+            // Bounded VecDeque (~16 MiB RAM) holds incoming contracts while grouping duplicate
             // storage roots into shared fetches without back-pressuring account downloads.
-            const MAX_EARLY_PENDING: usize = 32_768;
+            const MAX_EARLY_PENDING: usize = 65_536;
             const HANDOFF_DRAIN_DEADLINE: Duration = Duration::from_secs(2);
             let mut pending: VecDeque<(H256, H256)> = VecDeque::new();
             let mut queued_accounts: HashSet<H256> = HashSet::new();
@@ -4329,10 +4338,13 @@ mod tests {
         assert_eq!(early_storage_inflight_cap(0), 0);
         assert_eq!(early_storage_inflight_cap(1), 1);
         assert_eq!(early_storage_inflight_cap(3), 1);
-        assert_eq!(early_storage_inflight_cap(7), 7);
-        assert_eq!(early_storage_inflight_cap(10), 10);
-        assert_eq!(early_storage_inflight_cap(16), 24);
-        assert_eq!(early_storage_inflight_cap(64), 24);
+        assert_eq!(early_storage_inflight_cap(7), 3);
+        assert_eq!(early_storage_inflight_cap(10), 5);
+        assert_eq!(early_storage_inflight_cap(15), 7);
+        assert_eq!(early_storage_inflight_cap(16), 8);
+        assert_eq!(early_storage_inflight_cap(32), 24);
+        assert_eq!(early_storage_inflight_cap(56), 48);
+        assert_eq!(early_storage_inflight_cap(64), 48);
 
         let root_a = keccak(b"root-a");
         let root_b = keccak(b"root-b");
