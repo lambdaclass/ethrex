@@ -528,6 +528,30 @@ impl SnapPeerScheduler {
         probe_bytes: u64,
         now: Instant,
     ) -> Option<(H256, PeerRequestTuning, SnapInFlightGuard, HedgeGuard)> {
+        let with_unbounded_cap: Vec<(H256, usize)> = candidates
+            .iter()
+            .copied()
+            .map(|id| (id, usize::MAX))
+            .collect();
+        self.select_hedge_peer_for_bytes_with_capacity(
+            &with_unbounded_cap,
+            primary_peer,
+            probe_bytes,
+            now,
+        )
+    }
+
+    /// Like [`Self::select_hedge_peer_for_bytes`], accepting the full physical-capacity candidate
+    /// snapshot (`(peer_id, remaining_permits)`) so `proven_count` and pool-aware concurrency caps
+    /// remain consistent with primary selection even when a proven peer has zero remaining physical
+    /// permits while still holding an in-flight Snap request.
+    pub fn select_hedge_peer_for_bytes_with_capacity(
+        self: &Arc<Self>,
+        candidates: &[(H256, usize)],
+        primary_peer: H256,
+        probe_bytes: u64,
+        now: Instant,
+    ) -> Option<(H256, PeerRequestTuning, SnapInFlightGuard, HedgeGuard)> {
         // Atomically acquire a global hedge slot before taking the mutex.
         let mut current = self.active_hedges.load(Ordering::Relaxed);
         loop {
@@ -548,13 +572,8 @@ impl SnapPeerScheduler {
             active_hedges: Arc::clone(&self.active_hedges),
         };
 
-        let with_unbounded_cap: Vec<(H256, usize)> = candidates
-            .iter()
-            .copied()
-            .map(|id| (id, usize::MAX))
-            .collect();
         let (peer_id, tuning, in_flight_guard) = self.select_peer_internal(
-            &with_unbounded_cap,
+            candidates,
             Some(primary_peer),
             probe_bytes,
             SnapSlotReservation::None,
@@ -572,6 +591,10 @@ impl SnapPeerScheduler {
         now: Instant,
     ) -> Option<(H256, PeerRequestTuning, SnapInFlightGuard)> {
         if candidates.is_empty() {
+            if reservation == SnapSlotReservation::None && hedge_against.is_none() {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.primary_priority_until = now.checked_add(PRIMARY_PRIORITY_WINDOW);
+            }
             return None;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -732,7 +755,7 @@ impl SnapPeerScheduler {
 
         let Some(peer_id) = chosen else {
             if reservation == SnapSlotReservation::None && hedge_against.is_none() {
-                inner.primary_priority_until = Some(now + PRIMARY_PRIORITY_WINDOW);
+                inner.primary_priority_until = now.checked_add(PRIMARY_PRIORITY_WINDOW);
             }
             return None;
         };
@@ -1716,7 +1739,7 @@ mod tests {
         assert!(acct_pick.is_some());
         drop(acct_pick);
 
-        // Degraded multi-peer pool reduced to 1 usable slot (55 banned/cooling-down) MUST NOT
+        // Degraded multi-peer pool reduced to 1 usable slot (9 of 10 peers banned) MUST NOT
         // let early storage consume that single remaining slot.
         let mut degraded_one = Vec::with_capacity(10);
         for i in 101u64..=110 {
@@ -1736,6 +1759,24 @@ mod tests {
                 .is_none(),
             "degraded multi-peer pool with 1 usable slot must reserve it for primary callers"
         );
+
+        // Empty candidate snapshot (temporary disconnect) MUST still arm primary priority so a
+        // reconnecting single peer is yielded to the waiting primary caller instead of early storage.
+        let t_disc = t_idle + Duration::from_secs(1);
+        assert!(sched.select_peer(&[], t_disc).is_none());
+        assert!(
+            sched
+                .select_peer_with_reservation(
+                    &single,
+                    SnapSlotReservation::ReserveAtLeast(8),
+                    t_disc + Duration::from_millis(20),
+                )
+                .is_none(),
+            "reconnecting single peer after empty-pool primary failure must yield to primary caller"
+        );
+        let acct_reconnect = sched.select_peer(&single, t_disc + Duration::from_millis(50));
+        assert!(acct_reconnect.is_some());
+        drop(acct_reconnect);
 
         // Connection-level capacity partially consumed by non-Snap protocols: 10 proven peers with
         // scheduler concurrency >= 4 each, but only 1 remaining physical peer-table permit each
@@ -1804,5 +1845,67 @@ mod tests {
             Some(proven_backup),
             "unproven primary must be ranked via rank_score_for_bytes(probe_bytes) consistently"
         );
+    }
+
+    #[test]
+    fn pool_cap_transitions_and_hedge_physical_permit_consistency() {
+        let now = Instant::now();
+        let sched_cap = Arc::new(SnapPeerScheduler::new());
+        let fast_id = peer(99);
+        for _ in 0..8 {
+            sched_cap.record_success(fast_id, 1_048_576, Duration::from_millis(20), now);
+        }
+        let fast = sched_cap.stats_for(fast_id).expect("fast stats");
+        assert_eq!(fast.max_concurrency_for_pool(8, now), 16);
+        assert_eq!(fast.max_concurrency_for_pool(9, now), 8);
+        assert_eq!(fast.max_concurrency_for_pool(24, now), 8);
+        assert_eq!(fast.max_concurrency_for_pool(25, now), 4);
+        assert_eq!(fast.max_concurrency_for_pool(48, now), 4);
+        assert_eq!(fast.max_concurrency_for_pool(49, now), 3);
+
+        // With 9 proven peers, pool-aware cap is 8. Even if proven peers exhaust their remaining
+        // physical permits while holding in-flight Snap requests, hedge selection MUST keep
+        // `proven_count == 9` (cap 8) and MUST NOT raise the backup peer's cap to 16.
+        let sched = Arc::new(SnapPeerScheduler::new());
+        let primary = peer(1);
+        let fast_backup = peer(2);
+        for _ in 0..4 {
+            sched.record_success(primary, 64 * 1024, Duration::from_millis(400), now);
+        }
+        for i in 2u64..=9 {
+            for _ in 0..8 {
+                sched.record_success(peer(i), 1_048_576, Duration::from_millis(20), now);
+            }
+        }
+        let (_, _, _p_guard) = sched.select_peer(&[primary], now).expect("primary");
+        let mut b_guards = Vec::new();
+        for _ in 0..8 {
+            let (_, _, g) = sched.select_peer(&[fast_backup], now).expect("backup slot");
+            b_guards.push(g);
+        }
+        let mut other_guards = Vec::new();
+        for i in 3u64..=9 {
+            for _ in 0..8 {
+                let (_, _, g) = sched.select_peer(&[peer(i)], now).expect("other slot");
+                other_guards.push(g);
+            }
+        }
+        let mut snapshot = vec![(primary, 0usize), (fast_backup, 10usize)];
+        for i in 3u64..=9 {
+            snapshot.push((peer(i), 0usize));
+        }
+        assert!(
+            sched
+                .select_hedge_peer_for_bytes_with_capacity(
+                    &snapshot,
+                    primary,
+                    DEFAULT_ADAPTIVE_RESPONSE_BYTES,
+                    now,
+                )
+                .is_none(),
+            "hedge selection must keep proven_count == 9 (cap 8) when peers hold in-flight Snap slots with 0 remaining physical permits"
+        );
+        drop(other_guards);
+        drop(b_guards);
     }
 }

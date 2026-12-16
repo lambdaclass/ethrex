@@ -1226,13 +1226,14 @@ impl PeerTableServer {
         msg: peer_table_server_protocol::GetSnapHedgePeer,
         ctx: &Context<Self>,
     ) -> Option<SnapHedgeSelection> {
-        let candidates = self.snap_candidate_ids(&msg.capabilities, &[]);
-        let (peer_id, tuning, guard, hedge_guard) = msg.scheduler.select_hedge_peer_for_bytes(
-            &candidates,
-            msg.primary_peer,
-            msg.probe_bytes,
-            Instant::now(),
-        )?;
+        let candidates = self.snap_candidates_with_capacity(&msg.capabilities, &[]);
+        let (peer_id, tuning, guard, hedge_guard) =
+            msg.scheduler.select_hedge_peer_for_bytes_with_capacity(
+                &candidates,
+                msg.primary_peer,
+                msg.probe_bytes,
+                Instant::now(),
+            )?;
         let peer_data = self.peers.get_mut(&peer_id)?;
         let conn = peer_data.connection.clone()?;
         let connection_id = peer_data.connection_id;
@@ -1551,14 +1552,6 @@ impl PeerTableServer {
         let score_ratio = (score - MIN_SCORE) as f64 / (MAX_SCORE - MIN_SCORE) as f64;
         let max_requests = (MAX_CONCURRENT_REQUESTS_PER_PEER as f64 * score_ratio).max(1.0);
         (*requests as f64) < max_requests
-    }
-
-    fn snap_candidate_ids(&self, capabilities: &[Capability], excluded: &[H256]) -> Vec<H256> {
-        self.snap_candidates_with_capacity(capabilities, excluded)
-            .into_iter()
-            .filter(|(_, rem)| *rem > 0)
-            .map(|(id, _)| id)
-            .collect()
     }
 
     fn snap_candidates_with_capacity(

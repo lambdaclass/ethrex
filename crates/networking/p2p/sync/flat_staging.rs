@@ -28,7 +28,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Instant;
 
@@ -471,7 +471,7 @@ struct AccountRunMeta {
     content_sha256: [u8; 32],
     /// Original writing file descriptor held until `sync_data()` completes so Linux VFS
     /// asynchronous writeback errors (`errseq_t`) can never be lost by closing & reopening.
-    pending_sync_file: Option<Arc<File>>,
+    pending_sync_file: Option<Arc<PendingSyncFile>>,
 }
 
 /// Compact 4 KiB (`32,768`-bit, `k = 3`) per-run in-memory Bloom filter keyed by `account_hash`.
@@ -558,8 +558,8 @@ struct StorageRunMeta {
     /// Full-file SHA-256 digest computed while writing or resume-indexing this segment
     /// (verified end-to-end when compacting runs without intermediate `sync_data()`).
     content_sha256: [u8; 32],
-    /// Original writing file descriptor held until `sync_data()` completes.
-    pending_sync_file: Option<Arc<File>>,
+    /// Original writing file descriptor held until `sync_data()` completes (with atomic FD lease).
+    pending_sync_file: Option<Arc<PendingSyncFile>>,
 }
 
 #[derive(Default)]
@@ -642,61 +642,135 @@ fn merge_storage_overlays(
     merged
 }
 
-/// RAII lease tracking open staging reader descriptors for platforms without `/proc/self/fd`.
+/// Synchronized FD counters inside [`FdBudget`] (strict leaf lock: never acquires any other lock).
+#[derive(Debug, Default)]
+struct FdBudgetState {
+    reserved_fds: usize,
+    open_reader_fds: usize,
+    retained_writer_fds: usize,
+}
+
+/// Cross-shard file descriptor admission budget so concurrent flushes, compactions, and reader
+/// opens cannot collectively oversubscribe `RLIMIT_NOFILE` into `EMFILE`, with atomic transitions
+/// from transient reservations into persistent reader/writer leases.
+#[derive(Debug, Default)]
+struct FdBudget {
+    state: Mutex<FdBudgetState>,
+    notify: Condvar,
+}
+
+/// RAII lease tracking open staging reader descriptors (atomically converted from [`FdReservationGuard`]).
 struct OpenFdLease {
-    counter: Arc<AtomicUsize>,
+    budget: Arc<FdBudget>,
     count: usize,
 }
 
 impl Drop for OpenFdLease {
     fn drop(&mut self) {
-        if self.count > 0 {
-            self.counter.fetch_sub(self.count, Ordering::Relaxed);
+        if self.count == 0 {
+            return;
         }
+        if let Ok(mut state) = self.budget.state.lock() {
+            state.open_reader_fds = state.open_reader_fds.saturating_sub(self.count);
+        }
+        self.budget.notify.notify_all();
     }
 }
 
-/// Cross-shard transient file descriptor admission budget so concurrent flushes, compactions,
-/// and reader opens cannot collectively oversubscribe `RLIMIT_NOFILE` into `EMFILE`.
-#[derive(Default)]
-struct FdBudget {
-    reserved: Mutex<usize>,
-    notify: Condvar,
-    open_reader_fds: Arc<AtomicUsize>,
+/// RAII lease tracking a retained unsynced writing descriptor (atomically converted from [`FdReservationGuard`]).
+#[derive(Debug)]
+struct WriterFdLease {
+    budget: Arc<FdBudget>,
 }
 
-impl FdBudget {
-    fn acquire_reader_lease(&self, count: usize) -> Option<OpenFdLease> {
-        if count == 0 {
-            return None;
+impl Drop for WriterFdLease {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.budget.state.lock() {
+            state.retained_writer_fds = state.retained_writer_fds.saturating_sub(1);
         }
-        self.open_reader_fds.fetch_add(count, Ordering::Relaxed);
-        Some(OpenFdLease {
-            counter: Arc::clone(&self.open_reader_fds),
-            count,
-        })
+        self.budget.notify.notify_all();
     }
 }
 
-struct FdReservationGuard<'a> {
-    budget: &'a FdBudget,
+/// Retained original writing file handle paired with its [`WriterFdLease`] so closing the last
+/// `Arc<PendingSyncFile>` atomically releases both the OS descriptor and the budget charge.
+#[derive(Debug)]
+struct PendingSyncFile {
+    file: File,
+    _lease: Option<WriterFdLease>,
+}
+
+impl PendingSyncFile {
+    fn new_unleased(file: File) -> Self {
+        Self { file, _lease: None }
+    }
+
+    fn sync_data(&self) -> std::io::Result<()> {
+        self.file.sync_data()
+    }
+}
+
+struct FdReservationGuard {
+    budget: Arc<FdBudget>,
     count: usize,
 }
 
-impl FdReservationGuard<'_> {
+impl FdReservationGuard {
     #[inline]
     fn count(&self) -> usize {
         self.count
     }
+
+    /// Atomically convert this transient reservation into a persistent reader lease for
+    /// `opened_count` actually opened descriptors under the single `FdBudget` lock.
+    fn convert_to_reader_lease(mut self, opened_count: usize) -> Option<OpenFdLease> {
+        let released = self.count;
+        self.count = 0;
+        if let Ok(mut state) = self.budget.state.lock() {
+            state.reserved_fds = state.reserved_fds.saturating_sub(released);
+            state.open_reader_fds = state.open_reader_fds.saturating_add(opened_count);
+        }
+        self.budget.notify.notify_all();
+        if opened_count > 0 {
+            Some(OpenFdLease {
+                budget: Arc::clone(&self.budget),
+                count: opened_count,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Atomically convert this transient reservation into a retained writer lease attached to
+    /// `pending_sync_file` under the single `FdBudget` lock.
+    fn attach_writer_lease(mut self, pending_sync_file: &mut Option<Arc<PendingSyncFile>>) {
+        let released = self.count;
+        self.count = 0;
+        let retain_one = pending_sync_file.is_some();
+        if let Ok(mut state) = self.budget.state.lock() {
+            state.reserved_fds = state.reserved_fds.saturating_sub(released);
+            if retain_one {
+                state.retained_writer_fds = state.retained_writer_fds.saturating_add(1);
+            }
+        }
+        if let Some(pending) = pending_sync_file.as_mut()
+            && let Some(inner) = Arc::get_mut(pending)
+        {
+            inner._lease = Some(WriterFdLease {
+                budget: Arc::clone(&self.budget),
+            });
+        }
+        self.budget.notify.notify_all();
+    }
 }
 
-impl Drop for FdReservationGuard<'_> {
+impl Drop for FdReservationGuard {
     fn drop(&mut self) {
         if self.count == 0 {
             return;
         }
-        if let Ok(mut reserved) = self.budget.reserved.lock() {
-            *reserved = reserved.saturating_sub(self.count);
+        if let Ok(mut state) = self.budget.state.lock() {
+            state.reserved_fds = state.reserved_fds.saturating_sub(self.count);
         }
         self.budget.notify.notify_all();
     }
@@ -715,9 +789,9 @@ pub struct SnapFlatStaging {
     /// issue redundant `sync_data()` calls on the same descriptors. Always ordered AFTER
     /// per-shard `io_locks` and BEFORE leaf `account_shards`/`storage_shards` locks.
     fd_drain_lock: Mutex<()>,
-    /// Cross-shard transient FD reservation coordinator (ordered AFTER `io_locks` and NEVER held
-    /// across shard `RwLock` waits or network I/O).
-    fd_budget: FdBudget,
+    /// Cross-shard FD reservation and lease coordinator (strict leaf lock; never acquires any
+    /// other lock while held).
+    fd_budget: Arc<FdBudget>,
     /// Paths of compacted segments that belonged to the previous committed manifest generation.
     /// Retained on disk until the replacement `manifest.bin` is durably fsynced & renamed (P1-1).
     retired_committed_files: Mutex<Vec<PathBuf>>,
@@ -861,7 +935,7 @@ impl SnapFlatStaging {
             storage_io_locks: std::array::from_fn(|_| Mutex::new(())),
             manifest_lock: Mutex::new(()),
             fd_drain_lock: Mutex::new(()),
-            fd_budget: FdBudget::default(),
+            fd_budget: Arc::new(FdBudget::default()),
             retired_committed_files: Mutex::new(Vec::new()),
         })
     }
@@ -1007,7 +1081,7 @@ impl SnapFlatStaging {
             storage_io_locks: std::array::from_fn(|_| Mutex::new(())),
             manifest_lock: Mutex::new(()),
             fd_drain_lock: Mutex::new(()),
-            fd_budget: FdBudget::default(),
+            fd_budget: Arc::new(FdBudget::default()),
             retired_committed_files: Mutex::new(Vec::new()),
         }))
     }
@@ -1132,8 +1206,8 @@ impl SnapFlatStaging {
 
         let mut acct_refs: [Vec<ManifestRunRef>; SHARD_COUNT] = Default::default();
         let mut stor_refs: [Vec<ManifestRunRef>; SHARD_COUNT] = Default::default();
-        let mut unsynced_acct: [Vec<(u64, Arc<File>)>; SHARD_COUNT] = Default::default();
-        let mut unsynced_stor: [Vec<(u64, Arc<File>)>; SHARD_COUNT] = Default::default();
+        let mut unsynced_acct: [Vec<(u64, Arc<PendingSyncFile>)>; SHARD_COUNT] = Default::default();
+        let mut unsynced_stor: [Vec<(u64, Arc<PendingSyncFile>)>; SHARD_COUNT] = Default::default();
         let mut active_paths: HashSet<PathBuf> = HashSet::new();
         for ((((acct_lock, stor_lock), acct_ref), stor_ref), (unsynced_a, unsynced_s)) in self
             .account_shards
@@ -1372,12 +1446,12 @@ impl SnapFlatStaging {
         shard: usize,
         fd_cap: usize,
     ) -> Result<(), SyncError> {
-        let to_sync: Vec<(u64, Arc<File>)> = {
+        let to_sync: Vec<(u64, Arc<PendingSyncFile>)> = {
             let guard = self
                 .account_shard(shard)?
                 .read()
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
-            let unsynced: Vec<(u64, Arc<File>)> = guard
+            let unsynced: Vec<(u64, Arc<PendingSyncFile>)> = guard
                 .runs
                 .iter()
                 .filter_map(|r| {
@@ -1414,12 +1488,12 @@ impl SnapFlatStaging {
         shard: usize,
         fd_cap: usize,
     ) -> Result<(), SyncError> {
-        let to_sync: Vec<(u64, Arc<File>)> = {
+        let to_sync: Vec<(u64, Arc<PendingSyncFile>)> = {
             let guard = self
                 .storage_shard(shard)?
                 .read()
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
-            let unsynced: Vec<(u64, Arc<File>)> = guard
+            let unsynced: Vec<(u64, Arc<PendingSyncFile>)> = guard
                 .runs
                 .iter()
                 .filter_map(|r| {
@@ -1462,35 +1536,6 @@ impl SnapFlatStaging {
             self.drain_storage_shard_unsynced_fds_to_cap(s, fd_cap)?;
         }
         Ok(())
-    }
-
-    /// Count retained unsynced writing descriptors across all 32 shards (used for conservative
-    /// non-Linux admission accounting when `/proc/self/fd` is unavailable).
-    fn retained_unsynced_fd_count(&self) -> usize {
-        let mut count = 0usize;
-        for lock in &self.account_shards {
-            if let Ok(guard) = lock.read() {
-                count = count.saturating_add(
-                    guard
-                        .runs
-                        .iter()
-                        .filter(|r| r.pending_sync_file.is_some())
-                        .count(),
-                );
-            }
-        }
-        for lock in &self.storage_shards {
-            if let Ok(guard) = lock.read() {
-                count = count.saturating_add(
-                    guard
-                        .runs
-                        .iter()
-                        .filter(|r| r.pending_sync_file.is_some())
-                        .count(),
-                );
-            }
-        }
-        count
     }
 
     /// Proactively enforce process FD headroom BEFORE opening new segment files or compaction
@@ -1581,10 +1626,10 @@ impl SnapFlatStaging {
         active_shard: usize,
         min_fds: usize,
         desired_fds: usize,
-    ) -> Result<FdReservationGuard<'_>, SyncError> {
+    ) -> Result<FdReservationGuard, SyncError> {
         if min_fds == 0 && desired_fds == 0 {
             return Ok(FdReservationGuard {
-                budget: &self.fd_budget,
+                budget: Arc::clone(&self.fd_budget),
                 count: 0,
             });
         }
@@ -1592,19 +1637,9 @@ impl SnapFlatStaging {
         self.ensure_unsynced_fd_headroom(is_storage, active_shard)?;
         let mut drained_to_zero = false;
         loop {
-            let retained_unsynced = if FD_PROBE_SUPPORTED {
-                0
-            } else {
-                self.retained_unsynced_fd_count()
-            };
-            let open_readers = if FD_PROBE_SUPPORTED {
-                0
-            } else {
-                self.fd_budget.open_reader_fds.load(Ordering::Relaxed)
-            };
-            let mut reserved = self
+            let mut state = self
                 .fd_budget
-                .reserved
+                .state
                 .lock()
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
             let soft_limit = process_nofile_soft_limit();
@@ -1613,32 +1648,32 @@ impl SnapFlatStaging {
                 soft_limit,
                 open_fds,
                 FD_PROBE_SUPPORTED,
-                *reserved,
-                retained_unsynced,
-                open_readers,
+                state.reserved_fds,
+                state.retained_writer_fds,
+                state.open_reader_fds,
             );
             if let Some(eff) = effective_avail
                 && eff >= min_fds
             {
                 let grant = eff.min(desired);
-                *reserved = reserved.saturating_add(grant);
+                state.reserved_fds = state.reserved_fds.saturating_add(grant);
                 return Ok(FdReservationGuard {
-                    budget: &self.fd_budget,
+                    budget: Arc::clone(&self.fd_budget),
                     count: grant,
                 });
             }
-            if *reserved > 0 {
+            if state.reserved_fds > 0 {
                 // Concurrent staging operations are actively using transient FDs and will
                 // release them on completion without acquiring any `io_lock`; serialize cleanly.
                 let _waited = self
                     .fd_budget
                     .notify
-                    .wait(reserved)
+                    .wait(state)
                     .map_err(|_| SyncError::FlatStatePoisoned)?;
                 continue;
             }
             if !drained_to_zero {
-                drop(reserved);
+                drop(state);
                 let _drain_guard = self
                     .fd_drain_lock
                     .lock()
@@ -1685,15 +1720,15 @@ impl SnapFlatStaging {
             (file_id, seq)
         };
 
-        let _fd_guard = self.reserve_fds(false, shard, 1, 1)?;
+        let fd_guard = self.reserve_fds(false, shard, 1, 1)?;
         let dir = account_shard_dir(&self.root_dir, shard);
-        let meta = write_account_run_file(
+        let mut meta = write_account_run_file(
             &dir,
             file_id,
             seq,
             entries.into_iter().map(|(k, v)| (k, Some(v))),
         )?;
-        drop(_fd_guard);
+        fd_guard.attach_writer_lease(&mut meta.pending_sync_file);
 
         let should_compact = {
             let mut guard = self
@@ -1744,15 +1779,15 @@ impl SnapFlatStaging {
             (file_id, seq)
         };
 
-        let _fd_guard = self.reserve_fds(true, shard, 1, 1)?;
+        let fd_guard = self.reserve_fds(true, shard, 1, 1)?;
         let dir = storage_shard_dir(&self.root_dir, shard);
-        let meta = write_storage_run_file(
+        let mut meta = write_storage_run_file(
             &dir,
             file_id,
             seq,
             entries.into_iter().map(|(a, s, v)| (a, s, Some(v))),
         )?;
-        drop(_fd_guard);
+        fd_guard.attach_writer_lease(&mut meta.pending_sync_file);
 
         let should_compact = {
             let mut guard = self
@@ -2112,7 +2147,7 @@ impl SnapFlatStaging {
         }
         // Reserve FD headroom BEFORE extracting `guard.overlay` so an unrelated shard's sync error
         // or FD exhaustion can never discard accepted overlay mutations.
-        let _fd_guard = self.reserve_fds(false, shard, 1, 1)?;
+        let fd_guard = self.reserve_fds(false, shard, 1, 1)?;
         let (overlay, file_id, seq) = {
             let mut guard = self
                 .account_shard(shard)?
@@ -2129,7 +2164,7 @@ impl SnapFlatStaging {
             (overlay, file_id, seq)
         };
         let dir = account_shard_dir(&self.root_dir, shard);
-        let meta =
+        let mut meta =
             match write_account_run_file(&dir, file_id, seq, overlay.iter().map(|(&k, &v)| (k, v)))
             {
                 Ok(meta) => meta,
@@ -2144,7 +2179,7 @@ impl SnapFlatStaging {
                     return Err(err);
                 }
             };
-        drop(_fd_guard);
+        fd_guard.attach_writer_lease(&mut meta.pending_sync_file);
         let should_compact = {
             let mut guard = self
                 .account_shard(shard)?
@@ -2182,7 +2217,7 @@ impl SnapFlatStaging {
                 return Ok(());
             }
         }
-        let _fd_guard = self.reserve_fds(true, shard, 1, 1)?;
+        let fd_guard = self.reserve_fds(true, shard, 1, 1)?;
         let (flushing, file_id, seq) = {
             let mut guard = self
                 .storage_shard(shard)?
@@ -2202,7 +2237,7 @@ impl SnapFlatStaging {
             (flushing, file_id, seq)
         };
         let dir = storage_shard_dir(&self.root_dir, shard);
-        let meta = match write_storage_run_file(
+        let mut meta = match write_storage_run_file(
             &dir,
             file_id,
             seq,
@@ -2221,7 +2256,7 @@ impl SnapFlatStaging {
                 return Err(err);
             }
         };
-        drop(_fd_guard);
+        fd_guard.attach_writer_lease(&mut meta.pending_sync_file);
         let should_compact = {
             let mut guard = self
                 .storage_shard(shard)?
@@ -2337,7 +2372,7 @@ impl SnapFlatStaging {
             let old_entries: Vec<(u64, PathBuf)> =
                 window.into_iter().map(|r| (r.file_id, r.path)).collect();
             let dir = account_shard_dir(&self.root_dir, shard);
-            let new_meta =
+            let mut new_meta =
                 write_account_run_file_fallible_opt(&dir, new_file_id, logical_seq, &mut merged)?;
             if let Err(e) = merged.verify_all_compaction_inputs() {
                 if let Some(meta) = &new_meta {
@@ -2346,7 +2381,11 @@ impl SnapFlatStaging {
                 return Err(e);
             }
             drop(merged);
-            drop(fd_guard);
+            if let Some(ref mut meta) = new_meta {
+                fd_guard.attach_writer_lease(&mut meta.pending_sync_file);
+            } else {
+                drop(fd_guard);
+            }
 
             let mut defer_unlink = Vec::new();
             let mut immediate_unlink = Vec::new();
@@ -2473,7 +2512,7 @@ impl SnapFlatStaging {
             let old_entries: Vec<(u64, PathBuf)> =
                 window.into_iter().map(|r| (r.file_id, r.path)).collect();
             let dir = storage_shard_dir(&self.root_dir, shard);
-            let new_meta =
+            let mut new_meta =
                 write_storage_run_file_fallible_opt(&dir, new_file_id, logical_seq, &mut merged)?;
             if let Err(e) = merged.verify_all_compaction_inputs() {
                 if let Some(meta) = &new_meta {
@@ -2482,7 +2521,11 @@ impl SnapFlatStaging {
                 return Err(e);
             }
             drop(merged);
-            drop(fd_guard);
+            if let Some(ref mut meta) = new_meta {
+                fd_guard.attach_writer_lease(&mut meta.pending_sync_file);
+            } else {
+                drop(fd_guard);
+            }
 
             let mut defer_unlink = Vec::new();
             let mut immediate_unlink = Vec::new();
@@ -2544,7 +2587,11 @@ impl SnapFlatStaging {
                     .account_shard(shard)?
                     .read()
                     .map_err(|_| SyncError::FlatStatePoisoned)?;
-                guard.runs.len()
+                guard
+                    .runs
+                    .iter()
+                    .filter(|r| r.max_key >= lo && r.min_key <= hi)
+                    .count()
             };
             let fd_guard = if needed > 0 {
                 Some(self.reserve_fds(false, shard, needed, needed)?)
@@ -2555,7 +2602,12 @@ impl SnapFlatStaging {
                 .account_shard(shard)?
                 .read()
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
-            if guard.runs.len() > needed {
+            let actual_overlapping = guard
+                .runs
+                .iter()
+                .filter(|r| r.max_key >= lo && r.min_key <= hi)
+                .count();
+            if actual_overlapping > needed {
                 drop(guard);
                 drop(fd_guard);
                 continue;
@@ -2565,14 +2617,13 @@ impl SnapFlatStaging {
                 .range(lo..=hi)
                 .map(|(k, v)| (*k, *v))
                 .collect();
-            let opened_count = guard.runs.len();
             let inner =
                 AccountMergeIter::from_runs(&guard.runs, Some(overlay_slice), lo, hi, false)?;
-            let fd_lease = self.fd_budget.acquire_reader_lease(opened_count);
+            let retained_file_sources = inner.open_file_source_count();
             drop(guard);
-            // All run FDs are now open and tracked in `/proc/self/fd` (and `fd_lease` on non-Linux);
-            // release the transient pre-open reservation so streaming readers never block compactions.
-            drop(fd_guard);
+            // Atomically convert transient reservation into a reader lease sized strictly to the
+            // retained open file sources (never overcharging filtered-out or exhausted runs).
+            let fd_lease = fd_guard.and_then(|g| g.convert_to_reader_lease(retained_file_sources));
             return Ok(LiveAccountIter {
                 inner,
                 _fd_lease: fd_lease,
@@ -4492,13 +4543,10 @@ impl AccountShardReaderCache {
             for meta in &guard.runs {
                 opened.push(CachedAccountRun::open(meta)?);
             }
-            let fd_lease = staging.fd_budget.acquire_reader_lease(opened.len());
+            let opened_len = opened.len();
+            let fd_lease = fd_guard.and_then(|g| g.convert_to_reader_lease(opened_len));
             self.active = Some((shard, guard.runs_epoch, opened, fd_lease));
             drop(guard);
-            // All reader FDs are now open and accounted for in `/proc/self/fd` (and `fd_lease` on
-            // non-Linux); release the transient pre-open reservation so cached readers never block
-            // concurrent compactions.
-            drop(fd_guard);
             let (_, _, runs, _) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
             return Ok((runs.as_mut_slice(), overlay_slice));
         }
@@ -4844,13 +4892,10 @@ impl StorageShardReaderCache {
             for meta in &guard.runs {
                 opened.push(CachedStorageRun::open(meta)?);
             }
-            let fd_lease = staging.fd_budget.acquire_reader_lease(opened.len());
+            let opened_len = opened.len();
+            let fd_lease = fd_guard.and_then(|g| g.convert_to_reader_lease(opened_len));
             self.active = Some((shard, guard.runs_epoch, opened, fd_lease));
             drop(guard);
-            // All reader FDs are now open and accounted for in `/proc/self/fd` (and `fd_lease` on
-            // non-Linux); release the transient pre-open reservation so cached readers never block
-            // concurrent compactions.
-            drop(fd_guard);
             let (_, _, runs, _) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
             return Ok((runs.as_mut_slice(), overlay_slice));
         }
@@ -6745,7 +6790,7 @@ fn write_account_run_file_fallible_opt(
         max_key,
         sparse_index: sparse_index.into(),
         content_sha256,
-        pending_sync_file: Some(Arc::new(file)),
+        pending_sync_file: Some(Arc::new(PendingSyncFile::new_unleased(file))),
     }))
 }
 
@@ -7095,7 +7140,7 @@ fn write_storage_run_file_fallible_opt(
         sparse_index: sparse_index.into(),
         account_bloom: account_bloom.map(Arc::new),
         content_sha256,
-        pending_sync_file: Some(Arc::new(file)),
+        pending_sync_file: Some(Arc::new(PendingSyncFile::new_unleased(file))),
     }))
 }
 
@@ -7681,6 +7726,13 @@ impl AccountMergeIter {
             keep_tombstones,
             failed: false,
         })
+    }
+
+    fn open_file_source_count(&self) -> usize {
+        self.sources
+            .iter()
+            .filter(|(_, src)| !matches!(src, AccountSource::Overlay { .. }))
+            .count()
     }
 
     /// Open a full-file compaction merge over `runs` with end-to-end streaming header, record-count,
@@ -9274,7 +9326,9 @@ mod tests {
         for s in [1usize, 2usize] {
             let mut guard = reopened.storage_shard(s).unwrap().write().unwrap();
             let path = guard.runs[0].path.clone();
-            guard.runs[0].pending_sync_file = Some(Arc::new(File::open(&path).unwrap()));
+            guard.runs[0].pending_sync_file = Some(Arc::new(PendingSyncFile::new_unleased(
+                File::open(&path).unwrap(),
+            )));
         }
         reopened.drain_all_shards_unsynced_fds_to_cap(0).unwrap();
         assert!(
@@ -9478,6 +9532,7 @@ mod tests {
         let (staging, _) =
             SnapFlatStaging::open_or_resume(tmp.path().to_path_buf(), genesis_hash).unwrap();
 
+        let mut verified = VerifiedStorageRoots::default();
         for run_idx in 0u64..2 {
             let mut acct = keccak((0xF1u64 << 48 | run_idx).to_be_bytes());
             acct.0[0] &= 0x0f;
@@ -9488,8 +9543,10 @@ mod tests {
                 code_hash: *EMPTY_KECCAK_HASH,
             };
             staging.write_account_batch(0, vec![(acct, state)]).unwrap();
+            verified
+                .try_insert(acct, keccak((0xF9u64 << 48 | run_idx).to_be_bytes()))
+                .unwrap();
         }
-        let verified = VerifiedStorageRoots::default();
         staging
             .commit_manifest(
                 genesis_hash,
@@ -9504,18 +9561,65 @@ mod tests {
 
         let manifest_path = tmp.path().join("manifest.bin");
         let valid_bytes = fs::read(&manifest_path).unwrap();
+        let body_len = valid_bytes.len().saturating_sub(32);
 
-        // 1. Corrupting manifest metadata (e.g. a run `seq` or `pivot_number`) MUST fail SHA-256.
-        let mut mutated_seq = valid_bytes.clone();
-        // Offset 117 (header) + 4 (acct count) + 8 (file_id) = 129 (LSB of run 0 `seq`).
-        mutated_seq[129] ^= 0x01;
-        fs::write(&manifest_path, &mutated_seq).unwrap();
-        assert!(matches!(
-            load_manifest(tmp.path()).unwrap(),
-            ManifestLoadOutcome::Corrupt(_)
-        ));
+        // 1. Independently mutating header fields (`accounts_complete` @ 44, `pivot_number` @ 45),
+        //    a persisted run digest (@ 137), and a non-empty `verified_storage_roots` entry MUST
+        //    all fail the full-manifest SHA-256 checksum (none trigger structural errors first).
+        let verified_entry_offset = body_len.saturating_sub(8 + 64);
+        for (label, offset) in [
+            ("accounts_complete", 44usize),
+            ("pivot_number", 45usize),
+            ("run_sha256", 117 + 4 + 16),
+            ("verified_root_entry", verified_entry_offset),
+        ] {
+            let mut mutated = valid_bytes.clone();
+            mutated[offset] ^= 0x01;
+            fs::write(&manifest_path, &mut mutated).unwrap();
+            match load_manifest(tmp.path()).unwrap() {
+                ManifestLoadOutcome::Corrupt(msg) => assert!(
+                    msg.contains("SHA-256"),
+                    "{label} mutation must be caught by manifest SHA-256, got: {msg}"
+                ),
+                _ => panic!("{label} mutation must be rejected"),
+            }
+        }
 
-        // 2. Appending a trailing byte past the SHA-256 trailer MUST be rejected.
+        // 2. Isolate structural validation by recomputing a VALID SHA-256 trailer after injecting
+        //    a duplicate `file_id` and after injecting a non-increasing `seq`!
+        let resign = |bytes: &mut [u8]| {
+            let blen = bytes.len().saturating_sub(32);
+            let digest: [u8; 32] = Sha256::digest(&bytes[..blen]).into();
+            bytes[blen..].copy_from_slice(&digest);
+        };
+        // Duplicate `file_id`: copy run 0's `file_id` into run 1 (`117 + 4 + 48`).
+        let mut dup_fid = valid_bytes.clone();
+        let fid0 = dup_fid[121..129].to_vec();
+        dup_fid[169..177].copy_from_slice(&fid0);
+        resign(&mut dup_fid);
+        fs::write(&manifest_path, &dup_fid).unwrap();
+        match load_manifest(tmp.path()).unwrap() {
+            ManifestLoadOutcome::Corrupt(msg) => assert!(
+                msg.contains("duplicate"),
+                "duplicate file_id must be rejected by structural check, got: {msg}"
+            ),
+            _ => panic!("duplicate file_id must be rejected"),
+        }
+        // Non-increasing `seq`: set run 1's `seq` equal to run 0's `seq` (`117 + 4 + 48 + 8`).
+        let mut bad_seq = valid_bytes.clone();
+        let seq0 = bad_seq[129..137].to_vec();
+        bad_seq[177..185].copy_from_slice(&seq0);
+        resign(&mut bad_seq);
+        fs::write(&manifest_path, &bad_seq).unwrap();
+        match load_manifest(tmp.path()).unwrap() {
+            ManifestLoadOutcome::Corrupt(msg) => assert!(
+                msg.contains("non-increasing"),
+                "non-increasing seq must be rejected by structural check, got: {msg}"
+            ),
+            _ => panic!("non-increasing seq must be rejected"),
+        }
+
+        // 3. Appending a trailing byte past the SHA-256 trailer MUST be rejected.
         let mut with_trailing = valid_bytes.clone();
         with_trailing.push(0xAA);
         fs::write(&manifest_path, &with_trailing).unwrap();
@@ -9524,7 +9628,7 @@ mod tests {
             ManifestLoadOutcome::Corrupt(_)
         ));
 
-        // 3. Explicit legacy v2 manifest header MUST be rejected (no silent downgrade).
+        // 4. Explicit legacy v2 manifest header MUST be rejected (no silent downgrade).
         let mut legacy_v2 = valid_bytes.clone();
         legacy_v2[8..12].copy_from_slice(&MANIFEST_VERSION_V2.to_le_bytes());
         fs::write(&manifest_path, &legacy_v2).unwrap();
@@ -9533,11 +9637,13 @@ mod tests {
             ManifestLoadOutcome::Corrupt(_)
         ));
 
-        // 4. Restoring the valid v3 manifest loads cleanly and preserves all metadata.
+        // 5. Restoring the valid v3 manifest loads cleanly and preserves all metadata.
         fs::write(&manifest_path, &valid_bytes).unwrap();
         let (_reopened, progress) =
             SnapFlatStaging::open_or_resume(tmp.path().to_path_buf(), genesis_hash).unwrap();
-        assert_eq!(progress.unwrap().pivot_number, 777);
+        let progress = progress.unwrap();
+        assert_eq!(progress.pivot_number, 777);
+        assert_eq!(progress.verified_storage_roots.len(), 2);
     }
 
     #[cfg(target_os = "linux")]
@@ -9556,7 +9662,7 @@ mod tests {
                 SnapFlatStaging::open_or_resume(tmp.path().to_path_buf(), genesis_hash).unwrap();
             let staging = Arc::new(staging);
 
-            // Seed shard 0 with 3 account runs and 2 storage runs for concurrent streaming scans
+            // Seed shard 0 with 3 account runs and 1 storage run for concurrent streaming scans
             // and persistent `StorageShardReaderCache` reuse under tight `RLIMIT_NOFILE`.
             let mut seed_acct = keccak(b"low-nofile-seed-acct");
             seed_acct.0[0] &= 0x0f;

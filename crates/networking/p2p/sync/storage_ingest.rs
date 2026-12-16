@@ -1536,8 +1536,9 @@ type GroupedMemoryAccounts = (Vec<FlatStorageGroup>, Vec<Vec<StorageInterval>>, 
 
 /// Pop up to `max_accounts` pending contracts from `roots.accounts_with_storage_root` (preserving
 /// any existing partial intervals), deduplicating identical roots in-place via sorted `Vec`.
-/// Resolves any uncached staged account roots inside `staging.spawn_blocking_guarded` so Tokio
-/// async executor threads never block on disk I/O or FD-budget waits.
+/// Offloads BOTH missing staged-account lookups AND spilled `VerifiedStorageRoots` shard-batch
+/// checks into `staging.spawn_blocking_guarded` so Tokio async executor threads never perform
+/// synchronous disk I/O or FD-budget waits.
 /// Returns `(ordered_groups, group_intervals, reused_count)`.
 async fn pop_and_group_memory_accounts(
     roots: &mut AccountStorageRoots,
@@ -1545,18 +1546,20 @@ async fn pop_and_group_memory_accounts(
     active_accounts: &FxHashSet<H256>,
     max_accounts: usize,
 ) -> Result<GroupedMemoryAccounts, SnapError> {
-    let mut reused = 0u64;
-    let mut to_remove: Vec<H256> = Vec::new();
     let cap = roots.accounts_with_storage_root.len().min(max_accounts);
     let mut candidates: Vec<(H256, Option<H256>, Vec<StorageInterval>)> = Vec::with_capacity(cap);
-    let mut missing_accounts: Vec<H256> = Vec::new();
+    let mut has_missing_roots = false;
+    let mut has_empty_interval_candidates = false;
 
     for (&account, (known_root, intervals)) in &roots.accounts_with_storage_root {
         if active_accounts.contains(&account) {
             continue;
         }
         if known_root.is_none() {
-            missing_accounts.push(account);
+            has_missing_roots = true;
+        }
+        if intervals.is_empty() {
+            has_empty_interval_candidates = true;
         }
         candidates.push((account, *known_root, intervals.clone()));
         if candidates.len() >= max_accounts {
@@ -1564,53 +1567,110 @@ async fn pop_and_group_memory_accounts(
         }
     }
 
-    let resolved_missing: FxHashMap<H256, H256> = if missing_accounts.is_empty() {
-        FxHashMap::default()
-    } else {
-        staging
-            .spawn_blocking_guarded(move |st| {
-                let mut acct_cache = AccountShardReaderCache::new();
-                let mut resolved =
-                    FxHashMap::with_capacity_and_hasher(missing_accounts.len(), Default::default());
-                for account in missing_accounts {
-                    let root = st
-                        .get_account_cached(&mut acct_cache, account)?
-                        .map(|st| st.storage_root)
-                        .ok_or_else(|| {
-                            SyncError::FileSystem(
-                                "missing staged account while grouping storage ranges".into(),
-                            )
-                        })?;
-                    resolved.insert(account, root);
-                }
-                Ok(resolved)
-            })
-            .await
-            .map_err(|e| SnapError::InternalError(e.to_string()))?
-    };
+    let need_blocking_io = has_missing_roots
+        || (has_empty_interval_candidates && !roots.verified_storage_roots.is_empty());
 
-    let mut pairs: Vec<(H256, H256, Vec<StorageInterval>)> = Vec::with_capacity(candidates.len());
-    for (account, known_root, intervals) in candidates {
-        let root = match known_root {
-            Some(root) => root,
-            None => resolved_missing.get(&account).copied().ok_or_else(|| {
+    let (to_remove, mut pairs, reused) = if !need_blocking_io {
+        let mut to_remove = Vec::with_capacity(candidates.len());
+        let mut pairs = Vec::with_capacity(candidates.len());
+        for (account, known_root, intervals) in candidates {
+            let root = known_root.ok_or_else(|| {
                 SnapError::InternalError(
                     "missing staged account while grouping storage ranges".into(),
                 )
-            })?,
-        };
-        if root == *ethrex_common::constants::EMPTY_TRIE_HASH {
+            })?;
             to_remove.push(account);
-            continue;
+            if root != *ethrex_common::constants::EMPTY_TRIE_HASH {
+                pairs.push((root, account, intervals));
+            }
         }
-        if intervals.is_empty() && roots.is_verified_for_root(account, root) {
-            to_remove.push(account);
-            reused = reused.saturating_add(1);
-            continue;
-        }
-        to_remove.push(account);
-        pairs.push((root, account, intervals));
-    }
+        (to_remove, pairs, 0u64)
+    } else {
+        // Move `verified_storage_roots` into the guarded blocking task and ALWAYS restore it
+        // before propagating any lookup error.
+        let verified_roots = std::mem::take(&mut roots.verified_storage_roots);
+        let (verified_roots, work_res) = staging
+            .spawn_blocking_guarded(move |st| {
+                let mut acct_cache = AccountShardReaderCache::new();
+                let mut resolved: Vec<(H256, H256, Vec<StorageInterval>)> =
+                    Vec::with_capacity(candidates.len());
+                for (account, known_root, intervals) in candidates {
+                    let root = match known_root {
+                        Some(r) => r,
+                        None => match st.get_account_cached(&mut acct_cache, account) {
+                            Ok(Some(acct_state)) => acct_state.storage_root,
+                            Ok(None) => {
+                                return Ok((
+                                    verified_roots,
+                                    Err(SyncError::FileSystem(
+                                        "missing staged account while grouping storage ranges"
+                                            .into(),
+                                    )),
+                                ));
+                            }
+                            Err(err) => return Ok((verified_roots, Err(err))),
+                        },
+                    };
+                    resolved.push((account, root, intervals));
+                }
+
+                // Batch spilled verified-root checks per shard in sorted account order (zero
+                // Tokio worker blocking, single sequential pass per touched spilled shard).
+                let mut per_shard_queries: [Vec<(H256, H256)>; SHARD_COUNT] = Default::default();
+                for (account, root, intervals) in &resolved {
+                    if intervals.is_empty() && *root != *ethrex_common::constants::EMPTY_TRIE_HASH {
+                        let shard = shard_for_account(*account);
+                        if let Some(bucket) = per_shard_queries.get_mut(shard) {
+                            bucket.push((*account, *root));
+                        }
+                    }
+                }
+                let mut already_verified: FxHashSet<H256> = FxHashSet::default();
+                for (shard, queries) in per_shard_queries.iter_mut().enumerate() {
+                    if queries.is_empty() {
+                        continue;
+                    }
+                    queries.sort_unstable_by_key(|(acct, _)| *acct);
+                    match verified_roots.try_lookup_sorted_shard_batch(shard, queries) {
+                        Ok(matches) => {
+                            for ((acct, expected_root), found) in queries.iter().zip(matches) {
+                                if found == Some(*expected_root) {
+                                    already_verified.insert(*acct);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            return Ok((
+                                verified_roots,
+                                Err(SyncError::FileSystem(format!(
+                                    "verified roots shard {shard} batch read: {err}"
+                                ))),
+                            ));
+                        }
+                    }
+                }
+
+                let mut to_remove = Vec::with_capacity(resolved.len());
+                let mut pairs = Vec::with_capacity(resolved.len());
+                let mut reused = 0u64;
+                for (account, root, intervals) in resolved {
+                    to_remove.push(account);
+                    if root == *ethrex_common::constants::EMPTY_TRIE_HASH {
+                        continue;
+                    }
+                    if intervals.is_empty() && already_verified.contains(&account) {
+                        reused = reused.saturating_add(1);
+                        continue;
+                    }
+                    pairs.push((root, account, intervals));
+                }
+                Ok((verified_roots, Ok((to_remove, pairs, reused))))
+            })
+            .await
+            .map_err(|e| SnapError::InternalError(e.to_string()))?;
+        roots.verified_storage_roots = verified_roots;
+        work_res.map_err(|e| SnapError::InternalError(e.to_string()))?
+    };
 
     for acct in to_remove {
         roots.accounts_with_storage_root.remove(&acct);
@@ -3460,8 +3520,10 @@ async fn request_flat_storage_worker(
 #[inline]
 pub(crate) fn early_storage_inflight_cap(snap_peers: usize) -> usize {
     // Cap early unhedged workers at 48 (`48 × 4.75 MiB = 228 MiB` against the shared 768 MiB
-    // response budget): reserves >= 50% of connected peers below 16 peers and leaves at least 8
-    // nominal connected peers of headroom at `snap_peers >= 16` for concurrent AccountRange traffic.
+    // response budget): allows 1 worker for `1..=3` peers (single-peer/loopback compatibility,
+    // yielding to starved primary callers via `SnapSlotReservation`), `snap_peers / 2` for
+    // `4..=15` peers, and `snap_peers - 8` (capped at 48) for `>= 16` peers, backed by
+    // scheduler-level `SnapSlotReservation::ReserveAtLeast(8)` over real eligible slots.
     const MAX_EARLY_INFLIGHT: usize = 48;
     if snap_peers == 0 {
         0
