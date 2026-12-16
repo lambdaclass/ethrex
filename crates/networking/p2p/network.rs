@@ -412,13 +412,9 @@ pub async fn periodically_show_peer_stats_during_syncing(
                 info!("Node already has state; following chain via full sync");
                 return;
             }
-            // The gauges keep the last phase's final values.
+            // The gauges keep the final values of the phase the sync ended in.
             #[cfg(feature = "metrics")]
-            {
-                if phases.step != CurrentStepValue::None {
-                    push_sync_prometheus_metrics(phases.step);
-                }
-            }
+            push_final_sync_prometheus_metrics(phases.step);
             // Log sync complete summary
             let total_duration = start.elapsed();
             let total_elapsed = format_duration(total_duration);
@@ -1265,6 +1261,110 @@ fn push_sync_prometheus_metrics(step: CurrentStepValue) {
     }
 }
 
+/// The cumulative sync counters the final Prometheus snapshot publishes, read at one moment.
+#[cfg(feature = "metrics")]
+#[derive(Debug, Clone, Copy)]
+struct SyncTotals {
+    headers_total: u64,
+    headers_downloaded: u64,
+    accounts_downloaded: u64,
+    accounts_inserted: u64,
+    storage_downloaded: u64,
+    storage_inserted: u64,
+    state_leaves_healed: u64,
+    storage_leaves_healed: u64,
+    bytecodes_downloaded: u64,
+    bytecodes_total: u64,
+}
+
+#[cfg(feature = "metrics")]
+impl SyncTotals {
+    fn capture() -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        Self {
+            headers_total: METRICS.sync_head_block.load(Relaxed),
+            headers_downloaded: METRICS.downloaded_headers.get(),
+            accounts_downloaded: METRICS.downloaded_account_tries.load(Relaxed),
+            accounts_inserted: METRICS.account_tries_inserted.load(Relaxed),
+            storage_downloaded: METRICS.storage_leaves_downloaded.get(),
+            storage_inserted: METRICS.storage_leaves_inserted.get(),
+            state_leaves_healed: METRICS.global_state_trie_leafs_healed.load(Relaxed),
+            storage_leaves_healed: METRICS.global_storage_tries_leafs_healed.load(Relaxed),
+            bytecodes_downloaded: METRICS.downloaded_bytecodes.load(Relaxed),
+            bytecodes_total: METRICS.bytecodes_to_download.load(Relaxed),
+        }
+    }
+}
+
+/// Push the final snap sync snapshot to Prometheus once the sync completes.
+///
+/// The progress loop samples the step every 10 seconds and pushes only the gauges that step
+/// moves, so a last phase that starts and ends between two samples, such as a snap/2 trie
+/// reconstruction or a short bytecode download, is never pushed: the stage and its gauges would
+/// keep the phase before it. This pushes the step the sync ended in, or `last_step` if no step is
+/// set, and then every cumulative gauge, whichever phase moves it.
+#[cfg(feature = "metrics")]
+fn push_final_sync_prometheus_metrics(last_step: CurrentStepValue) {
+    publish_final_sync_metrics(METRICS.current_step.get(), last_step, SyncTotals::capture());
+}
+
+/// [`push_final_sync_prometheus_metrics`] with the live step and the counters given.
+#[cfg(feature = "metrics")]
+fn publish_final_sync_metrics(
+    live_step: CurrentStepValue,
+    last_step: CurrentStepValue,
+    totals: SyncTotals,
+) {
+    use ethrex_metrics::sync::METRICS_SYNC;
+
+    let step = if live_step == CurrentStepValue::None {
+        last_step
+    } else {
+        live_step
+    };
+    // A sync that never reported a step has no stage to show.
+    if step != CurrentStepValue::None {
+        push_sync_prometheus_metrics(step);
+    }
+
+    // Like the per-step push, report no more headers than the sync head, once it is known.
+    let headers_downloaded = if totals.headers_total > 0 {
+        totals.headers_downloaded.min(totals.headers_total)
+    } else {
+        totals.headers_downloaded
+    };
+    let gauge = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+    METRICS_SYNC.headers_total.set(gauge(totals.headers_total));
+    METRICS_SYNC
+        .headers_downloaded
+        .set(gauge(headers_downloaded));
+    METRICS_SYNC
+        .accounts_downloaded
+        .set(gauge(totals.accounts_downloaded));
+    METRICS_SYNC
+        .accounts_inserted
+        .set(gauge(totals.accounts_inserted));
+    METRICS_SYNC
+        .storage_downloaded
+        .set(gauge(totals.storage_downloaded));
+    METRICS_SYNC
+        .storage_inserted
+        .set(gauge(totals.storage_inserted));
+    METRICS_SYNC
+        .state_leaves_healed
+        .set(gauge(totals.state_leaves_healed));
+    METRICS_SYNC
+        .storage_leaves_healed
+        .set(gauge(totals.storage_leaves_healed));
+    METRICS_SYNC
+        .bytecodes_downloaded
+        .set(gauge(totals.bytecodes_downloaded));
+    METRICS_SYNC
+        .bytecodes_total
+        .set(gauge(totals.bytecodes_total));
+}
+
 #[allow(clippy::as_conversions)]
 fn progress_bar(percentage: f64, width: usize) -> String {
     let clamped_percentage = percentage.clamp(0.0, 100.0);
@@ -1513,6 +1613,68 @@ mod sync_progress_tests {
                     start: counters(900, 0),
                 })
             }
+        );
+    }
+
+    /// The final snapshot SHALL report the phase the sync ended in even when the
+    /// progress loop last sampled an earlier one, along with every cumulative
+    /// gauge, including those only that last phase moves. Without a live step
+    /// it falls back to the last phase sampled.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn the_final_snapshot_reports_a_phase_the_progress_loop_never_sampled() {
+        use ethrex_metrics::sync::METRICS_SYNC;
+
+        let totals = SyncTotals {
+            headers_total: 1_000,
+            headers_downloaded: 1_200,
+            accounts_downloaded: 21,
+            accounts_inserted: 22,
+            storage_downloaded: 23,
+            storage_inserted: 24,
+            state_leaves_healed: 25,
+            storage_leaves_healed: 26,
+            bytecodes_downloaded: 27,
+            bytecodes_total: 28,
+        };
+        publish_final_sync_metrics(
+            CurrentStepValue::Snap2ReconstructingState,
+            CurrentStepValue::Snap2DownloadingState,
+            totals,
+        );
+
+        let (reconstruction_stage, _) = phase_info(CurrentStepValue::Snap2ReconstructingState);
+        assert_eq!(METRICS_SYNC.stage.get(), i64::from(reconstruction_stage));
+        assert_eq!(METRICS_SYNC.headers_total.get(), 1_000);
+        assert_eq!(
+            METRICS_SYNC.headers_downloaded.get(),
+            1_000,
+            "headers past the sync head are clamped"
+        );
+        assert_eq!(METRICS_SYNC.accounts_downloaded.get(), 21);
+        assert_eq!(METRICS_SYNC.accounts_inserted.get(), 22);
+        assert_eq!(METRICS_SYNC.storage_downloaded.get(), 23);
+        assert_eq!(METRICS_SYNC.storage_inserted.get(), 24);
+        assert_eq!(METRICS_SYNC.state_leaves_healed.get(), 25);
+        assert_eq!(METRICS_SYNC.storage_leaves_healed.get(), 26);
+        assert_eq!(METRICS_SYNC.bytecodes_downloaded.get(), 27);
+        assert_eq!(METRICS_SYNC.bytecodes_total.get(), 28);
+
+        publish_final_sync_metrics(
+            CurrentStepValue::None,
+            CurrentStepValue::RequestingBytecodes,
+            SyncTotals {
+                headers_total: 0,
+                ..totals
+            },
+        );
+
+        let (bytecodes_stage, _) = phase_info(CurrentStepValue::RequestingBytecodes);
+        assert_eq!(METRICS_SYNC.stage.get(), i64::from(bytecodes_stage));
+        assert_eq!(
+            METRICS_SYNC.headers_downloaded.get(),
+            1_200,
+            "without a sync head there is nothing to clamp to"
         );
     }
 }
