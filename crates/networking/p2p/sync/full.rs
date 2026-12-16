@@ -725,7 +725,7 @@ impl SyncTargetGuard {
 
     /// Whether an inconclusive ancestry walk may run again: the cycle is not cancelled, no
     /// authoritative FCU advanced `fcu_epoch`, and the target is still a live head of that epoch.
-    fn may_retry_ancestry(&self, store: &Store) -> bool {
+    pub(crate) fn may_retry_ancestry(&self, store: &Store) -> bool {
         if self.cancel_token.is_cancelled() || store.fcu_epoch() != self.target_fcu_epoch {
             return false;
         }

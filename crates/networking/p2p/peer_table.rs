@@ -623,6 +623,9 @@ pub trait PeerTableServerProtocol: Send + Sync {
     /// 25% (min 1) snap-peer slot reserve so the reserve tracks the exact same condition as RLPx
     /// `Hello` snap capability advertisement with zero mode-transition lag or drift.
     fn bind_snap_slot_reserve_check(&self, check: SnapSlotReserveCheck) -> Result<(), ActorError>;
+    /// Disconnects every connected peer that did not negotiate snap/2, including peers that
+    /// negotiated only snap/1, so a sync that needs snap/2 can fill their slots.
+    fn disconnect_non_snap2_peers(&self) -> Result<(), ActorError>;
     fn shutdown(&self) -> Result<(), ActorError>;
 
     // Request (call) methods
@@ -1162,27 +1165,18 @@ impl PeerTableServer {
         _msg: peer_table_server_protocol::DisconnectNonSnapPeers,
         _ctx: &Context<Self>,
     ) {
-        let to_disconnect: Vec<(H256, PeerConnection)> = self
-            .peers
-            .iter()
-            .filter(|(_, peer)| {
-                !peer
-                    .negotiated_capabilities
-                    .iter()
-                    .any(|cap| cap.protocol() == "snap")
-            })
-            .filter_map(|(node_id, peer)| peer.connection.clone().map(|conn| (*node_id, conn)))
-            .collect();
-        for (node_id, mut conn) in to_disconnect {
-            self.already_tried_peers.remove(&node_id);
-            let _ = conn
-                .outgoing_message(crate::rlpx::message::Message::Disconnect(
-                    crate::rlpx::p2p::DisconnectMessage {
-                        reason: Some(crate::rlpx::p2p::DisconnectReason::DisconnectRequested),
-                    },
-                ))
-                .await;
-        }
+        let to_disconnect = self.take_connected_peers_without(negotiated_snap);
+        Self::request_disconnect(to_disconnect).await;
+    }
+
+    #[send_handler]
+    async fn handle_disconnect_non_snap2_peers(
+        &mut self,
+        _msg: peer_table_server_protocol::DisconnectNonSnap2Peers,
+        _ctx: &Context<Self>,
+    ) {
+        let to_disconnect = self.take_connected_peers_without(negotiated_snap2);
+        Self::request_disconnect(to_disconnect).await;
     }
 
     #[send_handler]
@@ -2619,6 +2613,37 @@ impl PeerTableServer {
             .count()
     }
 
+    /// The connected peers whose negotiated capabilities `keep` rejects, forgotten as already
+    /// tried so the node may dial them again later.
+    fn take_connected_peers_without(
+        &mut self,
+        keep: fn(&[Capability]) -> bool,
+    ) -> Vec<(H256, PeerConnection)> {
+        let to_disconnect: Vec<(H256, PeerConnection)> = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| !keep(&peer.negotiated_capabilities))
+            .filter_map(|(node_id, peer)| peer.connection.clone().map(|conn| (*node_id, conn)))
+            .collect();
+        for (node_id, _) in &to_disconnect {
+            self.already_tried_peers.remove(node_id);
+        }
+        to_disconnect
+    }
+
+    /// Asks each peer in `peers` to disconnect, which frees its slot once its connection closes.
+    async fn request_disconnect(peers: Vec<(H256, PeerConnection)>) {
+        for (_, mut conn) in peers {
+            let _ = conn
+                .outgoing_message(crate::rlpx::message::Message::Disconnect(
+                    crate::rlpx::p2p::DisconnectMessage {
+                        reason: Some(crate::rlpx::p2p::DisconnectReason::DisconnectRequested),
+                    },
+                ))
+                .await;
+        }
+    }
+
     /// Picks a random connected peer advertising any of `capabilities`, weighted by
     /// score. Also returns the peer's advertised capabilities so callers can derive
     /// the negotiated protocol version (needed where the wire format differs between
@@ -2710,6 +2735,16 @@ pub(crate) fn is_signed_record_of(record: &NodeRecord, node_id: H256) -> bool {
     // The id comparison is the cheap check, so it runs before the signature check.
     crate::utils::node_id(&ethrex_common::H512::from_slice(&uncompressed[1..])) == node_id
         && record.verify_signature()
+}
+
+/// Whether a peer negotiated any snap version.
+fn negotiated_snap(negotiated: &[Capability]) -> bool {
+    negotiated.iter().any(|cap| cap.protocol() == "snap")
+}
+
+/// Whether a peer negotiated snap/2.
+fn negotiated_snap2(negotiated: &[Capability]) -> bool {
+    negotiated.contains(&Capability::snap(2))
 }
 
 #[cfg(test)]
@@ -2840,6 +2875,50 @@ mod tests {
             .map(|p| p.0)
             .collect::<Vec<_>>();
         assert_eq!(ranked, [first, second]);
+    }
+
+    /// A sync that needs snap/2 SHALL rotate out every connected peer that
+    /// cannot serve it, a peer that negotiated only snap/1 included, and forget
+    /// those peers as tried so they can be dialled again. The rotation for any
+    /// snap version keeps the snap/1 peer.
+    #[tokio::test]
+    async fn the_snap2_rotation_also_drops_peers_that_negotiated_only_snap1() {
+        let mut table = table_with(FixedAnswer(true));
+        let mut add = |seed, negotiated: Vec<Capability>| {
+            let (id, contact) = dummy_contact(seed);
+            let mut peer = PeerData::new(
+                contact.node,
+                None,
+                Some(PeerConnection::unestablished()),
+                negotiated.clone(),
+                None,
+            );
+            peer.negotiated_capabilities = negotiated;
+            table.peers.insert(id, peer);
+            table.already_tried_peers.insert(id);
+            id
+        };
+        let eth_only = add(1, vec![Capability::eth(71)]);
+        let snap1_only = add(2, vec![Capability::eth(71), Capability::snap(1)]);
+        let snap2 = add(3, vec![Capability::eth(71), Capability::snap(2)]);
+        let rotated = |table: &mut PeerTableServer, keep: fn(&[Capability]) -> bool| {
+            let mut ids: Vec<H256> = table
+                .take_connected_peers_without(keep)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        let mut expected = vec![eth_only, snap1_only];
+        expected.sort();
+        assert_eq!(rotated(&mut table, negotiated_snap2), expected);
+        assert!(table.already_tried_peers.contains(&snap2));
+        assert!(!table.already_tried_peers.contains(&eth_only));
+        assert!(!table.already_tried_peers.contains(&snap1_only));
+
+        assert_eq!(rotated(&mut table, negotiated_snap), vec![eth_only]);
     }
 
     /// Measure the Spawned call, selection and permit return together. The

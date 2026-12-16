@@ -2795,7 +2795,7 @@ async fn sequential_snap(
     // independent of whether `--max-reorg-depth` is configured. Also cache the verified
     // canonical anchor on `block_sync_state` so subsequent pivot refreshes on resumed checkpoints
     // retain the exact common ancestor.
-    let (approved_rev, verified_chain_for_promotion, fresh_viability_header) = {
+    let (mut approved_rev, verified_chain_for_promotion, fresh_viability_header, pivot_header) = {
         let Some(&pivot_hash) = block_sync_state.block_hashes.last() else {
             return Ok(());
         };
@@ -3005,6 +3005,7 @@ async fn sequential_snap(
                 None
             },
             viability_header,
+            pivot_header,
         )
     };
 
@@ -3014,40 +3015,78 @@ async fn sequential_snap(
     // still has the journal and state it follows the chain with. The wait for a peer runs outside
     // the lock, and the revalidation under it below still decides whether the cycle goes ahead.
     ensure_snap2_can_sync(snap_version, &fresh_viability_header)?;
-    let snap2_offer = if snap_version == SnapVersion::V2 {
+    let (snap2_offer, peers_rotated_for_snap) = if snap_version == SnapVersion::V2 {
         let peer_handler: &PeerHandler = peers;
         let preflight = preflight_snap2_recovery(
             &blockchain,
             store.is_inline_merkle_v2() && uncommitted_escalation,
             move || {
-                let _ = peer_handler.peer_table.disconnect_non_snap_peers();
+                let _ = peer_handler.peer_table.disconnect_non_snap2_peers();
             },
             move || snap2_peer_available(peer_handler),
             &store,
             &target,
-            approved_rev,
             &cancel_token,
         )
         .await?;
-        match preflight {
-            Snap2Preflight::Ready(offer) => offer,
+        let (offer, rotated_peers) = match preflight {
+            Snap2Preflight::Ready {
+                offer,
+                rotated_peers,
+            } => (offer, rotated_peers),
             Snap2Preflight::Aborted => {
                 info!(
                     %sync_head,
                     approved_rev,
-                    "Aborting Snap reconstruction while waiting for a snap/2 peer: target superseded or cancelled"
+                    "Aborting Snap reconstruction while waiting for a snap/2 peer: cycle cancelled, superseded by an authoritative FCU, or its sync target cleared"
                 );
                 if uncommitted_escalation {
                     let _ = store.clear_fullsync_headers().await;
                 }
                 return Ok(());
             }
+        };
+        // The wait outlives slots, and each slot moves the sync target to a new revision in the
+        // same epoch. Prove the pivot is an ancestor of the newest target before the revalidation
+        // under `Store::lock_fcu` below compares against that revision. Only the target moved
+        // above the pivot, so `verified_chain` from `anchor_height` to the pivot, and with it the
+        // `max_reorg_depth` check above, still hold; the pivot's staleness is rechecked under the
+        // lock.
+        if target.current_rev() != approved_rev {
+            match reprove_pivot_ancestry(&store, peers, &target, &pivot_header).await? {
+                super::full::TargetAncestryOutcome::Approved(rev) => approved_rev = rev,
+                super::full::TargetAncestryOutcome::CompetingBranch(_) => {
+                    warn!(
+                        pivot_number = pivot_header.number,
+                        "Aborting Snap reconstruction: the sync target moved to a competing branch while waiting for a snap/2 peer"
+                    );
+                    drop(offer);
+                    if uncommitted_escalation {
+                        let _ = store.clear_fullsync_headers().await;
+                    }
+                    return Ok(());
+                }
+                super::full::TargetAncestryOutcome::Inconclusive => {
+                    warn!(
+                        pivot_number = pivot_header.number,
+                        "Aborting Snap reconstruction: pivot ancestry not verified against the sync target that arrived while waiting for a snap/2 peer"
+                    );
+                    drop(offer);
+                    if uncommitted_escalation
+                        && (cancel_token.is_cancelled()
+                            || store.fcu_epoch() != target.target_fcu_epoch
+                            || target.current_head().is_zero())
+                    {
+                        let _ = store.clear_fullsync_headers().await;
+                    }
+                    return Ok(());
+                }
+            }
         }
+        (offer, rotated_peers)
     } else {
-        None
+        (None, false)
     };
-    // An offer means the wait already rotated the peers that connected without snap.
-    let peers_rotated_for_snap = snap2_offer.is_some();
 
     // Drain persistence FIRST, then acquire `Store::lock_fcu` and revalidate `(approved_rev,
     // fcu_epoch, cancel, snap_sync_active, prospective pivot freshness)` immediately before
@@ -9057,10 +9096,16 @@ impl Snap2OfferCommit {
 /// What a cycle pinned to snap/2 found while it waited for a snap/2 peer, when it found no
 /// reason to fail.
 enum Snap2Preflight {
-    /// A snap/2 peer is connected. Carries the snap offer raised for the wait, if any, which has
-    /// to live until snap recovery commits.
-    Ready(Option<Snap2Offer>),
-    /// The cycle was cancelled, or an authoritative FCU or a newer sync target superseded it.
+    /// A snap/2 peer is connected.
+    Ready {
+        /// The snap offer raised for the wait, if any, which has to live until snap recovery
+        /// commits.
+        offer: Option<Snap2Offer>,
+        /// Whether the wait disconnected the peers that did not negotiate snap/2.
+        rotated_peers: bool,
+    },
+    /// The cycle was cancelled, an authoritative FCU superseded it, or its sync target was
+    /// cleared.
     Aborted,
 }
 
@@ -9073,14 +9118,17 @@ enum Snap2Preflight {
 /// that, so it waits for one first, and a node that finds none keeps what it had.
 ///
 /// A node that withholds snap while it follows the chain (`withholds_snap`) has no peer that
-/// negotiated snap/2. For the wait it offers snap to new peers and calls `rotate_peers` once to
-/// disconnect the peers without snap, which opens their slots. The offer is withdrawn when the
-/// wait ends without a peer, and handed back otherwise, to keep until snap recovery commits.
+/// negotiated snap/2, so for the wait it offers snap to new peers. The offer is withdrawn when
+/// the wait ends without a peer, and handed back otherwise, to keep until snap recovery commits.
 ///
-/// `snap2_peer_connected` is polled every 500ms. The wait gives up as soon as `cancel_token`
-/// fires or an authoritative FCU advances `fcu_epoch`, and at the next poll once the sync target
-/// moves off `approved_rev`.
-#[allow(clippy::too_many_arguments)]
+/// `snap2_peer_connected` is asked every 500ms. When the first answer finds no snap/2 peer, the
+/// wait calls `rotate_peers` once to disconnect the peers that did not negotiate snap/2, which
+/// opens their slots even when snap/1 peers fill the table.
+///
+/// The wait gives up as soon as `cancel_token` fires or an authoritative FCU advances
+/// `fcu_epoch`, and within 500ms once the sync target is cleared. A new target in the same epoch
+/// does not end it: each slot brings one, and the caller proves the pivot against the newest
+/// target once the wait is over. Neither a new target nor a slow answer moves the deadline.
 async fn preflight_snap2_recovery<R, P, Fut>(
     blockchain: &Arc<Blockchain>,
     withholds_snap: bool,
@@ -9088,7 +9136,6 @@ async fn preflight_snap2_recovery<R, P, Fut>(
     mut snap2_peer_connected: P,
     store: &Store,
     target: &super::full::SyncTargetGuard,
-    approved_rev: u64,
     cancel_token: &tokio_util::sync::CancellationToken,
 ) -> Result<Snap2Preflight, SyncError>
 where
@@ -9103,31 +9150,34 @@ where
     } else {
         None
     };
-    if offer.is_some() {
-        rotate_peers();
-    }
     // Subscribe before the first check, so an FCU between the two still wakes the wait.
     let mut epoch_rx = store.subscribe_fcu_epoch();
     let mut epoch_open = true;
     // One deadline on the runtime's monotonic clock, which no wakeup restarts.
     let deadline = tokio::time::sleep(SNAP2_PEER_WAIT);
     tokio::pin!(deadline);
-    let mut timed_out = false;
+    // Asks for a snap/2 peer until one is connected, and resolves to whether it rotated the
+    // peers. It runs inside the select below, so a slow answer never holds the wait past its
+    // deadline, a cancellation or an authoritative FCU.
+    let probe = async move {
+        let mut rotate_peers = Some(rotate_peers);
+        loop {
+            if snap2_peer_connected().await {
+                return rotate_peers.is_none();
+            }
+            if let Some(rotate_peers) = rotate_peers.take() {
+                rotate_peers();
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    };
+    tokio::pin!(probe);
     loop {
         if cancel_token.is_cancelled()
             || store.fcu_epoch() != target.target_fcu_epoch
-            || target.current_rev() != approved_rev
+            || target.current_head().is_zero()
         {
             return Ok(Snap2Preflight::Aborted);
-        }
-        if snap2_peer_connected().await {
-            return Ok(Snap2Preflight::Ready(offer));
-        }
-        if timed_out {
-            return Err(SyncError::Snap2Unavailable(format!(
-                "no snap/2 peer connected within {}s",
-                SNAP2_PEER_WAIT.as_secs()
-            )));
         }
         tokio::select! {
             biased;
@@ -9138,11 +9188,61 @@ where
                 epoch_open = changed.is_ok();
             }
             () = &mut deadline => {
-                timed_out = true;
+                return Err(SyncError::Snap2Unavailable(format!(
+                    "no snap/2 peer connected within {}s",
+                    SNAP2_PEER_WAIT.as_secs()
+                )));
             }
+            rotated_peers = &mut probe => {
+                return Ok(Snap2Preflight::Ready { offer, rotated_peers });
+            }
+            // Clearing the sync target wakes nothing, so the check above runs on this tick too.
             () = tokio::time::sleep(POLL) => {}
         }
     }
+}
+
+/// Proves that `pivot_header` is an ancestor of the newest sync target, which moved past the
+/// revision the pivot was approved at while the cycle waited for a snap/2 peer.
+///
+/// The outcome is decided for the revision still current once the walk ends. A walk that a
+/// newer target ended or overtook runs again, up to four walks in all, while the cycle is live;
+/// otherwise the outcome is [`super::full::TargetAncestryOutcome::Inconclusive`].
+async fn reprove_pivot_ancestry(
+    store: &Store,
+    peers: &mut PeerHandler,
+    target: &super::full::SyncTargetGuard,
+    pivot_header: &BlockHeader,
+) -> Result<super::full::TargetAncestryOutcome, SyncError> {
+    use super::full::TargetAncestryOutcome;
+
+    const MAX_WALKS: usize = 4;
+    for _ in 0..MAX_WALKS {
+        let rev_before_walk = target.current_rev();
+        let outcome = target
+            .resolve_eligibility_outside_lock_detailed(
+                store,
+                Some(&mut *peers),
+                pivot_header.hash(),
+                pivot_header.number,
+                false,
+            )
+            .await?;
+        let decided_rev = match outcome {
+            TargetAncestryOutcome::Approved(rev) | TargetAncestryOutcome::CompetingBranch(rev) => {
+                Some(rev)
+            }
+            TargetAncestryOutcome::Inconclusive => None,
+        };
+        if decided_rev == Some(target.current_rev()) && store.fcu_epoch() == target.target_fcu_epoch
+        {
+            return Ok(outcome);
+        }
+        if target.current_rev() == rev_before_walk || !target.may_retry_ancestry(store) {
+            break;
+        }
+    }
+    Ok(TargetAncestryOutcome::Inconclusive)
 }
 
 /// Whether any connected peer negotiated snap/2 and can serve block access lists.
@@ -11309,10 +11409,10 @@ mod snap_version_tests {
 
     /// Pinned to snap/2 past Amsterdam with no snap/2 peer, a cycle SHALL fail
     /// once the wait runs out, before snap recovery drops anything: the journal
-    /// stays and no recovery marker is written. A node that withholds snap
-    /// offers snap/1 and snap/2 to new peers throughout the wait, rotates its
-    /// peers once, and withdraws the offer when the wait fails; any other node
-    /// keeps its flags and its peers.
+    /// stays and no recovery marker is written. Either node rotates the peers
+    /// without snap/2 once. A node that withholds snap offers snap/1 and snap/2
+    /// to new peers throughout the wait and withdraws the offer when the wait
+    /// fails; any other node keeps its flags.
     #[tokio::test(start_paused = true)]
     async fn without_a_snap2_peer_the_cycle_fails_before_dropping_the_journal() {
         use crate::rlpx::p2p::{Capability, advertised_snap_capabilities_for_store};
@@ -11340,7 +11440,6 @@ mod snap_version_tests {
                 },
                 &store,
                 &target,
-                1,
                 &tokio_util::sync::CancellationToken::new(),
             )
             .await;
@@ -11366,11 +11465,7 @@ mod snap_version_tests {
                     .all(|&flags| flags == (withholds_snap, false)),
                 "{case}: {flags_while_waiting:?}"
             );
-            assert_eq!(
-                rotations.into_inner(),
-                usize::from(withholds_snap),
-                "{case}"
-            );
+            assert_eq!(rotations.into_inner(), 1, "{case}");
             assert_eq!(state_sync_flags(&blockchain), (false, false), "{case}");
 
             // What an EthrexDB node offers in `Hello` with those flags: snap/2
@@ -11388,8 +11483,8 @@ mod snap_version_tests {
     }
 
     /// With a snap/2 peer connected, the cycle SHALL enter snap recovery at
-    /// once, dropping the journal, and a node that withholds snap SHALL keep
-    /// offering it, since it now state-syncs.
+    /// once, dropping the journal, without rotating any peer, and a node that
+    /// withholds snap SHALL keep offering it, since it now state-syncs.
     #[tokio::test(start_paused = true)]
     async fn a_snap2_peer_lets_snap_recovery_drop_the_journal() {
         let store = store_with_journal().await;
@@ -11409,15 +11504,19 @@ mod snap_version_tests {
             || std::future::ready(true),
             &store,
             &target,
-            1,
             &tokio_util::sync::CancellationToken::new(),
         )
         .await
         .expect("a snap/2 peer is connected");
-        let Snap2Preflight::Ready(offer) = preflight else {
+        let Snap2Preflight::Ready {
+            offer,
+            rotated_peers,
+        } = preflight
+        else {
             panic!("the cycle was not superseded");
         };
         assert!(offer.is_some());
+        assert!(!rotated_peers);
         assert_eq!(started.elapsed(), Duration::ZERO);
 
         enter_snap_recovery(
@@ -11445,7 +11544,7 @@ mod snap_version_tests {
         assert!(snap_recovery_in_progress.load(Ordering::Acquire));
         assert!(snap_enabled.load(Ordering::Acquire));
         assert_eq!(state_sync_flags(&blockchain), (true, false));
-        assert_eq!(rotations.into_inner(), 1);
+        assert_eq!(rotations.into_inner(), 0);
     }
 
     /// What ends a snap/2 peer wait early.
@@ -11453,76 +11552,261 @@ mod snap_version_tests {
     enum Supersede {
         Cancel,
         AuthoritativeFcu,
-        NewTarget,
+        ClearedTarget,
     }
 
-    /// A cycle cancelled or superseded while it waits for a snap/2 peer SHALL
-    /// stop waiting without entering snap recovery: the journal stays, no
-    /// recovery marker is written, and the snap offer is withdrawn.
-    /// Cancellation and an authoritative FCU end the wait when they happen; a
-    /// new target, at the next poll.
+    /// A cycle cancelled, superseded by an authoritative FCU, or left without a
+    /// sync target while it waits for a snap/2 peer SHALL stop waiting without
+    /// entering snap recovery: the journal stays, no recovery marker is
+    /// written, and the snap offer is withdrawn. Cancellation and an
+    /// authoritative FCU end the wait when they happen, and a cleared target
+    /// within a poll, even while a peer query never answers.
     #[tokio::test(start_paused = true)]
     async fn a_superseded_wait_withdraws_the_offer_and_keeps_the_journal() {
         const SUPERSEDE_AFTER: Duration = Duration::from_millis(1_250);
         const POLL: Duration = Duration::from_millis(500);
 
-        for supersede in [
-            Supersede::Cancel,
-            Supersede::AuthoritativeFcu,
-            Supersede::NewTarget,
-        ] {
-            let store = store_with_journal().await;
-            let blockchain = Arc::new(blockchain());
-            let (target, latest) = approved_target(&store);
-            let cancel = tokio_util::sync::CancellationToken::new();
-            let started = tokio::time::Instant::now();
+        for hung_query in [false, true] {
+            for supersede in [
+                Supersede::Cancel,
+                Supersede::AuthoritativeFcu,
+                Supersede::ClearedTarget,
+            ] {
+                let store = store_with_journal().await;
+                let blockchain = Arc::new(blockchain());
+                let (target, latest) = approved_target(&store);
+                let cancel = tokio_util::sync::CancellationToken::new();
+                let started = tokio::time::Instant::now();
 
-            let (preflight, flags_while_waiting) = tokio::join!(
-                preflight_snap2_recovery(
-                    &blockchain,
-                    true,
-                    || {},
-                    || std::future::ready(false),
-                    &store,
-                    &target,
-                    1,
-                    &cancel,
-                ),
-                async {
-                    tokio::time::sleep(SUPERSEDE_AFTER).await;
-                    let flags = state_sync_flags(&blockchain);
-                    match supersede {
-                        Supersede::Cancel => cancel.cancel(),
-                        Supersede::AuthoritativeFcu => {
-                            store.bump_fcu_epoch();
+                let (preflight, flags_while_waiting) = tokio::join!(
+                    preflight_snap2_recovery(
+                        &blockchain,
+                        true,
+                        || {},
+                        move || async move {
+                            if hung_query {
+                                std::future::pending::<()>().await;
+                            }
+                            false
+                        },
+                        &store,
+                        &target,
+                        &cancel,
+                    ),
+                    async {
+                        tokio::time::sleep(SUPERSEDE_AFTER).await;
+                        let flags = state_sync_flags(&blockchain);
+                        match supersede {
+                            Supersede::Cancel => cancel.cancel(),
+                            Supersede::AuthoritativeFcu => {
+                                store.bump_fcu_epoch();
+                            }
+                            Supersede::ClearedTarget => {
+                                latest.store(Arc::new(crate::sync_manager::SyncTargetState {
+                                    rev: 2,
+                                    epoch: store.fcu_epoch(),
+                                    head: H256::zero(),
+                                    is_explicit_fcu: false,
+                                }));
+                            }
                         }
-                        Supersede::NewTarget => {
-                            latest.store(Arc::new(crate::sync_manager::SyncTargetState {
-                                rev: 2,
-                                epoch: store.fcu_epoch(),
-                                head: H256::repeat_byte(0x02),
-                                is_explicit_fcu: true,
-                            }));
-                        }
+                        flags
                     }
-                    flags
-                }
-            );
+                );
 
-            let case = format!("{supersede:?}");
-            assert!(
-                matches!(preflight, Ok(Snap2Preflight::Aborted)),
-                "{case}: the wait must end as superseded"
-            );
-            let latest_end = match supersede {
-                Supersede::NewTarget => SUPERSEDE_AFTER + POLL,
-                Supersede::Cancel | Supersede::AuthoritativeFcu => SUPERSEDE_AFTER,
-            };
-            assert!(started.elapsed() <= latest_end, "{case}");
-            assert_eq!(flags_while_waiting, (true, false), "{case}");
-            assert_eq!(state_sync_flags(&blockchain), (false, false), "{case}");
-            assert!(kept_its_journal(&store), "{case}");
+                let case = format!("{supersede:?}, hung peer query: {hung_query}");
+                assert!(
+                    matches!(preflight, Ok(Snap2Preflight::Aborted)),
+                    "{case}: the wait must end as superseded"
+                );
+                let latest_end = match supersede {
+                    Supersede::ClearedTarget => SUPERSEDE_AFTER + POLL,
+                    Supersede::Cancel | Supersede::AuthoritativeFcu => SUPERSEDE_AFTER,
+                };
+                assert!(started.elapsed() <= latest_end, "{case}");
+                assert_eq!(flags_while_waiting, (true, false), "{case}");
+                assert_eq!(state_sync_flags(&blockchain), (false, false), "{case}");
+                assert!(kept_its_journal(&store), "{case}");
+            }
         }
+    }
+
+    /// Each slot moves the sync target to a new revision in the same epoch,
+    /// so a wait that ended on a new target would rarely outlast a slot. A new
+    /// target in the same epoch SHALL neither end the wait nor withdraw the
+    /// snap offer, and SHALL NOT restart the deadline: a snap/2 peer that
+    /// connects after it still ends the wait as ready. The wait cannot tell a
+    /// descendant from a competing branch; the cycle proves the pivot against
+    /// the newest target once the wait is over.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_slot_keeps_the_offer_and_the_wait_for_a_snap2_peer() {
+        const NEW_SLOT_AFTER: Duration = Duration::from_secs(12);
+        const PEER_AFTER: Duration = Duration::from_secs(15);
+        const POLL: Duration = Duration::from_millis(500);
+
+        let store = store_with_journal().await;
+        let blockchain = Arc::new(blockchain());
+        let (target, latest) = approved_target(&store);
+        let rotations = AtomicUsize::new(0);
+        let peer_connected = AtomicBool::new(false);
+        let started = tokio::time::Instant::now();
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (preflight, flags_after_new_slot) = tokio::join!(
+            preflight_snap2_recovery(
+                &blockchain,
+                true,
+                || {
+                    rotations.fetch_add(1, Ordering::Relaxed);
+                },
+                || std::future::ready(peer_connected.load(Ordering::Acquire)),
+                &store,
+                &target,
+                &cancel,
+            ),
+            async {
+                tokio::time::sleep(NEW_SLOT_AFTER).await;
+                latest.store(Arc::new(crate::sync_manager::SyncTargetState {
+                    rev: 2,
+                    epoch: store.fcu_epoch(),
+                    head: H256::repeat_byte(0x02),
+                    is_explicit_fcu: true,
+                }));
+                tokio::time::sleep(PEER_AFTER - NEW_SLOT_AFTER).await;
+                let flags = state_sync_flags(&blockchain);
+                peer_connected.store(true, Ordering::Release);
+                flags
+            }
+        );
+
+        let Ok(Snap2Preflight::Ready {
+            offer,
+            rotated_peers,
+        }) = preflight
+        else {
+            panic!("a new target in the same epoch must not end the wait");
+        };
+        let waited = started.elapsed();
+        assert!(
+            waited >= PEER_AFTER && waited <= PEER_AFTER + POLL,
+            "{waited:?}"
+        );
+        assert_eq!(target.current_rev(), 2);
+        assert_eq!(flags_after_new_slot, (true, false));
+        assert!(offer.is_some());
+        assert!(rotated_peers);
+        assert_eq!(rotations.into_inner(), 1);
+        drop(offer);
+        assert_eq!(state_sync_flags(&blockchain), (false, false));
+        assert!(kept_its_journal(&store));
+    }
+
+    /// A peer query that never answers SHALL NOT hold the wait past its
+    /// deadline: the cycle fails at the deadline as if no snap/2 peer had
+    /// connected, before snap recovery drops anything, and the offer is
+    /// withdrawn.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_query_that_never_answers_ends_at_the_deadline() {
+        const POLL: Duration = Duration::from_millis(500);
+
+        let store = store_with_journal().await;
+        let blockchain = Arc::new(blockchain());
+        let (target, _latest) = approved_target(&store);
+        let started = tokio::time::Instant::now();
+
+        let preflight = preflight_snap2_recovery(
+            &blockchain,
+            true,
+            || {},
+            std::future::pending::<bool>,
+            &store,
+            &target,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+
+        let err = match preflight {
+            Ok(_) => panic!("a peer query that never answers must fail the cycle"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, SyncError::Snap2Unavailable(_)), "{err:?}");
+        let waited = started.elapsed();
+        assert!(
+            waited >= SNAP2_PEER_WAIT && waited < SNAP2_PEER_WAIT + POLL,
+            "{waited:?}"
+        );
+        assert_eq!(state_sync_flags(&blockchain), (false, false));
+        assert!(kept_its_journal(&store));
+    }
+
+    /// Once the wait is over, the pivot SHALL be proved against the newest
+    /// sync target: approved at that target's revision when the target
+    /// descends from the pivot, and a competing branch when it does not.
+    #[tokio::test(start_paused = true)]
+    async fn the_pivot_is_proved_against_the_target_that_arrived_during_the_wait() {
+        use crate::sync::full::TargetAncestryOutcome;
+        use crate::sync_manager::SyncTargetState;
+
+        let store = store_with_journal().await;
+        let genesis = store
+            .get_block_header(0)
+            .expect("read genesis")
+            .expect("genesis");
+        let child_of = |parent: &BlockHeader, tag: u8| BlockHeader {
+            parent_hash: parent.hash(),
+            number: parent.number + 1,
+            extra_data: vec![tag].into(),
+            ..Default::default()
+        };
+        let pivot = child_of(&genesis, 0x01);
+        let descendant = child_of(&pivot, 0x02);
+        let fork = child_of(&genesis, 0x03);
+        let fork_child = child_of(&fork, 0x04);
+        for header in [&pivot, &descendant, &fork, &fork_child] {
+            store
+                .add_block_header(header.hash(), header.clone())
+                .await
+                .expect("store header");
+        }
+        let epoch = store.fcu_epoch();
+        let latest = Arc::new(arc_swap::ArcSwap::from_pointee(SyncTargetState {
+            rev: 1,
+            epoch,
+            head: pivot.hash(),
+            is_explicit_fcu: true,
+        }));
+        let target = crate::sync::full::SyncTargetGuard::with_shared_target(
+            epoch,
+            1,
+            pivot.hash(),
+            true,
+            Arc::clone(&latest),
+        );
+        let mut peers = peerless_handler();
+        let move_target = |rev, head| {
+            latest.store(Arc::new(SyncTargetState {
+                rev,
+                epoch,
+                head,
+                is_explicit_fcu: true,
+            }));
+        };
+
+        move_target(2, descendant.hash());
+        assert_eq!(
+            reprove_pivot_ancestry(&store, &mut peers, &target, &pivot)
+                .await
+                .expect("walk from the descendant"),
+            TargetAncestryOutcome::Approved(2)
+        );
+
+        move_target(3, fork_child.hash());
+        assert_eq!(
+            reprove_pivot_ancestry(&store, &mut peers, &target, &pivot)
+                .await
+                .expect("walk from the fork"),
+            TargetAncestryOutcome::CompetingBranch(3)
+        );
     }
 
     /// Snap recovery's commit callback runs in a blocking task that outlives a
