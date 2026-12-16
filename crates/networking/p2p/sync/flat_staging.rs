@@ -714,6 +714,10 @@ fn merge_storage_overlays(
 #[derive(Debug, Default)]
 struct FdBudgetState {
     reserved_fds: usize,
+    /// Subset of `reserved_fds` currently reserved by in-flight `ReaderLeaseKind::Cached` opens
+    /// (`AccountShardReaderCache` / `StorageShardReaderCache`), preventing concurrent threads from
+    /// racing past the aggregate quarter-limit cached reader FD ceiling.
+    reserved_cached_reader_fds: usize,
     /// Open descriptors held by independently progressing streaming iterators ([`LiveAccountIter`]).
     /// Callers never invoke `reserve_fds()` while holding a streaming iterator, so waiting on
     /// `open_streaming_reader_fds > 0` during temporary scan bursts is strictly deadlock-free.
@@ -725,6 +729,8 @@ struct FdBudgetState {
     /// Monotonic counter bumped whenever a new writer FD is attached to a published segment so
     /// waiting `reserve_fds` calls know a newly retained writer must be drained before failing.
     writer_lease_epoch: u64,
+    #[cfg(test)]
+    cached_reader_fd_ceiling_override: Option<usize>,
 }
 
 impl FdBudgetState {
@@ -732,6 +738,18 @@ impl FdBudgetState {
     fn total_open_reader_fds(&self) -> usize {
         self.open_streaming_reader_fds
             .saturating_add(self.open_cached_reader_fds)
+    }
+
+    #[inline]
+    fn cached_reader_fd_ceiling(&self, soft_limit: Option<u64>) -> usize {
+        #[cfg(test)]
+        if let Some(cap) = self.cached_reader_fd_ceiling_override {
+            return cap;
+        }
+        let soft = soft_limit
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(1_024);
+        SnapFlatStaging::storage_hash_index_cache_fd_budget(soft, usize::MAX)
     }
 }
 
@@ -817,6 +835,7 @@ impl PendingSyncFile {
 pub(crate) struct FdReservationGuard {
     budget: Arc<FdBudget>,
     count: usize,
+    cached_reader_count: usize,
 }
 
 impl FdReservationGuard {
@@ -848,9 +867,14 @@ impl FdReservationGuard {
     ) -> (Option<OpenFdLease>, Option<FdReservationGuard>) {
         let kept = keep_reserved.min(self.count);
         let released = self.count.saturating_sub(kept);
+        let released_cached = self.cached_reader_count;
         self.count = 0;
+        self.cached_reader_count = 0;
         if let Ok(mut state) = self.budget.state.lock() {
             state.reserved_fds = state.reserved_fds.saturating_sub(released);
+            state.reserved_cached_reader_fds = state
+                .reserved_cached_reader_fds
+                .saturating_sub(released_cached);
             match kind {
                 ReaderLeaseKind::Streaming => {
                     state.open_streaming_reader_fds =
@@ -876,6 +900,7 @@ impl FdReservationGuard {
             Some(FdReservationGuard {
                 budget: Arc::clone(&self.budget),
                 count: kept,
+                cached_reader_count: 0,
             })
         } else {
             None
@@ -890,10 +915,15 @@ impl FdReservationGuard {
     /// shard before the new run (with its `pending_sync_file`) is published in `guard.runs`.
     fn attach_writer_lease(mut self, pending_sync_file: &mut Option<Arc<PendingSyncFile>>) {
         let released = self.count;
+        let released_cached = self.cached_reader_count;
         self.count = 0;
+        self.cached_reader_count = 0;
         let retain_one = pending_sync_file.is_some();
         if let Ok(mut state) = self.budget.state.lock() {
             state.reserved_fds = state.reserved_fds.saturating_sub(released);
+            state.reserved_cached_reader_fds = state
+                .reserved_cached_reader_fds
+                .saturating_sub(released_cached);
             if retain_one {
                 state.retained_writer_fds = state.retained_writer_fds.saturating_add(1);
                 state.writer_lease_epoch = state.writer_lease_epoch.wrapping_add(1);
@@ -916,17 +946,21 @@ enum FdReserveOutcome {
     Granted(FdReservationGuard),
     InsufficientHeadroom {
         effective_avail: usize,
+        compact_target: Option<usize>,
         err: SyncError,
     },
 }
 
 impl Drop for FdReservationGuard {
     fn drop(&mut self) {
-        if self.count == 0 {
+        if self.count == 0 && self.cached_reader_count == 0 {
             return;
         }
         if let Ok(mut state) = self.budget.state.lock() {
             state.reserved_fds = state.reserved_fds.saturating_sub(self.count);
+            state.reserved_cached_reader_fds = state
+                .reserved_cached_reader_fds
+                .saturating_sub(self.cached_reader_count);
         }
         self.budget.notify.notify_all();
     }
@@ -1870,10 +1904,34 @@ impl SnapFlatStaging {
         min_fds: usize,
         desired_fds: usize,
     ) -> Result<FdReserveOutcome, SyncError> {
+        self.try_reserve_fds_inner(is_storage, active_shard, min_fds, desired_fds, false)
+    }
+
+    /// Cached-reader FD admission enforcing BOTH live process FD headroom AND the aggregate
+    /// quarter-limit cached reader FD ceiling (`min(soft_nofile / 4, MAX_CACHE_FDS)`) atomically
+    /// under `fd_budget.state.lock()` so no open or post-flush reopen can ever exceed the ceiling.
+    fn try_reserve_cached_reader_fds(
+        &self,
+        is_storage: bool,
+        active_shard: usize,
+        needed: usize,
+    ) -> Result<FdReserveOutcome, SyncError> {
+        self.try_reserve_fds_inner(is_storage, active_shard, needed, needed, true)
+    }
+
+    fn try_reserve_fds_inner(
+        &self,
+        is_storage: bool,
+        active_shard: usize,
+        min_fds: usize,
+        desired_fds: usize,
+        for_cached_reader: bool,
+    ) -> Result<FdReserveOutcome, SyncError> {
         if min_fds == 0 && desired_fds == 0 {
             return Ok(FdReserveOutcome::Granted(FdReservationGuard {
                 budget: Arc::clone(&self.fd_budget),
                 count: 0,
+                cached_reader_count: 0,
             }));
         }
         let desired = desired_fds.max(min_fds);
@@ -1887,7 +1945,7 @@ impl SnapFlatStaging {
                 .lock()
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
             let (soft_limit, open_fds) = probe_fd_limits_atomic();
-            let effective_avail = compute_effective_fd_headroom(
+            let raw_effective_avail = compute_effective_fd_headroom(
                 soft_limit,
                 open_fds,
                 FD_PROBE_SUPPORTED,
@@ -1895,14 +1953,32 @@ impl SnapFlatStaging {
                 state.retained_writer_fds,
                 state.total_open_reader_fds(),
             );
+            let effective_avail = if for_cached_reader {
+                let cache_cap = state.cached_reader_fd_ceiling(soft_limit);
+                let cache_used = state
+                    .open_cached_reader_fds
+                    .saturating_add(state.reserved_cached_reader_fds);
+                let cache_avail = cache_cap.saturating_sub(cache_used);
+                raw_effective_avail.map(|eff| eff.min(cache_avail))
+            } else {
+                raw_effective_avail
+            };
             if let Some(eff) = effective_avail
                 && eff >= min_fds
             {
                 let grant = eff.min(desired);
                 state.reserved_fds = state.reserved_fds.saturating_add(grant);
+                let cached_reader_count = if for_cached_reader {
+                    state.reserved_cached_reader_fds =
+                        state.reserved_cached_reader_fds.saturating_add(grant);
+                    grant
+                } else {
+                    0
+                };
                 return Ok(FdReserveOutcome::Granted(FdReservationGuard {
                     budget: Arc::clone(&self.fd_budget),
                     count: grant,
+                    cached_reader_count,
                 }));
             }
             if state.reserved_fds > 0 || state.open_streaming_reader_fds > 0 {
@@ -1932,14 +2008,41 @@ impl SnapFlatStaging {
                 last_drained_epoch = Some(epoch);
                 continue;
             }
+            let bounded_avail = effective_avail.unwrap_or(0);
+            let raw_avail = raw_effective_avail.unwrap_or(0);
+            let compact_target = if raw_avail >= 3 && bounded_avail >= 1 {
+                Some(bounded_avail.min(raw_avail.saturating_sub(1)))
+            } else {
+                None
+            };
             return Ok(FdReserveOutcome::InsufficientHeadroom {
-                effective_avail: effective_avail.unwrap_or(0),
+                effective_avail: bounded_avail,
+                compact_target,
                 err: io_err(format!(
                     "insufficient file descriptor headroom for staging operation \
-                     (soft_limit={soft_limit:?}, open_fds={open_fds:?}, need>={min_fds})"
+                     (soft_limit={soft_limit:?}, open_fds={open_fds:?}, need>={min_fds}, \
+                     for_cached_reader={for_cached_reader}, bounded_avail={bounded_avail})"
                 )),
             });
         }
+    }
+
+    #[cfg(test)]
+    fn set_cached_reader_fd_ceiling_for_test(&self, cap: usize) {
+        if let Ok(mut state) = self.fd_budget.state.lock() {
+            state.cached_reader_fd_ceiling_override = Some(cap);
+        }
+    }
+
+    /// Aggregate cached reader FD ceiling (`min(soft_nofile / 4, MAX_CACHE_FDS)`), respecting
+    /// test overrides when compiled under `#[cfg(test)]`.
+    fn reader_cache_fd_ceiling(&self) -> usize {
+        let (soft_limit, _) = probe_fd_limits_atomic();
+        self.fd_budget
+            .state
+            .lock()
+            .map(|state| state.cached_reader_fd_ceiling(soft_limit))
+            .unwrap_or(0)
     }
 
     /// Return a headroom-aware per-shard run cap (`Some(cap)` with `1 <= cap < runs_len`) whenever
@@ -3074,6 +3177,7 @@ impl SnapFlatStaging {
                     FdReserveOutcome::InsufficientHeadroom {
                         effective_avail,
                         err,
+                        ..
                     } => {
                         if !compacted && needed > 1 && effective_avail >= 3 {
                             compacted = true;
@@ -3958,19 +4062,15 @@ impl SnapFlatStaging {
     ) -> Result<StorageIndexBuildOutcome, SyncError> {
         let depth = max_cache_depth.min(STORAGE_HASH_CACHE_DEPTH);
         let shard = shard_for_account(account_hash);
-        let soft_nofile = process_nofile_soft_limit()
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(1_024);
-        let cache_fd_budget = Self::storage_hash_index_cache_fd_budget(
-            soft_nofile,
-            self.live_available_fd_headroom(),
-        );
+        let cache_fd_budget = self
+            .reader_cache_fd_ceiling()
+            .min(self.live_available_fd_headroom());
         let mut shard_runs = self.storage_shard_run_count(shard)?;
         if shard_runs > cache_fd_budget {
             if cache_fd_budget == 0 {
                 return Err(io_err(format!(
                     "insufficient reader-cache FD budget for storage hash index \
-                     (soft_nofile={soft_nofile}, shard_runs={shard_runs}, cache_fd_budget=0)"
+                     (shard_runs={shard_runs}, cache_fd_budget=0)"
                 )));
             }
             self.compact_storage_shard_to_run_limit(shard, cache_fd_budget)?;
@@ -3982,7 +4082,13 @@ impl SnapFlatStaging {
                 )));
             }
         }
-        let fd_safe_waves = if shard_runs == 0 {
+        // Strictly serialize to 1 worker whenever aggregate worst-case slot capacity is 0
+        // (matching `healing_reader_cache_total_slots == 0` in `flat_healing`).
+        let peak_runs = self.max_shard_runs().max(MAX_HEALING_RUNS_PER_SHARD + 1);
+        let aggregate_slots = cache_fd_budget.checked_div(peak_runs).unwrap_or(0);
+        let fd_safe_waves = if aggregate_slots == 0 {
+            1
+        } else if shard_runs == 0 {
             max_parallel_nibbles.clamp(1, 16)
         } else {
             cache_fd_budget
@@ -5385,23 +5491,31 @@ impl AccountShardReaderCache {
             // Drop any previously cached reader FDs BEFORE reserving new FDs or compacting.
             self.active = None;
             let fd_guard = if needed > 0 {
-                match staging.try_reserve_fds(false, shard, needed, needed)? {
+                let reserve_outcome = if self.lease_kind == ReaderLeaseKind::Cached {
+                    staging.try_reserve_cached_reader_fds(false, shard, needed)?
+                } else {
+                    staging.try_reserve_fds(false, shard, needed, needed)?
+                };
+                match reserve_outcome {
                     FdReserveOutcome::Granted(guard) => Some(guard),
                     FdReserveOutcome::InsufficientHeadroom {
-                        effective_avail,
+                        compact_target,
                         err,
+                        ..
                     } => {
-                        if !compacted && needed > 1 && effective_avail >= 3 {
+                        if !compacted
+                            && needed > 1
+                            && let Some(cap) = compact_target
+                        {
                             compacted = true;
-                            let target_cap = effective_avail
-                                .saturating_sub(1)
-                                .clamp(1, needed.saturating_sub(1));
+                            let target_cap = cap.clamp(1, needed.saturating_sub(1));
                             let _io_guard = staging
                                 .account_io_lock(shard)?
                                 .lock()
                                 .map_err(|_| SyncError::FlatStatePoisoned)?;
                             staging
                                 .compact_account_shard_to_limit_locked(shard, false, target_cap)?;
+                            staging.flush_excess_unsynced_account_fds_locked(shard)?;
                             continue;
                         }
                         return Err(err);
@@ -5783,23 +5897,31 @@ impl StorageShardReaderCache {
             // Drop any previously cached reader FDs BEFORE reserving new FDs or compacting.
             self.active = None;
             let fd_guard = if needed > 0 {
-                match staging.try_reserve_fds(true, shard, needed, needed)? {
+                let reserve_outcome = if self.lease_kind == ReaderLeaseKind::Cached {
+                    staging.try_reserve_cached_reader_fds(true, shard, needed)?
+                } else {
+                    staging.try_reserve_fds(true, shard, needed, needed)?
+                };
+                match reserve_outcome {
                     FdReserveOutcome::Granted(guard) => Some(guard),
                     FdReserveOutcome::InsufficientHeadroom {
-                        effective_avail,
+                        compact_target,
                         err,
+                        ..
                     } => {
-                        if !compacted && needed > 1 && effective_avail >= 3 {
+                        if !compacted
+                            && needed > 1
+                            && let Some(cap) = compact_target
+                        {
                             compacted = true;
-                            let target_cap = effective_avail
-                                .saturating_sub(1)
-                                .clamp(1, needed.saturating_sub(1));
+                            let target_cap = cap.clamp(1, needed.saturating_sub(1));
                             let _io_guard = staging
                                 .storage_io_lock(shard)?
                                 .lock()
                                 .map_err(|_| SyncError::FlatStatePoisoned)?;
                             staging
                                 .compact_storage_shard_to_limit_locked(shard, false, target_cap)?;
+                            staging.flush_excess_unsynced_storage_fds_locked(shard)?;
                             continue;
                         }
                         return Err(err);
@@ -11424,7 +11546,7 @@ mod tests {
     }
 
     #[test]
-    fn tight_fd_budget_compacts_40_runs_to_quarter_limit_and_preserves_hash_parity() {
+    fn tight_fd_budget_auto_compacts_40_runs_and_post_flush_reopen_at_cache_boundary() {
         let dir = tempfile::tempdir().unwrap();
         let staging = SnapFlatStaging::open_fresh(dir.path().join("tight_fd")).unwrap();
         let acct = H256::from_slice(&[0x4b; 32]);
@@ -11439,28 +11561,72 @@ mod tests {
                 .unwrap();
         }
         let pre_runs = staging.storage_shard_run_count(shard).unwrap();
+        assert!(
+            pre_runs > 32,
+            "test precondition failed: expected >32 initial runs, got {pre_runs}"
+        );
         let (expected_root, _) = staging
             .build_storage_hash_index(acct, STORAGE_HASH_CACHE_DEPTH)
             .unwrap();
 
+        // Impose the exact 32-FD quarter-limit cached reader ceiling (soft_nofile=128 -> 32)
+        // WITHOUT calling any manual compaction helper!
         let quarter_budget = SnapFlatStaging::storage_hash_index_cache_fd_budget(128, 80);
         assert_eq!(quarter_budget, 32);
-        assert!(pre_runs <= MAX_HEALING_RUNS_PER_SHARD);
-        staging
-            .compact_storage_shard_to_run_limit(shard, quarter_budget)
-            .unwrap();
+        staging.set_cached_reader_fd_ceiling_for_test(quarter_budget);
+
+        // 1. Standalone parallel hash index builder MUST automatically compact <= 32 runs and
+        //    match `expected_root` bit-for-bit.
+        let StorageIndexBuildOutcome::Ready(par_root, _) = staging
+            .build_storage_hash_index_parallel(acct, STORAGE_HASH_CACHE_DEPTH, u64::MAX, 16)
+            .unwrap()
+        else {
+            panic!("expected Ready after automatic tight-FD compaction");
+        };
+        assert_eq!(par_root, expected_root);
         let post_runs = staging.storage_shard_run_count(shard).unwrap();
         assert!(
             post_runs <= quarter_budget,
             "post_runs={post_runs} exceeded quarter_budget={quarter_budget}"
         );
 
-        let StorageIndexBuildOutcome::Ready(par_root, _) = staging
-            .build_storage_hash_index_parallel(acct, STORAGE_HASH_CACHE_DEPTH, u64::MAX, 16)
+        // 2. Simulate an intermediate overlay flush pushing the shard back over the 32-FD ceiling
+        //    (e.g. 33 runs) and verify `StorageShardReaderCache::prepare_shard` automatically
+        //    enforces the ceiling on reopen (covering existence checks & foreground healing too!).
+        let mut extra_idx = 40u64;
+        while staging.storage_shard_run_count(shard).unwrap() <= quarter_budget {
+            let slot = ethrex_common::utils::keccak(format!("extra-slot-{extra_idx}").as_bytes());
+            staging
+                .write_storage_batch(shard, vec![(acct, slot, U256::from(extra_idx + 1))])
+                .unwrap();
+            extra_idx += 1;
+        }
+        assert!(staging.storage_shard_run_count(shard).unwrap() > quarter_budget);
+        let mut cache = StorageShardReaderCache::new();
+        assert!(
+            staging
+                .account_has_any_storage_cached(&mut cache, acct)
+                .unwrap()
+        );
+        assert!(staging.storage_shard_run_count(shard).unwrap() <= quarter_budget);
+        let open_cached = staging
+            .fd_budget
+            .state
+            .lock()
             .unwrap()
-        else {
-            panic!("expected Ready after tight-FD compaction");
-        };
-        assert_eq!(par_root, expected_root);
+            .open_cached_reader_fds;
+        assert!(
+            open_cached <= quarter_budget,
+            "open_cached_reader_fds={open_cached} exceeded quarter_budget={quarter_budget}"
+        );
+        cache.clear();
+
+        // 3. Zero cached reader FD budget MUST fail closed instead of opening any cached FDs.
+        staging.set_cached_reader_fd_ceiling_for_test(0);
+        assert!(
+            staging
+                .account_has_any_storage_cached(&mut cache, acct)
+                .is_err()
+        );
     }
 }
