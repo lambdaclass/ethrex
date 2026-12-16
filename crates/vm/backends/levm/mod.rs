@@ -2441,114 +2441,13 @@ impl WarmedTx {
         visited: &mut usize,
         should_stop: &(dyn Fn() -> bool + Sync),
     ) {
-        const CHUNK_SLOTS: usize = 64;
-        const CHUNK_ACCOUNTS: usize = 32;
-        let (mut rem_slots, mut rem_accounts) = sink.remaining_budget();
-        if (rem_slots == 0 && rem_accounts == 0)
-            || *visited >= MAX_SPECULATIVE_WRITE_VISITS
-            || should_stop()
-        {
-            return;
-        }
-        let mut slots_buf: Vec<(Address, H256)> = Vec::new();
-        let mut accounts_buf: Vec<Address> = Vec::new();
-        let flush = |slots_buf: &mut Vec<(Address, H256)>,
-                     accounts_buf: &mut Vec<Address>,
-                     rem_slots: &mut usize,
-                     rem_accounts: &mut usize| {
-            if !slots_buf.is_empty() || !accounts_buf.is_empty() {
-                sink.on_event(WarmWritesEvent::Batch {
-                    slots: std::mem::take(slots_buf),
-                    accounts: std::mem::take(accounts_buf),
-                });
-                let (rs, ra) = sink.remaining_budget();
-                *rem_slots = rs;
-                *rem_accounts = ra;
-            }
-        };
-
-        for (i, account) in self.accounts.iter().enumerate() {
-            if i & 63 == 0 {
-                if should_stop() || *visited >= MAX_SPECULATIVE_WRITE_VISITS {
-                    break;
-                }
-                let (rs, ra) = sink.remaining_budget();
-                rem_slots = rs;
-                rem_accounts = ra;
-            }
-            if rem_accounts == 0 || *visited >= MAX_SPECULATIVE_WRITE_VISITS {
-                break;
-            }
-            *visited += 1;
-            accounts_buf.push(account.address);
-            if accounts_buf.len() >= rem_accounts.min(CHUNK_ACCOUNTS) {
-                flush(
-                    &mut slots_buf,
-                    &mut accounts_buf,
-                    &mut rem_slots,
-                    &mut rem_accounts,
-                );
-            }
-        }
-        let mut prev_slot_addr: Option<Address> = None;
-        let mut idx = 0usize;
-        let mut step = 0usize;
-        while idx < self.slots.len() {
-            if step & 63 == 0 {
-                if should_stop() || *visited >= MAX_SPECULATIVE_WRITE_VISITS {
-                    break;
-                }
-                let (rs, ra) = sink.remaining_budget();
-                rem_slots = rs;
-                rem_accounts = ra;
-            }
-            if (rem_slots == 0 && rem_accounts == 0) || *visited >= MAX_SPECULATIVE_WRITE_VISITS {
-                break;
-            }
-            let slot = &self.slots[idx];
-            *visited += 1;
-            step += 1;
-            if prev_slot_addr != Some(slot.address) {
-                prev_slot_addr = Some(slot.address);
-                if rem_accounts > 0 {
-                    accounts_buf.push(slot.address);
-                    if accounts_buf.len() >= rem_accounts.min(CHUNK_ACCOUNTS) {
-                        flush(
-                            &mut slots_buf,
-                            &mut accounts_buf,
-                            &mut rem_slots,
-                            &mut rem_accounts,
-                        );
-                    }
-                }
-            }
-            if rem_slots > 0 {
-                slots_buf.push((slot.address, slot.key));
-                idx += 1;
-                if slots_buf.len() >= rem_slots.min(CHUNK_SLOTS) {
-                    flush(
-                        &mut slots_buf,
-                        &mut accounts_buf,
-                        &mut rem_slots,
-                        &mut rem_accounts,
-                    );
-                }
-            } else {
-                // Slot cap genuinely exhausted in the sink: skip this contract's sorted slots.
-                let addr = slot.address;
-                let rest = &self.slots[idx..];
-                let skip = rest.partition_point(|s| s.address == addr);
-                idx += skip.max(1);
-            }
-        }
-        if !should_stop() {
-            flush(
-                &mut slots_buf,
-                &mut accounts_buf,
-                &mut rem_slots,
-                &mut rem_accounts,
-            );
-        }
+        stream_dirty_trie_keys_from_parts(
+            self.accounts.iter().map(|a| a.address),
+            &self.slots,
+            sink,
+            visited,
+            should_stop,
+        );
     }
 
     /// Appends this capture's dirty storage slots and changed accounts (including contracts whose
@@ -12776,9 +12675,154 @@ impl<F: Fn(WarmWritesEvent) + Sync> WarmWritesSink for F {
 const WARM_STORE_TRIE_PREFETCH_MIN_FAST_CPUS: usize = 24;
 
 #[cfg(feature = "rayon")]
+fn stream_dirty_trie_keys_from_parts(
+    accounts: impl IntoIterator<Item = Address>,
+    slots: &[SlotWrite],
+    sink: &dyn WarmWritesSink,
+    visited: &mut usize,
+    should_stop: &(dyn Fn() -> bool + Sync),
+) {
+    const CHUNK_SLOTS: usize = 64;
+    const CHUNK_ACCOUNTS: usize = 32;
+    let (mut rem_slots, mut rem_accounts) = sink.remaining_budget();
+    if (rem_slots == 0 && rem_accounts == 0)
+        || *visited >= MAX_SPECULATIVE_WRITE_VISITS
+        || should_stop()
+    {
+        return;
+    }
+    let mut slots_buf: Vec<(Address, H256)> = Vec::new();
+    let mut accounts_buf: Vec<Address> = Vec::new();
+    let flush = |slots_buf: &mut Vec<(Address, H256)>,
+                 accounts_buf: &mut Vec<Address>,
+                 rem_slots: &mut usize,
+                 rem_accounts: &mut usize| {
+        if !slots_buf.is_empty() || !accounts_buf.is_empty() {
+            sink.on_event(WarmWritesEvent::Batch {
+                slots: std::mem::take(slots_buf),
+                accounts: std::mem::take(accounts_buf),
+            });
+            let (rs, ra) = sink.remaining_budget();
+            *rem_slots = rs;
+            *rem_accounts = ra;
+        }
+    };
+
+    for (i, address) in accounts.into_iter().enumerate() {
+        if i & 63 == 0 {
+            if should_stop() || *visited >= MAX_SPECULATIVE_WRITE_VISITS {
+                break;
+            }
+            let (rs, ra) = sink.remaining_budget();
+            rem_slots = rs;
+            rem_accounts = ra;
+        }
+        if rem_accounts == 0 || *visited >= MAX_SPECULATIVE_WRITE_VISITS {
+            break;
+        }
+        *visited += 1;
+        accounts_buf.push(address);
+        if accounts_buf.len() >= rem_accounts.min(CHUNK_ACCOUNTS) {
+            flush(
+                &mut slots_buf,
+                &mut accounts_buf,
+                &mut rem_slots,
+                &mut rem_accounts,
+            );
+        }
+    }
+    let mut prev_slot_addr: Option<Address> = None;
+    let mut idx = 0usize;
+    let mut step = 0usize;
+    while idx < slots.len() {
+        if step & 63 == 0 {
+            if should_stop() || *visited >= MAX_SPECULATIVE_WRITE_VISITS {
+                break;
+            }
+            let (rs, ra) = sink.remaining_budget();
+            rem_slots = rs;
+            rem_accounts = ra;
+        }
+        if (rem_slots == 0 && rem_accounts == 0) || *visited >= MAX_SPECULATIVE_WRITE_VISITS {
+            break;
+        }
+        let slot = &slots[idx];
+        *visited += 1;
+        step += 1;
+        if prev_slot_addr != Some(slot.address) {
+            prev_slot_addr = Some(slot.address);
+            if rem_accounts > 0 {
+                accounts_buf.push(slot.address);
+                if accounts_buf.len() >= rem_accounts.min(CHUNK_ACCOUNTS) {
+                    flush(
+                        &mut slots_buf,
+                        &mut accounts_buf,
+                        &mut rem_slots,
+                        &mut rem_accounts,
+                    );
+                }
+            }
+        }
+        if rem_slots > 0 {
+            slots_buf.push((slot.address, slot.key));
+            idx += 1;
+            if slots_buf.len() >= rem_slots.min(CHUNK_SLOTS) {
+                flush(
+                    &mut slots_buf,
+                    &mut accounts_buf,
+                    &mut rem_slots,
+                    &mut rem_accounts,
+                );
+            }
+        } else {
+            // Slot cap genuinely exhausted in the sink: skip this contract's sorted slots.
+            let addr = slot.address;
+            let rest = &slots[idx..];
+            let skip = rest.partition_point(|s| s.address == addr);
+            idx += skip.max(1);
+        }
+    }
+    if !should_stop() {
+        flush(
+            &mut slots_buf,
+            &mut accounts_buf,
+            &mut rem_slots,
+            &mut rem_accounts,
+        );
+    }
+}
+
+#[cfg(feature = "rayon")]
 #[inline]
 fn warm_store_trie_prefetch_enabled(fast_cpus: usize) -> bool {
     fast_cpus >= WARM_STORE_TRIE_PREFETCH_MIN_FAST_CPUS
+}
+
+/// Whether a [`WarmWritesSink`] should receive Wave-1 dirty write hints (`warm_block`,
+/// `warm_block_inner`, and `warm_waves`).
+///
+/// Sinks with `always_active == true` (EthrexDB Format v2 `V2Wave1PrefetchSink`) stay active
+/// across all core counts and warmth states because hint submission is ~40 ns off Core 0 and
+/// feeds `V2PrefetchActor` ahead of `merkle_drain`. RocksDB `SpeculativeTrieBatch`
+/// (`always_active == false`) keeps its exact `discover || fast_cpus >= 24` gate.
+#[cfg(feature = "rayon")]
+#[inline]
+fn wave1_writes_sink_enabled(always_active: bool, discover: bool, fast_cpus: usize) -> bool {
+    always_active || discover || warm_store_trie_prefetch_enabled(fast_cpus)
+}
+
+/// Whether a [`WarmWritesSink`] should also receive Wave-2 conflict re-execution dirty write
+/// hints.
+///
+/// On `<= 6`-CPU hosts (`defer_warm_wave1_done(fast_cpus)`), Wave-2 runs alongside the active
+/// merkleizer with no spare cores, so only `>= 24`-CPU hosts enable Wave-2 trie sweeps there;
+/// on `> 6`-CPU hosts (`UTILITY` 16c+), `always_active` EthrexDB v2 sinks also capture
+/// post-conflict Wave-2 dirty writes without regressing 6-core tail latency.
+#[cfg(feature = "rayon")]
+#[inline]
+fn wave2_writes_sink_enabled(always_active: bool, fast_cpus: usize) -> bool {
+    (always_active && !defer_warm_wave1_done(fast_cpus))
+        || warm_store_trie_prefetch_enabled(fast_cpus)
 }
 
 /// Whether in-block speculative trie-path prefetch should run on the current host and store
@@ -18038,9 +18082,8 @@ impl LEVM {
         let block_chain_config = store.get_chain_config()?;
         let cold = store_reads_are_cold();
         let fast_cpus = ethrex_common::utils::effective_fast_cpus();
-        let feeder_writes = writes.filter(|w| {
-            w.always_active() || (discovery && cold) || warm_store_trie_prefetch_enabled(fast_cpus)
-        });
+        let feeder_writes = writes
+            .filter(|w| wave1_writes_sink_enabled(w.always_active(), discovery && cold, fast_cpus));
         let feeder_results = results.filter(|_| crypto.is_native_crypto());
         let ira_feeder_cancel = AtomicBool::new(false);
         let inherited_baseline = ethrex_common::utils::pending_thread_baseline_affinity();
@@ -18134,9 +18177,8 @@ impl LEVM {
         }
         let cold = store_reads_are_cold();
         let fast_cpus = ethrex_common::utils::effective_fast_cpus();
-        let writes = writes.filter(|w| {
-            w.always_active() || (discovery && cold) || warm_store_trie_prefetch_enabled(fast_cpus)
-        });
+        let writes = writes
+            .filter(|w| wave1_writes_sink_enabled(w.always_active(), discovery && cold, fast_cpus));
         let block_chain_config = store.get_chain_config()?;
         let block_chain_id = block_chain_config.chain_id;
         let block_fork = block_chain_config.fork(block.header.timestamp);
@@ -20390,11 +20432,11 @@ impl LEVM {
         {
             done.signal();
         }
-        // Only overlap speculative trie-path prefetch with execution when reads are cold (`discover`)
-        // or the host has >= 24 fast CPUs with spare cores (`warm_store_trie_prefetch_enabled`).
-        // On <= 16-CPU hosts with a warm flat-KV store (`nuc6t`, `s6`, `ccd16`), skipping mid-exec
-        // trie sweeps avoids stealing CPU from Core 0 / Wave-1 / Wave-2.
-        let writes = writes.filter(|_| discover || warm_store_trie_prefetch_enabled(fast_cpus));
+        // Keep `always_active()` sinks (EthrexDB v2 `V2Wave1PrefetchSink`) enabled in `warm_waves`
+        // matching `warm_block` / `warm_block_inner`; RocksDB `SpeculativeTrieBatch` (`always_active
+        // == false`) still requires `discover` or `>= 24` fast CPUs.
+        let writes =
+            writes.filter(|w| wave1_writes_sink_enabled(w.always_active(), discover, fast_cpus));
         // Workers take units in order from a shared counter, so units start in the order
         // they were sorted: a parallel iterator would split the list and start halfway in.
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -20896,22 +20938,51 @@ impl LEVM {
                                 .1
                         });
                     if !stale {
-                        if let Some(writes) = writes
+                        // Publish the reusable capture to Core 0 BEFORE hashing/streaming dirty
+                        // trie keys so Core 0 never misses a completed heavy capture while the
+                        // worker emits pre-merkle hints.
+                        let post_put_writes = writes.filter(|_| !stopped()).and_then(|sink| {
+                            let (rem_slots, rem_accounts) = sink.remaining_budget();
+                            if rem_slots == 0 && rem_accounts == 0 {
+                                return None;
+                            }
+                            let accts: Vec<Address> = if rem_accounts > 0 {
+                                captured
+                                    .accounts
+                                    .iter()
+                                    .take(MAX_SPECULATIVE_WRITE_VISITS)
+                                    .map(|a| a.address)
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            let coinbase =
+                                (!captured.coinbase_credit.is_zero()).then_some(header.coinbase);
+                            let slots = Arc::clone(&captured.slots);
+                            Some((sink, accts, slots, coinbase))
+                        });
+                        r.put(unit.first_position(), captured);
+                        if let Some((sink, accts, slots, coinbase)) = post_put_writes
                             && !stopped()
                         {
                             let mut visited = 0usize;
-                            captured.stream_dirty_trie_keys_to_sink(writes, &mut visited, &stopped);
-                            if !captured.coinbase_credit.is_zero()
+                            stream_dirty_trie_keys_from_parts(
+                                accts,
+                                &slots,
+                                sink,
+                                &mut visited,
+                                &stopped,
+                            );
+                            if let Some(cb) = coinbase
                                 && !stopped()
-                                && writes.remaining_budget().1 > 0
+                                && sink.remaining_budget().1 > 0
                             {
-                                writes.on_event(WarmWritesEvent::Batch {
+                                sink.on_event(WarmWritesEvent::Batch {
                                     slots: Vec::new(),
-                                    accounts: vec![header.coinbase],
+                                    accounts: vec![cb],
                                 });
                             }
                         }
-                        r.put(unit.first_position(), captured);
                         return;
                     }
                     force_overlay_on_fallback = true;
@@ -21280,12 +21351,11 @@ impl LEVM {
                 signal_wave1_completion(writes, wave1_done, None);
             }
         };
-        // Only emit speculative trie-path writes from Wave-2 on high-core hosts (`>= 24` fast CPUs)
-        // that have spare cores and I/O headroom alongside active merkleization; on `<= 16`-CPU
-        // cold-store hosts (`cold-s6`), Wave-1 already warmed the block's speculative write paths
-        // before `wave1_done`, and late sub-threshold Wave-2 flushes compete directly with the
-        // cold merkleizer for NVMe IOPS and CPU.
-        let wave2_writes = writes.filter(|_| warm_store_trie_prefetch_enabled(fast_cpus));
+        // On `> 6`-CPU hosts, also forward Wave-2 post-conflict writes to `always_active()`
+        // EthrexDB v2 sinks; on `<= 6`-CPU hosts (`defer_warm_wave1_done`), keep Wave-2 sink off
+        // so late Wave-2 flushes never contend with the cold merkleizer for NVMe IOPS / CPU.
+        let wave2_writes =
+            writes.filter(|w| wave2_writes_sink_enabled(w.always_active(), fast_cpus));
         let wave2_trie_budget = AtomicUsize::new(WAVE2_MAX_TRIE_EXTRACTIONS);
         let run_wave2_lane = |results: &WarmedTxs, lane: usize, wave2_workers: usize| {
             let mut worker_pin = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
@@ -36450,6 +36520,26 @@ mod read_ahead_retry_tests {
         assert!(warm_store_trie_prefetch_enabled(24));
         assert!(warm_store_trie_prefetch_enabled(32));
 
+        // `always_active()` (EthrexDB v2) stays enabled for Wave-1 across all core counts and
+        // warmth states, and enables Wave-2 only when `fast_cpus > 6`; RocksDB (`false`) keeps
+        // the exact upstream `discover || fast_cpus >= 24` (Wave-1) and `fast_cpus >= 24` (Wave-2)
+        // gates.
+        assert!(!wave1_writes_sink_enabled(false, false, 6));
+        assert!(!wave1_writes_sink_enabled(false, false, 16));
+        assert!(wave1_writes_sink_enabled(false, true, 6));
+        assert!(wave1_writes_sink_enabled(false, false, 24));
+        assert!(wave1_writes_sink_enabled(true, false, 6));
+        assert!(wave1_writes_sink_enabled(true, false, 16));
+        assert!(wave1_writes_sink_enabled(true, true, 6));
+        assert!(!wave2_writes_sink_enabled(false, 6));
+        assert!(!wave2_writes_sink_enabled(false, 7));
+        assert!(!wave2_writes_sink_enabled(false, 16));
+        assert!(wave2_writes_sink_enabled(false, 24));
+        assert!(!wave2_writes_sink_enabled(true, 6));
+        assert!(wave2_writes_sink_enabled(true, 7));
+        assert!(wave2_writes_sink_enabled(true, 16));
+        assert!(wave2_writes_sink_enabled(true, 24));
+
         struct SimpleWriteStore {
             contract: Address,
             code: Code,
@@ -36583,6 +36673,108 @@ mod read_ahead_retry_tests {
                     "<=16-CPU warm-store Wave-1 must skip mid-exec trie prefetch"
                 );
             }
+
+            // 5. An `always_active()` sink (EthrexDB v2 `V2Wave1PrefetchSink`) must receive
+            // dynamically written storage slots from `warm_waves` tail units (`pos >= 32`) and
+            // observe a Wave-1 `Flush` AFTER that slot arrives, even on a warm `<= 16`-CPU host.
+            let target_slot = (storage_only_contract, H256::from_low_u64_be(0x55));
+            struct AlwaysActiveSink {
+                target: (Address, H256),
+                saw_target_slot: AtomicBool,
+                flushed_after_target_slot: AtomicBool,
+            }
+            impl WarmWritesSink for AlwaysActiveSink {
+                fn on_event(&self, event: WarmWritesEvent) {
+                    match event {
+                        WarmWritesEvent::Batch { slots, .. } => {
+                            if slots.contains(&self.target) {
+                                self.saw_target_slot.store(true, Ordering::Release);
+                            }
+                        }
+                        WarmWritesEvent::CapturedDirty(_) => {}
+                        WarmWritesEvent::Flush => {
+                            if self.saw_target_slot.load(Ordering::Acquire) {
+                                self.flushed_after_target_slot
+                                    .store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                }
+                fn always_active(&self) -> bool {
+                    true
+                }
+            }
+            let eoa_target = Address::from_low_u64_be(0x99);
+            let mut tail_txs: Vec<Transaction> = (0u8..33)
+                .map(|i| signed_call(0x40 + i, eoa_target, 21_000))
+                .collect();
+            tail_txs.push(signed_call(0x70, storage_only_contract, 100_000));
+            let tail_block = Block {
+                header: header(),
+                body: ethrex_common::types::BlockBody {
+                    transactions: tail_txs,
+                    ommers: Vec::new(),
+                    withdrawals: None,
+                },
+            };
+            let always_sink = AlwaysActiveSink {
+                target: target_slot,
+                saw_target_slot: AtomicBool::new(false),
+                flushed_after_target_slot: AtomicBool::new(false),
+            };
+            let tail_cancelled = AtomicBool::new(false);
+            let tail_results = WarmedTxs::new(34);
+            let tail_store = SimpleWriteStore {
+                contract: storage_only_contract,
+                code: Code::from_bytecode(
+                    Bytes::from_static(&[0x60, 0x09, 0x60, 0x55, 0x55, 0x00]),
+                    &NativeCrypto,
+                ),
+            };
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap();
+            std::thread::scope(|s| {
+                let handle = s.spawn(|| {
+                    pool.install(|| {
+                        LEVM::warm_block(
+                            &tail_block,
+                            Arc::new(tail_store),
+                            VMType::L1,
+                            &NativeCrypto,
+                            &tail_cancelled,
+                            Some(&always_sink),
+                            Some(&tail_results),
+                            true,
+                            None,
+                            None,
+                        )
+                        .unwrap();
+                    });
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !always_sink
+                    .flushed_after_target_slot
+                    .load(Ordering::Acquire)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::yield_now();
+                }
+                tail_cancelled.store(true, Ordering::Release);
+                tail_results.finish();
+                handle.join().unwrap();
+            });
+            assert!(
+                always_sink.saw_target_slot.load(Ordering::Acquire),
+                "always_active() Wave-1 sink must receive tail warm_waves storage writes on warm hosts"
+            );
+            assert!(
+                always_sink
+                    .flushed_after_target_slot
+                    .load(Ordering::Acquire),
+                "always_active() Wave-1 sink must observe Flush after tail warm_waves slot batch"
+            );
         });
     }
 
