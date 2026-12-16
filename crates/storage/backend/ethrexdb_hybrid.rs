@@ -1119,9 +1119,7 @@ impl AutoSfltConfig {
     }
 
     fn from_env() -> Self {
-        let cpus = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1);
+        let cpus = ethrex_common::utils::effective_fast_cpus();
         Self::from_env_values(std::env::var("ETHREXDB_AUTO_SFLT").ok().as_deref(), cpus)
     }
 }
@@ -3170,7 +3168,10 @@ impl EthrexDbHybridBackend {
     ) -> Result<Self, StoreError> {
         let dir = path.to_path_buf();
         let rocks_cold_cache = (block_cache_size / 8).clamp(8 * 1024 * 1024, 64 * 1024 * 1024);
-        let rocks = Arc::new(RocksDBBackend::open(&dir, rocks_cold_cache)?);
+        let rocks = Arc::new(RocksDBBackend::open_archival_sidecar(
+            &dir,
+            rocks_cold_cache,
+        )?);
         rocks.drop_obsolete_cfs(&dir);
         // Safe to recover any incomplete pivot installation and remove leftover staging files
         // once RocksDB holds the exclusive datadir LOCK.
@@ -6414,12 +6415,21 @@ impl StorageBackend for EthrexDbHybridBackend {
             block_number,
             block_hash: H256(block_hash.0),
             per_acct: FxHashMap::with_capacity_and_hasher(512, Default::default()),
+            addr_hash_cache: ethrex_common::seeded_hash::SeededHashMap::with_capacity_and_hasher(
+                512,
+                Default::default(),
+            ),
+            slot_hash_cache: ethrex_common::seeded_hash::SeededHashMap::with_capacity_and_hasher(
+                1024,
+                Default::default(),
+            ),
             order: Vec::with_capacity(512),
             wave_dirty: Vec::with_capacity(64),
             batch_accts: Vec::with_capacity(64),
             batch_wave_slots: Vec::with_capacity(128),
             batch_acct_deltas: Vec::with_capacity(64),
             batch_spec_jobs: Vec::with_capacity(16),
+            prepared_update: None,
             io_is_direct: matches!(self.io_mode, EthrexDbIoMode::UringDirect),
             ira_cold_recommended: Arc::clone(&self.ira_cold_recommended),
             ira_prev_cache_misses: Arc::clone(&self.ira_prev_cache_misses),
@@ -6770,12 +6780,20 @@ struct EthrexDbV2Session<'a> {
     block_number: u64,
     block_hash: H256,
     per_acct: FxHashMap<AccountHash, V2SessionDelta>,
+    /// Per-session Keccak caches avoiding redundant `hash_address` / `hash_slot` recomputation
+    /// across hot contracts (Coinbase/USDT/USDC/WETH/pools) and common storage slots across
+    /// ~100+ streamed batches per block.
+    addr_hash_cache: ethrex_common::seeded_hash::SeededHashMap<ethrex_common::Address, AccountHash>,
+    slot_hash_cache: ethrex_common::seeded_hash::SeededHashMap<ethrex_common::H256, SlotHash>,
     order: Vec<AccountHash>,
     wave_dirty: Vec<AccountHash>,
     batch_accts: Vec<AccountHash>,
     batch_wave_slots: Vec<(AccountHash, SlotHash)>,
     batch_acct_deltas: Vec<(AccountHash, Option<AccountState>)>,
     batch_spec_jobs: Vec<V2ContractSpecJob>,
+    /// Pre-materialized [`FlatBlockUpdate`] built in pure memory by [`Self::prepare_finish`]
+    /// while overlapping with Core-0 post-execution validation before `v2_commit_gate`.
+    prepared_update: Option<FlatBlockUpdate>,
     io_is_direct: bool,
     ira_cold_recommended: Arc<std::sync::atomic::AtomicBool>,
     ira_prev_cache_misses: Arc<AtomicU64>,
@@ -6783,6 +6801,117 @@ struct EthrexDbV2Session<'a> {
 }
 
 impl EthrexDbV2Session<'_> {
+    fn ingest_compact_batch(&mut self, batch: &ethrex_common::types::CompactAccountUpdateBatch) {
+        assert!(
+            self.prepared_update.is_none(),
+            "ingest_compact_batch called after prepare_finish"
+        );
+        if batch.is_empty() {
+            return;
+        }
+
+        for upd in &batch.accounts {
+            let acct_hash = *self
+                .addr_hash_cache
+                .entry(upd.address)
+                .or_insert_with(|| hash_address(&upd.address.0));
+            let delta = self.per_acct.entry(acct_hash).or_insert_with(|| {
+                self.order.push(acct_hash);
+                V2SessionDelta::default()
+            });
+            if !delta.in_wave {
+                delta.in_wave = true;
+                self.wave_dirty.push(acct_hash);
+            }
+
+            if upd.removed {
+                delta.removed = true;
+                delta.was_removed_earlier = true;
+                delta.wiped = true;
+                delta.info = None;
+                delta.slots.clear();
+                delta.pending_wiped = false;
+                delta.pending_slots.clear();
+                continue;
+            }
+
+            if delta.removed {
+                delta.removed = false;
+            }
+
+            if upd.removed_storage {
+                delta.wiped = true;
+                delta.slots.clear();
+                delta.pending_wiped = true;
+                delta.pending_slots.clear();
+            }
+
+            if let Some(ref info) = upd.info {
+                delta.info = Some(convert_info_to_db(info));
+            } else if delta.was_removed_earlier && delta.info.is_none() {
+                // Match `collapse_account_updates_to_flat` and `store.rs`: any non-removed update
+                // following an earlier removal in the same block starts from default AccountState.
+                delta.info = Some(AccountState::default());
+            }
+
+            for &(raw_slot, val) in batch.storage_slice(upd) {
+                let slot_hash = *self
+                    .slot_hash_cache
+                    .entry(raw_slot)
+                    .or_insert_with(|| hash_slot(&raw_slot.0));
+                let opt = if val.is_zero() {
+                    None
+                } else {
+                    Some(convert_u256_to_db(val))
+                };
+                delta.slots.insert(slot_hash, opt);
+                delta.pending_slots.push((slot_hash, opt));
+            }
+        }
+    }
+
+    fn build_flat_block_update(&mut self) -> FlatBlockUpdate {
+        let order = std::mem::take(&mut self.order);
+        let mut accounts: Vec<(AccountHash, Option<AccountState>)> =
+            Vec::with_capacity(order.len());
+        let mut storage = Vec::new();
+        let mut wiped_storages: Vec<AccountHash> = Vec::new();
+
+        for acct_hash in order {
+            let Some(delta) = self.per_acct.remove(&acct_hash) else {
+                continue;
+            };
+            if delta.removed {
+                accounts.push((acct_hash, None));
+                wiped_storages.push(acct_hash);
+                continue;
+            }
+            if delta.wiped {
+                wiped_storages.push(acct_hash);
+            }
+            if let Some(st) = delta.info {
+                accounts.push((acct_hash, Some(st)));
+            }
+            if !delta.slots.is_empty() {
+                storage.push((acct_hash, delta.slots.into_iter().collect()));
+            }
+        }
+
+        // Free ingestion-only scratch allocations before `session.finish()` so they do not hold
+        // heap memory during post-gate merkleization.
+        let _ = std::mem::take(&mut self.wave_dirty);
+        let _ = std::mem::take(&mut self.addr_hash_cache);
+        let _ = std::mem::take(&mut self.slot_hash_cache);
+
+        FlatBlockUpdate {
+            parent: self.parent,
+            block_number: self.block_number,
+            block_hash: self.block_hash,
+            accounts,
+            storage,
+            wiped_storages,
+        }
+    }
     fn flush_wave(&mut self) {
         if self.wave_dirty.is_empty() {
             return;
@@ -6920,12 +7049,19 @@ impl InlineMerkleV2Session for EthrexDbV2Session<'_> {
     }
 
     fn push_updates(&mut self, updates: &[ethrex_common::types::AccountUpdate]) {
+        assert!(
+            self.prepared_update.is_none(),
+            "push_updates called after prepare_finish"
+        );
         if updates.is_empty() {
             return;
         }
 
         for upd in updates {
-            let acct_hash = hash_address(&upd.address.0);
+            let acct_hash = *self
+                .addr_hash_cache
+                .entry(upd.address)
+                .or_insert_with(|| hash_address(&upd.address.0));
             let delta = self.per_acct.entry(acct_hash).or_insert_with(|| {
                 self.order.push(acct_hash);
                 V2SessionDelta::default()
@@ -6965,12 +7101,15 @@ impl InlineMerkleV2Session for EthrexDbV2Session<'_> {
                 delta.info = Some(AccountState::default());
             }
 
-            for (raw_slot, val) in &upd.added_storage {
-                let slot_hash = hash_slot(&raw_slot.0);
+            for (&raw_slot, &val) in &upd.added_storage {
+                let slot_hash = *self
+                    .slot_hash_cache
+                    .entry(raw_slot)
+                    .or_insert_with(|| hash_slot(&raw_slot.0));
                 let opt = if val.is_zero() {
                     None
                 } else {
-                    Some(convert_u256_to_db(*val))
+                    Some(convert_u256_to_db(val))
                 };
                 delta.slots.insert(slot_hash, opt);
                 delta.pending_slots.push((slot_hash, opt));
@@ -6981,92 +7120,44 @@ impl InlineMerkleV2Session for EthrexDbV2Session<'_> {
     }
 
     fn push_compact_batch(&mut self, batch: &ethrex_common::types::CompactAccountUpdateBatch) {
+        assert!(
+            self.prepared_update.is_none(),
+            "push_compact_batch called after prepare_finish"
+        );
         if batch.is_empty() {
             return;
         }
-
-        for upd in &batch.accounts {
-            let acct_hash = hash_address(&upd.address.0);
-            let delta = self.per_acct.entry(acct_hash).or_insert_with(|| {
-                self.order.push(acct_hash);
-                V2SessionDelta::default()
-            });
-            if !delta.in_wave {
-                delta.in_wave = true;
-                self.wave_dirty.push(acct_hash);
-            }
-
-            if upd.removed {
-                delta.removed = true;
-                delta.was_removed_earlier = true;
-                delta.wiped = true;
-                delta.info = None;
-                delta.slots.clear();
-                delta.pending_wiped = false;
-                delta.pending_slots.clear();
-                continue;
-            }
-
-            if delta.removed {
-                delta.removed = false;
-            }
-
-            if upd.removed_storage {
-                delta.wiped = true;
-                delta.slots.clear();
-                delta.pending_wiped = true;
-                delta.pending_slots.clear();
-            }
-
-            if let Some(ref info) = upd.info {
-                delta.info = Some(convert_info_to_db(info));
-            } else if delta.was_removed_earlier && delta.info.is_none() {
-                // Match `collapse_account_updates_to_flat` and `store.rs`: any non-removed update
-                // following an earlier removal in the same block starts from default AccountState.
-                delta.info = Some(AccountState::default());
-            }
-
-            for (raw_slot, val) in batch.storage_slice(upd) {
-                let slot_hash = hash_slot(&raw_slot.0);
-                let opt = if val.is_zero() {
-                    None
-                } else {
-                    Some(convert_u256_to_db(*val))
-                };
-                delta.slots.insert(slot_hash, opt);
-                delta.pending_slots.push((slot_hash, opt));
-            }
-        }
-
+        self.ingest_compact_batch(batch);
         self.flush_wave();
+    }
+
+    fn push_compact_batch_buffered(
+        &mut self,
+        batch: &ethrex_common::types::CompactAccountUpdateBatch,
+    ) {
+        self.ingest_compact_batch(batch);
+    }
+
+    fn flush_buffered_wave(&mut self) {
+        assert!(
+            self.prepared_update.is_none(),
+            "flush_buffered_wave called after prepare_finish"
+        );
+        self.flush_wave();
+    }
+
+    fn prepare_finish(&mut self) {
+        if self.prepared_update.is_none() {
+            self.prepared_update = Some(self.build_flat_block_update());
+        }
     }
 
     fn finish(mut self: Box<Self>) -> Result<V2CommitOutput, StoreError> {
         self.fence_guard.verify_current()?;
-        let mut accounts: Vec<(AccountHash, Option<AccountState>)> =
-            Vec::with_capacity(self.order.len());
-        let mut storage = Vec::new();
-        let mut wiped_storages: Vec<AccountHash> = Vec::new();
-
-        for acct_hash in self.order {
-            let Some(delta) = self.per_acct.remove(&acct_hash) else {
-                continue;
-            };
-            if delta.removed {
-                accounts.push((acct_hash, None));
-                wiped_storages.push(acct_hash);
-                continue;
-            }
-            if delta.wiped {
-                wiped_storages.push(acct_hash);
-            }
-            if let Some(st) = delta.info {
-                accounts.push((acct_hash, Some(st)));
-            }
-            if !delta.slots.is_empty() {
-                storage.push((acct_hash, delta.slots.into_iter().collect()));
-            }
-        }
+        let update = self
+            .prepared_update
+            .take()
+            .unwrap_or_else(|| self.build_flat_block_update());
 
         if self.io_is_direct {
             let cur_misses = self.state_store.database().cache_stats().misses;
@@ -7077,17 +7168,7 @@ impl InlineMerkleV2Session for EthrexDbV2Session<'_> {
             self.ira_cold_recommended
                 .store(delta >= 128, Ordering::Relaxed);
         }
-        let receipt = self
-            .session
-            .finish(FlatBlockUpdate {
-                parent: self.parent,
-                block_number: self.block_number,
-                block_hash: self.block_hash,
-                accounts,
-                storage,
-                wiped_storages,
-            })
-            .map_err(map_db_err)?;
+        let receipt = self.session.finish(update).map_err(map_db_err)?;
 
         if std::env::var_os("ETHREXDB_M28_TELEMETRY").is_some() {
             let t = &receipt.session_telemetry;
@@ -8067,6 +8148,53 @@ mod tests {
         sroots_b.sort_by_key(|(h, _)| *h);
         assert_eq!(root_a, root_b);
         assert_eq!(sroots_a, sroots_b);
+
+        // Also verify buffered ingestion + prepare_finish() (including idempotent repeat call)
+        // produces the exact same root/storage roots AND dropping a prepared session without
+        // finish() leaves canonical head untouched!
+        let dir_c = tempfile::TempDir::new().unwrap();
+        let backend_c = EthrexDbHybridBackend::open(dir_c.path(), 16 * 1024 * 1024).unwrap();
+        let p_root_c = backend_c.inline_merkle_v2_head_root().unwrap();
+        let (r1_c, _, _) = backend_c
+            .commit_flat_v2_block(0, H256::zero(), p_root_c, 1, b1_hash, None, &seed_updates)
+            .unwrap();
+        assert_eq!(r1_c, r1_a);
+
+        // 1) Prepared but aborted session (after flushing a non-empty speculative wave +
+        // buffering a trailing wave without flushing) must NOT advance canonical head.
+        {
+            let mut sess_abort = backend_c
+                .begin_inline_merkle_v2_session(1, b1_hash, r1_c, 2, b2_hash, None)
+                .unwrap();
+            sess_abort.push_compact_batch_buffered(&batch0);
+            sess_abort.push_compact_batch_buffered(&batch1);
+            sess_abort.flush_buffered_wave();
+            sess_abort.push_compact_batch_buffered(&batch2);
+            sess_abort.prepare_finish();
+            sess_abort.prepare_finish(); // idempotent
+            drop(sess_abort);
+        }
+        assert_eq!(backend_c.inline_merkle_v2_head_root(), Some(r1_c));
+        assert_eq!(
+            backend_c.inline_merkle_v2_head_block(),
+            Some((1, b1_hash, r1_c))
+        );
+
+        // 2) Prepared and committed session (with a real flushed speculative wave + skipped final
+        // wave right before prepare_finish) matches push_updates / push_compact_batch bit-for-bit.
+        let mut sess_c = backend_c
+            .begin_inline_merkle_v2_session(1, b1_hash, r1_c, 2, b2_hash, None)
+            .unwrap();
+        sess_c.push_compact_batch_buffered(&batch0);
+        sess_c.push_compact_batch_buffered(&batch1);
+        sess_c.flush_buffered_wave();
+        sess_c.push_compact_batch_buffered(&batch2);
+        // Skip final flush_buffered_wave() right before prepare_finish() just like run_merkleization_v2.
+        sess_c.prepare_finish();
+        let (root_c, mut sroots_c, _) = sess_c.finish().unwrap();
+        sroots_c.sort_by_key(|(h, _)| *h);
+        assert_eq!(root_c, root_a);
+        assert_eq!(sroots_c, sroots_a);
     }
 
     #[test]

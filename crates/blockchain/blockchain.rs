@@ -8848,70 +8848,105 @@ impl Blockchain {
         let mut prior_storage_roots: Vec<(Address, H256)> = Vec::new();
         let mut recorded_prior: FxHashSet<Address> = Default::default();
 
-        while let Ok(mut batch) = rx.recv() {
-            let current_length = queue_length.fetch_sub(1, Ordering::Acquire);
-            *max_queue_length = current_length.max(*max_queue_length);
-            if batch.is_empty() {
-                continue;
-            }
-            if let Some(acc) = &mut accumulator {
-                for update in &batch.accounts {
-                    let slots = batch.storage_slice(update);
-                    match acc.entry(update.address) {
-                        Entry::Vacant(e) => {
-                            e.insert(update.to_account_update(slots));
+        let mut rx_disconnected = false;
+        while !rx_disconnected {
+            let first_batch = match rx.recv() {
+                Ok(batch) => batch,
+                Err(_) => break,
+            };
+            let mut buffered_for_v2 = false;
+            let mut cur_batch = Some(first_batch);
+            while let Some(mut batch) = cur_batch.take() {
+                let current_length = queue_length.fetch_sub(1, Ordering::Acquire);
+                *max_queue_length = current_length.max(*max_queue_length);
+                if !batch.is_empty() {
+                    if let Some(acc) = &mut accumulator {
+                        for update in &batch.accounts {
+                            let slots = batch.storage_slice(update);
+                            match acc.entry(update.address) {
+                                Entry::Vacant(e) => {
+                                    e.insert(update.to_account_update(slots));
+                                }
+                                Entry::Occupied(mut e) => {
+                                    e.get_mut().merge_compact(update, slots);
+                                }
+                            }
                         }
-                        Entry::Occupied(mut e) => {
-                            e.get_mut().merge_compact(update, slots);
+                    }
+                    for update in &mut batch.accounts {
+                        let code = update.code.take();
+                        if update.removed {
+                            if !latest_code_by_account.is_empty() {
+                                latest_code_by_account.remove(&update.address);
+                            }
+                        } else if let Some(info) = update.info.as_ref() {
+                            if info.code_hash == *EMPTY_KECCAK_HASH {
+                                if !latest_code_by_account.is_empty() {
+                                    latest_code_by_account.remove(&update.address);
+                                }
+                            } else if let Some(code) = code {
+                                latest_code_by_account
+                                    .insert(update.address, (info.code_hash, code));
+                            } else if let Some((prev_hash, _)) =
+                                latest_code_by_account.get(&update.address)
+                                && *prev_hash != info.code_hash
+                            {
+                                latest_code_by_account.remove(&update.address);
+                            }
                         }
+                        if report_storage_roots
+                            && (update.removed || update.removed_storage)
+                            && recorded_prior.insert(update.address)
+                        {
+                            let prev_root =
+                                match parent_trie_ctx.get_flat_account_typed(update.address)? {
+                                    Some(st) => st.storage_root,
+                                    None => *EMPTY_TRIE_HASH,
+                                };
+                            prior_storage_roots.push((update.address, prev_root));
+                        }
+                    }
+                    if let Some(session) = v2_session.as_mut() {
+                        session.push_compact_batch_buffered(&batch);
+                        buffered_for_v2 = true;
+                        if let Some(batches) = &mut flat_write_batches {
+                            batches.push(Arc::new(batch.into_frozen()));
+                        }
+                    } else {
+                        let updates = if let Some(batches) = &mut flat_write_batches {
+                            let updates = batch.to_account_updates();
+                            batches.push(Arc::new(batch.into_frozen()));
+                            updates
+                        } else {
+                            batch.into_account_updates()
+                        };
+                        all_updates.extend(updates);
+                    }
+                }
+                match rx.try_recv() {
+                    Ok(next) => cur_batch = Some(next),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        rx_disconnected = true;
+                        break;
                     }
                 }
             }
-            for update in &mut batch.accounts {
-                let code = update.code.take();
-                if update.removed {
-                    if !latest_code_by_account.is_empty() {
-                        latest_code_by_account.remove(&update.address);
-                    }
-                } else if let Some(info) = update.info.as_ref() {
-                    if info.code_hash == *EMPTY_KECCAK_HASH {
-                        if !latest_code_by_account.is_empty() {
-                            latest_code_by_account.remove(&update.address);
-                        }
-                    } else if let Some(code) = code {
-                        latest_code_by_account.insert(update.address, (info.code_hash, code));
-                    } else if let Some((prev_hash, _)) = latest_code_by_account.get(&update.address)
-                        && *prev_hash != info.code_hash
-                    {
-                        latest_code_by_account.remove(&update.address);
-                    }
-                }
-                if report_storage_roots
-                    && (update.removed || update.removed_storage)
-                    && recorded_prior.insert(update.address)
-                {
-                    let prev_root = match parent_trie_ctx.get_flat_account_typed(update.address)? {
-                        Some(st) => st.storage_root,
-                        None => *EMPTY_TRIE_HASH,
-                    };
-                    prior_storage_roots.push((update.address, prev_root));
-                }
+            // Coalesce bursty batches into a single wave, INCLUDING the final wave when `rx`
+            // disconnects so `ethrexdb-v2-*` workers immediately start prefetching and hashing
+            // the trailing txs' storage roots during Core-0's post-tx validation window
+            // (`receipts_hasher.finish()`, `finish_all_requests_levm`, header checks).
+            if buffered_for_v2 && let Some(session) = v2_session.as_mut() {
+                session.flush_buffered_wave();
             }
-            if let Some(session) = v2_session.as_mut() {
-                session.push_compact_batch(&batch);
-                if let Some(batches) = &mut flat_write_batches {
-                    batches.push(Arc::new(batch.into_frozen()));
-                }
-            } else {
-                let updates = if let Some(batches) = &mut flat_write_batches {
-                    let updates = batch.to_account_updates();
-                    batches.push(Arc::new(batch.into_frozen()));
-                    updates
-                } else {
-                    batch.into_account_updates()
-                };
-                all_updates.extend(updates);
-            }
+        }
+
+        // Pure-memory pre-finalization (materializing `FlatBlockUpdate` and freeing per-session
+        // hash caches) runs BEFORE `v2_commit_gate` so it overlaps Core-0 post-tx validation
+        // (`receipts_hasher.finish()`, `finish_all_requests_levm`, header checks) without
+        // publishing or mutating any database state.
+        if let Some(session) = v2_session.as_mut() {
+            session.prepare_finish();
         }
 
         // Require an explicit completion signal before committing. If execution or post-execution
