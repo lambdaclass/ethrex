@@ -5181,9 +5181,11 @@ impl FlatStorageHashIndex {
         }
     }
 
-    /// Conservative O(1) heap-memory estimate (bytes) covering hash-table buckets plus per-node
-    /// `Nibbles` and `SubtrieSummary` heap allocations. Used by `flat_healing` to enforce an
-    /// aggregate byte ceiling across retained and prefetched contract hash indexes.
+    /// Conservative O(1) lifetime upper-bound heap-memory estimate (bytes) covering hash-table
+    /// buckets, per-node `Nibbles`/`SubtrieSummary` heap payloads, AND worst-case future
+    /// `dirty_leaves` + `dirty_prefixes` set growth over the entire healing lifetime of this
+    /// index (so subsequent invalidations during healing can never push aggregate memory past the
+    /// byte ceiling admitted at prep time).
     pub fn approx_memory_bytes(&self) -> usize {
         let map_table = self.nodes.capacity().saturating_mul(
             std::mem::size_of::<(Nibbles, (H256, SubtrieSummary))>().saturating_add(16),
@@ -5193,11 +5195,18 @@ impl FlatStorageHashIndex {
             .capacity()
             .saturating_add(self.dirty_prefixes.capacity())
             .saturating_mul(std::mem::size_of::<Nibbles>().saturating_add(16));
+        // Reserve worst-case dirty-set growth assuming up to 100% of `nodes` become dirty
+        // (2 sets × 2x hash-table load factor × (size_of::<Nibbles>() + 16 + inline path bytes)).
+        let worst_case_dirty_growth = self.nodes.len().saturating_mul(
+            std::mem::size_of::<Nibbles>()
+                .saturating_add(48)
+                .saturating_mul(4),
+        );
         // Conservative per-node heap allowance for key/rel_path/ext_prefix Nibbles + Single value Vecs.
         let entry_heap = self.nodes.len().saturating_mul(160);
         std::mem::size_of::<Self>()
             .saturating_add(map_table)
-            .saturating_add(dirty_tables)
+            .saturating_add(dirty_tables.max(worst_case_dirty_growth))
             .saturating_add(entry_heap)
     }
 

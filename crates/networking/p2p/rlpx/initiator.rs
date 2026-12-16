@@ -52,6 +52,11 @@ const FALLBACK_CONCURRENT_RAMP_DIALS: usize = 96;
 /// previous outbound attempt has always exited before the same identity can be dialed again.
 const ENDPOINT_DIAL_DEDUP_WINDOW: Duration = Duration::from_secs(25);
 
+/// Minimum free process file descriptors kept reserved before opening additional outbound ramp
+/// dial sockets so concurrent flat-staging scans + RocksDB never hit `EMFILE` under tight limits
+/// (e.g. `ulimit -n 1024`).
+const RAMP_DIAL_FD_HEADROOM_FLOOR: usize = 64;
+
 fn read_soft_nofile_limit() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -66,6 +71,36 @@ fn read_soft_nofile_limit() -> Option<u64> {
             }
         }
         None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Live available outbound dial headroom above [`RAMP_DIAL_FD_HEADROOM_FLOOR`] on Linux.
+/// Returns `None` on non-Linux or when limits are unavailable, falling back to the semaphore cap.
+fn live_ramp_dial_fd_headroom() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let soft = match read_soft_nofile_limit() {
+            Some(s) => s,
+            None => return Some(0),
+        };
+        if soft == u64::MAX {
+            return Some(usize::MAX);
+        }
+        let open = match std::fs::read_dir("/proc/self/fd") {
+            Ok(iter) => iter.count(),
+            // Failing to open `/proc/self/fd` on Linux can itself indicate `EMFILE`: fail closed.
+            Err(_) => return Some(0),
+        };
+        let soft_usize = usize::try_from(soft).unwrap_or(usize::MAX);
+        Some(
+            soft_usize
+                .saturating_sub(open)
+                .saturating_sub(RAMP_DIAL_FD_HEADROOM_FLOOR),
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -252,10 +287,16 @@ impl RLPxInitiator {
             self.ramp = None;
         }
         let budget = if let Some(ramp) = &self.ramp {
-            ramp.budget(
+            let raw = ramp.budget(
                 self.context.table.target_peers_completion().await?,
                 remaining_slots,
-            )
+            );
+            // Coordinate outbound dial admission with live process FD headroom so ramp dials
+            // pause cleanly rather than triggering `EMFILE` when staging readers hold FDs.
+            match live_ramp_dial_fd_headroom() {
+                Some(fd_cap) => raw.min(fd_cap),
+                None => raw,
+            }
         } else {
             1
         };

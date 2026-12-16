@@ -2077,11 +2077,15 @@ impl PeerTableServer {
                     }
                 } else {
                     let passes_filter = self.filter.accepts(&node_record);
-                    let mut contact = Contact::new(node, DiscoveryProtocol::Discv5);
+                    let mut contact = Contact::new(node.clone(), DiscoveryProtocol::Discv5);
                     contact.passes_filter = Some(passes_filter);
                     contact.record = Some(node_record);
                     self.insert_contact(node_id, contact);
                     if has_snap && passes_filter {
+                        // Refresh endpoint in `connection_pool` so a previously K-bucket-evicted
+                        // contact with a newer ENR updates its stored IP/port instead of keeping
+                        // a stale entry.
+                        self.connection_pool.insert(node_id, node);
                         self.record_known_snap_candidate(node_id);
                         self.enqueue_snap_priority(node_id);
                     }

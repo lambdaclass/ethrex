@@ -1761,13 +1761,13 @@ fn pop_storage_prep_slot_batches(
     slot_batches
 }
 
-/// Maximum aggregate estimated memory (bytes) held across all retained foreground and prefetched
-/// `FlatStorageHashIndex` structures during storage healing (`256 MiB`: up to `192 MiB` foreground
-/// and `64 MiB` background prefetch, preventing multi-GiB spikes if 512 mega-contracts each
-/// populate 65,536 depth-4 buckets while always admitting at least 1 contract so progress never
-/// stalls).
-const MAX_STORAGE_HEAL_FG_INDEX_BYTES: usize = 192 * 1024 * 1024;
-const MAX_STORAGE_HEAL_PREFETCH_INDEX_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum aggregate lifetime estimated memory (bytes) held across all retained foreground and
+/// prefetched `FlatStorageHashIndex` structures during storage healing (`208 MiB`: up to
+/// `160 MiB` foreground and `48 MiB` background prefetch, leaving `48 MiB` headroom inside the
+/// `256 MiB` total ceiling for in-flight concurrent index construction while always admitting at
+/// least 1 contract so progress never stalls).
+const MAX_STORAGE_HEAL_FG_INDEX_BYTES: usize = 160 * 1024 * 1024;
+const MAX_STORAGE_HEAL_PREFETCH_INDEX_BYTES: usize = 48 * 1024 * 1024;
 
 /// Compute `(outer_wave_width, heavy_nibble_budget)` for storage-healing index prep.
 ///
@@ -1855,6 +1855,25 @@ fn run_storage_prep_batch_blocking(
         .unwrap_or(4);
     let peak_runs = st.max_shard_runs().max(PEAK_HEALING_RUNS_PER_SHARD);
     while !paired_slots.is_empty() {
+        // Stop launching further waves immediately once byte/prep budget or staleness has tripped
+        // (prevents hashing additional mega-contracts only to reject and re-queue them).
+        if budget_flag.load(Ordering::Acquire)
+            || stale_flag.load(Ordering::Acquire)
+            || cancel_flag
+                .as_deref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+            || ready_total.load(Ordering::Acquire) >= remaining_slots
+            || (has_ready.load(Ordering::Acquire)
+                && ready_bytes.load(Ordering::Acquire) >= remaining_index_bytes)
+        {
+            for (slot, cands, mut stor_cache) in paired_slots.drain(..) {
+                if !retain_caches {
+                    stor_cache.clear();
+                }
+                slot_res.push(Ok((slot, Vec::new(), cands, Vec::new(), stor_cache)));
+            }
+            break;
+        }
         let free_cache_slots = st
             .live_available_fd_headroom()
             .checked_div(peak_runs)
@@ -1886,6 +1905,7 @@ fn run_storage_prep_batch_blocking(
                     while let Some((account_hash, storage_root)) = idx_iter.next() {
                         let ready_now = ready_total.load(Ordering::Acquire);
                         if ready_now >= remaining_slots
+                            || budget_flag.load(Ordering::Acquire)
                             || (has_ready.load(Ordering::Acquire)
                                 && ready_bytes.load(Ordering::Acquire) >= remaining_index_bytes)
                         {

@@ -79,6 +79,7 @@ fn root_label<'a>(txt: &'a str, key: &str) -> Option<(&'a str, u64)> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct WalkResult {
     submitted: usize,
+    queries_used: usize,
     stopped_by_caller: bool,
 }
 
@@ -223,13 +224,22 @@ async fn walk_domain_bounded(
         return WalkResult::default();
     };
     let roots = lookup_before(&resolver, domain.into(), deadline).await;
+    let mut queries_used: usize = 1;
     let mut budget = max_queries.saturating_sub(1);
     let Some((root, root_seq)) = roots.iter().find_map(|s| root_label(s, KEY)) else {
-        return WalkResult::default();
+        return WalkResult {
+            submitted: 0,
+            queries_used,
+            stopped_by_caller: false,
+        };
     };
     if !state.accept_root_seq(domain_idx, root_seq) {
         debug!(domain, root_seq, "Rejected rolled-back EIP-1459 DNS root");
-        return WalkResult::default();
+        return WalkResult {
+            submitted: 0,
+            queries_used,
+            stopped_by_caller: false,
+        };
     }
     let mut pending = vec![root.to_owned()];
     let mut seen = HashSet::from([root.to_owned()]);
@@ -239,6 +249,7 @@ async fn walk_domain_bounded(
         let take = pending.len().min(DNS_CONCURRENCY).min(budget);
         let batch = pending.split_off(pending.len().saturating_sub(take));
         budget = budget.saturating_sub(take);
+        queries_used = queries_used.saturating_add(take);
         let mut replies = stream::iter(batch)
             .map(|label| {
                 let resolver = &resolver;
@@ -251,6 +262,9 @@ async fn walk_domain_bounded(
             })
             .buffer_unordered(DNS_CONCURRENCY);
         while let Some(reply) = replies.next().await {
+            if Instant::now() >= deadline {
+                break;
+            }
             let Some(txt) = reply else { continue };
             if let Some(list) = txt.strip_prefix("enrtree-branch:") {
                 let mut children = list
@@ -272,6 +286,7 @@ async fn walk_domain_bounded(
                     if !emit(record) {
                         return WalkResult {
                             submitted: count,
+                            queries_used,
                             stopped_by_caller: true,
                         };
                     }
@@ -279,6 +294,7 @@ async fn walk_domain_bounded(
                     if count >= max_records {
                         return WalkResult {
                             submitted: count,
+                            queries_used,
                             stopped_by_caller: false,
                         };
                     }
@@ -288,6 +304,7 @@ async fn walk_domain_bounded(
     }
     WalkResult {
         submitted: count,
+        queries_used,
         stopped_by_caller: false,
     }
 }
@@ -330,14 +347,15 @@ async fn walk_bounded(
         return primary;
     }
     let remaining_records = max_records.saturating_sub(primary.submitted);
-    if remaining_records == 0 || secondary_queries == 0 || Instant::now() >= round_deadline {
+    let remaining_queries = max_queries.saturating_sub(primary.queries_used);
+    if remaining_records == 0 || remaining_queries == 0 || Instant::now() >= round_deadline {
         return primary;
     }
     let secondary = walk_domain_bounded(
         ALL_DOMAIN,
         1,
         true,
-        secondary_queries,
+        remaining_queries,
         remaining_records,
         round_deadline,
         state,
@@ -346,6 +364,7 @@ async fn walk_bounded(
     .await;
     WalkResult {
         submitted: primary.submitted.saturating_add(secondary.submitted),
+        queries_used: primary.queries_used.saturating_add(secondary.queries_used),
         stopped_by_caller: secondary.stopped_by_caller,
     }
 }
@@ -425,10 +444,13 @@ pub(crate) async fn bootstrap_and_maintain(table: PeerTable, blockchain: Arc<Blo
 
             // If both signed trees yielded zero new/newer records without caller cancellation,
             // clear the identity dedup map (preserving per-domain root sequence rollback guards!),
-            // re-prioritize eligible snap contacts, and re-probe within the remaining round deadline.
+            // re-prioritize eligible snap contacts, and re-probe strictly within the remaining
+            // round query budget and shared round deadline.
+            let remaining_round_queries = max_queries.saturating_sub(first_res.queries_used);
             if !first_res.stopped_by_caller
                 && submitted == 0
                 && !walk_state.seen_identities.is_empty()
+                && remaining_round_queries > 0
                 && Instant::now() < round_deadline
             {
                 walk_state.seen_identities.clear();
@@ -441,7 +463,7 @@ pub(crate) async fn bootstrap_and_maintain(table: PeerTable, blockchain: Arc<Blo
                     true
                 };
                 let _ = walk_bounded(
-                    max_queries / 2,
+                    remaining_round_queries,
                     max_records,
                     round_deadline,
                     &mut walk_state,
