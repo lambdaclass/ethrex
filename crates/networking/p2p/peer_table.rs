@@ -1201,8 +1201,8 @@ impl PeerTableServer {
     ) -> Option<SnapPeerSelection> {
         #[cfg(all(test, feature = "rocksdb"))]
         SELECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let candidates = self.snap_candidate_ids(&msg.capabilities, &msg.excluded);
-        let (peer_id, tuning, guard) = msg.scheduler.select_peer_with_reservation(
+        let candidates = self.snap_candidates_with_capacity(&msg.capabilities, &msg.excluded);
+        let (peer_id, tuning, guard) = msg.scheduler.select_peer_with_reservation_and_capacity(
             &candidates,
             msg.reservation,
             Instant::now(),
@@ -1554,13 +1554,30 @@ impl PeerTableServer {
     }
 
     fn snap_candidate_ids(&self, capabilities: &[Capability], excluded: &[H256]) -> Vec<H256> {
+        self.snap_candidates_with_capacity(capabilities, excluded)
+            .into_iter()
+            .filter(|(_, rem)| *rem > 0)
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    fn snap_candidates_with_capacity(
+        &self,
+        capabilities: &[Capability],
+        excluded: &[H256],
+    ) -> Vec<(H256, usize)> {
         // SnapPeerScheduler owns quarantine/ban expiration windows for snap selection,
-        // so we do not permanently filter peers here on MIN_SCORE_CRITICAL.
+        // so we do not permanently filter peers here on MIN_SCORE_CRITICAL. Keep peers with
+        // `remaining_permits == 0` in the snapshot so reservation accounting still sees their
+        // in-flight Snap slots without allowing them to be selected for new dispatches.
         self.peers
             .iter()
             .filter_map(|(id, peer_data)| {
+                let remaining_permits = usize::try_from(
+                    MAX_CONCURRENT_REQUESTS_PER_PEER.saturating_sub(peer_data.requests),
+                )
+                .unwrap_or(0);
                 if excluded.contains(id)
-                    || peer_data.requests >= MAX_CONCURRENT_REQUESTS_PER_PEER
                     || peer_data.connection.is_none()
                     || !capabilities
                         .iter()
@@ -1568,7 +1585,7 @@ impl PeerTableServer {
                 {
                     None
                 } else {
-                    Some(*id)
+                    Some((*id, remaining_permits))
                 }
             })
             .collect()

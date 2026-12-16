@@ -100,8 +100,10 @@ const MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB: usize = 96 * 1024;
 /// snapshots = `~521–556 MiB` logical transient budget.
 const MAX_STORAGE_WRITER_INFLIGHT_FLUSH_KIB: usize = 192 * 1024;
 
-/// Minimum actual eligible snap peer request slots reserved for concurrent `GetAccountRange`
-/// traffic when speculative `EarlyFlatStoragePipeline` dispatches background storage batches.
+/// Target actual eligible snap peer request slots reserved for concurrent `GetAccountRange`
+/// traffic when speculative `EarlyFlatStoragePipeline` dispatches background storage batches
+/// (keeps `>= 8` free when total eligible capacity `>= 16`, half of real eligible slots for
+/// degraded pools of `2..=15` slots, and yields to starved primary callers on 1-slot pools).
 const EARLY_STORAGE_ACCOUNT_RESERVED_SLOTS: usize = 8;
 
 /// Number of trie nodes buffered per shard before issuing a RocksDB/Store write batch.
@@ -452,7 +454,8 @@ impl ParallelFlatStorageWriters {
             Default::default();
         let mut handles = Vec::with_capacity(SHARD_COUNT);
         // Bound concurrent replacement scans across all 16 shard writers to at most 4
-        // (<= 4 * 64 = 256 open segment FDs) so `ulimit -n 1024` can never hit EMFILE.
+        // (<= 4 * 64 = 256 open segment FDs from replacement scans alone; total process FD
+        // headroom is coordinated with other staging consumers via `SnapFlatStaging::reserve_fds`).
         let replace_scan_sem = Arc::new(tokio::sync::Semaphore::new(4));
         // Shared byte-budget semaphores (1 KiB permits):
         // - `queue_mem_sem`: <= 96 MiB unique queued `Arc<[(H256, U256)]>` payloads across 16 channels
@@ -1533,55 +1536,80 @@ type GroupedMemoryAccounts = (Vec<FlatStorageGroup>, Vec<Vec<StorageInterval>>, 
 
 /// Pop up to `max_accounts` pending contracts from `roots.accounts_with_storage_root` (preserving
 /// any existing partial intervals), deduplicating identical roots in-place via sorted `Vec`.
+/// Resolves any uncached staged account roots inside `staging.spawn_blocking_guarded` so Tokio
+/// async executor threads never block on disk I/O or FD-budget waits.
 /// Returns `(ordered_groups, group_intervals, reused_count)`.
-fn pop_and_group_memory_accounts(
+async fn pop_and_group_memory_accounts(
     roots: &mut AccountStorageRoots,
-    staging: &SnapFlatStaging,
+    staging: &Arc<SnapFlatStaging>,
     active_accounts: &FxHashSet<H256>,
     max_accounts: usize,
 ) -> Result<GroupedMemoryAccounts, SnapError> {
     let mut reused = 0u64;
     let mut to_remove: Vec<H256> = Vec::new();
     let cap = roots.accounts_with_storage_root.len().min(max_accounts);
-    let mut pairs: Vec<(H256, H256, Vec<StorageInterval>)> = Vec::with_capacity(cap);
-    let mut acct_cache = AccountShardReaderCache::new();
+    let mut candidates: Vec<(H256, Option<H256>, Vec<StorageInterval>)> = Vec::with_capacity(cap);
+    let mut missing_accounts: Vec<H256> = Vec::new();
 
     for (&account, (known_root, intervals)) in &roots.accounts_with_storage_root {
         if active_accounts.contains(&account) {
             continue;
         }
+        if known_root.is_none() {
+            missing_accounts.push(account);
+        }
+        candidates.push((account, *known_root, intervals.clone()));
+        if candidates.len() >= max_accounts {
+            break;
+        }
+    }
+
+    let resolved_missing: FxHashMap<H256, H256> = if missing_accounts.is_empty() {
+        FxHashMap::default()
+    } else {
+        staging
+            .spawn_blocking_guarded(move |st| {
+                let mut acct_cache = AccountShardReaderCache::new();
+                let mut resolved =
+                    FxHashMap::with_capacity_and_hasher(missing_accounts.len(), Default::default());
+                for account in missing_accounts {
+                    let root = st
+                        .get_account_cached(&mut acct_cache, account)?
+                        .map(|st| st.storage_root)
+                        .ok_or_else(|| {
+                            SyncError::FileSystem(
+                                "missing staged account while grouping storage ranges".into(),
+                            )
+                        })?;
+                    resolved.insert(account, root);
+                }
+                Ok(resolved)
+            })
+            .await
+            .map_err(|e| SnapError::InternalError(e.to_string()))?
+    };
+
+    let mut pairs: Vec<(H256, H256, Vec<StorageInterval>)> = Vec::with_capacity(candidates.len());
+    for (account, known_root, intervals) in candidates {
         let root = match known_root {
-            Some(root) => *root,
-            None => staging
-                .get_account_cached(&mut acct_cache, account)
-                .map_err(|e| SnapError::InternalError(e.to_string()))?
-                .map(|st| st.storage_root)
-                .ok_or_else(|| {
-                    SnapError::InternalError(
-                        "missing staged account while grouping storage ranges".into(),
-                    )
-                })?,
+            Some(root) => root,
+            None => resolved_missing.get(&account).copied().ok_or_else(|| {
+                SnapError::InternalError(
+                    "missing staged account while grouping storage ranges".into(),
+                )
+            })?,
         };
         if root == *ethrex_common::constants::EMPTY_TRIE_HASH {
             to_remove.push(account);
-            if to_remove.len() >= max_accounts {
-                break;
-            }
             continue;
         }
         if intervals.is_empty() && roots.is_verified_for_root(account, root) {
             to_remove.push(account);
             reused = reused.saturating_add(1);
-            if to_remove.len() >= max_accounts {
-                break;
-            }
             continue;
         }
         to_remove.push(account);
-        pairs.push((root, account, intervals.clone()));
-        if pairs.len() >= max_accounts {
-            break;
-        }
+        pairs.push((root, account, intervals));
     }
 
     for acct in to_remove {
@@ -2029,7 +2057,8 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                         staging,
                         &slab.active_accounts,
                         mem_cap,
-                    )?;
+                    )
+                    .await?;
                     stats.accounts_reused = stats.accounts_reused.saturating_add(reused);
                     if !groups.is_empty() {
                         admitted_from_mem = groups
@@ -3504,8 +3533,10 @@ impl EarlyFlatStoragePipeline {
                 verified_roots: VerifiedStorageRoots::with_spill_dir(spill_dir),
                 stats: StorageIngestStats::default(),
             };
-            // Bounded VecDeque (~16 MiB RAM) holds incoming contracts while grouping duplicate
-            // storage roots into shared fetches without back-pressuring account downloads.
+            // Bounded VecDeque (4 MiB raw `(H256, H256)` pair payload; ~12–16 MiB logical footprint
+            // together with auxiliary `queued_accounts` and `latest_desired` tracking maps) holds
+            // incoming contracts while grouping duplicate storage roots without back-pressuring
+            // account downloads.
             const MAX_EARLY_PENDING: usize = 65_536;
             const HANDOFF_DRAIN_DEADLINE: Duration = Duration::from_secs(2);
             let mut pending: VecDeque<(H256, H256)> = VecDeque::new();

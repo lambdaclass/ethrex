@@ -28,7 +28,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Instant;
 
@@ -107,13 +107,13 @@ const FD_PROBE_SUPPORTED: bool = cfg!(target_os = "linux");
 /// sockets, EthrexDB, and compaction bursts, allows holding up to `MAX_RUNS_PER_SHARD` (`48`)
 /// original writing FDs per shard (`<= 1,536` FDs across 32 shards), eliminating thousands of
 /// mid-download `fdatasync()` barriers while still checking every surviving segment's original
-/// writing FD (`errseq_t`) in parallel during `save_manifest()`. If free FD headroom shrinks
-/// below the safety reserve — or if `/proc/self/fd` enumeration fails on Linux (which can itself
-/// signal `EMFILE`) — tightens immediately down to `0..=8` and triggers a cross-shard drain BEFORE
-/// creating new segments or opening compaction inputs.
+/// writing FD (`errseq_t`) in parallel during `commit_manifest()`. If free FD headroom shrinks
+/// below the safety reserve — or if `/proc/self/limits` or `/proc/self/fd` probing fails on Linux
+/// (which can itself signal `EMFILE`) — tightens immediately down to `0..=8` and triggers a
+/// cross-shard drain BEFORE creating new segments or opening compaction inputs.
 #[inline]
 fn unsynced_fd_cap_for_headroom(
-    soft_limit: u64,
+    soft_limit: Option<u64>,
     open_fds: Option<u64>,
     fd_probe_supported: bool,
 ) -> usize {
@@ -121,10 +121,10 @@ fn unsynced_fd_cap_for_headroom(
     const CRITICAL_FD_FLOOR: u64 = 1_024;
     const LOW_LIMIT_FD_FLOOR: u64 = 512;
 
-    match open_fds {
-        Some(open) => {
-            let available = soft_limit.saturating_sub(open);
-            if soft_limit >= 8_192 {
+    match (soft_limit, open_fds) {
+        (Some(soft), Some(open)) => {
+            let available = soft.saturating_sub(open);
+            if soft >= 8_192 {
                 if available >= HIGH_FD_RESERVE {
                     MAX_RUNS_PER_SHARD
                 } else if available < CRITICAL_FD_FLOOR {
@@ -140,9 +140,10 @@ fn unsynced_fd_cap_for_headroom(
                 MAX_UNSYNCED_FDS_PER_SHARD
             }
         }
-        None => {
+        _ => {
             if fd_probe_supported {
-                // On Linux, failing to open `/proc/self/fd` can mean `EMFILE`: drain immediately.
+                // On Linux, failing to open `/proc/self/limits` or `/proc/self/fd` can mean
+                // `EMFILE`: drain immediately.
                 0
             } else {
                 MAX_UNSYNCED_FDS_PER_SHARD
@@ -251,8 +252,9 @@ impl VerifiedCodeSet {
 }
 
 /// Read the current process's soft `RLIMIT_NOFILE` limit without `unsafe`.
-/// Returns a conservative `1024` fallback on non-Linux or parse failure.
-fn process_nofile_soft_limit() -> u64 {
+/// Returns `None` on non-Linux or if `/proc/self/limits` cannot be opened/parsed (avoiding any
+/// silent `1024` fallback on Linux that could overestimate a genuinely lower limit or mask `EMFILE`).
+fn process_nofile_soft_limit() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         if let Ok(contents) = std::fs::read_to_string("/proc/self/limits") {
@@ -261,16 +263,16 @@ fn process_nofile_soft_limit() -> u64 {
                     && let Some(soft_str) = rest.split_whitespace().next()
                 {
                     if soft_str == "unlimited" {
-                        return u64::MAX;
+                        return Some(u64::MAX);
                     }
                     if let Ok(limit) = soft_str.parse::<u64>() {
-                        return limit;
+                        return Some(limit);
                     }
                 }
             }
         }
     }
-    1024
+    None
 }
 
 /// Count currently open file descriptors for this process without `unsafe`.
@@ -290,6 +292,48 @@ fn process_open_fd_count() -> Option<u64> {
     }
 }
 
+/// Compute effective remaining transient FD headroom for [`SnapFlatStaging::reserve_fds`].
+///
+/// - When `fd_probe_supported == true` (Linux): requires BOTH `soft_limit` and `open_fds` to be
+///   known (`Some`), subtracting kernel slack (`16` when `soft_limit >= 512`, else `4`) and
+///   currently `reserved_fds`. Returns `None` if either probe failed.
+/// - When `fd_probe_supported == false` (non-Linux without `/proc/self/fd`): uses a conservative
+///   fallback limit (`soft_limit.unwrap_or(1024)`), reserves `512` FDs for sockets/DB/runtime, and
+///   subtracts `retained_unsynced_fds`, tracked `open_reader_fds`, and `reserved_fds`.
+#[inline]
+fn compute_effective_fd_headroom(
+    soft_limit: Option<u64>,
+    open_fds: Option<u64>,
+    fd_probe_supported: bool,
+    reserved_fds: usize,
+    retained_unsynced_fds: usize,
+    open_reader_fds: usize,
+) -> Option<usize> {
+    if fd_probe_supported {
+        let soft = soft_limit?;
+        let open = open_fds?;
+        let slack = if soft >= 512 { 16u64 } else { 4u64 };
+        let available = soft.saturating_sub(open).saturating_sub(slack);
+        Some(
+            usize::try_from(available)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(reserved_fds),
+        )
+    } else {
+        const NON_LINUX_FALLBACK_SOFT_LIMIT: u64 = 1_024;
+        const NON_LINUX_EXTERNAL_FD_RESERVE: u64 = 512;
+        let soft = soft_limit.unwrap_or(NON_LINUX_FALLBACK_SOFT_LIMIT);
+        let staging_budget = usize::try_from(soft.saturating_sub(NON_LINUX_EXTERNAL_FD_RESERVE))
+            .unwrap_or(usize::MAX);
+        Some(
+            staging_budget
+                .saturating_sub(retained_unsynced_fds)
+                .saturating_sub(open_reader_fds)
+                .saturating_sub(reserved_fds),
+        )
+    }
+}
+
 /// Compute the maximum runs per shard allowed for EthrexDB v6 parallel bulk ingestion from the
 /// process's *available* file descriptor headroom (`soft_limit - currently_open_fds`), reserving
 /// 4,352 FDs for RocksDB (`max_open_files = -1`), P2P sockets, EthrexDB, and retained unsynced FDs.
@@ -302,10 +346,10 @@ fn process_open_fd_count() -> Option<u64> {
 ///   `((available - FD_SAFETY_RESERVE) / 32).min(MAX_HEALING_RUNS_PER_SHARD)`.
 /// - When `available` is below the full safety reserve but still `>= MIN_INGEST_FD_HEADROOM`
 ///   (128 FDs), compacts down to `1` run per shard (`<= 32` simultaneous staging reader FDs).
-/// - When `available < MIN_INGEST_FD_HEADROOM`, returns `None` so the caller fails explicitly
-///   instead of hitting `EMFILE` mid-ingestion.
+/// - When `available < MIN_INGEST_FD_HEADROOM` (or when Linux `/proc` probing fails), returns
+///   `None` so the caller fails explicitly instead of hitting `EMFILE` mid-ingestion.
 fn compute_ingest_run_limit(
-    soft_limit: u64,
+    soft_limit: Option<u64>,
     open_fds: Option<u64>,
     fd_probe_supported: bool,
 ) -> Option<usize> {
@@ -313,9 +357,9 @@ fn compute_ingest_run_limit(
     const MAX_WORST_CASE_READERS_PER_RUN_SLOT: u64 = 32; // 16 workers * (account + storage)
     const MIN_INGEST_FD_HEADROOM: u64 = 128; // >= 32 staging readers (1 run/shard) + runtime slack
 
-    match open_fds {
-        Some(open) => {
-            let available = soft_limit.saturating_sub(open);
+    match (soft_limit, open_fds) {
+        (Some(soft), Some(open)) => {
+            let available = soft.saturating_sub(open);
             if available < MIN_INGEST_FD_HEADROOM {
                 return None;
             }
@@ -324,20 +368,22 @@ fn compute_ingest_run_limit(
                 .unwrap_or(MAX_HEALING_RUNS_PER_SHARD);
             Some(max_runs.clamp(1, MAX_HEALING_RUNS_PER_SHARD))
         }
-        None => {
+        (soft_opt, None) => {
             if fd_probe_supported {
-                // On Linux, failing to open `/proc/self/fd` can itself signal `EMFILE`; refuse
-                // to fall back to `soft_limit` alone so ingestion fails explicitly instead.
+                // On Linux, failing to open `/proc/self/limits` or `/proc/self/fd` can itself
+                // signal `EMFILE`; refuse to guess so ingestion fails explicitly instead.
                 return None;
             }
-            if soft_limit < MIN_INGEST_FD_HEADROOM {
+            let soft = soft_opt.unwrap_or(1_024);
+            if soft < MIN_INGEST_FD_HEADROOM {
                 return None;
             }
-            let reader_budget = soft_limit.saturating_sub(FD_SAFETY_RESERVE);
+            let reader_budget = soft.saturating_sub(FD_SAFETY_RESERVE);
             let max_runs = usize::try_from(reader_budget / MAX_WORST_CASE_READERS_PER_RUN_SLOT)
                 .unwrap_or(MAX_INGEST_RUNS_PER_SHARD);
             Some(max_runs.clamp(1, MAX_INGEST_RUNS_PER_SHARD))
         }
+        (None, Some(_)) => None,
     }
 }
 
@@ -596,12 +642,40 @@ fn merge_storage_overlays(
     merged
 }
 
+/// RAII lease tracking open staging reader descriptors for platforms without `/proc/self/fd`.
+struct OpenFdLease {
+    counter: Arc<AtomicUsize>,
+    count: usize,
+}
+
+impl Drop for OpenFdLease {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            self.counter.fetch_sub(self.count, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Cross-shard transient file descriptor admission budget so concurrent flushes, compactions,
 /// and reader opens cannot collectively oversubscribe `RLIMIT_NOFILE` into `EMFILE`.
 #[derive(Default)]
 struct FdBudget {
     reserved: Mutex<usize>,
     notify: Condvar,
+    open_reader_fds: Arc<AtomicUsize>,
+}
+
+impl FdBudget {
+    fn acquire_reader_lease(&self, count: usize) -> Option<OpenFdLease> {
+        if count == 0 {
+            return None;
+        }
+        self.open_reader_fds.fetch_add(count, Ordering::Relaxed);
+        Some(OpenFdLease {
+            counter: Arc::clone(&self.open_reader_fds),
+            count,
+        })
+    }
 }
 
 struct FdReservationGuard<'a> {
@@ -1173,7 +1247,7 @@ impl SnapFlatStaging {
         let tmp = self.root_dir.join("manifest.bin.tmp");
         let dst = self.root_dir.join("manifest.bin");
         let mut f = File::create(&tmp).map_err(|e| io_err(format!("create manifest tmp: {e}")))?;
-        let mut w = BufWriter::with_capacity(WRITE_IO_BUF_CAPACITY, &mut f);
+        let mut w = BufWriter::with_capacity(WRITE_IO_BUF_CAPACITY, Sha256Writer::new(&mut f));
 
         w.write_all(MANIFEST_MAGIC)
             .map_err(|e| io_err(format!("write manifest magic: {e}")))?;
@@ -1243,7 +1317,13 @@ impl SnapFlatStaging {
             .map_err(|e| io_err(format!("write manifest end: {e}")))?;
         w.flush()
             .map_err(|e| io_err(format!("flush manifest tmp: {e}")))?;
-        drop(w);
+        let sha_writer = w
+            .into_inner()
+            .map_err(|e| io_err(format!("finalize manifest writer: {}", e.error())))?;
+        let (file_ref, manifest_sha256) = sha_writer.into_parts();
+        file_ref
+            .write_all(&manifest_sha256)
+            .map_err(|e| io_err(format!("write manifest sha256: {e}")))?;
         f.sync_data()
             .map_err(|e| io_err(format!("fsync manifest tmp: {e}")))?;
         fs::rename(&tmp, &dst).map_err(|e| io_err(format!("rename manifest: {e}")))?;
@@ -1384,11 +1464,41 @@ impl SnapFlatStaging {
         Ok(())
     }
 
+    /// Count retained unsynced writing descriptors across all 32 shards (used for conservative
+    /// non-Linux admission accounting when `/proc/self/fd` is unavailable).
+    fn retained_unsynced_fd_count(&self) -> usize {
+        let mut count = 0usize;
+        for lock in &self.account_shards {
+            if let Ok(guard) = lock.read() {
+                count = count.saturating_add(
+                    guard
+                        .runs
+                        .iter()
+                        .filter(|r| r.pending_sync_file.is_some())
+                        .count(),
+                );
+            }
+        }
+        for lock in &self.storage_shards {
+            if let Ok(guard) = lock.read() {
+                count = count.saturating_add(
+                    guard
+                        .runs
+                        .iter()
+                        .filter(|r| r.pending_sync_file.is_some())
+                        .count(),
+                );
+            }
+        }
+        count
+    }
+
     /// Proactively enforce process FD headroom BEFORE opening new segment files or compaction
     /// inputs (and after flushes). When free FDs are abundant (`fd_cap == MAX_RUNS_PER_SHARD`),
-    /// checks only the active shard in O(1); whenever headroom tightens (`fd_cap < MAX_RUNS_PER_SHARD`),
-    /// serializes a deadlock-free drain across all 32 shards under `fd_drain_lock` (re-sampling
-    /// headroom after acquiring the lock to avoid redundant concurrent sync storms).
+    /// checks only the active shard without acquiring `fd_drain_lock` or touching the other 31
+    /// shards; whenever headroom tightens (`fd_cap < MAX_RUNS_PER_SHARD`), serializes a
+    /// deadlock-free drain across all 32 shards under `fd_drain_lock` (re-sampling headroom after
+    /// acquiring the lock to avoid redundant concurrent sync storms).
     fn ensure_unsynced_fd_headroom(
         &self,
         is_storage: bool,
@@ -1482,6 +1592,16 @@ impl SnapFlatStaging {
         self.ensure_unsynced_fd_headroom(is_storage, active_shard)?;
         let mut drained_to_zero = false;
         loop {
+            let retained_unsynced = if FD_PROBE_SUPPORTED {
+                0
+            } else {
+                self.retained_unsynced_fd_count()
+            };
+            let open_readers = if FD_PROBE_SUPPORTED {
+                0
+            } else {
+                self.fd_budget.open_reader_fds.load(Ordering::Relaxed)
+            };
             let mut reserved = self
                 .fd_budget
                 .reserved
@@ -1489,17 +1609,14 @@ impl SnapFlatStaging {
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
             let soft_limit = process_nofile_soft_limit();
             let open_fds = process_open_fd_count();
-            let available_opt = match open_fds {
-                Some(open) => Some(soft_limit.saturating_sub(open)),
-                None if FD_PROBE_SUPPORTED => None,
-                None => Some(soft_limit),
-            };
-            let slack = if soft_limit >= 512 { 16u64 } else { 4u64 };
-            let effective_avail = available_opt.map(|avail| {
-                usize::try_from(avail.saturating_sub(slack))
-                    .unwrap_or(usize::MAX)
-                    .saturating_sub(*reserved)
-            });
+            let effective_avail = compute_effective_fd_headroom(
+                soft_limit,
+                open_fds,
+                FD_PROBE_SUPPORTED,
+                *reserved,
+                retained_unsynced,
+                open_readers,
+            );
             if let Some(eff) = effective_avail
                 && eff >= min_fds
             {
@@ -1532,7 +1649,7 @@ impl SnapFlatStaging {
             }
             return Err(io_err(format!(
                 "insufficient file descriptor headroom for staging operation \
-                 (soft_limit={soft_limit}, open_fds={open_fds:?}, need>={min_fds})"
+                 (soft_limit={soft_limit:?}, open_fds={open_fds:?}, need>={min_fds})"
             )));
         }
     }
@@ -2421,17 +2538,46 @@ impl SnapFlatStaging {
         lo: H256,
         hi: H256,
     ) -> Result<LiveAccountIter, SyncError> {
-        let guard = self
-            .account_shard(shard)?
-            .read()
-            .map_err(|_| SyncError::FlatStatePoisoned)?;
-        let overlay_slice: Vec<(H256, Option<AccountState>)> = guard
-            .overlay
-            .range(lo..=hi)
-            .map(|(k, v)| (*k, *v))
-            .collect();
-        let inner = AccountMergeIter::from_runs(&guard.runs, Some(overlay_slice), lo, hi, false)?;
-        Ok(LiveAccountIter { inner })
+        loop {
+            let needed = {
+                let guard = self
+                    .account_shard(shard)?
+                    .read()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                guard.runs.len()
+            };
+            let fd_guard = if needed > 0 {
+                Some(self.reserve_fds(false, shard, needed, needed)?)
+            } else {
+                None
+            };
+            let guard = self
+                .account_shard(shard)?
+                .read()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            if guard.runs.len() > needed {
+                drop(guard);
+                drop(fd_guard);
+                continue;
+            }
+            let overlay_slice: Vec<(H256, Option<AccountState>)> = guard
+                .overlay
+                .range(lo..=hi)
+                .map(|(k, v)| (*k, *v))
+                .collect();
+            let opened_count = guard.runs.len();
+            let inner =
+                AccountMergeIter::from_runs(&guard.runs, Some(overlay_slice), lo, hi, false)?;
+            let fd_lease = self.fd_budget.acquire_reader_lease(opened_count);
+            drop(guard);
+            // All run FDs are now open and tracked in `/proc/self/fd` (and `fd_lease` on non-Linux);
+            // release the transient pre-open reservation so streaming readers never block compactions.
+            drop(fd_guard);
+            return Ok(LiveAccountIter {
+                inner,
+                _fd_lease: fd_lease,
+            });
+        }
     }
 
     /// Stream-delete every live account in inclusive `[lo, hi]` except optional `keep`,
@@ -3265,7 +3411,7 @@ impl SnapFlatStaging {
             compute_ingest_run_limit(soft_limit, open_fds, FD_PROBE_SUPPORTED).ok_or_else(|| {
                 SyncError::Store(StoreError::Custom(format!(
                     "insufficient file descriptor headroom for ethrexdb v6 bulk ingestion \
-                     (soft_limit={soft_limit}, open_fds={open_fds:?}); raise `ulimit -n` (recommended >= 65536)"
+                     (soft_limit={soft_limit:?}, open_fds={open_fds:?}); raise `ulimit -n` (recommended >= 65536)"
                 )))
             })?;
         let compact_shard = |shard: usize| -> Result<(), SyncError> {
@@ -4278,7 +4424,7 @@ impl CachedAccountRun {
 /// Holds at most one shard's run files open at a time (strictly bounded FDs).
 #[derive(Default)]
 pub struct AccountShardReaderCache {
-    active: Option<(usize, u64, Vec<CachedAccountRun>)>,
+    active: Option<(usize, u64, Vec<CachedAccountRun>, Option<OpenFdLease>)>,
 }
 
 type PreparedAccountShard<'a> = (
@@ -4307,7 +4453,7 @@ impl AccountShardReaderCache {
                 let cache_hit = self
                     .active
                     .as_ref()
-                    .is_some_and(|(s, ep, _)| *s == shard && *ep == guard.runs_epoch);
+                    .is_some_and(|(s, ep, _, _)| *s == shard && *ep == guard.runs_epoch);
                 if cache_hit {
                     let overlay_slice: Vec<(H256, Option<AccountState>)> = guard
                         .overlay
@@ -4315,7 +4461,8 @@ impl AccountShardReaderCache {
                         .map(|(k, v)| (*k, *v))
                         .collect();
                     drop(guard);
-                    let (_, _, runs) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
+                    let (_, _, runs, _) =
+                        self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
                     return Ok((runs.as_mut_slice(), overlay_slice));
                 }
                 guard.runs.len()
@@ -4345,12 +4492,14 @@ impl AccountShardReaderCache {
             for meta in &guard.runs {
                 opened.push(CachedAccountRun::open(meta)?);
             }
-            self.active = Some((shard, guard.runs_epoch, opened));
+            let fd_lease = staging.fd_budget.acquire_reader_lease(opened.len());
+            self.active = Some((shard, guard.runs_epoch, opened, fd_lease));
             drop(guard);
-            // All reader FDs are now open and accounted for in `/proc/self/fd`; release the
-            // transient pre-open reservation so cached readers never block concurrent compactions.
+            // All reader FDs are now open and accounted for in `/proc/self/fd` (and `fd_lease` on
+            // non-Linux); release the transient pre-open reservation so cached readers never block
+            // concurrent compactions.
             drop(fd_guard);
-            let (_, _, runs) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
+            let (_, _, runs, _) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
             return Ok((runs.as_mut_slice(), overlay_slice));
         }
     }
@@ -4635,7 +4784,7 @@ impl StorageHealWriteBatch {
 /// Reusable single-shard open file cache for storage healing and replacement batches.
 #[derive(Default)]
 pub struct StorageShardReaderCache {
-    active: Option<(usize, u64, Vec<CachedStorageRun>)>,
+    active: Option<(usize, u64, Vec<CachedStorageRun>, Option<OpenFdLease>)>,
 }
 
 type PreparedStorageShard<'a> = (&'a mut [CachedStorageRun], Vec<(H256, H256, Option<U256>)>);
@@ -4661,11 +4810,12 @@ impl StorageShardReaderCache {
                 let cache_hit = self
                     .active
                     .as_ref()
-                    .is_some_and(|(s, ep, _)| *s == shard && *ep == guard.runs_epoch);
+                    .is_some_and(|(s, ep, _, _)| *s == shard && *ep == guard.runs_epoch);
                 if cache_hit {
                     let overlay_slice = merge_storage_overlays(&guard, lo, hi);
                     drop(guard);
-                    let (_, _, runs) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
+                    let (_, _, runs, _) =
+                        self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
                     return Ok((runs.as_mut_slice(), overlay_slice));
                 }
                 guard.runs.len()
@@ -4694,12 +4844,14 @@ impl StorageShardReaderCache {
             for meta in &guard.runs {
                 opened.push(CachedStorageRun::open(meta)?);
             }
-            self.active = Some((shard, guard.runs_epoch, opened));
+            let fd_lease = staging.fd_budget.acquire_reader_lease(opened.len());
+            self.active = Some((shard, guard.runs_epoch, opened, fd_lease));
             drop(guard);
-            // All reader FDs are now open and accounted for in `/proc/self/fd`; release the
-            // transient pre-open reservation so cached readers never block concurrent compactions.
+            // All reader FDs are now open and accounted for in `/proc/self/fd` (and `fd_lease` on
+            // non-Linux); release the transient pre-open reservation so cached readers never block
+            // concurrent compactions.
             drop(fd_guard);
-            let (_, _, runs) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
+            let (_, _, runs, _) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
             return Ok((runs.as_mut_slice(), overlay_slice));
         }
     }
@@ -6056,9 +6208,13 @@ fn load_manifest(root: &Path) -> Result<ManifestLoadOutcome, SyncError> {
     };
 
     let mut r = BufReader::with_capacity(IO_BUF_CAPACITY, file);
+    let mut manifest_hasher = Sha256::new();
     let mut read_bytes = |buf: &mut [u8]| -> Result<Option<()>, SyncError> {
         match r.read_exact(buf) {
-            Ok(()) => Ok(Some(())),
+            Ok(()) => {
+                manifest_hasher.update(&*buf);
+                Ok(Some(()))
+            }
             Err(e) if is_operational_io_error(&e) => {
                 Err(io_err(format!("read flat staging manifest: {e}")))
             }
@@ -6108,6 +6264,8 @@ fn load_manifest(root: &Path) -> Result<ManifestLoadOutcome, SyncError> {
             return Ok(ManifestLoadOutcome::Corrupt("excessive acct runs".into()));
         }
         runs.reserve(n);
+        let mut seen_file_ids: HashSet<u64> = HashSet::with_capacity(n);
+        let mut prev_seq: Option<u64> = None;
         for _ in 0..n {
             if read_bytes(&mut entry48)?.is_none() {
                 return Ok(ManifestLoadOutcome::Corrupt("truncated acct entry".into()));
@@ -6115,6 +6273,17 @@ fn load_manifest(root: &Path) -> Result<ManifestLoadOutcome, SyncError> {
             let file_id = u64::from_le_bytes(entry48[0..8].try_into().unwrap_or([0; 8]));
             let seq = u64::from_le_bytes(entry48[8..16].try_into().unwrap_or([0; 8]));
             let content_sha256: [u8; 32] = entry48[16..48].try_into().unwrap_or([0; 32]);
+            if !seen_file_ids.insert(file_id) {
+                return Ok(ManifestLoadOutcome::Corrupt(
+                    "duplicate acct file_id in manifest".into(),
+                ));
+            }
+            if prev_seq.is_some_and(|prev| seq <= prev) {
+                return Ok(ManifestLoadOutcome::Corrupt(
+                    "non-increasing acct seq order in manifest".into(),
+                ));
+            }
+            prev_seq = Some(seq);
             runs.push(ManifestRunRef {
                 file_id,
                 seq,
@@ -6133,6 +6302,8 @@ fn load_manifest(root: &Path) -> Result<ManifestLoadOutcome, SyncError> {
             return Ok(ManifestLoadOutcome::Corrupt("excessive stor runs".into()));
         }
         runs.reserve(n);
+        let mut seen_file_ids: HashSet<u64> = HashSet::with_capacity(n);
+        let mut prev_seq: Option<u64> = None;
         for _ in 0..n {
             if read_bytes(&mut entry48)?.is_none() {
                 return Ok(ManifestLoadOutcome::Corrupt("truncated stor entry".into()));
@@ -6140,6 +6311,17 @@ fn load_manifest(root: &Path) -> Result<ManifestLoadOutcome, SyncError> {
             let file_id = u64::from_le_bytes(entry48[0..8].try_into().unwrap_or([0; 8]));
             let seq = u64::from_le_bytes(entry48[8..16].try_into().unwrap_or([0; 8]));
             let content_sha256: [u8; 32] = entry48[16..48].try_into().unwrap_or([0; 32]);
+            if !seen_file_ids.insert(file_id) {
+                return Ok(ManifestLoadOutcome::Corrupt(
+                    "duplicate stor file_id in manifest".into(),
+                ));
+            }
+            if prev_seq.is_some_and(|prev| seq <= prev) {
+                return Ok(ManifestLoadOutcome::Corrupt(
+                    "non-increasing stor seq order in manifest".into(),
+                ));
+            }
+            prev_seq = Some(seq);
             runs.push(ManifestRunRef {
                 file_id,
                 seq,
@@ -6195,6 +6377,20 @@ fn load_manifest(root: &Path) -> Result<ManifestLoadOutcome, SyncError> {
     if read_bytes(&mut end)?.is_none() || &end != SEG_END_MAGIC {
         return Ok(ManifestLoadOutcome::Corrupt("footer magic mismatch".into()));
     }
+    drop(read_bytes);
+    let actual_manifest_sha256: [u8; 32] = manifest_hasher.finalize().into();
+    let mut expected_manifest_sha256 = [0u8; 32];
+    match r.read_exact(&mut expected_manifest_sha256) {
+        Ok(()) => {}
+        Err(e) if is_operational_io_error(&e) => {
+            return Err(io_err(format!("read flat staging manifest sha256: {e}")));
+        }
+        Err(_) => {
+            return Ok(ManifestLoadOutcome::Corrupt(
+                "truncated manifest sha256 trailer".into(),
+            ));
+        }
+    }
     let mut trailing = [0u8; 1];
     match r.read(&mut trailing) {
         Ok(0) => {}
@@ -6211,6 +6407,11 @@ fn load_manifest(root: &Path) -> Result<ManifestLoadOutcome, SyncError> {
                 "failed reading manifest EOF".into(),
             ));
         }
+    }
+    if actual_manifest_sha256 != expected_manifest_sha256 {
+        return Ok(ManifestLoadOutcome::Corrupt(
+            "manifest SHA-256 integrity checksum mismatch".into(),
+        ));
     }
 
     Ok(ManifestLoadOutcome::Loaded(Box::new(LoadedManifest {
@@ -7619,6 +7820,7 @@ impl Iterator for AccountMergeIter {
 
 pub struct LiveAccountIter {
     inner: AccountMergeIter,
+    _fd_lease: Option<OpenFdLease>,
 }
 
 impl Iterator for LiveAccountIter {
@@ -8966,54 +9168,93 @@ mod tests {
         for &acct in &present {
             assert!(reopened_bloom.may_contain(acct));
         }
-        assert!(process_nofile_soft_limit() >= 256);
+        #[cfg(target_os = "linux")]
+        assert!(process_nofile_soft_limit().is_some_and(|l| l >= 256));
         // Verify FD headroom budgeting: high headroom skips pre-ingest compaction (64),
         // moderate headroom strictly obeys the 4,352 FD safety reserve without clamping up to 16,
-        // tight headroom compacts down to 1 run/shard (<=32 readers), and exhausted headroom fails
-        // explicitly (`None`).
+        // tight headroom compacts down to 1 run/shard (<=32 readers), and exhausted or unprobeable
+        // Linux headroom fails explicitly (`None`).
         assert_eq!(
-            compute_ingest_run_limit(65_536, Some(2_000), true),
+            compute_ingest_run_limit(Some(65_536), Some(2_000), true),
             Some(MAX_HEALING_RUNS_PER_SHARD)
         );
-        assert_eq!(compute_ingest_run_limit(8_192, Some(3_712), true), Some(4));
-        assert_eq!(compute_ingest_run_limit(8_192, Some(7_800), true), Some(1));
-        assert_eq!(compute_ingest_run_limit(8_192, Some(8_100), true), None);
-        assert_eq!(compute_ingest_run_limit(1_024, Some(200), true), Some(1));
-        // On Linux (`fd_probe_supported = true`), failing to enumerate `/proc/self/fd` MUST return
-        // `None` (never fall back to `soft_limit` alone, since probe failure can mean `EMFILE`).
-        assert_eq!(compute_ingest_run_limit(65_536, None, true), None);
         assert_eq!(
-            compute_ingest_run_limit(65_536, None, false),
+            compute_ingest_run_limit(Some(8_192), Some(3_712), true),
+            Some(4)
+        );
+        assert_eq!(
+            compute_ingest_run_limit(Some(8_192), Some(7_800), true),
+            Some(1)
+        );
+        assert_eq!(
+            compute_ingest_run_limit(Some(8_192), Some(8_100), true),
+            None
+        );
+        assert_eq!(
+            compute_ingest_run_limit(Some(1_024), Some(200), true),
+            Some(1)
+        );
+        // On Linux (`fd_probe_supported = true`), failing to probe `/proc/self/limits` OR
+        // `/proc/self/fd` MUST return `None` (never fall back to a guessed limit).
+        assert_eq!(compute_ingest_run_limit(Some(65_536), None, true), None);
+        assert_eq!(compute_ingest_run_limit(None, Some(200), true), None);
+        assert_eq!(compute_ingest_run_limit(None, None, true), None);
+        assert_eq!(
+            compute_ingest_run_limit(Some(65_536), None, false),
             Some(MAX_INGEST_RUNS_PER_SHARD)
         );
-        assert_eq!(compute_ingest_run_limit(1_024, None, false), Some(1));
-        assert_eq!(compute_ingest_run_limit(64, None, false), None);
+        assert_eq!(compute_ingest_run_limit(Some(1_024), None, false), Some(1));
+        assert_eq!(compute_ingest_run_limit(None, None, false), Some(1));
+        assert_eq!(compute_ingest_run_limit(Some(64), None, false), None);
         // Verify live FD-headroom budgeting for retained unsynced segment FDs.
         assert_eq!(
-            unsynced_fd_cap_for_headroom(65_536, Some(2_000), true),
+            unsynced_fd_cap_for_headroom(Some(65_536), Some(2_000), true),
             MAX_RUNS_PER_SHARD
         );
         assert_eq!(
-            unsynced_fd_cap_for_headroom(8_192, Some(2_000), true),
+            unsynced_fd_cap_for_headroom(Some(8_192), Some(2_000), true),
             MAX_RUNS_PER_SHARD
         );
         assert_eq!(
-            unsynced_fd_cap_for_headroom(8_192, Some(4_500), true),
+            unsynced_fd_cap_for_headroom(Some(8_192), Some(4_500), true),
             MAX_UNSYNCED_FDS_PER_SHARD
         );
-        assert_eq!(unsynced_fd_cap_for_headroom(8_192, Some(7_500), true), 0);
         assert_eq!(
-            unsynced_fd_cap_for_headroom(1_024, Some(200), true),
+            unsynced_fd_cap_for_headroom(Some(8_192), Some(7_500), true),
+            0
+        );
+        assert_eq!(
+            unsynced_fd_cap_for_headroom(Some(1_024), Some(200), true),
             MAX_UNSYNCED_FDS_PER_SHARD
         );
-        assert_eq!(unsynced_fd_cap_for_headroom(1_024, Some(700), true), 0);
-        // When `/proc/self/fd` enumeration fails on Linux (which can indicate EMFILE), cap MUST
-        // drop to 0 immediately; non-Linux platforms without `/proc/self/fd` keep the conservative
-        // baseline cap of 8.
-        assert_eq!(unsynced_fd_cap_for_headroom(65_536, None, true), 0);
         assert_eq!(
-            unsynced_fd_cap_for_headroom(65_536, None, false),
+            unsynced_fd_cap_for_headroom(Some(1_024), Some(700), true),
+            0
+        );
+        // When `/proc/self/limits` or `/proc/self/fd` fails on Linux, cap MUST drop to 0.
+        assert_eq!(unsynced_fd_cap_for_headroom(Some(65_536), None, true), 0);
+        assert_eq!(unsynced_fd_cap_for_headroom(None, Some(200), true), 0);
+        assert_eq!(
+            unsynced_fd_cap_for_headroom(Some(65_536), None, false),
             MAX_UNSYNCED_FDS_PER_SHARD
+        );
+        // Verify `compute_effective_fd_headroom` fails explicitly on missing Linux probes and
+        // deducts external reserve + retained writers + open readers + reservations on non-Linux.
+        assert_eq!(
+            compute_effective_fd_headroom(None, Some(100), true, 0, 0, 0),
+            None
+        );
+        assert_eq!(
+            compute_effective_fd_headroom(Some(1_024), None, true, 0, 0, 0),
+            None
+        );
+        assert_eq!(
+            compute_effective_fd_headroom(Some(1_024), Some(990), true, 6, 0, 0),
+            Some(12)
+        );
+        assert_eq!(
+            compute_effective_fd_headroom(None, None, false, 10, 100, 150),
+            Some(252)
         );
 
         // Verify cross-shard drain clears retained unsynced FDs across ALL shards, not only the
@@ -9230,12 +9471,83 @@ mod tests {
         }
     }
 
+    #[test]
+    fn manifest_v3_rejects_metadata_corruption_legacy_v2_and_trailing_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let genesis_hash = H256::repeat_byte(0x66);
+        let (staging, _) =
+            SnapFlatStaging::open_or_resume(tmp.path().to_path_buf(), genesis_hash).unwrap();
+
+        for run_idx in 0u64..2 {
+            let mut acct = keccak((0xF1u64 << 48 | run_idx).to_be_bytes());
+            acct.0[0] &= 0x0f;
+            let state = AccountState {
+                nonce: run_idx.saturating_add(1),
+                balance: U256::from(100u64.saturating_add(run_idx)),
+                storage_root: *EMPTY_TRIE_HASH,
+                code_hash: *EMPTY_KECCAK_HASH,
+            };
+            staging.write_account_batch(0, vec![(acct, state)]).unwrap();
+        }
+        let verified = VerifiedStorageRoots::default();
+        staging
+            .commit_manifest(
+                genesis_hash,
+                true,
+                777,
+                H256::repeat_byte(0x33),
+                H256::repeat_byte(0x44),
+                &verified,
+            )
+            .unwrap();
+        drop(staging);
+
+        let manifest_path = tmp.path().join("manifest.bin");
+        let valid_bytes = fs::read(&manifest_path).unwrap();
+
+        // 1. Corrupting manifest metadata (e.g. a run `seq` or `pivot_number`) MUST fail SHA-256.
+        let mut mutated_seq = valid_bytes.clone();
+        // Offset 117 (header) + 4 (acct count) + 8 (file_id) = 129 (LSB of run 0 `seq`).
+        mutated_seq[129] ^= 0x01;
+        fs::write(&manifest_path, &mutated_seq).unwrap();
+        assert!(matches!(
+            load_manifest(tmp.path()).unwrap(),
+            ManifestLoadOutcome::Corrupt(_)
+        ));
+
+        // 2. Appending a trailing byte past the SHA-256 trailer MUST be rejected.
+        let mut with_trailing = valid_bytes.clone();
+        with_trailing.push(0xAA);
+        fs::write(&manifest_path, &with_trailing).unwrap();
+        assert!(matches!(
+            load_manifest(tmp.path()).unwrap(),
+            ManifestLoadOutcome::Corrupt(_)
+        ));
+
+        // 3. Explicit legacy v2 manifest header MUST be rejected (no silent downgrade).
+        let mut legacy_v2 = valid_bytes.clone();
+        legacy_v2[8..12].copy_from_slice(&MANIFEST_VERSION_V2.to_le_bytes());
+        fs::write(&manifest_path, &legacy_v2).unwrap();
+        assert!(matches!(
+            load_manifest(tmp.path()).unwrap(),
+            ManifestLoadOutcome::Corrupt(_)
+        ));
+
+        // 4. Restoring the valid v3 manifest loads cleanly and preserves all metadata.
+        fs::write(&manifest_path, &valid_bytes).unwrap();
+        let (_reopened, progress) =
+            SnapFlatStaging::open_or_resume(tmp.path().to_path_buf(), genesis_hash).unwrap();
+        assert_eq!(progress.unwrap().pivot_number, 777);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn low_nofile_concurrent_flushes_and_compactions_avoid_emfile() {
-        // Subprocess mode: run under tight `RLIMIT_NOFILE=128` with 80 independently occupied FDs
-        // (leaving ~40 FDs before slack), then hammer 6 shards concurrently with flushes and
-        // compactions. `FdBudget` must drain, narrow fan-in / serialize, and complete with zero EMFILE.
+        // Subprocess mode: run under tight `RLIMIT_NOFILE=128`, dynamically occupying descriptors
+        // until only ~16 free FDs remain (~12 effective FDs after the 4-FD kernel slack), then
+        // hammer 6 shards concurrently with flushes, compactions, streaming account readers, and
+        // a persistent `StorageShardReaderCache` held across waves. `FdBudget` must drain, narrow
+        // fan-in / serialize, and complete with zero `EMFILE`.
         const CHILD_ENV: &str = "ETHREX_TEST_LOW_NOFILE_COMPACTION_CHILD";
         if std::env::var_os(CHILD_ENV).is_some() {
             let tmp = tempfile::tempdir().unwrap();
@@ -9244,16 +9556,52 @@ mod tests {
                 SnapFlatStaging::open_or_resume(tmp.path().to_path_buf(), genesis_hash).unwrap();
             let staging = Arc::new(staging);
 
-            // Independently occupy FDs so only ~16 free descriptors remain under `ulimit -n 128`
-            // (12 effective FDs after the 4-FD kernel slack: 6 concurrent 8-way compactions would
-            // demand 54 FDs and hit `EMFILE` without cross-shard `FdBudget` reservation/serialization).
+            // Seed shard 0 with 3 account runs and 2 storage runs for concurrent streaming scans
+            // and persistent `StorageShardReaderCache` reuse under tight `RLIMIT_NOFILE`.
+            let mut seed_acct = keccak(b"low-nofile-seed-acct");
+            seed_acct.0[0] &= 0x0f;
+            for r in 0u64..3 {
+                let mut acct = keccak((0x99u64 << 48 | r).to_be_bytes());
+                acct.0[0] &= 0x0f;
+                let state = AccountState {
+                    nonce: r.saturating_add(1),
+                    balance: U256::from(10u64.saturating_add(r)),
+                    storage_root: *EMPTY_TRIE_HASH,
+                    code_hash: *EMPTY_KECCAK_HASH,
+                };
+                staging.write_account_batch(0, vec![(acct, state)]).unwrap();
+            }
+            let seed_slot = keccak(b"low-nofile-seed-slot");
+            staging
+                .write_storage_batch(0, vec![(seed_acct, seed_slot, U256::from(42u64))])
+                .unwrap();
+
+            // Hold a persistent `StorageShardReaderCache` across waves while occupying descriptors
+            // so only ~16 free FDs remain (~12 effective after the 4-FD slack).
+            let mut persistent_cache = StorageShardReaderCache::new();
+            assert!(
+                staging
+                    .account_has_any_storage_cached(&mut persistent_cache, seed_acct)
+                    .unwrap()
+            );
+
             let mut occupied = Vec::new();
-            let soft = process_nofile_soft_limit();
-            let current = process_open_fd_count().unwrap_or(16);
+            let soft = process_nofile_soft_limit().unwrap();
+            let current = process_open_fd_count().unwrap();
             let to_occupy = soft.saturating_sub(current).saturating_sub(16);
             for _ in 0..to_occupy {
                 occupied.push(File::open("/dev/null").unwrap());
             }
+
+            // Concurrent streaming account readers (`iter_account_shard_all`) + 6 shard writers
+            // + compactions must all coordinate via `FdBudget` with zero `EMFILE`.
+            let scan_st = Arc::clone(&staging);
+            let scanner = std::thread::spawn(move || {
+                for _ in 0..4 {
+                    let count = scan_st.iter_account_shard_all(0).unwrap().count();
+                    assert_eq!(count, 3);
+                }
+            });
 
             let handles: Vec<_> = (0usize..6)
                 .map(|shard| {
@@ -9277,10 +9625,18 @@ mod tests {
                     })
                 })
                 .collect();
+            scanner.join().expect("low-NOFILE account scanner panicked");
             for h in handles {
                 h.join()
                     .expect("low-NOFILE shard compaction thread panicked");
             }
+            // Persistent reader cache continues serving across waves after compaction.
+            assert!(
+                staging
+                    .account_has_any_storage_cached(&mut persistent_cache, seed_acct)
+                    .unwrap()
+            );
+            drop(persistent_cache);
             drop(occupied);
             for shard in 0..6 {
                 let guard = staging.storage_shard(shard).unwrap().read().unwrap();
