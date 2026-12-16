@@ -1606,9 +1606,9 @@ mod tests {
         let low_rtt_narrow = peer(1);
         let high_bw_backup = peer(2);
 
-        // Primary: low RTT (50ms), 4 MiB/s throughput (200 KiB in 50ms), 1 request in flight.
-        //   - At 512 KiB: completion = 0.05 + 2 * 0.125 = 0.300s (score = 1,706.7 KiB/s)
-        //   - At 1 MiB:   completion = 0.05 + 2 * 0.250 = 0.550s (score = 1,861.8 KiB/s)
+        // Primary: low RTT (50ms), 3.90625 MiB/s throughput (204,800 B in 50ms), 1 request in flight.
+        //   - At 512 KiB: completion = 0.05 + 2 * 0.128 = 0.306s (score = 1,673.2 KiB/s)
+        //   - At 1 MiB:   completion = 0.05 + 2 * 0.256 = 0.562s (score = 1,822.1 KiB/s)
         // Backup: higher RTT (280ms), 8 MiB/s throughput (2.24 MiB in 280ms), 0 in flight.
         //   - At 512 KiB: completion = 0.28 + 0.140 = 0.420s (score = 1,219.0 KiB/s < primary)
         //   - At 1 MiB:   completion = 0.28 + 0.140 = 0.420s (score = 2,438.1 KiB/s > primary)

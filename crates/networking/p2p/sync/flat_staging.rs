@@ -2033,8 +2033,12 @@ impl SnapFlatStaging {
         Ok(())
     }
 
-    fn tombstone_storage_chunk(
+    /// Insert a bounded chunk of storage deletion tombstones into `shard`'s overlay, releasing
+    /// `cache`'s open reader descriptors BEFORE triggering any intermediate overlay flush so
+    /// streaming replacement/delete scans can never exhaust their own flush FD headroom.
+    fn tombstone_storage_chunk_releasing_cache(
         &self,
+        cache: &mut StorageShardReaderCache,
         shard: usize,
         account_hash: H256,
         slots: Vec<H256>,
@@ -2062,16 +2066,55 @@ impl SnapFlatStaging {
                 }
             };
             if needs_flush {
+                cache.clear();
                 self.flush_storage_overlay(shard)?;
             }
         }
         Ok(())
     }
 
+    /// Collect up to `limit` live storage slot hashes for `account_hash` in inclusive
+    /// `[slot_lo, slot_hi]` (excluding optional `keep`), returning `(slots, next_slot_lo)` so
+    /// callers can drop or clear `cache` between bounded checkpoints before flushing overlays.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_live_slots_chunk_cached(
+        &self,
+        cache: &mut StorageShardReaderCache,
+        shard: usize,
+        account_hash: H256,
+        slot_lo: H256,
+        slot_hi: H256,
+        keep: Option<H256>,
+        limit: usize,
+    ) -> Result<(Vec<H256>, Option<H256>), SyncError> {
+        if slot_lo > slot_hi || limit == 0 {
+            return Ok((Vec::new(), None));
+        }
+        let lo = (account_hash, slot_lo);
+        let hi = (account_hash, slot_hi);
+        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+        let iter = CachedStorageMergeIter::new(runs, overlay_slice, lo, hi)?;
+        let mut out = Vec::with_capacity(limit.min(DELETE_STREAM_BATCH_SIZE));
+        for item in iter {
+            let (_, slot, _) = item?;
+            if keep == Some(slot) {
+                continue;
+            }
+            out.push(slot);
+            if out.len() >= limit {
+                let next_lo = inc_h256_opt(slot).filter(|&k| k <= slot_hi);
+                return Ok((out, next_lo));
+            }
+        }
+        Ok((out, None))
+    }
+
     /// Batched storage tombstone replacement for a single shard:
-    /// opens the shard's run files AT MOST ONCE across all accounts in `accounts`, stream-tombstones
-    /// any previously staged slots in O(1) RAM chunks (P2-2), and flushes the shard overlay if any
-    /// live slots were tombstoned OR any replaced account had existing overlay tombstones (P2-3).
+    /// opens the shard's run files AT MOST ONCE across all accounts in `accounts` (releasing the
+    /// cache before any intermediate or final overlay flush so tight `RLIMIT_NOFILE` never starves
+    /// its own flush), stream-tombstones previously staged slots in O(1) RAM chunks (P2-2), and
+    /// flushes the shard overlay if any live slots were tombstoned OR any replaced account had
+    /// existing overlay tombstones (P2-3).
     pub fn clear_accounts_storage_for_replacement_batch(
         &self,
         shard: usize,
@@ -2106,24 +2149,22 @@ impl SnapFlatStaging {
         }
 
         for acct in sorted {
-            let mut chunk = Vec::with_capacity(DELETE_STREAM_BATCH_SIZE);
-            self.for_each_live_slot_in_range_cached(
-                &mut cache,
-                shard,
-                acct,
-                H256::zero(),
-                H256::repeat_byte(0xff),
-                |slot, _| {
+            let mut cursor = Some(H256::zero());
+            while let Some(slot_lo) = cursor {
+                let (chunk, next_lo) = self.collect_live_slots_chunk_cached(
+                    &mut cache,
+                    shard,
+                    acct,
+                    slot_lo,
+                    H256::repeat_byte(0xff),
+                    None,
+                    DELETE_STREAM_BATCH_SIZE,
+                )?;
+                if !chunk.is_empty() {
                     needs_overlay_flush = true;
-                    chunk.push(slot);
-                    if chunk.len() >= DELETE_STREAM_BATCH_SIZE {
-                        self.tombstone_storage_chunk(shard, acct, std::mem::take(&mut chunk))?;
-                    }
-                    Ok(())
-                },
-            )?;
-            if !chunk.is_empty() {
-                self.tombstone_storage_chunk(shard, acct, chunk)?;
+                    self.tombstone_storage_chunk_releasing_cache(&mut cache, shard, acct, chunk)?;
+                }
+                cursor = next_lo;
             }
         }
         // Release all cached reader FDs BEFORE flushing the overlay (which may trigger compaction).
@@ -2742,31 +2783,29 @@ impl SnapFlatStaging {
             return Ok(());
         }
         let shard = shard_for_account(account_hash);
-        let lo = (account_hash, slot_lo);
-        let hi = (account_hash, slot_hi);
-        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
-        let iter = CachedStorageMergeIter::new(runs, overlay_slice, lo, hi)?;
-        let mut chunk = Vec::with_capacity(DELETE_STREAM_BATCH_SIZE);
-        for item in iter {
-            let (_, slot, _) = item?;
-            if keep == Some(slot) {
-                continue;
+        let mut cursor = Some(slot_lo);
+        while let Some(cur_lo) = cursor {
+            let (chunk, next_lo) = self.collect_live_slots_chunk_cached(
+                cache,
+                shard,
+                account_hash,
+                cur_lo,
+                slot_hi,
+                keep,
+                DELETE_STREAM_BATCH_SIZE,
+            )?;
+            if !chunk.is_empty() {
+                self.tombstone_storage_chunk_releasing_cache(cache, shard, account_hash, chunk)?;
             }
-            chunk.push(slot);
-            if chunk.len() >= DELETE_STREAM_BATCH_SIZE {
-                self.tombstone_storage_chunk(shard, account_hash, std::mem::take(&mut chunk))?;
-            }
-        }
-        if !chunk.is_empty() {
-            self.tombstone_storage_chunk(shard, account_hash, chunk)?;
+            cursor = next_lo;
         }
         Ok(())
     }
 
     /// Collect tombstones for every live storage slot of `account_hash` in `[slot_lo, slot_hi]`
     /// except optional `keep` into `batch`, reusing open shard readers from `cache` without
-    /// mutating the shard overlay mid-response (auto-flushing if `batch` exceeds the bounded
-    /// overlay flush limit so giant deletions stay O(1) RAM).
+    /// mutating the shard overlay mid-response (releasing `cache` before auto-flushing if `batch`
+    /// exceeds the bounded overlay flush limit so giant deletions stay O(1) RAM and FD-safe).
     pub fn collect_delete_slot_range_cached(
         &self,
         cache: &mut StorageShardReaderCache,
@@ -2780,27 +2819,34 @@ impl SnapFlatStaging {
             return Ok(());
         }
         let shard = shard_for_account(account_hash);
-        let lo = (account_hash, slot_lo);
-        let hi = (account_hash, slot_hi);
-        let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
-        let iter = CachedStorageMergeIter::new(runs, overlay_slice, lo, hi)?;
-        for item in iter {
-            let (_, slot, _) = item?;
-            if keep == Some(slot) {
-                continue;
+        let mut cursor = Some(slot_lo);
+        while let Some(cur_lo) = cursor {
+            let (chunk, next_lo) = self.collect_live_slots_chunk_cached(
+                cache,
+                shard,
+                account_hash,
+                cur_lo,
+                slot_hi,
+                keep,
+                DELETE_STREAM_BATCH_SIZE,
+            )?;
+            for slot in chunk {
+                batch.push_tombstone(account_hash, slot);
             }
-            batch.push_tombstone(account_hash, slot);
             if batch
                 .per_shard
                 .get(shard)
                 .is_some_and(|v| v.len() >= STORAGE_HEAL_BATCH_FLUSH_LIMIT)
             {
+                cache.clear();
                 self.flush_storage_heal_write_batch_shard(shard, batch)?;
             }
+            cursor = next_lo;
         }
         Ok(())
     }
 
+    #[cfg(test)]
     fn for_each_live_slot_in_range_cached(
         &self,
         cache: &mut StorageShardReaderCache,
@@ -3057,6 +3103,45 @@ impl SnapFlatStaging {
 
     /// Build a parallel 16-shard streaming MPT hash index over all staged accounts.
     ///
+    /// Compute an FD-headroom-aware parallel shard wave width (`1..=MAX_PARALLEL_ACCOUNT_SCAN_SHARDS`)
+    /// so full and incremental multi-shard account scans automatically narrow their wave width
+    /// under tight `RLIMIT_NOFILE` instead of oversubscribing cached or streaming reader FDs.
+    fn adaptive_account_scan_wave_width(&self) -> usize {
+        let max_acct_runs = self
+            .account_shards
+            .iter()
+            .filter_map(|lock| lock.read().ok().map(|g| g.runs.len()))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let (reserved_fds, retained_writer_fds, open_reader_fds) = self
+            .fd_budget
+            .state
+            .lock()
+            .map(|s| {
+                (
+                    s.reserved_fds,
+                    s.retained_writer_fds,
+                    s.total_open_reader_fds(),
+                )
+            })
+            .unwrap_or((0, 0, 0));
+        compute_effective_fd_headroom(
+            process_nofile_soft_limit(),
+            process_open_fd_count(),
+            FD_PROBE_SUPPORTED,
+            reserved_fds,
+            retained_writer_fds,
+            open_reader_fds,
+        )
+        .map_or(1, |avail| {
+            avail
+                .checked_div(max_acct_runs)
+                .unwrap_or(1)
+                .clamp(1, MAX_PARALLEL_ACCOUNT_SCAN_SHARDS)
+        })
+    }
+
     /// Populates exact `SubtrieSummary` buckets at depth `max_cache_depth` (clamped to `<= 5`)
     /// in a single O(1)-RAM pass per shard and propagates bottom-up `depth -> 0` so subsequent
     /// healing waves update ONLY dirty leaf buckets in O(dirty) time without rescanning shards.
@@ -3075,41 +3160,7 @@ impl SnapFlatStaging {
             return Ok((root, index));
         }
 
-        let max_acct_runs = self
-            .account_shards
-            .iter()
-            .filter_map(|lock| lock.read().ok().map(|g| g.runs.len()))
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let scan_wave_width = {
-            let (reserved_fds, retained_writer_fds, open_reader_fds) = self
-                .fd_budget
-                .state
-                .lock()
-                .map(|s| {
-                    (
-                        s.reserved_fds,
-                        s.retained_writer_fds,
-                        s.total_open_reader_fds(),
-                    )
-                })
-                .unwrap_or((0, 0, 0));
-            compute_effective_fd_headroom(
-                process_nofile_soft_limit(),
-                process_open_fd_count(),
-                FD_PROBE_SUPPORTED,
-                reserved_fds,
-                retained_writer_fds,
-                open_reader_fds,
-            )
-            .map_or(1, |avail| {
-                avail
-                    .checked_div(max_acct_runs)
-                    .unwrap_or(1)
-                    .clamp(1, MAX_PARALLEL_ACCOUNT_SCAN_SHARDS)
-            })
-        };
+        let scan_wave_width = self.adaptive_account_scan_wave_width();
 
         let mut shard_buckets: Vec<Result<Vec<(usize, SubtrieSummary)>, SyncError>> =
             Vec::with_capacity(SHARD_COUNT);
@@ -4174,7 +4225,10 @@ impl FlatAccountHashIndex {
         let mut shard_updates: Vec<Result<Vec<(usize, SubtrieSummary)>, SyncError>> =
             Vec::with_capacity(active_shards.len());
         while !active_shards.is_empty() {
-            let split_at = active_shards.len().min(MAX_PARALLEL_ACCOUNT_SCAN_SHARDS);
+            // Re-sample FD-aware wave width on every wave so incremental refreshes narrow
+            // parallelism cleanly under tight `RLIMIT_NOFILE` without holding cached FDs across waves.
+            let wave_width = staging.adaptive_account_scan_wave_width();
+            let split_at = active_shards.len().min(wave_width);
             let wave: Vec<Vec<usize>> = active_shards.drain(..split_at).collect();
             let wave_res: Vec<Result<Vec<(usize, SubtrieSummary)>, SyncError>> = wave
                 .into_par_iter()
@@ -4926,6 +4980,11 @@ type PreparedStorageShard<'a> = (&'a mut [CachedStorageRun], Vec<(H256, H256, Op
 impl StorageShardReaderCache {
     pub fn new() -> Self {
         Self { active: None }
+    }
+
+    /// Release all cached open segment descriptors and their associated [`OpenFdLease`].
+    pub fn clear(&mut self) {
+        self.active = None;
     }
 
     fn prepare_shard(
@@ -9754,28 +9813,61 @@ mod tests {
                 SnapFlatStaging::open_or_resume(tmp.path().to_path_buf(), genesis_hash).unwrap();
             let staging = Arc::new(staging);
 
-            // Seed shard 0 with 3 account runs and 1 storage run for concurrent streaming scans
-            // and persistent `StorageShardReaderCache` reuse under tight `RLIMIT_NOFILE`.
+            // Seed 4 account shards (0..4) with 3 runs each AND shard 0 with 1 storage run + a
+            // mega-account exceeding `STORAGE_OVERLAY_FLUSH_LIMIT` (16,500 slots across 2 runs)
+            // so we exercise:
+            // 1. Barrier-synchronized concurrent streaming account readers saturating FD headroom
+            //    and cleanly serializing on `open_streaming_reader_fds > 0`,
+            // 2. Multi-shard `build_account_hash_index` AND `refresh_dirty` under tight `RLIMIT_NOFILE`,
+            // 3. `clear_accounts_storage_for_replacement_batch` triggering an intermediate overlay
+            //    flush (> 16,384 tombstones) under tight `RLIMIT_NOFILE` without exhausting its own
+            //    flush headroom, and
+            // 4. 6 concurrent shard writers + compactions + persistent `StorageShardReaderCache`.
             let mut seed_acct = keccak(b"low-nofile-seed-acct");
             seed_acct.0[0] &= 0x0f;
-            for r in 0u64..3 {
-                let mut acct = keccak((0x99u64 << 48 | r).to_be_bytes());
-                acct.0[0] &= 0x0f;
-                let state = AccountState {
-                    nonce: r.saturating_add(1),
-                    balance: U256::from(10u64.saturating_add(r)),
-                    storage_root: *EMPTY_TRIE_HASH,
-                    code_hash: *EMPTY_KECCAK_HASH,
-                };
-                staging.write_account_batch(0, vec![(acct, state)]).unwrap();
+            let mut mega_acct = keccak(b"low-nofile-mega-acct");
+            mega_acct.0[0] &= 0x0f;
+            let mut dirty_keys = Vec::new();
+            for shard in 0usize..4 {
+                let shard_u64 = u64::try_from(shard).unwrap();
+                let shard_u8 = u8::try_from(shard).unwrap();
+                for r in 0u64..3 {
+                    let mut acct = keccak(((0x99u64 << 48) | (shard_u64 << 16) | r).to_be_bytes());
+                    acct.0[0] = (acct.0[0] & 0x0f) | (shard_u8 << 4);
+                    if r == 0 {
+                        dirty_keys.push(acct);
+                    }
+                    let state = AccountState {
+                        nonce: r.saturating_add(1),
+                        balance: U256::from(10u64.saturating_add(r)),
+                        storage_root: *EMPTY_TRIE_HASH,
+                        code_hash: *EMPTY_KECCAK_HASH,
+                    };
+                    staging
+                        .write_account_batch(shard, vec![(acct, state)])
+                        .unwrap();
+                }
             }
             let seed_slot = keccak(b"low-nofile-seed-slot");
             staging
                 .write_storage_batch(0, vec![(seed_acct, seed_slot, U256::from(42u64))])
                 .unwrap();
+            // Write 16,500 slots (> STORAGE_OVERLAY_FLUSH_LIMIT = 16,384) for `mega_acct` across
+            // 2 runs so replacement triggers an intermediate overlay flush under low `RLIMIT_NOFILE`.
+            let mega_slots_a: Vec<(H256, H256, U256)> = (0u64..8_250)
+                .map(|i| (mega_acct, keccak(i.to_be_bytes()), U256::from(i + 1)))
+                .collect();
+            let mega_slots_b: Vec<(H256, H256, U256)> = (8_250u64..16_500)
+                .map(|i| (mega_acct, keccak(i.to_be_bytes()), U256::from(i + 1)))
+                .collect();
+            staging.write_storage_batch(0, mega_slots_a).unwrap();
+            staging.write_storage_batch(0, mega_slots_b).unwrap();
+            staging.drain_all_shards_unsynced_fds_to_cap(0).unwrap();
 
             // Hold a persistent `StorageShardReaderCache` across waves while occupying descriptors
-            // so only ~16 free FDs remain (~12 effective after the 4-FD slack).
+            // so only ~14 free FDs remain (~10 effective after the 4-FD slack — strictly less than
+            // 4 × 3 = 12 streaming reader FDs, forcing streaming-reader serialization AND adaptive
+            // multi-shard wave sizing!).
             let mut persistent_cache = StorageShardReaderCache::new();
             assert!(
                 staging
@@ -9786,24 +9878,57 @@ mod tests {
             let mut occupied = Vec::new();
             let soft = process_nofile_soft_limit().unwrap();
             let current = process_open_fd_count().unwrap();
-            let to_occupy = soft.saturating_sub(current).saturating_sub(16);
+            let to_occupy = soft.saturating_sub(current).saturating_sub(14);
             for _ in 0..to_occupy {
                 occupied.push(File::open("/dev/null").unwrap());
             }
 
-            // Concurrent streaming account readers (`iter_account_shard_all`) across multiple
-            // shards + 6 shard writers + compactions must all coordinate via `FdBudget` with zero
-            // `EMFILE` (and temporary streaming-reader saturation must serialize cleanly rather
-            // than aborting with `SyncError::FileSystem`).
-            let scan_st = Arc::clone(&staging);
-            let scanner = std::thread::spawn(move || {
-                for _ in 0..4 {
-                    let count = scan_st.iter_account_shard_all(0).unwrap().count();
-                    assert_eq!(count, 3);
-                }
-                let (_root, _idx) = scan_st.build_account_hash_index(1).unwrap();
-            });
+            // 1. Barrier-synchronized 4-shard streaming readers (4 × 3 = 12 FDs > ~10 effective
+            //    headroom): MUST serialize cleanly on `open_streaming_reader_fds > 0` without
+            //    returning `SyncError::FileSystem`, and propagate every iterator `Result`.
+            let barrier = Arc::new(std::sync::Barrier::new(4));
+            let reader_handles: Vec<_> = (0usize..4)
+                .map(|shard| {
+                    let st = Arc::clone(&staging);
+                    let b = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        b.wait();
+                        let mut count = 0usize;
+                        for item in st.iter_account_shard_all(shard).unwrap() {
+                            item.unwrap();
+                            count += 1;
+                        }
+                        assert_eq!(count, 3);
+                    })
+                })
+                .collect();
+            for h in reader_handles {
+                h.join()
+                    .expect("barrier-synchronized streaming reader panicked");
+            }
 
+            // 2. Multi-shard `build_account_hash_index` + multi-shard `refresh_dirty` under the
+            //    exact same tight FD ceiling (4 active shards × 3 runs = 12 > ~10 effective).
+            let (_root, mut acct_idx) = staging.build_account_hash_index(1).unwrap();
+            for &key in &dirty_keys {
+                acct_idx.invalidate_key(key);
+            }
+            let refreshed = acct_idx.refresh_dirty(&staging).unwrap();
+            assert_eq!(refreshed, 4);
+
+            // 3. Replacement scan exceeding `STORAGE_OVERLAY_FLUSH_LIMIT` (16,500 tombstones)
+            //    under tight FD headroom: must release its cached readers before the intermediate
+            //    flush and complete cleanly with zero `EMFILE` or admission abort.
+            staging
+                .clear_accounts_storage_for_replacement_batch(0, &[mega_acct])
+                .unwrap();
+            assert!(
+                !staging
+                    .account_has_any_storage_cached(&mut persistent_cache, mega_acct)
+                    .unwrap()
+            );
+
+            // 4. 6 concurrent shard writers + compactions while `persistent_cache` remains live.
             let handles: Vec<_> = (0usize..6)
                 .map(|shard| {
                     let st = Arc::clone(&staging);
@@ -9826,7 +9951,6 @@ mod tests {
                     })
                 })
                 .collect();
-            scanner.join().expect("low-NOFILE account scanner panicked");
             for h in handles {
                 h.join()
                     .expect("low-NOFILE shard compaction thread panicked");
