@@ -290,15 +290,22 @@ impl Node {
             (Some(ipv4), Some(_ipv6)) => IpAddr::from(ipv4),
         };
 
+        // An IPv6 endpoint takes the IPv6-specific ports, and `tcp` and `udp` where the record
+        // has none (EIP-778).
+        let (tcp, udp) = match ip {
+            IpAddr::V6(_) => (
+                pairs.extra_int::<u16>(b"tcp6").or(pairs.tcp_port),
+                pairs.extra_int::<u16>(b"udp6").or(pairs.udp_port),
+            ),
+            IpAddr::V4(_) => (pairs.tcp_port, pairs.udp_port),
+        };
         // both udp and tcp can be defined in the pairs or only one
         // in the latter case, we have to default both ports to the one provided
-        let udp_port = pairs
-            .udp_port
-            .or(pairs.tcp_port)
+        let udp_port = udp
+            .or(tcp)
             .ok_or(NodeError::MissingField("No port found in record".into()))?;
-        let tcp_port = pairs
-            .tcp_port
-            .or(pairs.udp_port)
+        let tcp_port = tcp
+            .or(udp)
             .ok_or(NodeError::MissingField("No port found in record".into()))?;
 
         Ok(Self::new(ip, udp_port, tcp_port, public_key))
@@ -1767,5 +1774,52 @@ mod tests {
         full.seq = u64::MAX;
         assert!(full.encode_to_vec().len() > 300);
         assert!(matches!(full.enr_url(), Err(NodeError::InvalidFormat(_))));
+    }
+
+    /// An IPv6 endpoint takes `tcp6` and `udp6` where the record has them, and `tcp` and `udp`
+    /// otherwise. An IPv4 endpoint ignores them.
+    #[test]
+    fn an_ipv6_endpoint_takes_the_ipv6_ports() {
+        let signer = test_signer();
+        let endpoint = |ip4: bool, ports: &[(&[u8], u16)]| {
+            let mut pairs = NodeRecordPairs {
+                ip: ip4.then_some(Ipv4Addr::LOCALHOST),
+                ip6: Some(Ipv6Addr::LOCALHOST),
+                ..Default::default()
+            };
+            for &(key, port) in ports {
+                match key {
+                    b"tcp" => pairs.tcp_port = Some(port),
+                    b"udp" => pairs.udp_port = Some(port),
+                    _ => assert!(pairs.set_extra_int(key, u64::from(port))),
+                }
+            }
+            let record = NodeRecord::from_pairs(1, &signer, pairs).unwrap();
+            let node = Node::from_enr(&record).unwrap();
+            assert_eq!(
+                Node::from_enr_url(&record.enr_url().unwrap()).unwrap(),
+                node
+            );
+            (node.ip, node.tcp_port, node.udp_port)
+        };
+        let ip6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let ip4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let all: &[(&[u8], u16)] = &[(b"tcp", 1), (b"udp", 2), (b"tcp6", 3), (b"udp6", 4)];
+
+        assert_eq!(endpoint(false, all), (ip6, 3, 4));
+        assert_eq!(endpoint(false, &[(b"tcp", 1), (b"udp", 2)]), (ip6, 1, 2));
+        assert_eq!(
+            endpoint(false, &[(b"tcp", 1), (b"udp", 2), (b"udp6", 4)]),
+            (ip6, 1, 4)
+        );
+        assert_eq!(
+            endpoint(false, &[(b"tcp", 1), (b"udp", 2), (b"tcp6", 3)]),
+            (ip6, 3, 2)
+        );
+        // With a single port, both take it.
+        assert_eq!(endpoint(false, &[(b"tcp6", 3)]), (ip6, 3, 3));
+        assert_eq!(endpoint(false, &[(b"udp", 2)]), (ip6, 2, 2));
+        // A record with both addresses is reached over IPv4.
+        assert_eq!(endpoint(true, all), (ip4, 1, 2));
     }
 }
