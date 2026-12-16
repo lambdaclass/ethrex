@@ -186,15 +186,30 @@ const SEG_HEADER_LEN: u64 = 12;
 const SEG_FOOTER_LEN: u64 = 16;
 
 const IO_BUF_CAPACITY: usize = 128 * 1024;
-/// Bounded per-run bulk read buffer (256 KiB/run) so 16 parallel EthrexDB bulk workers merging
-/// up to 16 runs/shard (`16 × 16 × 256 KiB = 64 MiB` total buffer RAM) cut `read()` syscalls 4×
-/// while staying compact even on 32 GiB cgroup-constrained containers.
-const BULK_READ_IO_BUF_CAPACITY: usize = 256 * 1024;
+/// Total combined account + storage `BufReader` memory budget per parallel bulk-ingestion worker
+/// (`4 MiB`/worker -> `<= 64 MiB` strict ceiling across all 16 concurrent EthrexDB v6 bulk workers
+/// regardless of whether a shard has 4 runs or 64 account + 64 storage runs).
+const BULK_WORKER_READ_BUF_BUDGET: usize = 4 * 1024 * 1024;
+const MIN_BULK_READ_IO_BUF_CAPACITY: usize = 16 * 1024;
+const MAX_BULK_READ_IO_BUF_CAPACITY: usize = 256 * 1024;
 const WRITE_IO_BUF_CAPACITY: usize = 256 * 1024;
 const RANGE_READ_BUF_CAPACITY: usize = 16 * 1024;
 
-/// Max merged slots cached between Pass 2a and Pass 2b on a single bulk-load worker (~8 MiB/worker).
-const REWIND_SLOT_CACHE_CAP: usize = 131_072;
+/// Max merged slots cached between Pass 2a and Pass 2b on a single bulk-load worker (~4 MiB/worker).
+const REWIND_SLOT_CACHE_CAP: usize = 65_536;
+
+/// Compute per-run `BufReader` capacity from the fixed per-worker budget
+/// (`BULK_WORKER_READ_BUF_BUDGET = 4 MiB`) given the worker's combined open account + storage run
+/// count. Typical shards (`<= 16` combined runs) get the full `256 KiB` buffer; dense shards (up
+/// to `64 + 64 = 128` runs) scale smoothly down to `32 KiB` so aggregate bulk-reader buffers NEVER
+/// exceed `64 MiB` across all 16 workers.
+#[inline]
+fn bulk_read_buf_capacity_for_runs(combined_open_runs: usize) -> usize {
+    BULK_WORKER_READ_BUF_BUDGET
+        .checked_div(combined_open_runs.max(1))
+        .unwrap_or(MAX_BULK_READ_IO_BUF_CAPACITY)
+        .clamp(MIN_BULK_READ_IO_BUF_CAPACITY, MAX_BULK_READ_IO_BUF_CAPACITY)
+}
 
 /// Safety cap for per-D3-bucket exact run-offset memo entries in `ActiveShardCursor`.
 const BUCKET_OFFSET_MEMO_CAP: usize = 32_768;
@@ -3080,6 +3095,12 @@ impl SnapFlatStaging {
             } else {
                 None
             };
+            let storage_runs_in_shard = self
+                .storage_shard(shard)?
+                .read()
+                .map_err(|_| SyncError::FlatStatePoisoned)?
+                .runs
+                .len();
             let guard = self
                 .account_shard(shard)?
                 .read()
@@ -3094,13 +3115,22 @@ impl SnapFlatStaging {
                 drop(fd_guard);
                 continue;
             }
+            let read_buf_cap = bulk_read_buf_capacity_for_runs(
+                actual_overlapping.saturating_add(storage_runs_in_shard),
+            );
             let overlay_slice: Vec<(H256, Option<AccountState>)> = guard
                 .overlay
                 .range(lo..=hi)
                 .map(|(k, v)| (*k, *v))
                 .collect();
-            let inner =
-                AccountMergeIter::from_runs(&guard.runs, Some(overlay_slice), lo, hi, false)?;
+            let inner = AccountMergeIter::from_runs(
+                &guard.runs,
+                Some(overlay_slice),
+                lo,
+                hi,
+                false,
+                read_buf_cap,
+            )?;
             let retained_file_sources = inner.open_file_source_count();
             drop(guard);
             // Atomically convert physically opened file sources into a streaming reader lease
@@ -3896,8 +3926,14 @@ impl SnapFlatStaging {
             .runs
             .len()
             .max(1);
-        let fd_safe_waves = self
-            .live_available_fd_headroom()
+        let soft_nofile = process_nofile_soft_limit()
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(1_024);
+        let max_cache_fds = (SHARD_COUNT + 1).saturating_mul(MAX_HEALING_RUNS_PER_SHARD + 1);
+        let cache_fd_budget = (soft_nofile / 4)
+            .min(max_cache_fds)
+            .min(self.live_available_fd_headroom());
+        let fd_safe_waves = cache_fd_budget
             .checked_div(shard_runs)
             .unwrap_or(1)
             .clamp(1, max_parallel_nibbles.clamp(1, 16));
@@ -5975,7 +6011,11 @@ struct OpenStorageRun {
 }
 
 impl OpenStorageRun {
-    fn open_at(meta: StorageRunMeta, start_account: Option<H256>) -> Result<Self, StoreError> {
+    fn open_at(
+        meta: StorageRunMeta,
+        start_account: Option<H256>,
+        read_buf_cap: usize,
+    ) -> Result<Self, StoreError> {
         let mut file = File::open(&meta.path)
             .map_err(|e| store_io_err(format!("open storage run {}: {e}", meta.path.display())))?;
         let data_end = file
@@ -5988,7 +6028,7 @@ impl OpenStorageRun {
             .unwrap_or(SEG_HEADER_LEN);
         file.seek(SeekFrom::Start(start_offset))
             .map_err(|e| store_io_err(format!("seek storage run start: {e}")))?;
-        let mut reader = BufReader::with_capacity(BULK_READ_IO_BUF_CAPACITY, file);
+        let mut reader = BufReader::with_capacity(read_buf_cap, file);
         let mut pos = start_offset;
         let mut prev_account = None;
         let peeked = read_storage_record(
@@ -6127,24 +6167,44 @@ impl ActiveShardCursor {
         overlay_known_empty: bool,
         range_filter: Option<(H256, H256)>,
     ) -> Result<Self, StoreError> {
-        let metas = {
+        let metas: Vec<StorageRunMeta> = {
             let guard = staging
                 .storage_shards
                 .get(shard)
                 .ok_or_else(|| store_io_err("invalid storage shard index"))?
                 .read()
                 .map_err(|_| store_io_err("storage shard lock poisoned"))?;
-            guard.runs.clone()
+            guard
+                .runs
+                .iter()
+                .filter(|meta| {
+                    range_filter
+                        .is_none_or(|(lo, hi)| !(meta.max_account < lo || meta.min_account > hi))
+                })
+                .cloned()
+                .collect()
         };
+        let account_runs_in_shard = {
+            let guard = staging
+                .account_shards
+                .get(shard)
+                .ok_or_else(|| store_io_err("invalid account shard index"))?
+                .read()
+                .map_err(|_| store_io_err("account shard lock poisoned"))?;
+            guard
+                .runs
+                .iter()
+                .filter(|meta| {
+                    range_filter.is_none_or(|(lo, hi)| !(meta.max_key < lo || meta.min_key > hi))
+                })
+                .count()
+        };
+        let read_buf_cap =
+            bulk_read_buf_capacity_for_runs(metas.len().saturating_add(account_runs_in_shard));
         let mut runs = Vec::with_capacity(metas.len());
         let start_account = range_filter.map(|(lo, _)| lo);
         for meta in metas {
-            if let Some((lo, hi)) = range_filter
-                && (meta.max_account < lo || meta.min_account > hi)
-            {
-                continue;
-            }
-            runs.push(OpenStorageRun::open_at(meta, start_account)?);
+            runs.push(OpenStorageRun::open_at(meta, start_account, read_buf_cap)?);
         }
         let min_next_account = runs
             .iter()
@@ -8464,6 +8524,7 @@ impl AccountMergeIter {
         lo: H256,
         hi: H256,
         keep_tombstones: bool,
+        read_buf_cap: usize,
     ) -> Result<Self, SyncError> {
         let mut sources = Vec::new();
         let mut heap = BinaryHeap::new();
@@ -8483,7 +8544,7 @@ impl AccountMergeIter {
             file.seek(SeekFrom::Start(start_offset))
                 .map_err(|e| io_err(format!("seek account merge run: {e}")))?;
             let mut src = AccountSource::File {
-                reader: BufReader::with_capacity(BULK_READ_IO_BUF_CAPACITY, file),
+                reader: BufReader::with_capacity(read_buf_cap, file),
                 pos: start_offset,
                 data_end,
             };
@@ -8549,6 +8610,7 @@ impl AccountMergeIter {
     ) -> Result<Self, SyncError> {
         let mut sources = Vec::with_capacity(runs.len());
         let mut heap = BinaryHeap::with_capacity(runs.len());
+        let read_buf_cap = bulk_read_buf_capacity_for_runs(runs.len());
 
         for run in runs {
             let file = File::open(&run.path)
@@ -8567,8 +8629,7 @@ impl AccountMergeIter {
                 )));
             }
             let data_end = file_len.saturating_sub(SEG_FOOTER_LEN);
-            let mut reader =
-                BufReader::with_capacity(BULK_READ_IO_BUF_CAPACITY, Sha256Reader::new(file));
+            let mut reader = BufReader::with_capacity(read_buf_cap, Sha256Reader::new(file));
             let mut hdr = [0u8; 12];
             reader
                 .read_exact(&mut hdr)
@@ -11281,6 +11342,30 @@ mod tests {
                 par_idx.nodes.get(&p).map(|(h, _)| *h),
                 seq_idx.nodes.get(&p).map(|(h, _)| *h),
                 "mismatch at nibble {nib:x}"
+            );
+        }
+    }
+
+    #[test]
+    fn bulk_read_buf_capacity_respects_per_worker_budget_up_to_128_runs() {
+        // <= 16 combined runs get the full 256 KiB read buffer.
+        assert_eq!(
+            bulk_read_buf_capacity_for_runs(1),
+            MAX_BULK_READ_IO_BUF_CAPACITY
+        );
+        assert_eq!(
+            bulk_read_buf_capacity_for_runs(16),
+            MAX_BULK_READ_IO_BUF_CAPACITY
+        );
+        // Up to 64 account + 64 storage = 128 combined runs stay strictly <= 4 MiB/worker
+        // (<= 64 MiB across all 16 concurrent EthrexDB bulk workers).
+        for combined_runs in 1..=128 {
+            let cap = bulk_read_buf_capacity_for_runs(combined_runs);
+            assert!(cap >= MIN_BULK_READ_IO_BUF_CAPACITY);
+            assert!(cap <= MAX_BULK_READ_IO_BUF_CAPACITY);
+            assert!(
+                combined_runs.saturating_mul(cap) <= BULK_WORKER_READ_BUF_BUDGET,
+                "combined_runs={combined_runs} cap={cap} exceeded per-worker budget"
             );
         }
     }

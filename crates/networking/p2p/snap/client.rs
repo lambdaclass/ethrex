@@ -79,6 +79,10 @@ pub(crate) struct VerifiedHedgeOutcome<T> {
     pub result: Result<T, VerifyFailure>,
     pub verified_bytes: u64,
     pub rtt: Duration,
+    /// Response decode budget reservation tied to whichever request (primary or hedge) produced
+    /// `Ok(T)`, ensuring the winning response never outlives its own semaphore reservation while
+    /// allowing the losing request's reservation to release as soon as its transport drains.
+    pub winning_budget: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
 }
 
 /// Classification of a verified/unverified snap worker response for scheduler feedback.
@@ -163,8 +167,8 @@ pub(crate) const MAX_ACCOUNT_RANGE_REQUEST_BYTES: u64 = 1_048_576;
 /// `maxRequestSize`), ensuring even Geth's worst-case 10% finish-account slack
 /// (`512 KiB × 1.10 = 576,717 B`) at minimum 33 B/slot yields `<= 17,477` slots
 /// (`< CODEC_MAX_STORAGE_SLOTS_PER_RESP = 18,432`) and bounding per-message size-class decode
-/// consumption to `~3.69 MiB` (budgeted at `4.75 MiB` single / `9.50 MiB` primary+hedge -> `80`
-/// workers in `768 MiB`).
+/// consumption to `~3.69 MiB` (budgeted at `4.75 MiB` per primary or on-demand hedge -> `160`
+/// primary workers + up to `28` simultaneous hedges in `893 MiB`).
 pub(crate) const MAX_STORAGE_RANGE_REQUEST_BYTES: u64 = 524_288;
 
 /// Validate decoded response size bounds and compute weighted `SNAP_VERIFY_MEM_BUDGET` permits
@@ -294,12 +298,14 @@ where
                     result: Ok(val),
                     verified_bytes,
                     rtt,
+                    winning_budget: response_budget,
                 },
                 Err(failure) => VerifiedHedgeOutcome {
                     peer_id: primary_peer_id,
                     result: Err(failure),
                     verified_bytes: 0,
                     rtt,
+                    winning_budget: None,
                 },
             },
             Err(_) => VerifiedHedgeOutcome {
@@ -307,6 +313,7 @@ where
                 result: Err(VerifyFailure::TimeoutOrEmpty),
                 verified_bytes: 0,
                 rtt,
+                winning_budget: None,
             },
         };
     }
@@ -329,12 +336,14 @@ where
                             result: Ok(val),
                             verified_bytes,
                             rtt,
+                            winning_budget: response_budget,
                         },
                         Err(failure) => VerifiedHedgeOutcome {
                             peer_id: primary_peer_id,
                             result: Err(failure),
                             verified_bytes: 0,
                             rtt,
+                            winning_budget: None,
                         },
                     },
                     Err(_) => VerifiedHedgeOutcome {
@@ -342,6 +351,7 @@ where
                         result: Err(VerifyFailure::TimeoutOrEmpty),
                         verified_bytes: 0,
                         rtt,
+                        winning_budget: None,
                     },
                 };
             }
@@ -376,12 +386,14 @@ where
                     result: Ok(val),
                     verified_bytes,
                     rtt,
+                    winning_budget: response_budget,
                 },
                 Err(failure) => VerifiedHedgeOutcome {
                     peer_id: primary_peer_id,
                     result: Err(failure),
                     verified_bytes: 0,
                     rtt,
+                    winning_budget: None,
                 },
             },
             Err(_) => VerifiedHedgeOutcome {
@@ -389,6 +401,7 @@ where
                 result: Err(VerifyFailure::TimeoutOrEmpty),
                 verified_bytes: 0,
                 rtt,
+                winning_budget: None,
             },
         };
     };
@@ -436,6 +449,7 @@ where
                         result: Ok(val),
                         verified_bytes,
                         rtt: primary_rtt,
+                        winning_budget: response_budget,
                     }
                 }
                 Err(failure) => {
@@ -457,6 +471,7 @@ where
                                 result: Ok(val),
                                 verified_bytes,
                                 rtt: hedge_rtt,
+                                winning_budget: hedge_budget_hold,
                             }
                         }
                         Err(VerifyFailure::TimeoutOrEmpty)
@@ -479,6 +494,7 @@ where
                                 result: Err(failure),
                                 verified_bytes: 0,
                                 rtt: primary_rtt,
+                                winning_budget: None,
                             }
                         }
                         Err(h_failure) => VerifiedHedgeOutcome {
@@ -486,6 +502,7 @@ where
                             result: Err(h_failure),
                             verified_bytes: 0,
                             rtt: hedge_rtt,
+                            winning_budget: None,
                         },
                     }
                 }
@@ -515,6 +532,7 @@ where
                         result: Ok(val),
                         verified_bytes,
                         rtt: hedge_rtt,
+                        winning_budget: hedge_budget_hold,
                     }
                 }
                 Err(h_failure) => {
@@ -534,6 +552,7 @@ where
                             result: Ok(val),
                             verified_bytes,
                             rtt: primary_rtt,
+                            winning_budget: response_budget,
                         },
                         Err(VerifyFailure::TimeoutOrEmpty)
                             if matches!(
@@ -553,6 +572,7 @@ where
                                 result: Err(h_failure),
                                 verified_bytes: 0,
                                 rtt: hedge_rtt,
+                                winning_budget: None,
                             }
                         }
                         Err(p_failure) => VerifiedHedgeOutcome {
@@ -560,6 +580,7 @@ where
                             result: Err(p_failure),
                             verified_bytes: 0,
                             rtt: primary_rtt,
+                            winning_budget: None,
                         },
                     }
                 }
@@ -1159,7 +1180,7 @@ async fn download_account_ranges_inner(
         outcome: WorkerOutcome,
         chunk_left: Option<(H256, H256)>,
         pivot_epoch: u64,
-        _budget_permit: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
+        _budget_permit: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
     }
     // P1-2: Every `AccountRange::decode` pre-counts elements and calls `reserve_exact` once (zero
     // reallocations!). Peak memory INCLUDING the live `1.5 MiB` decompressed buffer during decode
@@ -1495,7 +1516,7 @@ async fn download_account_ranges_inner(
         };
         peers_busy = false;
         // P1-4: Align outgoing `GetAccountRange.response_bytes` to <= 1 MiB so even compact slim
-        // EOA ranges fit comfortably inside `MAX_ACCEPTED_ACCOUNTS_PER_RESP = 65,536`.
+        // EOA ranges fit comfortably inside `MAX_ACCEPTED_ACCOUNTS_PER_RESP = 32,768`.
         tuning.response_bytes = tuning.response_bytes.min(MAX_ACCOUNT_RANGE_REQUEST_BYTES);
 
         // Charge the exact codec-enforced worst-case primary decoded footprint (8 MiB); hedges
@@ -1517,34 +1538,34 @@ async fn download_account_ranges_inner(
             .and_then(|(_, early)| early)
             .map_or(0, |early| early.current_epoch());
 
-        let budget_hold = std::sync::Arc::new(budget_permit);
-        let worker_budget = std::sync::Arc::clone(&budget_hold);
+        let worker_budget = std::sync::Arc::new(budget_permit);
         let worker_hedge_budget = (
             std::sync::Arc::clone(&response_budget),
             ACCOUNT_WORKER_PRIMARY_PERMITS,
         );
         let abort_handle = worker_set.spawn(async move {
-            let (accounts, final_peer_id, outcome, chunk_left) = request_account_range_worker(
-                worker_peers,
-                peer_id,
-                connection,
-                permit,
-                sched_guard,
-                tuning,
-                chunk_start,
-                chunk_end,
-                state_root,
-                worker_budget,
-                worker_hedge_budget,
-            )
-            .await;
+            let (accounts, final_peer_id, outcome, chunk_left, winning_budget) =
+                request_account_range_worker(
+                    worker_peers,
+                    peer_id,
+                    connection,
+                    permit,
+                    sched_guard,
+                    tuning,
+                    chunk_start,
+                    chunk_end,
+                    state_root,
+                    worker_budget,
+                    worker_hedge_budget,
+                )
+                .await;
             AccountTaskResult {
                 accounts,
                 peer_id: final_peer_id,
                 outcome,
                 chunk_left,
                 pivot_epoch: dispatch_epoch,
-                _budget_permit: budget_hold,
+                _budget_permit: winning_budget,
             }
         });
         inflight_ranges.insert(abort_handle.id(), (chunk_start, chunk_end));
@@ -3651,6 +3672,7 @@ async fn request_account_range_worker(
     H256,
     WorkerOutcome,
     Option<(H256, H256)>,
+    Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
 ) {
     debug!("Requesting account range from peer {peer_id}, chunk: {chunk_start:?} - {chunk_end:?}");
     let verified = send_hedged_snap_request(
@@ -3777,7 +3799,13 @@ async fn request_account_range_worker(
         }
     };
 
-    (accounts_out, verified.peer_id, outcome, chunk_left)
+    (
+        accounts_out,
+        verified.peer_id,
+        outcome,
+        chunk_left,
+        verified.winning_budget,
+    )
 }
 
 #[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)]

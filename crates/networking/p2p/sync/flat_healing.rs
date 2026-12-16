@@ -1005,9 +1005,10 @@ fn storage_heal_batch_cap(
 /// before `compact_storage_shard_locked` compacts it back down to `<= MAX_HEALING_RUNS_PER_SHARD`).
 const PEAK_HEALING_RUNS_PER_SHARD: usize = MAX_HEALING_RUNS_PER_SHARD + 1;
 
-/// Hard ceiling on total open segment reader FDs held across storage prep caches plus one
-/// concurrent wave cache (`17 * PEAK_HEALING_RUNS_PER_SHARD = 1,105` on high-`ulimit` hosts,
-/// further clamped to `soft_nofile / 4` on low-`ulimit` hosts).
+/// Hard ceiling on total open segment reader FDs held across ALL concurrent flat storage healing
+/// reader caches (background prefetch + foreground parallel shard apply + heavy parallel nibble
+/// hashing: `17 * PEAK_HEALING_RUNS_PER_SHARD = 1,105` on high-`ulimit` hosts, further clamped to
+/// `soft_nofile / 4` on low-`ulimit` hosts).
 const MAX_STORAGE_PREP_CACHE_FDS: usize = (SHARD_COUNT + 1) * PEAK_HEALING_RUNS_PER_SHARD;
 
 /// Yield cadence on Tokio async loops over large candidate cohorts so `PeerTable` / RPC stay responsive.
@@ -1019,6 +1020,36 @@ fn process_soft_nofile_limit() -> usize {
         .unwrap_or(1024)
 }
 
+/// Compute the unified aggregate reader-cache slot budget shared across ALL concurrent flat
+/// storage healing activities (background wave prefetch, foreground parallel shard apply, and
+/// parallel heavy-contract nibble hashing), enforcing the combined cache ceiling
+/// (`min(soft_nofile / 4, MAX_STORAGE_PREP_CACHE_FDS, live_available_fd_headroom_including_cached)`).
+pub(crate) fn healing_reader_cache_total_slots(staging: &SnapFlatStaging) -> usize {
+    let peak_runs = staging.max_shard_runs().max(PEAK_HEALING_RUNS_PER_SHARD);
+    let soft_budget = (process_soft_nofile_limit() / 4).min(MAX_STORAGE_PREP_CACHE_FDS);
+    let fd_budget = soft_budget.min(staging.live_available_fd_headroom_including_cached());
+    fd_budget.checked_div(peak_runs).unwrap_or(1).max(1)
+}
+
+/// Partition `total_cache_slots` between concurrent background wave prefetch and foreground wave
+/// shard application so `prefetch_slots + foreground_slots <= total_cache_slots` ALWAYS holds.
+#[inline]
+fn partition_healing_cache_slots(
+    total_cache_slots: usize,
+    want_prefetch_slots: usize,
+) -> (usize, usize) {
+    if want_prefetch_slots == 0 || total_cache_slots < 2 {
+        return (0, total_cache_slots.clamp(1, SHARD_COUNT));
+    }
+    let prefetch_slots = want_prefetch_slots
+        .min(total_cache_slots / 2)
+        .min(SHARD_COUNT);
+    let foreground_slots = total_cache_slots
+        .saturating_sub(prefetch_slots)
+        .clamp(1, SHARD_COUNT);
+    (prefetch_slots, foreground_slots)
+}
+
 /// Compute FD-safe parallel shard concurrency (`1..=min(available_parallelism, SHARD_COUNT)`)
 /// for storage healing prep, budgeting against peak healing run counts
 /// (`max(live_max_runs, MAX_HEALING_RUNS_PER_SHARD)`) and reserving one shard's run FDs for the
@@ -1027,35 +1058,34 @@ pub(crate) fn compute_storage_prep_concurrency(staging: &SnapFlatStaging) -> usi
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let peak_runs = staging.max_shard_runs().max(PEAK_HEALING_RUNS_PER_SHARD);
-    let soft_nofile = process_soft_nofile_limit();
-    let live_headroom = staging.live_available_fd_headroom_including_cached();
-    let fd_budget = (soft_nofile / 4)
-        .min(MAX_STORAGE_PREP_CACHE_FDS)
-        .min(live_headroom);
-    let fd_safe_shards = fd_budget
-        .saturating_sub(peak_runs)
-        .checked_div(peak_runs)
-        .unwrap_or(1)
+    let fd_safe_shards = healing_reader_cache_total_slots(staging)
+        .saturating_sub(1)
         .max(1);
     cpus.min(SHARD_COUNT).min(fd_safe_shards).max(1)
 }
 
 /// Re-verify live FD headroom before launching concurrent wave-N+1 prefetch alongside wave N.
-/// Returns `false` (disabling concurrent prefetch and dropping prep caches before wave N runs)
-/// whenever `(prefetch_shards + 1) * peak_runs` exceeds live staging headroom OR the foreground
-/// wave does not have at least `peak_runs` immediately free descriptors.
-fn can_pipeline_storage_prefetch(staging: &SnapFlatStaging, prefetch_shards: usize) -> bool {
+/// Returns `false` whenever `(prefetch_shards + foreground_slots) * peak_runs` exceeds the shared
+/// aggregate cache budget OR the foreground wave lacks `foreground_slots * peak_runs` immediately
+/// free descriptors.
+fn can_pipeline_storage_prefetch_with_foreground(
+    staging: &SnapFlatStaging,
+    prefetch_shards: usize,
+    foreground_slots: usize,
+) -> bool {
     if prefetch_shards == 0 {
         return false;
     }
     let peak_runs = staging.max_shard_runs().max(PEAK_HEALING_RUNS_PER_SHARD);
-    let soft_budget = (process_soft_nofile_limit() / 4).min(MAX_STORAGE_PREP_CACHE_FDS);
-    let total_headroom = staging.live_available_fd_headroom_including_cached();
+    let total_slots = healing_reader_cache_total_slots(staging);
     let free_headroom = staging.live_available_fd_headroom();
-    let fd_budget = soft_budget.min(total_headroom);
-    prefetch_shards.saturating_add(1).saturating_mul(peak_runs) <= fd_budget
-        && peak_runs <= free_headroom
+    let needed_fg_fds = foreground_slots.max(1).saturating_mul(peak_runs);
+    prefetch_shards.saturating_add(foreground_slots.max(1)) <= total_slots
+        && needed_fg_fds <= free_headroom
+}
+
+fn can_pipeline_storage_prefetch(staging: &SnapFlatStaging, prefetch_shards: usize) -> bool {
+    can_pipeline_storage_prefetch_with_foreground(staging, prefetch_shards, 1)
 }
 
 /// Outcome of classifying `storage_accounts.healed_accounts` after State Healing.
@@ -1693,6 +1723,7 @@ fn run_storage_prep_batch_blocking(
     has_ready: Arc<AtomicBool>,
     ready_counter: Option<Arc<AtomicUsize>>,
     cancel_flag: Option<Arc<AtomicBool>>,
+    max_cache_slots: usize,
 ) -> Result<StoragePrepBatchOutput, SyncError> {
     let slot_count = slot_batches.len();
     caches_in.resize_with(slot_count, StorageShardReaderCache::new);
@@ -1707,24 +1738,30 @@ fn run_storage_prep_batch_blocking(
         Vec<(H256, H256)>,
         StorageShardReaderCache,
     );
-    let wave_width = compute_storage_prep_concurrency(st);
-    let retain_caches = slot_count <= wave_width && can_pipeline_storage_prefetch(st, slot_count);
+    let use_parallel_heavy = prep_deadline.is_none() && cancel_flag.is_none();
+    let total_cache_slots = healing_reader_cache_total_slots(st).min(max_cache_slots.max(1));
+    let wave_width = compute_storage_prep_concurrency(st)
+        .min(total_cache_slots)
+        .max(1);
+    let non_empty_slots = slot_batches.iter().filter(|b| !b.is_empty()).count();
+    let retain_caches = !use_parallel_heavy
+        && non_empty_slots <= wave_width
+        && can_pipeline_storage_prefetch(st, non_empty_slots);
     type PairedPrepSlot = (usize, Vec<(H256, H256)>, StorageShardReaderCache);
     let mut paired_slots: Vec<PairedPrepSlot> = slot_batches
         .into_iter()
         .zip(caches_in)
         .enumerate()
         .map(|(slot, (cands, mut cache))| {
-            if !retain_caches {
-                // Drop any previously retained cached FDs before running headroom-bounded waves
-                // so a later chunk cannot starve behind an earlier chunk's persistent cache.
+            if !retain_caches || cands.is_empty() {
+                // Drop any previously retained cached FDs before running headroom-bounded waves or
+                // parallel heavy nibble hashing so no hidden slot holds FDs outside the budget.
                 cache.clear();
             }
             (slot, cands, cache)
         })
         .collect();
     let mut slot_res: Vec<Result<SlotPrepRes, SyncError>> = Vec::with_capacity(slot_count);
-    let use_parallel_heavy = prep_deadline.is_none() && cancel_flag.is_none();
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -1738,15 +1775,15 @@ fn run_storage_prep_batch_blocking(
             .max(1);
         let peak_runs = st.max_shard_runs().max(PEAK_HEALING_RUNS_PER_SHARD);
         let heavy_nibble_budget = if use_parallel_heavy {
-            let fd_nibbles = st
+            let free_cache_slots = st
                 .live_available_fd_headroom()
                 .checked_div(peak_runs)
                 .unwrap_or(1)
+                .max(1);
+            let avail_cache_slots = total_cache_slots.min(free_cache_slots);
+            cpus.min(avail_cache_slots)
                 .checked_div(active_in_chunk)
-                .unwrap_or(1);
-            cpus.checked_div(active_in_chunk)
                 .unwrap_or(1)
-                .min(fd_nibbles)
                 .clamp(1, 16)
         } else {
             1
@@ -2391,6 +2428,7 @@ pub async fn heal_flat_storage(
                     .then(|| verify_t0.checked_add(prep_budget))
                     .flatten();
                 let caches_in = std::mem::take(&mut group_stor_caches);
+                let total_prep_slots = healing_reader_cache_total_slots(staging);
                 let prep_out = staging
                     .spawn_blocking_guarded(move |st| {
                         run_storage_prep_batch_blocking(
@@ -2403,6 +2441,7 @@ pub async fn heal_flat_storage(
                             has_ready,
                             None,
                             None,
+                            total_prep_slots,
                         )
                     })
                     .await?;
@@ -2462,26 +2501,62 @@ pub async fn heal_flat_storage(
         // Pipeline next wave's index preparation concurrently while this wave awaits `GetTrieNodes`
         // network replies! Candidates popped here are strictly disjoint from `target_roots`,
         // `SnapFlatStaging` keeps concurrent overlay flushes linearizable and protects reader open
-        // FDs under `storage_shards[shard].read()`, and `compute_storage_prep_concurrency` reserves
-        // one shard's run FDs for this wave so peak FDs remain strictly bounded.
+        // FDs under `storage_shards[shard].read()`, and `partition_healing_cache_slots` shares ONE
+        // aggregate reader-cache FD budget between background prefetch and foreground wave apply.
         let mut active_prefetch = None;
+        let total_cache_slots = healing_reader_cache_total_slots(staging);
         let active_prefetch_shards = resolved_group.iter().filter(|v| !v.is_empty()).count();
-        if !draining_deferred_heavy
+        let (prefetch_slot_cap, mut foreground_cache_slots) = if !draining_deferred_heavy
             && current_unix_time() <= staleness_timestamp
-            && can_pipeline_storage_prefetch(staging, active_prefetch_shards)
+            && active_prefetch_shards > 0
         {
-            let prefetch_batches = pop_storage_prep_slot_batches(
+            partition_healing_cache_slots(total_cache_slots, active_prefetch_shards)
+        } else {
+            (0, total_cache_slots.clamp(1, SHARD_COUNT))
+        };
+        if prefetch_slot_cap > 0
+            && can_pipeline_storage_prefetch_with_foreground(
+                staging,
+                prefetch_slot_cap,
+                foreground_cache_slots,
+            )
+        {
+            let mut prefetch_batches = pop_storage_prep_slot_batches(
                 &mut resolved_group,
                 STORAGE_HEAL_WAVE_SIZE,
                 storage_accounts,
                 &target_roots,
                 &escalated_set,
             );
-            let non_empty_batches = prefetch_batches.iter().filter(|b| !b.is_empty()).count();
-            if non_empty_batches > 0 && can_pipeline_storage_prefetch(staging, non_empty_batches) {
+            // Enforce `prefetch_slot_cap` strictly by returning any excess non-empty slots back
+            // to `resolved_group` before spawning background prefetch.
+            let mut kept_non_empty = 0usize;
+            for (slot, batch) in prefetch_batches.iter_mut().enumerate() {
+                if !batch.is_empty() {
+                    if kept_non_empty < prefetch_slot_cap {
+                        kept_non_empty = kept_non_empty.saturating_add(1);
+                    } else if let Some(dest) = resolved_group.get_mut(slot) {
+                        for pair in std::mem::take(batch).into_iter().rev() {
+                            dest.push(pair);
+                        }
+                    }
+                }
+            }
+            let non_empty_batches = kept_non_empty;
+            let actual_fg_slots = total_cache_slots
+                .saturating_sub(non_empty_batches)
+                .clamp(1, SHARD_COUNT);
+            if non_empty_batches > 0
+                && can_pipeline_storage_prefetch_with_foreground(
+                    staging,
+                    non_empty_batches,
+                    actual_fg_slots,
+                )
+            {
+                foreground_cache_slots = actual_fg_slots;
                 let mut caches_in = std::mem::take(&mut group_stor_caches);
                 caches_in.resize_with(prefetch_batches.len(), StorageShardReaderCache::new);
-                // Drop open FDs for any drained slot BEFORE launching concurrent wave + prefetch.
+                // Drop open FDs for any drained/excluded slot BEFORE launching concurrent wave + prefetch.
                 for (cache, batch) in caches_in.iter_mut().zip(prefetch_batches.iter()) {
                     if batch.is_empty() {
                         *cache = StorageShardReaderCache::new();
@@ -2506,6 +2581,7 @@ pub async fn heal_flat_storage(
                             has_ready_worker,
                             Some(ready_count_worker),
                             Some(cancel_worker),
+                            non_empty_batches,
                         )
                     })
                     .await;
@@ -2523,9 +2599,11 @@ pub async fn heal_flat_storage(
                     }
                 }
                 group_stor_caches.clear();
+                foreground_cache_slots = total_cache_slots.clamp(1, SHARD_COUNT);
             }
         } else {
             group_stor_caches.clear();
+            foreground_cache_slots = total_cache_slots.clamp(1, SHARD_COUNT);
         }
 
         let wave_res = heal_flat_storage_wave(
@@ -2543,6 +2621,7 @@ pub async fn heal_flat_storage(
             &mut pending_per_account,
             &mut escalated_this_pass,
             &mut escalated_set,
+            foreground_cache_slots,
         )
         .await;
 
@@ -2654,9 +2733,11 @@ async fn heal_flat_storage_wave(
     pending_per_account: &mut HashMap<H256, usize>,
     escalated_accounts: &mut Vec<H256>,
     escalated_set: &mut HashSet<H256>,
+    foreground_cache_slots: usize,
 ) -> Result<bool, SyncError> {
     let mut inflight: HashMap<u64, InflightStorageReq> = HashMap::new();
     let mut requests_joinset: JoinSet<()> = JoinSet::new();
+    let mut task_req_ids: HashMap<tokio::task::Id, u64> = HashMap::new();
     let (task_sender, mut task_receiver) = tokio::sync::mpsc::channel::<(
         Result<TrieNodes, RequestStorageTrieNodesError>,
         Duration,
@@ -2665,12 +2746,20 @@ async fn heal_flat_storage_wave(
     let mut leafs_per_account: HashMap<H256, u64> = HashMap::with_capacity(target_roots.len());
     let mut evicted_accounts: HashSet<H256> = HashSet::new();
     let mut last_update = Instant::now();
-    let mut cached_snap_peers = peers
-        .peer_table
-        .peer_count_by_capabilities(SNAP1_ONLY_CAPABILITIES.to_vec())
-        .await
-        .unwrap_or(1)
-        .max(1);
+    let compute_selectable_snap_peers = |raw_peers: usize, peers: &PeerHandler| -> usize {
+        let sched = peers.snap_scheduler.summary(Instant::now());
+        raw_peers
+            .saturating_sub(sched.banned_peers.saturating_add(sched.cooled_down_peers))
+            .max(1)
+    };
+    let mut cached_snap_peers = compute_selectable_snap_peers(
+        peers
+            .peer_table
+            .peer_count_by_capabilities(SNAP1_ONLY_CAPABILITIES.to_vec())
+            .await
+            .unwrap_or(1),
+        peers,
+    );
     let mut last_peer_count_poll = Instant::now();
     let mut leafs_healed = 0u64;
     let mut roots_healed = 0u64;
@@ -2714,12 +2803,12 @@ async fn heal_flat_storage_wave(
         }
 
         if last_peer_count_poll.elapsed() >= Duration::from_secs(1) {
-            cached_snap_peers = peers
+            let raw_peers = peers
                 .peer_table
                 .peer_count_by_capabilities(SNAP1_ONLY_CAPABILITIES.to_vec())
                 .await
-                .unwrap_or(cached_snap_peers)
-                .max(1);
+                .unwrap_or(cached_snap_peers);
+            cached_snap_peers = compute_selectable_snap_peers(raw_peers, peers);
             last_peer_count_poll = Instant::now();
         }
 
@@ -2783,7 +2872,7 @@ async fn heal_flat_storage_wave(
                 bytes: tuning.response_bytes,
             };
             let tx = task_sender.clone();
-            requests_joinset.spawn(async move {
+            let abort_handle = requests_joinset.spawn(async move {
                 let _sched_guard = sched_guard;
                 let t0 = Instant::now();
                 let resp =
@@ -2792,9 +2881,40 @@ async fn heal_flat_storage_wave(
                 let rtt = t0.elapsed();
                 let _ = tx.send((resp, rtt)).await;
             });
+            task_req_ids.insert(abort_handle.id(), req_id);
         }
 
-        let _ = requests_joinset.try_join_next();
+        // Reap ALL immediately completed request tasks so batched response draining can never
+        // accumulate finished task handles in `JoinSet`, and requeue any abnormally terminated
+        // task whose `req_id` never produced a response.
+        while let Some(join_res) = requests_joinset.try_join_next_with_id() {
+            match join_res {
+                Ok((task_id, ())) => {
+                    task_req_ids.remove(&task_id);
+                }
+                Err(err) => {
+                    let task_id = err.id();
+                    if let Some(req_id) = task_req_ids.remove(&task_id)
+                        && let Some(req_entry) = inflight.remove(&req_id)
+                    {
+                        if !err.is_cancelled() {
+                            tracing::warn!(
+                                %err,
+                                req_id,
+                                "Flat storage healing request task terminated abnormally; requeuing batch"
+                            );
+                        }
+                        download_queue.extend(
+                            req_entry
+                                .requests
+                                .into_iter()
+                                .filter(|r| !evicted_accounts.contains(&r.account_hash))
+                                .map(DepthOrderedStorageReq),
+                        );
+                    }
+                }
+            }
+        }
 
         let resp_msg = match task_receiver.try_recv() {
             Ok(msg) => Some(msg),
@@ -3058,13 +3178,19 @@ async fn heal_flat_storage_wave(
                         }
                     }
 
-                    // Respect live FD headroom (accounting for any concurrent `active_prefetch`
-                    // wave running alongside us!) so tight `RLIMIT_NOFILE` never hits `EMFILE`.
+                    // Enforce the shared aggregate reader-cache FD budget (already partitioned
+                    // against any concurrent `active_prefetch` wave!) AND live FD headroom so
+                    // foreground parallel apply never exceeds `MAX_STORAGE_PREP_CACHE_FDS` or `EMFILE`.
                     let peak_runs = st.max_shard_runs().max(PEAK_HEALING_RUNS_PER_SHARD);
-                    let fd_wave_width = st
+                    let total_budget_slots = healing_reader_cache_total_slots(st);
+                    let live_free_slots = st
                         .live_available_fd_headroom()
                         .checked_div(peak_runs)
                         .unwrap_or(1)
+                        .max(1);
+                    let fd_wave_width = foreground_cache_slots
+                        .min(total_budget_slots)
+                        .min(live_free_slots)
                         .clamp(1, SHARD_COUNT);
 
                     type ShardApplyRes = (
@@ -3800,5 +3926,26 @@ mod tests {
         assert!(resolved_group[0].is_empty());
         // Mid-build aborted heavy contract was moved to `deferred_heavy_group[0]`, NOT re-popped first.
         assert_eq!(deferred_heavy_group[0], vec![(heavy_c, root)]);
+    }
+
+    #[test]
+    fn partition_healing_cache_slots_strictly_respects_aggregate_budget() {
+        for total in 1..=32 {
+            for want in 0..=20 {
+                let (prefetch, fg) = partition_healing_cache_slots(total, want);
+                assert!((1..=SHARD_COUNT).contains(&fg));
+                assert!(prefetch <= want && prefetch <= SHARD_COUNT);
+                assert!(
+                    prefetch.saturating_add(fg) <= total,
+                    "total={total} want={want} -> prefetch={prefetch} fg={fg} exceeded total"
+                );
+            }
+        }
+        // High-ulimit 17-slot budget splits 8 prefetch + 9 foreground = 17.
+        assert_eq!(partition_healing_cache_slots(17, 16), (8, 9));
+        // Without prefetch, foreground gets up to all 16 shards.
+        assert_eq!(partition_healing_cache_slots(17, 0), (0, 16));
+        // Minimal 1-slot budget disables prefetch and reserves 1 foreground cache.
+        assert_eq!(partition_healing_cache_slots(1, 8), (0, 1));
     }
 }
