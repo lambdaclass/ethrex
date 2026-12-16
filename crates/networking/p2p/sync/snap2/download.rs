@@ -90,6 +90,14 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// at once instead of one page at a time.
 const LARGE_CONTRACT_STORAGE_PARTITIONS: usize = 16;
 
+/// Maximum number of ranges kept open simultaneously.
+///
+/// Rotating turns inside a bounded sliding window keeps peer selection fair
+/// across active ranges (a range holding a large contract cannot starve the
+/// rest) while capping in-flight batch memory, limiting batches abandoned on
+/// a pivot move, and retiring completed ranges steadily.
+const MAX_ACTIVE_RANGES: usize = 64;
+
 /// How long the requests still out when the pivot moves may take to come
 /// back before they are abandoned. Every request carries its own timeout, far
 /// below this; it only guards against one that never resolves.
@@ -151,7 +159,8 @@ impl StorageWork {
 /// silently wrong state root.
 ///
 /// A range therefore has at most one batch outstanding. Concurrency comes from
-/// running every range at once, not from pipelining within one.
+/// running up to [`MAX_ACTIVE_RANGES`] ranges at once, not from pipelining
+/// within one.
 struct RangeTask {
     next: H256,
     last: H256,
@@ -1056,6 +1065,9 @@ async fn commit_ready_batches(
 /// Ranges take turns, starting after the last one handed work in the previous
 /// pass. Starting from the first range every time would hand a slow range
 /// every peer that frees up, pass after pass, while the ranges after it wait.
+///
+/// Only the first [`MAX_ACTIVE_RANGES`] ranges left take turns. A range past
+/// them gets no work until one of them completes and makes room.
 #[allow(clippy::arithmetic_side_effects)]
 async fn schedule<N: SnapNetwork>(
     network: &mut N,
@@ -1065,11 +1077,13 @@ async fn schedule<N: SnapNetwork>(
     turn: &mut RangeId,
 ) -> Result<bool, SyncError> {
     let mut scheduled = false;
-    let order: Vec<RangeId> = tasks
-        .range(*turn..)
-        .chain(tasks.range(..*turn))
-        .map(|(&index, _)| index)
-        .collect();
+    // Range ids are handed out once, in order, and a range leaves `tasks` only
+    // when `commit_ready_batches` drops it as complete; no id is ever added
+    // back. So a range that enters the window stays in it until it completes,
+    // and a range with a batch open is never left out.
+    let window: Vec<RangeId> = tasks.keys().copied().take(MAX_ACTIVE_RANGES).collect();
+    let (before_turn, from_turn) = window.split_at(window.partition_point(|&id| id < *turn));
+    let order = from_turn.iter().chain(before_turn).copied();
 
     for index in order {
         let Some(task) = tasks.get_mut(&index) else {
@@ -2722,5 +2736,55 @@ mod tests {
             storage_before <= 1,
             "the second range waited for {storage_before} of {storage_total} storage requests"
         );
+    }
+
+    /// With more ranges than [`MAX_ACTIVE_RANGES`] and a free peer for each,
+    /// a range past the first [`MAX_ACTIVE_RANGES`] SHALL not be requested
+    /// until an earlier one completes, and the download SHALL still finish
+    /// with every account and slot in place.
+    #[tokio::test(start_paused = true)]
+    async fn ranges_past_the_active_window_wait_for_an_earlier_one_to_complete() {
+        let range_count = MAX_ACTIVE_RANGES + 8;
+        let mut harness = Harness::new();
+        harness.cursor = DownloadCursor::new(range_count);
+        let ranges = harness.cursor.pending_account_ranges().to_vec();
+        // One contract at the end of every range, so each range takes an
+        // account request and a storage request, and cannot complete before
+        // its storage is requested.
+        let state = ranges
+            .iter()
+            .enumerate()
+            .fold(State::default(), |state, (index, range)| {
+                state.with_contract(range.last, spread_slots((index % 4) as u64 + 1))
+            });
+        let mut network = FakeNetwork::new(vec![state.clone()], peers(range_count, 64), |_| {
+            serve(SECOND)
+        });
+
+        harness.run(&mut network).await.expect("download completes");
+
+        assert_flat_matches(&harness.flat, &state);
+        assert!(harness.cursor.is_complete());
+        // Every range ever opened is either still open, and so one of at most
+        // MAX_ACTIVE_RANGES, or complete, which takes a storage request for
+        // its contract first.
+        let log = network.log();
+        let mut opened = BTreeSet::new();
+        for (request, (_, start)) in log.account_requests.iter().enumerate() {
+            opened.insert(ranges.partition_point(|range| range.last < *start));
+            let storage_requested: BTreeSet<H256> = log
+                .storage_requests
+                .iter()
+                .take(log.storage_requests_before[request])
+                .flat_map(|storage| storage.accounts.iter().copied())
+                .collect();
+            assert!(
+                opened.len() <= MAX_ACTIVE_RANGES + storage_requested.len(),
+                "{} ranges opened with storage requested for {} contracts",
+                opened.len(),
+                storage_requested.len()
+            );
+        }
+        assert_eq!(opened.len(), range_count, "every range was requested");
     }
 }
