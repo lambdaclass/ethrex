@@ -4417,13 +4417,13 @@ mod tests {
 }
 
 #[cfg(test)]
-mod storage_range_tail_tests {
+pub(crate) mod storage_range_tail_tests {
     use super::*;
     use crate::{
         network::P2PContext,
         peer_table::PeerTableServer,
         rlpx::{
-            connection::server::{ConnectionId, tx_announcement_tests::session},
+            connection::server::{ConnectionId, OutboundItem, tx_announcement_tests::session},
             initiator::RLPxInitiator,
             p2p::Capability,
             snap::StorageSlot,
@@ -4442,21 +4442,21 @@ mod storage_range_tail_tests {
     use ethrex_storage::EngineType;
     use secp256k1::SecretKey;
     use std::sync::{Arc, atomic::AtomicUsize};
-    use tokio::sync::Semaphore;
+    use tokio::sync::{Semaphore, mpsc};
     use tokio_util::task::TaskTracker;
 
     /// A state with one account holding storage.
-    struct State {
-        store: Store,
-        root: H256,
-        account: H256,
-        storage_root: H256,
+    pub(crate) struct State {
+        pub(crate) store: Store,
+        pub(crate) root: H256,
+        pub(crate) account: H256,
+        pub(crate) storage_root: H256,
         /// The hashes of the slots, in trie order.
-        slots: Vec<H256>,
+        pub(crate) slots: Vec<H256>,
     }
 
     /// A state whose account holds `slots` storage slots.
-    async fn state(slots: u64) -> State {
+    pub(crate) async fn state(slots: u64) -> State {
         let address = Address::from_low_u64_be(0x1001);
         let genesis = Genesis {
             alloc: [(
@@ -4502,12 +4502,64 @@ mod storage_range_tail_tests {
         }
     }
 
-    fn after(hash: H256) -> H256 {
+    pub(crate) fn after(hash: H256) -> H256 {
         H256::from_uint(&(U256::from_big_endian(&hash.0) + 1))
     }
 
-    fn before(hash: H256) -> H256 {
+    pub(crate) fn before(hash: H256) -> H256 {
         H256::from_uint(&(U256::from_big_endian(&hash.0) - 1))
+    }
+
+    /// A handler connected to one snap/1 peer, with the peer's id, its connection, and the
+    /// receiving end of what the handler sends it.
+    pub(crate) async fn connect_peer(
+        store: &Store,
+    ) -> (
+        PeerHandler,
+        H256,
+        PeerConnection,
+        mpsc::Receiver<OutboundItem>,
+    ) {
+        let (session_state, outbound) = session(68);
+        let peer = session_state.node.clone();
+        let connection = PeerConnection::start_established_for_test(session_state);
+
+        let peer_table = PeerTableServer::spawn(H256::zero(), 10, store.clone());
+        let registered = peer_table
+            .new_connected_peer(
+                peer.clone(),
+                connection.clone(),
+                ConnectionId::next(),
+                vec![Capability::snap(1)],
+                vec![Capability::snap(1)],
+                None,
+                false,
+            )
+            .await
+            .expect("register peer");
+        assert!(registered.is_some());
+        let local_node = Node::new(
+            "127.0.0.1".parse().expect("address"),
+            30303,
+            30303,
+            Default::default(),
+        );
+        let context = P2PContext::new(
+            local_node.clone(),
+            NetworkConfig::from_node(&local_node),
+            TaskTracker::default(),
+            SecretKey::from_byte_array(&[0xcd; 32]).expect("32 bytes, within curve order"),
+            peer_table.clone(),
+            store.clone(),
+            Arc::new(Blockchain::for_test_harness(store.clone())),
+            String::new(),
+            None,
+            3_600_000,
+            100.0,
+        )
+        .expect("p2p context");
+        let peers = PeerHandler::new(peer_table, RLPxInitiator::spawn_on_thread(context));
+        (peers, peer.node_id(), connection, outbound)
     }
 
     /// What a download of one pending interval left behind.
@@ -4539,46 +4591,7 @@ mod storage_range_tail_tests {
         answers: usize,
         alter: impl Fn(usize, &mut StorageRanges) + Send + 'static,
     ) -> Download {
-        let (session_state, mut outbound) = session(68);
-        let peer = session_state.node.clone();
-        let connection = PeerConnection::start_established_for_test(session_state);
-
-        let peer_table = PeerTableServer::spawn(H256::zero(), 10, state.store.clone());
-        let registered = peer_table
-            .new_connected_peer(
-                peer.clone(),
-                connection.clone(),
-                ConnectionId::next(),
-                vec![Capability::snap(1)],
-                vec![Capability::snap(1)],
-                None,
-                false,
-            )
-            .await
-            .expect("register peer");
-        assert!(registered.is_some());
-        let local_node = Node::new(
-            "127.0.0.1".parse().expect("address"),
-            30303,
-            30303,
-            Default::default(),
-        );
-        let context = P2PContext::new(
-            local_node.clone(),
-            NetworkConfig::from_node(&local_node),
-            TaskTracker::default(),
-            SecretKey::from_byte_array(&[0xcd; 32]).expect("32 bytes, within curve order"),
-            peer_table.clone(),
-            state.store.clone(),
-            Arc::new(Blockchain::for_test_harness(state.store.clone())),
-            String::new(),
-            None,
-            3_600_000,
-            100.0,
-        )
-        .expect("p2p context");
-        let mut peers =
-            PeerHandler::new(peer_table.clone(), RLPxInitiator::spawn_on_thread(context));
+        let (mut peers, peer_id, connection, mut outbound) = connect_peer(&state.store).await;
 
         let requests = Arc::new(AtomicUsize::new(0));
         let server_store = state.store.clone();
@@ -4633,8 +4646,9 @@ mod storage_range_tail_tests {
         Download {
             roots,
             requests: requests.load(Ordering::Relaxed),
-            peer_score: peer_table
-                .get_score(peer.node_id())
+            peer_score: peers
+                .peer_table
+                .get_score(peer_id)
                 .await
                 .expect("peer score"),
         }
