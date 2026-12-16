@@ -3479,6 +3479,11 @@ struct OverlayAccount {
     destroyed: bool,
 }
 
+/// Synthetic sentinel `storage_root` emitted by [`OverlayAccount::to_account_state`] for
+/// overlaid accounts with non-empty storage (distinct from real MPT roots).
+#[cfg(feature = "rayon")]
+const OVERLAY_SENTINEL_STORAGE_ROOT: H256 = H256([1u8; 32]);
+
 #[cfg(feature = "rayon")]
 impl OverlayAccount {
     #[inline]
@@ -3520,7 +3525,7 @@ impl OverlayAccount {
                 nonce: self.nonce,
                 balance: self.balance,
                 storage_root: if self.has_storage {
-                    H256::repeat_byte(1)
+                    OVERLAY_SENTINEL_STORAGE_ROOT
                 } else {
                     *EMPTY_TRIE_HASH
                 },
@@ -4129,11 +4134,9 @@ impl Database for OverlayDb {
         storage_root: H256,
         hashed_address: Option<H256>,
     ) -> Result<U256, ethrex_levm::errors::DatabaseError> {
-        let mut overlaid_account = false;
         let has_clears = self.overlay.has_clears.load(Ordering::Acquire);
         let slot_maybe = self.overlay.slot_bloom_might_contain(address, key);
-        let acct_maybe = self.overlay.acct_bloom_might_contain(address);
-        if (has_clears || slot_maybe || acct_maybe)
+        if (has_clears || slot_maybe)
             && let Ok(log) = self.overlay.log.read()
         {
             let cleared = if has_clears {
@@ -4152,11 +4155,11 @@ impl Database for OverlayDb {
             if cleared.is_some() {
                 return Ok(U256::zero());
             }
-            if acct_maybe {
-                overlaid_account = log.latest_account(address, self.snap_id).is_some();
-            }
         }
-        if overlaid_account {
+        // Any certified root hint came from `self.base` (since `get_account_state_with_root_hint`
+        // returns `None` for overlaid accounts); if a direct caller still passes `OverlayAccount`'s
+        // synthetic sentinel, fall back lock-free to plain `base.get_storage_value`.
+        if storage_root == OVERLAY_SENTINEL_STORAGE_ROOT {
             return self.base.get_storage_value(address, key);
         }
         self.base
@@ -28603,6 +28606,185 @@ mod reuse_tests {
                 )
                 .is_none()
         );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn overlay_db_get_storage_value_with_root_preserves_hint_handles_sentinel_and_clears() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct RootTrackingBase {
+            parent_root: H256,
+            parent_hashed: H256,
+            rooted_calls: AtomicUsize,
+            plain_calls: AtomicUsize,
+        }
+        impl Database for RootTrackingBase {
+            fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+                if address == pool() {
+                    return Ok(AccountState {
+                        nonce: 1,
+                        balance: U256::from(100),
+                        storage_root: self.parent_root,
+                        code_hash: *EMPTY_KECCAK_HASH,
+                    });
+                }
+                Ok(AccountState::default())
+            }
+            fn get_account_state_with_root_hint(
+                &self,
+                address: Address,
+            ) -> Result<ethrex_levm::db::AccountStateWithHint, DatabaseError> {
+                let state = self.get_account_state(address)?;
+                if address == pool() {
+                    return Ok((state, Some((self.parent_root, Some(self.parent_hashed)))));
+                }
+                Ok((state, Some((*EMPTY_TRIE_HASH, None))))
+            }
+            fn get_storage_value(
+                &self,
+                _address: Address,
+                key: H256,
+            ) -> Result<U256, DatabaseError> {
+                self.plain_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(U256::from(1000 + u64::from(key.0[31])))
+            }
+            fn get_storage_value_with_root(
+                &self,
+                _address: Address,
+                key: H256,
+                storage_root: H256,
+                hashed_address: Option<H256>,
+            ) -> Result<U256, DatabaseError> {
+                assert_eq!(storage_root, self.parent_root);
+                assert_eq!(hashed_address, Some(self.parent_hashed));
+                self.rooted_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(U256::from(1000 + u64::from(key.0[31])))
+            }
+            fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(ChainConfig::default())
+            }
+            fn get_account_code(&self, _: H256) -> Result<Code, DatabaseError> {
+                Ok(Code::default())
+            }
+            fn get_code_metadata(
+                &self,
+                _: H256,
+            ) -> Result<ethrex_common::types::CodeMetadata, DatabaseError> {
+                Ok(ethrex_common::types::CodeMetadata { length: 0 })
+            }
+        }
+
+        let parent_root = H256::repeat_byte(0x42);
+        let parent_hashed = H256::repeat_byte(0x77);
+        let base_raw = Arc::new(RootTrackingBase {
+            parent_root,
+            parent_hashed,
+            rooted_calls: AtomicUsize::new(0),
+            plain_calls: AtomicUsize::new(0),
+        });
+        let base: Arc<dyn Database> = base_raw.clone();
+        let overlay = Arc::new(CommittedOverlay::default());
+
+        let slot_a = H256::from_low_u64_be(1);
+        let slot_b = H256::from_low_u64_be(2);
+
+        // Commit 1: modify `pool()`'s balance and `slot_a` (NOT cleared).
+        let modified_acct = OverlayAccount {
+            nonce: 2,
+            balance: U256::from(250),
+            code_hash: *EMPTY_KECCAK_HASH,
+            has_storage: true,
+            exists: true,
+            destroyed: false,
+        };
+        overlay.publish(
+            &[(pool(), modified_acct)],
+            &[((pool(), slot_a), U256::from(777))],
+            &[],
+        );
+
+        let view1 = OverlayDb::new(base.clone(), overlay.clone(), 1);
+        // Modified slot hits overlay directly without calling base.
+        assert_eq!(
+            view1
+                .get_storage_value_with_root(pool(), slot_a, parent_root, Some(parent_hashed))
+                .unwrap(),
+            U256::from(777)
+        );
+        assert_eq!(base_raw.rooted_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(base_raw.plain_calls.load(Ordering::Relaxed), 0);
+
+        // Untouched slot on overlaid account preserves real parent `(storage_root, hashed_address)`
+        // hint instead of stripping it to plain `get_storage_value`.
+        assert_eq!(
+            view1
+                .get_storage_value_with_root(pool(), slot_b, parent_root, Some(parent_hashed))
+                .unwrap(),
+            U256::from(1002)
+        );
+        assert_eq!(base_raw.rooted_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(base_raw.plain_calls.load(Ordering::Relaxed), 0);
+
+        // Direct caller passing `OverlayAccount`'s synthetic sentinel root safely falls back to
+        // plain `base.get_storage_value` without asserting or corrupting the root.
+        assert_eq!(
+            view1
+                .get_storage_value_with_root(pool(), slot_b, OVERLAY_SENTINEL_STORAGE_ROOT, None)
+                .unwrap(),
+            U256::from(1002)
+        );
+        assert_eq!(base_raw.plain_calls.load(Ordering::Relaxed), 1);
+
+        // Commit 2: destroy/clear `pool()` (`SELFDESTRUCT` / EIP-6780); Commit 3: recreate `slot_a`.
+        let destroyed = OverlayAccount {
+            nonce: 0,
+            balance: U256::zero(),
+            code_hash: *EMPTY_KECCAK_HASH,
+            has_storage: false,
+            exists: false,
+            destroyed: true,
+        };
+        overlay.publish(&[(pool(), destroyed)], &[], &[]);
+        overlay.publish(
+            &[(pool(), modified_acct)],
+            &[((pool(), slot_a), U256::from(999))],
+            &[],
+        );
+
+        let view2 = OverlayDb::new(base.clone(), overlay.clone(), 2);
+        assert_eq!(
+            view2
+                .get_storage_value_with_root(pool(), slot_a, parent_root, Some(parent_hashed))
+                .unwrap(),
+            U256::zero()
+        );
+        assert_eq!(
+            view2
+                .get_storage_value_with_root(pool(), slot_b, parent_root, Some(parent_hashed))
+                .unwrap(),
+            U256::zero()
+        );
+
+        let view3 = OverlayDb::new(base, overlay, 3);
+        assert_eq!(
+            view3
+                .get_storage_value_with_root(pool(), slot_a, parent_root, Some(parent_hashed))
+                .unwrap(),
+            U256::from(999)
+        );
+        assert_eq!(
+            view3
+                .get_storage_value_with_root(pool(), slot_b, parent_root, Some(parent_hashed))
+                .unwrap(),
+            U256::zero()
+        );
+        // None of the cleared/recreated reads fell through to base.
+        assert_eq!(base_raw.rooted_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(base_raw.plain_calls.load(Ordering::Relaxed), 1);
     }
 
     #[cfg(feature = "rayon")]
