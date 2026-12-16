@@ -328,9 +328,13 @@ impl OpcodeHandler for OpSLoadHandler {
             vm.validation_check_sload(address, key);
         }
 
+        let site = Some((
+            vm.current_call_frame.bytecode.hash,
+            vm.current_call_frame.pc.saturating_sub(1),
+        ));
         let value = vm
             .db
-            .fetch_and_insert_warm_slot(address, key, tx_epoch, None)?;
+            .fetch_and_insert_warm_slot(address, key, tx_epoch, None, site)?;
         if was_cold && !vm.substate.checkpoints.is_empty() {
             vm.substate
                 .journal

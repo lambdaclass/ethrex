@@ -2050,7 +2050,7 @@ impl GeneralizedDatabase {
         }
 
         // The store read borrows the whole database, so the account is looked up again after it.
-        let value = self.get_value_from_database(address, key)?;
+        let value = self.get_value_from_database(address, key, None)?;
 
         // Cache-fill only into `current_accounts_state`: `SlotEntry` + `dirty_slots` tracks
         // pre-flush baselines in place without duplicating every read slot into
@@ -2074,6 +2074,7 @@ impl GeneralizedDatabase {
         key: H256,
         tx_epoch: u32,
         tx_originals: Option<&mut Vec<U256>>,
+        site: Option<(H256, usize)>,
     ) -> Result<U256, InternalError> {
         let Some(account) = self.current_accounts_state.get_mut(&address) else {
             return Err(InternalError::AccountNotFound);
@@ -2119,7 +2120,7 @@ impl GeneralizedDatabase {
 
             match resolved {
                 Some(v) => v,
-                None => self.get_value_from_database(address, key)?,
+                None => self.get_value_from_database(address, key, site)?,
             }
         };
 
@@ -2153,6 +2154,7 @@ impl GeneralizedDatabase {
         &mut self,
         address: Address,
         key: H256,
+        site: Option<(H256, usize)>,
     ) -> Result<U256, InternalError> {
         let same_store = self
             .parent_storage_meta_store
@@ -2173,7 +2175,12 @@ impl GeneralizedDatabase {
                 storage_root,
                 hashed_address,
             )?,
-            None => self.store.get_storage_value(address, key)?,
+            None => match site {
+                Some((code_hash, pc)) => self
+                    .store
+                    .get_storage_value_at_site(address, key, code_hash, pc)?,
+                None => self.store.get_storage_value(address, key)?,
+            },
         };
         Ok(value)
     }
@@ -2885,6 +2892,7 @@ impl<'a> VM<'a> {
             key,
             tx_epoch,
             Some(&mut self.substate.tx_originals),
+            None,
         )?;
         let was_cold = !pre_warmed;
         if !self.substate.checkpoints.is_empty() {
