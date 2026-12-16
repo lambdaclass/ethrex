@@ -8007,41 +8007,16 @@ impl Blockchain {
         }
 
         // - We now need necessary block headers, these go from the first block referenced (via BLOCKHASH or just the first block to execute) up to the parent of the last block to execute.
-        let mut block_headers_bytes = Vec::new();
-
-        let first_blockhash_opcode_number = blockhash_opcode_references.keys().min();
-        let first_needed_block_hash = first_blockhash_opcode_number
-            .and_then(|n| {
-                (*n < first_block_header.number.saturating_sub(1))
-                    .then(|| blockhash_opcode_references.get(n))?
-                    .copied()
-            })
-            .unwrap_or(first_block_header.parent_hash);
-
-        // At the beginning this is the header of the last block to execute.
-        let mut current_header = blocks
+        let last_block_header = &blocks
             .last()
             .ok_or_else(|| ChainError::WitnessGeneration("Empty batch".to_string()))?
-            .header
-            .clone();
-
-        // Headers from latest - 1 until we reach first block header we need.
-        // We do it this way because we want to fetch headers by hash, not by number
-        while current_header.hash() != first_needed_block_hash {
-            let parent_hash = current_header.parent_hash;
-            let current_number = current_header.number - 1;
-
-            current_header = self
-                .storage
-                .get_block_header_by_hash(parent_hash)?
-                .ok_or_else(|| {
-                    ChainError::WitnessGeneration(format!(
-                        "Failed to get block {current_number} header"
-                    ))
-                })?;
-
-            block_headers_bytes.push(current_header.encode_to_vec());
-        }
+            .header;
+        let block_headers_bytes = witness::collect_block_headers(
+            &self.storage,
+            first_block_header,
+            last_block_header,
+            &blockhash_opcode_references,
+        )?;
 
         // Get initial state trie root and embed the rest of the trie into it
         let nodes: BTreeMap<H256, Node> = used_trie_nodes
@@ -8572,30 +8547,12 @@ impl Blockchain {
         }
 
         // Collect ancestor headers back to the oldest BLOCKHASH opcode reference (or parent).
-        let mut block_headers_bytes = Vec::new();
-        let first_blockhash_opcode_number = blockhash_opcode_references.keys().min();
-        let first_needed_block_hash = first_blockhash_opcode_number
-            .and_then(|n| {
-                (*n < first_block_header.number.saturating_sub(1))
-                    .then(|| blockhash_opcode_references.get(n))?
-                    .copied()
-            })
-            .unwrap_or(first_block_header.parent_hash);
-
-        let mut current_header = last_block_header.clone();
-        while current_header.hash() != first_needed_block_hash {
-            let parent_hash = current_header.parent_hash;
-            let current_number = current_header.number - 1;
-            current_header = self
-                .storage
-                .get_block_header_by_hash(parent_hash)?
-                .ok_or_else(|| {
-                    ChainError::WitnessGeneration(format!(
-                        "Failed to get block {current_number} header"
-                    ))
-                })?;
-            block_headers_bytes.push(current_header.encode_to_vec());
-        }
+        let block_headers_bytes = witness::collect_block_headers(
+            &self.storage,
+            first_block_header,
+            last_block_header,
+            blockhash_opcode_references,
+        )?;
 
         let state_trie_root = if initial_state_root == *EMPTY_TRIE_HASH {
             None
@@ -8681,6 +8638,16 @@ impl Blockchain {
         // Callers check the state the block's updates lead to.
         witness::collect_witness_parts(&self.storage, trie_ctx, inputs, witness::PostState::Skip)?
             .into_execution_witness(self.storage.get_chain_config())
+    }
+
+    /// Stops building the witnesses `--precompute-witnesses` stores: the builds waiting are
+    /// dropped and one already running finishes, so call it before the store shuts down, and
+    /// no witness is written to it afterwards. Blocks until that build ends. Calling it again
+    /// does nothing more.
+    pub fn shutdown_witness_worker(&self) {
+        if let Some(worker) = &self.witness_worker {
+            worker.shutdown();
+        }
     }
 
     /// The witness of a stored block, serialized as `debug_executionWitness` answers with.
@@ -19217,6 +19184,72 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "persisted witness must be readable from store"
+        );
+    }
+
+    /// A block whose state root does not match, imported with its witness asked for while
+    /// witnesses are precomputed, SHALL be rejected and SHALL leave no witness behind, in
+    /// memory or in the database.
+    #[tokio::test]
+    async fn a_block_with_a_wrong_state_root_leaves_no_witness_behind() {
+        let genesis_path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        ));
+        let genesis = Genesis::try_from(genesis_path).expect("Failed to load genesis");
+        let mut store =
+            Store::new("store.db", EngineType::InMemory).expect("Failed to build store");
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("Failed to add genesis");
+        let blockchain = Blockchain::new(
+            store.clone(),
+            BlockchainOptions {
+                precompute_witnesses: true,
+                ..Default::default()
+            },
+        );
+        blockchain.set_synced();
+        let genesis_header = store
+            .get_block_header(0)
+            .expect("genesis header read")
+            .expect("genesis header stored");
+        let args = BuildPayloadArgs {
+            parent: genesis_header.hash(),
+            timestamp: genesis_header.timestamp + 12,
+            fee_recipient: H160::zero(),
+            random: H256::zero(),
+            withdrawals: Some(Vec::new()),
+            beacon_root: Some(H256::zero()),
+            slot_number: None,
+            version: 1,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+        };
+        let block_template = create_payload(&args, &store, Bytes::new()).expect("template");
+        let block = blockchain
+            .build_payload(block_template)
+            .expect("payload")
+            .payload;
+        let mut header = block.header.clone();
+        header.state_root = H256::repeat_byte(0x55);
+        let _ = header.hash.take();
+        let invalid = Block::new(header, block.body);
+        let hash = invalid.hash();
+
+        match blockchain.add_block_pipeline_with_witness(invalid, None) {
+            Err(ChainError::InvalidBlock(InvalidBlockError::StateRootMismatch)) => {}
+            Err(other) => panic!("expected a state root mismatch, got {other:?}"),
+            Ok(_) => panic!("a wrong state root is rejected"),
+        }
+        assert!(store.witness_cache().get(&hash).is_none(), "kept in memory");
+        assert!(
+            store
+                .read_persisted_witness_json(1, hash)
+                .expect("witness read")
+                .is_none(),
+            "written to the database"
         );
     }
 
