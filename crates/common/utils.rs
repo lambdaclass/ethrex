@@ -398,8 +398,9 @@ struct Core0IsolationPlan {
     core0_cpu: usize,
     /// CPUs excluded from warming/rayon/read-ahead/receipts workers during sequential execution.
     warmer_excluded: Vec<usize>,
-    /// CPUs excluded from pre-drain merkle workers during sequential execution (empty on 3-core
-    /// hosts so concurrent merkleization is not starved; full physical-core sibling group on
+    /// CPUs excluded from pre-drain merkle workers during sequential execution (`core0_cpu` on
+    /// 3-physical-core hosts so `merkle-coord` cannot preempt Core 0 on `futex` wakeups while
+    /// leaving all remaining logical CPUs available; full physical-core sibling group on
     /// `>= 4`-physical-core hosts).
     merkle_excluded: Vec<usize>,
 }
@@ -411,7 +412,7 @@ struct Core0IsolationPlan {
 /// - `>= 4` allowed fast physical cores: reserves the full physical core (including SMT siblings)
 ///   from both warming and pre-drain merkle workers.
 /// - `3` allowed fast physical cores: reserves only Core 0's single logical CPU from warming
-///   workers while leaving all CPUs available for merkle workers.
+///   and pre-drain merkle workers while leaving all remaining logical CPUs available.
 /// - `< 3` allowed fast physical cores (or missing topology): returns `None`.
 #[cfg(any(target_os = "linux", test))]
 fn select_core0_isolation_plan(
@@ -475,7 +476,7 @@ fn select_core0_isolation_plan(
         return Some(Core0IsolationPlan {
             core0_cpu,
             warmer_excluded: vec![core0_cpu],
-            merkle_excluded: Vec::new(),
+            merkle_excluded: vec![core0_cpu],
         });
     }
 
@@ -1528,13 +1529,14 @@ mod tests {
         );
 
         // 3 physical cores (6 threads, e.g. nuc6t 0-2,16-18): picks highest core (2, away from
-        // CPU 0) and excludes only logical CPU 2 from warmer workers while leaving merkle open.
+        // CPU 0) and excludes only logical CPU 2 from warmer and pre-drain merkle workers while
+        // leaving all remaining 5 logical CPUs available.
         assert_eq!(
             select_core0_isolation_plan(&[18, 0, 2, 16, 1, 17], None, &smt32),
             Some(Core0IsolationPlan {
                 core0_cpu: 2,
                 warmer_excluded: vec![2],
-                merkle_excluded: vec![],
+                merkle_excluded: vec![2],
             })
         );
 

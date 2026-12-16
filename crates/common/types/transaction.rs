@@ -81,6 +81,29 @@ impl SignerCacheShard {
     }
 }
 
+/// Lightweight handle created exclusively by [`Transaction::prepare_global_signer_cache_promotion`]
+/// that promotes an already-verified `(tx_hash, sender)` entry in `GLOBAL_SIGNER_CACHE` into the
+/// bounded protected tier without re-borrowing the moved [`Transaction`]. Never inserts unverified
+/// signers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedSignerPromotion {
+    #[cfg(not(target_os = "zkvm"))]
+    tx_hash: H256,
+}
+
+impl VerifiedSignerPromotion {
+    /// Promotes the already-verified entry in `GLOBAL_SIGNER_CACHE` into the bounded protected
+    /// tier if present. No-op on `zkvm` targets.
+    pub fn promote(self) {
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            let shard = signer_cache_shard(&self.tx_hash);
+            let mut cache = shard.lock().unwrap_or_else(|e| e.into_inner());
+            cache.promote_if_present(&self.tx_hash);
+        }
+    }
+}
+
 /// Cryptographically verified `(tx_hash, sender)` record produced solely by
 /// [`Transaction::verify_signer_record`] from freshly encoded canonical bytes and ECDSA recovery
 /// (or a verified `GLOBAL_SIGNER_CACHE` hit), never from caller-writable transaction cells.
@@ -2516,14 +2539,19 @@ impl Transaction {
 
     /// Returns a verified canonical transaction hash for `GLOBAL_SIGNER_CACHE` indexing: reuses
     /// the sealed decoded digest when `crypto` opts into tx caching and all fields still match
-    /// its snapshot, otherwise computes the hash from freshly encoded canonical bytes.
+    /// its snapshot, otherwise computes the hash from freshly encoded canonical bytes and seeds
+    /// the crate-sealed verified digest when caching is allowed (so follow-up calls like
+    /// `refresh_global_signer_cache` right after `sender()` are O(1) with zero re-encoding).
     fn verified_hash(&self, crypto: &dyn Crypto) -> H256 {
-        if Self::crypto_allows_tx_cache(crypto)
-            && let Some(hash) = self.verified_decoded_hash()
-        {
+        let allows_cache = Self::crypto_allows_tx_cache(crypto);
+        if allows_cache && let Some(hash) = self.verified_decoded_hash() {
             return hash;
         }
-        self.compute_verified_hash(crypto)
+        let hash = self.compute_verified_hash(crypto);
+        if allows_cache {
+            self.seed_verified_digest(hash);
+        }
+        hash
     }
 
     pub fn hash(&self, crypto: &dyn Crypto) -> H256 {
@@ -2975,9 +3003,23 @@ impl Transaction {
     /// resist LRU eviction under gossip churn. Never inserts from the caller-writable
     /// `sender_cache` and never trusts caller-writable `inner_hash` / `cached_canonical` cells.
     pub fn refresh_global_signer_cache(&self, crypto: &dyn Crypto) {
+        if let Some(handle) = self.prepare_global_signer_cache_promotion(crypto) {
+            handle.promote();
+        }
+    }
+
+    /// Captures a lightweight verified promotion handle for this transaction's canonical hash so
+    /// callers (such as mempool admission) can move the transaction into storage first and promote
+    /// its existing verified `GLOBAL_SIGNER_CACHE` entry into the protected tier strictly after
+    /// locked admission succeeds.
+    pub fn prepare_global_signer_cache_promotion(
+        &self,
+        crypto: &dyn Crypto,
+    ) -> Option<VerifiedSignerPromotion> {
         #[cfg(target_os = "zkvm")]
         {
             let _ = crypto;
+            None
         }
         #[cfg(not(target_os = "zkvm"))]
         {
@@ -2987,12 +3029,11 @@ impl Transaction {
                     Transaction::FrameTransaction(_) | Transaction::PrivilegedL2Transaction(_)
                 )
             {
-                return;
+                return None;
             }
-            let tx_hash = self.verified_hash(crypto);
-            let shard = signer_cache_shard(&tx_hash);
-            let mut cache = shard.lock().unwrap_or_else(|e| e.into_inner());
-            cache.promote_if_present(&tx_hash);
+            Some(VerifiedSignerPromotion {
+                tx_hash: self.verified_hash(crypto),
+            })
         }
     }
 
@@ -7590,5 +7631,55 @@ mod tests {
             assert_eq!(hash, expected_hash);
         }
         assert_eq!(tx.cached_sender(), Some(expected_sender));
+    }
+
+    #[cfg(all(not(target_os = "zkvm"), feature = "secp256k1"))]
+    #[test]
+    fn test_verified_hash_caches_sealed_digest_and_invalidates_on_mutation() {
+        let secret = secp256k1::SecretKey::from_byte_array(&[0x49; 32]).unwrap();
+        let mut legacy = LegacyTransaction {
+            nonce: 7,
+            gas_price: U256::from(2_000_000_000u64),
+            gas: 21_000,
+            to: TxKind::Call(Address::repeat_byte(0xcd)),
+            value: U256::from(555u64),
+            v: U256::from(37u64),
+            ..Default::default()
+        };
+        let (payload, _) = Transaction::LegacyTransaction(legacy.clone())
+            .signing_payload()
+            .unwrap()
+            .unwrap();
+        let msg = secp256k1::Message::from_digest(NativeCrypto.keccak256(&payload));
+        let (recovery_id, signature) = secp256k1::SECP256K1
+            .sign_ecdsa_recoverable(&msg, &secret)
+            .serialize_compact();
+        legacy.r = U256::from_big_endian(&signature[..32]);
+        legacy.s = U256::from_big_endian(&signature[32..]);
+        legacy.v += U256::from(i32::from(recovery_id));
+
+        let mut tx = Transaction::LegacyTransaction(legacy);
+        assert!(tx.verified_decoded_hash().is_none());
+
+        // Calling `sender` populates the probationary tier and seeds `verified_digest` so
+        // `refresh_global_signer_cache` promotes in O(1) without re-encoding.
+        let sender = tx.sender(&NativeCrypto).unwrap();
+        let h1 = tx.verified_decoded_hash().expect("verified_digest seeded");
+        assert_eq!(h1, tx.compute_verified_hash(&NativeCrypto));
+        tx.refresh_global_signer_cache(&NativeCrypto);
+        {
+            let shard = signer_cache_shard(&h1);
+            let mut cache = shard.lock().unwrap();
+            assert_eq!(cache.protected.get(&h1).copied(), Some(sender));
+        }
+
+        // Mutating any canonical field invalidates the sealed snapshot and recomputes fresh hash.
+        if let Transaction::LegacyTransaction(inner) = &mut tx {
+            inner.nonce = 8;
+        }
+        assert!(tx.verified_decoded_hash().is_none());
+        let h2 = tx.verified_hash(&NativeCrypto);
+        assert_ne!(h2, h1);
+        assert_eq!(h2, tx.compute_verified_hash(&NativeCrypto));
     }
 }
