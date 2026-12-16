@@ -3530,6 +3530,71 @@ impl OverlayAccount {
     }
 }
 
+/// Inline-1 versioned history entry for [`OverlayLog`]. Over 95% of accounts and storage slots
+/// mutated within a block are written once; storing the first `(commit_id, value)` inline avoids
+/// a per-key heap `Vec` allocation on insert and a matching free when the block's overlay clears.
+#[cfg(feature = "rayon")]
+#[derive(Clone, Debug)]
+enum OverlayHistory<T: Copy> {
+    One(usize, T),
+    Many(Vec<(usize, T)>),
+}
+
+#[cfg(feature = "rayon")]
+impl<T: Copy> OverlayHistory<T> {
+    #[inline]
+    fn push_or_update(&mut self, cid: usize, val: T) {
+        match self {
+            Self::One(last_cid, last_val) => {
+                if *last_cid == cid {
+                    *last_val = val;
+                } else {
+                    let prev = (*last_cid, *last_val);
+                    let mut many = Vec::with_capacity(4);
+                    many.push(prev);
+                    many.push((cid, val));
+                    *self = Self::Many(many);
+                }
+            }
+            Self::Many(many) => {
+                if let Some(last) = many.last_mut()
+                    && last.0 == cid
+                {
+                    last.1 = val;
+                } else {
+                    many.push((cid, val));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn latest(&self, max_cid: usize) -> Option<(usize, T)> {
+        match self {
+            Self::One(cid, val) => (*cid <= max_cid).then_some((*cid, *val)),
+            Self::Many(many) => {
+                for &(cid, val) in many.iter().rev() {
+                    if cid <= max_cid {
+                        return Some((cid, val));
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::One(_, _) => 0,
+            Self::Many(many) => ethrex_levm::db::alloc_size_bound(
+                many.capacity()
+                    .saturating_mul(core::mem::size_of::<(usize, T)>()),
+            ),
+        }
+    }
+}
+
 /// Append-only versioned log of committed intra-block state mutations. Readers snapshot
 /// `commit_id` once before re-warming a transaction, giving a consistent point-in-time view
 /// without cloning maps or causing torn reads.
@@ -3540,46 +3605,35 @@ struct OverlayLog {
     /// Exclusive transaction index (`tx_idx + 1`) whose canonical writes are all reflected in
     /// this log snapshot. Updated atomically alongside `commit_id` under `overlay.log.write()`.
     published_through_tx: usize,
-    accounts: SeededHashMap<Address, Vec<(usize, OverlayAccount)>>,
-    slots: SeededHashMap<(Address, H256), Vec<(usize, U256)>>,
+    accounts: SeededHashMap<Address, OverlayHistory<OverlayAccount>>,
+    slots: SeededHashMap<(Address, H256), OverlayHistory<U256>>,
     codes: SeededHashMap<H256, Code>,
     /// Commit IDs at which each address's storage was cleared by destruction, kept in
     /// ascending order so point-in-time snapshots always see the latest clear `<= snap_id`.
-    cleared_storage: SeededHashMap<Address, Vec<usize>>,
+    cleared_storage: SeededHashMap<Address, OverlayHistory<()>>,
 }
 
 #[cfg(feature = "rayon")]
 impl OverlayLog {
     #[inline]
     fn latest_account(&self, address: Address, max_cid: usize) -> Option<OverlayAccount> {
-        let history = self.accounts.get(&address)?;
-        for &(cid, acct) in history.iter().rev() {
-            if cid <= max_cid {
-                return Some(acct);
-            }
-        }
-        None
+        self.accounts
+            .get(&address)?
+            .latest(max_cid)
+            .map(|(_, acct)| acct)
     }
 
     #[inline]
     fn latest_slot(&self, address: Address, key: H256, max_cid: usize) -> Option<(usize, U256)> {
-        let history = self.slots.get(&(address, key))?;
-        for &(cid, val) in history.iter().rev() {
-            if cid <= max_cid {
-                return Some((cid, val));
-            }
-        }
-        None
+        self.slots.get(&(address, key))?.latest(max_cid)
     }
 
     #[inline]
     fn latest_clear(&self, address: Address, max_cid: usize) -> Option<usize> {
         self.cleared_storage
             .get(&address)?
-            .iter()
-            .rev()
-            .find(|&&cid| cid <= max_cid)
-            .copied()
+            .latest(max_cid)
+            .map(|(cid, ())| cid)
     }
 }
 
@@ -3842,29 +3896,33 @@ impl CommittedOverlay {
             self.acct_bloom_insert(addr);
             if acct.destroyed {
                 any_clear = true;
-                let clears = log.cleared_storage.entry(addr).or_default();
-                if clears.last().copied() != Some(cid) {
-                    clears.push(cid);
+                match log.cleared_storage.entry(addr) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(OverlayHistory::One(cid, ()));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        o.get_mut().push_or_update(cid, ());
+                    }
                 }
             }
-            let entry = log.accounts.entry(addr).or_default();
-            if let Some(last) = entry.last_mut()
-                && last.0 == cid
-            {
-                last.1 = acct;
-            } else {
-                entry.push((cid, acct));
+            match log.accounts.entry(addr) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(OverlayHistory::One(cid, acct));
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    o.get_mut().push_or_update(cid, acct);
+                }
             }
         }
         for (key, val) in slots {
             self.slot_bloom_insert(key.0, key.1);
-            let entry = log.slots.entry(key).or_default();
-            if let Some(last) = entry.last_mut()
-                && last.0 == cid
-            {
-                last.1 = val;
-            } else {
-                entry.push((cid, val));
+            match log.slots.entry(key) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(OverlayHistory::One(cid, val));
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    o.get_mut().push_or_update(cid, val);
+                }
             }
         }
         if !codes.is_empty() {
@@ -4293,6 +4351,112 @@ struct SpecSlotEntry {
     val: U256,
 }
 
+/// Inline-1 writer list for [`SpecSlotBucket`]. Over 95% of speculative storage keys in a block
+/// have a single active writer; keeping the first [`SpecSlotEntry`] inline avoids a heap `Vec`
+/// allocation on insert and a matching free on prune/retract/block-clear.
+#[cfg(feature = "rayon")]
+enum SpecSlotWriters {
+    Empty,
+    One(SpecSlotEntry),
+    Many(Vec<SpecSlotEntry>),
+}
+
+#[cfg(feature = "rayon")]
+impl SpecSlotWriters {
+    #[inline]
+    fn as_slice(&self) -> &[SpecSlotEntry] {
+        match self {
+            Self::Empty => &[],
+            Self::One(entry) => core::slice::from_ref(entry),
+            Self::Many(many) => many.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [SpecSlotEntry] {
+        match self {
+            Self::Empty => &mut [],
+            Self::One(entry) => core::slice::from_mut(entry),
+            Self::Many(many) => many.as_mut_slice(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn retain(&mut self, mut f: impl FnMut(&SpecSlotEntry) -> bool) {
+        match self {
+            Self::Empty => {}
+            Self::One(entry) => {
+                if !f(entry) {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(many) => many.retain(f),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, index: usize, entry: SpecSlotEntry) {
+        debug_assert!(
+            index <= self.len(),
+            "SpecSlotWriters::insert index out of bounds"
+        );
+        match self {
+            Self::Empty => {
+                debug_assert_eq!(index, 0);
+                *self = Self::One(entry);
+            }
+            Self::One(existing) => {
+                let prev = *existing;
+                let mut many = Vec::with_capacity(4);
+                if index == 0 {
+                    many.push(entry);
+                    many.push(prev);
+                } else {
+                    many.push(prev);
+                    many.push(entry);
+                }
+                *self = Self::Many(many);
+            }
+            Self::Many(many) => many.insert(index, entry),
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, index: usize) -> Option<SpecSlotEntry> {
+        match self {
+            Self::Empty => None,
+            Self::One(entry) if index == 0 => {
+                let removed = *entry;
+                *self = Self::Empty;
+                Some(removed)
+            }
+            Self::One(_) => None,
+            Self::Many(many) => (index < many.len()).then(|| many.remove(index)),
+        }
+    }
+
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Empty | Self::One(_) => 0,
+            Self::Many(many) => ethrex_levm::db::alloc_size_bound(
+                many.capacity()
+                    .saturating_mul(core::mem::size_of::<SpecSlotEntry>()),
+            ),
+        }
+    }
+}
+
 /// Per-slot bucket of speculative writers sorted by `tx_idx` ascending, plus the closed range
 /// `[omitted_min_tx, omitted_max_tx]` of transaction indices omitted due to global capacity
 /// saturation (`omitted_min_tx == u32::MAX` when empty). Any consumer at
@@ -4300,7 +4464,7 @@ struct SpecSlotEntry {
 /// writer (even among multiple omissions) can never expose an older retained writer behind it.
 #[cfg(feature = "rayon")]
 struct SpecSlotBucket {
-    writers: Vec<SpecSlotEntry>,
+    writers: SpecSlotWriters,
     omitted_min_tx: u32,
     omitted_max_tx: u32,
 }
@@ -4309,7 +4473,7 @@ struct SpecSlotBucket {
 impl SpecSlotBucket {
     fn new(entry: SpecSlotEntry) -> Self {
         Self {
-            writers: vec![entry],
+            writers: SpecSlotWriters::One(entry),
             omitted_min_tx: u32::MAX,
             omitted_max_tx: 0,
         }
@@ -4755,10 +4919,11 @@ impl SpeculativeSlotIndex {
                 self.prune_bucket(bucket, committed_through);
                 match bucket
                     .writers
+                    .as_slice()
                     .binary_search_by_key(&tx_idx_u32, |e| e.tx_idx)
                 {
                     Ok(pos) => {
-                        let e = &mut bucket.writers[pos];
+                        let e = &mut bucket.writers.as_mut_slice()[pos];
                         if e.val != slot.after || e.sender != sender || e.pub_gen != expected_gen {
                             e.val = slot.after;
                             e.sender = sender;
@@ -4789,8 +4954,9 @@ impl SpeculativeSlotIndex {
                             // Keep the newest writers when a hot slot exceeds per-key capacity,
                             // recording the evicted older writer in the omission range so a
                             // delayed even-older writer can never be forwarded past it.
-                            let evicted = bucket.writers.remove(0);
-                            let _ = bucket.record_omitted(evicted.tx_idx);
+                            if let Some(evicted) = bucket.writers.remove(0) {
+                                let _ = bucket.record_omitted(evicted.tx_idx);
+                            }
                             bucket.writers.insert(insert_at - 1, entry);
                             changed = true;
                         } else {
@@ -4849,10 +5015,11 @@ impl SpeculativeSlotIndex {
             if let Some(bucket) = shard.map.get_mut(&key)
                 && let Ok(i) = bucket
                     .writers
+                    .as_slice()
                     .binary_search_by_key(&tx_idx_u32, |e| e.tx_idx)
-                && bucket.writers[i].pub_gen == retired_gen
+                && bucket.writers.as_slice()[i].pub_gen == retired_gen
             {
-                bucket.writers.remove(i);
+                let _ = bucket.writers.remove(i);
                 self.total_entries.fetch_sub(1, Ordering::Relaxed);
                 changed = true;
                 remove_key = bucket.writers.is_empty() && bucket.omitted_min_tx == u32::MAX;
@@ -4905,7 +5072,7 @@ impl SpeculativeSlotIndex {
         };
         let b_min = bucket.omitted_min_tx;
         let b_max = bucket.omitted_max_tx as usize;
-        for entry in bucket.writers.iter().rev() {
+        for entry in bucket.writers.as_slice().iter().rev() {
             let p = entry.tx_idx as usize;
             if p >= consumer_pos {
                 continue;
@@ -8099,20 +8266,19 @@ impl WarmedTxs {
             total = total
                 .checked_add(ethrex_levm::db::hash_map_table_bytes::<
                     Address,
-                    Vec<(usize, OverlayAccount)>,
+                    OverlayHistory<OverlayAccount>,
                 >(log.accounts.capacity()))?
                 .checked_add(ethrex_levm::db::hash_map_table_bytes::<
                     (Address, H256),
-                    Vec<(usize, U256)>,
+                    OverlayHistory<U256>,
                 >(log.slots.capacity()))?
                 .checked_add(ethrex_levm::db::hash_map_table_bytes::<H256, Code>(
                     log.codes.capacity(),
                 ))?
-                .checked_add(
-                    ethrex_levm::db::hash_map_table_bytes::<Address, Vec<usize>>(
-                        log.cleared_storage.capacity(),
-                    ),
-                )?;
+                .checked_add(ethrex_levm::db::hash_map_table_bytes::<
+                    Address,
+                    OverlayHistory<()>,
+                >(log.cleared_storage.capacity()))?;
             drop(log);
             total = total.checked_add(alloc_size_bound(
                 self.spec_index
@@ -8152,21 +8318,13 @@ impl WarmedTxs {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
             for history in log.accounts.values() {
-                total = total.checked_add(alloc_size_bound(
-                    history
-                        .capacity()
-                        .saturating_mul(core::mem::size_of::<(usize, OverlayAccount)>()),
-                ))?;
+                total = total.checked_add(history.heap_bytes())?;
                 if total > budget {
                     return None;
                 }
             }
             for history in log.slots.values() {
-                total = total.checked_add(alloc_size_bound(
-                    history
-                        .capacity()
-                        .saturating_mul(core::mem::size_of::<(usize, U256)>()),
-                ))?;
+                total = total.checked_add(history.heap_bytes())?;
                 if total > budget {
                     return None;
                 }
@@ -8178,11 +8336,7 @@ impl WarmedTxs {
                 }
             }
             for clears in log.cleared_storage.values() {
-                total = total.checked_add(alloc_size_bound(
-                    clears
-                        .capacity()
-                        .saturating_mul(core::mem::size_of::<usize>()),
-                ))?;
+                total = total.checked_add(clears.heap_bytes())?;
                 if total > budget {
                     return None;
                 }
@@ -8191,12 +8345,7 @@ impl WarmedTxs {
             for shard in &self.spec_index.shards {
                 let s = shard.read().unwrap_or_else(PoisonError::into_inner);
                 for bucket in s.map.values() {
-                    total = total.checked_add(alloc_size_bound(
-                        bucket
-                            .writers
-                            .capacity()
-                            .saturating_mul(core::mem::size_of::<SpecSlotEntry>()),
-                    ))?;
+                    total = total.checked_add(bucket.writers.heap_bytes())?;
                     if total > budget {
                         return None;
                     }
@@ -36577,6 +36726,78 @@ mod read_ahead_retry_tests {
             "previously seen keys must not suppress the retry ladder"
         );
         assert!(stat(&ra.stats.retries) >= 1);
+    }
+
+    #[test]
+    fn overlay_history_inline_one_and_multi_commit_snapshots() {
+        let mut hist = OverlayHistory::One(2, U256::from(20));
+        assert_eq!(hist.heap_bytes(), 0, "inline One has zero heap allocation");
+        assert_eq!(hist.latest(1), None);
+        assert_eq!(hist.latest(2), Some((2, U256::from(20))));
+        assert_eq!(hist.latest(9), Some((2, U256::from(20))));
+
+        // Same commit_id overwrites inline without heap allocation.
+        hist.push_or_update(2, U256::from(25));
+        assert_eq!(hist.heap_bytes(), 0);
+        assert_eq!(hist.latest(2), Some((2, U256::from(25))));
+
+        // Distinct commit_id transitions to Many and preserves point-in-time queries.
+        hist.push_or_update(5, U256::from(50));
+        assert!(hist.heap_bytes() > 0);
+        assert_eq!(hist.latest(1), None);
+        assert_eq!(hist.latest(2), Some((2, U256::from(25))));
+        assert_eq!(hist.latest(4), Some((2, U256::from(25))));
+        assert_eq!(hist.latest(5), Some((5, U256::from(50))));
+        // Same-cid overwrite on Many updates tail in place.
+        hist.push_or_update(5, U256::from(55));
+        assert_eq!(hist.latest(5), Some((5, U256::from(55))));
+        assert_eq!(hist.latest(4), Some((2, U256::from(25))));
+    }
+
+    #[test]
+    fn spec_slot_writers_inline_one_insert_retain_remove() {
+        let e = |tx_idx: u32, v: u64| SpecSlotEntry {
+            tx_idx,
+            pub_gen: 1,
+            sender: Address::from_low_u64_be(u64::from(tx_idx)),
+            val: U256::from(v),
+        };
+        let mut w = SpecSlotWriters::One(e(5, 50));
+        assert_eq!(w.len(), 1);
+        assert_eq!(w.heap_bytes(), 0);
+        // Insert before -> transitions to Many in sorted order.
+        w.insert(0, e(2, 20));
+        assert_eq!(w.len(), 2);
+        assert!(w.heap_bytes() > 0);
+        assert_eq!(w.as_slice()[0].tx_idx, 2);
+        assert_eq!(w.as_slice()[1].tx_idx, 5);
+        assert_eq!(w.remove(0).map(|x| x.tx_idx), Some(2));
+        assert_eq!(w.len(), 1);
+        w.retain(|x| x.tx_idx > 10);
+        assert!(w.is_empty());
+
+        // Retain/remove directly on inline One transitions cleanly to Empty without allocating.
+        let mut single = SpecSlotWriters::One(e(3, 30));
+        single.retain(|x| x.tx_idx == 3);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single.remove(0).map(|x| x.tx_idx), Some(3));
+        assert!(single.is_empty());
+        assert_eq!(single.heap_bytes(), 0);
+        single.insert(0, e(7, 70));
+        assert_eq!(single.len(), 1);
+        assert_eq!(single.heap_bytes(), 0);
+        // Rejecting inline One via retain transitions directly to Empty with zero allocation.
+        single.retain(|_| false);
+        assert!(single.is_empty());
+        assert_eq!(single.heap_bytes(), 0);
+
+        // Many emptied via retain preserves allocated capacity (charged by heap_bytes) and accepts
+        // reinsertion cleanly (e.g. bucket retained for an outstanding omission range).
+        assert!(w.is_empty());
+        assert!(w.heap_bytes() > 0);
+        w.insert(0, e(9, 90));
+        assert_eq!(w.len(), 1);
+        assert_eq!(w.as_slice()[0].tx_idx, 9);
     }
 
     static TEST_WARMED_TXS_RECYCLER_LOCK: Mutex<()> = Mutex::new(());
