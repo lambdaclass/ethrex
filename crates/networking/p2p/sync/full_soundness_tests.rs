@@ -1201,11 +1201,12 @@ async fn acquire_fcu_for_snap_pivot_retries_transient_inconclusive_and_honors_ca
     cancel_task.await.expect("cancel task");
     assert!(matches!(cancelled, SnapPivotLockOutcome::Inconclusive));
     assert!(
-        t_cancel.elapsed() < Duration::from_millis(500),
-        "cancellation must abort Inconclusive retry backoff promptly"
+        t_cancel.elapsed() < Duration::from_millis(180),
+        "cancellation must abort the 250ms Inconclusive retry backoff promptly (elapsed={:?})",
+        t_cancel.elapsed()
     );
 
-    // 4. Authoritative `fcu_epoch` advance exits backoff promptly.
+    // 4. Authoritative `fcu_epoch` advance exits the 250ms backoff promptly.
     let store_epoch = store.clone();
     let pivot_hash = pivot.hash();
     let epoch_task = tokio::spawn(async move {
@@ -1223,7 +1224,8 @@ async fn acquire_fcu_for_snap_pivot_retries_transient_inconclusive_and_honors_ca
     epoch_task.await.expect("epoch task");
     assert!(matches!(epoch_out, SnapPivotLockOutcome::Inconclusive));
     assert!(
-        t_epoch.elapsed() < Duration::from_millis(500),
-        "fcu_epoch advance must abort Inconclusive retry backoff promptly"
+        t_epoch.elapsed() < Duration::from_millis(180),
+        "fcu_epoch advance must abort the 250ms Inconclusive retry backoff promptly (elapsed={:?})",
+        t_epoch.elapsed()
     );
 }

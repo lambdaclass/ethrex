@@ -1749,7 +1749,12 @@ pub(crate) async fn sync_cycle_snap_with_target(
                         }
                     }
                 }
-                if cancelled_during_probe || cancel_token.is_cancelled() {
+                if cancelled_during_probe
+                    || cancel_token.is_cancelled()
+                    || store.fcu_epoch() != target.target_fcu_epoch
+                    || !store.is_snap_sync_active()
+                    || target.current_rev_and_head().1.is_zero()
+                {
                     return Ok(());
                 }
                 if let Some(err) = probe_err {
@@ -7765,6 +7770,23 @@ pub async fn update_pivot(
     }
 }
 
+/// Resolves the authoritative latest FCU head for pivot selection, preferring
+/// `peers.shared_sync_target` (`SyncManager`'s live `ArcSwap`) and consulting the legacy
+/// `latest_fcu_head` mutex only when no shared target is attached.
+fn resolve_pivot_fcu_head(peers: &PeerHandler, fallback: H256) -> H256 {
+    peers
+        .shared_sync_target
+        .get()
+        .map(|shared| shared.load().head)
+        .unwrap_or_else(|| {
+            peers
+                .latest_fcu_head
+                .try_lock()
+                .map(|head| *head)
+                .unwrap_or(fallback)
+        })
+}
+
 /// Network-only candidate discovery + validated header range fetch for pivot rotation.
 /// Does NOT mutate `block_sync_state` or `store`, so callers may bound this step with an
 /// independent timeout (e.g., best-effort proactive pre-storage refresh) without risking
@@ -7804,17 +7826,7 @@ async fn fetch_pivot_update_candidate(
     // shortened window (devnet runs that force pivot moves) from rejecting every
     // refresh; at the default `SNAP_LIMIT` the distance stays `PIVOT_DISTANCE`.
     let pivot_distance = PIVOT_DISTANCE.min(u64::try_from(*SNAP_LIMIT).unwrap_or(u64::MAX) / 2);
-    let fcu_head = peers
-        .shared_sync_target
-        .get()
-        .map(|shared| shared.load().head)
-        .unwrap_or_else(|| {
-            peers
-                .latest_fcu_head
-                .try_lock()
-                .map(|head| *head)
-                .unwrap_or_default()
-        });
+    let fcu_head = resolve_pivot_fcu_head(peers, H256::zero());
     debug!(
         "Current pivot is stale (number: {}, timestamp: {}). New pivot: {}",
         block_number,
@@ -7888,17 +7900,7 @@ async fn fetch_pivot_update_candidate(
 
         // Re-resolve the latest compatible FCU head AFTER backoff so an advancing chain updates
         // pivot refresh targets dynamically without querying an obsolete head.
-        let fcu_head = peers
-            .shared_sync_target
-            .get()
-            .map(|shared| shared.load().head)
-            .unwrap_or_else(|| {
-                peers
-                    .latest_fcu_head
-                    .try_lock()
-                    .map(|head| *head)
-                    .unwrap_or(fcu_head)
-            });
+        let fcu_head = resolve_pivot_fcu_head(peers, fcu_head);
 
         // One permit per attempt: consumed by `get_block_header` below.
         let Some((peer_id, mut connection, permit)) = peers
@@ -7974,12 +7976,9 @@ async fn fetch_pivot_update_candidate(
         }
 
         // Re-sample latest forkchoice head each attempt so head advancement during backoff
-        // immediately becomes visible to candidate selection.
-        let fcu_head = peers
-            .latest_fcu_head
-            .try_lock()
-            .map(|head| *head)
-            .unwrap_or(fcu_head);
+        // immediately becomes visible to candidate selection (always preferring `shared_sync_target`
+        // so the zero legacy `latest_fcu_head` mutex never clobbers the live FCU head).
+        let fcu_head = resolve_pivot_fcu_head(peers, fcu_head);
 
         // One attempt per peer per rotation. A peer that fails is excluded for
         // this rotation and will be retried (with backoff) in the next one.
@@ -9898,6 +9897,111 @@ mod block_sync_state_tests {
         assert_eq!(
             store.get_header_download_checkpoint().await.unwrap(),
             Some(h2.hash())
+        );
+
+        // 4. Successful divergent splice with `keep_len == 0` (forking back to canonical genesis)
+        // updates `block_hashes`, `verified_canonical_anchor`, `verified_tip`, and checkpoint.
+        store.set_snap_sync_active(true);
+        let h1_fork = BlockHeader {
+            parent_hash: genesis.hash(),
+            number: 1,
+            state_root: genesis.state_root,
+            timestamp: genesis.timestamp + 12,
+            extra_data: Bytes::from(vec![0xf1]),
+            ..Default::default()
+        };
+        let h2_fork = BlockHeader {
+            parent_hash: h1_fork.hash(),
+            number: 2,
+            state_root: genesis.state_root,
+            timestamp: h1_fork.timestamp + 12,
+            extra_data: Bytes::from(vec![0xf2]),
+            ..Default::default()
+        };
+        store
+            .add_block_headers(vec![h1_fork.clone(), h2_fork.clone()])
+            .await
+            .expect("fork headers");
+        shared.store(Arc::new(SyncTargetState {
+            rev: 5,
+            epoch,
+            head: h2_fork.hash(),
+            is_explicit_fcu: true,
+        }));
+        let full_splice = sync_state
+            .validate_and_append_pivot_headers(&mut peers, &h2_fork, vec![h2_fork.clone()])
+            .await
+            .expect("keep_len == 0 divergent splice");
+        assert_eq!(full_splice, PivotAppendOutcome::Accepted);
+        assert_eq!(
+            sync_state.block_hashes,
+            vec![h1_fork.hash(), h2_fork.hash()]
+        );
+        assert_eq!(
+            sync_state.verified_canonical_anchor,
+            Some((0, genesis.hash()))
+        );
+        assert_eq!(sync_state.verified_tip, Some((2, h2_fork.hash())));
+        assert!(sync_state.verified_contiguous);
+        assert_eq!(
+            store.get_header_download_checkpoint().await.unwrap(),
+            Some(h2_fork.hash())
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_pivot_fcu_head_prefers_shared_sync_target_over_zero_legacy_head() {
+        use crate::network::P2PContext;
+        use crate::peer_table::PeerTableServer;
+        use crate::rlpx::initiator::RLPxInitiator;
+        use crate::sync_manager::SyncTargetState;
+        use crate::types::{NetworkConfig, Node};
+        use crate::utils::public_key_from_signing_key;
+        use std::net::Ipv4Addr;
+        use tokio_util::task::TaskTracker;
+
+        let store = Store::new("", EngineType::InMemory).expect("store");
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let node = Node::new(
+            Ipv4Addr::LOCALHOST.into(),
+            30303,
+            30303,
+            public_key_from_signing_key(&signer),
+        );
+        let table = PeerTableServer::spawn(node.node_id(), 10, store.clone());
+        let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
+        let ctx = P2PContext::new(
+            node.clone(),
+            NetworkConfig::from_node(&node),
+            TaskTracker::new(),
+            signer,
+            table.clone(),
+            store.clone(),
+            blockchain,
+            "ethrex/pivot-fcu-head-test".into(),
+            None,
+            1000,
+            100.0,
+        )
+        .expect("ctx");
+        let initiator = RLPxInitiator::spawn(ctx);
+        let peers = PeerHandler::new(table, initiator);
+
+        // Legacy `latest_fcu_head` stays zero (as in production with SyncManager), while
+        // `shared_sync_target` holds the live authoritative FCU head.
+        let live_head = H256::from_low_u64_be(0xCAFE_BABE);
+        let shared = Arc::new(arc_swap::ArcSwap::from_pointee(SyncTargetState {
+            rev: 7,
+            epoch: store.fcu_epoch(),
+            head: live_head,
+            is_explicit_fcu: true,
+        }));
+        let _ = peers.shared_sync_target.set(shared);
+        assert_eq!(*peers.latest_fcu_head.lock().await, H256::zero());
+        assert_eq!(
+            resolve_pivot_fcu_head(&peers, H256::zero()),
+            live_head,
+            "shared_sync_target must never be clobbered by the zero legacy latest_fcu_head mutex"
         );
     }
 }

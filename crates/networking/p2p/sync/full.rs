@@ -592,7 +592,13 @@ impl SyncTargetGuard {
                 .await?;
             match outcome {
                 TargetAncestryOutcome::Approved(approved_rev) => {
-                    let fcu_guard = store.lock_fcu().await;
+                    let fcu_guard = tokio::select! {
+                        biased;
+                        _ = self.cancel_token.cancelled() => {
+                            return Ok(SnapPivotLockOutcome::Inconclusive);
+                        }
+                        guard = store.lock_fcu() => guard,
+                    };
                     if self.cancel_token.is_cancelled() {
                         return Ok(SnapPivotLockOutcome::Inconclusive);
                     }
@@ -602,14 +608,24 @@ impl SyncTargetGuard {
                     drop(fcu_guard);
                 }
                 TargetAncestryOutcome::CompetingBranch(rejected_rev) => {
-                    // Revalidate the observed revision under `Store::lock_fcu` so a stale
-                    // negative result can never clear checkpoints after an FCU switched back.
-                    let fcu_guard = store.lock_fcu().await;
+                    // Revalidate the observed revision and explicit-FCU ownership under
+                    // `Store::lock_fcu` so neither a stale negative result nor a non-explicit
+                    // download hint can ever clear Snap checkpoints.
+                    let fcu_guard = tokio::select! {
+                        biased;
+                        _ = self.cancel_token.cancelled() => {
+                            return Ok(SnapPivotLockOutcome::Inconclusive);
+                        }
+                        guard = store.lock_fcu() => guard,
+                    };
                     if self.cancel_token.is_cancelled() {
                         return Ok(SnapPivotLockOutcome::Inconclusive);
                     }
                     if self.revalidate_under_fcu_lock(store, &fcu_guard, rejected_rev) {
-                        return Ok(SnapPivotLockOutcome::CompetingBranch(fcu_guard));
+                        if self.is_explicit_fcu_under_fcu_lock(&fcu_guard) {
+                            return Ok(SnapPivotLockOutcome::CompetingBranch(fcu_guard));
+                        }
+                        return Ok(SnapPivotLockOutcome::Inconclusive);
                     }
                     drop(fcu_guard);
                 }
@@ -647,6 +663,11 @@ impl SyncTargetGuard {
                             .saturating_mul(u64::try_from(attempt + 1).unwrap_or(1)),
                     );
                     let rx = epoch_rx.get_or_insert_with(|| store.subscribe_fcu_epoch());
+                    // Subscribe-then-recheck so an epoch bump racing subscription creation is
+                    // never missed while waiting on `rx.changed()`.
+                    if store.fcu_epoch() != self.target_fcu_epoch {
+                        return Ok(SnapPivotLockOutcome::Inconclusive);
+                    }
                     let sleep_fut = tokio::time::sleep(delay);
                     tokio::pin!(sleep_fut);
                     loop {
