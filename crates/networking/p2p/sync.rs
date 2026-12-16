@@ -1477,7 +1477,7 @@ impl AccountStorageRoots {
         self.clear_cross_pivot_retry(&account_hash);
         self.clear_exhaustion_flags(&account_hash);
         self.verified_storage_roots
-            .insert(account_hash, storage_root);
+            .insert_no_prev(account_hash, storage_root);
     }
 
     /// Increment the counter of contracts reused across a pivot update.

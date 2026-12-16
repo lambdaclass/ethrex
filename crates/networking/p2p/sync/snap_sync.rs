@@ -867,6 +867,70 @@ async fn anchored_history(
     let target = head.hash();
     let mut attempts = 0u64;
     let mut invalid_batches = 0u64;
+    struct PendingHeaderWrite {
+        retained: Vec<BlockHeader>,
+        batch_hashes: Vec<H256>,
+        next_base_parent: Option<(u64, H256)>,
+        next_tip: Option<(u64, H256)>,
+        next_contiguous: bool,
+        checkpoint_authorized: bool,
+        approved_rev: u64,
+        next_after: u64,
+    }
+
+    async fn flush_pending_header_write(
+        pw: PendingHeaderWrite,
+        state: &mut SnapBlockSyncState,
+        store: &Store,
+        diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+        sync_target: &super::full::SyncTargetGuard,
+    ) -> Result<(), SyncError> {
+        if pw.checkpoint_authorized {
+            // Save the same durable checkpoints as a sequential sync, bound to `approved_rev`.
+            match state
+                .process_incoming_headers_for_rev(pw.retained.into_iter(), Some(pw.approved_rev))
+                .await
+            {
+                Ok(()) => {}
+                Err(SyncError::TargetSuperseded) => {
+                    if sync_target.is_cancelled()
+                        || store.fcu_epoch() != sync_target.target_fcu_epoch
+                        || !store.is_snap_sync_active()
+                        || sync_target.current_rev_and_head().1.is_zero()
+                    {
+                        return Err(SyncError::TargetSuperseded);
+                    }
+                    // Target rev ticked during `add_block_headers` at the same `fcu_epoch`:
+                    // headers are already persisted in `HEADERS`; retain hashes & contiguity
+                    // in memory without advancing `HeaderDownloadCheckpoint`.
+                    state.apply_header_contiguity(
+                        &pw.batch_hashes,
+                        pw.next_base_parent,
+                        pw.next_tip,
+                        pw.next_contiguous,
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            store.add_block_headers(pw.retained).await?;
+            state.apply_header_contiguity(
+                &pw.batch_hashes,
+                pw.next_base_parent,
+                pw.next_tip,
+                pw.next_contiguous,
+            );
+        }
+        diagnostics
+            .write()
+            .await
+            .phase_progress
+            .insert("headers_downloaded".into(), pw.next_after.saturating_sub(1));
+        Ok(())
+    }
+
+    let mut pending_write: Option<PendingHeaderWrite> = None;
+
     while next <= head.number {
         if sync_target.is_cancelled()
             || store.fcu_epoch() != sync_target.target_fcu_epoch
@@ -875,7 +939,11 @@ async fn anchored_history(
             return Err(SyncError::TargetSuperseded);
         }
         let _ = peers.peer_table.prune_table();
-        let batch_opt = {
+        let write_in_flight = pending_write.take();
+        // Overlap persisting the validated prior 500k-header batch into RocksDB concurrently
+        // with fetching the next 500k-header batch from peers (bounded to 1 in-flight batch via
+        // structured `tokio::try_join!`: zero detached tasks, strict sequential checkpoints!).
+        let fetch_fut = async {
             let mut req_fut = Box::pin(peers.request_headers_at_height(
                 next,
                 target,
@@ -886,7 +954,7 @@ async fn anchored_history(
             let mut last_progress = Instant::now();
             loop {
                 tokio::select! {
-                    res = &mut req_fut => break res?,
+                    res = &mut req_fut => break res.map_err(SyncError::from),
                     _ = tokio::time::sleep(ANCHORED_HEADER_POLL_INTERVAL) => {
                         if sync_target.is_cancelled()
                             || store.fcu_epoch() != sync_target.target_fcu_epoch
@@ -905,12 +973,19 @@ async fn anchored_history(
                                 stalled_secs = last_progress.elapsed().as_secs(),
                                 "Anchored header download made zero progress; cancelling stalled fetch"
                             );
-                            break None;
+                            break Ok(None);
                         }
                     }
                 }
             }
         };
+        let persist_fut = async {
+            if let Some(pw) = write_in_flight {
+                flush_pending_header_write(pw, &mut state, store, diagnostics, sync_target).await?;
+            }
+            Ok::<_, SyncError>(())
+        };
+        let (batch_opt, ()) = tokio::try_join!(fetch_fut, persist_fut)?;
         let Some(batch) = batch_opt else {
             attempts = attempts.saturating_add(1);
             if attempts >= MAX_HEADER_FETCH_ATTEMPTS {
@@ -998,50 +1073,22 @@ async fn anchored_history(
                 }
             }
         }
-        if checkpoint_authorized {
-            // Save the same durable checkpoints as a sequential sync, bound to `approved_rev`.
-            match state
-                .process_incoming_headers_for_rev(retained.into_iter(), Some(approved_rev))
-                .await
-            {
-                Ok(()) => {}
-                Err(SyncError::TargetSuperseded) => {
-                    if sync_target.is_cancelled()
-                        || store.fcu_epoch() != sync_target.target_fcu_epoch
-                        || !store.is_snap_sync_active()
-                        || sync_target.current_rev_and_head().1.is_zero()
-                    {
-                        return Err(SyncError::TargetSuperseded);
-                    }
-                    // Target rev ticked during `add_block_headers` at the same `fcu_epoch`:
-                    // headers are already persisted in `HEADERS`; retain hashes & contiguity
-                    // in memory without advancing `HeaderDownloadCheckpoint`.
-                    state.apply_header_contiguity(
-                        &batch_hashes,
-                        next_base_parent,
-                        next_tip,
-                        next_contiguous,
-                    );
-                }
-                Err(err) => return Err(err),
-            }
-        } else {
-            store.add_block_headers(retained).await?;
-            state.apply_header_contiguity(
-                &batch_hashes,
-                next_base_parent,
-                next_tip,
-                next_contiguous,
-            );
-        }
-        diagnostics
-            .write()
-            .await
-            .phase_progress
-            .insert("headers_downloaded".into(), next.saturating_sub(1));
+        pending_write = Some(PendingHeaderWrite {
+            retained,
+            batch_hashes,
+            next_base_parent,
+            next_tip,
+            next_contiguous,
+            checkpoint_authorized,
+            approved_rev,
+            next_after: next,
+        });
         if reached {
             break;
         }
+    }
+    if let Some(pw) = pending_write.take() {
+        flush_pending_header_write(pw, &mut state, store, diagnostics, sync_target).await?;
     }
     if parent != target || next != head.number.saturating_add(1) {
         return Err(SyncError::InvalidRangeReceived);

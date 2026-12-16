@@ -1633,7 +1633,7 @@ async fn batch_insert_verified_roots_blocking(
     tokio::task::spawn_blocking(move || {
         let _cycle_guard = cycle_guard;
         for (acct, root) in inserts {
-            if let Err(err) = verified_roots.try_insert(acct, root) {
+            if let Err(err) = verified_roots.try_insert_no_prev(acct, root) {
                 return (
                     verified_roots,
                     Err(SyncError::FileSystem(format!(
@@ -4890,10 +4890,9 @@ async fn apply_early_worker_result(
         };
 
         if !pending_inserts.is_empty() {
-            if result.verified_roots.has_spilled_shards()
-                || result
-                    .verified_roots
-                    .could_spill_on_ops(pending_inserts.len())
+            if result
+                .verified_roots
+                .could_spill_on_ops(pending_inserts.len())
             {
                 let vr = std::mem::take(&mut result.verified_roots);
                 let (vr, ins_res) = batch_insert_verified_roots_blocking(
@@ -4906,9 +4905,12 @@ async fn apply_early_worker_result(
                 ins_res?;
             } else {
                 for (acct, root) in pending_inserts {
-                    result.verified_roots.try_insert(acct, root).map_err(|e| {
-                        SyncError::FileSystem(format!("early verified roots spill: {e}"))
-                    })?;
+                    result
+                        .verified_roots
+                        .try_insert_no_prev(acct, root)
+                        .map_err(|e| {
+                            SyncError::FileSystem(format!("early verified roots spill: {e}"))
+                        })?;
                 }
             }
         }
@@ -5196,10 +5198,9 @@ async fn apply_early_interval_result(
                 .iter()
                 .map(|&acct| (acct, finished.root))
                 .collect();
-            if result.verified_roots.has_spilled_shards()
-                || result
-                    .verified_roots
-                    .could_spill_on_ops(pending_inserts.len())
+            if result
+                .verified_roots
+                .could_spill_on_ops(pending_inserts.len())
             {
                 let vr = std::mem::take(&mut result.verified_roots);
                 let (vr, ins_res) = batch_insert_verified_roots_blocking(
@@ -5212,9 +5213,12 @@ async fn apply_early_interval_result(
                 ins_res?;
             } else {
                 for (acct, root) in pending_inserts {
-                    result.verified_roots.try_insert(acct, root).map_err(|e| {
-                        SyncError::FileSystem(format!("early multi verified roots spill: {e}"))
-                    })?;
+                    result
+                        .verified_roots
+                        .try_insert_no_prev(acct, root)
+                        .map_err(|e| {
+                            SyncError::FileSystem(format!("early multi verified roots spill: {e}"))
+                        })?;
                 }
             }
             for acct in finished.owners {
