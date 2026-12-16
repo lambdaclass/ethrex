@@ -151,6 +151,14 @@ backend-equiv:
 		mid_sync_pivot_advance_chunked_healing_and_amsterdam_bal_snap2_equiv \
 		adversarial_byzantine_snap_proof_bytecode_and_incomplete_pivot_rejection; do \
 		grep -Fxq "test $$t ... ok" "$$log" || { echo "ERROR: required snap_sync_metamorphic_equiv test did not pass: $$t" >&2; exit 1; }; \
+	done; \
+	$(ETHREXDB_PATH_SANITIZE) env -u ETHREXDB_TIGHT_STREAM -u ETHREX_STORAGE_BACKEND ETHREXDB_CODE_SLAB=1 ETHREXDB_LIDX=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test revm_multitx_diff -- --test-threads=3 | tee "$$log"; \
+	grep -Fq "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;" "$$log" || { echo "ERROR: revm_multitx_diff did not run all 3 expected tests!" >&2; exit 1; }; \
+	for t in \
+		prague_multitx_full_block_five_way_differential_vs_revm \
+		osaka_multitx_seeded_fuzz_and_clz_five_way_differential_vs_revm \
+		mutated_invalid_multitx_blocks_differential_parity_vs_revm; do \
+		grep -Fxq "test $$t ... ok" "$$log" || { echo "ERROR: required revm_multitx_diff test did not pass: $$t" >&2; exit 1; }; \
 	done
 
 # NOTE: Every new soundness integration test (including VOPR and future Block-STM
