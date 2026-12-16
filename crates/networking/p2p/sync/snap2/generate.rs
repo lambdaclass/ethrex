@@ -29,9 +29,26 @@ use ethrex_storage::{
     store::StorageUpdates,
 };
 use ethrex_trie::trie_sorted::trie_from_sorted_accounts_wrap;
+use std::sync::atomic::Ordering;
 use tracing::{debug, info};
 
-use crate::sync::{SyncError, snap2::FlatState};
+use crate::{
+    metrics::METRICS,
+    sync::{SyncError, snap2::FlatState},
+};
+
+/// Count one account written into the rebuilt state trie, for the progress
+/// report.
+fn count_account_inserted() {
+    METRICS
+        .account_tries_inserted
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Count one slot written into a rebuilt storage trie, for the progress report.
+fn count_slot_inserted() {
+    METRICS.storage_leaves_inserted.inc();
+}
 
 /// Rebuild every trie from `flat` and check the resulting state root against
 /// `pivot`.
@@ -84,6 +101,7 @@ pub(crate) async fn reconstruct_and_stage_ethrexdb_pivot(
                 let iter = self.0.iter_slots(account_hash).map(|entry| {
                     let (slot_hash, raw) = entry.map_err(|e| StoreError::Custom(e.to_string()))?;
                     let val = U256::decode(&raw).map_err(StoreError::RLPDecode)?;
+                    count_slot_inserted();
                     Ok((slot_hash, val))
                 });
                 Ok(Box::new(iter))
@@ -93,6 +111,7 @@ pub(crate) async fn reconstruct_and_stage_ethrexdb_pivot(
         let accounts: BulkAccountIter<'_> = Box::new(flat.iter_accounts().map(|entry| {
             let (account_hash, encoded) = entry.map_err(|e| StoreError::Custom(e.to_string()))?;
             let account = AccountState::decode(&encoded).map_err(StoreError::RLPDecode)?;
+            count_account_inserted();
             Ok((account_hash, account))
         }));
         let opener = FlatStateOpener(&flat);
@@ -211,6 +230,7 @@ fn reconstruct_and_verify_inline_merkle_v2(
             let iter = self.0.iter_slots(account_hash).map(|entry| {
                 let (slot_hash, raw) = entry.map_err(|e| StoreError::Custom(e.to_string()))?;
                 let val = U256::decode(&raw).map_err(StoreError::RLPDecode)?;
+                count_slot_inserted();
                 Ok((slot_hash, val))
             });
             Ok(Box::new(iter))
@@ -220,6 +240,7 @@ fn reconstruct_and_verify_inline_merkle_v2(
     let accounts: BulkAccountIter<'_> = Box::new(flat.iter_accounts().map(|entry| {
         let (account_hash, encoded) = entry.map_err(|e| StoreError::Custom(e.to_string()))?;
         let account = AccountState::decode(&encoded).map_err(StoreError::RLPDecode)?;
+        count_account_inserted();
         Ok((account_hash, account))
     }));
     let opener = FlatStateOpener(flat);
@@ -322,6 +343,7 @@ async fn build_storage_tries(
             let mut trie = trie;
             for (slot_hash, value) in head {
                 trie.insert(slot_hash.0.to_vec(), value)?;
+                count_slot_inserted();
             }
             // These tries have fewer than BULK_STORAGE_TRIE_SLOTS leaves.
             // Dispatching a parallel root commit for every small contract can
@@ -350,7 +372,8 @@ async fn build_storage_tries(
                         slot_failure.get_or_insert(err);
                         None
                     }
-                }));
+                }))
+                .inspect(|_| count_slot_inserted());
             let root = trie_from_sorted_accounts_wrap(trie.db(), &mut sorted)
                 .map_err(SyncError::TrieGenerationError)?;
             drop(sorted);
@@ -394,6 +417,7 @@ fn build_state_trie(
                 return None;
             }
         };
+        count_account_inserted();
         let Some(root) = storage_roots.get(&account_hash) else {
             return Some((account_hash, encoded));
         };

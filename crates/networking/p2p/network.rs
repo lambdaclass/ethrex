@@ -405,8 +405,9 @@ pub async fn periodically_show_peer_stats_during_syncing(
 
     // Track metrics at phase start for phase summaries
     let mut phase_start = PhaseCounters::default();
-    // Track metrics from previous interval for rate calculations
+    // Track metrics from previous interval for rate calculations, and when they were taken
     let mut prev_interval = PhaseCounters::default();
+    let mut prev_interval_at = std::time::Instant::now();
 
     loop {
         if blockchain.is_synced() {
@@ -555,6 +556,7 @@ pub async fn periodically_show_peer_stats_during_syncing(
                     &total_elapsed,
                     peer_number,
                     &prev_interval,
+                    prev_interval_at.elapsed(),
                 )
                 .await;
 
@@ -590,6 +592,7 @@ pub async fn periodically_show_peer_stats_during_syncing(
             // Capture metrics at phase start
             phase_start = PhaseCounters::capture_current();
             prev_interval = phase_start;
+            prev_interval_at = std::time::Instant::now();
 
             log_phase_separator(current_step);
             previous_step = current_step;
@@ -608,6 +611,7 @@ pub async fn periodically_show_peer_stats_during_syncing(
             &total_elapsed,
             peer_number,
             &prev_interval,
+            telemetry_now_ts.saturating_duration_since(prev_interval_at),
         )
         .await;
         log_separated_telemetry_interval(&current_telemetry, &prev_telemetry, interval_elapsed);
@@ -630,6 +634,7 @@ pub async fn periodically_show_peer_stats_during_syncing(
 
         // Update previous interval counters using the exact snapshot timestamp to prevent clock skew.
         prev_interval = PhaseCounters::capture_current();
+        prev_interval_at = telemetry_now_ts;
         prev_telemetry = current_telemetry;
         last_interval_time = telemetry_now_ts;
 
@@ -650,13 +655,29 @@ fn phase_info(step: CurrentStepValue) -> (u8, &'static str) {
         CurrentStepValue::HealingState => (6, "STATE HEALING"),
         CurrentStepValue::HealingStorage => (7, "STORAGE HEALING"),
         CurrentStepValue::RequestingBytecodes => (8, "BYTECODES"),
+        CurrentStepValue::Snap2DownloadingState => (9, "SNAP/2 STATE DOWNLOAD"),
+        CurrentStepValue::Snap2CatchUp => (10, "SNAP/2 CATCH-UP"),
+        CurrentStepValue::Snap2ReconstructingState => (11, "SNAP/2 TRIE RECONSTRUCTION"),
         CurrentStepValue::None => (0, "UNKNOWN"),
     }
 }
 
-fn log_phase_separator(step: CurrentStepValue) {
+/// The separator line announcing a phase. snap/2 replaces the snap/1 range,
+/// insertion and healing phases with its own three, so it is numbered apart.
+fn phase_header(step: CurrentStepValue) -> String {
     let (phase_num, phase_name) = phase_info(step);
-    let header = format!("── PHASE {}/8: {} ", phase_num, phase_name);
+    match step {
+        CurrentStepValue::Snap2DownloadingState => format!("── SNAP/2 PHASE 1/3: {phase_name} "),
+        CurrentStepValue::Snap2CatchUp => format!("── SNAP/2 PHASE 2/3: {phase_name} "),
+        CurrentStepValue::Snap2ReconstructingState => {
+            format!("── SNAP/2 PHASE 3/3: {phase_name} ")
+        }
+        _ => format!("── PHASE {}/8: {} ", phase_num, phase_name),
+    }
+}
+
+fn log_phase_separator(step: CurrentStepValue) {
+    let header = phase_header(step);
     let header_width = header.chars().count();
     let padding_width = 80usize.saturating_sub(header_width);
     let padding = "─".repeat(padding_width);
@@ -727,12 +748,51 @@ async fn phase_metrics(step: CurrentStepValue, phase_start: &PhaseCounters) -> S
                 .saturating_sub(phase_start.bytecodes);
             format!("{} bytecodes", format_thousands(downloaded))
         }
+        CurrentStepValue::Snap2DownloadingState => {
+            let accounts = METRICS
+                .downloaded_account_tries
+                .load(Ordering::Relaxed)
+                .saturating_sub(phase_start.accounts);
+            let slots = METRICS
+                .storage_leaves_downloaded
+                .get()
+                .saturating_sub(phase_start.storage);
+            format!(
+                "{} accounts, {} storage slots",
+                format_thousands(accounts),
+                format_thousands(slots)
+            )
+        }
+        CurrentStepValue::Snap2CatchUp => format!(
+            "flat state at pivot #{}",
+            format_thousands(METRICS.snap2_pivot_block.load(Ordering::Relaxed))
+        ),
+        CurrentStepValue::Snap2ReconstructingState => {
+            let accounts = METRICS
+                .account_tries_inserted
+                .load(Ordering::Relaxed)
+                .saturating_sub(phase_start.accounts_inserted);
+            let slots = METRICS
+                .storage_leaves_inserted
+                .get()
+                .saturating_sub(phase_start.storage_inserted);
+            format!(
+                "{} accounts, {} storage slots inserted",
+                format_thousands(accounts),
+                format_thousands(slots)
+            )
+        }
         CurrentStepValue::None => String::new(),
     }
 }
 
-/// Interval in seconds between progress updates
-const PROGRESS_INTERVAL_SECS: u64 = 30;
+/// Items per second over an interval. The progress loop wakes on a fixed
+/// sleep but the work between wakes takes time too, so the rate is taken over
+/// the measured interval, never less than a second.
+#[allow(clippy::as_conversions)]
+fn per_second(delta: u64, interval: Duration) -> u64 {
+    (delta as f64 / interval.as_secs_f64().max(1.0)) as u64
+}
 
 #[allow(clippy::as_conversions)]
 async fn log_phase_progress(
@@ -741,6 +801,7 @@ async fn log_phase_progress(
     total_elapsed: &str,
     peer_count: usize,
     prev_interval: &PhaseCounters,
+    interval: Duration,
 ) {
     let phase_elapsed_str = format_duration(phase_elapsed);
 
@@ -758,7 +819,7 @@ async fn log_phase_progress(
             } else {
                 (headers_downloaded as f64 / headers_to_download as f64) * 100.0
             };
-            let rate = interval_downloaded / PROGRESS_INTERVAL_SECS;
+            let rate = per_second(interval_downloaded, interval);
 
             let progress = progress_bar(percentage, 40);
             info!("  {} {:>5.1}%", progress, percentage);
@@ -776,7 +837,7 @@ async fn log_phase_progress(
         CurrentStepValue::RequestingAccountRanges => {
             let accounts_downloaded = METRICS.downloaded_account_tries.load(Ordering::Relaxed);
             let interval_downloaded = accounts_downloaded.saturating_sub(prev_interval.accounts);
-            let rate = interval_downloaded / PROGRESS_INTERVAL_SECS;
+            let rate = per_second(interval_downloaded, interval);
 
             info!("");
             let col1 = format!(
@@ -798,7 +859,7 @@ async fn log_phase_progress(
             } else {
                 (accounts_inserted as f64 / accounts_to_insert as f64) * 100.0
             };
-            let rate = interval_inserted / PROGRESS_INTERVAL_SECS;
+            let rate = per_second(interval_inserted, interval);
 
             let progress = progress_bar(percentage, 40);
             info!("  {} {:>5.1}%", progress, percentage);
@@ -816,7 +877,7 @@ async fn log_phase_progress(
         CurrentStepValue::RequestingStorageRanges => {
             let storage_downloaded = METRICS.storage_leaves_downloaded.get();
             let interval_downloaded = storage_downloaded.saturating_sub(prev_interval.storage);
-            let rate = interval_downloaded / PROGRESS_INTERVAL_SECS;
+            let rate = per_second(interval_downloaded, interval);
 
             info!("");
             let col1 = format!(
@@ -831,7 +892,7 @@ async fn log_phase_progress(
         CurrentStepValue::InsertingStorageRanges => {
             let storage_inserted = METRICS.storage_leaves_inserted.get();
             let interval_inserted = storage_inserted.saturating_sub(prev_interval.storage_inserted);
-            let rate = interval_inserted / PROGRESS_INTERVAL_SECS;
+            let rate = per_second(interval_inserted, interval);
 
             info!("");
             let col1 = format!(
@@ -848,7 +909,7 @@ async fn log_phase_progress(
                 .global_state_trie_leafs_healed
                 .load(Ordering::Relaxed);
             let interval_healed = healed.saturating_sub(prev_interval.healed_accounts);
-            let rate = interval_healed / PROGRESS_INTERVAL_SECS;
+            let rate = per_second(interval_healed, interval);
 
             info!("");
             let col1 = format!("State paths healed: {}", format_thousands(healed));
@@ -862,7 +923,7 @@ async fn log_phase_progress(
                 .global_storage_tries_leafs_healed
                 .load(Ordering::Relaxed);
             let interval_healed = healed.saturating_sub(prev_interval.healed_storage);
-            let rate = interval_healed / PROGRESS_INTERVAL_SECS;
+            let rate = per_second(interval_healed, interval);
 
             info!("");
             let col1 = format!("Storage accounts healed: {}", format_thousands(healed));
@@ -880,7 +941,7 @@ async fn log_phase_progress(
             } else {
                 (bytecodes_downloaded as f64 / bytecodes_to_download as f64) * 100.0
             };
-            let rate = interval_downloaded / PROGRESS_INTERVAL_SECS;
+            let rate = per_second(interval_downloaded, interval);
 
             let progress = progress_bar(percentage, 40);
             info!("  {} {:>5.1}%", progress, percentage);
@@ -893,6 +954,79 @@ async fn log_phase_progress(
             info!("  {:<col1_width$} │  Elapsed: {}", col1, phase_elapsed_str);
             let col1 = format!("Rate: {} codes/s", format_thousands(rate));
             info!("  {:<col1_width$} │  Peers: {}", col1, peer_count);
+            info!("  Total time: {}", total_elapsed);
+        }
+        CurrentStepValue::Snap2DownloadingState => {
+            let accounts = METRICS.downloaded_account_tries.load(Ordering::Relaxed);
+            let slots = METRICS.storage_leaves_downloaded.get();
+            let account_rate =
+                per_second(accounts.saturating_sub(prev_interval.accounts), interval);
+            let slot_rate = per_second(slots.saturating_sub(prev_interval.storage), interval);
+            let ranges_total = METRICS.snap2_ranges_total.load(Ordering::Relaxed);
+            let ranges_done =
+                ranges_total.saturating_sub(METRICS.snap2_ranges_remaining.load(Ordering::Relaxed));
+            let percentage = if ranges_total == 0 {
+                0.0
+            } else {
+                (ranges_done as f64 / ranges_total as f64) * 100.0
+            };
+            let pivot = METRICS.snap2_pivot_block.load(Ordering::Relaxed);
+
+            let progress = progress_bar(percentage, 40);
+            info!("  {} {:>5.1}%", progress, percentage);
+            info!("");
+            let col1 = format!("Accounts: {}", format_thousands(accounts));
+            info!("  {:<col1_width$} │  Elapsed: {}", col1, phase_elapsed_str);
+            let col1 = format!("Rate: {} accounts/s", format_thousands(account_rate));
+            info!("  {:<col1_width$} │  Peers: {}", col1, peer_count);
+            let col1 = format!("Storage slots: {}", format_thousands(slots));
+            info!(
+                "  {:<col1_width$} │  Ranges: {} / {}",
+                col1,
+                format_thousands(ranges_done),
+                format_thousands(ranges_total)
+            );
+            let col1 = format!("Rate: {} slots/s", format_thousands(slot_rate));
+            info!(
+                "  {:<col1_width$} │  Pivot: #{}",
+                col1,
+                format_thousands(pivot)
+            );
+            info!("  Total time: {}", total_elapsed);
+        }
+        CurrentStepValue::Snap2CatchUp => {
+            let pivot = METRICS.snap2_pivot_block.load(Ordering::Relaxed);
+            info!("");
+            let col1 = format!("Applying access lists from #{}", format_thousands(pivot));
+            info!("  {:<col1_width$} │  Elapsed: {}", col1, phase_elapsed_str);
+            let col1 = format!(
+                "Ranges left: {}",
+                format_thousands(METRICS.snap2_ranges_remaining.load(Ordering::Relaxed))
+            );
+            info!("  {:<col1_width$} │  Peers: {}", col1, peer_count);
+            info!("  Total time: {}", total_elapsed);
+        }
+        CurrentStepValue::Snap2ReconstructingState => {
+            let accounts = METRICS.account_tries_inserted.load(Ordering::Relaxed);
+            let slots = METRICS.storage_leaves_inserted.get();
+            let account_rate = per_second(
+                accounts.saturating_sub(prev_interval.accounts_inserted),
+                interval,
+            );
+            let slot_rate = per_second(
+                slots.saturating_sub(prev_interval.storage_inserted),
+                interval,
+            );
+
+            info!("");
+            let col1 = format!("Accounts inserted: {}", format_thousands(accounts));
+            info!("  {:<col1_width$} │  Elapsed: {}", col1, phase_elapsed_str);
+            let col1 = format!("Rate: {} accounts/s", format_thousands(account_rate));
+            info!("  {:<col1_width$} │  Peers: {}", col1, peer_count);
+            let col1 = format!("Storage slots inserted: {}", format_thousands(slots));
+            info!("  {}", col1);
+            let col1 = format!("Rate: {} slots/s", format_thousands(slot_rate));
+            info!("  {}", col1);
             info!("  Total time: {}", total_elapsed);
         }
         CurrentStepValue::None => {}
@@ -989,6 +1123,19 @@ fn push_sync_prometheus_metrics(step: CurrentStepValue) {
             let downloaded = METRICS.downloaded_bytecodes.load(Relaxed);
             METRICS_SYNC.bytecodes_downloaded.set(downloaded as i64);
             METRICS_SYNC.bytecodes_total.set(total as i64);
+        }
+        // snap/2 downloads accounts and storage together, so both gauges move.
+        CurrentStepValue::Snap2DownloadingState | CurrentStepValue::Snap2CatchUp => {
+            let accounts = METRICS.downloaded_account_tries.load(Relaxed);
+            let slots = METRICS.storage_leaves_downloaded.get();
+            METRICS_SYNC.accounts_downloaded.set(accounts as i64);
+            METRICS_SYNC.storage_downloaded.set(slots as i64);
+        }
+        CurrentStepValue::Snap2ReconstructingState => {
+            let accounts = METRICS.account_tries_inserted.load(Relaxed);
+            let slots = METRICS.storage_leaves_inserted.get();
+            METRICS_SYNC.accounts_inserted.set(accounts as i64);
+            METRICS_SYNC.storage_inserted.set(slots as i64);
         }
         CurrentStepValue::None => {}
     }
@@ -1089,6 +1236,43 @@ fn spawn_fork_id_publisher(
         }
     });
     rx
+}
+
+#[cfg(test)]
+mod sync_progress_tests {
+    use super::*;
+
+    /// A rate is the interval's delta over the interval actually measured, not
+    /// over a fixed period the loop does not sleep for.
+    #[test]
+    fn rates_divide_by_the_measured_interval() {
+        assert_eq!(per_second(450_000, Duration::from_secs(10)), 45_000);
+        assert_eq!(per_second(450_000, Duration::from_millis(12_500)), 36_000);
+        // A near-zero interval is clamped to a second rather than inflating the rate.
+        assert_eq!(per_second(500, Duration::from_millis(1)), 500);
+        assert_eq!(per_second(0, Duration::ZERO), 0);
+    }
+
+    /// Each snap/2 step reports a phase of its own, past the snap/1 numbering
+    /// the stage gauge already uses.
+    #[test]
+    fn snap2_steps_have_their_own_phases() {
+        assert_eq!(
+            phase_info(CurrentStepValue::Snap2DownloadingState),
+            (9, "SNAP/2 STATE DOWNLOAD")
+        );
+        assert_eq!(
+            phase_info(CurrentStepValue::Snap2CatchUp),
+            (10, "SNAP/2 CATCH-UP")
+        );
+        assert_eq!(
+            phase_info(CurrentStepValue::Snap2ReconstructingState),
+            (11, "SNAP/2 TRIE RECONSTRUCTION")
+        );
+        assert_eq!(phase_info(CurrentStepValue::RequestingBytecodes).0, 8);
+        assert!(phase_header(CurrentStepValue::Snap2CatchUp).starts_with("── SNAP/2 PHASE 2/3"));
+        assert!(phase_header(CurrentStepValue::DownloadingHeaders).starts_with("── PHASE 1/8"));
+    }
 }
 
 #[cfg(test)]

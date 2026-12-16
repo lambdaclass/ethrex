@@ -173,6 +173,8 @@ fn is_snap_sync_ramp_active(context: &P2PContext) -> bool {
             | CurrentStepValue::RequestingBytecodes
             | CurrentStepValue::HealingState
             | CurrentStepValue::HealingStorage
+            | CurrentStepValue::Snap2DownloadingState
+            | CurrentStepValue::Snap2CatchUp
     ) {
         return true;
     }

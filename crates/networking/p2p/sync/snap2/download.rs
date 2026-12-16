@@ -28,7 +28,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use ethrex_common::{
     BigEndianHash, H256, U256,
@@ -41,7 +41,7 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::{
-    metrics::METRICS,
+    metrics::{CurrentStepValue, METRICS},
     peer_handler::PeerHandler,
     peer_table::{PeerTableServerProtocol as _, SnapPeerSelection},
     rlpx::p2p::SUPPORTED_SNAP_CAPABILITIES,
@@ -724,6 +724,7 @@ async fn download_state_via<N: SnapNetwork>(
         .enumerate()
         .map(|(id, range)| (id, RangeTask::new(range)))
         .collect();
+    begin_download_metrics(&pivot, tasks.len()).await;
 
     while !tasks.is_empty() {
         // The pivot has aged out of what peers will serve. Roll the flat state
@@ -761,6 +762,8 @@ async fn download_state_via<N: SnapNetwork>(
             publish(&mut writer, flat, &accounts_dir, &storages_dir).await?;
 
             let next = network.next_pivot(&pivot).await?;
+            // Fetching the new pivot's headers reported its own step.
+            METRICS.current_step.set(CurrentStepValue::Snap2CatchUp);
             if catch_up_exceeds_retention(&pivot, &next) {
                 // caps/snap.md: past the retention window the access lists the
                 // catch-up needs are gone, and the node "must discard partial
@@ -777,6 +780,12 @@ async fn download_state_via<N: SnapNetwork>(
             }
             network.catch_up(flat, cursor, &pivot, &next).await?;
             pivot = next;
+            METRICS
+                .snap2_pivot_block
+                .store(pivot.number, Ordering::Relaxed);
+            METRICS
+                .current_step
+                .set(CurrentStepValue::Snap2DownloadingState);
 
             // The roots the outstanding storage would verify against belong to
             // the old pivot, and the batches they came from are abandoned.
@@ -864,6 +873,9 @@ async fn download_state_via<N: SnapNetwork>(
         .await?;
     crate::sync::remove_dir_under_cycle_barrier_cancellable(storages_dir, cancel_token.clone())
         .await?;
+    let finished = Some(SystemTime::now());
+    *METRICS.account_tries_download_end_time.lock().await = finished;
+    *METRICS.storage_tries_download_end_time.lock().await = finished;
 
     info!(
         block = pivot.number,
@@ -872,6 +884,32 @@ async fn download_state_via<N: SnapNetwork>(
         "snap/2 state download complete, pivot frozen"
     );
     Ok(pivot)
+}
+
+/// Report a download attempt as the current step, with its counters starting
+/// from zero: a retry starts over with an empty flat state, so totals carried
+/// from a discarded attempt would overstate what is on disk.
+#[allow(clippy::as_conversions)]
+async fn begin_download_metrics(pivot: &BlockHeader, ranges: usize) {
+    METRICS
+        .current_step
+        .set(CurrentStepValue::Snap2DownloadingState);
+    METRICS.downloaded_account_tries.store(0, Ordering::Relaxed);
+    METRICS.storage_leaves_downloaded.reset();
+    METRICS
+        .snap2_ranges_total
+        .store(ranges as u64, Ordering::Relaxed);
+    METRICS
+        .snap2_ranges_remaining
+        .store(ranges as u64, Ordering::Relaxed);
+    METRICS
+        .snap2_pivot_block
+        .store(pivot.number, Ordering::Relaxed);
+    let started = Some(SystemTime::now());
+    *METRICS.account_tries_download_start_time.lock().await = started;
+    *METRICS.storage_tries_download_start_time.lock().await = started;
+    *METRICS.account_tries_download_end_time.lock().await = None;
+    *METRICS.storage_tries_download_end_time.lock().await = None;
 }
 
 /// Make everything buffered readable through the flat state.
@@ -933,6 +971,9 @@ async fn commit_ready_batches(
         }
     }
     tasks.retain(|_, task| !task.is_complete());
+    METRICS
+        .snap2_ranges_remaining
+        .store(tasks.len() as u64, Ordering::Relaxed);
     diagnostics
         .write()
         .await
