@@ -144,9 +144,9 @@ const SNAP_VERIFY_BYTES_PER_ENTRY: usize = 2_048;
 /// Hard acceptance bounds on decoded `StorageRanges` / `AccountRange` responses enforced BEFORE
 /// allocating `verify_range` key/value/trie scratch (aligned with `rlpx/snap/codec.rs` streaming
 /// decode limits, `MAX_ACCOUNT_RANGE_REQUEST_BYTES = 1 MiB`, and
-/// `MAX_STORAGE_RANGE_REQUEST_BYTES = 700 KiB` so honest fast peers — including Geth with its 10%
+/// `MAX_STORAGE_RANGE_REQUEST_BYTES = 512 KiB` so honest fast peers — including Geth with its 10%
 /// finish-account slack and 33 B minimum per-slot charge — never hit the ceiling or get banned).
-pub(crate) const MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP: usize = 24_576;
+pub(crate) const MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP: usize = 18_432;
 pub(crate) const MAX_ACCEPTED_STORAGE_LISTS_PER_RESP: usize = 1_024;
 pub(crate) const MAX_ACCEPTED_STORAGE_PROOF_ELEMENTS: usize = 2_048;
 pub(crate) const MAX_ACCEPTED_STORAGE_PROOF_BYTES: usize = 256 * 1024;
@@ -159,12 +159,13 @@ pub(crate) const MAX_ACCEPTED_PROOF_ELEMENTS: usize = 4_096;
 /// and `CODEC_MAX_ACCOUNTS_PER_RESP`, P1-4).
 pub(crate) const MAX_ACCOUNT_RANGE_REQUEST_BYTES: u64 = 1_048_576;
 
-/// Soft byte cap for outgoing `GetStorageRanges` requests (`700 KiB`), ensuring even Geth's
-/// worst-case 10% finish-account slack (`700 KiB × 1.10 = 788,480 B`) at minimum 33 B/slot yields
-/// `<= 23,894` slots (`< CODEC_MAX_STORAGE_SLOTS_PER_RESP = 24,576`) and bounding jemalloc-inclusive
-/// primary+hedge peak memory (including in-place 2 MiB receive buffer) to `<= 11.00 MiB` (`69`
+/// Soft byte cap for outgoing `GetStorageRanges` requests (`512 KiB`, matching Geth's default
+/// `softResponseLimit`), ensuring even Geth's worst-case 10% finish-account slack
+/// (`512 KiB × 1.10 = 576,717 B`) at minimum 33 B/slot yields `<= 17,477` slots
+/// (`< CODEC_MAX_STORAGE_SLOTS_PER_RESP = 18,432`) and bounding per-message jemalloc-inclusive
+/// decode peak to `<= 3.69 MiB` (budgeted at `4.75 MiB` single / `9.50 MiB` primary+hedge -> `80`
 /// workers in `768 MiB`).
-pub(crate) const MAX_STORAGE_RANGE_REQUEST_BYTES: u64 = 716_800;
+pub(crate) const MAX_STORAGE_RANGE_REQUEST_BYTES: u64 = 524_288;
 
 /// Validate decoded response size bounds and compute weighted `SNAP_VERIFY_MEM_BUDGET` permits
 /// (in 64 KiB units) from conservative worst-case trie-verification allocation bounds.

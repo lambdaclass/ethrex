@@ -14,30 +14,30 @@ use crate::rlpx::{
 };
 
 /// Upper bounds on decompressed `AccountRange` (1.5 MiB, 1.5× the 1 MiB request cap) and
-/// `StorageRanges` (1.00 MiB decompressed / 1.1875 MiB compressed, aligned with the 700 KiB
-/// outgoing request cap and Geth's 10% finish-account slack: `700 KiB × 1.10 / 33 B = 23,894`
-/// slots < `24,576`). Combined with zero-reallocation pre-counting below (single
-/// `reserve_exact(exact_count)` per container), this establishes strict jemalloc-inclusive peak
-/// decoding ceilings INCLUDING both the live compressed frame and the live decompressed buffer:
+/// `StorageRanges` (800 KiB decompressed / 960 KiB compressed, aligned with the 512 KiB outgoing
+/// request cap and Geth's 10% finish-account slack: `512 KiB × 1.10 / 33 B = 17,477` slots
+/// `< 18,432`). Combined with zero-reallocation pre-counting below (single
+/// `reserve_exact(exact_count)` per container), this bounds per-message decoding & retained
+/// allocations (jemalloc-inclusive, separate from the per-connection RLPx socket read buffer):
 /// - `AccountRange`: `1.5 MiB` decompressed, `4.25 MiB` (`32,768 × 136 B`), and `1.125 MiB` proof
 ///   = `6.875 MiB <= 8.0 MiB` peak during decode (`<= 5.375 MiB` retained after decode).
-/// - `StorageRanges`: `2.00 MiB` in-place receive `BytesMut` backing buffer (zero `.to_vec()`
-///   copy in `rlpx/connection/codec.rs`, compressed payload `<= 1,245,184 B`),
-///   `1.00 MiB` decompressed (exact jemalloc class), `1.903 MiB` (`24,576 × 64 B` with worst-case
+/// - `StorageRanges`: `1.00 MiB` exact-sized frame copy (`<= 983,040 B` compressed), `0.875 MiB`
+///   decompressed (jemalloc class for `819,200 B`), `1.434 MiB` (`18,432 × 64 B` with worst-case
 ///   25% jemalloc size-class rounding across `<= 1,024` lists and outer `Vec`), and `0.38 MiB`
-///   (`256 KiB` proof and `<= 2,048` `Bytes` headers with 25% rounding) = `5.283 MiB <= 5.50 MiB`
-///   peak during decode (`<= 11.00 MiB` simultaneous primary + hedge -> 69 workers in 768 MiB).
+///   (`256 KiB` proof and `<= 2,048` `Bytes` headers with 25% rounding) = `3.689 MiB` decode peak
+///   (budgeted at `4.75 MiB` single / `9.50 MiB` simultaneous primary+hedge -> 80 workers in
+///   768 MiB, leaving `> 1.00 MiB` per-message slack).
 const MAX_ACCOUNT_RANGE_DECOMPRESSED_LEN: usize = 1_572_864;
-const MAX_STORAGE_RANGES_DECOMPRESSED_LEN: usize = 1_048_576;
+const MAX_STORAGE_RANGES_DECOMPRESSED_LEN: usize = 819_200;
 /// Maximum compressed Snappy payload accepted for `StorageRanges`: comfortably above Snappy's
-/// worst-case `max_compress_len(1 MiB) = 1,223,370 B` while staying inside the `1.25 MiB`
-/// jemalloc size class (`1,310,720 B`) even including the RLPx frame header/MAC.
-const MAX_STORAGE_RANGES_COMPRESSED_LEN: usize = 1_245_184;
+/// worst-case `max_compress_len(800 KiB) = 955,766 B` while staying inside the `1.00 MiB`
+/// jemalloc size class (`1,048,576 B`) even including the RLPx frame header/MAC.
+const MAX_STORAGE_RANGES_COMPRESSED_LEN: usize = 983_040;
 
 /// Streaming codec bounds enforced during zero-allocation pre-scan BEFORE allocating any output
 /// `Vec` container (P1-1 + P1-2).
 pub(crate) const CODEC_MAX_ACCOUNTS_PER_RESP: usize = 32_768;
-pub(crate) const CODEC_MAX_STORAGE_SLOTS_PER_RESP: usize = 24_576;
+pub(crate) const CODEC_MAX_STORAGE_SLOTS_PER_RESP: usize = 18_432;
 pub(crate) const CODEC_MAX_STORAGE_LISTS_PER_RESP: usize = 1_024;
 pub(crate) const CODEC_MAX_PROOF_ELEMENTS: usize = 4_096;
 pub(crate) const CODEC_MAX_STORAGE_PROOF_ELEMENTS: usize = 2_048;

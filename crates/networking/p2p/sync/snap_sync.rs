@@ -1316,16 +1316,17 @@ pub(crate) async fn sync_cycle_snap_with_target(
                         }
                         let store_for_read = store.clone();
                         let head_for_read = sync_head;
-                        if let Ok(Ok(Some(hdr))) = tokio::task::spawn_blocking(move || {
+                        let local_hdr = tokio::task::spawn_blocking(move || {
                             store_for_read.get_block_header_by_hash(head_for_read)
                         })
-                        .await
+                        .await??;
+                        if let Some(hdr) = local_hdr
                             && hdr.hash() == sync_head
                         {
                             probe = Some(hdr);
                             break;
                         }
-                        if let Ok(Some(pending)) = store.get_pending_block(sync_head).await
+                        if let Some(pending) = store.get_pending_block(sync_head).await?
                             && pending.header.hash() == sync_head
                         {
                             probe = Some(pending.header);
@@ -1342,18 +1343,27 @@ pub(crate) async fn sync_cycle_snap_with_target(
                         }
                         tokio::time::sleep(OVERLAP_REPROBE_RETRY_INTERVAL).await;
                     }
+                    Ok::<(), SyncError>(())
                 };
                 let mut cancelled_during_probe = false;
+                let mut probe_err: Option<SyncError> = None;
                 tokio::select! {
                     biased;
                     _ = cancel_token.cancelled() => {
                         cancelled_during_probe = true;
                     }
                     _ = tokio::time::sleep_until(probe_deadline) => {}
-                    _ = probe_loop => {}
+                    res = probe_loop => {
+                        if let Err(err) = res {
+                            probe_err = Some(err);
+                        }
+                    }
                 }
                 if cancelled_during_probe || cancel_token.is_cancelled() {
                     return Ok(());
+                }
+                if let Some(err) = probe_err {
+                    return Err(err);
                 }
                 if probe.is_none() {
                     info!(
