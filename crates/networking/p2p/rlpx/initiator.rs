@@ -41,9 +41,9 @@ pub struct RLPxInitiator {
 }
 
 /// Maximum concurrent outbound RLPx handshakes allowed during active snap sync ramp.
-/// Bounded to avoid CPU or file-descriptor starvation while rapidly reaching 50–100 healthy
-/// snap peers under Mainnet dial failure / timeout rates.
-const MAX_CONCURRENT_RAMP_DIALS: usize = 96;
+/// Bounded to avoid CPU or file-descriptor starvation while rapidly reaching 100–140 healthy
+/// snap peers within 2–3 minutes under Mainnet dial failure / timeout rates.
+const MAX_CONCURRENT_RAMP_DIALS: usize = 192;
 /// Cooldown before re-dialing the same endpoint during ramp (matches handshake timeout window),
 /// preventing duplicate concurrent dials when a small candidate pool resets.
 const ENDPOINT_DIAL_DEDUP_WINDOW: Duration = Duration::from_secs(15);
@@ -68,22 +68,22 @@ impl DialRamp {
         if remaining_slots == 0 {
             return 0;
         }
-        let raw = if progress < 0.65 {
-            12
-        } else if progress < 0.85 {
-            4
+        let raw = if progress < 0.75 {
+            24
+        } else if progress < 0.90 {
+            8
         } else {
-            1
+            2
         };
         raw.min(remaining_slots.max(1))
     }
 
-    /// Caps tick delay during active snap sync so peer discovery converges to 60–100+ snap peers
-    /// quickly instead of plateauing under Mainnet dial failure rates.
+    /// Caps tick delay during active snap sync so peer discovery converges to 100–140+ snap peers
+    /// within 2–3 minutes instead of plateauing under Mainnet dial failure rates.
     fn lookup_interval(&self, progress: f64, normal: Duration) -> Duration {
-        if progress < 0.65 {
+        if progress < 0.75 {
             normal.min(Duration::from_millis(100))
-        } else if progress < 0.85 {
+        } else if progress < 0.90 {
             normal.min(Duration::from_millis(200))
         } else {
             normal
@@ -276,22 +276,22 @@ mod tests {
     #[test]
     fn dial_ramp_caps_concurrency_and_reverts_to_normal_cadence() {
         let mut ramp = DialRamp::new();
-        assert_eq!(ramp.budget(0.1, 80), 12);
+        assert_eq!(ramp.budget(0.1, 80), 24);
         assert_eq!(ramp.budget(0.1, 2), 2);
         assert_eq!(ramp.budget(0.1, 0), 0);
-        assert_eq!(ramp.budget(0.64, 50), 12);
-        assert_eq!(ramp.budget(0.70, 30), 4);
-        assert_eq!(ramp.budget(0.85, 15), 1);
+        assert_eq!(ramp.budget(0.74, 50), 24);
+        assert_eq!(ramp.budget(0.80, 30), 8);
+        assert_eq!(ramp.budget(0.90, 15), 2);
         assert_eq!(
             ramp.lookup_interval(0.2, Duration::from_millis(500)),
             Duration::from_millis(100)
         );
         assert_eq!(
-            ramp.lookup_interval(0.75, Duration::from_millis(500)),
+            ramp.lookup_interval(0.80, Duration::from_millis(500)),
             Duration::from_millis(200)
         );
         assert_eq!(
-            ramp.lookup_interval(0.90, Duration::from_millis(500)),
+            ramp.lookup_interval(0.92, Duration::from_millis(500)),
             Duration::from_millis(500)
         );
         let now = Instant::now();

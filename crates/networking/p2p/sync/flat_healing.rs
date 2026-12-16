@@ -1761,6 +1761,29 @@ fn pop_storage_prep_slot_batches(
     slot_batches
 }
 
+/// Compute `(outer_wave_width, heavy_nibble_budget)` for storage-healing index prep.
+///
+/// During `use_parallel_heavy` (draining mega-contracts such as USDT/USDC that previously exceeded
+/// the short prep budget), serialize the outer shard loop to `outer_wave_width = 1` so EVERY heavy
+/// contract gets the full `min(cpus, avail_cache_slots, 16)` parallel nibble fan-out inside
+/// `build_storage_hash_index_parallel`, rather than dividing `cpus / active_shards` down to `1`
+/// and stranding a single 50M-slot contract on 1 CPU core for 2+ minutes!
+#[inline]
+fn storage_prep_wave_plan(
+    use_parallel_heavy: bool,
+    tight_fd_mode: bool,
+    wave_width: usize,
+    cpus: usize,
+    avail_cache_slots: usize,
+) -> (usize, usize) {
+    if use_parallel_heavy && !tight_fd_mode {
+        let nibble_budget = cpus.min(avail_cache_slots).clamp(1, 16);
+        (1, nibble_budget)
+    } else {
+        (wave_width.max(1), 1)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_storage_prep_batch_blocking(
     st: &SnapFlatStaging,
@@ -1820,28 +1843,22 @@ fn run_storage_prep_batch_blocking(
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
+    let peak_runs = st.max_shard_runs().max(PEAK_HEALING_RUNS_PER_SHARD);
     while !paired_slots.is_empty() {
-        let take = paired_slots.len().min(wave_width);
+        let free_cache_slots = st
+            .live_available_fd_headroom()
+            .checked_div(peak_runs)
+            .unwrap_or(0);
+        let avail_cache_slots = total_cache_slots.min(free_cache_slots);
+        let (outer_wave_width, heavy_nibble_budget) = storage_prep_wave_plan(
+            use_parallel_heavy,
+            tight_fd_mode,
+            wave_width,
+            cpus,
+            avail_cache_slots,
+        );
+        let take = paired_slots.len().min(outer_wave_width);
         let chunk: Vec<_> = paired_slots.drain(..take).collect();
-        let active_in_chunk = chunk
-            .iter()
-            .filter(|(_, cands, _)| !cands.is_empty())
-            .count()
-            .max(1);
-        let peak_runs = st.max_shard_runs().max(PEAK_HEALING_RUNS_PER_SHARD);
-        let heavy_nibble_budget = if use_parallel_heavy && !tight_fd_mode {
-            let free_cache_slots = st
-                .live_available_fd_headroom()
-                .checked_div(peak_runs)
-                .unwrap_or(0);
-            let avail_cache_slots = total_cache_slots.min(free_cache_slots);
-            cpus.min(avail_cache_slots)
-                .checked_div(active_in_chunk)
-                .unwrap_or(0)
-                .clamp(1, 16)
-        } else {
-            1
-        };
         let chunk_res: Vec<Result<SlotPrepRes, SyncError>> = chunk
             .into_par_iter()
             .map(
@@ -4022,5 +4039,20 @@ mod tests {
         assert_eq!(partition_healing_cache_slots(17, 0), (0, 16));
         // Minimal 1-slot budget disables prefetch and reserves 1 foreground cache.
         assert_eq!(partition_healing_cache_slots(1, 8), (0, 1));
+    }
+
+    #[test]
+    fn storage_prep_wave_plan_gives_full_parallel_nibbles_to_heavy_contracts() {
+        // Heavy drain mode (`use_parallel_heavy = true`) MUST serialize outer shards to 1 so
+        // every mega-contract gets the full parallel nibble fan-out instead of dividing by
+        // active shards down to 1!
+        assert_eq!(storage_prep_wave_plan(true, false, 16, 16, 17), (1, 16));
+        assert_eq!(storage_prep_wave_plan(true, false, 16, 32, 12), (1, 12));
+        assert_eq!(storage_prep_wave_plan(true, false, 10, 16, 16), (1, 16));
+        // Tight FD mode keeps single-threaded nibble scan and outer width 1.
+        assert_eq!(storage_prep_wave_plan(true, true, 1, 16, 0), (1, 1));
+        // Regular (non-heavy) prep keeps outer shard concurrency and 1 nibble per contract.
+        assert_eq!(storage_prep_wave_plan(false, false, 16, 16, 17), (16, 1));
+        assert_eq!(storage_prep_wave_plan(false, false, 8, 16, 8), (8, 1));
     }
 }

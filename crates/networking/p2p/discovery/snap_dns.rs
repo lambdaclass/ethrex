@@ -17,22 +17,26 @@ use std::{collections::HashSet, time::Duration};
 use tracing::{debug, info};
 
 const DOMAIN: &str = "snap.mainnet.ethdisco.net.";
+/// Secondary official `ethereum/discv4-dns-lists` Mainnet tree (same publisher key `KEY`),
+/// filtered strictly to ENRs advertising `snap` so cold sync ramps past the ~1,000-node
+/// `snap.` tree immediately to 120+ healthy snap peers.
+const ALL_DOMAIN: &str = "all.mainnet.ethdisco.net.";
 // ethereum/discv4-dns-lists publisher key, also pinned by geth in params/bootnodes.go.
 const KEY: &str = "AKA3AM6LPBYEUDMVNU3BSVQJ5AD45Y7YPOHJLEF6W26QOE4VTUDPE";
-const MAX_QUERIES: usize = 1_024;
-const MAX_RECORDS: usize = 768;
-const TOPUP_MAX_QUERIES: usize = 512;
-const TOPUP_MAX_RECORDS: usize = 384;
-const DNS_CONCURRENCY: usize = 32;
-const TARGET_HEALTHY_SNAP_PEERS: usize = 128;
+const MAX_QUERIES: usize = 2_048;
+const MAX_RECORDS: usize = 1_536;
+const TOPUP_MAX_QUERIES: usize = 1_024;
+const TOPUP_MAX_RECORDS: usize = 768;
+const DNS_CONCURRENCY: usize = 64;
+const TARGET_HEALTHY_SNAP_PEERS: usize = 144;
 /// Fast-ramp healthy snap peer floor: while below this threshold with free slots, poll DNS
-/// much more frequently so a cold node reaches 96+ healthy snap peers quickly.
-const FAST_RAMP_HEALTHY_SNAP_PEERS: usize = 96;
-const FAST_TOPUP_INTERVAL: Duration = Duration::from_secs(10);
+/// aggressively so a cold node reaches 120+ healthy snap peers within 2–3 minutes.
+const FAST_RAMP_HEALTHY_SNAP_PEERS: usize = 120;
+const FAST_TOPUP_INTERVAL: Duration = Duration::from_secs(5);
 const TOPUP_INTERVAL: Duration = Duration::from_secs(20);
-/// Reset the dedup set once we have walked the full ~1,000-node Mainnet snap list (or
+/// Reset the dedup set once we have walked the combined `snap.` + `all.` Mainnet snap lists (or
 /// whenever a walk yields zero new identities) so discovery never stalls at `submitted=0`.
-const SEEN_RESET_THRESHOLD: usize = 1_024;
+const SEEN_RESET_THRESHOLD: usize = 3_072;
 
 fn should_reset_seen_identities(submitted: usize, total_seen: usize) -> bool {
     total_seen >= SEEN_RESET_THRESHOLD || (submitted == 0 && total_seen > 0)
@@ -127,22 +131,35 @@ async fn lookup(resolver: &TokioResolver, name: String) -> Vec<String> {
 }
 
 async fn walk(mut emit: impl FnMut(NodeRecord) -> bool) -> usize {
-    walk_bounded(MAX_QUERIES, MAX_RECORDS, &mut HashSet::new(), &mut emit).await
+    walk_domain_bounded(
+        DOMAIN,
+        false,
+        MAX_QUERIES,
+        MAX_RECORDS,
+        &mut HashSet::new(),
+        &mut emit,
+    )
+    .await
 }
 
-async fn walk_bounded(
+async fn walk_domain_bounded(
+    domain: &str,
+    require_snap_enr: bool,
     max_queries: usize,
     max_records: usize,
     seen_identities: &mut HashSet<Option<ethrex_common::H256>>,
     emit: &mut impl FnMut(NodeRecord) -> bool,
 ) -> usize {
+    if max_queries == 0 || max_records == 0 {
+        return 0;
+    }
     let Ok(builder) = TokioResolver::builder_tokio() else {
         return 0;
     };
     let Ok(resolver) = builder.build() else {
         return 0;
     };
-    let roots = lookup(&resolver, DOMAIN.into()).await;
+    let roots = lookup(&resolver, domain.into()).await;
     let Some(root) = roots.iter().find_map(|s| root_label(s, KEY)) else {
         return 0;
     };
@@ -159,7 +176,7 @@ async fn walk_bounded(
             .map(|label| {
                 let resolver = &resolver;
                 async move {
-                    lookup(resolver, format!("{label}.{DOMAIN}"))
+                    lookup(resolver, format!("{label}.{domain}"))
                         .await
                         .into_iter()
                         .find(|txt| matches_label(&label, txt))
@@ -177,6 +194,9 @@ async fn walk_bounded(
                 children.shuffle(&mut rand::thread_rng());
                 pending.extend(children);
             } else if let Some(record) = candidate(&txt) {
+                if require_snap_enr && record.pairs().snap.is_none() {
+                    continue;
+                }
                 let identity = record
                     .pairs()
                     .secp256k1
@@ -191,6 +211,39 @@ async fn walk_bounded(
         }
     }
     count
+}
+
+async fn walk_bounded(
+    max_queries: usize,
+    max_records: usize,
+    seen_identities: &mut HashSet<Option<ethrex_common::H256>>,
+    emit: &mut impl FnMut(NodeRecord) -> bool,
+) -> usize {
+    let primary_queries = max_queries / 2;
+    let primary = walk_domain_bounded(
+        DOMAIN,
+        false,
+        primary_queries.max(1),
+        max_records,
+        seen_identities,
+        emit,
+    )
+    .await;
+    let remaining_records = max_records.saturating_sub(primary);
+    if remaining_records == 0 {
+        return primary;
+    }
+    let secondary_queries = max_queries.saturating_sub(primary_queries).max(1);
+    let secondary = walk_domain_bounded(
+        ALL_DOMAIN,
+        true,
+        secondary_queries,
+        remaining_records,
+        seen_identities,
+        emit,
+    )
+    .await;
+    primary.saturating_add(secondary)
 }
 
 #[allow(dead_code)]

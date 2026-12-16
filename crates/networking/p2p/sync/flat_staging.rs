@@ -80,8 +80,9 @@ const MAX_INGEST_RUNS_PER_SHARD: usize = 16;
 pub(crate) const MAX_HEALING_RUNS_PER_SHARD: usize = 64;
 
 /// Maximum account shards scanned concurrently during parallel account hash-index build/refresh
-/// and resume scans (`8 shards × 64 max healing runs = 512` peak reader FDs, strictly under `ulimit -n 1024`).
-pub(crate) const MAX_PARALLEL_ACCOUNT_SCAN_SHARDS: usize = 8;
+/// and resume scans (dynamically clamped by `adaptive_shard_wave_width` under low `RLIMIT_NOFILE`
+/// such as `ulimit -n 1024`, while scanning all 16 shards in one wave on high-FD hosts).
+pub(crate) const MAX_PARALLEL_ACCOUNT_SCAN_SHARDS: usize = 16;
 
 /// Maximum individual run size compacted inline during healing overlay flushes so tiny
 /// healing writes never stall behind multi-GiB shard rewrites.
@@ -187,22 +188,22 @@ const SEG_FOOTER_LEN: u64 = 16;
 
 const IO_BUF_CAPACITY: usize = 128 * 1024;
 /// Total combined account + storage `BufReader` memory budget per parallel bulk-ingestion worker
-/// (`4 MiB`/worker -> `<= 64 MiB` strict ceiling across all 16 concurrent EthrexDB v6 bulk workers
-/// regardless of whether a shard has 4 runs or 64 account + 64 storage runs).
-const BULK_WORKER_READ_BUF_BUDGET: usize = 4 * 1024 * 1024;
-const MIN_BULK_READ_IO_BUF_CAPACITY: usize = 16 * 1024;
-const MAX_BULK_READ_IO_BUF_CAPACITY: usize = 256 * 1024;
-const WRITE_IO_BUF_CAPACITY: usize = 256 * 1024;
+/// (`16 MiB`/worker -> `<= 256 MiB` strict ceiling across all 16 concurrent EthrexDB v6 bulk
+/// workers regardless of whether a shard has 4 runs or 64 account + 64 storage runs).
+const BULK_WORKER_READ_BUF_BUDGET: usize = 16 * 1024 * 1024;
+const MIN_BULK_READ_IO_BUF_CAPACITY: usize = 64 * 1024;
+const MAX_BULK_READ_IO_BUF_CAPACITY: usize = 512 * 1024;
+const WRITE_IO_BUF_CAPACITY: usize = 1024 * 1024;
 const RANGE_READ_BUF_CAPACITY: usize = 16 * 1024;
 
-/// Max merged slots cached between Pass 2a and Pass 2b on a single bulk-load worker (~4 MiB/worker).
-const REWIND_SLOT_CACHE_CAP: usize = 65_536;
+/// Max merged slots cached between Pass 2a and Pass 2b on a single bulk-load worker (~8 MiB/worker).
+const REWIND_SLOT_CACHE_CAP: usize = 131_072;
 
 /// Compute per-run `BufReader` capacity from the fixed per-worker budget
-/// (`BULK_WORKER_READ_BUF_BUDGET = 4 MiB`) given the worker's combined open account + storage run
-/// count. Typical shards (`<= 16` combined runs) get the full `256 KiB` buffer; dense shards (up
-/// to `64 + 64 = 128` runs) scale smoothly down to `32 KiB` so aggregate bulk-reader buffers NEVER
-/// exceed `64 MiB` across all 16 workers.
+/// (`BULK_WORKER_READ_BUF_BUDGET = 16 MiB`) given the worker's combined open account + storage run
+/// count. Typical shards (`<= 32` combined runs) get the full `512 KiB` buffer; dense shards (up
+/// to `64 + 64 = 128` runs) scale smoothly down to `128 KiB` so aggregate bulk-reader buffers
+/// NEVER exceed `256 MiB` across all 16 workers.
 #[inline]
 fn bulk_read_buf_capacity_for_runs(combined_open_runs: usize) -> usize {
     BULK_WORKER_READ_BUF_BUDGET
@@ -2226,13 +2227,43 @@ impl SnapFlatStaging {
     }
 
     /// Write a batch of verified storage slots belonging to `shard` as one sorted segment.
+    #[cfg(test)]
     pub fn write_storage_batch(
         &self,
         shard: usize,
+        entries: Vec<(H256, H256, U256)>,
+    ) -> Result<(), SyncError> {
+        self.write_storage_batch_sorted_mode(shard, entries, true)
+    }
+
+    /// Write a batch of verified storage slots belonging to `shard` as one sorted segment,
+    /// performing CPU sorting BEFORE acquiring the per-shard I/O lock.
+    ///
+    /// When `needs_stable_sort == false`, the caller guarantees every `(account_hash, slot_hash)`
+    /// pair in `entries` is strictly unique, enabling zero-allocation `sort_unstable_by` (which
+    /// eliminates the 2× merge-sort scratch buffer and is ~2× faster). When `needs_stable_sort ==
+    /// true`, preserves exact FIFO last-write-wins order via stable `sort_by` + `dedup_keep_last`.
+    pub fn write_storage_batch_sorted_mode(
+        &self,
+        shard: usize,
         mut entries: Vec<(H256, H256, U256)>,
+        needs_stable_sort: bool,
     ) -> Result<(), SyncError> {
         if entries.is_empty() {
             return Ok(());
+        }
+        if needs_stable_sort {
+            entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            dedup_keep_last(&mut entries, |a, b| a.0 == b.0 && a.1 == b.1);
+        } else {
+            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            debug_assert!(
+                entries.windows(2).all(|w| match w {
+                    [a, b] => a.0 != b.0 || a.1 != b.1,
+                    _ => true,
+                }),
+                "write_storage_batch_sorted_mode(needs_stable_sort=false) received duplicate key"
+            );
         }
         let _io_guard = self
             .storage_io_lock(shard)?
@@ -2242,8 +2273,6 @@ impl SnapFlatStaging {
         // FIRST so they receive a strictly lower `seq` than this bulk run and can NEVER shadow
         // newly downloaded storage values.
         self.flush_storage_overlay_locked(shard)?;
-        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        dedup_keep_last(&mut entries, |a, b| a.0 == b.0 && a.1 == b.1);
 
         let (file_id, seq) = {
             let mut guard = self
@@ -8103,8 +8132,7 @@ fn write_storage_run_file_fallible_opt(
     let mut account_bloom: Option<AccountBloom> = Some(AccountBloom::new());
     let mut sparse_index = Vec::new();
     let mut val_buf = [0u8; 32];
-    let mut full_head = [0u8; 65];
-    let mut compact_head = [0u8; 33];
+    let mut rec_buf = [0u8; 97];
 
     for item in entries {
         let (acct, slot, val_opt) = item?;
@@ -8137,28 +8165,28 @@ fn write_storage_run_file_fallible_opt(
         // index boundary and at the first slot of every contract so random seeks are self-contained.
         let same_account = !is_sparse_boundary && prev_account == Some(acct);
         if same_account {
-            compact_head[0] = STORAGE_V3_SAME_ACCOUNT_BIT | vlen_u8;
-            compact_head[1..33].copy_from_slice(&slot.0);
-            w.write_all(&compact_head)
-                .map_err(|e| io_err(format!("write storage compact rec head: {e}")))?;
-            if let Some(val_slice) = val_buf.get(..vlen)
-                && !val_slice.is_empty()
-            {
-                w.write_all(val_slice)
-                    .map_err(|e| io_err(format!("write storage rec val: {e}")))?;
+            rec_buf[0] = STORAGE_V3_SAME_ACCOUNT_BIT | vlen_u8;
+            rec_buf[1..33].copy_from_slice(&slot.0);
+            let total_len = 33usize.saturating_add(vlen);
+            if let (Some(dst), Some(src)) = (rec_buf.get_mut(33..total_len), val_buf.get(..vlen)) {
+                dst.copy_from_slice(src);
+            }
+            if let Some(rec_slice) = rec_buf.get(..total_len) {
+                w.write_all(rec_slice)
+                    .map_err(|e| io_err(format!("write storage compact rec: {e}")))?;
             }
             offset = offset.saturating_add(33).saturating_add(vlen_u64);
         } else {
-            full_head[0] = vlen_u8;
-            full_head[1..33].copy_from_slice(&acct.0);
-            full_head[33..65].copy_from_slice(&slot.0);
-            w.write_all(&full_head)
-                .map_err(|e| io_err(format!("write storage full rec head: {e}")))?;
-            if let Some(val_slice) = val_buf.get(..vlen)
-                && !val_slice.is_empty()
-            {
-                w.write_all(val_slice)
-                    .map_err(|e| io_err(format!("write storage rec val: {e}")))?;
+            rec_buf[0] = vlen_u8;
+            rec_buf[1..33].copy_from_slice(&acct.0);
+            rec_buf[33..65].copy_from_slice(&slot.0);
+            let total_len = 65usize.saturating_add(vlen);
+            if let (Some(dst), Some(src)) = (rec_buf.get_mut(65..total_len), val_buf.get(..vlen)) {
+                dst.copy_from_slice(src);
+            }
+            if let Some(rec_slice) = rec_buf.get(..total_len) {
+                w.write_all(rec_slice)
+                    .map_err(|e| io_err(format!("write storage full rec: {e}")))?;
             }
             offset = offset.saturating_add(65).saturating_add(vlen_u64);
             prev_account = Some(acct);
@@ -11532,17 +11560,17 @@ mod tests {
 
     #[test]
     fn bulk_read_buf_capacity_respects_per_worker_budget_up_to_128_runs() {
-        // <= 16 combined runs get the full 256 KiB read buffer.
+        // <= 32 combined runs get the full 512 KiB read buffer.
         assert_eq!(
             bulk_read_buf_capacity_for_runs(1),
             MAX_BULK_READ_IO_BUF_CAPACITY
         );
         assert_eq!(
-            bulk_read_buf_capacity_for_runs(16),
+            bulk_read_buf_capacity_for_runs(32),
             MAX_BULK_READ_IO_BUF_CAPACITY
         );
-        // Up to 64 account + 64 storage = 128 combined runs stay strictly <= 4 MiB/worker
-        // (<= 64 MiB across all 16 concurrent EthrexDB bulk workers).
+        // Up to 64 account + 64 storage = 128 combined runs stay strictly <= 16 MiB/worker
+        // (<= 256 MiB across all 16 concurrent EthrexDB bulk workers).
         for combined_runs in 1..=128 {
             let cap = bulk_read_buf_capacity_for_runs(combined_runs);
             assert!(cap >= MIN_BULK_READ_IO_BUF_CAPACITY);
@@ -11552,6 +11580,61 @@ mod tests {
                 "combined_runs={combined_runs} cap={cap} exceeded per-worker budget"
             );
         }
+    }
+
+    #[test]
+    fn write_storage_batch_sorted_mode_matches_unique_and_preserves_stable_dups() {
+        let dir = tempfile::tempdir().unwrap();
+        let st_fast = SnapFlatStaging::open_fresh(dir.path().join("fast")).unwrap();
+        let st_stable = SnapFlatStaging::open_fresh(dir.path().join("stable")).unwrap();
+        let acct_a = H256::from_slice(&[0x31; 32]);
+        let acct_b = H256::from_slice(&[0x32; 32]);
+        let shard = shard_for_account(acct_a);
+        assert_eq!(shard, shard_for_account(acct_b));
+
+        let s1 = H256::from_low_u64_be(10);
+        let s2 = H256::from_low_u64_be(20);
+        let s3 = H256::from_low_u64_be(30);
+        let unique_entries = vec![
+            (acct_b, s2, U256::from(22)),
+            (acct_a, s3, U256::from(13)),
+            (acct_a, s1, U256::from(11)),
+            (acct_b, s1, U256::from(21)),
+        ];
+        st_fast
+            .write_storage_batch_sorted_mode(shard, unique_entries.clone(), false)
+            .unwrap();
+        st_stable
+            .write_storage_batch_sorted_mode(shard, unique_entries, true)
+            .unwrap();
+        let mut c1 = StorageShardReaderCache::new();
+        let mut c2 = StorageShardReaderCache::new();
+        for acct in [acct_a, acct_b] {
+            let r1 = st_fast
+                .build_storage_hash_index_until_cached(&mut c1, acct, 2, u64::MAX, None, None)
+                .unwrap();
+            let r2 = st_stable
+                .build_storage_hash_index_until_cached(&mut c2, acct, 2, u64::MAX, None, None)
+                .unwrap();
+            match (r1, r2) {
+                (
+                    StorageIndexBuildOutcome::Ready(h1, _),
+                    StorageIndexBuildOutcome::Ready(h2, _),
+                ) => assert_eq!(h1, h2),
+                _ => panic!("expected ready outcomes"),
+            }
+        }
+
+        // Duplicate entries with `needs_stable_sort = true` MUST keep the last value.
+        let dup_entries = vec![(acct_a, s2, U256::from(100)), (acct_a, s2, U256::from(200))];
+        st_stable
+            .write_storage_batch_sorted_mode(shard, dup_entries, true)
+            .unwrap();
+        let lo = (acct_a, s2);
+        let hi = (acct_a, s2);
+        let (runs, ov) = c2.prepare_shard(&st_stable, shard, lo, hi).unwrap();
+        let mut iter = CachedStorageMergeIter::new(runs, ov, lo, hi).unwrap();
+        assert_eq!(iter.next().unwrap().unwrap(), (acct_a, s2, U256::from(200)));
     }
 
     #[test]

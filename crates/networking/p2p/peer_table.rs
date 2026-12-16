@@ -75,7 +75,7 @@ const MAX_REPLACEMENTS_PER_BUCKET: usize = 10;
 /// 10K matches what Reth and Nethermind use for their candidate pools.
 const MAX_CONNECTION_POOL_SIZE: usize = 10_000;
 /// Maximum number of snap-capable ENR node IDs prioritized ahead of random contacts.
-const MAX_SNAP_PRIORITY_POOL_SIZE: usize = 2_048;
+const MAX_SNAP_PRIORITY_POOL_SIZE: usize = 4_096;
 
 /// A single k-bucket in the Kademlia routing table.
 /// Each bucket stores contacts at a specific XOR distance range from the local node.

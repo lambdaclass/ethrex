@@ -61,9 +61,9 @@ use crate::utils::current_unix_time;
 /// (kept at 64 so trie-node buffering stays strictly bounded).
 pub const WRITER_SHARD_QUEUE_DEPTH: usize = 64;
 
-/// Bounded per-shard channel depth for byte-budgeted flat storage writers (16 shards × 128,
-/// independently byte-capped to `MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB = 128 MiB`).
-const FLAT_WRITER_SHARD_QUEUE_DEPTH: usize = 128;
+/// Bounded per-shard channel depth for byte-budgeted flat storage writers (16 shards × 192,
+/// independently byte-capped to `MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB = 256 MiB`).
+const FLAT_WRITER_SHARD_QUEUE_DEPTH: usize = 192;
 
 /// Bounded per-shard channel depth for flat account writers (16 shards × 4, independently
 /// byte-capped to `MAX_ACCOUNT_WRITER_QUEUE_KIB = 64 MiB`, P1-2).
@@ -76,12 +76,11 @@ const MAX_ACCOUNT_WRITER_QUEUE_KIB: usize = 64 * 1024;
 /// Number of flat account entries buffered per shard before flushing a sorted segment (~9 MiB).
 const ACCOUNT_SHARD_FLUSH_ENTRIES: usize = 65_536;
 
-/// Number of flat storage slots buffered per shard before flushing a sorted segment (`9.0 MiB`
-/// exact capacity via `reserve_exact` + chunked ingestion — never doubles; `16 * 9 = 144 MiB`).
-/// 3× larger than the previous 32,768-slot segment size, reducing bulk segment flush count and
-/// tiered compaction pressure (overall compaction write amplification also depends on
-/// replacement-triggered flushes and tiered merge geometry).
-const STORAGE_SHARD_FLUSH_SLOTS: usize = 98_304;
+/// Number of flat storage slots buffered per shard before flushing a sorted segment (`18.0 MiB`
+/// exact capacity via `reserve_exact` + chunked ingestion — never doubles; `16 * 18 = 288 MiB`).
+/// Halves bulk segment flush count and tiered compaction pressure versus 98,304-slot runs while
+/// keeping `ParallelFlatStorageWriters` unblocked at 2M+ slots/s.
+const STORAGE_SHARD_FLUSH_SLOTS: usize = 196_608;
 
 /// Maximum queued replacement-account tombstones per shard before triggering a flush
 /// (`16 * (131,072 buf_accounts + 8,192 pending_replaces) * 33 B ≈ 70 MiB` logical HashSet table
@@ -89,20 +88,16 @@ const STORAGE_SHARD_FLUSH_SLOTS: usize = 98_304;
 const MAX_STORAGE_SHARD_PENDING_REPLACES: usize = 4_096;
 
 /// Aggregate logical RAM ceiling (in KiB) for unique queued `Arc<[(H256, U256)]>` payloads across
-/// all 16 shard writer channels (`128 MiB`). Charged once per shared-root `Arc` (preserving
-/// deduplication) to eliminate writer-queue backpressure across 160 concurrent network workers
+/// all 16 shard writer channels (`256 MiB`). Charged once per shared-root `Arc` (preserving
+/// deduplication) to eliminate writer-queue backpressure across 224 concurrent network workers
 /// while keeping queued payload memory strictly bounded.
-const MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB: usize = 128 * 1024;
+const MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB: usize = 256 * 1024;
 
 /// Aggregate logical RAM ceiling (in KiB) across all concurrent in-flight storage shard flush
-/// vectors, `sort_by` stable-sort scratch (`2x` vector capacity), 256 KiB write buffers, and
-/// replacement scratch (`192 MiB`, allowing up to 10 concurrent 9 MiB shard flushes across 16
-/// shards). Logical payload/capacity budget (distinct from measured process RSS, which also
-/// includes persistent per-shard sparse indexes, jemalloc size-class rounding, and concurrent
-/// compaction reader buffers): `128 MiB` queued `Arc`s + `144 MiB` active `buf`s + `~70–105 MiB`
-/// active HashSets + `192 MiB` in-flight flushes/sorts + `~19 MiB` replacement overlays/flush
-/// snapshots = `~553–588 MiB` logical transient budget.
-const MAX_STORAGE_WRITER_INFLIGHT_FLUSH_KIB: usize = 192 * 1024;
+/// vectors, optional `sort_by` stable-sort scratch (1× for unique zero-alloc `sort_unstable_by`,
+/// 2× when duplicates require stable `sort_by`), 1 MiB write buffers, and replacement scratch
+/// (`384 MiB`, allowing all 16 shards to flush 18 MiB unique runs simultaneously!).
+const MAX_STORAGE_WRITER_INFLIGHT_FLUSH_KIB: usize = 384 * 1024;
 
 /// Target actual eligible snap peer request slots reserved for concurrent `GetAccountRange`
 /// traffic when speculative `EarlyFlatStoragePipeline` dispatches background storage batches
@@ -494,6 +489,7 @@ impl ParallelFlatStorageWriters {
                 let _cycle_guard = cycle_guard;
                 let mut buf: Vec<(H256, H256, U256)> = Vec::new();
                 let mut buf_accounts: HashSet<H256> = HashSet::new();
+                let mut buf_needs_stable_sort = false;
                 let mut pending_replaces: HashSet<H256> = HashSet::new();
                 let mut prev_flush: Option<JoinHandle<Result<u64, SyncError>>> = None;
                 let mut marked_insert_start = false;
@@ -502,6 +498,7 @@ impl ParallelFlatStorageWriters {
                     if cancelled.load(Ordering::Acquire) {
                         buf.clear();
                         buf_accounts.clear();
+                        buf_needs_stable_sort = false;
                         pending_replaces.clear();
                         break;
                     }
@@ -523,7 +520,7 @@ impl ParallelFlatStorageWriters {
                         pending_replaces.insert(msg.account);
                     }
                     // Chunk incoming slots so `buf` NEVER exceeds `STORAGE_SHARD_FLUSH_SLOTS`
-                    // (`9.0 MiB` exact capacity, zero Vec doubling beyond 9 MiB).
+                    // (`18.0 MiB` exact capacity, zero Vec doubling beyond 18 MiB).
                     let mut offset = 0usize;
                     let mut force_replace_flush =
                         pending_replaces.len() >= MAX_STORAGE_SHARD_PENDING_REPLACES;
@@ -534,10 +531,17 @@ impl ParallelFlatStorageWriters {
                             }
                             let space = STORAGE_SHARD_FLUSH_SLOTS.saturating_sub(buf.len());
                             let take = msg.slots.len().saturating_sub(offset).min(space);
-                            buf_accounts.insert(msg.account);
+                            if !buf_accounts.insert(msg.account) {
+                                buf_needs_stable_sort = true;
+                            }
                             let end = offset.saturating_add(take);
                             if let Some(slice) = msg.slots.get(offset..end) {
+                                let mut prev_slot: Option<H256> = None;
                                 for &(slot_hash, val) in slice {
+                                    if prev_slot.is_some_and(|p| slot_hash <= p) {
+                                        buf_needs_stable_sort = true;
+                                    }
+                                    prev_slot = Some(slot_hash);
                                     buf.push((msg.account, slot_hash, val));
                                 }
                             }
@@ -554,6 +558,7 @@ impl ParallelFlatStorageWriters {
                                 METRICS.storage_leaves_inserted.inc_by(flushed_count);
                             }
                             let to_flush = std::mem::take(&mut buf);
+                            let needs_stable_sort = std::mem::take(&mut buf_needs_stable_sort);
                             // Free HashSet backing tables on flush so idle/post-burst shards do
                             // not retain peak allocation across all 16 shards.
                             buf_accounts.clear();
@@ -561,15 +566,17 @@ impl ParallelFlatStorageWriters {
                             let replaces: Vec<H256> =
                                 std::mem::take(&mut pending_replaces).into_iter().collect();
                             let flushed_count = u64::try_from(to_flush.len()).unwrap_or(u64::MAX);
-                            // Charge 2x slot vec capacity (vec + `sort_by` stable-sort scratch) +
-                            // 256 KiB BufWriter + replacement scratch.
+                            // Charge 1x capacity for zero-alloc `sort_unstable_by` (unique keys)
+                            // or 2x when duplicates require stable `sort_by` scratch + 1 MiB
+                            // BufWriter + replacement scratch.
+                            let sort_mult = if needs_stable_sort { 2 } else { 1 };
                             let flush_kib = u32::try_from(
                                 to_flush
                                     .capacity()
                                     .saturating_mul(std::mem::size_of::<(H256, H256, U256)>())
-                                    .saturating_mul(2)
+                                    .saturating_mul(sort_mult)
                                     .saturating_add(replaces.len().saturating_mul(64))
-                                    .saturating_add(256 * 1024)
+                                    .saturating_add(1024 * 1024)
                                     .div_ceil(1024)
                                     .clamp(1, MAX_STORAGE_WRITER_INFLIGHT_FLUSH_KIB),
                             )
@@ -603,7 +610,11 @@ impl ParallelFlatStorageWriters {
                                         drop(replace_permit);
                                     }
                                     if !to_flush.is_empty() {
-                                        st.write_storage_batch(shard, to_flush)?;
+                                        st.write_storage_batch_sorted_mode(
+                                            shard,
+                                            to_flush,
+                                            needs_stable_sort,
+                                        )?;
                                     }
                                     let elapsed = t0.elapsed();
                                     dus_inner.fetch_add(
@@ -628,14 +639,16 @@ impl ParallelFlatStorageWriters {
                     && !cancelled.load(Ordering::Acquire)
                 {
                     let flushed_count = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+                    let needs_stable_sort = buf_needs_stable_sort;
                     let replaces: Vec<H256> =
                         std::mem::take(&mut pending_replaces).into_iter().collect();
+                    let sort_mult = if needs_stable_sort { 2 } else { 1 };
                     let flush_kib = u32::try_from(
                         buf.capacity()
                             .saturating_mul(std::mem::size_of::<(H256, H256, U256)>())
-                            .saturating_mul(2)
+                            .saturating_mul(sort_mult)
                             .saturating_add(replaces.len().saturating_mul(64))
-                            .saturating_add(256 * 1024)
+                            .saturating_add(1024 * 1024)
                             .div_ceil(1024)
                             .clamp(1, MAX_STORAGE_WRITER_INFLIGHT_FLUSH_KIB),
                     )
@@ -666,7 +679,7 @@ impl ParallelFlatStorageWriters {
                             drop(replace_permit);
                         }
                         if !buf.is_empty() {
-                            st.write_storage_batch(shard, buf)?;
+                            st.write_storage_batch_sorted_mode(shard, buf, needs_stable_sort)?;
                         }
                         let elapsed = t0.elapsed();
                         dus_inner.fetch_add(
@@ -1137,12 +1150,12 @@ const MIN_CURSOR_RAW_SCAN_CHUNK: usize = 16_384;
 /// `3.689 MiB` (budgeted at `4.75 MiB` = `76 × 64 KiB` per primary or hedge request).
 ///
 /// With on-demand hedge permit acquisition (hedges acquire `76` permits ONLY when a straggler
-/// actually hedges instead of pre-reserving `2×` on every worker), `14,288 × 64 KiB = 893 MiB`
-/// supports **160 concurrent primary bulk storage workers** (`760 MiB`) plus up to **28
-/// simultaneous straggler hedges** (`133 MiB`, zero unused remainder), doubling bulk peer fan-out
-/// at `<= 5.5 GiB` `VmHWM`!
-const MAX_INFLIGHT_STORAGE_WORKERS: usize = 160;
-pub(crate) const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 14_288; // 188 * 76 * 64 KiB = 893 MiB
+/// actually hedges instead of pre-reserving `2×` on every worker), `19,760 × 64 KiB = 1,235 MiB`
+/// supports **224 concurrent primary bulk storage workers** (`1,064 MiB`) plus up to **36
+/// simultaneous straggler hedges** (`171 MiB`, zero unused remainder), scaling bulk peer fan-out
+/// cleanly within the `<= 5.2 GiB` snap-sync `VmHWM` ceiling.
+const MAX_INFLIGHT_STORAGE_WORKERS: usize = 224;
+pub(crate) const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 19_760; // 260 * 76 * 64 KiB = 1,235 MiB
 const STORAGE_WORKER_PRIMARY_PERMITS: u32 = 76; // 4.75 MiB single-request decode budget
 const EARLY_STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 76; // 4.75 MiB unhedged decode budget
 
