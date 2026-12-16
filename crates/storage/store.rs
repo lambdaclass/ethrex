@@ -2140,9 +2140,8 @@ pub enum V2StartupReconcileOutcome {
 ///   `384 MiB` slots + `128 MiB` accounts (`512 MiB` total).
 /// - `28 GiB..=32 GiB` (32 GiB SIGMA): `768 MiB` slots + `256 MiB` accounts (`1 GiB` total),
 ///   paired with the 4 GiB EthrexDB page cache, 512 MiB bytecode cache, `.lidx`, and `.sflt`.
-/// - `32 GiB < mem <= 64 GiB`: `1.5 GiB` slots + `512 MiB` accounts (`2 GiB` total).
-/// - `64 GiB < mem < 112 GiB` (96 GiB tier): `2 GiB` slots + `512 MiB` accounts (`2.5 GiB` total).
-/// - `>= 112 GiB` (nominal 128 GiB UTILITY, matching `default_ethrexdb_cache_bytes_for`):
+/// - `32 GiB < mem < 48 GiB`: `1.5 GiB` slots + `512 MiB` accounts (`2 GiB` total).
+/// - `>= 48 GiB` (64 GiB UTILITY k3s pods, 96 GiB hosts, and 128+ GiB bare-metal hosts):
 ///   `3 GiB` slots + `1 GiB` accounts (`4 GiB` total, matching RocksDB).
 pub fn ethrexdb_flat_state_cache_budget_for(memory_limit: Option<usize>) -> FlatStateCacheBudget {
     const MIB: usize = 1024 * 1024;
@@ -2155,12 +2154,8 @@ pub fn ethrexdb_flat_state_cache_budget_for(memory_limit: Option<usize>) -> Flat
             slot_bytes: 768 * MIB,
             account_bytes: 256 * MIB,
         },
-        Some(limit) if limit <= 64 * GIB => FlatStateCacheBudget {
+        Some(limit) if limit < 48 * GIB => FlatStateCacheBudget {
             slot_bytes: 1536 * MIB,
-            account_bytes: 512 * MIB,
-        },
-        Some(limit) if limit < 112 * GIB => FlatStateCacheBudget {
-            slot_bytes: 2 * GIB,
             account_bytes: 512 * MIB,
         },
         Some(_) => FlatStateCacheBudget {
@@ -14541,7 +14536,10 @@ impl Store {
         if !warm_accounts.contains(&head_header.coinbase) {
             warm_accounts.push(head_header.coinbase);
         }
-        let _ = self.prefetch_trie_nodes_with_depth_ranges(&[], &warm_accounts, 0..=0, 0..=2, None);
+        if !self.backend.is_inline_merkle_v2() {
+            let _ =
+                self.prefetch_trie_nodes_with_depth_ranges(&[], &warm_accounts, 0..=0, 0..=2, None);
+        }
         if let Ok(Some(view)) = self.unshared_state_view(head_header.state_root) {
             let mut code_hashes = Vec::new();
             for &address in &warm_accounts {
@@ -26587,6 +26585,56 @@ mod account_code_tests {
             + (mid.slot_bytes + mid.account_bytes) as u64;
         assert_eq!(sigma_total_caches, (12 * GIB + 3 * GIB / 4) as u64);
         assert!(sigma_total_caches < (32 * GIB / 2) as u64);
+    }
+
+    #[test]
+    fn ethrexdb_flat_state_cache_tiers_and_monotonicity() {
+        const MIB: usize = 1024 * 1024;
+        let small = FlatStateCacheBudget {
+            slot_bytes: 384 * MIB,
+            account_bytes: 128 * MIB,
+        };
+        let sigma = FlatStateCacheBudget {
+            slot_bytes: 768 * MIB,
+            account_bytes: 256 * MIB,
+        };
+        let mid = FlatStateCacheBudget {
+            slot_bytes: 1536 * MIB,
+            account_bytes: 512 * MIB,
+        };
+        let full = FlatStateCacheBudget {
+            slot_bytes: 3 * GIB,
+            account_bytes: GIB,
+        };
+        let cases = [
+            (None, small),
+            (Some(16 * GIB), small),
+            (Some(28 * GIB - 1), small),
+            (Some(28 * GIB), sigma),
+            (Some(32 * GIB), sigma),
+            (Some(32 * GIB + 1), mid),
+            (Some(48 * GIB - 1), mid),
+            (Some(48 * GIB), full),
+            (Some(64 * GIB), full),
+            (Some(64 * GIB + 1), full),
+            (Some(96 * GIB), full),
+            (Some(112 * GIB - 1), full),
+            (Some(112 * GIB), full),
+            (Some(128 * GIB), full),
+        ];
+        for (limit, expected) in cases {
+            assert_eq!(
+                ethrexdb_flat_state_cache_budget_for(limit),
+                expected,
+                "{limit:?}"
+            );
+        }
+        for pair in cases[1..].windows(2) {
+            let a = ethrexdb_flat_state_cache_budget_for(pair[0].0);
+            let b = ethrexdb_flat_state_cache_budget_for(pair[1].0);
+            assert!(a.slot_bytes <= b.slot_bytes);
+            assert!(a.account_bytes <= b.account_bytes);
+        }
     }
 
     /// An in-memory store SHALL leave the flat state cache off and keep the full bytecode

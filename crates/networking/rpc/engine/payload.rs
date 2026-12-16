@@ -2364,10 +2364,15 @@ async fn handle_new_payload_v1_v2(
         return Ok(PayloadStatus::invalid_with_err(&error_msg));
     }
 
+    // Yield background P2P C-KZG verification while an active `engine_newPayload` runs so
+    // blob bursts cannot contend with early sender recovery, execution, or merkleization.
+    let is_snap_initial = syncer.sync_mode() == SyncMode::Snap;
+    let _kzg_fence = (!is_snap_initial).then(ethrex_blockchain::enter_new_payload_kzg_fence);
+
     // JWT-authenticated and block-hash verified: kick off bounded, non-blocking, cancellable
     // parallel ECDSA sender recovery (`0..32` then `32..N`) on `payload_pool` to overlap
     // ancestor checks, state checks, and executor handoff.
-    let cancel_recovery = (syncer.sync_mode() != SyncMode::Snap)
+    let cancel_recovery = (!is_snap_initial)
         .then(|| spawn_early_sender_recovery(block.block()))
         .flatten();
 

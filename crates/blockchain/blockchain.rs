@@ -240,6 +240,57 @@ type TriePrefetchInput = (Vec<(Address, H256)>, Vec<Address>);
 #[cfg(feature = "c-kzg")]
 const KZG_VERIFY_MAX_PENDING: usize = 16;
 
+/// Maximum time a queued KZG verification task yields to an active `engine_newPayload`
+/// priority fence before proceeding anyway, preventing indefinite starvation if a
+/// pathological block stalls.
+#[cfg(feature = "c-kzg")]
+const KZG_NEW_PAYLOAD_FENCE_MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// RAII guard marking an active `engine_newPayload` execution window on [`KzgVerifyLimiter`].
+///
+/// Unwind-safe: dropping (including during panic unwind or task cancellation) decrements the
+/// active count and wakes any parked KZG waiters once the count reaches zero.
+#[cfg(feature = "c-kzg")]
+pub struct NewPayloadActiveGuard<'a> {
+    limiter: &'a KzgVerifyLimiter,
+}
+
+#[cfg(feature = "c-kzg")]
+impl Drop for NewPayloadActiveGuard<'_> {
+    fn drop(&mut self) {
+        // `SeqCst` pairs with the waiter's `SeqCst` increment of `fence_waiters` and
+        // `SeqCst` load of `new_payload_active` so a waiter cannot park after we drop
+        // without us observing `fence_waiters > 0` and calling `notify_waiters()`.
+        if self
+            .limiter
+            .new_payload_active
+            .fetch_sub(1, Ordering::SeqCst)
+            == 1
+            && self.limiter.fence_waiters.load(Ordering::SeqCst) > 0
+        {
+            self.limiter.new_payload_released.notify_waiters();
+        }
+    }
+}
+
+/// No-op RAII guard when `ethrex-blockchain` is compiled without the `c-kzg` feature.
+#[cfg(not(feature = "c-kzg"))]
+pub struct NewPayloadActiveGuard<'a>(std::marker::PhantomData<&'a ()>);
+
+/// Acquires a node-wide RAII guard marking an active `engine_newPayload` execution window
+/// so background P2P C-KZG verification jobs yield CPU cores until the payload completes
+/// (or the bounded safety cap elapses).
+pub fn enter_new_payload_kzg_fence() -> NewPayloadActiveGuard<'static> {
+    #[cfg(feature = "c-kzg")]
+    {
+        kzg_verify_limiter().enter_new_payload()
+    }
+    #[cfg(not(feature = "c-kzg"))]
+    {
+        NewPayloadActiveGuard(std::marker::PhantomData)
+    }
+}
+
 /// Error returned when acquiring a slot on [`KzgVerifyLimiter`].
 #[cfg(feature = "c-kzg")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -263,11 +314,18 @@ pub struct KzgVerifyPermit {
 /// - `queued` bounds total in-flight + waiting jobs non-blockingly (preventing OOM from
 ///   retained blob sidecars under flood);
 /// - `active` bounds concurrent CPU threads running C-KZG FFI so blob bursts cannot
-///   saturate all cores and starve `engine_newPayload`.
+///   saturate all cores and starve `engine_newPayload`;
+/// - `new_payload_active` / `new_payload_released` form a lightweight priority fence so
+///   queued KZG jobs yield while `engine_newPayload` is executing (bounded by
+///   `fence_max_wait` to prevent indefinite starvation).
 #[cfg(feature = "c-kzg")]
 pub struct KzgVerifyLimiter {
     active: Arc<tokio::sync::Semaphore>,
     queued: Arc<tokio::sync::Semaphore>,
+    new_payload_active: AtomicUsize,
+    fence_waiters: AtomicUsize,
+    new_payload_released: tokio::sync::Notify,
+    fence_max_wait: std::time::Duration,
 }
 
 /// Error returned when running a blocking C-KZG verification job on [`KzgVerifyLimiter`].
@@ -285,17 +343,71 @@ pub enum KzgVerifyRunError {
 #[cfg(feature = "c-kzg")]
 impl KzgVerifyLimiter {
     pub(crate) fn new(active_permits: usize, max_pending: usize) -> Self {
+        Self::new_with_fence_max_wait(active_permits, max_pending, KZG_NEW_PAYLOAD_FENCE_MAX_WAIT)
+    }
+
+    pub(crate) fn new_with_fence_max_wait(
+        active_permits: usize,
+        max_pending: usize,
+        fence_max_wait: std::time::Duration,
+    ) -> Self {
         let active_permits = active_permits.max(1);
         let max_pending = max_pending.max(active_permits);
         Self {
             active: Arc::new(tokio::sync::Semaphore::new(active_permits)),
             queued: Arc::new(tokio::sync::Semaphore::new(max_pending)),
+            new_payload_active: AtomicUsize::new(0),
+            fence_waiters: AtomicUsize::new(0),
+            new_payload_released: tokio::sync::Notify::new(),
+            fence_max_wait,
         }
+    }
+
+    /// Marks an active `engine_newPayload` window on this limiter. Dropping the returned
+    /// guard releases the fence and wakes any parked KZG waiters when the last guard drops.
+    pub fn enter_new_payload(&self) -> NewPayloadActiveGuard<'_> {
+        self.new_payload_active.fetch_add(1, Ordering::AcqRel);
+        NewPayloadActiveGuard { limiter: self }
+    }
+
+    /// Waits until `new_payload_active == 0` or `deadline` elapses. Returns `true` if the
+    /// fence cleared before `deadline`, `false` if the bounded safety timeout expired.
+    async fn wait_for_new_payload_fence_until(&self, deadline: tokio::time::Instant) -> bool {
+        if self.new_payload_active.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        struct FenceWaiterGuard<'a>(&'a AtomicUsize);
+        impl Drop for FenceWaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        self.fence_waiters.fetch_add(1, Ordering::SeqCst);
+        let _waiter_guard = FenceWaiterGuard(&self.fence_waiters);
+
+        while self.new_payload_active.load(Ordering::SeqCst) > 0 {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            let notified = self.new_payload_released.notified();
+            tokio::pin!(notified);
+            // Register in `Notify`'s waiter queue *before* re-checking `new_payload_active`
+            // so a concurrent `1 -> 0` drop cannot be missed.
+            notified.as_mut().enable();
+            if self.new_payload_active.load(Ordering::SeqCst) == 0 {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return false;
+            }
+        }
+        true
     }
 
     /// Acquires a bounded KZG verification permit. Fails immediately with
     /// [`KzgVerifyAcquireError::Overloaded`] if `max_pending` jobs are already active or
-    /// waiting; otherwise awaits an active CPU verification slot.
+    /// waiting; otherwise yields while an `engine_newPayload` priority fence is active
+    /// (up to `fence_max_wait`) and awaits an active CPU verification slot.
     pub async fn acquire(&self) -> Result<KzgVerifyPermit, KzgVerifyAcquireError> {
         let queued = match Arc::clone(&self.queued).try_acquire_owned() {
             Ok(permit) => permit,
@@ -306,10 +418,29 @@ impl KzgVerifyLimiter {
                 return Err(KzgVerifyAcquireError::Closed);
             }
         };
-        let active = Arc::clone(&self.active)
-            .acquire_owned()
-            .await
-            .map_err(|_| KzgVerifyAcquireError::Closed)?;
+        let mut fence_deadline: Option<tokio::time::Instant> = None;
+        let active = loop {
+            if self.new_payload_active.load(Ordering::Acquire) > 0 {
+                let deadline = *fence_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + self.fence_max_wait);
+                if !self.wait_for_new_payload_fence_until(deadline).await {
+                    break Arc::clone(&self.active)
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| KzgVerifyAcquireError::Closed)?;
+                }
+            }
+            let permit = Arc::clone(&self.active)
+                .acquire_owned()
+                .await
+                .map_err(|_| KzgVerifyAcquireError::Closed)?;
+            if self.new_payload_active.load(Ordering::Acquire) == 0
+                || fence_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+            {
+                break permit;
+            }
+            drop(permit);
+        };
         Ok(KzgVerifyPermit {
             _active: active,
             _queued: queued,
@@ -4631,22 +4762,27 @@ impl Blockchain {
         if self.merkle_pool.get().is_some() {
             return;
         }
+        let register_rocksdb_batched_reads = !self.storage.is_inline_merkle_v2();
         ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
             let _ = self.merkle_pool.get_or_init(|| {
-                let mut taken = REGISTERED_MERKLE_POOLS.load(Ordering::Acquire);
-                let register = loop {
-                    if taken >= MAX_REGISTERED_MERKLE_POOLS {
-                        break false;
+                let register = if register_rocksdb_batched_reads {
+                    let mut taken = REGISTERED_MERKLE_POOLS.load(Ordering::Acquire);
+                    loop {
+                        if taken >= MAX_REGISTERED_MERKLE_POOLS {
+                            break false;
+                        }
+                        match REGISTERED_MERKLE_POOLS.compare_exchange_weak(
+                            taken,
+                            taken + 1,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => break true,
+                            Err(actual) => taken = actual,
+                        }
                     }
-                    match REGISTERED_MERKLE_POOLS.compare_exchange_weak(
-                        taken,
-                        taken + 1,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => break true,
-                        Err(actual) => taken = actual,
-                    }
+                } else {
+                    false
                 };
                 Self::build_merkle_pool_inner(Self::host_merkle_pool_threads(), register)
             });
@@ -4673,7 +4809,9 @@ impl Blockchain {
     /// restoration fails rather than mid-`newPayload`). Not called from [`Self::new`] so
     /// lightweight in-memory unit tests remain fast.
     pub fn warm_up_for_execution(&self) {
-        Self::ensure_vm_persistent_worker_hook();
+        if !self.storage.is_inline_merkle_v2() {
+            Self::ensure_vm_persistent_worker_hook();
+        }
         ethrex_crypto::warm_up_runtime();
         ethrex_common::types::warm_up_signer_cache();
         ethrex_vm::warm_up_execution_runtime();
@@ -4713,7 +4851,9 @@ impl Blockchain {
     }
 
     pub fn new(store: Store, blockchain_opts: BlockchainOptions) -> Self {
-        Self::ensure_vm_persistent_worker_hook();
+        if !store.is_inline_merkle_v2() {
+            Self::ensure_vm_persistent_worker_hook();
+        }
         let mempool = if blockchain_opts.blob_eager_provider {
             Mempool::new_with_eager_provider(blockchain_opts.max_mempool_size)
         } else if blockchain_opts.blob_sampling_enabled {
@@ -4756,7 +4896,9 @@ impl Blockchain {
     /// Use [`Self::for_test_harness_with_pool`] instead in a harness where every
     /// instance *does* merkleize, so laziness saves nothing.
     pub fn for_test_harness(store: Store) -> Self {
-        Self::ensure_vm_persistent_worker_hook();
+        if !store.is_inline_merkle_v2() {
+            Self::ensure_vm_persistent_worker_hook();
+        }
         let flat_state_budget = store.flat_state_cache_budget();
         let options = BlockchainOptions {
             // No test exercises prewarming, and its threads would outlive the
@@ -4818,7 +4960,9 @@ impl Blockchain {
     /// startup builds its `BlockchainOptions` from the CLI instead (see
     /// `cmd/ethrex/initializers.rs`). Every current caller is a test harness.
     pub fn default_with_store(store: Store) -> Self {
-        Self::ensure_vm_persistent_worker_hook();
+        if !store.is_inline_merkle_v2() {
+            Self::ensure_vm_persistent_worker_hook();
+        }
         let options = BlockchainOptions {
             min_tip_wei: 0,
             // Every caller is a test harness, so match `for_test_harness`: the
@@ -25741,6 +25885,249 @@ mod reorg_guard_tests {
             .expect("second caller panicked")
             .expect("second verification failed");
         assert_eq!(limiter.active.available_permits(), 1);
+    }
+
+    #[cfg(feature = "c-kzg")]
+    #[tokio::test]
+    async fn kzg_verify_limiter_yields_to_active_new_payload_and_resumes_on_drop() {
+        let limiter = Arc::new(KzgVerifyLimiter::new_with_fence_max_wait(
+            2,
+            4,
+            std::time::Duration::from_secs(5),
+        ));
+
+        // Nested guards (e.g. Auth-RPC handler + block_executor) keep the fence active until
+        // the last guard drops.
+        let guard_outer = limiter.enter_new_payload();
+        let guard_inner = limiter.enter_new_payload();
+        assert_eq!(limiter.new_payload_active.load(Ordering::Acquire), 2);
+
+        let limiter_wait = Arc::clone(&limiter);
+        let waiter = tokio::spawn(async move { limiter_wait.acquire().await });
+        for _ in 0..64 {
+            if limiter.fence_waiters.load(Ordering::Acquire) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(limiter.fence_waiters.load(Ordering::Acquire), 1);
+        assert_eq!(
+            limiter.active.available_permits(),
+            2,
+            "KZG waiter must not hold an active CPU slot while yielded to newPayload"
+        );
+        assert!(
+            !waiter.is_finished(),
+            "KZG acquire must stay parked while newPayload guards are held"
+        );
+
+        // Dropping only the inner guard keeps the fence active.
+        drop(guard_inner);
+        tokio::task::yield_now().await;
+        assert_eq!(limiter.new_payload_active.load(Ordering::Acquire), 1);
+        assert!(
+            !waiter.is_finished(),
+            "KZG acquire must remain parked until all newPayload guards drop"
+        );
+
+        // Dropping the last guard wakes the parked waiter immediately.
+        drop(guard_outer);
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("KZG waiter did not wake after newPayload guard dropped")
+            .expect("waiter task join")
+            .expect("KZG acquire failed");
+        assert_eq!(limiter.new_payload_active.load(Ordering::Acquire), 0);
+        assert_eq!(limiter.fence_waiters.load(Ordering::Acquire), 0);
+        drop(permit);
+    }
+
+    #[cfg(feature = "c-kzg")]
+    #[tokio::test]
+    async fn kzg_verify_limiter_new_payload_guard_unwinds_cleanly_on_panic() {
+        let limiter = Arc::new(KzgVerifyLimiter::new_with_fence_max_wait(
+            1,
+            2,
+            std::time::Duration::from_secs(5),
+        ));
+
+        let panic_limiter = Arc::clone(&limiter);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (panic_tx, panic_rx) = std::sync::mpsc::channel::<()>();
+        let panicking_payload = std::thread::spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = panic_limiter.enter_new_payload();
+                let _ = entered_tx.send(());
+                let _ = panic_rx.recv();
+                panic!("simulated newPayload panic");
+            }));
+        });
+        entered_rx.await.expect("payload guard never entered");
+
+        let limiter_wait = Arc::clone(&limiter);
+        let waiter = tokio::spawn(async move { limiter_wait.acquire().await });
+        for _ in 0..64 {
+            if limiter.fence_waiters.load(Ordering::Acquire) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(limiter.fence_waiters.load(Ordering::Acquire), 1);
+
+        // Trigger panic unwind; Drop must clear `new_payload_active` and wake the KZG waiter.
+        panic_tx.send(()).expect("payload thread gone");
+        panicking_payload.join().expect("payload thread join");
+
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("KZG waiter deadlocked after newPayload panic")
+            .expect("waiter task join")
+            .expect("KZG acquire failed");
+        assert_eq!(limiter.new_payload_active.load(Ordering::Acquire), 0);
+        assert_eq!(limiter.fence_waiters.load(Ordering::Acquire), 0);
+        drop(permit);
+    }
+
+    #[cfg(feature = "c-kzg")]
+    #[tokio::test]
+    async fn kzg_verify_limiter_new_payload_fence_respects_bounded_safety_timeout() {
+        let limiter = Arc::new(KzgVerifyLimiter::new_with_fence_max_wait(
+            1,
+            2,
+            std::time::Duration::from_millis(25),
+        ));
+
+        let _stalled_guard = limiter.enter_new_payload();
+        let started = std::time::Instant::now();
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(1), limiter.acquire())
+            .await
+            .expect("bounded safety timeout failed to unblock KZG")
+            .expect("KZG acquire should succeed after safety timeout");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(20),
+            "KZG should have yielded until the bounded safety cap elapsed"
+        );
+        assert_eq!(limiter.fence_waiters.load(Ordering::Acquire), 0);
+        drop(permit);
+    }
+
+    #[cfg(feature = "c-kzg")]
+    #[tokio::test]
+    async fn kzg_verify_limiter_fence_cancel_and_uncontended_drop_leave_clean_state() {
+        let limiter = Arc::new(KzgVerifyLimiter::new_with_fence_max_wait(
+            1,
+            2,
+            std::time::Duration::from_secs(5),
+        ));
+
+        // Uncontended guard enter/drop leaves zero waiters and zero active count.
+        {
+            let _guard = limiter.enter_new_payload();
+            assert_eq!(limiter.new_payload_active.load(Ordering::Acquire), 1);
+            assert_eq!(limiter.fence_waiters.load(Ordering::Acquire), 0);
+        }
+        assert_eq!(limiter.new_payload_active.load(Ordering::Acquire), 0);
+
+        // Cancelling a KZG waiter parked on the fence must release both `fence_waiters` and
+        // `queued` slots immediately.
+        let guard = limiter.enter_new_payload();
+        let limiter_wait = Arc::clone(&limiter);
+        let waiter = tokio::spawn(async move { limiter_wait.acquire().await });
+        for _ in 0..64 {
+            if limiter.fence_waiters.load(Ordering::Acquire) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(limiter.fence_waiters.load(Ordering::Acquire), 1);
+        assert_eq!(limiter.queued.available_permits(), 1);
+
+        waiter.abort();
+        let _ = waiter.await;
+        assert_eq!(limiter.fence_waiters.load(Ordering::Acquire), 0);
+        assert_eq!(limiter.queued.available_permits(), 2);
+        drop(guard);
+        assert_eq!(limiter.new_payload_active.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(feature = "c-kzg")]
+    #[tokio::test]
+    async fn kzg_verify_limiter_fence_respects_deadline_under_repeated_turnover_and_handoff() {
+        // Case 1: a `newPayload` arrives while a KZG job is queued behind another active job;
+        // once the active job releases, the queued job must yield to the newPayload guard
+        // instead of starting immediately.
+        let limiter = Arc::new(KzgVerifyLimiter::new_with_fence_max_wait(
+            1,
+            3,
+            std::time::Duration::from_secs(5),
+        ));
+        let active_permit = limiter.acquire().await.expect("first active permit");
+        let limiter_handoff = Arc::clone(&limiter);
+        let queued_job = tokio::spawn(async move { limiter_handoff.acquire().await });
+        for _ in 0..64 {
+            if limiter.queued.available_permits() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            limiter.queued.available_permits(),
+            1,
+            "second KZG caller must hold a queued slot before newPayload arrives"
+        );
+        let np_guard = limiter.enter_new_payload();
+        drop(active_permit);
+        for _ in 0..64 {
+            if limiter.fence_waiters.load(Ordering::Acquire) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(limiter.fence_waiters.load(Ordering::Acquire), 1);
+        assert!(
+            !queued_job.is_finished(),
+            "queued KZG job must yield to newPayload that arrived during semaphore wait"
+        );
+        drop(np_guard);
+        let second_permit = tokio::time::timeout(std::time::Duration::from_secs(1), queued_job)
+            .await
+            .expect("queued KZG job did not resume after newPayload guard dropped")
+            .expect("queued task join")
+            .expect("queued KZG acquire failed");
+        drop(second_permit);
+
+        // Case 2: continuous rapid `newPayload` guard turnover must still exit once the
+        // bounded safety deadline elapses.
+        let turnover_limiter = Arc::new(KzgVerifyLimiter::new_with_fence_max_wait(
+            1,
+            2,
+            std::time::Duration::from_millis(25),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let spinner_limiter = Arc::clone(&turnover_limiter);
+        let spinner_stop = Arc::clone(&stop);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let spinner = tokio::spawn(async move {
+            let mut guard = Some(spinner_limiter.enter_new_payload());
+            let _ = started_tx.send(());
+            while !spinner_stop.load(Ordering::Relaxed) {
+                drop(guard.take());
+                guard = Some(spinner_limiter.enter_new_payload());
+                tokio::task::yield_now().await;
+            }
+            drop(guard);
+        });
+        started_rx.await.expect("turnover spinner failed to start");
+        let permit = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            turnover_limiter.acquire(),
+        )
+        .await
+        .expect("bounded deadline must break out even under continuous newPayload turnover")
+        .expect("KZG acquire after turnover deadline");
+        stop.store(true, Ordering::Relaxed);
+        spinner.await.expect("spinner task join");
+        drop(permit);
     }
 
     #[cfg(feature = "rayon")]

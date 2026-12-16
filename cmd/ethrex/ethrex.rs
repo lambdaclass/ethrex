@@ -350,20 +350,34 @@ fn main() -> eyre::Result<()> {
     // threads of process-wide inline batched-read slots.
     const MAX_REGISTERED_RAYON_WORKERS: usize = 16;
 
-    // Register LEVM's process-lifetime warming workers (`read-ahead` and `warm-rewarm`) for
-    // inline RocksDB batched reads (`io_uring`) before any pool can be lazily initialized.
-    ethrex_vm::set_persistent_worker_start_hook(|| {
-        ethrex_storage::read_batches_on_this_thread();
-    });
+    let resolved_implicit_ethrexdb = command.is_none()
+        && opts.storage_backend.is_none()
+        && resolve_implicit_l1_is_ethrexdb(&opts);
+    let register_rocksdb_batched_reads = should_register_rocksdb_batched_reads(
+        opts.storage_backend,
+        command.is_some(),
+        resolved_implicit_ethrexdb,
+    );
 
-    rayon::ThreadPoolBuilder::new()
+    if register_rocksdb_batched_reads {
+        // Register LEVM's process-lifetime warming workers (`read-ahead` and `warm-rewarm`) for
+        // inline RocksDB batched reads (`io_uring`) before any pool can be lazily initialized.
+        ethrex_vm::set_persistent_worker_start_hook(|| {
+            ethrex_storage::read_batches_on_this_thread();
+        });
+    }
+
+    let mut rayon_builder = rayon::ThreadPoolBuilder::new()
         .num_threads(rayon_threads)
-        .thread_name(|i| format!("rayon-worker-{i}"))
-        .start_handler(|i| {
+        .thread_name(|i| format!("rayon-worker-{i}"));
+    if register_rocksdb_batched_reads {
+        rayon_builder = rayon_builder.start_handler(|i| {
             if i < MAX_REGISTERED_RAYON_WORKERS {
                 ethrex_storage::read_batches_on_this_thread();
             }
-        })
+        });
+    }
+    rayon_builder
         .build_global()
         .expect("failed to build rayon threadpool");
 
@@ -449,9 +463,78 @@ async fn async_main(
     Ok(())
 }
 
+/// Resolves whether an L1 startup with omitted `--storage-backend` will open EthrexDB using
+/// the exact effective network-scoped datadir and `resolve_l1_storage_policy` rules. Falls back
+/// conservatively to `false` (preserving RocksDB registration) on any error.
+fn resolve_implicit_l1_is_ethrexdb(opts: &ethrex::cli::Options) -> bool {
+    let network = ethrex::initializers::get_network(opts);
+    let Ok(genesis) = network.get_genesis() else {
+        return false;
+    };
+    let effective_datadir = ethrex::cli::compute_effective_datadir_with_genesis(
+        &opts.datadir,
+        &network,
+        &genesis,
+        opts.dev,
+    );
+    ethrex::labs_self_heal::resolve_l1_storage_policy(
+        &effective_datadir,
+        is_memory_datadir(&effective_datadir),
+        None,
+        &opts.syncmode,
+        opts.dev,
+    )
+    .is_ok_and(|policy| policy.backend == "ethrexdb")
+}
+
+/// Returns whether global Rayon and persistent VM warming workers should register for inline
+/// RocksDB `io_uring` batched reads at process startup. When `ethrexdb` is selected (explicitly
+/// or via the resolved L1 storage policy), state I/O runs through EthrexDB's own `io_uring`
+/// worker pool and RocksDB serves only archival metadata via point reads without `io_uring`, so
+/// registering 16+ Rayon/VM threads for RocksDB `io_uring` would only consume unused slots.
+fn should_register_rocksdb_batched_reads(
+    storage_backend: Option<ethrex::cli::StorageBackendArg>,
+    has_subcommand: bool,
+    resolved_implicit_l1_ethrexdb: bool,
+) -> bool {
+    match storage_backend {
+        Some(ethrex::cli::StorageBackendArg::Rocksdb) => true,
+        Some(ethrex::cli::StorageBackendArg::Ethrexdb) => false,
+        None => has_subcommand || !resolved_implicit_l1_ethrexdb,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rocksdb_batched_read_registration_skips_ethrexdb_and_preserves_rocksdb() {
+        use ethrex::cli::StorageBackendArg;
+
+        // Explicit backend selection always wins.
+        assert!(!should_register_rocksdb_batched_reads(
+            Some(StorageBackendArg::Ethrexdb),
+            false,
+            false,
+        ));
+        assert!(!should_register_rocksdb_batched_reads(
+            Some(StorageBackendArg::Ethrexdb),
+            true,
+            false,
+        ));
+        assert!(should_register_rocksdb_batched_reads(
+            Some(StorageBackendArg::Rocksdb),
+            false,
+            true,
+        ));
+
+        // Omitted backend defers to the resolved L1 storage policy (and preserves RocksDB
+        // registration for subcommands whose backend is resolved per subcommand).
+        assert!(!should_register_rocksdb_batched_reads(None, false, true));
+        assert!(should_register_rocksdb_batched_reads(None, false, false));
+        assert!(should_register_rocksdb_batched_reads(None, true, true));
+    }
 
     #[test]
     fn thread_count_defaults_and_overrides_are_bounded() {
