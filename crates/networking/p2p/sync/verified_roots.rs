@@ -73,7 +73,6 @@ impl Drop for UnlinkOnDrop {
 
 struct SpilledShard {
     path: PathBuf,
-    file: File,
     record_count: usize,
     /// First key of every `SPARSE_INDEX_STRIDE`-record block.
     sparse_index: Vec<H256>,
@@ -98,20 +97,34 @@ impl Drop for SpilledShard {
 }
 
 impl SpilledShard {
-    fn read_exact_at_offset(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    fn read_exact_at_offset(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
         #[cfg(unix)]
         {
-            self.file.read_exact_at(buf, offset)
+            file.read_exact_at(buf, offset)
         }
         #[cfg(not(unix))]
         {
-            let mut cloned = self.file.try_clone()?;
+            let mut cloned = file.try_clone()?;
             cloned.seek(SeekFrom::Start(offset))?;
             cloned.read_exact(buf)
         }
     }
 
     fn get(&self, acct: &H256) -> io::Result<Option<H256>> {
+        if self.record_count == 0 || self.sparse_index.is_empty() {
+            return Ok(None);
+        }
+        let Some(&first_key) = self.sparse_index.first() else {
+            return Ok(None);
+        };
+        if *acct < first_key || *acct > self.max_key {
+            return Ok(None);
+        }
+        let file = File::open(&self.path)?;
+        self.get_with_file(&file, acct)
+    }
+
+    fn get_with_file(&self, file: &File, acct: &H256) -> io::Result<Option<H256>> {
         if self.record_count == 0 || self.sparse_index.is_empty() {
             return Ok(None);
         }
@@ -137,7 +150,7 @@ impl SpilledShard {
         let byte_off = u64::try_from(start_rec.saturating_mul(RECORD_BYTES))
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "offset overflow"))?;
         let mut buf = vec![0u8; byte_len];
-        self.read_exact_at_offset(&mut buf, byte_off)?;
+        Self::read_exact_at_offset(file, &mut buf, byte_off)?;
 
         // Binary search the sorted 64-byte records inside the 16 KiB block.
         let mut lo = 0usize;
@@ -287,6 +300,19 @@ impl VerifiedStorageRoots {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Returns `true` if any shard currently has an on-disk spill file (even if all spilled
+    /// entries are logically shadowed by hot tombstones).
+    #[inline]
+    pub fn has_spilled_shards(&self) -> bool {
+        self.shards.iter().any(|s| s.spilled.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_spill_limits(&mut self, max_hot_per_shard: usize, max_total_hot: usize) {
+        self.max_hot_per_shard = max_hot_per_shard.max(1);
+        self.max_total_hot = max_total_hot.max(1);
     }
 
     #[inline]
@@ -636,14 +662,13 @@ impl VerifiedStorageRoots {
             shard.hot = FxHashMap::default();
             shard.hot_ops = 0;
         } else {
-            let read_file = File::open(&out_path)?;
             // Commit point: every fallible step succeeded. Disarm guard and install new generation
             // (dropping any old `SpilledShard` automatically unlinks the superseded generation).
+            // Open spill files transiently on demand rather than retaining 16 persistent FDs.
             cleanup_guard.disarm();
             shard.next_gen = generation;
             shard.spilled = Some(SpilledShard {
                 path: out_path,
-                file: read_file,
                 record_count,
                 sparse_index,
                 max_key,
@@ -711,6 +736,7 @@ impl VerifiedStorageRoots {
         // Sparse batches across widely separated unresolved keys jump directly to each key's
         // 16 KiB sparse-index block instead of linearly streaming intervening records!
         if in_range_unresolved <= 64 || block_span > in_range_unresolved.saturating_mul(4) {
+            let mut open_file: Option<File> = None;
             for &acct in sorted_keys {
                 if let Some(hot_val) = shard.hot.get(&acct) {
                     results.push(*hot_val);
@@ -720,7 +746,16 @@ impl VerifiedStorageRoots {
                     results.push(None);
                     continue;
                 }
-                let val = spilled.get(&acct).inspect_err(|err| {
+                let file = match open_file.as_ref() {
+                    Some(f) => f,
+                    None => {
+                        let opened = File::open(&spilled.path).inspect_err(|err| {
+                            self.latch_io_error("verified roots sparse batch open", err);
+                        })?;
+                        open_file.insert(opened)
+                    }
+                };
+                let val = spilled.get_with_file(file, &acct).inspect_err(|err| {
                     self.latch_io_error("verified roots sparse batch lookup", err);
                 })?;
                 results.push(val);
@@ -805,6 +840,9 @@ impl VerifiedStorageRoots {
         mut f: impl FnMut(H256, H256) -> io::Result<()>,
     ) -> io::Result<()> {
         self.check_healthy()?;
+        if self.len == 0 {
+            return Ok(());
+        }
         for (shard_idx, shard) in self.shards.iter().enumerate() {
             let mut hot_entries: Vec<(H256, Option<H256>)> =
                 shard.hot.iter().map(|(&k, &v)| (k, v)).collect();

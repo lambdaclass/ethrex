@@ -1591,7 +1591,11 @@ async fn pop_and_group_memory_accounts(
         let verified_roots = std::mem::take(&mut roots.verified_storage_roots);
         let (verified_roots, work_res) = staging
             .spawn_blocking_guarded(move |st| {
-                let mut acct_cache = AccountShardReaderCache::new();
+                // Transient (`Streaming`, waitable) account reader cache: this self-contained
+                // read-only task drops `acct_cache` BEFORE opening verified-root spill files and
+                // never acquires any `io_lock`, so concurrent writers wait cleanly instead of
+                // aborting under tight `RLIMIT_NOFILE`.
+                let mut acct_cache = AccountShardReaderCache::new_transient();
                 let mut resolved: Vec<(H256, H256, Vec<StorageInterval>)> =
                     Vec::with_capacity(candidates.len());
                 for (account, known_root, intervals) in candidates {
@@ -1613,6 +1617,7 @@ async fn pop_and_group_memory_accounts(
                     };
                     resolved.push((account, root, intervals));
                 }
+                drop(acct_cache);
 
                 // Batch spilled verified-root checks per shard in sorted account order (zero
                 // Tokio worker blocking, delegating sparse vs dense spilled-shard scan strategy to

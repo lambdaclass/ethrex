@@ -251,23 +251,24 @@ impl VerifiedCodeSet {
     }
 }
 
-/// Read the current process's soft `RLIMIT_NOFILE` limit without `unsafe`.
-/// Returns `None` on non-Linux or if `/proc/self/limits` cannot be opened/parsed (avoiding any
-/// silent `1024` fallback on Linux that could overestimate a genuinely lower limit or mask `EMFILE`).
-fn process_nofile_soft_limit() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(contents) = std::fs::read_to_string("/proc/self/limits") {
-            for line in contents.lines() {
-                if let Some(rest) = line.strip_prefix("Max open files")
-                    && let Some(soft_str) = rest.split_whitespace().next()
-                {
-                    if soft_str == "unlimited" {
-                        return Some(u64::MAX);
-                    }
-                    if let Ok(limit) = soft_str.parse::<u64>() {
-                        return Some(limit);
-                    }
+/// Strict leaf mutex serializing `/proc/self/limits` and `/proc/self/fd` probes across all
+/// threads so concurrent callers never open `N` simultaneous probe descriptors (which could
+/// inflate each other's FD counts or exhaust tight `RLIMIT_NOFILE`).
+#[cfg(target_os = "linux")]
+static FD_PROBE_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(target_os = "linux")]
+fn read_nofile_soft_limit_locked() -> Option<u64> {
+    if let Ok(contents) = std::fs::read_to_string("/proc/self/limits") {
+        for line in contents.lines() {
+            if let Some(rest) = line.strip_prefix("Max open files")
+                && let Some(soft_str) = rest.split_whitespace().next()
+            {
+                if soft_str == "unlimited" {
+                    return Some(u64::MAX);
+                }
+                if let Ok(limit) = soft_str.parse::<u64>() {
+                    return Some(limit);
                 }
             }
         }
@@ -275,26 +276,59 @@ fn process_nofile_soft_limit() -> Option<u64> {
     None
 }
 
-/// Count currently open file descriptors for this process without `unsafe`.
-/// Returns `None` on non-Linux or if `/proc/self/fd` cannot be opened or enumerated completely.
-fn process_open_fd_count() -> Option<u64> {
+#[cfg(target_os = "linux")]
+fn read_open_fd_count_locked() -> Option<u64> {
+    std::fs::read_dir("/proc/self/fd")
+        .ok()
+        .and_then(|mut iter| {
+            iter.try_fold(0u64, |acc, entry| entry.ok().map(|_| acc.saturating_add(1)))
+        })
+        .map(|n| n.saturating_sub(1))
+}
+
+/// Read the current process's soft `RLIMIT_NOFILE` limit without `unsafe` under [`FD_PROBE_LOCK`].
+/// Returns `None` on non-Linux or if `/proc/self/limits` cannot be opened/parsed (avoiding any
+/// silent `1024` fallback on Linux that could overestimate a genuinely lower limit or mask `EMFILE`).
+pub(crate) fn process_nofile_soft_limit() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        // Serialize `/proc/self/fd` probes behind a strict leaf mutex so concurrent callers never
-        // open `N` simultaneous directory descriptors (which could itself exhaust tight NOFILE or
-        // inflate each other's counts), and subtract 1 for the probe's own transient directory FD.
-        static FD_PROBE_LOCK: Mutex<()> = Mutex::new(());
         let _probe_guard = FD_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::fs::read_dir("/proc/self/fd")
-            .ok()
-            .and_then(|mut iter| {
-                iter.try_fold(0u64, |acc, entry| entry.ok().map(|_| acc.saturating_add(1)))
-            })
-            .map(|n| n.saturating_sub(1))
+        read_nofile_soft_limit_locked()
     }
     #[cfg(not(target_os = "linux"))]
     {
         None
+    }
+}
+
+/// Count currently open file descriptors for this process without `unsafe` under [`FD_PROBE_LOCK`].
+/// Returns `None` on non-Linux or if `/proc/self/fd` cannot be opened or enumerated completely.
+#[cfg(test)]
+fn process_open_fd_count() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let _probe_guard = FD_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        read_open_fd_count_locked()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Atomically sample `(soft_nofile_limit, open_fd_count)` sequentially under [`FD_PROBE_LOCK`] so
+/// neither `/proc/self/limits` nor `/proc/self/fd` ever overlaps another probe in the process.
+fn probe_fd_limits_atomic() -> (Option<u64>, Option<u64>) {
+    #[cfg(target_os = "linux")]
+    {
+        let _probe_guard = FD_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let soft = read_nofile_soft_limit_locked();
+        let open = read_open_fd_count_locked();
+        (soft, open)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (None, None)
     }
 }
 
@@ -346,17 +380,11 @@ fn compute_effective_fd_headroom(
 fn headroom_shard_wave_width(fds_per_shard: usize, max_width: usize) -> usize {
     let per_shard = fds_per_shard.max(1);
     let cap = max_width.max(1);
-    compute_effective_fd_headroom(
-        process_nofile_soft_limit(),
-        process_open_fd_count(),
-        FD_PROBE_SUPPORTED,
-        0,
-        0,
-        0,
-    )
-    .map_or(1, |avail| {
-        avail.checked_div(per_shard).unwrap_or(1).clamp(1, cap)
-    })
+    let (soft_limit, open_fds) = probe_fd_limits_atomic();
+    compute_effective_fd_headroom(soft_limit, open_fds, FD_PROBE_SUPPORTED, 0, 0, 0)
+        .map_or(1, |avail| {
+            avail.checked_div(per_shard).unwrap_or(1).clamp(1, cap)
+        })
 }
 
 /// Compute the maximum runs per shard allowed for EthrexDB v6 parallel bulk ingestion from the
@@ -1356,37 +1384,40 @@ impl SnapFlatStaging {
         // than the global Rayon pool so holding all 32 shard `io_lock`s can never deadlock against
         // Rayon readers waiting to acquire a shard `io_lock` for compaction.
         let sync_results: Vec<Result<(), SyncError>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..SHARD_COUNT)
-                .filter(|&shard| {
-                    unsynced_acct.get(shard).is_some_and(|v| !v.is_empty())
-                        || unsynced_stor.get(shard).is_some_and(|v| !v.is_empty())
-                })
-                .map(|shard| {
-                    let acct_slice = unsynced_acct
-                        .get(shard)
-                        .map(Vec::as_slice)
-                        .unwrap_or_default();
-                    let stor_slice = unsynced_stor
-                        .get(shard)
-                        .map(Vec::as_slice)
-                        .unwrap_or_default();
-                    scope.spawn(move || -> Result<(), SyncError> {
-                        for (fid, file) in acct_slice {
-                            file.sync_data()
-                                .map_err(|e| io_err(format!("fsync account seg {fid}: {e}")))?;
-                        }
-                        for (fid, file) in stor_slice {
-                            file.sync_data()
-                                .map_err(|e| io_err(format!("fsync storage seg {fid}: {e}")))?;
-                        }
-                        Ok(())
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().map_err(|_| SyncError::FlatStatePoisoned)?)
-                .collect()
+            let mut results = Vec::with_capacity(SHARD_COUNT);
+            let mut handles = Vec::with_capacity(SHARD_COUNT);
+            for shard in 0..SHARD_COUNT {
+                let acct_slice = unsynced_acct
+                    .get(shard)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let stor_slice = unsynced_stor
+                    .get(shard)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                if acct_slice.is_empty() && stor_slice.is_empty() {
+                    continue;
+                }
+                let sync_shard = move || -> Result<(), SyncError> {
+                    for (fid, file) in acct_slice {
+                        file.sync_data()
+                            .map_err(|e| io_err(format!("fsync account seg {fid}: {e}")))?;
+                    }
+                    for (fid, file) in stor_slice {
+                        file.sync_data()
+                            .map_err(|e| io_err(format!("fsync storage seg {fid}: {e}")))?;
+                    }
+                    Ok(())
+                };
+                match std::thread::Builder::new().spawn_scoped(scope, sync_shard) {
+                    Ok(h) => handles.push(h),
+                    Err(_) => results.push(sync_shard()),
+                }
+            }
+            for h in handles {
+                results.push(h.join().unwrap_or(Err(SyncError::FlatStatePoisoned)));
+            }
+            results
         });
         for res in sync_results {
             res?;
@@ -1430,20 +1461,24 @@ impl SnapFlatStaging {
         for wave_start in (0..SHARD_COUNT).step_by(dir_wave_width) {
             let wave_end = wave_start.saturating_add(dir_wave_width).min(SHARD_COUNT);
             let dir_results: Vec<Result<(), SyncError>> = std::thread::scope(|scope| {
-                let handles: Vec<_> = (wave_start..wave_end)
-                    .map(|shard| {
-                        scope.spawn(move || -> Result<(), SyncError> {
-                            let _fd_guard = self.reserve_fds(false, shard, 1, 1)?;
-                            sync_dir(&account_shard_dir(&self.root_dir, shard))?;
-                            sync_dir(&storage_shard_dir(&self.root_dir, shard))?;
-                            Ok(())
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().map_err(|_| SyncError::FlatStatePoisoned)?)
-                    .collect()
+                let mut results = Vec::with_capacity(wave_end.saturating_sub(wave_start));
+                let mut handles = Vec::with_capacity(wave_end.saturating_sub(wave_start));
+                for shard in wave_start..wave_end {
+                    let sync_dirs = move || -> Result<(), SyncError> {
+                        let _fd_guard = self.reserve_fds(false, shard, 1, 1)?;
+                        sync_dir(&account_shard_dir(&self.root_dir, shard))?;
+                        sync_dir(&storage_shard_dir(&self.root_dir, shard))?;
+                        Ok(())
+                    };
+                    match std::thread::Builder::new().spawn_scoped(scope, sync_dirs) {
+                        Ok(h) => handles.push(h),
+                        Err(_) => results.push(sync_dirs()),
+                    }
+                }
+                for h in handles {
+                    results.push(h.join().unwrap_or(Err(SyncError::FlatStatePoisoned)));
+                }
+                results
             });
             for res in dir_results {
                 res?;
@@ -1457,13 +1492,14 @@ impl SnapFlatStaging {
 
         let tmp = self.root_dir.join("manifest.bin.tmp");
         let dst = self.root_dir.join("manifest.bin");
-        // Reserve 1 FD for `manifest.bin.tmp` plus 1 FD when `verified_storage_roots` is non-empty
-        // so streaming spilled verified-root shards via `try_for_each_entry()` stays within budget.
-        let manifest_min_fds = if verified_storage_roots.is_empty() {
-            1
-        } else {
-            2
-        };
+        // Reserve 1 FD for `manifest.bin.tmp` plus 1 FD when `verified_storage_roots` has
+        // non-empty spilled shards so `try_for_each_entry()` stays within `FdBudget`.
+        let manifest_min_fds =
+            if verified_storage_roots.has_spilled_shards() && !verified_storage_roots.is_empty() {
+                2
+            } else {
+                1
+            };
         let _manifest_fd_guard = self.reserve_fds(false, 0, manifest_min_fds, 2)?;
         let mut f = File::create(&tmp).map_err(|e| io_err(format!("create manifest tmp: {e}")))?;
         let mut w = BufWriter::with_capacity(WRITE_IO_BUF_CAPACITY, Sha256Writer::new(&mut f));
@@ -1696,21 +1732,16 @@ impl SnapFlatStaging {
         is_storage: bool,
         active_shard: usize,
     ) -> Result<(), SyncError> {
-        let fd_cap = unsynced_fd_cap_for_headroom(
-            process_nofile_soft_limit(),
-            process_open_fd_count(),
-            FD_PROBE_SUPPORTED,
-        );
+        let (soft_limit, open_fds) = probe_fd_limits_atomic();
+        let fd_cap = unsynced_fd_cap_for_headroom(soft_limit, open_fds, FD_PROBE_SUPPORTED);
         if fd_cap < MAX_RUNS_PER_SHARD {
             let _drain_guard = self
                 .fd_drain_lock
                 .lock()
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
-            let fresh_cap = unsynced_fd_cap_for_headroom(
-                process_nofile_soft_limit(),
-                process_open_fd_count(),
-                FD_PROBE_SUPPORTED,
-            );
+            let (fresh_soft, fresh_open) = probe_fd_limits_atomic();
+            let fresh_cap =
+                unsynced_fd_cap_for_headroom(fresh_soft, fresh_open, FD_PROBE_SUPPORTED);
             if fresh_cap < MAX_RUNS_PER_SHARD {
                 return self.drain_all_shards_unsynced_fds_to_cap(fresh_cap);
             }
@@ -1806,8 +1837,7 @@ impl SnapFlatStaging {
                 .state
                 .lock()
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
-            let soft_limit = process_nofile_soft_limit();
-            let open_fds = process_open_fd_count();
+            let (soft_limit, open_fds) = probe_fd_limits_atomic();
             let effective_avail = compute_effective_fd_headroom(
                 soft_limit,
                 open_fds,
@@ -1865,30 +1895,40 @@ impl SnapFlatStaging {
 
     /// Return a headroom-aware per-shard run cap (`Some(cap)` with `1 <= cap < runs_len`) whenever
     /// `runs_len` exceeds sustainable steady-state FD headroom (including healing shards with
-    /// `49..=64` runs!). Requires `steady >= 3` so compaction can merge 2 inputs + 1 output.
+    /// `49..=64` runs!). Requires `steady_upper >= 3` so compaction can merge 2 inputs + 1 output.
+    ///
+    /// On Linux, `/proc/self/fd` includes `k <= reserved_fds` materialized transient descriptors
+    /// from active reservations, so true quiescent capacity lies in `[avail + R, avail + 2*R]`.
+    /// Using the upper bound `avail + 2*R + retained + streaming` avoids prematurely forcing heavy
+    /// multi-GB compaction during concurrent transient bursts while still enforcing exact
+    /// compaction whenever quiescent headroom is genuinely constrained (`R == 0` -> exact).
     fn headroom_run_cap_for_runs(&self, runs_len: usize) -> Option<usize> {
         if runs_len <= 1 {
             return None;
         }
         let state = self.fd_budget.state.lock().ok()?;
+        let (soft_limit, open_fds) = probe_fd_limits_atomic();
         let avail = compute_effective_fd_headroom(
-            process_nofile_soft_limit(),
-            process_open_fd_count(),
+            soft_limit,
+            open_fds,
             FD_PROBE_SUPPORTED,
             state.reserved_fds,
             state.retained_writer_fds,
             state.total_open_reader_fds(),
         )?;
-        // Steady-state headroom once transient reservations, streaming readers, and retained
-        // writer FDs finish or drain (excludes long-lived `Cached` readers & external FDs).
-        let steady = avail
-            .saturating_add(state.reserved_fds)
+        let reserved_upper = if FD_PROBE_SUPPORTED {
+            state.reserved_fds.saturating_mul(2)
+        } else {
+            state.reserved_fds
+        };
+        let steady_upper = avail
+            .saturating_add(reserved_upper)
             .saturating_add(state.retained_writer_fds)
             .saturating_add(state.open_streaming_reader_fds);
-        if steady < 3 {
+        if steady_upper < 3 {
             return None;
         }
-        let cap = steady.saturating_sub(1).max(1);
+        let cap = steady_upper.saturating_sub(1).max(1);
         (runs_len > cap).then_some(cap)
     }
 
@@ -1898,9 +1938,10 @@ impl SnapFlatStaging {
         let Ok(state) = self.fd_budget.state.lock() else {
             return 0;
         };
+        let (soft_limit, open_fds) = probe_fd_limits_atomic();
         compute_effective_fd_headroom(
-            process_nofile_soft_limit(),
-            process_open_fd_count(),
+            soft_limit,
+            open_fds,
             FD_PROBE_SUPPORTED,
             state.reserved_fds,
             state.retained_writer_fds,
@@ -1915,9 +1956,10 @@ impl SnapFlatStaging {
         let Ok(state) = self.fd_budget.state.lock() else {
             return 0;
         };
+        let (soft_limit, open_fds) = probe_fd_limits_atomic();
         compute_effective_fd_headroom(
-            process_nofile_soft_limit(),
-            process_open_fd_count(),
+            soft_limit,
+            open_fds,
             FD_PROBE_SUPPORTED,
             state.reserved_fds,
             state.retained_writer_fds,
@@ -1947,9 +1989,10 @@ impl SnapFlatStaging {
                 )
             })
             .unwrap_or((0, 0, 0));
+        let (soft_limit, open_fds) = probe_fd_limits_atomic();
         compute_effective_fd_headroom(
-            process_nofile_soft_limit(),
-            process_open_fd_count(),
+            soft_limit,
+            open_fds,
             FD_PROBE_SUPPORTED,
             reserved_fds,
             retained_writer_fds,
@@ -3473,39 +3516,25 @@ impl SnapFlatStaging {
     /// so full and incremental multi-shard account scans automatically narrow their wave width
     /// under tight `RLIMIT_NOFILE` instead of oversubscribing cached or streaming reader FDs.
     fn adaptive_account_scan_wave_width(&self) -> usize {
+        self.adaptive_account_scan_wave_width_with_extra_fds(0)
+    }
+
+    /// Compute a headroom-aware parallel account-scan wave width (`1..=MAX_PARALLEL_ACCOUNT_SCAN_SHARDS`),
+    /// charging `extra_fds_per_shard` additional descriptors per shard (e.g. `+1` when resume scans
+    /// also open spilled `VerifiedStorageRoots` files alongside each shard reader).
+    pub(crate) fn adaptive_account_scan_wave_width_with_extra_fds(
+        &self,
+        extra_fds_per_shard: usize,
+    ) -> usize {
         let max_acct_runs = self
             .account_shards
             .iter()
             .filter_map(|lock| lock.read().ok().map(|g| g.runs.len()))
             .max()
             .unwrap_or(1)
-            .max(1);
-        let (reserved_fds, retained_writer_fds, open_reader_fds) = self
-            .fd_budget
-            .state
-            .lock()
-            .map(|s| {
-                (
-                    s.reserved_fds,
-                    s.retained_writer_fds,
-                    s.total_open_reader_fds(),
-                )
-            })
-            .unwrap_or((0, 0, 0));
-        compute_effective_fd_headroom(
-            process_nofile_soft_limit(),
-            process_open_fd_count(),
-            FD_PROBE_SUPPORTED,
-            reserved_fds,
-            retained_writer_fds,
-            open_reader_fds,
-        )
-        .map_or(1, |avail| {
-            avail
-                .checked_div(max_acct_runs)
-                .unwrap_or(1)
-                .clamp(1, MAX_PARALLEL_ACCOUNT_SCAN_SHARDS)
-        })
+            .max(1)
+            .saturating_add(extra_fds_per_shard);
+        self.adaptive_shard_wave_width(max_acct_runs, MAX_PARALLEL_ACCOUNT_SCAN_SHARDS)
     }
 
     /// Populates exact `SubtrieSummary` buckets at depth `max_cache_depth` (clamped to `<= 5`)
@@ -3958,8 +3987,7 @@ impl SnapFlatStaging {
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
             self.drain_all_shards_unsynced_fds_to_cap(0)?;
         }
-        let soft_limit = process_nofile_soft_limit();
-        let open_fds = process_open_fd_count();
+        let (soft_limit, open_fds) = probe_fd_limits_atomic();
         let ingest_run_limit =
             compute_ingest_run_limit(soft_limit, open_fds, FD_PROBE_SUPPORTED).ok_or_else(|| {
                 SyncError::Store(StoreError::Custom(format!(
@@ -5006,7 +5034,7 @@ impl AccountShardReaderCache {
     /// (waitable by `reserve_fds`). ONLY for read-only, self-contained finite scans (such as
     /// `FlatAccountHashIndex::refresh_dirty`) that never invoke callbacks, never flush, and never
     /// acquire an `io_lock` while holding an open reader lease.
-    fn new_transient() -> Self {
+    pub(crate) fn new_transient() -> Self {
         Self {
             active: None,
             lease_kind: ReaderLeaseKind::Streaming,
@@ -5408,7 +5436,7 @@ impl StorageShardReaderCache {
     /// (waitable by `reserve_fds`). ONLY for self-contained finite operations (e.g.
     /// `clear_accounts_storage_for_replacement_batch`) that strictly release `clear()` / `drop()`
     /// before any flush, `io_lock`, or nested FD reservation and never invoke external callbacks.
-    fn new_transient() -> Self {
+    pub(crate) fn new_transient() -> Self {
         Self {
             active: None,
             lease_kind: ReaderLeaseKind::Streaming,
@@ -10504,6 +10532,55 @@ mod tests {
                 );
             }
 
+            // Case 3b: Exact 3-FD final-apply flush boundary (`16,500` tombstones: >= 16,384
+            // overlay flush limit and < 32,768 heal-batch auto-flush limit, so ZERO intermediate
+            // flush occurs during `inspect_storage_branch_cached` and the final
+            // `apply_storage_heal_write_batch` MUST trigger a disk flush with 3 runs at 3 FDs).
+            let mut final_flush_acct = keccak(b"low-nofile-final-apply-16500");
+            final_flush_acct.0[0] = (final_flush_acct.0[0] & 0x0f) | (14u8 << 4);
+            for run_idx in 0u64..3 {
+                let start = run_idx.saturating_mul(5_500);
+                let end = start.saturating_add(5_500);
+                let slots: Vec<(H256, H256, U256)> = (start..end)
+                    .map(|i| {
+                        let mut s = keccak(((0xE4u64 << 48) | i).to_be_bytes());
+                        s.0[0] &= 0x0f; // nibble 0 at depth 0
+                        (final_flush_acct, s, U256::from(i + 1))
+                    })
+                    .collect();
+                staging.write_storage_batch(14, slots).unwrap();
+            }
+            staging.drain_all_shards_unsynced_fds_to_cap(0).unwrap();
+            {
+                let _occupied = occupy_until_effective(3);
+                let mut stor_cache = StorageShardReaderCache::new();
+                let mut write_batch = StorageHealWriteBatch::default();
+                let mut actions = [BranchChildAction::SkipInline; 16];
+                actions[0] = BranchChildAction::DeleteEmpty;
+                staging
+                    .inspect_storage_branch_cached(
+                        &mut stor_cache,
+                        final_flush_acct,
+                        &Nibbles::default(),
+                        &actions,
+                        &mut write_batch,
+                    )
+                    .unwrap();
+                assert_eq!(write_batch.per_shard[14].len(), 16_500);
+                // Releasing `stor_cache` BEFORE `apply_storage_heal_write_batch` is mandatory here
+                // (3 cached reader FDs + 1 flush writer FD = 4 > 3 effective FDs).
+                drop(stor_cache);
+                staging
+                    .apply_storage_heal_write_batch(&mut write_batch)
+                    .unwrap();
+                let mut check_cache = StorageShardReaderCache::new();
+                assert!(
+                    !staging
+                        .account_has_any_storage_cached(&mut check_cache, final_flush_acct)
+                        .unwrap()
+                );
+            }
+
             // Oversized shard fallback (P1-1 / P1-2): seed 6 runs on shard 13, then drop effective
             // headroom to 4 (< 6) and verify cached storage read + streaming account read both
             // recover via targeted compaction instead of aborting.
@@ -10665,16 +10742,31 @@ mod tests {
             drop(persistent_cache);
             drop(occupied);
 
-            // Manifest commit + resume under `effective_avail = 4 < SHARD_COUNT (16)` with
-            // populated `VerifiedStorageRoots`.
+            // Manifest commit + resume under `effective_avail = 4 < SHARD_COUNT (16)` with BOTH:
+            // (a) a genuinely 16-shard spilled populated `VerifiedStorageRoots`, and
+            // (b) a genuinely spilled, fully-tombstoned (`len() == 0, has_spilled_shards() == true`)
+            //     `VerifiedStorageRoots`.
             {
-                let _occupied = occupy_until_effective(4);
-                let mut verified = VerifiedStorageRoots::new();
-                for i in 0u64..16 {
-                    verified
-                        .try_insert(keccak(i.to_be_bytes()), keccak((i + 1000).to_be_bytes()))
-                        .unwrap();
+                let spill_tmp = tempfile::tempdir().unwrap();
+                let mut verified =
+                    VerifiedStorageRoots::with_spill_dir(spill_tmp.path().to_path_buf());
+                verified.set_test_spill_limits(4, 32);
+                let mut spilled_keys = Vec::new();
+                for shard in 0u8..16 {
+                    for i in 0u64..8 {
+                        let mut k = keccak(((u64::from(shard) << 40) | i).to_be_bytes());
+                        k.0[0] = (k.0[0] & 0x0f) | (shard << 4);
+                        verified
+                            .try_insert(
+                                k,
+                                keccak(((u64::from(shard) << 40) | (i + 1000)).to_be_bytes()),
+                            )
+                            .unwrap();
+                        spilled_keys.push(k);
+                    }
                 }
+                assert!(verified.has_spilled_shards());
+                let _occupied = occupy_until_effective(4);
                 staging
                     .commit_manifest(
                         genesis_hash,
@@ -10690,7 +10782,29 @@ mod tests {
                         .unwrap();
                 let progress = progress.unwrap();
                 assert_eq!(progress.pivot_number, 999);
-                assert_eq!(progress.verified_storage_roots.len(), 16);
+                assert_eq!(progress.verified_storage_roots.len(), spilled_keys.len());
+
+                // Tombstone every spilled entry so `len() == 0` while spill files remain on disk.
+                for k in &spilled_keys {
+                    verified.remove(k);
+                }
+                assert!(verified.is_empty());
+                staging
+                    .commit_manifest(
+                        genesis_hash,
+                        true,
+                        1000,
+                        H256::repeat_byte(0xCC),
+                        H256::repeat_byte(0xDD),
+                        &verified,
+                    )
+                    .unwrap();
+                let (_reopened2, progress2) =
+                    SnapFlatStaging::open_or_resume(tmp.path().to_path_buf(), genesis_hash)
+                        .unwrap();
+                let progress2 = progress2.unwrap();
+                assert_eq!(progress2.pivot_number, 1000);
+                assert!(progress2.verified_storage_roots.is_empty());
             }
             for shard in 6..12 {
                 let guard = staging.storage_shard(shard).unwrap().read().unwrap();

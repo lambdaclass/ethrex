@@ -1003,22 +1003,9 @@ const MAX_STORAGE_PREP_CACHE_FDS: usize = (SHARD_COUNT + 1) * PEAK_HEALING_RUNS_
 const ASYNC_YIELD_CADENCE: usize = 4_096;
 
 fn process_soft_nofile_limit() -> usize {
-    #[cfg(target_os = "linux")]
-    if let Ok(contents) = std::fs::read_to_string("/proc/self/limits") {
-        for line in contents.lines() {
-            if let Some(rest) = line.strip_prefix("Max open files")
-                && let Some(token) = rest.split_whitespace().next()
-            {
-                if token == "unlimited" {
-                    return usize::MAX;
-                }
-                if let Ok(val) = token.parse::<usize>() {
-                    return val;
-                }
-            }
-        }
-    }
-    1024
+    super::flat_staging::process_nofile_soft_limit()
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(1024)
 }
 
 /// Compute FD-safe parallel shard concurrency (`1..=min(available_parallelism, SHARD_COUNT)`)

@@ -48,8 +48,8 @@ use crate::sync::flat_healing::{
     partition_healed_storage_for_bulk_redownload,
 };
 use crate::sync::flat_staging::{
-    ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, MAX_PARALLEL_ACCOUNT_SCAN_SHARDS, SHARD_COUNT,
-    SnapFlatStaging, VerifiedCodeSet, log_staging_summary,
+    ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, SHARD_COUNT, SnapFlatStaging, VerifiedCodeSet,
+    log_staging_summary,
 };
 use crate::sync::healing::{heal_state_trie_wrap_with_barrier, heal_storage_trie_with_barrier};
 use crate::sync::snap2::{
@@ -3105,10 +3105,16 @@ async fn snap1_ethrexdb_direct_sync(
                 const RESUME_VERIFY_BATCH: usize = 16_384;
                 type ShardScanOut = Result<(u64, u64), SyncError>;
                 let mut shard_results: Vec<ShardScanOut> = Vec::with_capacity(SHARD_COUNT);
-                for wave_start in (0..SHARD_COUNT).step_by(MAX_PARALLEL_ACCOUNT_SCAN_SHARDS) {
-                    let wave_end = wave_start
-                        .saturating_add(MAX_PARALLEL_ACCOUNT_SCAN_SHARDS)
-                        .min(SHARD_COUNT);
+                // Charge +1 FD per shard when `verified_roots_map` has spilled shards so
+                // concurrent `try_lookup_sorted_shard_batch` reads stay within live NOFILE headroom.
+                let extra_fds_per_shard = usize::from(verified_roots_map.has_spilled_shards());
+                let mut next_shard = 0usize;
+                while next_shard < SHARD_COUNT {
+                    let wave_width = staging_scan
+                        .adaptive_account_scan_wave_width_with_extra_fds(extra_fds_per_shard);
+                    let wave_start = next_shard;
+                    let wave_end = wave_start.saturating_add(wave_width).min(SHARD_COUNT);
+                    next_shard = wave_end;
                     let wave_res: Vec<ShardScanOut> = (wave_start..wave_end)
                         .into_par_iter()
                         .map(|shard| {
