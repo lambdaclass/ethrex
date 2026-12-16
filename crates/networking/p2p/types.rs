@@ -253,7 +253,11 @@ impl Node {
         let encoded = enr
             .strip_prefix("enr:")
             .ok_or_else(|| NodeError::ParseError("Expected enr:<base64 record>".into()))?;
-        let record = NodeRecord::decode(&decode_enr_base64(encoded)?)?;
+        let encoded = decode_enr_base64(encoded)?;
+        // The text form gives a record exactly one spelling, so every item in it is held to
+        // canonical RLP, the headers of byte strings included, before the record is read.
+        validate_rlp_items(&encoded)?;
+        let record = NodeRecord::decode(&encoded)?;
         Node::from_enr(&record)
     }
 
@@ -1549,5 +1553,32 @@ mod tests {
             .unwrap()
             .1;
         assert_eq!(entry.as_ref(), vec![other].encode_to_vec());
+    }
+
+    /// The text form holds every item of the record to canonical RLP, byte strings included,
+    /// even in a record whose signature is valid.
+    #[test]
+    fn a_text_record_with_a_non_canonical_item_is_refused() {
+        let signer = test_signer();
+        let canonical = wire_record(&signer, 1, &raw_pairs(&signer, &[(b"quic", vec![0x0a])]));
+        assert!(Node::from_enr_url(&text_of_bytes(&canonical)).is_ok());
+
+        for value in [
+            // A single byte below 0x80 wrapped in a string.
+            vec![0x81, 0x0a],
+            // A one-byte string in the long form.
+            vec![0xb8, 0x01, 0xaa],
+            // The same, inside a list.
+            vec![0xc3, 0xb8, 0x01, 0xaa],
+        ] {
+            let wire = wire_record(&signer, 1, &raw_pairs(&signer, &[(b"quic", value.clone())]));
+            assert!(
+                matches!(
+                    Node::from_enr_url(&text_of_bytes(&wire)),
+                    Err(NodeError::RLPDecodeError(_))
+                ),
+                "{value:02x?}"
+            );
+        }
     }
 }
