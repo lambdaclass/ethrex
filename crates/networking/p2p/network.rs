@@ -268,8 +268,7 @@ pub async fn start_network(
     let seed_snap = context.storage.is_inline_merkle_v2()
         && (config.discv4_enabled || config.discv5_enabled)
         && context.storage.get_chain_config().chain_id == 1
-        && !context.blockchain.is_synced()
-        && !std::env::var("ETHREXDB_SNAP_DNS").is_ok_and(|v| v == "0");
+        && !context.blockchain.is_synced();
     DiscoveryServer::spawn(
         context.local_node.clone(),
         local_node_record,

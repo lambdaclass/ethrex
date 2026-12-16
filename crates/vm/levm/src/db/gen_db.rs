@@ -362,7 +362,7 @@ impl DeployedCodeCache {
 /// harvested off-critical-path on the drop thread. Cloning a `GeneralizedDatabase` starts with an
 /// empty pool so sibling clones never duplicate idle buffers.
 #[derive(Default)]
-struct StorageMapPool(Vec<SeededHashMap<H256, SlotEntry>>);
+pub(crate) struct StorageMapPool(Vec<SeededHashMap<H256, SlotEntry>>);
 
 impl Clone for StorageMapPool {
     fn clone(&self) -> Self {
@@ -371,7 +371,10 @@ impl Clone for StorageMapPool {
 }
 
 #[inline]
-fn ensure_storage_map(storage: &mut SeededHashMap<H256, SlotEntry>, pool: &mut StorageMapPool) {
+pub(crate) fn ensure_storage_map(
+    storage: &mut SeededHashMap<H256, SlotEntry>,
+    pool: &mut StorageMapPool,
+) {
     if storage.capacity() == 0
         && let Some(recycled) = pool.0.pop()
     {
@@ -470,6 +473,19 @@ fn load_from_initial_state(
     Some((clone, already_dirty))
 }
 
+/// ABA-free, zero-atomic store identity check against a pinned `Weak<dyn Database>`.
+///
+/// While `weak` is alive its `ArcInner` control block cannot be deallocated or reused at the same
+/// address (including for ZST concrete stores, because every `ArcInner` reserves its refcount
+/// header before the data pointer), and `store` is a live `Arc` (`strong_count >= 1`). Thus
+/// `ptr::addr_eq(w.as_ptr(), Arc::as_ptr(store))` holds iff `store` refers to the exact same
+/// allocation, avoiding `Weak::upgrade()` atomic refcount traffic on every cold read.
+#[inline(always)]
+fn same_store_as_weak(weak: &Option<Weak<dyn Database>>, store: &Arc<dyn Database>) -> bool {
+    weak.as_ref()
+        .is_some_and(|w| core::ptr::addr_eq(w.as_ptr(), Arc::as_ptr(store)))
+}
+
 /// Loads an account absent from `current_accounts_state`, `initial_accounts_state`, and
 /// `lazy_bal` from `shared_base` or the backing `store`, returning `(account, already_dirty)`.
 #[expect(
@@ -511,10 +527,7 @@ fn load_from_shared_base_or_store(
 
     // Store fallback.
     let (state, root_hint) = store.get_account_state_with_root_hint(address)?;
-    let same_store = parent_storage_meta_store
-        .as_ref()
-        .and_then(Weak::upgrade)
-        .is_some_and(|s| Arc::ptr_eq(&s, store));
+    let same_store = same_store_as_weak(parent_storage_meta_store, store);
     if !same_store {
         parent_storage_meta.clear();
         *parent_storage_meta_store = Some(Arc::downgrade(store));
@@ -593,10 +606,10 @@ pub struct GeneralizedDatabase {
     /// still pass the storage root and address hash down even if an intermediate flat cache
     /// evicts the account between the account load and the first cold slot read.
     ///
-    /// Bound to `parent_storage_meta_store` (`Weak::upgrade` + `Arc::ptr_eq`, ABA-free) so
+    /// Bound to `parent_storage_meta_store` (`Weak::as_ptr` + `ptr::addr_eq`, ABA-free) so
     /// replacing `self.store` with a different snapshot can never reuse stale hints.
-    parent_storage_meta: SeededHashMap<Address, super::StorageRootHint>,
-    parent_storage_meta_store: Option<Weak<dyn Database>>,
+    pub(crate) parent_storage_meta: SeededHashMap<Address, super::StorageRootHint>,
+    pub(crate) parent_storage_meta_store: Option<Weak<dyn Database>>,
     /// Simulation-only precompile relocations (`movePrecompileToAddress`).
     /// `None` on every consensus path, where dispatch is unchanged.
     pub precompile_moves: Option<Arc<PrecompileMoves>>,
@@ -615,7 +628,7 @@ pub struct GeneralizedDatabase {
     has_evicted_current_accounts: bool,
     /// Pre-cleared, capacity-capped `LevmAccount.storage` maps harvested from a prior block on
     /// the drop thread so contracts avoid cold `0 -> 3 -> 7 -> 14` hash-table growth on first read.
-    storage_map_pool: StorageMapPool,
+    pub(crate) storage_map_pool: StorageMapPool,
 }
 
 /// Owned pure-memory caches extracted from a [`GeneralizedDatabase`] for deferred deallocation.
@@ -2031,7 +2044,7 @@ impl GeneralizedDatabase {
         }
 
         // Resolve against `initial_accounts_state`, then value-only `shared_base`, before the store.
-        if let Some(value) = self
+        let value = if let Some(value) = self
             .initial_accounts_state
             .get(&address)
             .and_then(|initial| initial.storage.get(&key))
@@ -2042,91 +2055,137 @@ impl GeneralizedDatabase {
                     .and_then(|base| base.get(&address))
                     .and_then(|acct| acct.storage.get(&key))
                     .copied()
-            })
-        {
-            ensure_storage_map(&mut account.storage.entries, &mut self.storage_map_pool);
-            account.storage.entries.insert(key, SlotEntry::new(value));
-            return Ok(value);
-        }
-
-        // The store read borrows the whole database, so the account is looked up again after it.
-        let value = self.get_value_from_database(address, key)?;
+            }) {
+            value
+        } else {
+            Self::get_value_from_database_parts(
+                &self.store,
+                &mut self.parent_storage_meta,
+                &mut self.parent_storage_meta_store,
+                address,
+                key,
+                None,
+            )?
+        };
 
         // Cache-fill only into `current_accounts_state`: `SlotEntry` + `dirty_slots` tracks
         // pre-flush baselines in place without duplicating every read slot into
         // `initial_accounts_state.storage`.
-        let account = self
-            .current_accounts_state
-            .get_mut(&address)
-            .ok_or(InternalError::AccountNotFound)?;
         ensure_storage_map(&mut account.storage.entries, &mut self.storage_map_pool);
         account.storage.entries.insert(key, SlotEntry::new(value));
 
         Ok(value)
     }
 
-    /// Loads a storage slot that missed `account.storage.entries` on `SLOAD`/`SSTORE`,
-    /// populating `account.storage.entries` with a warm [`SlotEntry`] in a single map insert.
-    /// Returns the resolved slot value.
-    pub(crate) fn fetch_and_insert_warm_slot(
-        &mut self,
+    /// Resolves the value of a storage slot absent from `account.storage.entries` against
+    /// disjoint [`GeneralizedDatabase`] fields without touching `entries`.
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "disjoint field borrow helper shared by OpSLoadHandler, OpSStoreHandler, and fetch_and_insert_warm_slot"
+    )]
+    pub(crate) fn resolve_cold_slot_value(
+        status: &AccountStatus,
+        address: Address,
+        key: H256,
+        site: Option<(H256, usize)>,
+        store: &Arc<dyn Database>,
+        parent_storage_meta: &mut SeededHashMap<Address, super::StorageRootHint>,
+        parent_storage_meta_store: &mut Option<Weak<dyn Database>>,
+        initial_accounts_state: &CacheDB,
+        shared_base: &Option<Arc<CacheDB>>,
+        #[cfg(feature = "rayon")] lazy_bal: &Option<LazyBalCursor>,
+    ) -> Result<U256, InternalError> {
+        if matches!(
+            status,
+            AccountStatus::Destroyed | AccountStatus::DestroyedModified
+        ) {
+            return Ok(U256::zero());
+        }
+
+        // Resolve from lazy_bal -> initial_accounts_state -> shared_base -> store.
+        #[cfg(feature = "rayon")]
+        if let Some(v) = lazy_bal.as_ref().and_then(|cursor| {
+            debug_assert!(
+                cursor.bal_index >= 1,
+                "LazyBalCursor bal_index must be >= 1"
+            );
+            let max_idx = cursor.bal_index.saturating_sub(1);
+            let &acct_idx = cursor.index.addr_to_idx.get(&address)?;
+            seed_one_storage_slot_from_bal(&cursor.bal, &cursor.index, acct_idx, key, max_idx)
+        }) {
+            return Ok(v);
+        }
+
+        if let Some(v) = initial_accounts_state
+            .get(&address)
+            .and_then(|initial| initial.storage.get(&key))
+            .copied()
+            .or_else(|| {
+                shared_base
+                    .as_ref()
+                    .and_then(|base| base.get(&address))
+                    .and_then(|acct| acct.storage.get(&key))
+                    .copied()
+            })
+        {
+            return Ok(v);
+        }
+
+        Self::get_value_from_database_parts(
+            store,
+            parent_storage_meta,
+            parent_storage_meta_store,
+            address,
+            key,
+            site,
+        )
+    }
+
+    /// Resolves a storage slot missing from `account.storage.entries` against disjoint
+    /// [`GeneralizedDatabase`] fields and inserts the warm [`SlotEntry`] directly into
+    /// `entries`, returning `(value, &mut SlotEntry)` with zero redundant account lookups.
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "disjoint field borrow helper shared by OpSLoadHandler and fetch_and_insert_warm_slot"
+    )]
+    pub(crate) fn fetch_and_insert_cold_slot_into_entries<'a>(
+        status: &AccountStatus,
+        entries: &'a mut SeededHashMap<H256, SlotEntry>,
         address: Address,
         key: H256,
         tx_epoch: u32,
         tx_originals: Option<&mut Vec<U256>>,
-    ) -> Result<U256, InternalError> {
-        let Some(account) = self.current_accounts_state.get_mut(&address) else {
-            return Err(InternalError::AccountNotFound);
-        };
-        let value = if matches!(
-            account.status,
-            AccountStatus::Destroyed | AccountStatus::DestroyedModified
-        ) {
-            U256::zero()
-        } else {
-            // Resolve from lazy_bal -> initial_accounts_state -> shared_base -> store.
-            let mut resolved: Option<U256> = None;
-
+        site: Option<(H256, usize)>,
+        store: &Arc<dyn Database>,
+        parent_storage_meta: &mut SeededHashMap<Address, super::StorageRootHint>,
+        parent_storage_meta_store: &mut Option<Weak<dyn Database>>,
+        initial_accounts_state: &CacheDB,
+        shared_base: &Option<Arc<CacheDB>>,
+        #[cfg(feature = "rayon")] lazy_bal: &Option<LazyBalCursor>,
+        storage_map_pool: &mut StorageMapPool,
+        tx_reads: &mut Option<TxReads>,
+        reads_paused: bool,
+    ) -> Result<(U256, &'a mut SlotEntry), InternalError> {
+        let value = Self::resolve_cold_slot_value(
+            status,
+            address,
+            key,
+            site,
+            store,
+            parent_storage_meta,
+            parent_storage_meta_store,
+            initial_accounts_state,
+            shared_base,
             #[cfg(feature = "rayon")]
-            if let Some(v) = self.lazy_bal.as_ref().and_then(|cursor| {
-                debug_assert!(
-                    cursor.bal_index >= 1,
-                    "LazyBalCursor bal_index must be >= 1"
-                );
-                let max_idx = cursor.bal_index.saturating_sub(1);
-                let &acct_idx = cursor.index.addr_to_idx.get(&address)?;
-                seed_one_storage_slot_from_bal(&cursor.bal, &cursor.index, acct_idx, key, max_idx)
-            }) {
-                resolved = Some(v);
-            }
-
-            if resolved.is_none()
-                && let Some(v) = self
-                    .initial_accounts_state
-                    .get(&address)
-                    .and_then(|initial| initial.storage.get(&key))
-                    .copied()
-                    .or_else(|| {
-                        self.shared_base
-                            .as_ref()
-                            .and_then(|base| base.get(&address))
-                            .and_then(|acct| acct.storage.get(&key))
-                            .copied()
-                    })
-            {
-                resolved = Some(v);
-            }
-
-            match resolved {
-                Some(v) => v,
-                None => self.get_value_from_database(address, key)?,
-            }
-        };
+            lazy_bal,
+        )?;
 
         let mut read_recorded = false;
-        if !self.reads_paused
-            && let Some(reads) = self.tx_reads.as_mut()
-        {
+        if !reads_paused && let Some(reads) = tx_reads.as_mut() {
             reads.slots.entry((address, key)).or_insert(value);
             read_recorded = true;
         }
@@ -2138,42 +2197,81 @@ impl GeneralizedDatabase {
             entry.original_idx = idx;
             entry.flags |= SLOT_FLAG_HAS_ORIGINAL;
         }
-        let account = self
-            .current_accounts_state
-            .get_mut(&address)
-            .ok_or(InternalError::AccountNotFound)?;
-        ensure_storage_map(&mut account.storage.entries, &mut self.storage_map_pool);
-        account.storage.entries.insert(key, entry);
+        ensure_storage_map(entries, storage_map_pool);
+        let inserted = match entries.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                occ.insert(entry);
+                occ.into_mut()
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => vac.insert(entry),
+        };
+        Ok((value, inserted))
+    }
+
+    /// Loads a storage slot that missed `account.storage.entries` on `SLOAD`/`SSTORE`,
+    /// populating `account.storage.entries` with a warm [`SlotEntry`] in a single map insert.
+    /// Returns the resolved slot value.
+    pub(crate) fn fetch_and_insert_warm_slot(
+        &mut self,
+        address: Address,
+        key: H256,
+        tx_epoch: u32,
+        tx_originals: Option<&mut Vec<U256>>,
+        site: Option<(H256, usize)>,
+    ) -> Result<U256, InternalError> {
+        let Some(account) = self.current_accounts_state.get_mut(&address) else {
+            return Err(InternalError::AccountNotFound);
+        };
+        let (value, _) = Self::fetch_and_insert_cold_slot_into_entries(
+            &account.status,
+            &mut account.storage.entries,
+            address,
+            key,
+            tx_epoch,
+            tx_originals,
+            site,
+            &self.store,
+            &mut self.parent_storage_meta,
+            &mut self.parent_storage_meta_store,
+            &self.initial_accounts_state,
+            &self.shared_base,
+            #[cfg(feature = "rayon")]
+            &self.lazy_bal,
+            &mut self.storage_map_pool,
+            &mut self.tx_reads,
+            self.reads_paused,
+        )?;
         Ok(value)
     }
 
     /// Reads storage slot value directly from the backing [`Database`], using cached
     /// parent `(storage_root, hashed_address)` hints when bound to the current store.
-    fn get_value_from_database(
-        &mut self,
+    fn get_value_from_database_parts(
+        store: &Arc<dyn Database>,
+        parent_storage_meta: &mut SeededHashMap<Address, super::StorageRootHint>,
+        parent_storage_meta_store: &mut Option<Weak<dyn Database>>,
         address: Address,
         key: H256,
+        site: Option<(H256, usize)>,
     ) -> Result<U256, InternalError> {
-        let same_store = self
-            .parent_storage_meta_store
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .is_some_and(|s| Arc::ptr_eq(&s, &self.store));
-        if !same_store && !self.parent_storage_meta.is_empty() {
-            self.parent_storage_meta.clear();
-            self.parent_storage_meta_store = None;
+        let same_store = same_store_as_weak(parent_storage_meta_store, store);
+        if !same_store && !parent_storage_meta.is_empty() {
+            parent_storage_meta.clear();
+            *parent_storage_meta_store = None;
         }
         let value = match same_store
-            .then(|| self.parent_storage_meta.get(&address).copied())
+            .then(|| parent_storage_meta.get(&address).copied())
             .flatten()
         {
-            Some((storage_root, hashed_address)) => self.store.get_storage_value_with_root(
-                address,
-                key,
-                storage_root,
-                hashed_address,
-            )?,
-            None => self.store.get_storage_value(address, key)?,
+            Some((storage_root, hashed_address)) => {
+                store.get_storage_value_with_root(address, key, storage_root, hashed_address)?
+            }
+            None => match site {
+                Some((code_hash, pc)) => {
+                    store.get_storage_value_at_site(address, key, code_hash, pc)?
+                }
+                None => store.get_storage_value(address, key)?,
+            },
         };
         Ok(value)
     }
@@ -2885,6 +2983,7 @@ impl<'a> VM<'a> {
             key,
             tx_epoch,
             Some(&mut self.substate.tx_originals),
+            None,
         )?;
         let was_cold = !pre_warmed;
         if !self.substate.checkpoints.is_empty() {
@@ -3759,5 +3858,192 @@ mod tx_reads_tests {
 
         // Second flush with no further mutations is empty.
         assert!(db.get_state_transitions_tx_compact().unwrap().is_empty());
+    }
+
+    #[test]
+    fn same_store_as_weak_is_aba_free_even_for_zst_and_invalidates_hints_on_swap() {
+        #[derive(Clone, Copy)]
+        struct ZstStore;
+        impl Database for ZstStore {
+            fn get_account_state(&self, _address: Address) -> Result<AccountState, DatabaseError> {
+                Ok(AccountState::default())
+            }
+            fn get_storage_value(
+                &self,
+                _address: Address,
+                _key: H256,
+            ) -> Result<U256, DatabaseError> {
+                Ok(U256::zero())
+            }
+            fn get_block_hash(&self, _block_number: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ethrex_common::types::ChainConfig, DatabaseError> {
+                Ok(ethrex_common::types::ChainConfig::default())
+            }
+            fn get_account_code(&self, _code_hash: H256) -> Result<Code, DatabaseError> {
+                Ok(Code::default())
+            }
+            fn get_code_metadata(&self, _code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                Ok(CodeMetadata { length: 0 })
+            }
+        }
+
+        let a: Arc<dyn Database> = Arc::new(ZstStore);
+        let a_clone = Arc::clone(&a);
+        let b: Arc<dyn Database> = Arc::new(ZstStore);
+        let weak_a = Some(Arc::downgrade(&a));
+
+        assert!(same_store_as_weak(&weak_a, &a));
+        assert!(same_store_as_weak(&weak_a, &a_clone));
+        assert!(!same_store_as_weak(&weak_a, &b));
+        assert!(!same_store_as_weak(&None, &a));
+
+        // Even after dropping every strong reference to `a`, `weak_a` keeps its `ArcInner`
+        // control block allocated so a freshly allocated ZST `Arc` cannot reuse its address.
+        drop(a);
+        drop(a_clone);
+        let c: Arc<dyn Database> = Arc::new(ZstStore);
+        assert!(!same_store_as_weak(&weak_a, &c));
+
+        // Direct store replacement invalidates `parent_storage_meta` on the next cold read.
+        let addr = Address::from_low_u64_be(0xCAFE);
+        let slot = H256::from_low_u64_be(7);
+        let mut db = GeneralizedDatabase::new(Arc::clone(&b));
+        db.parent_storage_meta
+            .insert(addr, (H256::repeat_byte(0xAA), None));
+        db.parent_storage_meta_store = Some(Arc::downgrade(&b));
+        db.store = Arc::clone(&c);
+        let val = GeneralizedDatabase::resolve_cold_slot_value(
+            &AccountStatus::Unmodified,
+            addr,
+            slot,
+            None,
+            &db.store,
+            &mut db.parent_storage_meta,
+            &mut db.parent_storage_meta_store,
+            &db.initial_accounts_state,
+            &db.shared_base,
+            #[cfg(feature = "rayon")]
+            &db.lazy_bal,
+        )
+        .unwrap();
+        assert_eq!(val, U256::zero());
+        assert!(db.parent_storage_meta.is_empty());
+        assert!(db.parent_storage_meta_store.is_none());
+    }
+
+    #[test]
+    fn resolve_cold_slot_value_respects_direct_initial_state_seed_and_destroyed_status() {
+        let addr = Address::from_low_u64_be(0xBEEF);
+        let slot_seeded = H256::from_low_u64_be(1);
+        let slot_shared = H256::from_low_u64_be(2);
+        let slot_store = H256::from_low_u64_be(3);
+
+        struct ConstStore;
+        impl Database for ConstStore {
+            fn get_account_state(&self, _address: Address) -> Result<AccountState, DatabaseError> {
+                Ok(AccountState::default())
+            }
+            fn get_storage_value(
+                &self,
+                _address: Address,
+                _key: H256,
+            ) -> Result<U256, DatabaseError> {
+                Ok(U256::from(333))
+            }
+            fn get_block_hash(&self, _block_number: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ethrex_common::types::ChainConfig, DatabaseError> {
+                Ok(ethrex_common::types::ChainConfig::default())
+            }
+            fn get_account_code(&self, _code_hash: H256) -> Result<Code, DatabaseError> {
+                Ok(Code::default())
+            }
+            fn get_code_metadata(&self, _code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                Ok(CodeMetadata { length: 0 })
+            }
+        }
+
+        let mut db = GeneralizedDatabase::new(Arc::new(ConstStore));
+        // Direct mutation of `pub initial_accounts_state` without eviction flag set.
+        let mut init_acc = LevmAccount::default();
+        init_acc.storage.insert(slot_seeded, U256::from(111));
+        db.initial_accounts_state.insert(addr, init_acc);
+
+        let mut shared = CacheDB::default();
+        let mut shared_acc = LevmAccount::default();
+        shared_acc.storage.insert(slot_shared, U256::from(222));
+        shared.insert(addr, shared_acc);
+        db.shared_base = Some(Arc::new(shared));
+
+        // 1. Direct initial_accounts_state seed wins over store.
+        let v1 = GeneralizedDatabase::resolve_cold_slot_value(
+            &AccountStatus::Unmodified,
+            addr,
+            slot_seeded,
+            None,
+            &db.store,
+            &mut db.parent_storage_meta,
+            &mut db.parent_storage_meta_store,
+            &db.initial_accounts_state,
+            &db.shared_base,
+            #[cfg(feature = "rayon")]
+            &db.lazy_bal,
+        )
+        .unwrap();
+        assert_eq!(v1, U256::from(111));
+
+        // 2. shared_base wins over store.
+        let v2 = GeneralizedDatabase::resolve_cold_slot_value(
+            &AccountStatus::Unmodified,
+            addr,
+            slot_shared,
+            None,
+            &db.store,
+            &mut db.parent_storage_meta,
+            &mut db.parent_storage_meta_store,
+            &db.initial_accounts_state,
+            &db.shared_base,
+            #[cfg(feature = "rayon")]
+            &db.lazy_bal,
+        )
+        .unwrap();
+        assert_eq!(v2, U256::from(222));
+
+        // 3. Backing store fallback.
+        let v3 = GeneralizedDatabase::resolve_cold_slot_value(
+            &AccountStatus::Unmodified,
+            addr,
+            slot_store,
+            None,
+            &db.store,
+            &mut db.parent_storage_meta,
+            &mut db.parent_storage_meta_store,
+            &db.initial_accounts_state,
+            &db.shared_base,
+            #[cfg(feature = "rayon")]
+            &db.lazy_bal,
+        )
+        .unwrap();
+        assert_eq!(v3, U256::from(333));
+
+        // 4. Destroyed / DestroyedModified returns zero without consulting initial/shared/store.
+        let v4 = GeneralizedDatabase::resolve_cold_slot_value(
+            &AccountStatus::DestroyedModified,
+            addr,
+            slot_seeded,
+            None,
+            &db.store,
+            &mut db.parent_storage_meta,
+            &mut db.parent_storage_meta_store,
+            &db.initial_accounts_state,
+            &db.shared_base,
+            #[cfg(feature = "rayon")]
+            &db.lazy_bal,
+        )
+        .unwrap();
+        assert_eq!(v4, U256::zero());
     }
 }

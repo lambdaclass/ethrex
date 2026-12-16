@@ -2100,7 +2100,6 @@ async fn ethrexdb_snap1_zero_rocksdb_trie_and_resumes_flat_staging_checkpoint() 
     use super::storage_ingest::{
         CleanEmptyScope, StorageRangeDeferralMode, stream_storage_ranges_flat,
     };
-    use std::collections::HashMap;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let genesis = load_l1_genesis_clean();
@@ -2160,7 +2159,8 @@ async fn ethrexdb_snap1_zero_rocksdb_trie_and_resumes_flat_staging_checkpoint() 
     // 2. A stale zombie slot `0xdead` on contract #11 (unverified) to prove P1-2 complete-range replacement.
     // 3. An obsolete abandoned-fork contract whose bytecode DOES NOT EXIST on any peer (P0-2).
     let staging_dir = client_dir.join(FLAT_STAGING_DIR_NAME);
-    let mut verified_roots_map: HashMap<H256, H256> = HashMap::new();
+    let mut verified_roots_map = crate::sync::verified_roots::VerifiedStorageRoots::new();
+    let mut verified_pairs: Vec<(H256, H256)> = Vec::new();
     let mut unverified_roots: Vec<(H256, H256)> = Vec::new();
     {
         let staging = SnapFlatStaging::open_fresh(staging_dir.clone()).expect("open stage");
@@ -2182,6 +2182,7 @@ async fn ethrexdb_snap1_zero_rocksdb_trie_and_resumes_flat_staging_checkpoint() 
                     .write_storage_batch(shard_for_account(acct_hash), slots)
                     .expect("write slots");
                 verified_roots_map.insert(acct_hash, st.storage_root);
+                verified_pairs.push((acct_hash, st.storage_root));
             } else {
                 unverified_roots.push((acct_hash, st.storage_root));
                 if idx == 10 {
@@ -2257,7 +2258,7 @@ async fn ethrexdb_snap1_zero_rocksdb_trie_and_resumes_flat_staging_checkpoint() 
         let probe_dir = dir.path().join("reuse_probe");
         let probe_staging = Arc::new(SnapFlatStaging::open_fresh(probe_dir).expect("probe stage"));
         let mut probe_roots = AccountStorageRoots::default();
-        for (&acct, &root) in &verified_roots_map {
+        for &(acct, root) in &verified_pairs {
             probe_roots.record_verified_storage_root(acct, root);
             probe_roots
                 .accounts_with_storage_root
@@ -3499,6 +3500,265 @@ async fn partially_downloaded_heavy_contract_escalates_to_bulk_ranges_and_conver
     );
 }
 
+/// Regression test proving Fix #1: a `delta_heal_eligible` contract that ALREADY holds a complete
+/// verified storage base on disk does NOT get escalated to bulk `GetStorageRanges` when its
+/// pending `GetTrieNodes` fanout exceeds `HEAVY_STORAGE_HEAL_PENDING_THRESHOLD` (512) — it stays
+/// in fast delta-healing (`HEAVY_DELTA_STORAGE_HEAL_PENDING_THRESHOLD = 65,536`) and converges to
+/// the exact EthrexDB v6 `state_root` without discarding and re-downloading its local storage!
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delta_heal_eligible_contract_above_512_nodes_stays_in_delta_heal_without_bulk_escalation()
+{
+    use super::AccountStorageRoots;
+    use super::code_collector::CodeHashCollector;
+    use super::flat_healing::{FlatHealingTimings, FlatStorageHealOutcome, heal_flat_storage};
+    use super::flat_staging::{SnapFlatStaging, shard_for_account};
+    use std::collections::HashSet;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let genesis = load_l1_genesis_clean();
+
+    let mega_addr = Address::from_low_u64_be(0x9911);
+    let mega_hash = keccak(mega_addr.as_bytes());
+    let code_mega: Bytes = vec![0x60, 0xdd, 0x60, 0x00, 0xf3].into();
+
+    // 3,200 slots with 2,200 mutated leaves guarantees BOTH `account_leafs > 2,048`
+    // (`HEAVY_STORAGE_HEAL_LEAF_THRESHOLD`) regardless of scheduling order AND multi-hundred-node
+    // internal branch fanout, proving Fix #1 keeps `delta_heal_eligible` contracts in fast
+    // `GetTrieNodes` delta healing without bulk escalation!
+    const TOTAL_SLOTS: u64 = 3_200;
+    const MUTATED_SLOTS: u64 = 2_200;
+    let server_storage: BTreeMap<U256, U256> = (1u64..=TOTAL_SLOTS)
+        .map(|i| {
+            let v = if i <= MUTATED_SLOTS {
+                U256::from(200_000 + i)
+            } else {
+                U256::from(100_000 + i)
+            };
+            (U256::from(i), v)
+        })
+        .collect();
+
+    let mut server_alloc = BTreeMap::new();
+    server_alloc.insert(
+        mega_addr,
+        GenesisAccount {
+            balance: U256::from(1_000),
+            nonce: 1,
+            code: code_mega.clone(),
+            storage: server_storage,
+        },
+    );
+
+    let mut provider = Store::new("", EngineType::InMemory).expect("provider");
+    provider
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("provider genesis");
+    let mut pivot = genesis.get_block();
+    pivot.header.parent_hash = pivot.hash();
+    pivot.header.number = 1;
+    pivot.header.timestamp = current_unix_time();
+    pivot.header.state_root = provider
+        .setup_genesis_state_trie(server_alloc)
+        .await
+        .expect("seed server trie");
+    pivot.header.hash = Default::default();
+    let pivot_hash = pivot.hash();
+    provider
+        .add_block(pivot.clone())
+        .await
+        .expect("add pivot block");
+    provider
+        .forkchoice_update(vec![(1, pivot_hash)], 1, pivot_hash, None, None)
+        .await
+        .expect("fcu");
+
+    let staging = Arc::new(
+        SnapFlatStaging::open_fresh(dir.path().join("flat_staging")).expect("open staging"),
+    );
+    let mega_acct_state = provider
+        .get_account_state_by_root_and_acc_hash(pivot.header.state_root, mega_hash)
+        .expect("read mega acct")
+        .expect("mega acct present");
+    staging
+        .write_account_batch(
+            shard_for_account(mega_hash),
+            vec![(mega_hash, mega_acct_state)],
+        )
+        .expect("write mega acct");
+    // Seed complete previous-pivot storage base locally (1,600 slots with pre-mutation values).
+    let local_base: Vec<(H256, H256, U256)> = (1u64..=TOTAL_SLOTS)
+        .map(|i| {
+            (
+                mega_hash,
+                keccak(U256::from(i).to_big_endian()),
+                U256::from(100_000 + i),
+            )
+        })
+        .collect();
+    staging
+        .write_storage_batch(shard_for_account(mega_hash), local_base)
+        .expect("write local base");
+
+    // Mark `mega_hash` as `delta_heal_eligible` (simulating a previously verified contract whose
+    // storage root mutated across a pivot update).
+    let mut storage_accounts = AccountStorageRoots::default();
+    storage_accounts.healed_accounts.insert(mega_hash);
+    storage_accounts.mark_delta_heal_eligible(mega_hash);
+
+    let server = p2p_context(96, provider.clone());
+    server.blockchain.set_synced();
+    let server_node = server.local_node.clone();
+    let server_handle = tokio::spawn(serve_p2p_requests(server));
+
+    let client_dir = dir.path().join("ethrexdb_client");
+    let mut client_store = open_hybrid_store(&client_dir);
+    client_store
+        .add_initial_state(genesis)
+        .await
+        .expect("client genesis");
+    let mut code_collector = CodeHashCollector::new(dir.path().join("codes"));
+    std::fs::create_dir_all(dir.path().join("codes")).expect("codes dir");
+    code_collector.add(keccak(&code_mega));
+
+    let client_ctx = p2p_context(97, client_store.clone());
+    client_ctx.blockchain.set_state_sync_needs_trie_nodes(true);
+    let initiator = RLPxInitiator::spawn(client_ctx.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    initiator.initiate(server_node).expect("dial");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while client_ctx.table.peer_count().await.expect("count") < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("peer connect");
+    let mut peers = PeerHandler::new(client_ctx.table.clone(), initiator);
+
+    let mut timings = FlatHealingTimings::default();
+    let no_escalate = HashSet::new();
+    let mut storage_leafs = 0u64;
+    let deadline = current_unix_time() + 30;
+    let mut start_group = 0usize;
+    let outcome = heal_flat_storage(
+        pivot.header.state_root,
+        &staging,
+        &mut storage_accounts,
+        &no_escalate,
+        &mut start_group,
+        &mut peers,
+        deadline,
+        &mut storage_leafs,
+        &mut timings,
+    )
+    .await
+    .expect("delta heal mega contract");
+    code_collector
+        .download_pending(&mut peers, &client_store)
+        .await
+        .expect("download codes");
+    server_handle.abort();
+
+    // MUST complete via GetTrieNodes delta healing WITHOUT escalating to bulk GetStorageRanges!
+    assert_eq!(
+        outcome,
+        FlatStorageHealOutcome::Complete,
+        "delta_heal_eligible contract with >512 mutated nodes must NOT escalate to bulk!"
+    );
+    assert!(storage_accounts.healed_accounts.is_empty());
+    assert!(storage_accounts.incomplete_bulk_accounts.is_empty());
+    assert!(
+        storage_leafs > super::flat_healing::HEAVY_STORAGE_HEAL_LEAF_THRESHOLD,
+        "test must strictly exceed the non-delta 2,048 leaf limit (got {storage_leafs})"
+    );
+    assert!(
+        timings.peak_storage_pending_nodes > 0,
+        "test must observe active pending storage trie nodes"
+    );
+
+    // Deterministic escalation predicate tests (P2-1 + P2-2):
+    // 1. Ordinary non-delta contract escalates at >512 pending nodes or >2,048 leaves.
+    let ordinary = H256::repeat_byte(0x11);
+    let mut flags = AccountStorageRoots::default();
+    assert!(
+        !super::flat_healing::should_escalate_heavy_storage_contract(&flags, &ordinary, 512, 2_048)
+    );
+    assert!(super::flat_healing::should_escalate_heavy_storage_contract(
+        &flags, &ordinary, 513, 0
+    ));
+    assert!(super::flat_healing::should_escalate_heavy_storage_contract(
+        &flags, &ordinary, 0, 2_049
+    ));
+
+    // 2. Clean `delta_heal_eligible` contract does NOT escalate at 513 pending or 2,049 leaves,
+    //    and only escalates above (65,536 pending / 131,072 leaves).
+    let delta_only = H256::repeat_byte(0x22);
+    flags.mark_delta_heal_eligible(delta_only);
+    assert!(
+        !super::flat_healing::should_escalate_heavy_storage_contract(
+            &flags,
+            &delta_only,
+            513,
+            2_049
+        )
+    );
+    assert!(
+        !super::flat_healing::should_escalate_heavy_storage_contract(
+            &flags,
+            &delta_only,
+            super::flat_healing::HEAVY_DELTA_STORAGE_HEAL_PENDING_THRESHOLD,
+            super::flat_healing::HEAVY_DELTA_STORAGE_HEAL_LEAF_THRESHOLD,
+        )
+    );
+    assert!(super::flat_healing::should_escalate_heavy_storage_contract(
+        &flags,
+        &delta_only,
+        super::flat_healing::HEAVY_DELTA_STORAGE_HEAL_PENDING_THRESHOLD + 1,
+        0,
+    ));
+    assert!(super::flat_healing::should_escalate_heavy_storage_contract(
+        &flags,
+        &delta_only,
+        0,
+        super::flat_healing::HEAVY_DELTA_STORAGE_HEAL_LEAF_THRESHOLD + 1,
+    ));
+
+    // 3. When BOTH `delta_heal_eligible` AND `incomplete_bulk_accounts` are set simultaneously,
+    //    incomplete provenance overrides delta eligibility and enforces strict (512 / 2,048)!
+    let both_flags = H256::repeat_byte(0x33);
+    flags.mark_delta_heal_eligible(both_flags);
+    flags.incomplete_bulk_accounts.insert(both_flags);
+    assert!(
+        !super::flat_healing::should_escalate_heavy_storage_contract(
+            &flags,
+            &both_flags,
+            512,
+            2_048
+        )
+    );
+    assert!(super::flat_healing::should_escalate_heavy_storage_contract(
+        &flags,
+        &both_flags,
+        513,
+        0
+    ));
+    assert!(super::flat_healing::should_escalate_heavy_storage_contract(
+        &flags,
+        &both_flags,
+        0,
+        2_049
+    ));
+
+    let computed = staging
+        .ingest_into_ethrexdb_v6(&client_store, 1, pivot_hash, pivot.header.state_root)
+        .expect("ingest into ethrexdb v6");
+    assert_eq!(computed, pivot.header.state_root);
+    assert_eq!(
+        client_store.verify_inline_merkle_v2().expect("verify v2"),
+        Some(pivot.header.state_root)
+    );
+}
+
 /// Regression test proving that under `FreshRootsBoundedDeferral`, a multi-interval contract
 /// encountering >= 2 transient `EmptyResponse` failures from pruned/flaky peers interleaved
 /// with valid range responses resets its consecutive failure counters and completes 100% via
@@ -4093,7 +4353,7 @@ async fn clean_multi_interval_bulk_storage_skips_rescan_while_dirty_partial_stil
         );
         assert_eq!(
             storage_accounts.verified_storage_roots.get(&clean_hash),
-            Some(&clean_acct.storage_root),
+            Some(clean_acct.storage_root),
             "clean multi-interval contract must be promoted directly to verified_storage_roots"
         );
         let (local_root, _) = staging
@@ -4219,7 +4479,7 @@ async fn clean_multi_interval_bulk_storage_skips_rescan_while_dirty_partial_stil
         assert!(storage_accounts.healed_accounts.is_empty());
         assert_eq!(
             storage_accounts.verified_storage_roots.get(&dirty_hash),
-            Some(&dirty_acct.storage_root)
+            Some(dirty_acct.storage_root)
         );
         let (local_root, _) = staging
             .build_storage_hash_index(dirty_hash, 3)
@@ -5718,9 +5978,15 @@ async fn early_flat_storage_pipeline_streams_and_handles_mid_overlap_pivot_refre
             .unwrap()
     };
 
-    let early =
-        EarlyFlatStoragePipeline::spawn(peers.clone(), p1_block.header.clone(), staging.clone())
-            .await;
+    let early = EarlyFlatStoragePipeline::spawn(
+        peers.clone(),
+        p1_block.header.clone(),
+        staging.clone(),
+        Arc::new(tokio::sync::Semaphore::new(
+            super::storage_ingest::STORAGE_RESPONSE_BUDGET_PERMITS,
+        )),
+    )
+    .await;
 
     // Stream Pivot 1 contracts (including shared-root proxy1 & proxy2 + changing contract).
     early.try_enqueue(vec![
@@ -5747,22 +6013,22 @@ async fn early_flat_storage_pipeline_streams_and_handles_mid_overlap_pivot_refre
 
     assert_eq!(
         early_out.verified_roots.get(&p1_hash_acct(proxy1)),
-        Some(&st_p2(proxy1).storage_root),
+        Some(st_p2(proxy1).storage_root),
         "proxy1 must be verified during early overlap"
     );
     assert_eq!(
         early_out.verified_roots.get(&p1_hash_acct(proxy2)),
-        Some(&st_p2(proxy2).storage_root),
+        Some(st_p2(proxy2).storage_root),
         "shared-root proxy2 must be fanned out and verified during early overlap"
     );
     assert_eq!(
         early_out.verified_roots.get(&p1_hash_acct(changing)),
-        Some(&st_p2(changing).storage_root),
+        Some(st_p2(changing).storage_root),
         "changing contract must be updated to Pivot 2 root after mid-overlap pivot refresh"
     );
-    assert!(early_out.touched_accounts.contains(&p1_hash_acct(proxy1)));
-    assert!(early_out.touched_accounts.contains(&p1_hash_acct(proxy2)));
-    assert!(early_out.touched_accounts.contains(&p1_hash_acct(changing)));
+    assert!(early_out.was_touched(&p1_hash_acct(proxy1)));
+    assert!(early_out.was_touched(&p1_hash_acct(proxy2)));
+    assert!(early_out.was_touched(&p1_hash_acct(changing)));
 
     // Write Pivot 2 accounts to flat staging and ingest directly into EthrexDB v6:
     // MUST reproduce EXACT Pivot 2 `state_root` (proving zero stale Pivot 1 slot resurrection!).
@@ -6413,4 +6679,588 @@ async fn bench_v6_direct_flat_16shard_realistic_mainnet_mix() {
         staging_mib / ingest_secs.max(1e-6),
         db_mib / ingest_secs.max(1e-6),
     );
+}
+
+/// Phase 2.5 regression test: `StagingPendingStorageCursor` streams contracts directly from
+/// 16-shard on-disk `SnapFlatStaging` with `accounts_with_storage_root` 100% EMPTY (0 bytes!),
+/// reuses pre-verified `#1c` contracts without re-fetching, preserves `healed_accounts` for delta
+/// healing, deduplicates shared proxy roots across the sliding window, and converges bit-identical
+/// storage roots across all downloaded contracts.
+#[tokio::test]
+async fn disk_backed_cursor_sliding_window_with_empty_pending_map_converges_exact_roots() {
+    use super::flat_staging::{SnapFlatStaging, partition_accounts_by_shard};
+    use super::storage_ingest::{
+        CleanEmptyScope, StagingPendingStorageCursor, StorageRangeDeferralMode,
+        stream_storage_ranges_flat_with_cursor,
+    };
+    use crate::sync::AccountStorageRoots;
+    use std::collections::HashMap;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let genesis = load_l1_genesis_clean();
+    let mut alloc: BTreeMap<Address, GenesisAccount> = BTreeMap::new();
+
+    // 1) 6 normal contracts (10 slots each)
+    let mut normal_addrs = Vec::new();
+    for i in 0u64..6 {
+        let addr = Address::from_low_u64_be(0x7100 + i);
+        normal_addrs.push(addr);
+        let storage: BTreeMap<U256, U256> = (1u64..=10)
+            .map(|s| (U256::from(s), U256::from(i * 100 + s)))
+            .collect();
+        alloc.insert(
+            addr,
+            GenesisAccount {
+                balance: U256::from(1000),
+                nonce: 1,
+                code: vec![0x60, 0x00].into(),
+                storage,
+            },
+        );
+    }
+
+    // 2) 4 shared-root proxy contracts (identical 5 slots -> single wire fetch!)
+    let mut proxy_addrs = Vec::new();
+    let shared_slots: BTreeMap<U256, U256> = (1u64..=5)
+        .map(|s| (U256::from(s), U256::from(777 + s)))
+        .collect();
+    for i in 0u64..4 {
+        let addr = Address::from_low_u64_be(0x7200 + i);
+        proxy_addrs.push(addr);
+        alloc.insert(
+            addr,
+            GenesisAccount {
+                balance: U256::from(500),
+                nonce: 1,
+                code: vec![0x60, 0x01].into(),
+                storage: shared_slots.clone(),
+            },
+        );
+    }
+
+    // 3) 2 pre-verified `#1c` contracts (8 slots each) + 1 delta-heal contract + 3 EOAs.
+    let early_a = Address::from_low_u64_be(0x7301);
+    let early_b = Address::from_low_u64_be(0x7302);
+    let delta_addr = Address::from_low_u64_be(0x7303);
+    for (idx, addr) in [early_a, early_b, delta_addr].into_iter().enumerate() {
+        let storage: BTreeMap<U256, U256> = (1u64..=8)
+            .map(|s| (U256::from(s), U256::from(9000 + idx as u64 * 50 + s)))
+            .collect();
+        alloc.insert(
+            addr,
+            GenesisAccount {
+                balance: U256::from(2000),
+                nonce: 2,
+                code: vec![0x60, 0x02].into(),
+                storage,
+            },
+        );
+    }
+    for i in 0u64..3 {
+        let addr = Address::from_low_u64_be(0x7400 + i);
+        alloc.insert(
+            addr,
+            GenesisAccount {
+                balance: U256::from(100),
+                nonce: 1,
+                code: Bytes::new(),
+                storage: BTreeMap::new(),
+            },
+        );
+    }
+
+    let mut provider = Store::new("", EngineType::InMemory).expect("provider");
+    provider
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("provider genesis");
+    let mut pivot = genesis.get_block();
+    pivot.header.parent_hash = pivot.hash();
+    pivot.header.number = 1;
+    pivot.header.timestamp = current_unix_time();
+    pivot.header.state_root = provider
+        .setup_genesis_state_trie(alloc.clone())
+        .await
+        .expect("seed state");
+    pivot.header.hash = Default::default();
+    let pivot_hash = pivot.hash();
+    provider.add_block(pivot.clone()).await.expect("add pivot");
+    provider
+        .forkchoice_update(vec![(1, pivot_hash)], 1, pivot_hash, None, None)
+        .await
+        .expect("fcu");
+
+    let staging = Arc::new(
+        SnapFlatStaging::open_fresh(dir.path().join("cursor_staging")).expect("open staging"),
+    );
+    let mut all_accts = Vec::new();
+    let mut roots = AccountStorageRoots::default();
+    let mut expected_bulk_roots = HashMap::new();
+
+    for addr in alloc.keys() {
+        let acct_hash = keccak(addr.as_bytes());
+        let state = provider
+            .get_account_state_by_root_and_acc_hash(pivot.header.state_root, acct_hash)
+            .expect("get state")
+            .expect("present");
+        all_accts.push((acct_hash, state));
+        if *addr == early_a || *addr == early_b {
+            roots.record_verified_storage_root(acct_hash, state.storage_root);
+        } else if *addr == delta_addr {
+            roots.healed_accounts.insert(acct_hash);
+        } else if state.storage_root != *EMPTY_TRIE_HASH {
+            expected_bulk_roots.insert(acct_hash, state.storage_root);
+        }
+    }
+    for (shard, entries) in partition_accounts_by_shard(all_accts)
+        .into_iter()
+        .enumerate()
+    {
+        staging
+            .write_account_batch(shard, entries)
+            .expect("write staged accounts");
+    }
+
+    // `accounts_with_storage_root` is strictly EMPTY (0 bytes in-memory pending map!).
+    assert!(roots.accounts_with_storage_root.is_empty());
+
+    let mut client_store = open_hybrid_store(&dir.path().join("cursor_client"));
+    client_store
+        .add_initial_state(genesis)
+        .await
+        .expect("client genesis");
+    let server = p2p_context(71, provider.clone());
+    server.blockchain.set_synced();
+    let server_node = server.local_node.clone();
+    let server_handle = tokio::spawn(serve_p2p_requests(server));
+
+    let client_ctx = p2p_context(72, client_store);
+    client_ctx.blockchain.set_state_sync_needs_trie_nodes(true);
+    let initiator = RLPxInitiator::spawn(client_ctx.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    initiator.initiate(server_node).expect("dial");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while client_ctx.table.peer_count().await.expect("count") < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("connect");
+
+    let mut peers = PeerHandler::new(client_ctx.table.clone(), initiator);
+    let mut disk_cursor = StagingPendingStorageCursor::new();
+
+    let stats = stream_storage_ranges_flat_with_cursor(
+        &mut peers,
+        &mut roots,
+        Some(&mut disk_cursor),
+        &pivot.header,
+        &staging,
+        StorageRangeDeferralMode::StrictFreshRoots,
+        false,
+        CleanEmptyScope::All,
+    )
+    .await
+    .expect("sliding window cursor storage download");
+
+    assert!(
+        disk_cursor.is_exhausted(),
+        "cursor must finish all 16 shards"
+    );
+    assert!(roots.accounts_with_storage_root.is_empty());
+    assert_eq!(
+        stats.accounts_reused, 2,
+        "must reuse both pre-verified #1c contracts"
+    );
+    assert_eq!(
+        stats.accounts_completed, 10,
+        "must complete 6 normal + 4 shared-root proxy contracts"
+    );
+    assert_eq!(
+        stats.slots_downloaded,
+        6 * 10 + 5,
+        "must download 60 normal slots + only 5 unique slots for all 4 shared-root proxies"
+    );
+    assert!(
+        roots
+            .healed_accounts
+            .contains(&keccak(delta_addr.as_bytes())),
+        "delta-heal candidate must remain untouched in healed_accounts"
+    );
+
+    // Every downloaded contract must be recorded verified AND hash on disk to its exact root!
+    for (acct_hash, expected_root) in expected_bulk_roots {
+        assert_eq!(
+            roots.verified_storage_roots.get(&acct_hash),
+            Some(expected_root)
+        );
+        let (computed_root, _) = staging
+            .build_storage_hash_index(acct_hash, 2)
+            .expect("storage hash index");
+        assert_eq!(computed_root, expected_root);
+    }
+
+    server_handle.abort();
+}
+
+/// Phase 2.5 P1-1 regression test: three consecutive pivots P0 -> P1 -> P2!
+/// 1. At P0, contract A completes in a single full-range response (entering `verified_storage_roots`
+///    WITHOUT entering `storage_touched_accounts`).
+/// 2. At P1, a storage slot is deleted and state healing invalidates A (`mark_account_storage_changed`),
+///    then P1 reconciliation drains `invalidated_verified_accounts` while A remains in `healed_accounts`.
+/// 3. At P2, A's storage mutates again and is downloaded via multi-interval partial ranges under
+///    `CleanEmptyScope::All`. `persisted_storage_accounts` MUST permanently block clean-empty
+///    promotion so the deleted P0 slot cannot survive as falsely verified; delta healing removes the
+///    deleted slot, converges exact P2 storage root, and survives checkpoint commit + reopen!
+#[tokio::test]
+async fn three_pivot_p0_single_p1_delete_p2_multi_interval_blocks_clean_empty_and_preserves_exact_root()
+ {
+    use super::flat_healing::{FlatHealingTimings, FlatStorageHealOutcome, heal_flat_storage};
+    use super::flat_staging::{SnapFlatStaging, shard_for_account};
+    use super::storage_ingest::{
+        CleanEmptyScope, StorageRangeDeferralMode, stream_storage_ranges_flat,
+    };
+    use crate::sync::AccountStorageRoots;
+    use std::collections::HashSet;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let genesis = load_l1_genesis_clean();
+    let staging_dir = dir.path().join("flat_staging");
+    let staging = Arc::new(SnapFlatStaging::open_fresh(staging_dir.clone()).expect("open staging"));
+
+    let contract_addr = Address::from_low_u64_be(0x4242_0001);
+    let contract_hash = keccak(contract_addr.as_bytes());
+    let deleted_slot_key = U256::from(777);
+    let deleted_slot_hash = keccak(deleted_slot_key.to_big_endian());
+
+    // Pivot P0: 3 slots including `deleted_slot_key`.
+    let mut alloc_p0: BTreeMap<Address, GenesisAccount> = BTreeMap::new();
+    let mut storage_p0: BTreeMap<U256, U256> = BTreeMap::new();
+    storage_p0.insert(U256::from(1), U256::from(11));
+    storage_p0.insert(deleted_slot_key, U256::from(0xdead_beefu64));
+    storage_p0.insert(U256::from(2), U256::from(22));
+    alloc_p0.insert(
+        contract_addr,
+        GenesisAccount {
+            nonce: 1,
+            balance: U256::zero(),
+            code: Bytes::from_static(&[0x60, 0x00]),
+            storage: storage_p0,
+        },
+    );
+    let mut provider_p0 = Store::new("", EngineType::InMemory).expect("p0 store");
+    provider_p0
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("p0 genesis");
+    let mut pivot_p0 = genesis.get_block();
+    pivot_p0.header.parent_hash = pivot_p0.hash();
+    pivot_p0.header.number = 1;
+    pivot_p0.header.timestamp = current_unix_time();
+    pivot_p0.header.state_root = provider_p0
+        .setup_genesis_state_trie(alloc_p0)
+        .await
+        .expect("p0 seed");
+    pivot_p0.header.hash = Default::default();
+    let pivot_p0_hash = pivot_p0.hash();
+    provider_p0
+        .add_block(pivot_p0.clone())
+        .await
+        .expect("add p0");
+    provider_p0
+        .forkchoice_update(vec![(1, pivot_p0_hash)], 1, pivot_p0_hash, None, None)
+        .await
+        .expect("fcu p0");
+
+    let acct_p0 = provider_p0
+        .get_account_state_by_root_and_acc_hash(pivot_p0.header.state_root, contract_hash)
+        .expect("read p0")
+        .expect("p0 present");
+    staging
+        .write_account_batch(
+            shard_for_account(contract_hash),
+            vec![(contract_hash, acct_p0)],
+        )
+        .expect("stage p0 acct");
+    staging.flush_all_overlays().expect("flush p0");
+
+    let server_p0 = p2p_context(92, provider_p0.clone());
+    server_p0.blockchain.set_synced();
+    let server_p0_node = server_p0.local_node.clone();
+    let server_p0_handle = tokio::spawn(serve_p2p_requests(server_p0));
+    let mut client_store_p0 = open_hybrid_store(&dir.path().join("client_p0"));
+    client_store_p0
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("client p0 genesis");
+    let client_p0 = p2p_context(93, client_store_p0);
+    client_p0.blockchain.set_state_sync_needs_trie_nodes(true);
+    let initiator_p0 = RLPxInitiator::spawn(client_p0.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    initiator_p0.initiate(server_p0_node).expect("dial p0");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while client_p0.table.peer_count().await.expect("count") < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("connect p0");
+    let mut peers = PeerHandler::new(client_p0.table.clone(), initiator_p0);
+
+    let mut roots = AccountStorageRoots::default();
+    roots
+        .verified_storage_roots
+        .set_spill_dir(staging.verified_roots_spill_dir());
+    roots
+        .accounts_with_storage_root
+        .insert(contract_hash, (Some(acct_p0.storage_root), Vec::new()));
+
+    // 1. P0 single-response complete bulk download -> enters `verified_storage_roots` cleanly.
+    let stats_p0 = stream_storage_ranges_flat(
+        &mut peers,
+        &mut roots,
+        &pivot_p0.header,
+        &staging,
+        StorageRangeDeferralMode::FreshRootsInitialBulk,
+        false,
+        CleanEmptyScope::All,
+    )
+    .await
+    .expect("p0 bulk storage");
+    assert_eq!(stats_p0.accounts_completed, 1);
+    assert!(
+        stats_p0.touched_accounts.is_empty(),
+        "single-response complete download does not enter stats.touched_accounts"
+    );
+    assert_eq!(
+        roots.verified_storage_roots.get(&contract_hash),
+        Some(acct_p0.storage_root)
+    );
+    server_p0_handle.abort();
+
+    // 2. Pivot P1: `deleted_slot_key` is deleted! Simulate state healing invalidating A so
+    //    `delta_heal_eligible` and `persisted_storage` flags persist across P1 -> P2!
+    let p1_root = keccak(b"pivot-p1-root");
+    roots.mark_account_storage_changed(contract_hash, p1_root);
+    assert!(roots.is_delta_heal_eligible(&contract_hash));
+    assert!(roots.is_persisted_storage(&contract_hash));
+    assert!(!roots.verified_storage_roots.contains_key(&contract_hash));
+
+    // P1-6 check: unchanged `storage_root` (e.g. balance/nonce change) preserves partial intervals.
+    let probe_acct = keccak(b"probe-unchanged-root");
+    let probe_root = keccak(b"probe-root");
+    roots.accounts_with_storage_root.insert(
+        probe_acct,
+        (
+            Some(probe_root),
+            vec![(H256::zero(), H256::repeat_byte(0x7f))],
+        ),
+    );
+    roots.mark_account_storage_changed(probe_acct, probe_root);
+    assert_eq!(
+        roots
+            .accounts_with_storage_root
+            .get(&probe_acct)
+            .map(|(_, ivs)| ivs.len()),
+        Some(1),
+        "unchanged storage_root MUST preserve valid partial intervals"
+    );
+    roots.accounts_with_storage_root.remove(&probe_acct);
+
+    // 3. Pivot P2: `deleted_slot_key` stays deleted, and contract grows to 9,500 full-32B slots
+    //    (~646 KiB RLP > 512 KiB `DEFAULT_ADAPTIVE_RESPONSE_BYTES`) so a genuine ZERO-START
+    //    bulk download (`intervals = Vec::new()`, `started_from_zero == true`) naturally splits
+    //    into multiple partial intervals under `CleanEmptyScope::All`!
+    const P2_MULTI_INTERVAL_SLOTS: u64 = 9_500;
+    let mut alloc_p2: BTreeMap<Address, GenesisAccount> = BTreeMap::new();
+    let mut storage_p2: BTreeMap<U256, U256> = BTreeMap::new();
+    for i in 1u64..=P2_MULTI_INTERVAL_SLOTS {
+        if U256::from(i) == deleted_slot_key {
+            continue;
+        }
+        let val = U256::from_big_endian(&keccak((0x50_0000u64 + i).to_be_bytes()).0);
+        storage_p2.insert(U256::from(i), val);
+    }
+    alloc_p2.insert(
+        contract_addr,
+        GenesisAccount {
+            nonce: 2,
+            balance: U256::zero(),
+            code: Bytes::from_static(&[0x60, 0x00]),
+            storage: storage_p2,
+        },
+    );
+    let mut provider_p2 = Store::new("", EngineType::InMemory).expect("p2 store");
+    provider_p2
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("p2 genesis");
+    let mut pivot_p2 = genesis.get_block();
+    pivot_p2.header.parent_hash = pivot_p2.hash();
+    pivot_p2.header.number = 2;
+    pivot_p2.header.timestamp = current_unix_time();
+    pivot_p2.header.state_root = provider_p2
+        .setup_genesis_state_trie(alloc_p2)
+        .await
+        .expect("p2 seed");
+    pivot_p2.header.hash = Default::default();
+    let pivot_p2_hash = pivot_p2.hash();
+    provider_p2
+        .add_block(pivot_p2.clone())
+        .await
+        .expect("add p2");
+    provider_p2
+        .forkchoice_update(vec![(2, pivot_p2_hash)], 2, pivot_p2_hash, None, None)
+        .await
+        .expect("fcu p2");
+
+    let acct_p2 = provider_p2
+        .get_account_state_by_root_and_acc_hash(pivot_p2.header.state_root, contract_hash)
+        .expect("read p2")
+        .expect("p2 present");
+    staging
+        .write_account_batch(
+            shard_for_account(contract_hash),
+            vec![(contract_hash, acct_p2)],
+        )
+        .expect("stage p2 acct");
+    staging.flush_all_overlays().expect("flush p2");
+
+    let server_p2 = p2p_context(94, provider_p2.clone());
+    server_p2.blockchain.set_synced();
+    let server_p2_node = server_p2.local_node.clone();
+    let server_p2_handle = tokio::spawn(serve_p2p_requests(server_p2));
+    let mut client_store_p2 = open_hybrid_store(&dir.path().join("client_p2"));
+    client_store_p2
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("client p2 genesis");
+    let client_p2 = p2p_context(95, client_store_p2);
+    client_p2.blockchain.set_state_sync_needs_trie_nodes(true);
+    let initiator_p2 = RLPxInitiator::spawn(client_p2.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    initiator_p2.initiate(server_p2_node).expect("dial p2");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while client_p2.table.peer_count().await.expect("count") < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("connect p2");
+    let mut peers_p2 = PeerHandler::new(client_p2.table.clone(), initiator_p2);
+
+    // Start from ZERO (`intervals = Vec::new()`, `started_from_zero == true`) under
+    // `CleanEmptyScope::All`! Because 9,500 slots exceed the 512 KiB soft limit, the download
+    // naturally splits into multiple partial intervals; ONLY our `persisted_storage` provenance
+    // guard stops clean-empty promotion (proving P1-1 + P2-9)!
+    roots.healed_accounts.remove(&contract_hash);
+    roots
+        .accounts_with_storage_root
+        .insert(contract_hash, (Some(acct_p2.storage_root), Vec::new()));
+    let stats_p2 = stream_storage_ranges_flat(
+        &mut peers_p2,
+        &mut roots,
+        &pivot_p2.header,
+        &staging,
+        StorageRangeDeferralMode::FreshRootsInitialBulk,
+        true,
+        CleanEmptyScope::All,
+    )
+    .await
+    .expect("p2 multi-interval bulk");
+
+    assert_eq!(
+        stats_p2.clean_multi_interval_verified, 0,
+        "previously persisted contract MUST NOT be clean-empty promoted on zero-start multi-interval split"
+    );
+    assert!(
+        roots.healed_accounts.contains(&contract_hash),
+        "previously persisted contract MUST stay in healed_accounts after zero-start multi-interval split"
+    );
+    assert!(
+        roots.is_delta_heal_eligible(&contract_hash),
+        "P1-5: completed dirty multi-interval contract must be marked delta_heal_eligible across subsequent pivots"
+    );
+    assert!(
+        !roots.verified_storage_roots.contains_key(&contract_hash),
+        "previously persisted contract MUST NOT be falsely marked verified while P0 deleted slot remains"
+    );
+    // Confirm the stale deleted slot is indeed still in staging before delta healing runs!
+    let slots_before_heal = staging
+        .scan_slots_range(contract_hash, H256::zero(), H256::repeat_byte(0xff))
+        .expect("scan before heal");
+    assert!(
+        slots_before_heal
+            .iter()
+            .any(|(k, _)| *k == deleted_slot_hash),
+        "stale P0 slot must still be present before delta healing"
+    );
+
+    // Delta healing catches and tombstones the deleted P0 slot, converging exact P2 root!
+    let mut start_group = 0usize;
+    let mut leafs_healed = 0u64;
+    let mut timings = FlatHealingTimings::default();
+    let heal_out = heal_flat_storage(
+        pivot_p2.header.state_root,
+        &staging,
+        &mut roots,
+        &HashSet::new(),
+        &mut start_group,
+        &mut peers_p2,
+        current_unix_time() + 60,
+        &mut leafs_healed,
+        &mut timings,
+    )
+    .await
+    .expect("p2 delta heal");
+    assert_eq!(heal_out, FlatStorageHealOutcome::Complete);
+    assert!(roots.healed_accounts.is_empty());
+    assert_eq!(
+        roots.verified_storage_roots.get(&contract_hash),
+        Some(acct_p2.storage_root)
+    );
+    // P1-6: Durable verification retires `FLAG_PERSISTED_STORAGE` so auxiliary flags never grow
+    // with the cumulative 30M verified population!
+    assert!(!roots.is_persisted_storage(&contract_hash));
+    assert_eq!(roots.persisted_storage_count, 0);
+    let (computed_root, _) = staging
+        .build_storage_hash_index(contract_hash, 2)
+        .expect("p2 storage hash index");
+    assert_eq!(computed_root, acct_p2.storage_root);
+
+    // Commit manifest and reopen staging: verify exact storage equivalence & verified_storage_roots!
+    let genesis_hash = genesis.get_block().hash();
+    staging
+        .commit_manifest(
+            genesis_hash,
+            true,
+            pivot_p2.header.number,
+            pivot_p2.header.hash(),
+            pivot_p2.header.state_root,
+            &roots.verified_storage_roots,
+        )
+        .expect("commit p2 manifest");
+    drop(roots);
+    drop(staging);
+
+    let (reopened_staging, resumed_progress) =
+        SnapFlatStaging::open_or_resume(staging_dir, genesis_hash).expect("reopen staging");
+    let progress = resumed_progress.expect("manifest restored");
+    assert_eq!(
+        progress.verified_storage_roots.get(&contract_hash),
+        Some(acct_p2.storage_root)
+    );
+    let (reopened_root, _) = reopened_staging
+        .build_storage_hash_index(contract_hash, 2)
+        .expect("reopened hash index");
+    assert_eq!(reopened_root, acct_p2.storage_root);
+    let slots_after = reopened_staging
+        .scan_slots_range(contract_hash, H256::zero(), H256::repeat_byte(0xff))
+        .expect("scan after reopen");
+    assert!(
+        !slots_after.iter().any(|(k, _)| *k == deleted_slot_hash),
+        "deleted P0 slot MUST NOT resurrect after checkpoint reopen"
+    );
+
+    server_p2_handle.abort();
 }

@@ -3479,6 +3479,11 @@ struct OverlayAccount {
     destroyed: bool,
 }
 
+/// Synthetic sentinel `storage_root` emitted by [`OverlayAccount::to_account_state`] for
+/// overlaid accounts with non-empty storage (distinct from real MPT roots).
+#[cfg(feature = "rayon")]
+const OVERLAY_SENTINEL_STORAGE_ROOT: H256 = H256([1u8; 32]);
+
 #[cfg(feature = "rayon")]
 impl OverlayAccount {
     #[inline]
@@ -3520,12 +3525,77 @@ impl OverlayAccount {
                 nonce: self.nonce,
                 balance: self.balance,
                 storage_root: if self.has_storage {
-                    H256::repeat_byte(1)
+                    OVERLAY_SENTINEL_STORAGE_ROOT
                 } else {
                     *EMPTY_TRIE_HASH
                 },
                 code_hash: self.code_hash,
             }
+        }
+    }
+}
+
+/// Inline-1 versioned history entry for [`OverlayLog`]. Over 95% of accounts and storage slots
+/// mutated within a block are written once; storing the first `(commit_id, value)` inline avoids
+/// a per-key heap `Vec` allocation on insert and a matching free when the block's overlay clears.
+#[cfg(feature = "rayon")]
+#[derive(Clone, Debug)]
+enum OverlayHistory<T: Copy> {
+    One(usize, T),
+    Many(Vec<(usize, T)>),
+}
+
+#[cfg(feature = "rayon")]
+impl<T: Copy> OverlayHistory<T> {
+    #[inline]
+    fn push_or_update(&mut self, cid: usize, val: T) {
+        match self {
+            Self::One(last_cid, last_val) => {
+                if *last_cid == cid {
+                    *last_val = val;
+                } else {
+                    let prev = (*last_cid, *last_val);
+                    let mut many = Vec::with_capacity(4);
+                    many.push(prev);
+                    many.push((cid, val));
+                    *self = Self::Many(many);
+                }
+            }
+            Self::Many(many) => {
+                if let Some(last) = many.last_mut()
+                    && last.0 == cid
+                {
+                    last.1 = val;
+                } else {
+                    many.push((cid, val));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn latest(&self, max_cid: usize) -> Option<(usize, T)> {
+        match self {
+            Self::One(cid, val) => (*cid <= max_cid).then_some((*cid, *val)),
+            Self::Many(many) => {
+                for &(cid, val) in many.iter().rev() {
+                    if cid <= max_cid {
+                        return Some((cid, val));
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::One(_, _) => 0,
+            Self::Many(many) => ethrex_levm::db::alloc_size_bound(
+                many.capacity()
+                    .saturating_mul(core::mem::size_of::<(usize, T)>()),
+            ),
         }
     }
 }
@@ -3540,46 +3610,35 @@ struct OverlayLog {
     /// Exclusive transaction index (`tx_idx + 1`) whose canonical writes are all reflected in
     /// this log snapshot. Updated atomically alongside `commit_id` under `overlay.log.write()`.
     published_through_tx: usize,
-    accounts: SeededHashMap<Address, Vec<(usize, OverlayAccount)>>,
-    slots: SeededHashMap<(Address, H256), Vec<(usize, U256)>>,
+    accounts: SeededHashMap<Address, OverlayHistory<OverlayAccount>>,
+    slots: SeededHashMap<(Address, H256), OverlayHistory<U256>>,
     codes: SeededHashMap<H256, Code>,
     /// Commit IDs at which each address's storage was cleared by destruction, kept in
     /// ascending order so point-in-time snapshots always see the latest clear `<= snap_id`.
-    cleared_storage: SeededHashMap<Address, Vec<usize>>,
+    cleared_storage: SeededHashMap<Address, OverlayHistory<()>>,
 }
 
 #[cfg(feature = "rayon")]
 impl OverlayLog {
     #[inline]
     fn latest_account(&self, address: Address, max_cid: usize) -> Option<OverlayAccount> {
-        let history = self.accounts.get(&address)?;
-        for &(cid, acct) in history.iter().rev() {
-            if cid <= max_cid {
-                return Some(acct);
-            }
-        }
-        None
+        self.accounts
+            .get(&address)?
+            .latest(max_cid)
+            .map(|(_, acct)| acct)
     }
 
     #[inline]
     fn latest_slot(&self, address: Address, key: H256, max_cid: usize) -> Option<(usize, U256)> {
-        let history = self.slots.get(&(address, key))?;
-        for &(cid, val) in history.iter().rev() {
-            if cid <= max_cid {
-                return Some((cid, val));
-            }
-        }
-        None
+        self.slots.get(&(address, key))?.latest(max_cid)
     }
 
     #[inline]
     fn latest_clear(&self, address: Address, max_cid: usize) -> Option<usize> {
         self.cleared_storage
             .get(&address)?
-            .iter()
-            .rev()
-            .find(|&&cid| cid <= max_cid)
-            .copied()
+            .latest(max_cid)
+            .map(|(cid, ())| cid)
     }
 }
 
@@ -3842,29 +3901,33 @@ impl CommittedOverlay {
             self.acct_bloom_insert(addr);
             if acct.destroyed {
                 any_clear = true;
-                let clears = log.cleared_storage.entry(addr).or_default();
-                if clears.last().copied() != Some(cid) {
-                    clears.push(cid);
+                match log.cleared_storage.entry(addr) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(OverlayHistory::One(cid, ()));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        o.get_mut().push_or_update(cid, ());
+                    }
                 }
             }
-            let entry = log.accounts.entry(addr).or_default();
-            if let Some(last) = entry.last_mut()
-                && last.0 == cid
-            {
-                last.1 = acct;
-            } else {
-                entry.push((cid, acct));
+            match log.accounts.entry(addr) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(OverlayHistory::One(cid, acct));
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    o.get_mut().push_or_update(cid, acct);
+                }
             }
         }
         for (key, val) in slots {
             self.slot_bloom_insert(key.0, key.1);
-            let entry = log.slots.entry(key).or_default();
-            if let Some(last) = entry.last_mut()
-                && last.0 == cid
-            {
-                last.1 = val;
-            } else {
-                entry.push((cid, val));
+            match log.slots.entry(key) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(OverlayHistory::One(cid, val));
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    o.get_mut().push_or_update(cid, val);
+                }
             }
         }
         if !codes.is_empty() {
@@ -4071,11 +4134,9 @@ impl Database for OverlayDb {
         storage_root: H256,
         hashed_address: Option<H256>,
     ) -> Result<U256, ethrex_levm::errors::DatabaseError> {
-        let mut overlaid_account = false;
         let has_clears = self.overlay.has_clears.load(Ordering::Acquire);
         let slot_maybe = self.overlay.slot_bloom_might_contain(address, key);
-        let acct_maybe = self.overlay.acct_bloom_might_contain(address);
-        if (has_clears || slot_maybe || acct_maybe)
+        if (has_clears || slot_maybe)
             && let Ok(log) = self.overlay.log.read()
         {
             let cleared = if has_clears {
@@ -4094,11 +4155,11 @@ impl Database for OverlayDb {
             if cleared.is_some() {
                 return Ok(U256::zero());
             }
-            if acct_maybe {
-                overlaid_account = log.latest_account(address, self.snap_id).is_some();
-            }
         }
-        if overlaid_account {
+        // Any certified root hint came from `self.base` (since `get_account_state_with_root_hint`
+        // returns `None` for overlaid accounts); if a direct caller still passes `OverlayAccount`'s
+        // synthetic sentinel, fall back lock-free to plain `base.get_storage_value`.
+        if storage_root == OVERLAY_SENTINEL_STORAGE_ROOT {
             return self.base.get_storage_value(address, key);
         }
         self.base
@@ -4293,6 +4354,112 @@ struct SpecSlotEntry {
     val: U256,
 }
 
+/// Inline-1 writer list for [`SpecSlotBucket`]. Over 95% of speculative storage keys in a block
+/// have a single active writer; keeping the first [`SpecSlotEntry`] inline avoids a heap `Vec`
+/// allocation on insert and a matching free on prune/retract/block-clear.
+#[cfg(feature = "rayon")]
+enum SpecSlotWriters {
+    Empty,
+    One(SpecSlotEntry),
+    Many(Vec<SpecSlotEntry>),
+}
+
+#[cfg(feature = "rayon")]
+impl SpecSlotWriters {
+    #[inline]
+    fn as_slice(&self) -> &[SpecSlotEntry] {
+        match self {
+            Self::Empty => &[],
+            Self::One(entry) => core::slice::from_ref(entry),
+            Self::Many(many) => many.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [SpecSlotEntry] {
+        match self {
+            Self::Empty => &mut [],
+            Self::One(entry) => core::slice::from_mut(entry),
+            Self::Many(many) => many.as_mut_slice(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn retain(&mut self, mut f: impl FnMut(&SpecSlotEntry) -> bool) {
+        match self {
+            Self::Empty => {}
+            Self::One(entry) => {
+                if !f(entry) {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(many) => many.retain(f),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, index: usize, entry: SpecSlotEntry) {
+        debug_assert!(
+            index <= self.len(),
+            "SpecSlotWriters::insert index out of bounds"
+        );
+        match self {
+            Self::Empty => {
+                debug_assert_eq!(index, 0);
+                *self = Self::One(entry);
+            }
+            Self::One(existing) => {
+                let prev = *existing;
+                let mut many = Vec::with_capacity(4);
+                if index == 0 {
+                    many.push(entry);
+                    many.push(prev);
+                } else {
+                    many.push(prev);
+                    many.push(entry);
+                }
+                *self = Self::Many(many);
+            }
+            Self::Many(many) => many.insert(index, entry),
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, index: usize) -> Option<SpecSlotEntry> {
+        match self {
+            Self::Empty => None,
+            Self::One(entry) if index == 0 => {
+                let removed = *entry;
+                *self = Self::Empty;
+                Some(removed)
+            }
+            Self::One(_) => None,
+            Self::Many(many) => (index < many.len()).then(|| many.remove(index)),
+        }
+    }
+
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Empty | Self::One(_) => 0,
+            Self::Many(many) => ethrex_levm::db::alloc_size_bound(
+                many.capacity()
+                    .saturating_mul(core::mem::size_of::<SpecSlotEntry>()),
+            ),
+        }
+    }
+}
+
 /// Per-slot bucket of speculative writers sorted by `tx_idx` ascending, plus the closed range
 /// `[omitted_min_tx, omitted_max_tx]` of transaction indices omitted due to global capacity
 /// saturation (`omitted_min_tx == u32::MAX` when empty). Any consumer at
@@ -4300,7 +4467,7 @@ struct SpecSlotEntry {
 /// writer (even among multiple omissions) can never expose an older retained writer behind it.
 #[cfg(feature = "rayon")]
 struct SpecSlotBucket {
-    writers: Vec<SpecSlotEntry>,
+    writers: SpecSlotWriters,
     omitted_min_tx: u32,
     omitted_max_tx: u32,
 }
@@ -4309,7 +4476,7 @@ struct SpecSlotBucket {
 impl SpecSlotBucket {
     fn new(entry: SpecSlotEntry) -> Self {
         Self {
-            writers: vec![entry],
+            writers: SpecSlotWriters::One(entry),
             omitted_min_tx: u32::MAX,
             omitted_max_tx: 0,
         }
@@ -4755,10 +4922,11 @@ impl SpeculativeSlotIndex {
                 self.prune_bucket(bucket, committed_through);
                 match bucket
                     .writers
+                    .as_slice()
                     .binary_search_by_key(&tx_idx_u32, |e| e.tx_idx)
                 {
                     Ok(pos) => {
-                        let e = &mut bucket.writers[pos];
+                        let e = &mut bucket.writers.as_mut_slice()[pos];
                         if e.val != slot.after || e.sender != sender || e.pub_gen != expected_gen {
                             e.val = slot.after;
                             e.sender = sender;
@@ -4789,8 +4957,9 @@ impl SpeculativeSlotIndex {
                             // Keep the newest writers when a hot slot exceeds per-key capacity,
                             // recording the evicted older writer in the omission range so a
                             // delayed even-older writer can never be forwarded past it.
-                            let evicted = bucket.writers.remove(0);
-                            let _ = bucket.record_omitted(evicted.tx_idx);
+                            if let Some(evicted) = bucket.writers.remove(0) {
+                                let _ = bucket.record_omitted(evicted.tx_idx);
+                            }
                             bucket.writers.insert(insert_at - 1, entry);
                             changed = true;
                         } else {
@@ -4849,10 +5018,11 @@ impl SpeculativeSlotIndex {
             if let Some(bucket) = shard.map.get_mut(&key)
                 && let Ok(i) = bucket
                     .writers
+                    .as_slice()
                     .binary_search_by_key(&tx_idx_u32, |e| e.tx_idx)
-                && bucket.writers[i].pub_gen == retired_gen
+                && bucket.writers.as_slice()[i].pub_gen == retired_gen
             {
-                bucket.writers.remove(i);
+                let _ = bucket.writers.remove(i);
                 self.total_entries.fetch_sub(1, Ordering::Relaxed);
                 changed = true;
                 remove_key = bucket.writers.is_empty() && bucket.omitted_min_tx == u32::MAX;
@@ -4905,7 +5075,7 @@ impl SpeculativeSlotIndex {
         };
         let b_min = bucket.omitted_min_tx;
         let b_max = bucket.omitted_max_tx as usize;
-        for entry in bucket.writers.iter().rev() {
+        for entry in bucket.writers.as_slice().iter().rev() {
             let p = entry.tx_idx as usize;
             if p >= consumer_pos {
                 continue;
@@ -5224,6 +5394,12 @@ const NONZERO_SLOT_ANSWER: [u8; 32] = [0x01; 32];
 /// [`ReadAhead::discovery_round`]).
 #[cfg(feature = "rayon")]
 const MAX_DISCOVERY_ROUND_RERUNS: usize = 4;
+
+/// Maximum distinct `(address, code_hash, pc)` `SLOAD` sites tracked in each observation table
+/// (`hits` and `missed`) during a single discovery rerun for the per-site stable-hit oracle.
+/// Bounds memory and lookup work on huge contracts.
+#[cfg(feature = "rayon")]
+const MAX_DISCOVERY_SITE_OBSERVATIONS: usize = 256;
 
 /// Unseen miss count at or above which [`ReadAhead::discovery_round`] skips the synthetic retry
 /// ladder (alternate slot answers + callable stubs) and immediately batch-fetches the keys already
@@ -6522,8 +6698,18 @@ impl ReadAhead {
             every_rerun_failed: true,
         };
         let mut missed_account = false;
-        let mut answer = U256::one();
-        for rerun_index in 0..MAX_DISCOVERY_ROUND_RERUNS - 1 {
+        let mut strategy = MissingSlotStrategy::Constant(U256::one());
+        let mut fallback_next_answer: Option<U256> = None;
+        let mut tried_site_oracle = false;
+        let mut unseen_before_oracle = 0usize;
+        let mut slot_reruns_used = 0usize;
+        while slot_reruns_used < MAX_DISCOVERY_ROUND_RERUNS {
+            if slot_reruns_used == MAX_DISCOVERY_ROUND_RERUNS - 1
+                && (!tried_site_oracle || (round.every_rerun_failed && missed_account))
+            {
+                break;
+            }
+            let rerun_index = slot_reruns_used;
             if stopped() {
                 return None;
             }
@@ -6531,6 +6717,7 @@ impl ReadAhead {
                 refused.fetch_add(1, Ordering::Relaxed);
                 return (rerun_index > 0).then_some(round);
             };
+            slot_reruns_used += 1;
             if rerun_index > 0 {
                 let retries = if upfront {
                     &self.stats.upfront_retries
@@ -6539,7 +6726,31 @@ impl ReadAhead {
                 };
                 retries.fetch_add(1, Ordering::Relaxed);
             }
-            let view = Arc::new(DiscoveryDb::answering_missing_slots(view_base(), answer));
+            let current_strategy =
+                std::mem::replace(&mut strategy, MissingSlotStrategy::Constant(U256::one()));
+            let (view, fallback_answer, was_site_oracle) = match current_strategy {
+                MissingSlotStrategy::Constant(answer) if rerun_index == 0 => (
+                    Arc::new(DiscoveryDb::answering_missing_slots_tracking_sites(
+                        view_base(),
+                        answer,
+                    )),
+                    answer,
+                    false,
+                ),
+                MissingSlotStrategy::Constant(answer) => (
+                    Arc::new(DiscoveryDb::answering_missing_slots(view_base(), answer)),
+                    answer,
+                    false,
+                ),
+                MissingSlotStrategy::SiteOracle { fallback, oracle } => (
+                    Arc::new(
+                        DiscoveryDb::answering_missing_slots(view_base(), fallback)
+                            .with_site_oracle(oracle),
+                    ),
+                    fallback,
+                    true,
+                ),
+            };
             let report = rerun(view.clone());
             let pre_floor = view.pre_floor_gas_used();
             let used = rerun_gas_used(&report, gas_limit, pre_floor, is_frame_tx);
@@ -6561,18 +6772,55 @@ impl ReadAhead {
             round.every_rerun_failed &= rerun_failed(&report);
             missed_account |= missed_a_callee(&found, sender, self.coinbase.get().copied());
             round.misses.extend(found);
-            if round.misses.unseen_len(seen) >= DISCOVERY_RETRY_SKIP_MISSES {
+            let unseen = round.misses.unseen_len(seen);
+            if unseen >= DISCOVERY_RETRY_SKIP_MISSES {
                 return Some(round);
             }
             if *round_work_gas >= DISCOVERY_ROUND_RETRY_MAX_GAS {
                 break;
             }
-            match next_slot_answer(answer, &report) {
-                Some(next) if missed_slot => answer = next,
-                _ => break,
+            if !was_site_oracle {
+                let silent_success = matches!(&report, Ok(Ok(r)) if r.is_success());
+                if !tried_site_oracle
+                    && missed_slot
+                    && (rerun_failed(&report)
+                        || (silent_success && unseen < READ_AHEAD_MIN_ROUND_MISSES))
+                    && let Some(oracle) = view.extract_site_oracle(fallback_answer)
+                {
+                    tried_site_oracle = true;
+                    unseen_before_oracle = unseen;
+                    fallback_next_answer = next_slot_answer(fallback_answer, &report);
+                    strategy = MissingSlotStrategy::SiteOracle {
+                        fallback: fallback_answer,
+                        oracle,
+                    };
+                    continue;
+                }
+                match next_slot_answer(fallback_answer, &report) {
+                    Some(next) if missed_slot => {
+                        strategy = MissingSlotStrategy::Constant(next);
+                    }
+                    _ => break,
+                }
+            } else {
+                // If the site-oracle retry succeeded cleanly or incrementally unlocked a batch of
+                // new keys beyond rerun 0, fetch them right away instead of spending another
+                // speculative retry.
+                let oracle_succeeded = matches!(&report, Ok(Ok(r)) if r.is_success());
+                let oracle_added = unseen.saturating_sub(unseen_before_oracle);
+                if oracle_succeeded || oracle_added >= READ_AHEAD_MIN_ROUND_MISSES {
+                    break;
+                }
+                match fallback_next_answer.take() {
+                    Some(next) if missed_slot => {
+                        strategy = MissingSlotStrategy::Constant(next);
+                    }
+                    _ => break,
+                }
             }
         }
-        if !(round.every_rerun_failed && missed_account)
+        if slot_reruns_used >= MAX_DISCOVERY_ROUND_RERUNS
+            || !(round.every_rerun_failed && missed_account)
             || *round_work_gas >= DISCOVERY_ROUND_RETRY_MAX_GAS
         {
             return Some(round);
@@ -7057,6 +7305,18 @@ impl Database for WarmingStore {
         self.check()?;
         self.inner
             .get_storage_value_with_root(address, key, storage_root, hashed_address)
+    }
+
+    fn get_storage_value_at_site(
+        &self,
+        address: Address,
+        key: H256,
+        code_hash: H256,
+        pc: usize,
+    ) -> Result<U256, ethrex_levm::errors::DatabaseError> {
+        self.check()?;
+        self.inner
+            .get_storage_value_at_site(address, key, code_hash, pc)
     }
 
     fn get_block_hash(
@@ -8009,20 +8269,19 @@ impl WarmedTxs {
             total = total
                 .checked_add(ethrex_levm::db::hash_map_table_bytes::<
                     Address,
-                    Vec<(usize, OverlayAccount)>,
+                    OverlayHistory<OverlayAccount>,
                 >(log.accounts.capacity()))?
                 .checked_add(ethrex_levm::db::hash_map_table_bytes::<
                     (Address, H256),
-                    Vec<(usize, U256)>,
+                    OverlayHistory<U256>,
                 >(log.slots.capacity()))?
                 .checked_add(ethrex_levm::db::hash_map_table_bytes::<H256, Code>(
                     log.codes.capacity(),
                 ))?
-                .checked_add(
-                    ethrex_levm::db::hash_map_table_bytes::<Address, Vec<usize>>(
-                        log.cleared_storage.capacity(),
-                    ),
-                )?;
+                .checked_add(ethrex_levm::db::hash_map_table_bytes::<
+                    Address,
+                    OverlayHistory<()>,
+                >(log.cleared_storage.capacity()))?;
             drop(log);
             total = total.checked_add(alloc_size_bound(
                 self.spec_index
@@ -8062,21 +8321,13 @@ impl WarmedTxs {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
             for history in log.accounts.values() {
-                total = total.checked_add(alloc_size_bound(
-                    history
-                        .capacity()
-                        .saturating_mul(core::mem::size_of::<(usize, OverlayAccount)>()),
-                ))?;
+                total = total.checked_add(history.heap_bytes())?;
                 if total > budget {
                     return None;
                 }
             }
             for history in log.slots.values() {
-                total = total.checked_add(alloc_size_bound(
-                    history
-                        .capacity()
-                        .saturating_mul(core::mem::size_of::<(usize, U256)>()),
-                ))?;
+                total = total.checked_add(history.heap_bytes())?;
                 if total > budget {
                     return None;
                 }
@@ -8088,11 +8339,7 @@ impl WarmedTxs {
                 }
             }
             for clears in log.cleared_storage.values() {
-                total = total.checked_add(alloc_size_bound(
-                    clears
-                        .capacity()
-                        .saturating_mul(core::mem::size_of::<usize>()),
-                ))?;
+                total = total.checked_add(clears.heap_bytes())?;
                 if total > budget {
                     return None;
                 }
@@ -8101,12 +8348,7 @@ impl WarmedTxs {
             for shard in &self.spec_index.shards {
                 let s = shard.read().unwrap_or_else(PoisonError::into_inner);
                 for bucket in s.map.values() {
-                    total = total.checked_add(alloc_size_bound(
-                        bucket
-                            .writers
-                            .capacity()
-                            .saturating_mul(core::mem::size_of::<SpecSlotEntry>()),
-                    ))?;
+                    total = total.checked_add(bucket.writers.heap_bytes())?;
                     if total > budget {
                         return None;
                     }
@@ -9859,20 +10101,128 @@ enum MissingAccount {
     CallableStub { sender: Address },
 }
 
+/// Identifies a specific `SLOAD` instruction executing against a contract's storage.
+#[cfg(feature = "rayon")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct StorageSite {
+    address: Address,
+    code_hash: H256,
+    pc: usize,
+}
+
+/// Per-site observation of cached (real) storage hits during a discovery rerun.
+#[cfg(feature = "rayon")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SiteObservation {
+    /// Observed `value` from one cached slot key so far; not yet proven stable across iterations.
+    Single { first_key: H256, value: U256 },
+    /// Observed the identical `value` across at least two distinct cached keys at this `SLOAD`
+    /// site (e.g., identical packed status flags or owner addresses across a batch loop).
+    Stable(U256),
+    /// Observed differing values across distinct cached keys (e.g., linked-list pointers or
+    /// per-item balances): never synthesize from this site.
+    Varying,
+}
+
+/// Bounded per-site hit/miss log collected during the first rerun of a discovery round.
+#[cfg(feature = "rayon")]
+#[derive(Default)]
+struct SiteObservations {
+    hits: SeededHashMap<StorageSite, SiteObservation>,
+    missed: SeededHashSet<StorageSite>,
+}
+
+#[cfg(feature = "rayon")]
+impl SiteObservations {
+    fn record_hit(&mut self, site: StorageSite, key: H256, value: U256) {
+        if let Some(obs) = self.hits.get_mut(&site) {
+            match *obs {
+                SiteObservation::Single {
+                    first_key,
+                    value: prev,
+                } => {
+                    if key != first_key {
+                        *obs = if value == prev {
+                            SiteObservation::Stable(value)
+                        } else {
+                            SiteObservation::Varying
+                        };
+                    }
+                }
+                SiteObservation::Stable(prev) => {
+                    if value != prev {
+                        *obs = SiteObservation::Varying;
+                    }
+                }
+                SiteObservation::Varying => {}
+            }
+        } else if self.hits.len() < MAX_DISCOVERY_SITE_OBSERVATIONS {
+            self.hits.insert(
+                site,
+                SiteObservation::Single {
+                    first_key: key,
+                    value,
+                },
+            );
+        }
+    }
+
+    fn record_miss(&mut self, site: StorageSite) {
+        if self.missed.len() < MAX_DISCOVERY_SITE_OBSERVATIONS {
+            self.missed.insert(site);
+        }
+    }
+
+    /// Returns a per-site stable-value oracle when at least one missed `SLOAD` site in this rerun
+    /// already observed a [`SiteObservation::Stable`] real value differing from `answered`.
+    fn extract_oracle(&self, answered: U256) -> Option<SeededHashMap<StorageSite, U256>> {
+        let relevant = self.missed.iter().any(|site| {
+            matches!(self.hits.get(site), Some(SiteObservation::Stable(val)) if *val != answered)
+        });
+        if !relevant {
+            return None;
+        }
+        let oracle: SeededHashMap<StorageSite, U256> = self
+            .hits
+            .iter()
+            .filter_map(|(&site, obs)| match *obs {
+                SiteObservation::Stable(val) => Some((site, val)),
+                SiteObservation::Single { .. } | SiteObservation::Varying => None,
+            })
+            .collect();
+        (!oracle.is_empty()).then_some(oracle)
+    }
+}
+
+/// Strategy used by a slot rerun inside [`ReadAhead::discovery_round`].
+#[cfg(feature = "rayon")]
+enum MissingSlotStrategy {
+    Constant(U256),
+    SiteOracle {
+        fallback: U256,
+        oracle: SeededHashMap<StorageSite, U256>,
+    },
+}
+
 /// A view of the warming cache that never waits on the store. Keys the cache holds are
 /// answered from it; any other key is recorded and answered as absent (an empty account, a
 /// zero slot, empty code), so the transaction keeps running and asks for the keys it reads
 /// next instead of stopping for each one. A transaction makes most of its reads one after
 /// another, each waiting on the disk; a pass over this view finds them a few at a time per
 /// dependency step, and the found keys are then fetched together. A read-ahead retry answers
-/// missing slots with a non-zero value instead, and missing accounts as callable stubs (see
-/// [`ReadAhead::discovery_round`]); the view never writes an answer into the cache.
+/// missing slots with a non-zero value or a per-site stable-hit oracle instead, and missing
+/// accounts as callable stubs (see [`ReadAhead::discovery_round`]); the view never writes an
+/// answer into the cache.
 #[cfg(feature = "rayon")]
 struct DiscoveryDb {
     cache: Arc<dyn Database>,
     misses: std::sync::Mutex<WarmMisses>,
-    /// What a storage slot the cache lacks reads as.
+    /// What a storage slot the cache lacks reads as when no per-site oracle entry applies.
     missing_slot: U256,
+    /// Optional per-site stable-hit observations collected during rerun 0 of a discovery round.
+    site_observations: Option<std::sync::Mutex<SiteObservations>>,
+    /// Optional per-site stable-hit oracle used on a targeted retry rerun.
+    site_oracle: Option<SeededHashMap<StorageSite, U256>>,
     /// What an account the cache lacks reads as.
     missing_account: MissingAccount,
     /// Whether the view has answered anything the cache lacks (a slot, an account, a bytecode or
@@ -9895,6 +10245,8 @@ impl DiscoveryDb {
             cache,
             misses: std::sync::Mutex::new(WarmMisses::default()),
             missing_slot: U256::zero(),
+            site_observations: None,
+            site_oracle: None,
             missing_account: MissingAccount::Absent,
             answered_synthetic: AtomicBool::new(false),
             observed_reads: AtomicUsize::new(0),
@@ -9920,6 +10272,37 @@ impl DiscoveryDb {
             missing_slot,
             ..Self::new(cache)
         }
+    }
+
+    /// Like [`Self::answering_missing_slots`], while also recording per-`SLOAD`-site cached hit
+    /// stability so a follow-up retry can synthesize repeated constant guard values (such as
+    /// packed status flags or `owner == msg.sender` checks) without hardcoded contracts.
+    fn answering_missing_slots_tracking_sites(
+        cache: Arc<dyn Database>,
+        missing_slot: U256,
+    ) -> Self {
+        Self {
+            missing_slot,
+            site_observations: Some(std::sync::Mutex::new(SiteObservations::default())),
+            ..Self::new(cache)
+        }
+    }
+
+    /// This view, answering missing storage slots whose `SLOAD` site has a stable entry in
+    /// `oracle` with that entry (unless it equals the raw slot key, avoiding self-pointer loops),
+    /// falling back to [`Self::missing_slot`] otherwise.
+    fn with_site_oracle(mut self, oracle: SeededHashMap<StorageSite, U256>) -> Self {
+        self.site_oracle = Some(oracle);
+        self
+    }
+
+    fn extract_site_oracle(&self, answered: U256) -> Option<SeededHashMap<StorageSite, U256>> {
+        let obs = self
+            .site_observations
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        obs.extract_oracle(answered)
     }
 
     /// This view, answering the accounts the cache lacks other than `sender` as callable stubs
@@ -10017,6 +10400,51 @@ impl Database for DiscoveryDb {
             misses.slots.insert((address, key));
         });
         self.answered_synthetic.store(true, Ordering::Relaxed);
+        Ok(self.missing_slot)
+    }
+
+    fn get_storage_value_at_site(
+        &self,
+        address: Address,
+        key: H256,
+        code_hash: H256,
+        pc: usize,
+    ) -> Result<U256, ethrex_levm::errors::DatabaseError> {
+        let site = StorageSite {
+            address,
+            code_hash,
+            pc,
+        };
+        if let Some((value, resident)) =
+            self.cache.cached_storage_value_with_residency(address, key)
+        {
+            if resident {
+                self.observed_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(observations) = &self.site_observations {
+                let mut obs = observations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                obs.record_hit(site, key, value);
+            }
+            return Ok(value);
+        }
+        self.record(|misses| {
+            misses.slots.insert((address, key));
+        });
+        self.answered_synthetic.store(true, Ordering::Relaxed);
+        if let Some(observations) = &self.site_observations {
+            let mut obs = observations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            obs.record_miss(site);
+        }
+        if let Some(oracle) = &self.site_oracle
+            && let Some(&predicted) = oracle.get(&site)
+            && predicted != U256::from_big_endian(key.as_bytes())
+        {
+            return Ok(predicted);
+        }
         Ok(self.missing_slot)
     }
 
@@ -28182,6 +28610,185 @@ mod reuse_tests {
 
     #[cfg(feature = "rayon")]
     #[test]
+    fn overlay_db_get_storage_value_with_root_preserves_hint_handles_sentinel_and_clears() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct RootTrackingBase {
+            parent_root: H256,
+            parent_hashed: H256,
+            rooted_calls: AtomicUsize,
+            plain_calls: AtomicUsize,
+        }
+        impl Database for RootTrackingBase {
+            fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+                if address == pool() {
+                    return Ok(AccountState {
+                        nonce: 1,
+                        balance: U256::from(100),
+                        storage_root: self.parent_root,
+                        code_hash: *EMPTY_KECCAK_HASH,
+                    });
+                }
+                Ok(AccountState::default())
+            }
+            fn get_account_state_with_root_hint(
+                &self,
+                address: Address,
+            ) -> Result<ethrex_levm::db::AccountStateWithHint, DatabaseError> {
+                let state = self.get_account_state(address)?;
+                if address == pool() {
+                    return Ok((state, Some((self.parent_root, Some(self.parent_hashed)))));
+                }
+                Ok((state, Some((*EMPTY_TRIE_HASH, None))))
+            }
+            fn get_storage_value(
+                &self,
+                _address: Address,
+                key: H256,
+            ) -> Result<U256, DatabaseError> {
+                self.plain_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(U256::from(1000 + u64::from(key.0[31])))
+            }
+            fn get_storage_value_with_root(
+                &self,
+                _address: Address,
+                key: H256,
+                storage_root: H256,
+                hashed_address: Option<H256>,
+            ) -> Result<U256, DatabaseError> {
+                assert_eq!(storage_root, self.parent_root);
+                assert_eq!(hashed_address, Some(self.parent_hashed));
+                self.rooted_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(U256::from(1000 + u64::from(key.0[31])))
+            }
+            fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(ChainConfig::default())
+            }
+            fn get_account_code(&self, _: H256) -> Result<Code, DatabaseError> {
+                Ok(Code::default())
+            }
+            fn get_code_metadata(
+                &self,
+                _: H256,
+            ) -> Result<ethrex_common::types::CodeMetadata, DatabaseError> {
+                Ok(ethrex_common::types::CodeMetadata { length: 0 })
+            }
+        }
+
+        let parent_root = H256::repeat_byte(0x42);
+        let parent_hashed = H256::repeat_byte(0x77);
+        let base_raw = Arc::new(RootTrackingBase {
+            parent_root,
+            parent_hashed,
+            rooted_calls: AtomicUsize::new(0),
+            plain_calls: AtomicUsize::new(0),
+        });
+        let base: Arc<dyn Database> = base_raw.clone();
+        let overlay = Arc::new(CommittedOverlay::default());
+
+        let slot_a = H256::from_low_u64_be(1);
+        let slot_b = H256::from_low_u64_be(2);
+
+        // Commit 1: modify `pool()`'s balance and `slot_a` (NOT cleared).
+        let modified_acct = OverlayAccount {
+            nonce: 2,
+            balance: U256::from(250),
+            code_hash: *EMPTY_KECCAK_HASH,
+            has_storage: true,
+            exists: true,
+            destroyed: false,
+        };
+        overlay.publish(
+            &[(pool(), modified_acct)],
+            &[((pool(), slot_a), U256::from(777))],
+            &[],
+        );
+
+        let view1 = OverlayDb::new(base.clone(), overlay.clone(), 1);
+        // Modified slot hits overlay directly without calling base.
+        assert_eq!(
+            view1
+                .get_storage_value_with_root(pool(), slot_a, parent_root, Some(parent_hashed))
+                .unwrap(),
+            U256::from(777)
+        );
+        assert_eq!(base_raw.rooted_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(base_raw.plain_calls.load(Ordering::Relaxed), 0);
+
+        // Untouched slot on overlaid account preserves real parent `(storage_root, hashed_address)`
+        // hint instead of stripping it to plain `get_storage_value`.
+        assert_eq!(
+            view1
+                .get_storage_value_with_root(pool(), slot_b, parent_root, Some(parent_hashed))
+                .unwrap(),
+            U256::from(1002)
+        );
+        assert_eq!(base_raw.rooted_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(base_raw.plain_calls.load(Ordering::Relaxed), 0);
+
+        // Direct caller passing `OverlayAccount`'s synthetic sentinel root safely falls back to
+        // plain `base.get_storage_value` without asserting or corrupting the root.
+        assert_eq!(
+            view1
+                .get_storage_value_with_root(pool(), slot_b, OVERLAY_SENTINEL_STORAGE_ROOT, None)
+                .unwrap(),
+            U256::from(1002)
+        );
+        assert_eq!(base_raw.plain_calls.load(Ordering::Relaxed), 1);
+
+        // Commit 2: destroy/clear `pool()` (`SELFDESTRUCT` / EIP-6780); Commit 3: recreate `slot_a`.
+        let destroyed = OverlayAccount {
+            nonce: 0,
+            balance: U256::zero(),
+            code_hash: *EMPTY_KECCAK_HASH,
+            has_storage: false,
+            exists: false,
+            destroyed: true,
+        };
+        overlay.publish(&[(pool(), destroyed)], &[], &[]);
+        overlay.publish(
+            &[(pool(), modified_acct)],
+            &[((pool(), slot_a), U256::from(999))],
+            &[],
+        );
+
+        let view2 = OverlayDb::new(base.clone(), overlay.clone(), 2);
+        assert_eq!(
+            view2
+                .get_storage_value_with_root(pool(), slot_a, parent_root, Some(parent_hashed))
+                .unwrap(),
+            U256::zero()
+        );
+        assert_eq!(
+            view2
+                .get_storage_value_with_root(pool(), slot_b, parent_root, Some(parent_hashed))
+                .unwrap(),
+            U256::zero()
+        );
+
+        let view3 = OverlayDb::new(base, overlay, 3);
+        assert_eq!(
+            view3
+                .get_storage_value_with_root(pool(), slot_a, parent_root, Some(parent_hashed))
+                .unwrap(),
+            U256::from(999)
+        );
+        assert_eq!(
+            view3
+                .get_storage_value_with_root(pool(), slot_b, parent_root, Some(parent_hashed))
+                .unwrap(),
+            U256::zero()
+        );
+        // None of the cleared/recreated reads fell through to base.
+        assert_eq!(base_raw.rooted_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(base_raw.plain_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
     fn try_claim_stale_releases_both_locks_before_dropping_retired_tx() {
         let slots = Arc::new(WarmedTxs::new(2));
         let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -29618,9 +30225,21 @@ mod read_ahead_retry_tests {
     /// Reverts unless slot 0 holds [`CONFIG`], stops unless slot 1 holds [`CONFIG`] + 1, then
     /// reads slots 2 to [`ITEMS`].
     const LATE_LOOP: Address = Address::repeat_byte(19);
-    /// For each slot `i` from 0 to [`GUARD_SLOTS`] - 1, reverts unless it holds [`CONFIG`]: a
-    /// chain of guards, each found only once the one before it passes.
+    /// For each slot `i` from 0 to [`GUARD_SLOTS`] - 1, reverts unless it holds [`CONFIG`] + `i`:
+    /// a chain of distinct guards, each found only once the one before it passes and not
+    /// predictable from earlier iterations' values.
     const GUARD_CHAIN: Address = Address::repeat_byte(20);
+    /// For each item `i` in `0..64`, reverts unless `sload(2*i) >> 64 & 0xff == 1` and
+    /// `sload(2*i + 1) == caller`: reproduces real Mainnet batch-claim loops (e.g. `blk=26638784`
+    /// and `blk=26636775`) whose guards fail on both `1` and `0` synthetic answers.
+    const PACKED_STATUS_OWNER_LOOP: Address = Address::repeat_byte(21);
+    /// For each item `i` in `0..64`, stops cleanly (no revert) unless `sload(2*i) == 1 << 64`,
+    /// then reads `sload(2*i + 1)`: reproduces silent early-exit / `try-catch` batch loops.
+    const SILENT_EARLY_EXIT_LOOP: Address = Address::repeat_byte(22);
+    /// Linked-list walk `cur = 1; while cur != 0 { cur = sload(cur); }` where each cached node
+    /// holds a distinct next pointer: verifies the per-site oracle refuses varying sites and never
+    /// creates synthetic self-loops.
+    const LINKED_LIST_LOOP: Address = Address::repeat_byte(23);
     /// What the guards of [`CONFIG_GUARD`], [`LATE_LOOP`] and [`GUARD_CHAIN`] require.
     const CONFIG: u8 = 0x2a;
     const GUARD_SLOTS: u8 = 8;
@@ -29821,19 +30440,21 @@ mod read_ahead_retry_tests {
             assert_eq!(code[38], 0x5b, "revert jump destination");
             Bytes::from(code)
         } else if address == GUARD_CHAIN {
-            // for i in 0..GUARD_SLOTS { if sload(i) != CONFIG { revert } } stop
+            // for i in 0..GUARD_SLOTS { if sload(i) != CONFIG + i { revert } } stop
             let code = vec![
                 0x60,
                 0x00,
                 0x5b,
                 0x80,
                 0x54,
+                0x81,
                 0x60,
                 CONFIG,
+                0x01,
                 0x14,
                 0x15,
                 0x60,
-                0x17,
+                0x19,
                 0x57,
                 0x60,
                 0x01,
@@ -29853,7 +30474,71 @@ mod read_ahead_retry_tests {
                 0xfd,
             ];
             assert_eq!(code[2], 0x5b, "loop jump destination");
-            assert_eq!(code[23], 0x5b, "revert jump destination");
+            assert_eq!(code[25], 0x5b, "revert jump destination");
+            Bytes::from(code)
+        } else if address == PACKED_STATUS_OWNER_LOOP {
+            // for i in 0..64:
+            //   if ((sload(2*i) >> 64) & 0xff) != 1 { revert }
+            //   if sload(2*i + 1) != caller { revert }
+            // stop
+            let mut code = Vec::new();
+            code.extend_from_slice(&[0x60, 0x00]); // PUSH1 0 (i = 0)
+            let loop_dest = code.len() as u8;
+            code.push(0x5b); // JUMPDEST
+            // base = 2*i: DUP1 DUP1 ADD
+            code.extend_from_slice(&[0x80, 0x80, 0x01]);
+            // DUP1 SLOAD (val_status, base, i)
+            code.extend_from_slice(&[0x80, 0x54]);
+            // PUSH1 64 SHR PUSH1 0xff AND PUSH1 1 EQ ISZERO
+            code.extend_from_slice(&[0x60, 0x40, 0x1c, 0x60, 0xff, 0x16, 0x60, 0x01, 0x14, 0x15]);
+            let rev1_patch = code.len() + 1;
+            code.extend_from_slice(&[0x60, 0x00, 0x57]); // PUSH1 rev, JUMPI
+            // PUSH1 1 ADD SLOAD CALLER EQ ISZERO
+            code.extend_from_slice(&[0x60, 0x01, 0x01, 0x54, 0x33, 0x14, 0x15]);
+            let rev2_patch = code.len() + 1;
+            code.extend_from_slice(&[0x60, 0x00, 0x57]); // PUSH1 rev, JUMPI
+            // i = i + 1; if 64 > i { jump loop_dest }
+            code.extend_from_slice(&[0x60, 0x01, 0x01, 0x80, 0x60, 0x40, 0x11]);
+            code.extend_from_slice(&[0x60, loop_dest, 0x57, 0x00]); // PUSH1 loop, JUMPI, STOP
+            let rev_dest = code.len() as u8;
+            code.extend_from_slice(&[0x5b, 0x60, 0x00, 0x80, 0xfd]); // JUMPDEST, REVERT(0, 0)
+            code[rev1_patch] = rev_dest;
+            code[rev2_patch] = rev_dest;
+            Bytes::from(code)
+        } else if address == SILENT_EARLY_EXIT_LOOP {
+            // for i in 0..64:
+            //   if ((sload(2*i) >> 64) & 0xff) != 1 { stop }
+            //   pop(sload(2*i + 1))
+            // stop
+            let mut code = Vec::new();
+            code.extend_from_slice(&[0x60, 0x00]);
+            let loop_dest = code.len() as u8;
+            code.push(0x5b);
+            code.extend_from_slice(&[0x80, 0x80, 0x01, 0x80, 0x54]);
+            code.extend_from_slice(&[0x60, 0x40, 0x1c, 0x60, 0xff, 0x16, 0x60, 0x01, 0x14, 0x15]);
+            let stop_patch = code.len() + 1;
+            code.extend_from_slice(&[0x60, 0x00, 0x57]);
+            code.extend_from_slice(&[0x60, 0x01, 0x01, 0x54, 0x50]);
+            code.extend_from_slice(&[0x60, 0x01, 0x01, 0x80, 0x60, 0x40, 0x11]);
+            code.extend_from_slice(&[0x60, loop_dest, 0x57]);
+            let stop_dest = code.len() as u8;
+            code.extend_from_slice(&[0x5b, 0x00]); // JUMPDEST, STOP
+            code[stop_patch] = stop_dest;
+            Bytes::from(code)
+        } else if address == LINKED_LIST_LOOP {
+            // cur = 1; while cur != 0 { cur = sload(cur); } stop
+            let mut code = Vec::new();
+            code.extend_from_slice(&[0x60, 0x01]);
+            let loop_dest = code.len() as u8;
+            code.push(0x5b);
+            code.extend_from_slice(&[0x80, 0x15]); // DUP1 ISZERO
+            let stop_patch = code.len() + 1;
+            code.extend_from_slice(&[0x60, 0x00, 0x57]);
+            code.push(0x54); // SLOAD
+            code.extend_from_slice(&[0x60, loop_dest, 0x56]); // JUMP loop_dest
+            let stop_dest = code.len() as u8;
+            code.extend_from_slice(&[0x5b, 0x00]);
+            code[stop_patch] = stop_dest;
             Bytes::from(code)
         } else if in_range(address, FIRST_CALLEE) {
             // sload(0); sload(1); stop
@@ -29943,10 +30628,24 @@ mod read_ahead_retry_tests {
                     U256::from(3)
                 } else if address == GUARDED && key == 0 {
                     U256::one()
-                } else if ((address == CONFIG_GUARD || address == LATE_LOOP) && key == 0)
-                    || (address == GUARD_CHAIN && key < u64::from(GUARD_SLOTS))
-                {
+                } else if (address == CONFIG_GUARD || address == LATE_LOOP) && key == 0 {
                     U256::from(CONFIG)
+                } else if address == GUARD_CHAIN && key < u64::from(GUARD_SLOTS) {
+                    U256::from(u64::from(CONFIG) + key)
+                } else if (address == PACKED_STATUS_OWNER_LOOP || address == SILENT_EARLY_EXIT_LOOP)
+                    && key < 128
+                {
+                    if key.is_multiple_of(2) {
+                        U256::one() << 64
+                    } else {
+                        U256::from_big_endian(SENDER.as_bytes())
+                    }
+                } else if address == LINKED_LIST_LOOP && (1..=4).contains(&key) {
+                    if key < 4 {
+                        U256::from(key + 1)
+                    } else {
+                        U256::zero()
+                    }
                 } else if address == LATE_LOOP && key == 1 {
                     U256::from(CONFIG + 1)
                 } else if address == ALWAYS_INVALID {
@@ -29983,6 +30682,9 @@ mod read_ahead_retry_tests {
                 CONFIG_GUARD,
                 LATE_LOOP,
                 GUARD_CHAIN,
+                PACKED_STATUS_OWNER_LOOP,
+                SILENT_EARLY_EXIT_LOOP,
+                LINKED_LIST_LOOP,
                 Address::from_low_u64_be(FIRST_CALLEE + 1),
             ]
             .into_iter()
@@ -31871,6 +32573,217 @@ mod read_ahead_retry_tests {
             MAX_READ_AHEAD_ROUNDS.min(1 + FAILED_LOW_YIELD_ROUNDS + 1)
         );
         assert!(found >= READ_AHEAD_MIN_ROUND_MISSES);
+    }
+
+    /// Reproduces `blk=26638784` / `blk=26636775`: a batch loop guarding each item with both a
+    /// packed high-byte status (`(val >> 64) & 0xff == 1`) and `owner == msg.sender`, where both
+    /// `1` and `0` synthetic answers revert. Once at least two items are already cached (as in
+    /// Core-0 Tier-3 after `READ_AHEAD_AFTER_COLD_READS`), the per-site stable-hit oracle SHALL
+    /// unlock all remaining items in a single round and single retry; even starting completely
+    /// cold, it SHALL learn the stable values within the first rounds and unlock the full loop.
+    #[test]
+    fn site_oracle_unlocks_packed_status_and_owner_batch_loop() {
+        // 1. Core-0 Tier-3 regime: first 3 items (6 slots) already cached by Core 0.
+        let cache_warm_prefix = cache(PACKED_STATUS_OWNER_LOOP);
+        for slot in 0..6u64 {
+            let _ = cache_warm_prefix
+                .get_storage_value(PACKED_STATUS_OWNER_LOOP, H256::from_low_u64_be(slot))
+                .unwrap();
+        }
+        let tx = call(PACKED_STATUS_OWNER_LOOP, 5_000_000);
+        let read_ahead = new_read_ahead();
+        let found = read_ahead_until(
+            &read_ahead,
+            &cache_warm_prefix,
+            &tx,
+            MAX_READ_AHEAD_ROUNDS,
+            &|| false,
+        );
+        assert_eq!(
+            found,
+            128 - 6,
+            "all 61 remaining items (122 slots) unlocked"
+        );
+        assert_eq!(stat(&read_ahead.stats.rounds), 1, "single parallel round");
+        assert_eq!(
+            stat(&read_ahead.stats.retries),
+            1,
+            "single site-oracle retry"
+        );
+
+        // 2. Completely cold start (upfront heavy discovery regime): learns both stable sites
+        // across the first few rounds and unlocks all 128 slots without bailing out.
+        let cache_cold = cache(PACKED_STATUS_OWNER_LOOP);
+        let read_ahead_cold = new_read_ahead();
+        let found_cold = read_ahead_until(
+            &read_ahead_cold,
+            &cache_cold,
+            &tx,
+            MAX_READ_AHEAD_ROUNDS,
+            &|| false,
+        );
+        assert_eq!(found_cold, 128, "all 64 items discovered from cold start");
+    }
+
+    /// Reproduces `blk=26631711` (`retr=0`): a batch loop that exits cleanly (`STOP`, no revert)
+    /// when a synthetic slot fails a packed-status check. Even though rerun 0 succeeds, the
+    /// per-site stable-hit oracle SHALL trigger when a missed site has a stable differing prior
+    /// hit, unlocking all remaining items in one round.
+    #[test]
+    fn site_oracle_unlocks_silent_early_exit_loop() {
+        let cache = cache(SILENT_EARLY_EXIT_LOOP);
+        for slot in 0..4u64 {
+            let _ = cache
+                .get_storage_value(SILENT_EARLY_EXIT_LOOP, H256::from_low_u64_be(slot))
+                .unwrap();
+        }
+        let tx = call(SILENT_EARLY_EXIT_LOOP, 5_000_000);
+        let read_ahead = new_read_ahead();
+        let found = read_ahead_until(&read_ahead, &cache, &tx, MAX_READ_AHEAD_ROUNDS, &|| false);
+        assert_eq!(
+            found,
+            128 - 4,
+            "all 62 remaining items (124 slots) unlocked"
+        );
+        assert_eq!(stat(&read_ahead.stats.rounds), 1);
+        assert_eq!(stat(&read_ahead.stats.retries), 1);
+    }
+
+    /// A linked-list walk whose cached nodes hold distinct next pointers (`1 -> 2 -> 3`) SHALL
+    /// classify the `SLOAD` site as `Varying`, refuse to build a site oracle, and fall straight
+    /// through the standard `1 -> 0` ladder without inserting a site-oracle retry.
+    #[test]
+    fn site_oracle_ignores_varying_linked_list_pointers() {
+        let cache = cache(LINKED_LIST_LOOP);
+        // Pre-warm nodes 1 -> 2 and 2 -> 3 (two distinct keys with different values at same PC).
+        let _ = cache
+            .get_storage_value(LINKED_LIST_LOOP, H256::from_low_u64_be(1))
+            .unwrap();
+        let _ = cache
+            .get_storage_value(LINKED_LIST_LOOP, H256::from_low_u64_be(2))
+            .unwrap();
+        let tx = call(LINKED_LIST_LOOP, 200_000);
+        // Directly verify rerun 0 records the site as Varying and extracts no site oracle.
+        let view = Arc::new(DiscoveryDb::answering_missing_slots_tracking_sites(
+            cache.clone(),
+            U256::one(),
+        ));
+        let config = EVMConfig::new_from_chain_config(&chain_config(), &header());
+        let _ = LEVM::run_tx_in_block_for_discovery(
+            &tx,
+            SENDER,
+            &header(),
+            &mut GeneralizedDatabase::new(view.clone()),
+            VMType::L1,
+            U256::zero(),
+            &mut VmScratch::new(),
+            true,
+            true,
+            &NativeCrypto,
+            config,
+            1,
+            None,
+            None,
+            &view,
+        );
+        assert!(
+            view.extract_site_oracle(U256::one()).is_none(),
+            "varying linked-list pointers must never yield a site oracle"
+        );
+
+        let read_ahead = new_read_ahead();
+        let (misses, charges) = round_reports(&read_ahead, &cache, &tx);
+        let misses = misses.expect("round completes");
+        assert!(
+            misses
+                .slots
+                .contains(&(LINKED_LIST_LOOP, H256::from_low_u64_be(3))),
+            "discovers node 3 cleanly"
+        );
+        let answers: Vec<U256> = charges.iter().map(|(_, _, ans)| *ans).collect();
+        assert_eq!(
+            answers,
+            vec![U256::one(), U256::zero()],
+            "must skip site-oracle retry and go straight from 1 to 0"
+        );
+    }
+
+    /// Verifies [`SiteObservations`] transitions (`Single` -> `Stable` -> `Varying`), duplicate
+    /// key non-promotion, identical-to-answer suppression, and the self-pointer safety guard in
+    /// [`DiscoveryDb::get_storage_value_at_site`].
+    #[test]
+    fn site_observations_state_machine_and_self_pointer_guard() {
+        let site = StorageSite {
+            address: PACKED_STATUS_OWNER_LOOP,
+            code_hash: H256::repeat_byte(0x11),
+            pc: 42,
+        };
+        let k1 = H256::from_low_u64_be(10);
+        let k2 = H256::from_low_u64_be(20);
+        let k3 = H256::from_low_u64_be(30);
+        let stable_val = U256::from(0xdead_beefu64);
+
+        let mut obs = SiteObservations::default();
+        obs.record_hit(site, k1, stable_val);
+        obs.record_miss(site);
+        assert!(
+            obs.extract_oracle(U256::one()).is_none(),
+            "single hit is not stable"
+        );
+
+        // Re-reading the same key must NOT promote Single -> Stable.
+        obs.record_hit(site, k1, stable_val);
+        assert!(
+            obs.extract_oracle(U256::one()).is_none(),
+            "same key does not promote"
+        );
+
+        // Second distinct key with identical value promotes to Stable.
+        obs.record_hit(site, k2, stable_val);
+        let oracle = obs
+            .extract_oracle(U256::one())
+            .expect("two distinct keys with same value produce oracle");
+        assert_eq!(oracle.get(&site), Some(&stable_val));
+        assert!(
+            obs.extract_oracle(stable_val).is_none(),
+            "suppresses retry when stable value already matches constant answer"
+        );
+
+        // Differing third key transitions to Varying and disables oracle.
+        obs.record_hit(site, k3, U256::from(999u64));
+        assert!(
+            obs.extract_oracle(U256::one()).is_none(),
+            "varying site clears oracle"
+        );
+
+        // Self-pointer guard: oracle value equal to the raw storage key falls back to missing_slot.
+        let mut self_ptr_oracle = SeededHashMap::default();
+        let key_self = H256::from_low_u64_be(77);
+        self_ptr_oracle.insert(site, U256::from(77u64));
+        let view =
+            DiscoveryDb::answering_missing_slots(cache(PACKED_STATUS_OWNER_LOOP), U256::from(5u64))
+                .with_site_oracle(self_ptr_oracle);
+        let got_self = view
+            .get_storage_value_at_site(site.address, key_self, site.code_hash, site.pc)
+            .unwrap();
+        assert_eq!(
+            got_self,
+            U256::from(5u64),
+            "self-pointer falls back to missing_slot"
+        );
+        let got_other = view
+            .get_storage_value_at_site(
+                site.address,
+                H256::from_low_u64_be(78),
+                site.code_hash,
+                site.pc,
+            )
+            .unwrap();
+        assert_eq!(
+            got_other,
+            U256::from(77u64),
+            "non-self key uses oracle value"
+        );
     }
 
     /// Keys whose fetch failed, so the cache still lacks them, SHALL not count again in a
@@ -35995,6 +36908,78 @@ mod read_ahead_retry_tests {
             "previously seen keys must not suppress the retry ladder"
         );
         assert!(stat(&ra.stats.retries) >= 1);
+    }
+
+    #[test]
+    fn overlay_history_inline_one_and_multi_commit_snapshots() {
+        let mut hist = OverlayHistory::One(2, U256::from(20));
+        assert_eq!(hist.heap_bytes(), 0, "inline One has zero heap allocation");
+        assert_eq!(hist.latest(1), None);
+        assert_eq!(hist.latest(2), Some((2, U256::from(20))));
+        assert_eq!(hist.latest(9), Some((2, U256::from(20))));
+
+        // Same commit_id overwrites inline without heap allocation.
+        hist.push_or_update(2, U256::from(25));
+        assert_eq!(hist.heap_bytes(), 0);
+        assert_eq!(hist.latest(2), Some((2, U256::from(25))));
+
+        // Distinct commit_id transitions to Many and preserves point-in-time queries.
+        hist.push_or_update(5, U256::from(50));
+        assert!(hist.heap_bytes() > 0);
+        assert_eq!(hist.latest(1), None);
+        assert_eq!(hist.latest(2), Some((2, U256::from(25))));
+        assert_eq!(hist.latest(4), Some((2, U256::from(25))));
+        assert_eq!(hist.latest(5), Some((5, U256::from(50))));
+        // Same-cid overwrite on Many updates tail in place.
+        hist.push_or_update(5, U256::from(55));
+        assert_eq!(hist.latest(5), Some((5, U256::from(55))));
+        assert_eq!(hist.latest(4), Some((2, U256::from(25))));
+    }
+
+    #[test]
+    fn spec_slot_writers_inline_one_insert_retain_remove() {
+        let e = |tx_idx: u32, v: u64| SpecSlotEntry {
+            tx_idx,
+            pub_gen: 1,
+            sender: Address::from_low_u64_be(u64::from(tx_idx)),
+            val: U256::from(v),
+        };
+        let mut w = SpecSlotWriters::One(e(5, 50));
+        assert_eq!(w.len(), 1);
+        assert_eq!(w.heap_bytes(), 0);
+        // Insert before -> transitions to Many in sorted order.
+        w.insert(0, e(2, 20));
+        assert_eq!(w.len(), 2);
+        assert!(w.heap_bytes() > 0);
+        assert_eq!(w.as_slice()[0].tx_idx, 2);
+        assert_eq!(w.as_slice()[1].tx_idx, 5);
+        assert_eq!(w.remove(0).map(|x| x.tx_idx), Some(2));
+        assert_eq!(w.len(), 1);
+        w.retain(|x| x.tx_idx > 10);
+        assert!(w.is_empty());
+
+        // Retain/remove directly on inline One transitions cleanly to Empty without allocating.
+        let mut single = SpecSlotWriters::One(e(3, 30));
+        single.retain(|x| x.tx_idx == 3);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single.remove(0).map(|x| x.tx_idx), Some(3));
+        assert!(single.is_empty());
+        assert_eq!(single.heap_bytes(), 0);
+        single.insert(0, e(7, 70));
+        assert_eq!(single.len(), 1);
+        assert_eq!(single.heap_bytes(), 0);
+        // Rejecting inline One via retain transitions directly to Empty with zero allocation.
+        single.retain(|_| false);
+        assert!(single.is_empty());
+        assert_eq!(single.heap_bytes(), 0);
+
+        // Many emptied via retain preserves allocated capacity (charged by heap_bytes) and accepts
+        // reinsertion cleanly (e.g. bucket retained for an outstanding omission range).
+        assert!(w.is_empty());
+        assert!(w.heap_bytes() > 0);
+        w.insert(0, e(9, 90));
+        assert_eq!(w.len(), 1);
+        assert_eq!(w.as_slice()[0].tx_idx, 9);
     }
 
     static TEST_WARMED_TXS_RECYCLER_LOCK: Mutex<()> = Mutex::new(());

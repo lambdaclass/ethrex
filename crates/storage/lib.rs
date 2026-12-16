@@ -217,8 +217,8 @@ pub fn is_ethrexdb_artifact_filename(name: &str) -> bool {
             .is_some_and(is_uuid_str)
 }
 
-/// Validates a RocksDB `block_cache_size` (or `ETHREXDB_ROCKS_COLD_CACHE_BYTES`) against RocksDB's
-/// exact open-time bounds before any destructive datadir transition can run.
+/// Validates a RocksDB `block_cache_size` against RocksDB's exact open-time bounds before any
+/// destructive datadir transition can run.
 pub fn validate_rocksdb_block_cache_size(block_cache_size: usize) -> Result<(), error::StoreError> {
     #[cfg(feature = "rocksdb")]
     {

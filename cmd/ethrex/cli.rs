@@ -1947,7 +1947,7 @@ async fn import_chain_v2_bounded(
     if remaining.len() > max_unsealed {
         if !allow_partial {
             return Err(ChainError::Custom(format!(
-                "chain file has {} non-canonical blocks which exceeds EthrexDB's atomic rollback window ({} blocks); refusing partial canonical advance on failure (raise ETHREXDB_RING_CAPACITY or set ETHREX_IMPORT_ALLOW_PARTIAL=1 for resumable chunked import)",
+                "chain file has {} non-canonical blocks which exceeds EthrexDB's atomic rollback window ({} blocks); refusing partial canonical advance on failure (set ETHREX_IMPORT_ALLOW_PARTIAL=1 for resumable chunked import)",
                 remaining.len(),
                 max_unsealed
             )));

@@ -32,7 +32,12 @@ use crate::{
     utils::{size_offset_to_usize, u256_to_usize},
     vm::VM,
 };
-use ethrex_common::{types::Fork, utils::u256_to_h256};
+use ethrex_common::{
+    Address, H256, U256,
+    seeded_hash::{SeededHashMap, SeededHashSet},
+    types::Fork,
+    utils::u256_to_h256,
+};
 use std::slice;
 
 /// Implementation for the `POP` opcode.
@@ -270,45 +275,72 @@ impl OpcodeHandler for OpSLoadHandler {
         let tx_epoch = vm.tx_epoch;
         let fork = vm.env.config.fork;
 
-        // Single-lookup fast path for slots already resident in `account.storage.entries`.
-        if let Some(account) = vm.db.current_accounts_state.get_mut(&address)
-            && let Some(entry) = account.storage.entries.get_mut(&key)
-        {
-            let was_warm_entry = entry.is_warm(tx_epoch);
-            let pre_warmed = !was_warm_entry
-                && vm.substate.has_access_list_slots
-                && vm.substate.is_slot_accessed(&address, &key);
-            let was_cold = !was_warm_entry && !pre_warmed;
+        // Single-lookup fast path for BOTH resident and cold-in-block storage slots: avoids
+        // repeating `current_accounts_state` HashMap probes across the miss -> fetch -> insert
+        // path while preserving exact gas, BAL, validation_observer, and journal ordering.
+        if let Some(account) = vm.db.current_accounts_state.get_mut(&address) {
+            if let Some(entry) = account.storage.entries.get_mut(&key) {
+                let was_warm_entry = entry.is_warm(tx_epoch);
+                let pre_warmed = !was_warm_entry
+                    && vm.substate.has_access_list_slots
+                    && vm.substate.is_slot_accessed(&address, &key);
+                let was_cold = !was_warm_entry && !pre_warmed;
 
-            vm.current_call_frame
-                .increase_consumed_gas(gas_cost::sload(was_cold, fork)?)?;
+                vm.current_call_frame
+                    .increase_consumed_gas(gas_cost::sload(was_cold, fork)?)?;
 
-            entry.sync_epoch(tx_epoch);
-            entry.flags |= SLOT_FLAG_WARM;
-            if was_cold && !vm.substate.checkpoints.is_empty() {
-                vm.substate
-                    .journal
-                    .push(crate::vm::SubstateJournalEntry::AccessedSlot(address, key));
+                entry.sync_epoch(tx_epoch);
+                entry.flags |= SLOT_FLAG_WARM;
+                if was_cold && !vm.substate.checkpoints.is_empty() {
+                    vm.substate
+                        .journal
+                        .push(crate::vm::SubstateJournalEntry::AccessedSlot(address, key));
+                }
+                let value = entry.current;
+                if (entry.flags & SLOT_FLAG_READ_RECORDED) == 0
+                    && !vm.db.reads_paused
+                    && let Some(reads) = vm.db.tx_reads.as_mut()
+                {
+                    reads.slots.entry((address, key)).or_insert(value);
+                    entry.flags |= SLOT_FLAG_READ_RECORDED;
+                }
+
+                // Record to BAL AFTER gas check passes per EIP-7928
+                if let Some(recorder) = vm.db.bal_recorder.as_mut() {
+                    recorder.record_storage_read(address, storage_slot_key);
+                }
+
+                // EIP-8141 mempool validation-trace: SLOAD restricted to the sender's storage.
+                if vm.validation_observer.active {
+                    vm.validation_check_sload(address, key);
+                }
+
+                *vm.current_call_frame.stack.top_mut()? = value;
+                return Ok(OpcodeResult::Continue);
             }
-            let value = entry.current;
-            if (entry.flags & SLOT_FLAG_READ_RECORDED) == 0
-                && !vm.db.reads_paused
-                && let Some(reads) = vm.db.tx_reads.as_mut()
-            {
-                reads.slots.entry((address, key)).or_insert(value);
-                entry.flags |= SLOT_FLAG_READ_RECORDED;
-            }
 
-            // Record to BAL AFTER gas check passes per EIP-7928
-            vm.record_storage_slot_to_bal(address, storage_slot_key);
-
-            // EIP-8141 mempool validation-trace: SLOAD restricted to the sender's storage.
-            if vm.validation_observer.active {
-                vm.validation_check_sload(address, key);
-            }
-
-            *vm.current_call_frame.stack.top_mut()? = value;
-            return Ok(OpcodeResult::Continue);
+            return Self::eval_cold_resident(
+                account,
+                &mut vm.current_call_frame,
+                &mut vm.substate,
+                &mut vm.validation_observer,
+                &vm.db.store,
+                &mut vm.db.parent_storage_meta,
+                &mut vm.db.parent_storage_meta_store,
+                &vm.db.initial_accounts_state,
+                &vm.db.shared_base,
+                #[cfg(feature = "rayon")]
+                &vm.db.lazy_bal,
+                &mut vm.db.storage_map_pool,
+                &mut vm.db.tx_reads,
+                vm.db.reads_paused,
+                &mut vm.db.bal_recorder,
+                address,
+                storage_slot_key,
+                key,
+                tx_epoch,
+                fork,
+            );
         }
 
         // Cold-in-block DB miss: check access list for pre-warming, charge gas BEFORE
@@ -328,9 +360,13 @@ impl OpcodeHandler for OpSLoadHandler {
             vm.validation_check_sload(address, key);
         }
 
+        let site = Some((
+            vm.current_call_frame.bytecode.hash,
+            vm.current_call_frame.pc.saturating_sub(1),
+        ));
         let value = vm
             .db
-            .fetch_and_insert_warm_slot(address, key, tx_epoch, None)?;
+            .fetch_and_insert_warm_slot(address, key, tx_epoch, None, site)?;
         if was_cold && !vm.substate.checkpoints.is_empty() {
             vm.substate
                 .journal
@@ -338,6 +374,84 @@ impl OpcodeHandler for OpSLoadHandler {
         }
         *vm.current_call_frame.stack.top_mut()? = value;
 
+        Ok(OpcodeResult::Continue)
+    }
+}
+
+impl OpSLoadHandler {
+    /// Out-of-line cold-in-block `SLOAD` path for an already-resident account, keeping the
+    /// `#[inline(always)]` warm path tiny while still avoiding any repeat `current_accounts_state`
+    /// lookup.
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "disjoint field borrow helper keeping OpSLoadHandler::eval warm path tiny"
+    )]
+    fn eval_cold_resident(
+        account: &mut LevmAccount,
+        call_frame: &mut crate::call_frame::CallFrame,
+        substate: &mut crate::vm::Substate,
+        validation_observer: &mut crate::validation_observer::ValidationObserver,
+        store: &std::sync::Arc<dyn crate::db::Database>,
+        parent_storage_meta: &mut SeededHashMap<Address, crate::db::StorageRootHint>,
+        parent_storage_meta_store: &mut Option<std::sync::Weak<dyn crate::db::Database>>,
+        initial_accounts_state: &crate::db::gen_db::CacheDB,
+        shared_base: &Option<std::sync::Arc<crate::db::gen_db::CacheDB>>,
+        #[cfg(feature = "rayon")] lazy_bal: &Option<crate::db::gen_db::LazyBalCursor>,
+        storage_map_pool: &mut crate::db::gen_db::StorageMapPool,
+        tx_reads: &mut Option<crate::db::gen_db::TxReads>,
+        reads_paused: bool,
+        bal_recorder: &mut Option<ethrex_common::types::block_access_list::BlockAccessListRecorder>,
+        address: Address,
+        storage_slot_key: U256,
+        key: H256,
+        tx_epoch: u32,
+        fork: Fork,
+    ) -> Result<OpcodeResult, VMError> {
+        let pre_warmed =
+            substate.has_access_list_slots && substate.is_slot_accessed(&address, &key);
+        let was_cold = !pre_warmed;
+
+        call_frame.increase_consumed_gas(gas_cost::sload(was_cold, fork)?)?;
+
+        // Record to BAL AFTER gas check passes per EIP-7928
+        if let Some(recorder) = bal_recorder.as_mut() {
+            recorder.record_storage_read(address, storage_slot_key);
+        }
+
+        // EIP-8141 mempool validation-trace: SLOAD restricted to the sender's storage.
+        if validation_observer.active {
+            validation_observer.check_sload(address, key);
+        }
+
+        let site = Some((call_frame.bytecode.hash, call_frame.pc.saturating_sub(1)));
+        let (value, _) =
+            crate::db::gen_db::GeneralizedDatabase::fetch_and_insert_cold_slot_into_entries(
+                &account.status,
+                &mut account.storage.entries,
+                address,
+                key,
+                tx_epoch,
+                None,
+                site,
+                store,
+                parent_storage_meta,
+                parent_storage_meta_store,
+                initial_accounts_state,
+                shared_base,
+                #[cfg(feature = "rayon")]
+                lazy_bal,
+                storage_map_pool,
+                tx_reads,
+                reads_paused,
+            )?;
+        if was_cold && !substate.checkpoints.is_empty() {
+            substate
+                .journal
+                .push(crate::vm::SubstateJournalEntry::AccessedSlot(address, key));
+        }
+        *call_frame.stack.top_mut()? = value;
         Ok(OpcodeResult::Continue)
     }
 }
@@ -386,9 +500,10 @@ impl OpcodeHandler for OpSStoreHandler {
                 .check_gas(access_cost.max(sstore_stipend_floor))?;
         }
 
-        // Single-lookup fast path for resident storage slots: keep the account and unified
-        // `SlotEntry` borrowed via safe field splitting through gas & refund computation, then
-        // update `*entry` in place without repeating any account, storage, or access-set lookups.
+        // Single-lookup fast path for resident storage slots, with an out-of-line cold-slot
+        // helper for resident accounts so warm SSTORE stays tiny (`get_mut` only, zero
+        // `ensure_storage_map` / `HashMap::entry` overhead) while cold SSTORE still avoids
+        // repeat `current_accounts_state` lookups.
         if !vm.validation_observer.active
             && let Some(account) = vm.db.current_accounts_state.get_mut(&to)
         {
@@ -620,6 +735,40 @@ impl OpcodeHandler for OpSStoreHandler {
                 }
                 return Ok(OpcodeResult::Continue);
             }
+
+            if let Some(current_value) = Self::eval_cold_resident(
+                account,
+                &mut vm.current_call_frame,
+                &mut vm.substate,
+                &mut vm.state_journal,
+                &vm.db.store,
+                &mut vm.db.parent_storage_meta,
+                &mut vm.db.parent_storage_meta_store,
+                &vm.db.initial_accounts_state,
+                &vm.db.shared_base,
+                #[cfg(feature = "rayon")]
+                &vm.db.lazy_bal,
+                &mut vm.db.storage_map_pool,
+                &mut vm.db.tx_reads,
+                vm.db.reads_paused,
+                &mut vm.db.bal_recorder,
+                &mut vm.db.tx_touched,
+                &mut vm.db.accessed_accounts,
+                &mut vm.db.dirty_accounts,
+                &mut vm.db.pending_dirty_slots,
+                to,
+                storage_slot_key,
+                key,
+                value,
+                tx_epoch,
+                fork,
+            )? {
+                // Amsterdam state-gas creation (0 -> nonzero): regular gas and BAL read already
+                // done; charge state gas and apply the storage update with the account borrow free.
+                vm.increase_state_gas(vm.state_gas_storage_set)?;
+                vm.update_account_storage(to, key, storage_slot_key, value, current_value)?;
+            }
+            return Ok(OpcodeResult::Continue);
         }
 
         let (current_value, original_value, storage_slot_was_cold) =
@@ -728,6 +877,162 @@ impl OpcodeHandler for OpSStoreHandler {
         }
 
         Ok(OpcodeResult::Continue)
+    }
+}
+
+impl OpSStoreHandler {
+    /// Out-of-line cold-in-block `SSTORE` path for an already-resident account, keeping the
+    /// `#[inline(always)]` warm path tiny while still avoiding any repeat `current_accounts_state`
+    /// lookup. Returns `Ok(Some(current_value))` only when Amsterdam state-gas creation
+    /// (`0 -> nonzero`) requires `vm.increase_state_gas` + `vm.update_account_storage` after
+    /// releasing the account borrow.
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "disjoint field borrow helper keeping OpSStoreHandler::eval warm path tiny"
+    )]
+    fn eval_cold_resident(
+        account: &mut LevmAccount,
+        call_frame: &mut crate::call_frame::CallFrame,
+        substate: &mut crate::vm::Substate,
+        state_journal: &mut crate::call_frame::StateJournal,
+        store: &std::sync::Arc<dyn crate::db::Database>,
+        parent_storage_meta: &mut SeededHashMap<Address, crate::db::StorageRootHint>,
+        parent_storage_meta_store: &mut Option<std::sync::Weak<dyn crate::db::Database>>,
+        initial_accounts_state: &crate::db::gen_db::CacheDB,
+        shared_base: &Option<std::sync::Arc<crate::db::gen_db::CacheDB>>,
+        #[cfg(feature = "rayon")] lazy_bal: &Option<crate::db::gen_db::LazyBalCursor>,
+        storage_map_pool: &mut crate::db::gen_db::StorageMapPool,
+        tx_reads: &mut Option<crate::db::gen_db::TxReads>,
+        reads_paused: bool,
+        bal_recorder: &mut Option<ethrex_common::types::block_access_list::BlockAccessListRecorder>,
+        tx_touched: &mut Option<crate::db::gen_db::TxTouched>,
+        accessed_accounts: &mut Option<SeededHashSet<Address>>,
+        dirty_accounts: &mut Vec<Address>,
+        pending_dirty_slots: &mut usize,
+        to: Address,
+        storage_slot_key: U256,
+        key: H256,
+        value: U256,
+        tx_epoch: u32,
+        fork: Fork,
+    ) -> Result<Option<U256>, VMError> {
+        let LevmAccount {
+            info,
+            storage,
+            has_storage,
+            status,
+            exists,
+        } = account;
+        let pre_warmed = substate.has_access_list_slots && substate.is_slot_accessed(&to, &key);
+        let storage_slot_was_cold = !pre_warmed;
+
+        let (current_value, entry) =
+            crate::db::gen_db::GeneralizedDatabase::fetch_and_insert_cold_slot_into_entries(
+                status,
+                &mut storage.entries,
+                to,
+                key,
+                tx_epoch,
+                Some(&mut substate.tx_originals),
+                None,
+                store,
+                parent_storage_meta,
+                parent_storage_meta_store,
+                initial_accounts_state,
+                shared_base,
+                #[cfg(feature = "rayon")]
+                lazy_bal,
+                storage_map_pool,
+                tx_reads,
+                reads_paused,
+            )?;
+        if !substate.checkpoints.is_empty() {
+            if storage_slot_was_cold {
+                substate
+                    .journal
+                    .push(crate::vm::SubstateJournalEntry::AccessedSlot(to, key));
+            }
+            substate
+                .journal
+                .push(crate::vm::SubstateJournalEntry::SlotOriginal(to, key));
+        }
+
+        if let Some(recorder) = bal_recorder.as_mut() {
+            recorder.record_storage_read(to, storage_slot_key);
+        }
+
+        let needs_state_gas =
+            fork >= Fork::Amsterdam && current_value.is_zero() && !value.is_zero();
+
+        call_frame.increase_consumed_gas(gas_cost::sstore(
+            current_value,
+            current_value,
+            value,
+            storage_slot_was_cold,
+            fork,
+        )?)?;
+
+        if needs_state_gas {
+            return Ok(Some(current_value));
+        }
+
+        if value != current_value {
+            if !current_value.is_zero() && value.is_zero() {
+                let remove_slot_cost: i64 = if fork >= Fork::Amsterdam {
+                    STORAGE_CLEAR_REFUND_AMSTERDAM
+                } else {
+                    4800
+                };
+                substate.refunded_gas = substate
+                    .refunded_gas
+                    .checked_add_signed(remove_slot_cost)
+                    .ok_or(InternalError::Overflow)?;
+            }
+
+            state_journal.record_slot_with_entry(to, key, current_value, &mut entry.journal_epoch);
+            if let Some(recorder) = bal_recorder.as_mut() {
+                recorder.capture_pre_storage(to, storage_slot_key, current_value);
+                recorder.record_storage_write(to, storage_slot_key, value);
+            }
+            if let Some(touched) = tx_touched.as_mut() {
+                if touched.slots.last() != Some(&(to, key)) {
+                    touched.slots.push((to, key));
+                }
+                if touched.accounts.last() != Some(&to) {
+                    touched.accounts.push(to);
+                }
+            }
+            if let Some(tracker) = accessed_accounts {
+                tracker.insert(to);
+            }
+            if !reads_paused && let Some(reads) = tx_reads.as_mut() {
+                reads.accounts.entry(to).or_insert_with(|| AccountSnapshot {
+                    info: info.clone(),
+                    status: status.clone(),
+                    has_storage: *has_storage,
+                    exists: *exists,
+                });
+            }
+            if *status == AccountStatus::Unmodified {
+                dirty_accounts.push(to);
+            }
+            state_journal.record_account_parts(to, info, status, *has_storage, *exists);
+            if *status == AccountStatus::Unmodified {
+                *status = AccountStatus::Modified;
+            } else if *status == AccountStatus::Destroyed {
+                *status = AccountStatus::DestroyedModified;
+            }
+            *exists = true;
+            if (entry.flags & SLOT_FLAG_DIRTY) == 0 {
+                entry.flags |= SLOT_FLAG_DIRTY;
+                storage.dirty_slots.push((key, current_value));
+                *pending_dirty_slots = pending_dirty_slots.saturating_add(1);
+            }
+            entry.current = value;
+        }
+        Ok(None)
     }
 }
 

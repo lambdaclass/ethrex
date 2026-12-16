@@ -51,6 +51,7 @@ use rayon::prelude::*;
 use tracing::{debug, info, warn};
 
 use crate::sync::SyncError;
+use crate::sync::verified_roots::VerifiedStorageRoots;
 
 /// Number of top-nibble shards (`0x0..=0xF`).
 pub const SHARD_COUNT: usize = 16;
@@ -310,7 +311,7 @@ pub enum StorageIndexBuildOutcome {
 }
 
 /// Persisted resumable progress restored from a verified `manifest.bin`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 #[allow(dead_code)]
 pub struct StagingProgress {
     pub genesis_hash: H256,
@@ -319,7 +320,7 @@ pub struct StagingProgress {
     pub pivot_hash: H256,
     pub pivot_state_root: H256,
     /// Accounts whose full storage has been cryptographically verified for the recorded `storage_root`.
-    pub verified_storage_roots: HashMap<H256, H256>,
+    pub verified_storage_roots: VerifiedStorageRoots,
 }
 
 struct LoadedManifest {
@@ -566,6 +567,10 @@ impl SnapFlatStaging {
         root_dir: PathBuf,
         genesis_hash: H256,
     ) -> Result<(Self, Option<StagingProgress>), SyncError> {
+        let spill_dir = root_dir.join("verified_roots_spill");
+        if spill_dir.exists() {
+            let _ = fs::remove_dir_all(&spill_dir);
+        }
         let loaded = match load_manifest(&root_dir)? {
             ManifestLoadOutcome::Missing => None,
             ManifestLoadOutcome::Corrupt(reason) => {
@@ -872,6 +877,11 @@ impl SnapFlatStaging {
     /// Commit a crash-consistent generation manifest (`manifest.bin`) referencing the exact
     /// current durable segment set and `verified_storage_roots` (P1-1 + P1-2 + P1-3 + P1-12).
     ///
+    /// Directory inside this staging generation used for bounded-RAM verified-root shard spills.
+    pub fn verified_roots_spill_dir(&self) -> PathBuf {
+        self.root_dir.join("verified_roots_spill")
+    }
+
     /// Flushes storage overlays BEFORE account overlays, durably fsyncs every unsynced active
     /// segment and shard directory in parallel, and only then atomically installs `manifest.bin`
     /// so a crash never observes verified roots pointing at unsynced segments.
@@ -882,7 +892,7 @@ impl SnapFlatStaging {
         pivot_number: u64,
         pivot_hash: H256,
         pivot_state_root: H256,
-        verified_storage_roots: &HashMap<H256, H256>,
+        verified_storage_roots: &VerifiedStorageRoots,
     ) -> Result<(), SyncError> {
         let _manifest_guard = self
             .manifest_lock
@@ -1051,11 +1061,19 @@ impl SnapFlatStaging {
             .map_err(|_| io_err("manifest verified count overflow"))?;
         w.write_all(&verified_count.to_le_bytes())
             .map_err(|e| io_err(format!("write manifest verified count: {e}")))?;
-        for (acct, root) in verified_storage_roots {
-            w.write_all(&acct.0)
-                .map_err(|e| io_err(format!("write manifest verified acct: {e}")))?;
-            w.write_all(&root.0)
-                .map_err(|e| io_err(format!("write manifest verified root: {e}")))?;
+        let mut written_verified = 0u64;
+        verified_storage_roots
+            .try_for_each_entry(|acct, root| {
+                w.write_all(&acct.0)?;
+                w.write_all(&root.0)?;
+                written_verified = written_verified.saturating_add(1);
+                Ok(())
+            })
+            .map_err(|e| io_err(format!("write manifest verified entry: {e}")))?;
+        if written_verified != verified_count {
+            return Err(io_err(format!(
+                "manifest verified count mismatch: expected {verified_count}, wrote {written_verified}"
+            )));
         }
 
         w.write_all(SEG_END_MAGIC)
@@ -1944,6 +1962,16 @@ impl SnapFlatStaging {
     /// Iterate all live accounts in a single shard in ascending order (for parallel 16-shard scans).
     pub fn iter_account_shard_all(&self, shard: usize) -> Result<LiveAccountIter, SyncError> {
         self.open_account_shard_range(shard, H256::zero(), H256::repeat_byte(0xff))
+    }
+
+    /// Iterate live accounts in a single shard starting from inclusive `lo` in ascending order
+    /// (O(log N) sparse-index seek for streaming disk-backed storage feeders).
+    pub fn iter_account_shard_from(
+        &self,
+        shard: usize,
+        lo: H256,
+    ) -> Result<LiveAccountIter, SyncError> {
+        self.open_account_shard_range(shard, lo, H256::repeat_byte(0xff))
     }
 
     fn open_account_shard_range(
@@ -5599,7 +5627,9 @@ fn load_manifest(root: &Path) -> Result<ManifestLoadOutcome, SyncError> {
             "verified count overflow".into(),
         ));
     };
-    let mut verified_storage_roots = HashMap::with_capacity(verified_count.min(1_048_576));
+    let mut verified_storage_roots =
+        VerifiedStorageRoots::with_spill_dir(root.join("verified_roots_spill"));
+    let mut last_key_per_shard: [Option<H256>; SHARD_COUNT] = [None; SHARD_COUNT];
     let mut pair64 = [0u8; 64];
     for _ in 0..verified_count {
         if read_bytes(&mut pair64)?.is_none() {
@@ -5607,10 +5637,26 @@ fn load_manifest(root: &Path) -> Result<ManifestLoadOutcome, SyncError> {
                 "truncated verified entry".into(),
             ));
         }
-        verified_storage_roots.insert(
-            H256::from_slice(&pair64[..32]),
-            H256::from_slice(&pair64[32..64]),
-        );
+        let acct = H256::from_slice(&pair64[..32]);
+        let sroot = H256::from_slice(&pair64[32..64]);
+        let shard = shard_for_account(acct);
+        let strictly_monotonic = last_key_per_shard
+            .get(shard)
+            .copied()
+            .flatten()
+            .is_none_or(|prev| acct > prev);
+        if strictly_monotonic {
+            if let Some(slot) = last_key_per_shard.get_mut(shard) {
+                *slot = Some(acct);
+            }
+            verified_storage_roots
+                .try_insert_fresh_sorted(acct, sroot)
+                .map_err(|e| io_err(format!("spill verified storage roots on resume: {e}")))?;
+        } else {
+            verified_storage_roots
+                .try_insert(acct, sroot)
+                .map_err(|e| io_err(format!("spill verified storage roots on resume: {e}")))?;
+        }
     }
 
     let mut end = [0u8; 8];
@@ -7172,7 +7218,7 @@ mod tests {
             )
             .expect("write orphan seg");
 
-            let mut verified = HashMap::new();
+            let mut verified = VerifiedStorageRoots::new();
             verified.insert(acct, H256::repeat_byte(0x44));
             staging
                 .commit_manifest(
@@ -7273,7 +7319,7 @@ mod tests {
                     )
                     .expect("write m0");
             }
-            let mut verified = HashMap::new();
+            let mut verified = VerifiedStorageRoots::new();
             verified.insert(acct, H256::repeat_byte(0x99));
             staging
                 .commit_manifest(
@@ -7661,7 +7707,7 @@ mod tests {
                 1,
                 H256::zero(),
                 H256::zero(),
-                &HashMap::new(),
+                &VerifiedStorageRoots::new(),
             )
             .expect("commit manifest");
 
@@ -7982,7 +8028,7 @@ mod tests {
                 1,
                 H256::zero(),
                 H256::zero(),
-                &HashMap::new(),
+                &VerifiedStorageRoots::new(),
             )
             .unwrap();
 

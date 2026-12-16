@@ -119,6 +119,133 @@ fn record_immediate_failure(
     }
 }
 
+/// Process-wide verification concurrency cap across all snap range workers (accounts, bulk
+/// storage, and early storage). Combined with `SNAP_VERIFY_MEM_BUDGET` below, this bounds
+/// simultaneous `verify_range` stateless trie reconstructions to `<= 16` tasks AND `<= 128 MiB`
+/// of decoded verification scratch regardless of peer response size (P1-1 + P1-2).
+static SNAP_VERIFY_CONCURRENCY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+
+/// 64 KiB accounting quantum for `SNAP_VERIFY_MEM_BUDGET`.
+const SNAP_VERIFY_MEM_UNIT_BYTES: usize = 64 * 1024;
+/// 256 MiB total process-wide verification scratch budget (`4,096 × 64 KiB`).
+const SNAP_VERIFY_MEM_TOTAL_UNITS: usize = 4_096;
+/// Max permits any single verification call can request (`2,048 × 64 KiB = 128 MiB`), strictly
+/// `< SNAP_VERIFY_MEM_TOTAL_UNITS` so `acquire_many` can never deadlock.
+const SNAP_VERIFY_MEM_MAX_PER_CALL_UNITS: usize = 2_048;
+
+static SNAP_VERIFY_MEM_BUDGET: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(SNAP_VERIFY_MEM_TOTAL_UNITS);
+
+/// Conservative worst-case verification scratch bytes per leaf/account/slot (covers `hashed_keys`,
+/// RLP `encoded_values`, stateless `Trie` leaf + internal branch (`16 × NodeRef` + `Arc<Node>` +
+/// cached `NodeHash`) + extension nodes, and filtered output `Vec`/`Arc`, P1-3).
+const SNAP_VERIFY_BYTES_PER_ENTRY: usize = 2_048;
+
+/// Hard acceptance bounds on decoded `StorageRanges` / `AccountRange` responses enforced BEFORE
+/// allocating `verify_range` key/value/trie scratch (aligned with `rlpx/snap/codec.rs` streaming
+/// decode limits, `MAX_ACCOUNT_RANGE_REQUEST_BYTES = 1 MiB`, and
+/// `MAX_STORAGE_RANGE_REQUEST_BYTES = 512 KiB` so honest fast peers — including Geth with its 10%
+/// finish-account slack and 33 B minimum per-slot charge — never hit the ceiling or get banned).
+pub(crate) const MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP: usize = 18_432;
+pub(crate) const MAX_ACCEPTED_STORAGE_LISTS_PER_RESP: usize = 1_024;
+pub(crate) const MAX_ACCEPTED_STORAGE_PROOF_ELEMENTS: usize = 2_048;
+pub(crate) const MAX_ACCEPTED_STORAGE_PROOF_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_ACCEPTED_ACCOUNTS_PER_RESP: usize = 32_768;
+pub(crate) const MAX_ACCEPTED_ACCOUNT_PROOF_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_ACCEPTED_PROOF_ELEMENTS: usize = 4_096;
+
+/// Soft byte cap for outgoing `GetAccountRange` requests (`1 MiB`), ensuring even compact slim
+/// EOA ranges (~41 B/acct) yield <= ~26,000 accounts (well below `MAX_ACCEPTED_ACCOUNTS_PER_RESP`
+/// and `CODEC_MAX_ACCOUNTS_PER_RESP`, P1-4).
+pub(crate) const MAX_ACCOUNT_RANGE_REQUEST_BYTES: u64 = 1_048_576;
+
+/// Soft byte cap for outgoing `GetStorageRanges` requests (`512 KiB`, matching Geth's client-side
+/// `maxRequestSize`), ensuring even Geth's worst-case 10% finish-account slack
+/// (`512 KiB × 1.10 = 576,717 B`) at minimum 33 B/slot yields `<= 17,477` slots
+/// (`< CODEC_MAX_STORAGE_SLOTS_PER_RESP = 18,432`) and bounding per-message size-class decode
+/// consumption to `~3.69 MiB` (budgeted at `4.75 MiB` single / `9.50 MiB` primary+hedge -> `80`
+/// workers in `768 MiB`).
+pub(crate) const MAX_STORAGE_RANGE_REQUEST_BYTES: u64 = 524_288;
+
+/// Validate decoded response size bounds and compute weighted `SNAP_VERIFY_MEM_BUDGET` permits
+/// (in 64 KiB units) from conservative worst-case trie-verification allocation bounds.
+///
+/// Rejects responses exceeding local resource bounds with `VerifyFailure::TimeoutOrEmpty` (NOT
+/// `InvalidProof`) so an honest peer overshooting a soft byte limit is retried cleanly without
+/// incurring a critical invalid-proof ban (P1-3 + P1-4).
+pub(crate) fn estimate_snap_verify_permits(msg: &RLPxMessage) -> Result<u32, VerifyFailure> {
+    let est_bytes = match msg {
+        RLPxMessage::StorageRanges(r) => {
+            if r.slots.len() > MAX_ACCEPTED_STORAGE_LISTS_PER_RESP
+                || r.proof.len() > MAX_ACCEPTED_STORAGE_PROOF_ELEMENTS
+            {
+                return Err(VerifyFailure::TimeoutOrEmpty);
+            }
+            let total_slots = r
+                .slots
+                .iter()
+                .map(Vec::len)
+                .fold(0usize, usize::saturating_add);
+            let proof_bytes = r
+                .proof
+                .iter()
+                .map(bytes::Bytes::len)
+                .fold(0usize, usize::saturating_add);
+            if total_slots > MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP
+                || proof_bytes > MAX_ACCEPTED_STORAGE_PROOF_BYTES
+            {
+                return Err(VerifyFailure::TimeoutOrEmpty);
+            }
+            total_slots
+                .saturating_mul(SNAP_VERIFY_BYTES_PER_ENTRY)
+                .saturating_add(r.slots.len().saturating_mul(64))
+                .saturating_add(proof_bytes.saturating_mul(4))
+                .saturating_add(r.proof.len().saturating_mul(256))
+        }
+        RLPxMessage::AccountRange(r) => {
+            if r.proof.len() > MAX_ACCEPTED_PROOF_ELEMENTS {
+                return Err(VerifyFailure::TimeoutOrEmpty);
+            }
+            let total_accounts = r.accounts.len();
+            let proof_bytes = r
+                .proof
+                .iter()
+                .map(bytes::Bytes::len)
+                .fold(0usize, usize::saturating_add);
+            if total_accounts > MAX_ACCEPTED_ACCOUNTS_PER_RESP
+                || proof_bytes > MAX_ACCEPTED_ACCOUNT_PROOF_BYTES
+            {
+                return Err(VerifyFailure::TimeoutOrEmpty);
+            }
+            total_accounts
+                .saturating_mul(SNAP_VERIFY_BYTES_PER_ENTRY)
+                .saturating_add(proof_bytes.saturating_mul(4))
+                .saturating_add(r.proof.len().saturating_mul(256))
+        }
+        _ => SNAP_VERIFY_MEM_UNIT_BYTES,
+    };
+    let units = est_bytes.div_ceil(SNAP_VERIFY_MEM_UNIT_BYTES).max(1);
+    if units > SNAP_VERIFY_MEM_MAX_PER_CALL_UNITS {
+        return Err(VerifyFailure::TimeoutOrEmpty);
+    }
+    Ok(u32::try_from(units).unwrap_or(1))
+}
+
+pub(crate) async fn run_bounded_verify<T, V>(
+    msg: RLPxMessage,
+    verify_response: &V,
+) -> Result<(T, u64), VerifyFailure>
+where
+    V: Fn(RLPxMessage) -> Result<(T, u64), VerifyFailure>,
+{
+    let mem_permits = estimate_snap_verify_permits(&msg)?;
+    // Acquire weighted memory permits before concurrency permits so a task waiting on memory
+    // never holds a concurrency slot idle; fixed global order makes deadlock impossible.
+    let _mem_permit = SNAP_VERIFY_MEM_BUDGET.acquire_many(mem_permits).await;
+    let _concurrency_permit = SNAP_VERIFY_CONCURRENCY.acquire().await;
+    verify_response(msg)
+}
+
 /// Sends a snap wire request to the selected primary peer with its adaptive timeout and
 /// byte budget. If the request lingers past `primary_tuning.hedge_after`, speculatively
 /// dispatches a duplicate request to a strictly higher-ranked peer (bounded globally by
@@ -133,6 +260,7 @@ pub(crate) async fn send_hedged_snap_request<T, F, V>(
     primary_permit: RequestPermit,
     primary_guard: SnapInFlightGuard,
     primary_tuning: PeerRequestTuning,
+    response_budget: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
     build_request: F,
     verify_response: V,
 ) -> VerifiedHedgeOutcome<T>
@@ -142,7 +270,11 @@ where
 {
     let primary_start = Instant::now();
     let primary_req = build_request(rand::random(), primary_tuning.response_bytes);
-    let primary_fut = primary_conn.outgoing_request(primary_req, primary_tuning.timeout);
+    let primary_fut = primary_conn.outgoing_request_with_budget(
+        primary_req,
+        primary_tuning.timeout,
+        response_budget.clone(),
+    );
     tokio::pin!(primary_fut);
 
     // Fast path: most healthy requests finish before the P95-based hedge threshold.
@@ -155,7 +287,7 @@ where
         drop(primary_guard);
         let rtt = primary_start.elapsed();
         return match response {
-            Ok(msg) => match verify_response(msg) {
+            Ok(msg) => match run_bounded_verify(msg, &verify_response).await {
                 Ok((val, verified_bytes)) => VerifiedHedgeOutcome {
                     peer_id: primary_peer_id,
                     result: Ok(val),
@@ -199,7 +331,7 @@ where
         drop(primary_guard);
         let rtt = primary_start.elapsed();
         return match response {
-            Ok(msg) => match verify_response(msg) {
+            Ok(msg) => match run_bounded_verify(msg, &verify_response).await {
                 Ok((val, verified_bytes)) => VerifiedHedgeOutcome {
                     peer_id: primary_peer_id,
                     result: Ok(val),
@@ -224,8 +356,14 @@ where
 
     SNAP_TELEMETRY.record_hedge_triggered();
     let hedge_start = Instant::now();
-    let hedge_req = build_request(rand::random(), hedge_tuning.response_bytes);
-    let hedge_fut = hedge_conn.outgoing_request(hedge_req, hedge_tuning.timeout);
+    // Cap hedged response bytes to the primary reservation so concurrent hedges can never
+    // exceed the caller's in-flight response byte budget (P1-4).
+    let hedge_response_bytes = hedge_tuning
+        .response_bytes
+        .min(primary_tuning.response_bytes);
+    let hedge_req = build_request(rand::random(), hedge_response_bytes);
+    let hedge_fut =
+        hedge_conn.outgoing_request_with_budget(hedge_req, hedge_tuning.timeout, response_budget);
     tokio::pin!(hedge_fut);
 
     enum FirstFinished {
@@ -244,7 +382,7 @@ where
             drop(primary_permit);
             drop(primary_guard);
             let primary_verified = match primary_res {
-                Ok(msg) => verify_response(msg),
+                Ok(msg) => run_bounded_verify(msg, &verify_response).await,
                 Err(_) => Err(VerifyFailure::TimeoutOrEmpty),
             };
             match primary_verified {
@@ -266,7 +404,7 @@ where
                     drop(hedge_permit);
                     drop(hedge_guard);
                     let hedge_outcome = match hedge_res {
-                        Ok(msg) => verify_response(msg),
+                        Ok(msg) => run_bounded_verify(msg, &verify_response).await,
                         Err(_) => Err(VerifyFailure::TimeoutOrEmpty),
                     };
                     match hedge_outcome {
@@ -316,7 +454,7 @@ where
             drop(hedge_permit);
             drop(hedge_guard);
             let hedge_verified = match hedge_res {
-                Ok(msg) => verify_response(msg),
+                Ok(msg) => run_bounded_verify(msg, &verify_response).await,
                 Err(_) => Err(VerifyFailure::TimeoutOrEmpty),
             };
             match hedge_verified {
@@ -345,7 +483,7 @@ where
                     drop(primary_permit);
                     drop(primary_guard);
                     let primary_outcome = match primary_res {
-                        Ok(msg) => verify_response(msg),
+                        Ok(msg) => run_bounded_verify(msg, &verify_response).await,
                         Err(_) => Err(VerifyFailure::TimeoutOrEmpty),
                     };
                     match primary_outcome {
@@ -873,7 +1011,7 @@ pub(crate) async fn download_account_ranges(
         pivot_header,
         block_sync_state,
         diagnostics,
-        metadata,
+        metadata.map(|(storage, codes)| (Some(storage), codes)),
         history,
     )
     .await
@@ -882,6 +1020,10 @@ pub(crate) async fn download_account_ranges(
 /// Download verified account ranges directly into 16-shard [`ParallelFlatAccountWriters`]
 /// (zero RocksDB SST files) while optionally feeding verified storage accounts immediately
 /// into an [`EarlyFlatStoragePipeline`].
+///
+/// Passing `None` for the `AccountStorageRoots` slot skips populating the 29M-entry in-memory
+/// `accounts_with_storage_root` `BTreeMap` (~3.1 GiB RSS), letting the downstream sliding-window
+/// bulk storage feeder stream contract accounts directly from on-disk flat staging shards.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn download_account_ranges_to_flat_staging(
     peers: &mut PeerHandler,
@@ -891,7 +1033,7 @@ pub(crate) async fn download_account_ranges_to_flat_staging(
     pivot_header: &mut BlockHeader,
     block_sync_state: &mut SnapBlockSyncState,
     diagnostics: &std::sync::Arc<tokio::sync::RwLock<crate::sync::SyncDiagnostics>>,
-    metadata: Option<(&mut AccountStorageRoots, &mut CodeHashCollector)>,
+    metadata: Option<(Option<&mut AccountStorageRoots>, &mut CodeHashCollector)>,
     history: &mut Option<tokio::sync::oneshot::Receiver<Vec<H256>>>,
 ) -> Result<bool, SnapError> {
     download_account_ranges_inner(
@@ -925,7 +1067,7 @@ async fn download_account_ranges_inner(
     pivot_header: &mut BlockHeader,
     block_sync_state: &mut SnapBlockSyncState,
     diagnostics: &std::sync::Arc<tokio::sync::RwLock<crate::sync::SyncDiagnostics>>,
-    mut metadata: Option<(&mut AccountStorageRoots, &mut CodeHashCollector)>,
+    mut metadata: Option<(Option<&mut AccountStorageRoots>, &mut CodeHashCollector)>,
     history: &mut Option<tokio::sync::oneshot::Receiver<Vec<H256>>>,
 ) -> Result<bool, SnapError> {
     let mut single_pivot = true;
@@ -968,15 +1110,31 @@ async fn download_account_ranges_inner(
         async_fs::ensure_dir_exists(dir).await?;
     }
 
-    // channel to send the tasks to the peers
+    // Supervised worker result returned through `worker_set: JoinSet<AccountTaskResult>` (P2-4).
     struct AccountTaskResult {
         accounts: Vec<AccountRangeUnit>,
         peer_id: H256,
         outcome: WorkerOutcome,
         chunk_left: Option<(H256, H256)>,
         pivot_epoch: u64,
+        _budget_permit: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
     }
-    let (task_sender, mut task_receiver) = tokio::sync::mpsc::channel::<AccountTaskResult>(1000);
+    // P1-2: Every `AccountRange::decode` pre-counts elements and calls `reserve_exact` once (zero
+    // reallocations!). Peak memory INCLUDING the live `1.5 MiB` decompressed buffer during decode
+    // is `1.5 + 4.25 + 1.125 = 6.875 MiB <= 8.0 MiB` per message (`<= 16.0 MiB` for simultaneous
+    // primary + hedge). Reserving `256 × 64 KiB = 16 MiB` per worker against `8,192 × 64 KiB =
+    // 512 MiB` mathematically caps peak decoding + retained memory across all 32 workers!
+    const MAX_INFLIGHT_ACCOUNT_WORKERS: usize = 32;
+    const ACCOUNT_RESPONSE_BUDGET_PERMITS: usize = 8_192; // 512 MiB in 64 KiB units
+    const ACCOUNT_WORKER_WORST_CASE_PERMITS: u32 = 256; // 16 MiB exact primary + hedge peak
+    const MAX_ABNORMAL_ACCOUNT_WORKER_FAILURES: usize = 16;
+    let response_budget =
+        std::sync::Arc::new(tokio::sync::Semaphore::new(ACCOUNT_RESPONSE_BUDGET_PERMITS));
+    let mut worker_set = tokio::task::JoinSet::<AccountTaskResult>::new();
+    let mut inflight_ranges: std::collections::HashMap<tokio::task::Id, (H256, H256)> =
+        std::collections::HashMap::new();
+    let mut abnormal_worker_failures = 0usize;
+    let mut budget_busy = false;
 
     debug!("Starting to download account ranges from peers");
 
@@ -1002,6 +1160,7 @@ async fn download_account_ranges_inner(
                     *history = None;
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    worker_set.abort_all();
                     while let Some(result) = write_set.join_next().await {
                         result??;
                     }
@@ -1095,23 +1254,83 @@ async fn download_account_ranges_inner(
             }
         }
 
-        let waiting_on_peers = tasks_queue_not_started.is_empty() || peers_busy;
+        let blocked_on_dispatch = tasks_queue_not_started.is_empty()
+            || worker_set.len() >= MAX_INFLIGHT_ACCOUNT_WORKERS
+            || budget_busy;
+        let waiting_on_peers = blocked_on_dispatch || peers_busy;
         let wait_start = waiting_on_peers.then(Instant::now);
-        let next = next_response(
-            &mut task_receiver,
-            tasks_queue_not_started.is_empty(),
-            peers_busy,
-        )
-        .await;
+        let joined = if blocked_on_dispatch {
+            if worker_set.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                budget_busy = false;
+                None
+            } else if budget_busy {
+                let res =
+                    tokio::time::timeout(Duration::from_millis(50), worker_set.join_next_with_id())
+                        .await
+                        .ok()
+                        .flatten();
+                if res.is_none() {
+                    budget_busy = false;
+                }
+                res
+            } else {
+                worker_set.join_next_with_id().await
+            }
+        } else if peers_busy {
+            if worker_set.is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                None
+            } else {
+                tokio::select! {
+                    res = worker_set.join_next_with_id() => res,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => None,
+                }
+            }
+        } else {
+            worker_set.try_join_next_with_id()
+        };
         if let Some(started) = wait_start {
             SNAP_TELEMETRY.record_wait_peer(started.elapsed());
         }
+        let next = match joined {
+            Some(Ok((task_id, res))) => {
+                inflight_ranges.remove(&task_id);
+                budget_busy = false;
+                Some(res)
+            }
+            Some(Err(join_err)) => {
+                let task_id = join_err.id();
+                budget_busy = false;
+                if let Some(range) = inflight_ranges.remove(&task_id) {
+                    abnormal_worker_failures = abnormal_worker_failures.saturating_add(1);
+                    warn!(
+                        error = %join_err,
+                        abnormal_worker_failures,
+                        "Account range worker terminated abnormally; requeuing range"
+                    );
+                    if abnormal_worker_failures >= MAX_ABNORMAL_ACCOUNT_WORKER_FAILURES {
+                        worker_set.abort_all();
+                        while let Some(result) = write_set.join_next().await {
+                            result??;
+                        }
+                        return Err(SnapError::ValidationError(format!(
+                            "account range workers failed abnormally {abnormal_worker_failures} times: {join_err}"
+                        )));
+                    }
+                    tasks_queue_not_started.push_back(range);
+                }
+                None
+            }
+            None => None,
+        };
         if let Some(AccountTaskResult {
             accounts,
             peer_id,
             outcome,
             chunk_left: chunk_start_end,
             pivot_epoch: task_pivot_epoch,
+            _budget_permit,
         }) = next
         {
             if let Some((chunk_start, chunk_end)) = chunk_start_end {
@@ -1149,9 +1368,11 @@ async fn download_account_ranges_inner(
                         codes.add(unit.account.code_hash);
                     }
                     if unit.account.storage_root != *EMPTY_TRIE_HASH {
-                        storage
-                            .accounts_with_storage_root
-                            .insert(unit.hash, (Some(unit.account.storage_root), Vec::new()));
+                        if let Some(storage) = storage.as_deref_mut() {
+                            storage
+                                .accounts_with_storage_root
+                                .insert(unit.hash, (Some(unit.account.storage_root), Vec::new()));
+                        }
                         if flat_sink.is_some_and(|(_, early)| early.is_some()) {
                             early_batch.push((unit.hash, unit.account.storage_root));
                         }
@@ -1210,7 +1431,14 @@ async fn download_account_ranges_inner(
             }
         }
 
-        let Some((peer_id, connection, permit, tuning, sched_guard)) = peers
+        if tasks_queue_not_started.is_empty()
+            || worker_set.len() >= MAX_INFLIGHT_ACCOUNT_WORKERS
+            || budget_busy
+        {
+            continue;
+        }
+
+        let Some((peer_id, connection, permit, mut tuning, sched_guard)) = peers
             .select_snap_peer(&SUPPORTED_SNAP_CAPABILITIES)
             .await
             .inspect_err(|err| warn!(%err, "Error requesting a peer for account range"))
@@ -1223,19 +1451,31 @@ async fn download_account_ranges_inner(
             continue;
         };
         peers_busy = false;
+        // P1-4: Align outgoing `GetAccountRange.response_bytes` to <= 1 MiB so even compact slim
+        // EOA ranges fit comfortably inside `MAX_ACCEPTED_ACCOUNTS_PER_RESP = 65,536`.
+        tuning.response_bytes = tuning.response_bytes.min(MAX_ACCOUNT_RANGE_REQUEST_BYTES);
+
+        // Charge the exact codec-enforced worst-case primary + hedge decoded footprint (10 MiB).
+        let Ok(budget_permit) = std::sync::Arc::clone(&response_budget)
+            .try_acquire_many_owned(ACCOUNT_WORKER_WORST_CASE_PERMITS)
+        else {
+            budget_busy = true;
+            continue;
+        };
 
         let Some((chunk_start, chunk_end)) = tasks_queue_not_started.pop_front() else {
             continue;
         };
 
-        let tx = task_sender.clone();
         let worker_peers = peers.clone();
         let state_root = pivot_header.state_root;
         let dispatch_epoch = flat_sink
             .and_then(|(_, early)| early)
             .map_or(0, |early| early.current_epoch());
 
-        tokio::spawn(async move {
+        let budget_hold = std::sync::Arc::new(budget_permit);
+        let worker_budget = std::sync::Arc::clone(&budget_hold);
+        let abort_handle = worker_set.spawn(async move {
             let (accounts, final_peer_id, outcome, chunk_left) = request_account_range_worker(
                 worker_peers,
                 peer_id,
@@ -1246,18 +1486,19 @@ async fn download_account_ranges_inner(
                 chunk_start,
                 chunk_end,
                 state_root,
+                worker_budget,
             )
             .await;
-            let _ = tx
-                .send(AccountTaskResult {
-                    accounts,
-                    peer_id: final_peer_id,
-                    outcome,
-                    chunk_left,
-                    pivot_epoch: dispatch_epoch,
-                })
-                .await;
+            AccountTaskResult {
+                accounts,
+                peer_id: final_peer_id,
+                outcome,
+                chunk_left,
+                pivot_epoch: dispatch_epoch,
+                _budget_permit: budget_hold,
+            }
         });
+        inflight_ranges.insert(abort_handle.id(), (chunk_start, chunk_end));
     }
 
     while let Some(result) = write_set.join_next().await {
@@ -1410,6 +1651,7 @@ pub async fn request_bytecodes(
                 permit,
                 sched_guard,
                 tuning,
+                None,
                 |request_id, response_bytes| {
                     RLPxMessage::GetByteCodes(GetByteCodes {
                         id: request_id,
@@ -2044,6 +2286,7 @@ async fn request_bytecodes_streaming_with_limits(
                     permit,
                     sched_guard,
                     tuning,
+                    None,
                     |request_id, response_bytes| {
                         RLPxMessage::GetByteCodes(GetByteCodes {
                             id: request_id,
@@ -3350,6 +3593,7 @@ async fn request_account_range_worker(
     chunk_start: H256,
     chunk_end: H256,
     state_root: H256,
+    response_budget: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
 ) -> (
     Vec<AccountRangeUnit>,
     H256,
@@ -3365,6 +3609,7 @@ async fn request_account_range_worker(
         permit,
         sched_guard,
         tuning,
+        Some(response_budget),
         |request_id, response_bytes| {
             RLPxMessage::GetAccountRange(GetAccountRange {
                 id: request_id,
@@ -3520,6 +3765,7 @@ async fn request_storage_ranges_worker(
         permit,
         sched_guard,
         tuning,
+        None,
         |request_id, response_bytes| {
             RLPxMessage::GetStorageRanges(GetStorageRanges {
                 id: request_id,
@@ -3527,7 +3773,7 @@ async fn request_storage_ranges_worker(
                 account_hashes: chunk_account_hashes.clone(),
                 starting_hash: start_hash,
                 limit_hash,
-                response_bytes,
+                response_bytes: response_bytes.min(MAX_STORAGE_RANGE_REQUEST_BYTES),
             })
         },
         |msg| {

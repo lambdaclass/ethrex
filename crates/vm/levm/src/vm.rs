@@ -5483,16 +5483,7 @@ impl<'a> VM<'a> {
     /// frame's `to`) is the transaction sender. Records the touched slot for the
     /// admission-time revalidation affected-set.
     pub fn validation_check_sload(&mut self, address: Address, slot: H256) {
-        use crate::validation_observer::FrameSimViolation;
-        if self.validation_observer.in_canonical_pay_frame() {
-            return;
-        }
-        if address == self.validation_observer.sender {
-            self.validation_observer.touched_sender_slots.push(slot);
-        } else {
-            self.validation_observer
-                .record_violation(FrameSimViolation::StorageReadNonSender);
-        }
+        self.validation_observer.check_sload(address, slot);
     }
 
     /// EIP-8141 validation-trace `SSTORE` check (mempool simulation only).

@@ -124,6 +124,17 @@ impl SnapTelemetry {
     }
 
     #[inline]
+    pub fn record_shared_root_cache_hit(&self, owner_count: usize, slots_per_owner: usize) {
+        let dedup = u64::try_from(owner_count)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(u64::try_from(slots_per_owner).unwrap_or(u64::MAX));
+        if dedup > 0 {
+            self.shared_root_dedup_slots
+                .fetch_add(dedup, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
     pub fn record_persisted_slots(&self, slots: u64) {
         if slots > 0 {
             self.persisted_slots.fetch_add(slots, Ordering::Relaxed);

@@ -1,5 +1,5 @@
 SHELL := /usr/bin/env bash
-.PHONY: help fmt-check drift-guard discovery tla parallel-equiv vopr vopr-sim vopr-soak planted unsafe-inventory miri fuzz-diff clippy check-all
+.PHONY: help fmt-check drift-guard discovery tla parallel-equiv backend-equiv vopr vopr-sim vopr-soak planted unsafe-inventory miri fuzz-diff clippy check-all
 
 ROOT_DIR := $(abspath $(CURDIR)/..)
 MANIFEST := $(CURDIR)/Cargo.toml
@@ -38,6 +38,7 @@ help:
 	@echo "  discovery         Run the discovery ingress, correlation, response-budget, session and admission suites (unit, real-socket and external) plus the independent allocation ceiling"
 	@echo "  tla               Run Rust BFS & trace validation tests + real TLA+ TLC model checker (set REQUIRE_TLC=1 to fail closed)"
 	@echo "  parallel-equiv    Run Optimized (pipeline / FlatStateCache / BAL) == Naive Serial equivalence & live reorg suite (incl. RocksDB)"
+	@echo "  backend-equiv     Run 6-way Cross-Backend Metamorphic Equivalence (P0.G2) & 6-dimension Optimization-Independence Matrix (P0.G3)"
 	@echo "  vopr              Run TigerBeetle-style multi-node deterministic VOPR integration tests & 5/5 planted-bug gate"
 	@echo "  vopr-sim          Run spawned 0.9.2 --cfg spawned_sim deterministic L2<->L1 actor simulation tests"
 	@echo "  vopr-soak         Run 200-seed release ethrex-vopr soak + planted-bug + determinism verification"
@@ -46,10 +47,10 @@ help:
 	@echo "  unsafe-inventory  Verify .github/unsafe-inventory.txt matches crates/"
 	@echo "  miri              Run repo Miri suite (.github/scripts/miri.sh)"
 	@echo "  fuzz-diff         Opt-in wrapper for upstream fuzz-diff planted check (requires ALLOW_IN_PLACE_MUTATION=1; not part of check-all)"
-	@echo "  check-all         Run fmt-check, drift-guard, discovery, tla, parallel-equiv, vopr, vopr-sim, planted, and clippy"
+	@echo "  check-all         Run fmt-check, drift-guard, discovery, tla, parallel-equiv, backend-equiv, vopr, vopr-sim, planted, and clippy"
 
 fmt-check:
-	@$(TOOLCHAIN_ENV); cargo fmt --manifest-path "$(MANIFEST)" -p ethrex-soundness-drift-guard -p ethrex-soundness-tla -p ethrex-soundness-parallel-equiv -p ethrex-soundness-vopr --check
+	@$(TOOLCHAIN_ENV); cargo fmt --manifest-path "$(MANIFEST)" -p ethrex-soundness-drift-guard -p ethrex-soundness-tla -p ethrex-soundness-parallel-equiv -p ethrex-soundness-backend-equiv -p ethrex-soundness-vopr --check
 
 drift-guard:
 	@set -euo pipefail; $(TOOLCHAIN_ENV); \
@@ -282,6 +283,40 @@ parallel-equiv:
 	cargo test --locked --manifest-path "$(ROOT_DIR)/Cargo.toml" -p ethrex-vm --no-default-features --features secp256k1,rayon --lib block_stm_compiled_bb_ir_speculative_reuse | tee "$$log"; \
 	grep -Fq "test backends::levm::cross_sender_speculative_forwarding_tests::block_stm_compiled_bb_ir_speculative_reuse ... ok" "$$log" || { echo "ERROR: non-TCO Compiled BB-IR + Block-STM cross-feature test did not pass!" >&2; exit 1; }
 
+backend-equiv:
+	@set -euo pipefail; $(TOOLCHAIN_ENV); \
+	log=$$(mktemp "$${TMPDIR:-/tmp}/ethrex-backend-equiv.XXXXXX"); \
+	trap 'rm -f "$$log"' EXIT; \
+	ETHREXDB_CODE_SLAB=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test backend_equiv -- --test-threads=1 | tee "$$log"; \
+	grep -Fq "test result: ok. 4 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: backend-equiv did not run all 4 expected tests!" >&2; exit 1; }; \
+	for t in \
+		six_way_cross_backend_metamorphic_equivalence_prague \
+		ira_read_arena_on_vs_off_and_codeslab_metadata_parity_on_ethrexdb \
+		ethrexdb_amsterdam_bal_pipeline_matches_rocksdb_and_stateless_guest \
+		ethrexdb_rejects_corrupted_state_root_and_preserves_canonical_state; do \
+		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required backend-equiv test did not pass: $$t" >&2; exit 1; }; \
+	done; \
+	ETHREXDB_CODE_SLAB=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test optimization_independence -- --test-threads=1 | tee "$$log"; \
+	grep -Fq "test result: ok. 6 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: optimization_independence did not run all 6 expected tests!" >&2; exit 1; }; \
+	for t in \
+		opt_indep_missing_wrong_and_stale_predictions_produce_exact_canonical_state \
+		opt_indep_worker_counts_and_single_flight_concurrency_orders \
+		opt_indep_cold_warm_and_partially_populated_caches \
+		opt_indep_cancellation_during_speculative_execution_and_prewarm \
+		opt_indep_reorg_during_and_after_speculative_work \
+		opt_indep_storage_errors_distinguished_from_invalid_blocks_and_recovery; do \
+		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required optimization_independence test did not pass: $$t" >&2; exit 1; }; \
+	done; \
+	cargo test --locked --manifest-path "$(ROOT_DIR)/Cargo.toml" -p ethrex-storage --features ethrexdb --lib ira_arena::tests::ira_arena_singleflight_coalesces_publishes_and_never_deadlocks | tee "$$log"; \
+	grep -Fq "test backend::ira_arena::tests::ira_arena_singleflight_coalesces_publishes_and_never_deadlocks ... ok" "$$log" || { echo "ERROR: deterministic IraReadArena single-flight test did not pass!" >&2; exit 1; }; \
+	cargo test --locked --manifest-path "$(ROOT_DIR)/Cargo.toml" -p ethrex-vm --lib -- backends::levm::read_ahead_retry_tests::site_oracle_ignores_varying_linked_list_pointers backends::levm::read_ahead_retry_tests::site_observations_state_machine_and_self_pointer_guard | tee "$$log"; \
+	grep -Fq "test result: ok. 2 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: Tier-3 Varying/self-pointer site-oracle tests did not pass!" >&2; exit 1; }; \
+	for t in \
+		backends::levm::read_ahead_retry_tests::site_oracle_ignores_varying_linked_list_pointers \
+		backends::levm::read_ahead_retry_tests::site_observations_state_machine_and_self_pointer_guard; do \
+		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required site-oracle test did not pass: $$t" >&2; exit 1; }; \
+	done
+
 # NOTE: Every new soundness integration test (including VOPR and future Block-STM
 # adversarial suites) MUST be explicitly listed by exact test identity in its gate
 # target below so no test can ever sit unrun or be silently skipped by env overrides.
@@ -362,4 +397,4 @@ fuzz-diff:
 		echo "fuzz-diff planted check script not found"; exit 1; \
 	fi
 
-check-all: fmt-check drift-guard discovery tla parallel-equiv vopr vopr-sim planted clippy
+check-all: fmt-check drift-guard discovery tla parallel-equiv backend-equiv vopr vopr-sim planted clippy

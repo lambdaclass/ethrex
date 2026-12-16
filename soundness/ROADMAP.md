@@ -17,7 +17,7 @@ Living engineering tracker for eliminating **silent consensus bugs** and **unkno
 
 ---
 
-## Baseline & Scoreboard (Checked at `7db11f60`, 2026-12-14)
+## Baseline & Scoreboard (Checked at `7ccdf6f2`, 2026-12-15)
 
 ### Shipped Milestones & 5-Phase Master Execution Roadmap
 
@@ -25,11 +25,76 @@ Living engineering tracker for eliminating **silent consensus bugs** and **unkno
 - [x] **Wave 1 root `soundness/` workspace (`#7930`):** Standalone zero-leakage workspace with Model–Code Drift Guard, TLC + Rust BFS `EngineApiAndReorgCoherence.tla` (`52,214,775` distinct states), `parallel_equiv`, and 21-mutant planted-bug gate.
 - [x] **Wave 1.5 Miri torture suite & P1 `RETURNDATACOPY` fix (`#7931`):** Fixed LEVM `RETURNDATACOPY` `src_offset + len` overflow and added Miri torture tests covering `#7919`–`#7926`.
 - [x] **Mega-Batch #3 (`#7932`):** SIGMA 32 GiB RAM/thread rebalance, deeper cold `ReadAhead` & warm-chain shadow prewarm, `2×` BN254 `MULMOD` + ADX `g1`, and `O(N)` `OrderedTrie` / `CALL`-`LOG` trim.
-- [x] **External `ethrex + ethrexdb v6` Live Mainnet Sync Milestone (experimental storage branch; Phase 1 rollout target):** Completed cold Snap Sync to verified Mainnet head in **`2h 35m`**, **`170 GiB`** total disk (**`2.93×`** smaller than `498 GiB` RocksDB), `16`-shard bulk build (`117m → 26m 24s`), automatic `.lidx` (`1.63s`), and parallel `MultiGetCF` canonicalization (`32m 29s → 3m 36s`). *(Current `main` exposes `InMemory` and `RocksDB` `EngineType`s; `--storage-backend ethrexdb` lands in Phase 1.)*
-- [ ] **P0 Consensus & Reorg Soundness (`PR #7933`, open — ready for merge):** RocksDB/FCU/reorg/sync consensus soundness and indeterminate-commit fencing (reorg recovery/overlay/marker fixes `P0.C6`–`P0.C10`, wrong-branch storage regressions `U1`/`U2`/`U4` enabled in `PR #7933`; `InvalidForkChoice::StoreError` is already mapped to internal RPC error at `crates/networking/rpc/engine/fork_choice.rs:964-966`, and `#7761` landed `EvmError::is_local_failure()` on `main`).
 - [x] **P0 Witness RPC Correctness (`#7934`, merged on `main`):** Requires validated blocks in `debug_executionWitnessByBlockHash` and hardens witness generation/binding correctness.
 - [x] **Mega-Batch #4 (`#7940`, merged on `main`):** LEVM Compiled BB-IR + 7 zero-compile TCO fusions + Block-STM speculative reuse + Two-Tier `ConflictCircuitBreaker` + `environment.rs` portable address fix + **`-41` net `unsafe` reduction** (`1,281 → 1,240`) + Miri Tree+Stacked Borrows + 5-way dispatcher parity + 8 Block-STM adversarial tests wired in `soundness/Makefile`.
 - [x] **TigerBeetle-Style Deterministic VOPR Foundation (`#7939`, `soundness/vopr/`):** Seeded single-seed reproducible multi-node simulator (`ethrex-vopr` CLI on Tokio + `make -C soundness vopr-sim` under `--cfg spawned_sim --cfg tokio_unstable` with `spawned 0.9.2` PCT/Bounded-DFS/`Watchdog::check_now()` D1–D4/`sometimes!()`) exercising multi-node L1 consensus & real production deep reorgs (`set_commit_threshold_for_test(4)`), competing `build_payload` + `ExecutionWitness` stateless proving parity (`ethrex_guest_program::l1::validate_blocks_statelessly`), fault-injecting volatile page-cache storage & exact partial-WAL/durable power-cut reboots (`check_view` + bit-flip probes), Byzantine P2P sync (incl. real `ethrex_trie::verify_range` proofs), named 4-stage `sometimes!()` coverage registry, continuous invariant checking, fixed-point failure shrinking, and a 5/5 planted-bug mutation gate.
+- [x] **EthrexDB v0.5.0 Default Cutover + Snap Sync Phase 1 & 2 (`#7941`, `#7947`, `#7948`, `#7951`, `#7952`, `#7954`, merged on `main`):** `--storage-backend ethrexdb` integrated & promoted to default for Linux L1 `--syncmode snap` (`debian:bookworm-slim` + `--features ethrexdb`, crash-atomic zero-SSH RocksDB ↔ EthrexDB transition/rollback, fail-closed self-heal, automatic Docker seccomp `io_uring` `EPERM`/`ENOSYS` → `PosixFileStore` fallback, `10/10` release `SIGKILL` tests, live Mainnet cutover verified on Eth PandaOps Labs `utility` & 32 GiB `sigma` with `0` OOMs), plus Snap Sync cut **`2h 35m 14s → 1h 33m 01s` (`#7948`, fixing live-caught `O(N²)` mega-shard compaction spiral) → `1h 18m 07s` (`#7954`, `1.99×` faster, `-84 GiB` peak disk, `170 GiB` final)**.
+- [x] **Defensive Security, KZG, Ira Arena & Pareto Execution Wins (`#7943`, `#7944`, `#7945`, `#7946`, `#7953`, `#7955`, merged on `main`):** Closed P1 recent-commits & P2P/RPC remote-DoS/OOM findings (`#7943`/`#7944`), switched `0x0a` KZG to `bls_blst` (`47×` faster cold block, `114/114` vectors, `#7945`), shipped `#![forbid(unsafe_code)]` `IraReadArena` + single-flight coalescing + `CodeSlab` `ACCOUNT_CODE_METADATA` + deterministic 3-slot EIP-4788/2935 prefetch (`#7946`, `#7955`, `(0, 0)` pin leaks), and eliminated `<15M gas` sender/receipts stalls (`#7953`).
+- [x] **CI Runner Hardening (`#7956`, `#7957`, merged on `main`):** Fixed `ubuntu-22.04-arm` linker OOM (`exit 143`, `#7956`) and macOS XNU `fcntl`+`flock` self-conflict in `acquire_rocksdb_native_lock_guard` (`#7957`).
+- [x] **Soundness P0 Gaps `P0.G1` + `P0.G2` (`#7961`, merged on `main`), Perf `#7959`/`#7960`/`#7962` (merged on `main`), and `P0.G3` Optimization-Independence Matrix:** Wired fail-closed `.github/workflows/pr_soundness.yaml` PR CI gate + `ethrexdb` in `soundness/Cargo.toml` + 6-way Cross-Backend Metamorphic Equivalence (`#7961`, passing green on its first CI run), shipped 24 GiB EthrexDB page cache on 128 GiB hosts (`#7959`), Tier-3 Per-Site Stable-Hit Value Oracle (`#7960`), inline single-entry `OverlayHistory`/`SpecSlotWriters` (`#7962`), and added the 6-dimension `P0.G3` Optimization-Independence Correctness Matrix (`soundness/backend_equiv/tests/optimization_independence.rs`) into `make -C soundness backend-equiv` & PR CI.
+- [ ] **P0 Consensus & Reorg Soundness (`PR #7933`, open):** RocksDB/FCU/reorg/sync consensus soundness and indeterminate-commit fencing (reorg recovery/overlay/marker fixes `P0.C6`–`P0.C10`, wrong-branch storage regressions `U1`/`U2`/`U4`).
+
+---
+
+### Post-`#7955` Soundness Audit: Closing the Gap to TigerBeetle & FoundationDB
+
+Audited against live `main` (`aea3a3a8`, post-`#7955`). Ethrex already has an unusually strong standalone verification foundation; the highest-leverage remaining work is **integrating it into continuous, mandatory, production-equivalent (EthrexDB + RocksDB) verification** rather than collecting more papers.
+
+#### Current Verification Coverage Snapshot
+
+| Technique | Status |
+| :--- | :--- |
+| TigerBeetle-style deterministic simulation | Implemented, partially integrated |
+| TLA+ model checking | Implemented |
+| Planted-bug mutation testing | Implemented |
+| LEVM differential testing | Implemented |
+| Block-STM parallel execution equivalence | Implemented |
+| EthrexDB crash consistency and recovery | Implemented, bounded |
+| Full multi-transaction differential testing | Partial |
+| Real hybrid EthrexDB crash testing | Incomplete |
+| Continuous 24/7 simulation | Planned |
+| Formal verification of critical arithmetic | Planned |
+| Live Mainnet differential validation | Planned |
+
+#### Three Immediate P0 Gaps (Top Priority)
+
+1. **[x] P0.G1 — Make Core `soundness/Makefile` Gate Mandatory in PR CI (`.github/workflows/pr_soundness.yaml`):**
+   - Wired `.github/workflows/pr_soundness.yaml` on `ubuntu-26.04` running two fast parallel deterministic PR jobs (`Soundness (core & equiv)`: `fmt-check`, `clippy`, `drift-guard`, `tla` Rust BFS, `parallel-equiv`, `backend-equiv`, and root `cargo tree` zero-leakage check; `Soundness (VOPR & sim)`: `vopr` + `vopr-sim`), skipping docs/metadata-only (`inert_only`) PRs, plus a nightly/dispatch job running `planted` + `vopr-soak`.
+2. **[x] P0.G2 — Enable `ethrexdb` in `soundness/Cargo.toml` + Cross-Backend Metamorphic Equivalence (`soundness/backend_equiv/`):**
+   - Enabled `ethrexdb` strictly inside `soundness/Cargo.toml` (zero leakage into root default `Cargo.toml`) and shipped `make -C soundness backend-equiv` verifying `RocksDB == EthrexDB v6 == EthrexDB cold restart == EthrexDB multi-block reorg == build_payload (P1-11 StateBranch + competing candidate isolation) == guest-program stateless validation` (plus `IraReadArena` forced OFF vs ON, `CodeSlab` `ACCOUNT_CODE_METADATA` parity, Amsterdam parallel BAL parity, and corrupted `state_root` rejection). *(Snap Sync leg to be added alongside the Snap Sync harness.)*
+3. **[x] P0.G3 — Explicit Optimization-Independence Correctness Invariant (`soundness/backend_equiv/tests/optimization_independence.rs`):**
+   - Wired 6 deterministic tests in `soundness/backend_equiv/tests/optimization_independence.rs`, `ethrex-storage`'s deterministic `ira_arena_singleflight_coalesces_publishes_and_never_deadlocks` (`wait_bounded` / `waiters_entered` coalescing, timeout, cancellation, and panic-unwind proof), AND `ethrex-vm`'s `site_oracle_ignores_varying_linked_list_pointers` + `site_observations_state_machine_and_self_pointer_guard` (`Varying` rejection & self-pointer guard) into `make -C soundness backend-equiv` & `Soundness (core & equiv)` PR CI systematically verifying bit-identical consensus outputs across `IraReadArena` + single-flight (`#7946`, `#7955`), `CodeSlab` metadata (`#7955`), Tier-3 Per-Site Stable-Hit Value Oracle (`#7960`), inline-1 `OverlayHistory`/`SpecSlotWriters` (`#7962`), `Block-STM` / `WarmedTxs` / `StreamingReceiptsHasher` (`#7940`, `#7953`), `FlatStateCache`, and Amsterdam BAL toggles under:
+     - Missing (`spawn_warmer = false`), wrong/bogus `IraReadArena` hints, stale competing-fork `PrewarmedTxMap` captures (with target-specific `6..7` compatible control `reused_holds_passed() == 1`, env-mismatch rejection, and divergent-state `reused_holds_passed() == 0` rejection), genuine `results = Some(&warmed)` Tier-3 upfront discovery (asserting all 28 remaining cold guarded slots `4..32` are extrapolated in a single SiteOracle batch round with `0` uncached point reads after 2-item bootstrap seeding), plus `ethrex-vm`'s direct `Varying` & self-pointer guard unit tests.
+     - Effective worker counts (`1` vs `2` vs `4` via `1/3/5`-thread Rayon pools with `reused_holds_passed() > 0` and non-optional `StreamingReceiptsHasher`), sender-group permutations, end-to-end concurrent `IraReadArena` producer/point-reader/deactivation fallback, plus `ethrex-storage`'s deterministic `wait_bounded` single-flight coalescing/timeout/cancel/panic-unwind test.
+     - Cold/disabled (`0` budget), partial (verified hit+miss residency), warm, and cold-reopened caches (`FlatStateCache`, `CodeSlab`, `IraReadArena`, 512-byte SHA-256 `precompile_cache_enabled`, and Amsterdam BAL toggles across EthrexDB and RocksDB with persisted `get_block_access_list` verification).
+     - Pre-cancelled (`0` warmed), deterministic read-gated mid-flight `warm_block` cancel (`0 < partial < total`), single-threaded per-JUMP `vm_should_stop` cancel (prefix captured, interrupted tx excluded), and `IraReadArena::cancel_ira_arena()`.
+     - Live multi-block reorgs overlapping an unwind-safe `BoundedPauseGate`-held `A2` speculative warmer, pinned `A2` `IraReadArena` (verified snapshot-isolated post-reorg), and stale `FlatStateView::try_fill_storage(..., &|| false)` (`WarmFillOutcome::Stale`), audited via `assert_flat_cache_matches_store_non_vacuously`.
+     - Targeted `BATCH_CLAIM_ADDR` storage-slot read faults (`ChainError::EvmError(EvmError::DB(..))` containing our fault marker, `is_local_failure() == true`, `!is_invalid_block()`) vs consensus-invalid corrupted `state_root` (`StateRootMismatch`, `is_invalid_block() == true`), and clean recovery on retry.
+
+#### Ultimate Soundness Priority Matrix (`P0`–`P2`)
+
+| Priority | Initiative | Inspiration |
+| :---: | :--- | :--- |
+| **P0** | Mandatory soundness CI (`make -C soundness check-all` merge gate) | TigerBeetle |
+| **P0** | Full-block differential execution, including invalid blocks | [Ethereum Execution Specs](https://github.com/ethereum/execution-specs) |
+| **P0** | Cross-backend metamorphic testing (`RocksDB == EthrexDB == restart == reorg == Snap Sync == ref`) | [CockroachDB Metamorphic Testing](https://www.cockroachlabs.com/blog/metamorphic-testing-the-database/) |
+| **P0** | Real hybrid process-crash and power-loss testing (`ethrex` + `RocksDB` + `EthrexDB`) | [CrashMonkey (OSDI '18)](https://www.usenix.org/conference/osdi18/presentation/mohan) |
+| **P0** | Optimization independence testing (faulty hints, concurrency, cancel, reorg, recovery) | Differential execution |
+| **P1** | Continuous deterministic simulation with automatic failure minimization (24/7 VOPR) | [TigerBeetle — Simulation Testing for Liveness](https://tigerbeetle.com/blog/2023-07-06-simulation-testing-for-liveness/) |
+| **P1** | Live Mainnet shadow validation against independent clients (`geth`, `reth`, `nethermind`) | Ethereum client diversity |
+| **P1** | Bounded mathematical equivalence proofs (LEVM BB-IR peepholes, `u256_div`, `bn254`, RLP/SSZ) | Alive2, Kani, Lean |
+| **P1** | Actual ZK proof generation and verification parity (`guest-program` / `guest-program-v2`) | Stateless validation |
+| **P2** | Independent formal specification of critical consensus components | Formal methods |
+
+#### Release Evidence Standard (Non-Negotiable Bar for Every Release)
+
+Every release should carry reproducible verification evidence that:
+- [ ] Valid blocks are accepted.
+- [ ] Invalid blocks are rejected correctly (never silently accepted or misclassified as local I/O failures).
+- [ ] Every execution strategy produces bit-identical consensus outputs (`state_root`, `receipts_root`, `logs_bloom`, `requests_hash`, gas, receipts, BAL).
+- [ ] Every recoverable crash eventually permits continued operation without silent corruption or data loss.
+- [ ] Every optimization can be disabled (via kill-switch / baseline path) without changing consensus behavior.
+- [ ] Every discovered correctness bug becomes a permanent regression test in the suite.
 
 #### Absolute Best Possible Soundness Pillars (TigerBeetle / Antithesis / FoundationDB / Jepsen / CockroachDB)
 1. **24/7 Continuous VOPR Seed Daemon:** Dedicated cores running `100,000+` seeds/week continuously, automatically shrinking any failing seed to a 1-minimal action tape and saving it as a permanent regression test.
@@ -56,15 +121,15 @@ Living engineering tracker for eliminating **silent consensus bugs** and **unkno
 
 | Workstream / Gate | Modeled | Implemented | Regression-Tested | In CI | In Release Image |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| Wave 1 Drift Guard + TLA+ (`#7930`) | Yes | Yes | Yes (21 mutants) | Local (`make -C soundness`) | N/A (out-of-binary) |
+| Wave 1 Drift Guard + TLA+ (`#7930`, `#7961`) | Yes | Yes | Yes (21 mutants) | Yes (`pr_soundness.yaml` PR + nightly `planted`) | N/A (out-of-binary) |
 | Wave 1.5 Miri + `RETURNDATACOPY` (`#7931`) | N/A | Yes | Yes | Yes (`miri.sh`) | Yes (fix only) |
 | `EvmError::is_local_failure()` (`#7761`) & `StoreError` FCU mapping (`fork_choice.rs:964-966`) | Yes | Yes | Yes | Yes | Yes |
 | P0 Reorg/Crash Fixes (`P0.C6`–`P0.C10`, `U1`/`U2`/`U4` in `PR #7933`) | Yes | Yes (PR open) | Yes (PR open) | Pending merge | Pending merge |
 | P0 `debug_executionWitnessByBlockHash` (`#7934`) | N/A | Yes | Yes | Yes | Yes |
-| Mega-Batch #4 LEVM BB-IR + Block-STM + `-41` `unsafe` (`#7940`) | N/A | Yes | Yes (8 Block-STM adversarial + 5-way parity + Miri) | Local (`make -C soundness`) + Miri CI | Yes |
-| `soundness/vopr/` (L1 Multi-Node + Competing `build_payload` + Stateless Proving + `spawned 0.9.2` PCT/DFS/Watchdog/`sometimes!()`) | Partial (`L2LedgerModel`) | Yes | Yes (17 Tokio + 6 `spawned_sim` + 200-seed soak + 5/5 mutants) | Local (`make -C soundness vopr*`; CI job follow-up) | N/A (out-of-binary) |
-| EthrexDB v6 + Snap Sync Parity (`--storage-backend ethrexdb`) | Planned | External branch | Mainnet sync (`2h 35m`) | Pending Phase 1 | Pending Phase 1 |
-| Block-STM Parallel EVM + Adversarial Tests | Planned | Planned (Phase 2) | Planned | Must wire explicitly in `soundness/Makefile` | Planned |
+| Mega-Batch #4 LEVM BB-IR + Block-STM + `-41` `unsafe` (`#7940`, `#7961`) | N/A | Yes | Yes (9 Block-STM adversarial + 5-way parity + Miri) | Yes (`pr_soundness.yaml` + Miri CI) | Yes |
+| `soundness/vopr/` (L1 Multi-Node + Competing `build_payload` + Stateless Proving + `spawned 0.9.2` PCT/DFS/Watchdog/`sometimes!()`) | Partial (`L2LedgerModel`) | Yes | Yes (17 Tokio + 6 `spawned_sim` + 200-seed soak + 5/5 mutants) | Yes (`pr_soundness.yaml` `vopr` + `vopr-sim` PR + nightly `vopr-soak`) | N/A (out-of-binary) |
+| EthrexDB v6 Default Cutover + Snap Sync Phase 1 & 2 (`#7941`, `#7948`, `#7952`, `#7954`, `#7961`) | Partial | Yes | Yes (`14/14` self-heal, `10/10` release `SIGKILL`, `10k`-flush skew test, 6-way `backend_equiv`, live Labs `utility` + 32 GiB `sigma`) | Yes (`pr_soundness.yaml` `backend-equiv` + L1 CI) | Yes (default Linux L1 snap) |
+| Optimization-Independence Parity (`#7946`, `#7953`, `#7955`, `#7960`, `#7962`, `P0.G3`) | N/A | Yes | Yes (`128/128` AB/BA, 6-dim `optimization_independence` matrix, BAL equivalence, panic/cancel/unwind tests, `(0, 0)` pin leaks) | Yes (`pr_soundness.yaml` `backend-equiv` + L1 CI) | Yes |
 
 #### Explicitly Deferred / Non-Goals (Avoid Premature Effort)
 - **General transactional Jepsen Elle:** Deferred; bounded Porcupine linearizability (`spawned_test::linearizability`) covers current L2/Engine API state machines without unnecessary graph-inference complexity.

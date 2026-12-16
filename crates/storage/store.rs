@@ -2135,22 +2135,37 @@ pub enum V2StartupReconcileOutcome {
     },
 }
 
-/// Trimmed flat-state cache budget when running on EthrexDB Format v6 (which maintains its own
-/// S3-FIFO page cache and `.lidx` 1-hop index, avoiding double-buffering on 32 GiB SIGMA hosts).
+/// Flat-state cache budget when running on EthrexDB Format v6:
+/// - `< 28 GiB` ([`FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES`]) or unknown (`None`): conservative
+///   `384 MiB` slots + `128 MiB` accounts (`512 MiB` total).
+/// - `28 GiB..=32 GiB` (32 GiB SIGMA): `768 MiB` slots + `256 MiB` accounts (`1 GiB` total),
+///   paired with the 4 GiB EthrexDB page cache, 512 MiB bytecode cache, `.lidx`, and `.sflt`.
+/// - `32 GiB < mem <= 64 GiB`: `1.5 GiB` slots + `512 MiB` accounts (`2 GiB` total).
+/// - `64 GiB < mem < 112 GiB` (96 GiB tier): `2 GiB` slots + `512 MiB` accounts (`2.5 GiB` total).
+/// - `>= 112 GiB` (nominal 128 GiB UTILITY, matching `default_ethrexdb_cache_bytes_for`):
+///   `3 GiB` slots + `1 GiB` accounts (`4 GiB` total, matching RocksDB).
 pub fn ethrexdb_flat_state_cache_budget_for(memory_limit: Option<usize>) -> FlatStateCacheBudget {
     const MIB: usize = 1024 * 1024;
     match memory_limit {
-        Some(limit) if limit <= CONSTRAINED_MEMORY_MAX_BYTES => FlatStateCacheBudget {
+        Some(limit) if limit < FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES => FlatStateCacheBudget {
             slot_bytes: 384 * MIB,
             account_bytes: 128 * MIB,
         },
-        Some(limit) if limit <= 64 * GIB => FlatStateCacheBudget {
+        Some(limit) if limit <= CONSTRAINED_MEMORY_MAX_BYTES => FlatStateCacheBudget {
             slot_bytes: 768 * MIB,
             account_bytes: 256 * MIB,
         },
-        Some(_) => FlatStateCacheBudget {
+        Some(limit) if limit <= 64 * GIB => FlatStateCacheBudget {
             slot_bytes: 1536 * MIB,
             account_bytes: 512 * MIB,
+        },
+        Some(limit) if limit < 112 * GIB => FlatStateCacheBudget {
+            slot_bytes: 2 * GIB,
+            account_bytes: 512 * MIB,
+        },
+        Some(_) => FlatStateCacheBudget {
+            slot_bytes: 3 * GIB,
+            account_bytes: GIB,
         },
         None => FlatStateCacheBudget {
             slot_bytes: 384 * MIB,
@@ -4998,8 +5013,8 @@ impl Store {
             ack_rx
                 .recv()
                 .map_err(|e| StoreError::Custom(format!("shutdown ack: {e}")))??;
-            // Worker has flushed block data to the WAL/memtables; make it durable
-            // and recovery-free while preserving the configured shallow-reorg window.
+            // Worker has flushed block data to the WAL/memtables; make canonical
+            // metadata and state durable for a clean restart.
             backend.flush_for_shutdown()
         })
         .await
@@ -8905,17 +8920,13 @@ impl Store {
         self.backend.inline_merkle_v2_unsealed_depth()
     }
 
-    /// Configured FCU durable checkpoint lag (in blocks) behind `min(head, flushed_upto)`,
+    /// Default FCU durable checkpoint lag (in blocks) behind `min(head, flushed_upto)`,
     /// strictly bounded below `inline_merkle_v2_rollback_window` so FCU always advances durable
     /// checkpoints before speculative execution can exhaust the rollback window.
     pub fn inline_merkle_v2_fcu_checkpoint_lag(&self) -> u64 {
+        const DEFAULT_ETHREXDB_FCU_CHECKPOINT_LAG: u64 = 16;
         let max_fcu_lag = self.inline_merkle_v2_rollback_window().saturating_sub(1) as u64;
-        std::env::var("ETHREXDB_FCU_CHECKPOINT_LAG")
-            .or_else(|_| std::env::var("ETHREXDB_CHECKPOINT_LAG"))
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(16)
-            .min(max_fcu_lag)
+        DEFAULT_ETHREXDB_FCU_CHECKPOINT_LAG.min(max_fcu_lag)
     }
 
     /// Acquire the exclusive Format v2 branch-mutation lock when running on inline-Merkle v2
@@ -24803,12 +24814,43 @@ pub fn read_chain_id_from_db(path: &Path) -> Option<u64> {
     }
 }
 
-/// Guard holding an exclusive POSIX `fcntl(F_SETLK)` + `flock` lock on `<datadir>/LOCK` so
-/// destructive transitions can never unlink database files underneath an older running `ethrex`
-/// binary that holds RocksDB's native `LOCK` without `.ethrex_datadir.lock`.
+/// Process-wide table of `(dev, ino)` pairs currently held by [`RocksDbNativeLockGuard`] on Unix.
+///
+/// Mirrors RocksDB's own `locked_files` table in `env/fs_posix.cc`:
+/// 1. Prevents same-process double acquisition on every Unix OS (including macOS/BSD where
+///    `fcntl(F_SETLK)` is process-scoped and cannot be paired with `flock(2)` on the same fd).
+/// 2. Avoids opening and closing a duplicate fd to an already-locked `LOCK` inode in the same
+///    process, which under POSIX `fcntl(F_SETLK)` semantics would release the existing guard's
+///    kernel lock.
+#[cfg(unix)]
+static HELD_NATIVE_ROCKSDB_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<(u64, u64)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Guard holding an exclusive POSIX `fcntl(F_SETLK)` lock (plus `flock` on Linux where `fcntl`
+/// and `flock` use separate lock tables) on `<datadir>/LOCK` so destructive transitions can never
+/// unlink database files underneath an older running `ethrex` binary that holds RocksDB's native
+/// `LOCK` without `.ethrex_datadir.lock`.
 #[derive(Debug)]
 pub struct RocksDbNativeLockGuard {
-    _file: std::fs::File,
+    file: Option<std::fs::File>,
+    #[cfg(unix)]
+    inode_key: (u64, u64),
+}
+
+impl Drop for RocksDbNativeLockGuard {
+    fn drop(&mut self) {
+        // Drop the file descriptor BEFORE removing `inode_key` from the in-process table so the
+        // kernel lock is released before any same-process caller can observe the slot as free.
+        let _ = self.file.take();
+        #[cfg(unix)]
+        {
+            let mut held = HELD_NATIVE_ROCKSDB_LOCKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            held.remove(&self.inode_key);
+        }
+    }
 }
 
 /// Acquires an exclusive non-blocking lock on `<datadir>/LOCK` compatible with RocksDB's native
@@ -24816,8 +24858,8 @@ pub struct RocksDbNativeLockGuard {
 /// cannot race to create a fresh inode while a transition or removal is underway).
 ///
 /// Returns `Ok(guard)` when exclusive ownership is acquired, and `Err(StoreError::LockError)`
-/// when another process (such as an older `ethrex` binary predating `.ethrex_datadir.lock`)
-/// currently holds the RocksDB writer lock.
+/// when another process (such as an older `ethrex` binary predating `.ethrex_datadir.lock`) or
+/// another guard in the same process currently holds the RocksDB writer lock.
 pub fn acquire_rocksdb_native_lock_guard(
     datadir: &Path,
 ) -> Result<RocksDbNativeLockGuard, StoreError> {
@@ -24828,23 +24870,46 @@ pub fn acquire_rocksdb_native_lock_guard(
         ))
     })?;
     let lock_path = datadir.join("LOCK");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|e| {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{FlockOperation, fcntl_lock};
+        use std::os::unix::fs::MetadataExt;
+
+        let mut held = HELD_NATIVE_ROCKSDB_LOCKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Ok(existing_meta) = std::fs::metadata(&lock_path)
+            && held.contains(&(existing_meta.dev(), existing_meta.ino()))
+        {
+            return Err(StoreError::LockError);
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to open native RocksDB lock {}: {e}",
+                    lock_path.display()
+                ))
+            })?;
+        let file_meta = file.metadata().map_err(|e| {
             StoreError::Custom(format!(
-                "failed to open native RocksDB lock {}: {e}",
+                "failed to stat native RocksDB lock {}: {e}",
                 lock_path.display()
             ))
         })?;
-    #[cfg(unix)]
-    {
-        use rustix::fs::{FlockOperation, fcntl_lock, flock};
+        let inode_key = (file_meta.dev(), file_meta.ino());
+        if held.contains(&inode_key) {
+            return Err(StoreError::LockError);
+        }
         if let Err(err) = fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive) {
-            if err == rustix::io::Errno::AGAIN || err == rustix::io::Errno::ACCESS {
+            if err == rustix::io::Errno::AGAIN
+                || err == rustix::io::Errno::ACCESS
+                || err == rustix::io::Errno::WOULDBLOCK
+            {
                 return Err(StoreError::LockError);
             }
             return Err(StoreError::Custom(format!(
@@ -24852,7 +24917,14 @@ pub fn acquire_rocksdb_native_lock_guard(
                 lock_path.display()
             )));
         }
-        if let Err(err) = flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        // On Linux, `fcntl(F_SETLK)` and `flock(2)` maintain separate lock tables, so acquiring
+        // `flock` in addition to `fcntl` also excludes non-RocksDB `flock` holders without
+        // self-conflicting. On macOS/BSD (XNU `lf_advlock`), `fcntl` and `flock` share the same
+        // vnode lock list with incompatible owner types (`F_POSIX` vs `F_FLOCK`): calling `flock`
+        // after `fcntl` on the same fd ALWAYS fails with `EAGAIN`/`EWOULDBLOCK`, and holding
+        // `fcntl(F_SETLK)` already excludes both `fcntl` and `flock` from other processes.
+        #[cfg(target_os = "linux")]
+        if let Err(err) = rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
             if err == rustix::io::Errno::WOULDBLOCK || err == rustix::io::Errno::AGAIN {
                 return Err(StoreError::LockError);
             }
@@ -24861,9 +24933,26 @@ pub fn acquire_rocksdb_native_lock_guard(
                 lock_path.display()
             )));
         }
+        held.insert(inode_key);
+        Ok(RocksDbNativeLockGuard {
+            file: Some(file),
+            inode_key,
+        })
     }
     #[cfg(not(unix))]
     {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to open native RocksDB lock {}: {e}",
+                    lock_path.display()
+                ))
+            })?;
         if let Err(err) = file.try_lock() {
             return match err {
                 std::fs::TryLockError::WouldBlock => Err(StoreError::LockError),
@@ -24873,8 +24962,8 @@ pub fn acquire_rocksdb_native_lock_guard(
                 ))),
             };
         }
+        Ok(RocksDbNativeLockGuard { file: Some(file) })
     }
-    Ok(RocksDbNativeLockGuard { _file: file })
 }
 
 /// Read-only on-disk identity of an existing database, inspected without writing to disk,
@@ -28734,6 +28823,38 @@ mod datadir_tests {
         fs::create_dir(dir.path().join("CURRENT")).unwrap();
         fs::create_dir(dir.path().join("MANIFEST-000001")).unwrap();
         assert!(!dir_contains_legacy_db(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn rocksdb_native_lock_guard_excludes_reentry_and_symlink_alias_until_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = acquire_rocksdb_native_lock_guard(dir.path()).unwrap();
+
+        // Same-process re-entry must fail closed with LockError without releasing the active lock.
+        assert!(matches!(
+            acquire_rocksdb_native_lock_guard(dir.path()),
+            Err(StoreError::LockError)
+        ));
+
+        // Symlinked directory alias (like macOS `/var -> /private/var`) shares the same LOCK inode
+        // and must also observe contention while held, then succeed once the guard is dropped.
+        #[cfg(unix)]
+        {
+            let alias_parent = tempfile::tempdir().unwrap();
+            let alias_dir = alias_parent.path().join("datadir_alias");
+            std::os::unix::fs::symlink(dir.path(), &alias_dir).unwrap();
+            assert!(matches!(
+                acquire_rocksdb_native_lock_guard(&alias_dir),
+                Err(StoreError::LockError)
+            ));
+            drop(guard);
+            let _guard2 = acquire_rocksdb_native_lock_guard(&alias_dir).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            drop(guard);
+            let _guard2 = acquire_rocksdb_native_lock_guard(dir.path()).unwrap();
+        }
     }
 }
 

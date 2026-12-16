@@ -2702,9 +2702,8 @@ async fn regenerate_head_state_inner(
     info!("Regenerating state from block {last_state_number} to {head_block_number}");
 
     // Re-apply blocks from the last known state root to the head block.
-    // On Format v2 inline-Merkle storage, bound unsealed replay depth by the configured rollback
-    // window (`ETHREXDB_RING_CAPACITY`) so restarting with a smaller ring capacity than the prior
-    // checkpoint lag can still replay all already-canonical blocks without exhausting the ring.
+    // On Format v2 inline-Merkle storage, bound unsealed replay depth by the rollback window so
+    // restarting can still replay all already-canonical blocks without exhausting the ring.
     let v2_max_unsealed = if store.is_inline_merkle_v2() {
         store
             .inline_merkle_v2_rollback_window()
