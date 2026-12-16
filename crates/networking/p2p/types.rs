@@ -651,12 +651,13 @@ impl NodeRecord {
     }
 
     /// Fails unless the record can be signed and published: its keys are unique, every value
-    /// frames exactly one RLP item, and its whole encoding takes at most the 300 bytes EIP-778
-    /// allows. A value that frames no item or more than one would shift every key and value
-    /// after it.
+    /// frames exactly one RLP item, whose lists, nested ones included, are each filled exactly by
+    /// whole items, and its whole encoding takes at most the 300 bytes EIP-778 allows. A value
+    /// that frames no item or more than one would shift every key and value after it, and a list
+    /// whose last item runs past its end is refused by every decoder.
     ///
-    /// The framing is read from each value's header, canonical or not: whether the items are
-    /// canonical RLP is checked where records are read, not where they are built.
+    /// The framing is read from each header, canonical or not: whether the items are canonical
+    /// RLP is checked where records are read, not where they are built.
     fn check_encoding(&self) -> Result<(), NodeError> {
         let pairs = self.pairs.encode_pairs();
         // Sorted, so a repeated key is next to itself.
@@ -669,10 +670,7 @@ impl NodeRecord {
                 "record repeats the key {key:?}"
             )));
         }
-        if let Some((key, _)) = pairs
-            .iter()
-            .find(|(_, value)| declared_item_len(value) != Some(value.len()))
-        {
+        if let Some((key, _)) = pairs.iter().find(|(_, value)| !frames_one_item(value)) {
             return Err(NodeError::InvalidFormat(format!(
                 "the value of {key:?} is not one RLP item"
             )));
@@ -937,6 +935,45 @@ fn validate_rlp_items(mut items: &[u8]) -> Result<(), RLPDecodeError> {
 fn first_fork_id(entry: &[u8]) -> Option<ForkId> {
     let (fork_id, _) = Decoder::new(entry).ok()?.decode_field("forkId").ok()?;
     Some(fork_id)
+}
+
+/// Whether `value` is exactly one RLP item, as [`declared_item_len`] frames it, and the payload of
+/// every list in it, nested ones included, is exactly a sequence of such items. Only the framing
+/// is read, not whether the headers are canonical.
+///
+/// The lists are walked with a stack of the item sequences still to read, not by recursion, so
+/// no depth of nesting can exhaust the call stack.
+fn frames_one_item(value: &[u8]) -> bool {
+    if declared_item_len(value) != Some(value.len()) {
+        return false;
+    }
+    let mut sequences = vec![value];
+    while let Some(mut items) = sequences.pop() {
+        while !items.is_empty() {
+            let Some((item, rest)) =
+                declared_item_len(items).and_then(|len| items.split_at_checked(len))
+            else {
+                return false;
+            };
+            if let Some(payload) = list_payload(item) {
+                sequences.push(payload);
+            }
+            items = rest;
+        }
+    }
+    true
+}
+
+/// The payload of `item`, one RLP item as [`declared_item_len`] frames it, when it is a list, or
+/// `None` when it is a string.
+fn list_payload(item: &[u8]) -> Option<&[u8]> {
+    let header_len = match *item.first()? {
+        RLP_EMPTY_LIST..=0xf7 => 1,
+        // The prefix, then `prefix - 0xf7` bytes of length.
+        prefix @ 0xf8..=0xff => usize::from(prefix.checked_sub(0xf7)?).checked_add(1)?,
+        _ => return None,
+    };
+    item.get(header_len..)
 }
 
 /// The length, header included, that the header at the start of `value` declares for its RLP
@@ -1732,6 +1769,10 @@ mod tests {
             &[0xb8, 0x02, 0xaa],
             &[0xc2, 0x01],
             &[0xc1, 0x01, 0x02],
+            // A list whose last item runs past its end, directly and one list down.
+            &[0xc1, 0x82],
+            &[0xc2, 0xc2, 0x01],
+            &[0xc3, 0xc2, 0xc1, 0x82],
         ] {
             refused.push(with_extra(b"zz", value));
         }
@@ -1762,11 +1803,12 @@ mod tests {
         }
 
         // Framing is all that is read: values whose header is not canonical, which only a
-        // decoder refuses, still frame one item each.
+        // decoder refuses, still frame one item each, also inside a list.
         for value in [
             [0x81, 0x0a].as_slice(),
             &[0xb8, 0x01, 0xaa],
             &[0xf8, 0x01, 0x01],
+            &[0xc3, 0xf8, 0x01, 0x01],
         ] {
             let built = NodeRecord::from_pairs(1, &signer, with_extra(b"zz", value)).unwrap();
             assert!(built.enr_url().is_ok(), "{value:02x?}");
@@ -1778,6 +1820,40 @@ mod tests {
         full.seq = u64::MAX;
         assert!(full.encode_to_vec().len() > 300);
         assert!(matches!(full.enr_url(), Err(NodeError::InvalidFormat(_))));
+    }
+
+    /// The lists of a value are walked without recursion: a value nested far deeper than a call
+    /// stack could follow is refused, and does not overflow it.
+    #[test]
+    fn a_deeply_nested_value_is_checked_without_recursion() {
+        // The innermost list's item runs past its end. Each list around it has a long-form
+        // header, innermost first.
+        let innermost = [0xc1, 0x82];
+        let mut headers = Vec::new();
+        let mut len = innermost.len();
+        for _ in 0..100_000 {
+            let len_bytes = len.to_be_bytes();
+            let len_bytes = &len_bytes[len_bytes.iter().position(|&byte| byte != 0).unwrap()..];
+            let mut header = vec![0xf7 + len_bytes.len() as u8];
+            header.extend_from_slice(len_bytes);
+            len += header.len();
+            headers.push(header);
+        }
+        let mut value: Vec<u8> = headers.into_iter().rev().flatten().collect();
+        value.extend_from_slice(&innermost);
+        assert_eq!(value.len(), len);
+        assert!(!frames_one_item(&value));
+        let mut pairs = endpoint_pairs();
+        pairs
+            .extra_fields
+            .push((Bytes::from_static(b"zz"), Bytes::from(value)));
+        let signature = NodeRecord::from_pairs(1, &test_signer(), endpoint_pairs())
+            .unwrap()
+            .signature;
+        assert!(matches!(
+            NodeRecord::new(signature, 1, pairs),
+            Err(NodeError::InvalidFormat(_))
+        ));
     }
 
     /// A record whose `seq` is `u64::MAX` cannot be edited, and stays as it was.
