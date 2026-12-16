@@ -2946,7 +2946,19 @@ fn parse_hyper_clock_entry_charge(raw: Option<&str>, block_cache_size: usize) ->
 
 impl RocksDBBackend {
     pub fn open(path: impl AsRef<Path>, block_cache_size: usize) -> Result<Self, StoreError> {
-        Self::open_inner(path, block_cache_size, false)
+        Self::open_inner(path, block_cache_size, false, false)
+    }
+
+    /// Opens RocksDB as the archival metadata sidecar for `EthrexDbHybridBackend` (headers,
+    /// bodies, receipts, block numbers — no live state/trie), capping background compaction
+    /// threads and write bandwidth so `rocksdb:low` compactions never steal foreground CPU
+    /// or L3 cache from live block execution.
+    #[cfg(feature = "ethrexdb")]
+    pub(crate) fn open_archival_sidecar(
+        path: impl AsRef<Path>,
+        block_cache_size: usize,
+    ) -> Result<Self, StoreError> {
+        Self::open_inner(path, block_cache_size, false, true)
     }
 
     #[cfg(feature = "ethrexdb")]
@@ -2961,7 +2973,7 @@ impl RocksDBBackend {
         path: impl AsRef<Path>,
         block_cache_size: usize,
     ) -> Result<Self, StoreError> {
-        Self::open_inner(path, block_cache_size, true)
+        Self::open_inner(path, block_cache_size, true, false)
     }
 
     pub(crate) fn validate_block_cache_size(block_cache_size: usize) -> Result<(), StoreError> {
@@ -2982,6 +2994,7 @@ impl RocksDBBackend {
         path: impl AsRef<Path>,
         block_cache_size: usize,
         force_statistics: bool,
+        archival_sidecar: bool,
     ) -> Result<Self, StoreError> {
         Self::validate_block_cache_size(block_cache_size)?;
         let memory_limit = detected_memory_limit_bytes();
@@ -2995,9 +3008,18 @@ impl RocksDBBackend {
         opts.set_max_open_files(-1);
         opts.set_max_file_opening_threads(cpus.clamp(4, 16) as i32);
 
-        // Scale background compaction/flush threads with available fast CPUs so low-core and
-        // hybrid P/E-core hosts (e.g. Intel i7 NUCs) do not stall block execution behind 8 jobs.
-        opts.set_max_background_jobs((cpus / 2).clamp(2, 8) as i32);
+        if archival_sidecar {
+            // Archival metadata sidecar under EthrexDB: cap background jobs to 2 (1 flush +
+            // 1 compaction max) and pace background flush/compaction writes to 32 MiB/s (~80x
+            // live mainnet header/body/receipt archival rate) so LZ4 compactions do not steal
+            // 6c/16c execution cores during block import.
+            opts.set_max_background_jobs(2);
+            opts.set_ratelimiter(32 * 1024 * 1024, 100_000, 10);
+        } else {
+            // Scale background compaction/flush threads with available fast CPUs so low-core and
+            // hybrid P/E-core hosts (e.g. Intel i7 NUCs) do not stall block execution behind 8 jobs.
+            opts.set_max_background_jobs((cpus / 2).clamp(2, 8) as i32);
+        }
 
         // Lower CPU (`nice +19`) priority on RocksDB's `LOW` background compaction thread pool
         // once the DB opens successfully, so multi-second compactions yield CPU quanta to

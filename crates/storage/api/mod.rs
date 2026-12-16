@@ -171,6 +171,26 @@ pub trait InlineMerkleV2Session: Send {
         }
     }
 
+    /// Ingest a [`ethrex_common::types::CompactAccountUpdateBatch`] into the session's dirty map
+    /// without dispatching speculative waves yet, allowing callers to coalesce multiple queued
+    /// batches before a single [`Self::flush_buffered_wave`] dispatch.
+    fn push_compact_batch_buffered(
+        &mut self,
+        batch: &ethrex_common::types::CompactAccountUpdateBatch,
+    ) {
+        self.push_compact_batch(batch);
+    }
+
+    /// Dispatch any speculative prefetch/merkle waves buffered by
+    /// [`Self::push_compact_batch_buffered`].
+    fn flush_buffered_wave(&mut self) {}
+
+    /// Pure-memory post-ingestion preparation (materializing the final update payload and dropping
+    /// ingestion-only caches) that may run BEFORE the execution/validation commit gate without
+    /// publishing or mutating any database state. Callers must not invoke `push_*` or
+    /// `flush_buffered_wave` afterward.
+    fn prepare_finish(&mut self) {}
+
     /// Finalize the block post-exec and publish atomically, returning
     /// `(new_state_root, updated_storage_roots, dirty_state_buckets)`.
     fn finish(self: Box<Self>) -> Result<V2CommitOutput, StoreError>;
