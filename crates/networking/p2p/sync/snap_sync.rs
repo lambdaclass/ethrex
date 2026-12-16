@@ -3161,8 +3161,10 @@ async fn snap1_ethrexdb_direct_sync(
                                     }
                                     Ok(())
                                 };
+                            let shard_extra_fds =
+                                usize::from(verified_roots_map.has_spilled_shard(shard));
                             for (scanned, entry) in staging_scan
-                                .iter_account_shard_all_with_extra_fds(shard, extra_fds_per_shard)?
+                                .iter_account_shard_all_with_extra_fds(shard, shard_extra_fds)?
                                 .enumerate()
                             {
                                 if scanned.is_multiple_of(4_096)

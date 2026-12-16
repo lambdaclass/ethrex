@@ -813,11 +813,26 @@ impl FdReservationGuard {
     /// Atomically convert this transient reservation into a persistent reader lease for
     /// `opened_count` actually opened descriptors under the single `FdBudget` lock.
     fn convert_to_reader_lease(
-        mut self,
+        self,
         opened_count: usize,
         kind: ReaderLeaseKind,
     ) -> Option<OpenFdLease> {
-        let released = self.count;
+        let (lease, _extra) = self.convert_to_reader_lease_keeping_reserved(opened_count, 0, kind);
+        lease
+    }
+
+    /// Atomically convert this transient reservation into a reader lease for `opened_count`
+    /// physically opened descriptors while keeping `keep_reserved` unmaterialized descriptors
+    /// charged in `state.reserved_fds` (so Linux `/proc/self/fd` accounting never loses promised
+    /// FDs that have not been opened yet!).
+    fn convert_to_reader_lease_keeping_reserved(
+        mut self,
+        opened_count: usize,
+        keep_reserved: usize,
+        kind: ReaderLeaseKind,
+    ) -> (Option<OpenFdLease>, Option<FdReservationGuard>) {
+        let kept = keep_reserved.min(self.count);
+        let released = self.count.saturating_sub(kept);
         self.count = 0;
         if let Ok(mut state) = self.budget.state.lock() {
             state.reserved_fds = state.reserved_fds.saturating_sub(released);
@@ -833,7 +848,7 @@ impl FdReservationGuard {
             }
         }
         self.budget.notify.notify_all();
-        if opened_count > 0 {
+        let lease = if opened_count > 0 {
             Some(OpenFdLease {
                 budget: Arc::clone(&self.budget),
                 count: opened_count,
@@ -841,7 +856,16 @@ impl FdReservationGuard {
             })
         } else {
             None
-        }
+        };
+        let extra_guard = if kept > 0 {
+            Some(FdReservationGuard {
+                budget: Arc::clone(&self.budget),
+                count: kept,
+            })
+        } else {
+            None
+        };
+        (lease, extra_guard)
     }
 
     /// Atomically convert this transient reservation into a retained writer lease attached to
@@ -3079,15 +3103,21 @@ impl SnapFlatStaging {
                 AccountMergeIter::from_runs(&guard.runs, Some(overlay_slice), lo, hi, false)?;
             let retained_file_sources = inner.open_file_source_count();
             drop(guard);
-            // Atomically convert transient reservation into a streaming reader lease sized
-            // strictly to retained open file sources plus caller-requested `extra_fds` (never
-            // overcharging filtered-out or exhausted runs).
-            let lease_fds = retained_file_sources.saturating_add(extra_fds);
-            let fd_lease = fd_guard
-                .and_then(|g| g.convert_to_reader_lease(lease_fds, ReaderLeaseKind::Streaming));
+            // Atomically convert physically opened file sources into a streaming reader lease
+            // while keeping unmaterialized `extra_fds` charged in `reserved_fds` so Linux
+            // `/proc/self/fd` accounting never loses the promised descriptor before it is opened.
+            let (fd_lease, extra_fd_guard) = match fd_guard {
+                Some(g) => g.convert_to_reader_lease_keeping_reserved(
+                    retained_file_sources,
+                    extra_fds,
+                    ReaderLeaseKind::Streaming,
+                ),
+                None => (None, None),
+            };
             return Ok(LiveAccountIter {
                 inner,
                 _fd_lease: fd_lease,
+                _extra_fd_guard: extra_fd_guard,
             });
         }
     }
@@ -8542,6 +8572,7 @@ impl Iterator for AccountMergeIter {
 pub struct LiveAccountIter {
     inner: AccountMergeIter,
     _fd_lease: Option<OpenFdLease>,
+    _extra_fd_guard: Option<FdReservationGuard>,
 }
 
 impl Iterator for LiveAccountIter {
@@ -10831,8 +10862,88 @@ mod tests {
                     assert_eq!(progress.verified_storage_roots.len(), spilled_keys.len());
                 }
 
+                // Verify `iter_account_shard_all_with_extra_fds(15, 1)` compacts a 3-run shard
+                // down to <= 2 runs at `effective_avail = 3`, keeps the unmaterialized extra FD
+                // charged in `reserved_fds` (so a competing reservation cannot steal it), AND
+                // executes a real pre-reserved spilled lookup against `verified` while `iter` is live!
+                for r in 0u64..3 {
+                    let mut acct = keccak(((0xF5u64 << 48) | r).to_be_bytes());
+                    acct.0[0] = (acct.0[0] & 0x0f) | (15u8 << 4);
+                    let state = AccountState {
+                        nonce: r.saturating_add(1),
+                        balance: U256::from(1u64),
+                        storage_root: *EMPTY_TRIE_HASH,
+                        code_hash: *EMPTY_KECCAK_HASH,
+                    };
+                    staging
+                        .write_account_batch(15, vec![(acct, state)])
+                        .unwrap();
+                }
+                staging.drain_all_shards_unsynced_fds_to_cap(0).unwrap();
+                {
+                    let _occupied = occupy_until_effective(3);
+                    let mut iter = staging
+                        .iter_account_shard_all_with_extra_fds(15, 1)
+                        .unwrap();
+                    // Shard 15 MUST have compacted from 3 runs to <= 2 runs so `runs + 1 <= 3`.
+                    let runs_after = staging
+                        .account_shard(15)
+                        .unwrap()
+                        .read()
+                        .unwrap()
+                        .runs
+                        .len();
+                    assert!(
+                        runs_after <= 2,
+                        "expected shard 15 to compact to <= 2 runs for extra_fds=1 at eff=3, got {runs_after}"
+                    );
+                    // Unmaterialized extra FD MUST remain charged in `reserved_fds` on Linux so
+                    // effective headroom is 0 and no competing reservation can steal the spill FD!
+                    {
+                        let state = staging.fd_budget.state.lock().unwrap();
+                        assert_eq!(state.reserved_fds, 1);
+                        let (soft, open) = probe_fd_limits_atomic();
+                        let eff_now = compute_effective_fd_headroom(
+                            soft,
+                            open,
+                            FD_PROBE_SUPPORTED,
+                            state.reserved_fds,
+                            state.retained_writer_fds,
+                            state.total_open_reader_fds(),
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            eff_now, 0,
+                            "promised spill FD must leave 0 unreserved effective FDs"
+                        );
+                    }
+                    // Execute a real pre-reserved spilled lookup on shard 15 while `iter` is live!
+                    let mut s15_pairs: Vec<(H256, H256)> = spilled_keys
+                        .iter()
+                        .copied()
+                        .filter(|k| shard_for_account(*k) == 15)
+                        .map(|k| (k, H256::zero()))
+                        .collect();
+                    s15_pairs.sort_unstable_by_key(|(k, _)| *k);
+                    assert!(!s15_pairs.is_empty());
+                    let found = verified
+                        .try_lookup_sorted_shard_batch_pre_reserved(15, &s15_pairs)
+                        .unwrap();
+                    assert!(found.iter().all(Option::is_some));
+                    let mut count = 0usize;
+                    for item in &mut iter {
+                        item.unwrap();
+                        count += 1;
+                    }
+                    assert_eq!(count, 3);
+                    drop(iter);
+                }
+
                 // Raise spill thresholds BEFORE removing every key so removals stay as hot
-                // tombstones while spill files remain physically present on disk.
+                // tombstones while spill files remain logically attached. Then unlink the spill
+                // files on disk BEFORE committing at `effective_avail = 1`: if `commit_manifest`
+                // either demands 2 FDs OR `try_for_each_entry` attempts to open any tombstoned
+                // spill file, the commit fails deterministically!
                 verified.set_test_spill_limits(1_000, 16_000);
                 for k in &spilled_keys {
                     verified.remove(k);
@@ -10840,11 +10951,12 @@ mod tests {
                 assert!(verified.is_empty());
                 assert!(
                     verified.has_spilled_shards(),
-                    "fully tombstoned map must retain physical spill files for 1-FD boundary test"
+                    "fully tombstoned map must retain physical spill descriptors for 1-FD boundary test"
                 );
+                for entry in fs::read_dir(spill_tmp.path()).unwrap() {
+                    let _ = fs::remove_file(entry.unwrap().path());
+                }
                 {
-                    // Exact 1-FD boundary: fails immediately if `commit_manifest` asks for 2 FDs
-                    // or if `try_for_each_entry` opens a tombstoned spill file!
                     let _occupied = occupy_until_effective(1);
                     staging
                         .commit_manifest(
@@ -10865,35 +10977,6 @@ mod tests {
                     let progress2 = progress2.unwrap();
                     assert_eq!(progress2.pivot_number, 1000);
                     assert!(progress2.verified_storage_roots.is_empty());
-                }
-
-                // Verify `iter_account_shard_all_with_extra_fds(shard, 1)` compacts a 3-run shard
-                // down to 2 runs at `effective_avail = 3` so `2 + 1 == 3` fits strictly.
-                for r in 0u64..3 {
-                    let mut acct = keccak(((0xF5u64 << 48) | r).to_be_bytes());
-                    acct.0[0] = (acct.0[0] & 0x0f) | (15u8 << 4);
-                    let state = AccountState {
-                        nonce: r.saturating_add(1),
-                        balance: U256::from(1u64),
-                        storage_root: *EMPTY_TRIE_HASH,
-                        code_hash: *EMPTY_KECCAK_HASH,
-                    };
-                    staging
-                        .write_account_batch(15, vec![(acct, state)])
-                        .unwrap();
-                }
-                staging.drain_all_shards_unsynced_fds_to_cap(0).unwrap();
-                {
-                    let _occupied = occupy_until_effective(3);
-                    let mut count = 0usize;
-                    for item in staging
-                        .iter_account_shard_all_with_extra_fds(15, 1)
-                        .unwrap()
-                    {
-                        item.unwrap();
-                        count += 1;
-                    }
-                    assert_eq!(count, 3);
                 }
             }
             for shard in 6..12 {

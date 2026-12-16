@@ -97,16 +97,15 @@ impl Drop for SpilledShard {
 }
 
 impl SpilledShard {
-    fn read_exact_at_offset(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    fn read_exact_at_offset(file: &mut File, buf: &mut [u8], offset: u64) -> io::Result<()> {
         #[cfg(unix)]
         {
             file.read_exact_at(buf, offset)
         }
         #[cfg(not(unix))]
         {
-            let mut cloned = file.try_clone()?;
-            cloned.seek(SeekFrom::Start(offset))?;
-            cloned.read_exact(buf)
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(buf)
         }
     }
 
@@ -124,11 +123,11 @@ impl SpilledShard {
         if !self.may_contain(acct) {
             return Ok(None);
         }
-        let file = File::open(&self.path)?;
-        self.get_with_file(&file, acct)
+        let mut file = File::open(&self.path)?;
+        self.get_with_file(&mut file, acct)
     }
 
-    fn get_with_file(&self, file: &File, acct: &H256) -> io::Result<Option<H256>> {
+    fn get_with_file(&self, file: &mut File, acct: &H256) -> io::Result<Option<H256>> {
         if self.record_count == 0 || self.sparse_index.is_empty() {
             return Ok(None);
         }
@@ -328,6 +327,32 @@ impl VerifiedStorageRoots {
     #[inline]
     pub fn has_spilled_shards(&self) -> bool {
         self.shards.iter().any(|s| s.spilled.is_some())
+    }
+
+    /// Returns `true` if `shard_idx` currently has an on-disk spill file.
+    #[inline]
+    pub fn has_spilled_shard(&self, shard_idx: usize) -> bool {
+        self.shards
+            .get(shard_idx)
+            .is_some_and(|s| s.spilled.is_some())
+    }
+
+    /// Conservative check whether applying `additional_ops` mutations could trigger any disk
+    /// spill (used by async callers to decide whether to offload mutation batches off Tokio).
+    #[inline]
+    pub fn could_spill_on_ops(&self, additional_ops: usize) -> bool {
+        if self.spill_dir.is_none() || additional_ops == 0 {
+            return false;
+        }
+        if self.total_hot_entries().saturating_add(additional_ops) >= self.max_total_hot
+            || self.total_hot_ops().saturating_add(additional_ops) >= self.max_total_hot
+        {
+            return true;
+        }
+        self.shards.iter().any(|s| {
+            s.hot.len().saturating_add(additional_ops) >= self.max_hot_per_shard
+                || s.hot_ops.saturating_add(additional_ops) >= self.max_hot_per_shard
+        })
     }
 
     #[cfg(test)]
@@ -810,7 +835,7 @@ impl VerifiedStorageRoots {
                     results.push(None);
                     continue;
                 }
-                let file = match open_file.as_ref() {
+                let file = match open_file.as_mut() {
                     Some(f) => f,
                     None => {
                         let opened = File::open(&spilled.path).inspect_err(|err| {
