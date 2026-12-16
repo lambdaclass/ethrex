@@ -25,6 +25,7 @@ use ethrex_common::{
 };
 use ethrex_crypto::NativeCrypto;
 use ethrex_storage::Store;
+use tokio::sync::OwnedSemaphorePermit;
 
 pub struct GetBlockByNumberRequest {
     pub block: BlockIdentifier,
@@ -878,8 +879,8 @@ pub(crate) async fn run_build<T: Send + 'static>(
     if inline {
         return build();
     }
-    let _permit = context.result_cache.build_permit().await?;
-    on_blocking_thread(build).await
+    let permit = context.result_cache.build_permit().await?;
+    on_blocking_thread(permit, build).await
 }
 
 /// Runs a scan over many blocks, or what finishes one, on a blocking thread once a scan
@@ -894,17 +895,24 @@ pub(crate) async fn run_scan<T: Send + 'static>(
     if inline {
         return scan();
     }
-    let _permit = context.result_cache.scan_permit().await?;
-    on_blocking_thread(scan).await
+    let permit = context.result_cache.scan_permit().await?;
+    on_blocking_thread(permit, scan).await
 }
 
-/// Runs `work` on a blocking thread of the async runtime and gives its result.
+/// Runs `work` on a blocking thread of the async runtime, holding `permit` there until it
+/// ends, and gives its result. Dropping the returned future does not stop `work`, which
+/// keeps its permit until it ends: a dropped request cannot let more work run than the
+/// permits allow.
 async fn on_blocking_thread<T: Send + 'static>(
+    permit: OwnedSemaphorePermit,
     work: impl FnOnce() -> Result<T, RpcErr> + Send + 'static,
 ) -> Result<T, RpcErr> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| RpcErr::Internal(error.to_string()))?
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|error| RpcErr::Internal(error.to_string()))?
 }
 
 /// `value` serialized, without spare capacity: a cache charges results by their length.
@@ -1650,6 +1658,64 @@ mod tests {
         for params in [json!(["0x1"]), json!([hash_param])] {
             let receipts = raw(&context, "eth_getBlockReceipts", params.clone());
             assert_eq!(receipts.await.unwrap(), expected, "{params}");
+        }
+    }
+
+    /// A build or scan whose request is dropped while its blocking work runs SHALL keep its
+    /// permit until that work ends, so dropped requests cannot run more work at once than
+    /// the permits allow.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_builds_and_scans_keep_their_permits_until_their_work_ends() {
+        use std::time::{Duration, Instant};
+        let store = setup_store().await;
+        let context = crate::test_utils::context_without_p2p(store);
+        for scan in [false, true] {
+            let available = || {
+                if scan {
+                    context.result_cache.available_scan_permits()
+                } else {
+                    context.result_cache.available_build_permits()
+                }
+            };
+            let before = available();
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let request = tokio::spawn({
+                let context = (*context).clone();
+                async move {
+                    let work = move || {
+                        entered_tx.send(()).unwrap();
+                        let _ = release_rx.recv();
+                        Ok(())
+                    };
+                    if scan {
+                        run_scan(&context, false, work).await
+                    } else {
+                        run_build(&context, false, work).await
+                    }
+                }
+            });
+            tokio::task::spawn_blocking(move || entered_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            request.abort();
+            assert!(request.await.unwrap_err().is_cancelled());
+            assert_eq!(
+                available(),
+                before - 1,
+                "scan {scan}: the work keeps its permit"
+            );
+
+            release_tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while available() != before {
+                assert!(
+                    Instant::now() < deadline,
+                    "scan {scan}: the permit comes back"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
     }
 
