@@ -2127,6 +2127,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethrex-soundness-kani"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ethrex-common",
+ "ethrex-crypto",
+ "ethrex-levm",
+ "revm",
+]
+
+[[package]]
 name = "ethrex-soundness-parallel-equiv"
 version = "0.1.0"
 dependencies = [
