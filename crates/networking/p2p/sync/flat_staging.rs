@@ -3906,6 +3906,45 @@ impl SnapFlatStaging {
         Ok(StorageIndexBuildOutcome::Ready(root, idx))
     }
 
+    /// Number of currently committed on-disk storage runs in `shard`.
+    pub(crate) fn storage_shard_run_count(&self, shard: usize) -> Result<usize, SyncError> {
+        Ok(self
+            .storage_shard(shard)?
+            .read()
+            .map_err(|_| SyncError::FlatStatePoisoned)?
+            .runs
+            .len())
+    }
+
+    /// Compact `shard` down to at most `max_runs` runs (flushing excess unsynced FDs) when a
+    /// strict reader-cache FD ceiling (`soft_nofile / 4`) is smaller than the shard's current run
+    /// count.
+    pub(crate) fn compact_storage_shard_to_run_limit(
+        &self,
+        shard: usize,
+        max_runs: usize,
+    ) -> Result<(), SyncError> {
+        let target = max_runs.max(1);
+        if self.storage_shard_run_count(shard)? <= target {
+            return Ok(());
+        }
+        let _io = self
+            .storage_io_lock(shard)?
+            .lock()
+            .map_err(|_| SyncError::FlatStatePoisoned)?;
+        self.compact_storage_shard_to_limit_locked(shard, false, target)?;
+        self.flush_excess_unsynced_storage_fds_locked(shard)?;
+        Ok(())
+    }
+
+    /// Compute the strict reader-cache FD ceiling (`min(soft_nofile / 4, MAX_CACHE_FDS,
+    /// live_headroom)`) for standalone parallel storage hash index construction.
+    #[inline]
+    fn storage_hash_index_cache_fd_budget(soft_nofile: usize, live_headroom: usize) -> usize {
+        let max_cache_fds = (SHARD_COUNT + 1).saturating_mul(MAX_HEALING_RUNS_PER_SHARD + 1);
+        (soft_nofile / 4).min(max_cache_fds).min(live_headroom)
+    }
+
     /// Parallel 16-nibble storage MPT hash index builder for heavy/mega contracts (e.g. USDT/USDC/WETH
     /// during `draining_deferred_heavy`). Splits the contract's slot space across the 16 top-nibble
     /// subtrees `0x0..=0xf` in FD-safe Rayon waves, producing a bit-for-bit identical
@@ -3919,24 +3958,38 @@ impl SnapFlatStaging {
     ) -> Result<StorageIndexBuildOutcome, SyncError> {
         let depth = max_cache_depth.min(STORAGE_HASH_CACHE_DEPTH);
         let shard = shard_for_account(account_hash);
-        let shard_runs = self
-            .storage_shard(shard)?
-            .read()
-            .map_err(|_| SyncError::FlatStatePoisoned)?
-            .runs
-            .len()
-            .max(1);
         let soft_nofile = process_nofile_soft_limit()
             .and_then(|v| usize::try_from(v).ok())
             .unwrap_or(1_024);
-        let max_cache_fds = (SHARD_COUNT + 1).saturating_mul(MAX_HEALING_RUNS_PER_SHARD + 1);
-        let cache_fd_budget = (soft_nofile / 4)
-            .min(max_cache_fds)
-            .min(self.live_available_fd_headroom());
-        let fd_safe_waves = cache_fd_budget
-            .checked_div(shard_runs)
-            .unwrap_or(1)
-            .clamp(1, max_parallel_nibbles.clamp(1, 16));
+        let cache_fd_budget = Self::storage_hash_index_cache_fd_budget(
+            soft_nofile,
+            self.live_available_fd_headroom(),
+        );
+        let mut shard_runs = self.storage_shard_run_count(shard)?;
+        if shard_runs > cache_fd_budget {
+            if cache_fd_budget == 0 {
+                return Err(io_err(format!(
+                    "insufficient reader-cache FD budget for storage hash index \
+                     (soft_nofile={soft_nofile}, shard_runs={shard_runs}, cache_fd_budget=0)"
+                )));
+            }
+            self.compact_storage_shard_to_run_limit(shard, cache_fd_budget)?;
+            shard_runs = self.storage_shard_run_count(shard)?;
+            if shard_runs > cache_fd_budget {
+                return Err(io_err(format!(
+                    "storage shard {shard} still exceeds reader-cache FD budget after compaction \
+                     (shard_runs={shard_runs}, cache_fd_budget={cache_fd_budget})"
+                )));
+            }
+        }
+        let fd_safe_waves = if shard_runs == 0 {
+            max_parallel_nibbles.clamp(1, 16)
+        } else {
+            cache_fd_budget
+                .checked_div(shard_runs)
+                .unwrap_or(0)
+                .min(max_parallel_nibbles.clamp(1, 16))
+        };
         if depth == 0 || fd_safe_waves <= 1 {
             let mut cache = StorageShardReaderCache::new();
             return self.build_storage_hash_index_until_cached(
@@ -11368,5 +11421,46 @@ mod tests {
                 "combined_runs={combined_runs} cap={cap} exceeded per-worker budget"
             );
         }
+    }
+
+    #[test]
+    fn tight_fd_budget_compacts_40_runs_to_quarter_limit_and_preserves_hash_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = SnapFlatStaging::open_fresh(dir.path().join("tight_fd")).unwrap();
+        let acct = H256::from_slice(&[0x4b; 32]);
+        let shard = shard_for_account(acct);
+
+        // Create 40 distinct on-disk storage runs in one shard (matching the soft_nofile=128 ->
+        // quarter-limit=32 FDs counterexample where 40 > 32).
+        for run_idx in 0u64..40 {
+            let slot = ethrex_common::utils::keccak(format!("tight-slot-{run_idx}").as_bytes());
+            staging
+                .write_storage_batch(shard, vec![(acct, slot, U256::from(run_idx + 1))])
+                .unwrap();
+        }
+        let pre_runs = staging.storage_shard_run_count(shard).unwrap();
+        let (expected_root, _) = staging
+            .build_storage_hash_index(acct, STORAGE_HASH_CACHE_DEPTH)
+            .unwrap();
+
+        let quarter_budget = SnapFlatStaging::storage_hash_index_cache_fd_budget(128, 80);
+        assert_eq!(quarter_budget, 32);
+        assert!(pre_runs <= MAX_HEALING_RUNS_PER_SHARD);
+        staging
+            .compact_storage_shard_to_run_limit(shard, quarter_budget)
+            .unwrap();
+        let post_runs = staging.storage_shard_run_count(shard).unwrap();
+        assert!(
+            post_runs <= quarter_budget,
+            "post_runs={post_runs} exceeded quarter_budget={quarter_budget}"
+        );
+
+        let StorageIndexBuildOutcome::Ready(par_root, _) = staging
+            .build_storage_hash_index_parallel(acct, STORAGE_HASH_CACHE_DEPTH, u64::MAX, 16)
+            .unwrap()
+        else {
+            panic!("expected Ready after tight-FD compaction");
+        };
+        assert_eq!(par_root, expected_root);
     }
 }

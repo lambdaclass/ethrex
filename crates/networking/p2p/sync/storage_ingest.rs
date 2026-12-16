@@ -417,7 +417,7 @@ struct FlatStorageWriteMsg {
     slots: Arc<[(H256, U256)]>,
     /// Shared byte-budget permit charged once per unique `Arc<[(H256, U256)]>` payload in
     /// `push_shared_with_replace` and released when the last owner's shard worker finishes
-    /// ingesting `slots` (bounds aggregate queued payload RAM across all 16 channels to <= 96 MiB).
+    /// ingesting `slots` (bounds aggregate queued payload RAM across all 16 channels to <= 128 MiB).
     _payload_permit: Arc<tokio::sync::OwnedSemaphorePermit>,
     /// When true, clear any previously staged slots for `account` before writing this complete
     /// storage range so stale slots from a prior pivot/crash can never survive (P1-2).
@@ -732,7 +732,7 @@ impl ParallelFlatStorageWriters {
             return Err(SnapError::NoAccountHashes);
         };
         // Charge the shared `Arc<[(H256, U256)]>` allocation ONCE across all shared owners,
-        // bounding aggregate queued payload RAM across all 16 channels to `<= 96 MiB`.
+        // bounding aggregate queued payload RAM across all 16 channels to `<= 128 MiB`.
         let payload_kib = u32::try_from(
             slots
                 .len()
@@ -3790,9 +3790,9 @@ impl EarlyFlatStoragePipeline {
             const MAX_EARLY_MULTI_INTERVAL_CONTRACTS: usize = 16;
             const MAX_EARLY_MULTI_OWNERS_PER_CONTRACT: usize = 64;
             const MAX_EARLY_MULTI_CHUNKS: usize = 128;
-            /// Cumulative lifetime cap on `result.incomplete_accounts` (`4,096 × 32 B = 128 KiB`
-            /// hard RAM ceiling across pivot rotations/aborts) so neither `incomplete_accounts`
-            /// nor the handoff clear list can grow unboundedly.
+            /// Cumulative lifetime cardinality cap on `result.incomplete_accounts` (4,096 keys =
+            /// 128 KiB raw key payload plus `HashSet` table overhead) across pivot rotations and
+            /// aborts so neither `incomplete_accounts` nor the handoff clear list can grow unboundedly.
             const MAX_EARLY_INCOMPLETE_ACCOUNTS: usize = 4_096;
             const MAX_EARLY_INTERVAL_RETRIES: u8 = 3;
             const HANDOFF_DRAIN_DEADLINE: Duration = Duration::from_secs(2);

@@ -25,8 +25,8 @@ use crate::rlpx::{
 ///   (jemalloc size class for `819,200 B`), `1.434 MiB` (`18,432 × 64 B` with worst-case 25%
 ///   jemalloc size-class rounding across `<= 1,024` lists and outer `Vec`), and `0.38 MiB` (`256 KiB`
 ///   proof and `<= 2,048` `Bytes` headers with 25% rounding) = `3.689 MiB` size-class decode
-///   estimate (plus per-large-allocation allocator page padding; budgeted at `4.75 MiB` single /
-///   `9.50 MiB` simultaneous primary+hedge -> 80 workers in 768 MiB).
+///   estimate (plus per-large-allocation allocator page padding; budgeted at `4.75 MiB` per
+///   primary or on-demand hedge -> 160 primary workers + 28 simultaneous hedges in 893 MiB).
 const MAX_ACCOUNT_RANGE_DECOMPRESSED_LEN: usize = 1_572_864;
 const MAX_STORAGE_RANGES_DECOMPRESSED_LEN: usize = 819_200;
 /// Maximum compressed Snappy payload accepted for `StorageRanges`: comfortably above Snappy's

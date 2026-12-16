@@ -453,7 +453,10 @@ where
                     }
                 }
                 Err(failure) => {
-                    // Primary failed or sent invalid data; penalize it immediately and await hedge.
+                    // Primary failed or sent invalid data; penalize it immediately, release its
+                    // local budget reservation (mailbox frames retain their own Arc clone until
+                    // drained), and await hedge.
+                    drop(response_budget);
                     record_immediate_failure(peers, primary_peer_id, failure, primary_rtt);
                     let hedge_res = hedge_fut.await;
                     let hedge_rtt = hedge_start.elapsed();
@@ -536,7 +539,10 @@ where
                     }
                 }
                 Err(h_failure) => {
-                    // Hedge failed or sent invalid data; quarantine/penalize hedge and keep primary!
+                    // Hedge failed or sent invalid data; release its local budget reservation
+                    // immediately (mailbox frames retain their own Arc clone until drained),
+                    // quarantine/penalize hedge, and keep primary!
+                    drop(hedge_budget_hold);
                     record_immediate_failure(peers, hedge_peer_id, h_failure, hedge_rtt);
                     let primary_res = primary_fut.await;
                     let primary_rtt = primary_start.elapsed();

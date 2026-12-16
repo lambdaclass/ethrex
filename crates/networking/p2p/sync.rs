@@ -756,7 +756,7 @@ static SNAP_STORAGE_RESPONSE_BUDGETS: LazyLock<
     std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Semaphore>>>,
 > = LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-/// Shared per-datadir storage response budget (`768 MiB` in 64 KiB permits) shared across initial
+/// Shared per-datadir storage response budget (`893 MiB` in 64 KiB permits) shared across initial
 /// bulk ingestion, pivot rotations, post-heal recovery rounds, and cycle retries so late decoded
 /// frames still draining from connection mailboxes count against the next round's budget (P1-3).
 pub(crate) fn snap_storage_response_budget(datadir: &Path) -> Arc<tokio::sync::Semaphore> {

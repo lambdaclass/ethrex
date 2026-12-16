@@ -1020,24 +1020,37 @@ fn process_soft_nofile_limit() -> usize {
         .unwrap_or(1024)
 }
 
+/// Compute the strict aggregate reader-cache FD ceiling (`min(soft_nofile / 4,
+/// MAX_STORAGE_PREP_CACHE_FDS, live_available_fd_headroom_including_cached)`).
+pub(crate) fn healing_reader_cache_fd_budget(staging: &SnapFlatStaging) -> usize {
+    let soft_budget = (process_soft_nofile_limit() / 4).min(MAX_STORAGE_PREP_CACHE_FDS);
+    soft_budget.min(staging.live_available_fd_headroom_including_cached())
+}
+
 /// Compute the unified aggregate reader-cache slot budget shared across ALL concurrent flat
 /// storage healing activities (background wave prefetch, foreground parallel shard apply, and
-/// parallel heavy-contract nibble hashing), enforcing the combined cache ceiling
-/// (`min(soft_nofile / 4, MAX_STORAGE_PREP_CACHE_FDS, live_available_fd_headroom_including_cached)`).
+/// parallel heavy-contract nibble hashing). Preserves `0` when even a single worst-case
+/// `PEAK_HEALING_RUNS_PER_SHARD` cache exceeds the quarter-limit FD ceiling so callers compact
+/// the shard to `<= healing_reader_cache_fd_budget` runs (or fail explicitly) instead of
+/// silently exceeding the FD ceiling.
 pub(crate) fn healing_reader_cache_total_slots(staging: &SnapFlatStaging) -> usize {
     let peak_runs = staging.max_shard_runs().max(PEAK_HEALING_RUNS_PER_SHARD);
-    let soft_budget = (process_soft_nofile_limit() / 4).min(MAX_STORAGE_PREP_CACHE_FDS);
-    let fd_budget = soft_budget.min(staging.live_available_fd_headroom_including_cached());
-    fd_budget.checked_div(peak_runs).unwrap_or(1).max(1)
+    healing_reader_cache_fd_budget(staging)
+        .checked_div(peak_runs)
+        .unwrap_or(0)
 }
 
 /// Partition `total_cache_slots` between concurrent background wave prefetch and foreground wave
-/// shard application so `prefetch_slots + foreground_slots <= total_cache_slots` ALWAYS holds.
+/// shard application so `prefetch_slots + foreground_slots <= total_cache_slots` ALWAYS holds
+/// (preserving `(0, 0)` when `total_cache_slots == 0`).
 #[inline]
 fn partition_healing_cache_slots(
     total_cache_slots: usize,
     want_prefetch_slots: usize,
 ) -> (usize, usize) {
+    if total_cache_slots == 0 {
+        return (0, 0);
+    }
     if want_prefetch_slots == 0 || total_cache_slots < 2 {
         return (0, total_cache_slots.clamp(1, SHARD_COUNT));
     }
@@ -1048,6 +1061,39 @@ fn partition_healing_cache_slots(
         .saturating_sub(prefetch_slots)
         .clamp(1, SHARD_COUNT);
     (prefetch_slots, foreground_slots)
+}
+
+/// Enforce the strict quarter-limit reader-cache FD ceiling before opening a single shard reader
+/// cache in tight-FD (`total_cache_slots == 0`) mode: compacts the shard to `<= fd_budget` runs,
+/// or returns an explicit error if even 1 run cannot fit.
+fn ensure_shard_fits_reader_cache_fd_budget(
+    st: &SnapFlatStaging,
+    shard: usize,
+) -> Result<(), SyncError> {
+    let fd_budget = healing_reader_cache_fd_budget(st);
+    let shard_runs = st.storage_shard_run_count(shard)?;
+    if shard_runs <= fd_budget {
+        return Ok(());
+    }
+    if fd_budget == 0 {
+        return Err(SyncError::Store(ethrex_storage::error::StoreError::Custom(
+            format!(
+                "insufficient reader-cache FD budget for storage healing \
+                 (shard={shard}, shard_runs={shard_runs}, fd_budget=0)"
+            ),
+        )));
+    }
+    st.compact_storage_shard_to_run_limit(shard, fd_budget)?;
+    let post_runs = st.storage_shard_run_count(shard)?;
+    if post_runs > fd_budget {
+        return Err(SyncError::Store(ethrex_storage::error::StoreError::Custom(
+            format!(
+                "storage shard {shard} still exceeds reader-cache FD budget after compaction \
+                 (shard_runs={post_runs}, fd_budget={fd_budget})"
+            ),
+        )));
+    }
+    Ok(())
 }
 
 /// Compute FD-safe parallel shard concurrency (`1..=min(available_parallelism, SHARD_COUNT)`)
@@ -1065,22 +1111,24 @@ pub(crate) fn compute_storage_prep_concurrency(staging: &SnapFlatStaging) -> usi
 }
 
 /// Re-verify live FD headroom before launching concurrent wave-N+1 prefetch alongside wave N.
-/// Returns `false` whenever `(prefetch_shards + foreground_slots) * peak_runs` exceeds the shared
-/// aggregate cache budget OR the foreground wave lacks `foreground_slots * peak_runs` immediately
-/// free descriptors.
+/// Returns `false` whenever `total_slots == 0`, `(prefetch_shards + foreground_slots) > total_slots`,
+/// or the foreground wave lacks `foreground_slots * peak_runs` immediately free descriptors.
 fn can_pipeline_storage_prefetch_with_foreground(
     staging: &SnapFlatStaging,
     prefetch_shards: usize,
     foreground_slots: usize,
 ) -> bool {
-    if prefetch_shards == 0 {
+    if prefetch_shards == 0 || foreground_slots == 0 {
         return false;
     }
     let peak_runs = staging.max_shard_runs().max(PEAK_HEALING_RUNS_PER_SHARD);
     let total_slots = healing_reader_cache_total_slots(staging);
+    if total_slots == 0 {
+        return false;
+    }
     let free_headroom = staging.live_available_fd_headroom();
-    let needed_fg_fds = foreground_slots.max(1).saturating_mul(peak_runs);
-    prefetch_shards.saturating_add(foreground_slots.max(1)) <= total_slots
+    let needed_fg_fds = foreground_slots.saturating_mul(peak_runs);
+    prefetch_shards.saturating_add(foreground_slots) <= total_slots
         && needed_fg_fds <= free_headroom
 }
 
@@ -1589,9 +1637,10 @@ pub enum FlatStorageHealOutcome {
     EscalatedHeavy(Vec<H256>),
 }
 
-/// Clear stale partial staged storage slots for heavy-escalated contracts in bounded parallel
-/// shard chunks (`<= 4` concurrent shards, peak `<= 256` FDs) before bulk `GetStorageRanges`
-/// redownload so completed multi-interval downloads match the pivot `storage_root` exactly.
+/// Clear stale partial staged storage slots for heavy-escalated contracts in FD-bounded parallel
+/// shard waves (width computed dynamically by [`compute_storage_prep_concurrency`]) before bulk
+/// `GetStorageRanges` redownload so completed multi-interval downloads match the pivot
+/// `storage_root` exactly.
 pub async fn clear_escalated_storage_accounts(
     staging: &Arc<SnapFlatStaging>,
     accounts: Vec<H256>,
@@ -1739,12 +1788,18 @@ fn run_storage_prep_batch_blocking(
         StorageShardReaderCache,
     );
     let use_parallel_heavy = prep_deadline.is_none() && cancel_flag.is_none();
-    let total_cache_slots = healing_reader_cache_total_slots(st).min(max_cache_slots.max(1));
-    let wave_width = compute_storage_prep_concurrency(st)
-        .min(total_cache_slots)
-        .max(1);
+    let total_cache_slots = healing_reader_cache_total_slots(st).min(max_cache_slots);
+    let tight_fd_mode = total_cache_slots == 0;
+    let wave_width = if tight_fd_mode {
+        1
+    } else {
+        compute_storage_prep_concurrency(st)
+            .min(total_cache_slots)
+            .max(1)
+    };
     let non_empty_slots = slot_batches.iter().filter(|b| !b.is_empty()).count();
     let retain_caches = !use_parallel_heavy
+        && !tight_fd_mode
         && non_empty_slots <= wave_width
         && can_pipeline_storage_prefetch(st, non_empty_slots);
     type PairedPrepSlot = (usize, Vec<(H256, H256)>, StorageShardReaderCache);
@@ -1774,16 +1829,15 @@ fn run_storage_prep_batch_blocking(
             .count()
             .max(1);
         let peak_runs = st.max_shard_runs().max(PEAK_HEALING_RUNS_PER_SHARD);
-        let heavy_nibble_budget = if use_parallel_heavy {
+        let heavy_nibble_budget = if use_parallel_heavy && !tight_fd_mode {
             let free_cache_slots = st
                 .live_available_fd_headroom()
                 .checked_div(peak_runs)
-                .unwrap_or(1)
-                .max(1);
+                .unwrap_or(0);
             let avail_cache_slots = total_cache_slots.min(free_cache_slots);
             cpus.min(avail_cache_slots)
                 .checked_div(active_in_chunk)
-                .unwrap_or(1)
+                .unwrap_or(0)
                 .clamp(1, 16)
         } else {
             1
@@ -1845,6 +1899,13 @@ fn run_storage_prep_batch_blocking(
                                 heavy_nibble_budget,
                             )?
                         } else {
+                            if tight_fd_mode {
+                                stor_cache.clear();
+                                ensure_shard_fits_reader_cache_fd_budget(
+                                    st,
+                                    shard_for_account(account_hash),
+                                )?;
+                            }
                             let build_deadline = prep_deadline.map(|dl| (dl, has_ready.as_ref()));
                             st.build_storage_hash_index_until_cached(
                                 &mut stor_cache,
@@ -2512,7 +2573,7 @@ pub async fn heal_flat_storage(
         {
             partition_healing_cache_slots(total_cache_slots, active_prefetch_shards)
         } else {
-            (0, total_cache_slots.clamp(1, SHARD_COUNT))
+            (0, total_cache_slots.min(SHARD_COUNT))
         };
         if prefetch_slot_cap > 0
             && can_pipeline_storage_prefetch_with_foreground(
@@ -2599,11 +2660,11 @@ pub async fn heal_flat_storage(
                     }
                 }
                 group_stor_caches.clear();
-                foreground_cache_slots = total_cache_slots.clamp(1, SHARD_COUNT);
+                foreground_cache_slots = total_cache_slots.min(SHARD_COUNT);
             }
         } else {
             group_stor_caches.clear();
-            foreground_cache_slots = total_cache_slots.clamp(1, SHARD_COUNT);
+            foreground_cache_slots = total_cache_slots.min(SHARD_COUNT);
         }
 
         let wave_res = heal_flat_storage_wave(
@@ -2746,20 +2807,25 @@ async fn heal_flat_storage_wave(
     let mut leafs_per_account: HashMap<H256, u64> = HashMap::with_capacity(target_roots.len());
     let mut evicted_accounts: HashSet<H256> = HashSet::new();
     let mut last_update = Instant::now();
-    let compute_selectable_snap_peers = |raw_peers: usize, peers: &PeerHandler| -> usize {
-        let sched = peers.snap_scheduler.summary(Instant::now());
-        raw_peers
-            .saturating_sub(sched.banned_peers.saturating_add(sched.cooled_down_peers))
-            .max(1)
-    };
-    let mut cached_snap_peers = compute_selectable_snap_peers(
-        peers
-            .peer_table
-            .peer_count_by_capabilities(SNAP1_ONLY_CAPABILITIES.to_vec())
-            .await
-            .unwrap_or(1),
-        peers,
-    );
+    async fn count_selectable_snap1_peers(peers: &PeerHandler) -> Option<usize> {
+        let peer_list = peers.peer_table.get_peers_data().await.ok()?;
+        let now = Instant::now();
+        let eligible = peer_list
+            .into_iter()
+            .filter(|peer| {
+                peer.connection.is_some()
+                    && SNAP1_ONLY_CAPABILITIES
+                        .iter()
+                        .any(|cap| peer.negotiated_capabilities.contains(cap))
+                    && peers
+                        .snap_scheduler
+                        .stats_for(peer.node.node_id())
+                        .is_none_or(|s| !s.is_banned(now) && !s.is_in_cooldown(now))
+            })
+            .count();
+        Some(eligible.max(1))
+    }
+    let mut cached_snap_peers = count_selectable_snap1_peers(peers).await.unwrap_or(1);
     let mut last_peer_count_poll = Instant::now();
     let mut leafs_healed = 0u64;
     let mut roots_healed = 0u64;
@@ -2803,12 +2869,9 @@ async fn heal_flat_storage_wave(
         }
 
         if last_peer_count_poll.elapsed() >= Duration::from_secs(1) {
-            let raw_peers = peers
-                .peer_table
-                .peer_count_by_capabilities(SNAP1_ONLY_CAPABILITIES.to_vec())
-                .await
-                .unwrap_or(cached_snap_peers);
-            cached_snap_peers = compute_selectable_snap_peers(raw_peers, peers);
+            if let Some(eligible) = count_selectable_snap1_peers(peers).await {
+                cached_snap_peers = eligible;
+            }
             last_peer_count_poll = Instant::now();
         }
 
@@ -3186,12 +3249,12 @@ async fn heal_flat_storage_wave(
                     let live_free_slots = st
                         .live_available_fd_headroom()
                         .checked_div(peak_runs)
-                        .unwrap_or(1)
-                        .max(1);
-                    let fd_wave_width = foreground_cache_slots
+                        .unwrap_or(0);
+                    let allowed_slots = foreground_cache_slots
                         .min(total_budget_slots)
-                        .min(live_free_slots)
-                        .clamp(1, SHARD_COUNT);
+                        .min(live_free_slots);
+                    let tight_fd_mode = allowed_slots == 0;
+                    let fd_wave_width = allowed_slots.clamp(1, SHARD_COUNT);
 
                     type ShardApplyRes = (
                         HashMap<H256, FlatStorageHashIndex>,
@@ -3213,6 +3276,14 @@ async fn heal_flat_storage_wave(
                         let chunk: Vec<ShardWork> = active_shards.drain(..take).collect();
                         let apply_one_shard =
                             |(mut decoded, mut shard_indices): ShardWork| -> Result<ShardApplyRes, SyncError> {
+                                if tight_fd_mode
+                                    && let Some((first_req, _)) = decoded.first()
+                                {
+                                    ensure_shard_fits_reader_cache_fd_budget(
+                                        st,
+                                        shard_for_account(first_req.account_hash),
+                                    )?;
+                                }
                                 decoded.sort_by(|a, b| {
                                     a.0.account_hash
                                         .cmp(&b.0.account_hash)
@@ -3930,6 +4001,10 @@ mod tests {
 
     #[test]
     fn partition_healing_cache_slots_strictly_respects_aggregate_budget() {
+        // Zero total slots MUST preserve `(0, 0)` (never round up to 1!).
+        for want in 0..=20 {
+            assert_eq!(partition_healing_cache_slots(0, want), (0, 0));
+        }
         for total in 1..=32 {
             for want in 0..=20 {
                 let (prefetch, fg) = partition_healing_cache_slots(total, want);
