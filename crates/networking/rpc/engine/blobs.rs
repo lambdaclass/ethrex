@@ -581,17 +581,22 @@ fn is_canonical_blob(blob: &Blob) -> bool {
         .all(|word| word < &BLS_MODULUS)
 }
 
-/// The full blob of the first of `holders` that holds one KZG can read, with the proofs its
-/// sidecar carries for the blob's columns, or `None` when no holder has such a blob and the
-/// proof of at least one of its columns. Without KZG cell support no cell can be derived, so a
-/// full blob serves nothing and none is taken.
+/// The full blob of one of `holders` that holds one KZG can read and carries the proof of at
+/// least one of its columns, with the proofs its sidecar carries for the blob's columns, or
+/// `None` when no holder does. Of those holders, the first that carries the proofs of all
+/// `columns` is taken, or else the first that carries the most of them, so a holder whose proofs
+/// stop early does not hide another that can serve the columns. Without KZG cell support no cell
+/// can be derived, so a full blob serves nothing and none is taken.
 ///
 /// The words of the blob are checked before it counts, so a blob KZG cannot extend is unavailable
 /// whatever columns the request selects, even none.
 #[cfg(feature = "c-kzg")]
-fn full_blob_of(holders: &[CellProofHolder<'_>]) -> Option<FullBlob> {
-    holders.iter().find_map(|&(_, blob_index, bundle, _)| {
-        let blob = bundle.blobs.get(blob_index)?;
+fn full_blob_of(holders: &[CellProofHolder<'_>], columns: &[usize]) -> Option<FullBlob> {
+    let mut chosen: Option<(usize, &Blob, Vec<Option<Proof>>)> = None;
+    for &(_, blob_index, bundle, _) in holders {
+        let Some(blob) = bundle.blobs.get(blob_index) else {
+            continue;
+        };
         let proofs: Vec<Option<Proof>> = (0..CELLS_PER_EXT_BLOB)
             .map(|col| {
                 bundle
@@ -601,15 +606,26 @@ fn full_blob_of(holders: &[CellProofHolder<'_>]) -> Option<FullBlob> {
             })
             .collect();
         if !proofs.iter().any(Option::is_some) || !is_canonical_blob(blob) {
-            return None;
+            continue;
         }
-        let blob: Box<Blob> = blob.to_vec().into_boxed_slice().try_into().ok()?;
-        Some((blob, proofs))
-    })
+        let covered = columns
+            .iter()
+            .filter(|&&col| proofs.get(col).is_some_and(Option::is_some))
+            .count();
+        if chosen.as_ref().is_none_or(|(most, ..)| covered > *most) {
+            chosen = Some((covered, blob, proofs));
+            if covered == columns.len() {
+                break;
+            }
+        }
+    }
+    let (_, blob, proofs) = chosen?;
+    let blob: Box<Blob> = blob.to_vec().into_boxed_slice().try_into().ok()?;
+    Some((blob, proofs))
 }
 
 #[cfg(not(feature = "c-kzg"))]
-fn full_blob_of(_holders: &[CellProofHolder<'_>]) -> Option<FullBlob> {
+fn full_blob_of(_holders: &[CellProofHolder<'_>], _columns: &[usize]) -> Option<FullBlob> {
     None
 }
 
@@ -657,8 +673,14 @@ fn blob_cells_and_proofs(
                 || (0..CELLS_PER_EXT_BLOB).any(|col| held(col).is_some());
             // A full blob serves the requested columns no transaction holds a cell for, and
             // decides whether a blob without any held cell is available.
-            let full_blob = (!held_any || columns.iter().any(Option::is_none))
-                .then(|| full_blob_of(holders))
+            let unheld: Vec<usize> = requested
+                .iter()
+                .zip(&columns)
+                .filter(|(_, column)| column.is_none())
+                .map(|(&col, _)| col)
+                .collect();
+            let full_blob = (!held_any || !unheld.is_empty())
+                .then(|| full_blob_of(holders, &unheld))
                 .flatten();
             (columns, held_any, full_blob)
         })?;
@@ -2059,6 +2081,46 @@ mod tests {
             blobs_v4(&context, &hashes, 0).await,
             serde_json::json!([{"blob_cells": [], "proofs": []}])
         );
+    }
+
+    /// A full holder whose proofs stop before a requested column does not hide a later full
+    /// holder that carries the proof of that column: the columns are derived from the blob of the
+    /// holder whose proofs cover them and served with those proofs.
+    #[cfg(feature = "c-kzg")]
+    #[tokio::test]
+    async fn blobs_v4_derives_from_the_full_holder_with_the_requested_proofs() {
+        let context = context_with_chain_config(true).await;
+        let (mut partial, hashes) = sample_bundle_tagged(1);
+        partial.proofs.truncate(64);
+        // The lowest hash, so the holder whose proofs stop at column 63 comes first.
+        context
+            .blockchain
+            .mempool
+            .add_blobs_bundle(H256::from_low_u64_be(1), partial)
+            .unwrap();
+        // The complete holder's proofs carry a mark, to tell whose proof is served.
+        let (mut complete, _) = sample_bundle_tagged(1);
+        for proof in &mut complete.proofs {
+            proof[2] = 2;
+        }
+        let derived = ethrex_crypto::kzg::compute_cells(&complete.blobs[0]).unwrap();
+        context
+            .blockchain
+            .mempool
+            .add_blobs_bundle(H256::from_low_u64_be(2), complete)
+            .unwrap();
+
+        let result = blobs_v4(&context, &hashes, mask_of(&[3, 100])).await;
+        let (cells, proofs) = v4_entry(&result, 0).expect("blob is available");
+        assert_eq!(
+            cells,
+            [Some(derived[3].to_vec()), Some(derived[100].to_vec())]
+        );
+        let tags: Vec<_> = proofs
+            .iter()
+            .map(|proof| proof.as_ref().map(|proof| (proof[1], proof[2])))
+            .collect();
+        assert_eq!(tags, [Some((3, 2)), Some((100, 2))]);
     }
 
     /// The size of the request is checked before whether the node can serve it.
