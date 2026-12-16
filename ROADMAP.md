@@ -58,6 +58,25 @@ Today `ethrex` spawns **6+ separate, uncoordinated thread pools** (`global` Rayo
 - [ ] **MC-3 — `sched_getaffinity`-Safe L3/CCD Locality & Non-SMT Physical-Core Separation:** Strictly respecting container `cpuset` (`sched_getaffinity`), keep `block_executor` and `merkle-coord` on **distinct physical cores** (never SMT siblings) within the **same L3 cache / CCD** alongside Warmer workers so `WarmedTxs`, `FlatStateCache`, and `AccountUpdate` handoffs stay in shared L3 (`~10 ns`) instead of crossing CCDs (`~100 ns`). Ship only if paired `AB/BA` wins cleanly on both `ccd16` and `mask6t`.
 - [ ] **MC-4 — Bounded Hot-Worker Active-Block Spin (`~100–200 µs`):** Strictly while `new_payload_active` is set, allow Merkle/execution workers a tiny bounded spin before sleeping into kernel `futex_wait` to eliminate `30–100+ µs` wakeup jitter at `session.finish()` without burning idle CPU between blocks.
 
+#### 4. Post-Concurrency Research Queue *(Execute AFTER `MC-1..MC-4` clean Rayon / `spawned` boundary; every item strictly `AB/BA`-measured)*
+1. **[ ] `R1` — Caladan (OSDI '20) / Shenango (NSDI '19) Cooperative Latency-vs-Batch Scheduling:** Extend `MC-1` into microsecond-level core borrowing between latency-critical `engine_newPayload` (`15 ms`) and batch background tenants (`KzgVerifyLimiter`, P2P/RPC, `.sflt`, compaction) via one unified scheduler/fence instead of Linux CFS time-slicing.
+2. **[ ] `R2` — Block-STM v2 Push-Based Dependency Validation + Conflict-Chain Partitioning (Aria VLDB '20 / Bohm SIGMOD '15):** Directly attacks Gap A (`700+` txs hitting one hot contract): pipeline same-recipient conflict chains onto 1 dedicated worker with push-based dependency tracking while keeping all remaining cores executing independent txs with zero wasted aborts.
+3. **[ ] `R3` — Runahead Execution (HPCA '03) → `KECCAK256`-Triggered Async Storage Prefetch:** Directly attacks Gap B (giant single-tx cold `SLOAD` stalls like `blk 26644246`): speculatively feed 64-byte `KECCAK256(key || base_slot)` mapping-key outputs into async `io_uring` `IraReadArena` prefetches ahead of `SLOAD` — zero JIT, zero coroutines, zero hardcoded addresses.
+4. **[ ] `R4` — Mempool Verified-Sender Reuse + Batch `secp256k1` Recovery (Montgomery's Trick):** Directly attacks `NON_OPCODE_GAS` (`+1.52 ms` on `500–1,185`-tx blocks): reuse cryptographically verified `(tx_hash -> recovered_sender)` from mempool on `newPayload` (eliminating ~60–85% of redundant `ecrecover`s) and batch field inversions via Montgomery's trick for uncached builder bundles.
+5. **[ ] `R5` — Deferred Commutative Delta Writes (Aptos Aggregators / Silo SOSP '13):** Model pure additive accumulators (`coinbase.balance`, fee collectors, gas refunds) as deferred deltas to eliminate false write-write conflicts across parallel txs.
+
+#### 5. Concrete Ordered Execution Sequence
+1. **[In Flight] Land `ethrexdb` `B1–B5` (Astra) + `ethrex` Labs Gaps `A–C` (`6b029657`)** → pin, `AB/BA`-verify on `concrete-ci2`, ship to Labs to flip `UTILITY` to `#1` (`65–75%+` winrate alongside `SIGMA`).
+2. **[In Flight] Land Snap Sync Phase 4c (`2bfa7183`, sub-40m) + `ethrexdb` `B5` (`-110s`)** → drive cold Mainnet Snap Sync toward `~25–35 min` at `<= 5.2 GiB` peak `VmHWM`.
+3. **[In Flight] Land Soundness `P0.G6` (`f936cfe8`, `revm` multi-tx & invalid-block diff)** → completes **100% of P0 Soundness**.
+4. **[Next] Ship `MC-1`: `newPayload`-Active Priority Fence & `spawned` Background Coordination** (immediately fixes Gap D `SIGMA` `11+`-blob KZG core theft).
+5. **[Next] Ship `MC-2`: Consolidate the 5+ Overlapping Rayon/VM Pools** into a single core-budgeted, phase-aware `Execution/Warmer -> Merkle Drain` pool (keeping the hot path actor-free).
+6. **[Next] Measure & Ship `MC-3` (L3/CCD non-SMT locality) & `MC-4` (`~150 µs` active-block spin)** — keep only what wins cleanly on paired `AB/BA` (`ccd16` & `mask6t`).
+7. **[After Concurrency Boundary] Execute Research Queue `R4` (mempool sender reuse + batch `secp256k1`) → `R2` (Block-STM v2 / conflict-chain partitioning) → `R3` (`KECCAK256` runahead prefetch) → `R5` (commutative deltas) → `R1` (Caladan microsecond core borrowing)**, strictly `AB/BA`-gated.
+8. **[Hygiene / Config] Typed `ethrex.toml` Config File (`--config`) & Final Env-Var Elimination (`Wave C`)** — replace remaining operational/tuning env vars with a single validated, documented TOML config file (keeping only standard CLI flags + emergency escape hatches).
+9. **[Parallel P1 Soundness]** Alive2/Kani bounded SMT proofs (`basic_block.rs`, `u256_div.rs`, `bn254`) + 24/7 VOPR seed daemon + live Mainnet shadow-diff canary (`geth`/`reth`).
+10. **[Stage 2 / Post-BAL]** Complete RocksDB removal (`Wave A`, `~130 GiB`, single-DB atomic `RootPage`) → EIP-7928 BAL Whole-Block Planner & `Wave B` pre-BAL heuristic deletion.
+
 ### Next Highest-ROI Soundness Milestones (Post-`P0.G5`)
 See [`soundness/ROADMAP.md`](https://github.com/lambdaclass/ethrex/blob/main/soundness/ROADMAP.md) for the full TigerBeetle / Jepsen / CockroachDB parity scorecard and [`soundness/PAPERS.md`](https://github.com/lambdaclass/ethrex/blob/main/soundness/PAPERS.md) for the bibliography:
 1. **[x] Required PR CI (`P0.G1`), EthrexDB Cross-Backend Metamorphic (`P0.G2`), 6-Dim Optimization Independence (`P0.G3`), Real OS `SIGKILL` Crash-Recovery (`P0.G4`), Snap Sync Metamorphic (`P0.G5`) — ALL MERGED.**
@@ -99,8 +118,9 @@ Complexity compounds into both latency and soundness risk. Every temporary migra
 - **Replace with:**
   - ONE clean deterministic **EIP-7928 BAL Whole-Block Physical Planner + Ira Block-Local Memory Arena** (retaining inter-slot Forerunner mempool pre-execution where it still helps, plus minimal sequential fallback strictly for historical pre-BAL replay).
 
-### Wave C — Post-Graduation Experimental Flag Hygiene
-- Remove temporary A/B environment toggles (`ETHREX_BLOCK_STM_*`, `ETHREX_PREPARED_READS_*`, `ETHREX_BB_IR_*`, etc.) promptly once each feature either graduates to default-on or is retired if discarded.
+### Wave C — Typed Config File (`ethrex.toml`) & Final Env-Var Elimination
+- Already pruned **29 experimental `ETHREXDB_*` env vars** (`42 → 13`, `#7968`).
+- **Next:** Replace the remaining operational and tuning environment variables (`ETHREX_*`, `ETHREXDB_*`, cache/pool/I/O knobs) with a single validated, typed **`ethrex.toml` config file (`--config`)** with clean sane defaults (auto-tuned from cgroup RAM & `effective_fast_cpus()`), removing temporary A/B toggles promptly once graduated or retired so operators never have to manage a zoo of env vars.
 
 ---
 
