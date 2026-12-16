@@ -121,9 +121,9 @@ fn record_immediate_failure(
 
 /// Process-wide verification concurrency cap across all snap range workers (accounts, bulk
 /// storage, and early storage). Combined with `SNAP_VERIFY_MEM_BUDGET` below, this bounds
-/// simultaneous `verify_range` stateless trie reconstructions to `<= 16` tasks AND `<= 128 MiB`
+/// simultaneous `verify_range` stateless trie reconstructions to `<= 24` tasks AND `<= 256 MiB`
 /// of decoded verification scratch regardless of peer response size (P1-1 + P1-2).
-static SNAP_VERIFY_CONCURRENCY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+static SNAP_VERIFY_CONCURRENCY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(24);
 
 /// 64 KiB accounting quantum for `SNAP_VERIFY_MEM_BUDGET`.
 const SNAP_VERIFY_MEM_UNIT_BYTES: usize = 64 * 1024;
@@ -261,6 +261,7 @@ pub(crate) async fn send_hedged_snap_request<T, F, V>(
     primary_guard: SnapInFlightGuard,
     primary_tuning: PeerRequestTuning,
     response_budget: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
+    hedge_budget: Option<(std::sync::Arc<tokio::sync::Semaphore>, u32)>,
     build_request: F,
     verify_response: V,
 ) -> VerifiedHedgeOutcome<T>
@@ -310,7 +311,44 @@ where
         };
     }
 
-    // Straggler path: try to hedge onto a strictly higher-ranked peer for this request size.
+    // Straggler path: acquire an on-demand hedge decode budget permit (if configured) BEFORE
+    // selecting a hedge peer so full-budget bursts skip hedging cleanly without exceeding the
+    // caller's worst-case decoded RAM cap, then try to hedge onto a strictly higher-ranked peer.
+    let hedge_budget_hold = match hedge_budget {
+        Some((sem, permits)) => match sem.try_acquire_many_owned(permits) {
+            Ok(permit) => Some(std::sync::Arc::new(permit)),
+            Err(_) => {
+                let response = primary_fut.await;
+                drop(primary_permit);
+                drop(primary_guard);
+                let rtt = primary_start.elapsed();
+                return match response {
+                    Ok(msg) => match run_bounded_verify(msg, &verify_response).await {
+                        Ok((val, verified_bytes)) => VerifiedHedgeOutcome {
+                            peer_id: primary_peer_id,
+                            result: Ok(val),
+                            verified_bytes,
+                            rtt,
+                        },
+                        Err(failure) => VerifiedHedgeOutcome {
+                            peer_id: primary_peer_id,
+                            result: Err(failure),
+                            verified_bytes: 0,
+                            rtt,
+                        },
+                    },
+                    Err(_) => VerifiedHedgeOutcome {
+                        peer_id: primary_peer_id,
+                        result: Err(VerifyFailure::TimeoutOrEmpty),
+                        verified_bytes: 0,
+                        rtt,
+                    },
+                };
+            }
+        },
+        None => response_budget.clone(),
+    };
+
     let hedge_selection = peers
         .select_snap_hedge_peer(capabilities, primary_peer_id, primary_tuning.response_bytes)
         .await
@@ -326,6 +364,7 @@ where
         _hedge_cap_guard,
     )) = hedge_selection
     else {
+        drop(hedge_budget_hold);
         let response = primary_fut.await;
         drop(primary_permit);
         drop(primary_guard);
@@ -362,8 +401,11 @@ where
         .response_bytes
         .min(primary_tuning.response_bytes);
     let hedge_req = build_request(rand::random(), hedge_response_bytes);
-    let hedge_fut =
-        hedge_conn.outgoing_request_with_budget(hedge_req, hedge_tuning.timeout, response_budget);
+    let hedge_fut = hedge_conn.outgoing_request_with_budget(
+        hedge_req,
+        hedge_tuning.timeout,
+        hedge_budget_hold.clone(),
+    );
     tokio::pin!(hedge_fut);
 
     enum FirstFinished {
@@ -1121,12 +1163,13 @@ async fn download_account_ranges_inner(
     }
     // P1-2: Every `AccountRange::decode` pre-counts elements and calls `reserve_exact` once (zero
     // reallocations!). Peak memory INCLUDING the live `1.5 MiB` decompressed buffer during decode
-    // is `1.5 + 4.25 + 1.125 = 6.875 MiB <= 8.0 MiB` per message (`<= 16.0 MiB` for simultaneous
-    // primary + hedge). Reserving `256 × 64 KiB = 16 MiB` per worker against `8,192 × 64 KiB =
-    // 512 MiB` mathematically caps peak decoding + retained memory across all 32 workers!
-    const MAX_INFLIGHT_ACCOUNT_WORKERS: usize = 32;
+    // is `1.5 + 4.25 + 1.125 = 6.875 MiB <= 8.0 MiB` per message. Reserving `128 × 64 KiB = 8 MiB`
+    // per primary worker and acquiring another `128 × 64 KiB = 8 MiB` on demand ONLY when a hedge
+    // fires against `8,192 × 64 KiB = 512 MiB` unlocks 48 concurrent account workers (`384 MiB`
+    // primaries + up to 16 simultaneous hedges = `512 MiB` exact ceiling) with ZERO extra RAM!
+    const MAX_INFLIGHT_ACCOUNT_WORKERS: usize = 48;
     const ACCOUNT_RESPONSE_BUDGET_PERMITS: usize = 8_192; // 512 MiB in 64 KiB units
-    const ACCOUNT_WORKER_WORST_CASE_PERMITS: u32 = 256; // 16 MiB exact primary + hedge peak
+    const ACCOUNT_WORKER_PRIMARY_PERMITS: u32 = 128; // 8 MiB exact single-response peak
     const MAX_ABNORMAL_ACCOUNT_WORKER_FAILURES: usize = 16;
     let response_budget =
         std::sync::Arc::new(tokio::sync::Semaphore::new(ACCOUNT_RESPONSE_BUDGET_PERMITS));
@@ -1455,9 +1498,10 @@ async fn download_account_ranges_inner(
         // EOA ranges fit comfortably inside `MAX_ACCEPTED_ACCOUNTS_PER_RESP = 65,536`.
         tuning.response_bytes = tuning.response_bytes.min(MAX_ACCOUNT_RANGE_REQUEST_BYTES);
 
-        // Charge the exact codec-enforced worst-case primary + hedge decoded footprint (10 MiB).
+        // Charge the exact codec-enforced worst-case primary decoded footprint (8 MiB); hedges
+        // acquire an additional 8 MiB on demand from the same shared `response_budget`.
         let Ok(budget_permit) = std::sync::Arc::clone(&response_budget)
-            .try_acquire_many_owned(ACCOUNT_WORKER_WORST_CASE_PERMITS)
+            .try_acquire_many_owned(ACCOUNT_WORKER_PRIMARY_PERMITS)
         else {
             budget_busy = true;
             continue;
@@ -1475,6 +1519,10 @@ async fn download_account_ranges_inner(
 
         let budget_hold = std::sync::Arc::new(budget_permit);
         let worker_budget = std::sync::Arc::clone(&budget_hold);
+        let worker_hedge_budget = (
+            std::sync::Arc::clone(&response_budget),
+            ACCOUNT_WORKER_PRIMARY_PERMITS,
+        );
         let abort_handle = worker_set.spawn(async move {
             let (accounts, final_peer_id, outcome, chunk_left) = request_account_range_worker(
                 worker_peers,
@@ -1487,6 +1535,7 @@ async fn download_account_ranges_inner(
                 chunk_end,
                 state_root,
                 worker_budget,
+                worker_hedge_budget,
             )
             .await;
             AccountTaskResult {
@@ -1651,6 +1700,7 @@ pub async fn request_bytecodes(
                 permit,
                 sched_guard,
                 tuning,
+                None,
                 None,
                 |request_id, response_bytes| {
                     RLPxMessage::GetByteCodes(GetByteCodes {
@@ -2286,6 +2336,7 @@ async fn request_bytecodes_streaming_with_limits(
                     permit,
                     sched_guard,
                     tuning,
+                    None,
                     None,
                     |request_id, response_bytes| {
                         RLPxMessage::GetByteCodes(GetByteCodes {
@@ -3594,6 +3645,7 @@ async fn request_account_range_worker(
     chunk_end: H256,
     state_root: H256,
     response_budget: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
+    hedge_budget: (std::sync::Arc<tokio::sync::Semaphore>, u32),
 ) -> (
     Vec<AccountRangeUnit>,
     H256,
@@ -3610,6 +3662,7 @@ async fn request_account_range_worker(
         sched_guard,
         tuning,
         Some(response_budget),
+        Some(hedge_budget),
         |request_id, response_bytes| {
             RLPxMessage::GetAccountRange(GetAccountRange {
                 id: request_id,
@@ -3768,6 +3821,7 @@ async fn request_storage_ranges_worker(
         permit,
         sched_guard,
         tuning,
+        None,
         None,
         |request_id, response_bytes| {
             RLPxMessage::GetStorageRanges(GetStorageRanges {

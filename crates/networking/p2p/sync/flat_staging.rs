@@ -186,15 +186,15 @@ const SEG_HEADER_LEN: u64 = 12;
 const SEG_FOOTER_LEN: u64 = 16;
 
 const IO_BUF_CAPACITY: usize = 128 * 1024;
-/// Bounded per-run bulk read buffer (64 KiB/run) so 16 parallel EthrexDB bulk workers merging
-/// up to 64 runs/shard (account + storage) stay strictly `<= 128 MiB` total buffer RAM even on
-/// 32 GiB cgroup-constrained containers.
-const BULK_READ_IO_BUF_CAPACITY: usize = 64 * 1024;
+/// Bounded per-run bulk read buffer (256 KiB/run) so 16 parallel EthrexDB bulk workers merging
+/// up to 16 runs/shard (`16 × 16 × 256 KiB = 64 MiB` total buffer RAM) cut `read()` syscalls 4×
+/// while staying compact even on 32 GiB cgroup-constrained containers.
+const BULK_READ_IO_BUF_CAPACITY: usize = 256 * 1024;
 const WRITE_IO_BUF_CAPACITY: usize = 256 * 1024;
 const RANGE_READ_BUF_CAPACITY: usize = 16 * 1024;
 
-/// Max merged slots cached between Pass 2a and Pass 2b on a single bulk-load worker (~4 MiB/worker).
-const REWIND_SLOT_CACHE_CAP: usize = 65_536;
+/// Max merged slots cached between Pass 2a and Pass 2b on a single bulk-load worker (~8 MiB/worker).
+const REWIND_SLOT_CACHE_CAP: usize = 131_072;
 
 /// Safety cap for per-D3-bucket exact run-offset memo entries in `ActiveShardCursor`.
 const BUCKET_OFFSET_MEMO_CAP: usize = 32_768;
@@ -3396,7 +3396,6 @@ impl SnapFlatStaging {
                             }
                         }
                         BranchChildAction::HashChild => {
-                            let child_path = path.append_new(nib);
                             let mut child_iter = std::iter::from_fn(|| match iter.peek() {
                                 Some(Ok((k, _))) if nibble_at(*k, depth) == nib => {
                                     iter.next().map(|res| {
@@ -3415,8 +3414,7 @@ impl SnapFlatStaging {
                                 }),
                                 _ => None,
                             });
-                            if let Some((node, _)) =
-                                hash_sorted_subtrie_stream(&mut child_iter, &child_path, 0)?
+                            if let Some(node) = hash_sorted_subtrie_stream(&mut child_iter)?
                                 && let Some(slot_out) = child_hashes.get_mut(nib_idx)
                             {
                                 *slot_out = Some(
@@ -3536,7 +3534,6 @@ impl SnapFlatStaging {
                             }
                         }
                         BranchChildAction::HashChild => {
-                            let child_path = storage_path.append_new(nib);
                             let mut child_iter = std::iter::from_fn(|| match iter.peek() {
                                 Some(Ok((_, slot, _))) if nibble_at(*slot, depth) == nib => {
                                     iter.next().map(|res| {
@@ -3555,8 +3552,7 @@ impl SnapFlatStaging {
                                 }),
                                 _ => None,
                             });
-                            if let Some((node, _)) =
-                                hash_sorted_subtrie_stream(&mut child_iter, &child_path, 0)?
+                            if let Some(node) = hash_sorted_subtrie_stream(&mut child_iter)?
                                 && let Some(slot_out) = child_hashes.get_mut(nib_idx)
                             {
                                 *slot_out = Some(
@@ -3639,6 +3635,7 @@ impl SnapFlatStaging {
                         .open_account_shard_range(shard, H256::zero(), H256::repeat_byte(0xff))?
                         .peekable();
                     let mut out = Vec::new();
+                    let mut scratch = SubtrieHashScratch::new();
                     let mut buf = Vec::with_capacity(512);
                     while let Some(peek_res) = iter.peek() {
                         let first_key = match peek_res {
@@ -3651,7 +3648,6 @@ impl SnapFlatStaging {
                             }
                         };
                         let bucket_idx = key_prefix_index(first_key, depth);
-                        let bucket_path = leaf_idx_to_nibbles(bucket_idx, depth);
                         let mut bucket_iter = std::iter::from_fn(|| match iter.peek() {
                             Some(Ok((k, _))) if key_prefix_index(*k, depth) == bucket_idx => {
                                 iter.next().map(|res| {
@@ -3669,8 +3665,8 @@ impl SnapFlatStaging {
                             }),
                             _ => None,
                         });
-                        if let Some((node, _)) =
-                            hash_sorted_subtrie_stream(&mut bucket_iter, &bucket_path, 0)?
+                        if let Some(node) =
+                            hash_sorted_subtrie_stream_with_scratch(&mut bucket_iter, &mut scratch)?
                         {
                             let summary = SubtrieSummary::from_node(node, &mut buf);
                             out.push((bucket_idx, summary));
@@ -3700,8 +3696,7 @@ impl SnapFlatStaging {
         let mut rlp_iter = self
             .iter_all_accounts()
             .map(|res| res.map(|(k, acct)| (Nibbles::from_bytes(&k.0), acct.encode_to_vec())));
-        let Some((node, _)) = hash_sorted_subtrie_stream(&mut rlp_iter, &Nibbles::default(), 0)?
-        else {
+        let Some(node) = hash_sorted_subtrie_stream(&mut rlp_iter)? else {
             return Ok(SubtrieSummary::Empty);
         };
         let mut buf = Vec::with_capacity(512);
@@ -3730,7 +3725,7 @@ impl SnapFlatStaging {
                 (suffix, acct.encode_to_vec())
             })
         });
-        let Some((node, _)) = hash_sorted_subtrie_stream(&mut rlp_iter, path, 0)? else {
+        let Some(node) = hash_sorted_subtrie_stream(&mut rlp_iter)? else {
             return Ok(SubtrieSummary::Empty);
         };
         let mut buf = Vec::with_capacity(512);
@@ -3803,20 +3798,21 @@ impl SnapFlatStaging {
         .peekable();
 
         let mut idx = FlatStorageHashIndex::empty(depth);
+        let mut scratch = SubtrieHashScratch::new();
         let mut buf = Vec::with_capacity(512);
 
         if depth == 0 {
             let mut rlp_iter = step_iter.map(|res| {
                 res.map(|(slot_hash, val)| (Nibbles::from_bytes(&slot_hash.0), val.encode_to_vec()))
             });
-            let built = hash_sorted_subtrie_stream(&mut rlp_iter, &Nibbles::default(), 0)?;
+            let built = hash_sorted_subtrie_stream_with_scratch(&mut rlp_iter, &mut scratch)?;
             if hit_stale.get() {
                 return Ok(StorageIndexBuildOutcome::Stale);
             }
             if hit_prep_budget.get() {
                 return Ok(StorageIndexBuildOutcome::PrepBudgetExceeded);
             }
-            if let Some((node, _)) = built {
+            if let Some(node) = built {
                 let summary = SubtrieSummary::from_node(node, &mut buf);
                 idx.set_node(Nibbles::default(), summary, &mut buf);
             }
@@ -3854,14 +3850,14 @@ impl SnapFlatStaging {
                 }),
                 _ => None,
             });
-            let built = hash_sorted_subtrie_stream(&mut bucket_iter, &bucket_path, 0)?;
+            let built = hash_sorted_subtrie_stream_with_scratch(&mut bucket_iter, &mut scratch)?;
             if hit_stale.get() {
                 return Ok(StorageIndexBuildOutcome::Stale);
             }
             if hit_prep_budget.get() {
                 return Ok(StorageIndexBuildOutcome::PrepBudgetExceeded);
             }
-            if let Some((node, _)) = built {
+            if let Some(node) = built {
                 let summary = SubtrieSummary::from_node(node, &mut buf);
                 let parent_path = bucket_path.slice(0, depth.saturating_sub(1));
                 idx.set_node(bucket_path, summary, &mut buf);
@@ -3880,6 +3876,156 @@ impl SnapFlatStaging {
         Ok(StorageIndexBuildOutcome::Ready(root, idx))
     }
 
+    /// Parallel 16-nibble storage MPT hash index builder for heavy/mega contracts (e.g. USDT/USDC/WETH
+    /// during `draining_deferred_heavy`). Splits the contract's slot space across the 16 top-nibble
+    /// subtrees `0x0..=0xf` in FD-safe Rayon waves, producing a bit-for-bit identical
+    /// [`FlatStorageHashIndex`] and root hash up to 16× faster than single-threaded scanning.
+    pub fn build_storage_hash_index_parallel(
+        &self,
+        account_hash: H256,
+        max_cache_depth: usize,
+        staleness_timestamp: u64,
+        max_parallel_nibbles: usize,
+    ) -> Result<StorageIndexBuildOutcome, SyncError> {
+        let depth = max_cache_depth.min(STORAGE_HASH_CACHE_DEPTH);
+        let shard = shard_for_account(account_hash);
+        let shard_runs = self
+            .storage_shard(shard)?
+            .read()
+            .map_err(|_| SyncError::FlatStatePoisoned)?
+            .runs
+            .len()
+            .max(1);
+        let fd_safe_waves = self
+            .live_available_fd_headroom()
+            .checked_div(shard_runs)
+            .unwrap_or(1)
+            .clamp(1, max_parallel_nibbles.clamp(1, 16));
+        if depth == 0 || fd_safe_waves <= 1 {
+            let mut cache = StorageShardReaderCache::new();
+            return self.build_storage_hash_index_until_cached(
+                &mut cache,
+                account_hash,
+                depth,
+                staleness_timestamp,
+                None,
+                None,
+            );
+        }
+
+        let stale_flag = AtomicBool::new(false);
+        let mut all_buckets: Vec<(Nibbles, SubtrieSummary)> = Vec::new();
+        for wave_start in (0u8..16u8).step_by(fd_safe_waves) {
+            if stale_flag.load(Ordering::Acquire) {
+                return Ok(StorageIndexBuildOutcome::Stale);
+            }
+            let wave_end = wave_start
+                .saturating_add(u8::try_from(fd_safe_waves).unwrap_or(16))
+                .min(16);
+            let wave_res: Vec<Result<Vec<(Nibbles, SubtrieSummary)>, SyncError>> = (wave_start
+                ..wave_end)
+                .into_par_iter()
+                .map(|nib| -> Result<Vec<(Nibbles, SubtrieSummary)>, SyncError> {
+                    if stale_flag.load(Ordering::Acquire) {
+                        return Ok(Vec::new());
+                    }
+                    let mut slot_lo = [0x00u8; 32];
+                    slot_lo[0] = nib << 4;
+                    let mut slot_hi = [0xffu8; 32];
+                    slot_hi[0] = (nib << 4) | 0x0f;
+                    let lo = (account_hash, H256::from(slot_lo));
+                    let hi = (account_hash, H256::from(slot_hi));
+                    let mut cache = StorageShardReaderCache::new();
+                    let (runs, overlay_slice) = cache.prepare_shard(self, shard, lo, hi)?;
+                    let mut raw_iter = CachedStorageMergeIter::new(runs, overlay_slice, lo, hi)?;
+                    let mut ops = 0usize;
+                    let hit_stale = Cell::new(false);
+                    let mut step_iter = std::iter::from_fn(|| {
+                        match raw_iter.next_until(
+                            staleness_timestamp,
+                            None,
+                            Some(&stale_flag),
+                            &mut ops,
+                        )? {
+                            Ok(StorageStep::Item(slot_hash, val)) => Some(Ok((slot_hash, val))),
+                            Ok(StorageStep::Stale | StorageStep::PrepBudgetExceeded) => {
+                                hit_stale.set(true);
+                                stale_flag.store(true, Ordering::Release);
+                                None
+                            }
+                            Err(e) => Some(Err(e)),
+                        }
+                    })
+                    .peekable();
+
+                    let mut out = Vec::new();
+                    let mut scratch = SubtrieHashScratch::new();
+                    let mut buf = Vec::with_capacity(512);
+                    while let Some(peek_res) = step_iter.peek() {
+                        let first_slot = match peek_res {
+                            Ok((slot, _)) => *slot,
+                            Err(_) => {
+                                if let Some(Err(e)) = step_iter.next() {
+                                    return Err(e);
+                                }
+                                break;
+                            }
+                        };
+                        let bucket_idx = key_prefix_index(first_slot, depth);
+                        let bucket_path = leaf_idx_to_nibbles(bucket_idx, depth);
+                        let mut bucket_iter = std::iter::from_fn(|| match step_iter.peek() {
+                            Some(Ok((s, _))) if key_prefix_index(*s, depth) == bucket_idx => {
+                                step_iter.next().map(|res| {
+                                    res.map(|(s, val)| {
+                                        (
+                                            Nibbles::from_bytes(&s.0).slice(depth, 65),
+                                            val.encode_to_vec(),
+                                        )
+                                    })
+                                })
+                            }
+                            Some(Err(_)) => step_iter.next().map(|res| match res {
+                                Err(e) => Err(e),
+                                Ok(_) => unreachable!(),
+                            }),
+                            _ => None,
+                        });
+                        if let Some(node) =
+                            hash_sorted_subtrie_stream_with_scratch(&mut bucket_iter, &mut scratch)?
+                        {
+                            if hit_stale.get() {
+                                return Ok(Vec::new());
+                            }
+                            out.push((bucket_path, SubtrieSummary::from_node(node, &mut buf)));
+                        }
+                        if hit_stale.get() {
+                            return Ok(Vec::new());
+                        }
+                    }
+                    Ok(out)
+                })
+                .collect();
+            for res in wave_res {
+                all_buckets.extend(res?);
+            }
+            if stale_flag.load(Ordering::Acquire) {
+                return Ok(StorageIndexBuildOutcome::Stale);
+            }
+        }
+
+        let mut idx = FlatStorageHashIndex::empty(depth);
+        let mut buf = Vec::with_capacity(512);
+        let mut active_parents: HashSet<Nibbles> = HashSet::new();
+        for (bucket_path, summary) in all_buckets {
+            let parent_path = bucket_path.slice(0, depth.saturating_sub(1));
+            idx.set_node(bucket_path, summary, &mut buf);
+            active_parents.insert(parent_path);
+        }
+        idx.propagate_up(active_parents, &mut buf);
+        let root = idx.root_hash().unwrap_or(*EMPTY_TRIE_HASH);
+        Ok(StorageIndexBuildOutcome::Ready(root, idx))
+    }
+
     /// Stream-compute the exact MPT hash of the account subtrie rooted at `path` in O(1) RAM
     /// using cached shard readers (P1-8).
     pub fn compute_account_subtrie_hash_cached(
@@ -3891,7 +4037,7 @@ impl SnapFlatStaging {
             let mut rlp_iter = self
                 .iter_all_accounts()
                 .map(|res| res.map(|(k, acct)| (Nibbles::from_bytes(&k.0), acct.encode_to_vec())));
-            let Some((node, _)) = hash_sorted_subtrie_stream(&mut rlp_iter, path, 0)? else {
+            let Some(node) = hash_sorted_subtrie_stream(&mut rlp_iter)? else {
                 return Ok(None);
             };
             let mut buf = Vec::with_capacity(512);
@@ -3916,7 +4062,7 @@ impl SnapFlatStaging {
                 (suffix, acct.encode_to_vec())
             })
         });
-        let Some((node, _)) = hash_sorted_subtrie_stream(&mut rlp_iter, path, 0)? else {
+        let Some(node) = hash_sorted_subtrie_stream(&mut rlp_iter)? else {
             return Ok(None);
         };
         let mut buf = Vec::with_capacity(512);
@@ -3947,7 +4093,7 @@ impl SnapFlatStaging {
                 (suffix, val.encode_to_vec())
             })
         });
-        let Some((node, _)) = hash_sorted_subtrie_stream(&mut rlp_iter, storage_path, 0)? else {
+        let Some(node) = hash_sorted_subtrie_stream(&mut rlp_iter)? else {
             return Ok(None);
         };
         let mut buf = Vec::with_capacity(512);
@@ -3977,7 +4123,7 @@ impl SnapFlatStaging {
                 (suffix, val.encode_to_vec())
             })
         });
-        let Some((node, _)) = hash_sorted_subtrie_stream(&mut rlp_iter, storage_path, 0)? else {
+        let Some(node) = hash_sorted_subtrie_stream(&mut rlp_iter)? else {
             return Ok(SubtrieSummary::Empty);
         };
         let mut buf = Vec::with_capacity(512);
@@ -4154,7 +4300,7 @@ impl SnapFlatStaging {
                                 }
                                 shared_verified.insert(account.code_hash);
                             }
-                            if local_verified.len() < 16_384 {
+                            if local_verified.len() < 65_536 {
                                 local_verified.insert(account.code_hash);
                             }
                         }
@@ -5829,7 +5975,7 @@ struct OpenStorageRun {
 }
 
 impl OpenStorageRun {
-    fn open(meta: StorageRunMeta) -> Result<Self, StoreError> {
+    fn open_at(meta: StorageRunMeta, start_account: Option<H256>) -> Result<Self, StoreError> {
         let mut file = File::open(&meta.path)
             .map_err(|e| store_io_err(format!("open storage run {}: {e}", meta.path.display())))?;
         let data_end = file
@@ -5837,10 +5983,13 @@ impl OpenStorageRun {
             .map_err(|e| store_io_err(format!("stat storage run: {e}")))?
             .len()
             .saturating_sub(SEG_FOOTER_LEN);
-        file.seek(SeekFrom::Start(SEG_HEADER_LEN))
+        let start_offset = start_account
+            .map(|lo| seek_offset_for_storage(&meta.sparse_index, (lo, H256::zero())))
+            .unwrap_or(SEG_HEADER_LEN);
+        file.seek(SeekFrom::Start(start_offset))
             .map_err(|e| store_io_err(format!("seek storage run start: {e}")))?;
         let mut reader = BufReader::with_capacity(BULK_READ_IO_BUF_CAPACITY, file);
-        let mut pos = SEG_HEADER_LEN;
+        let mut pos = start_offset;
         let mut prev_account = None;
         let peeked = read_storage_record(
             &mut reader,
@@ -5853,7 +6002,7 @@ impl OpenStorageRun {
         Ok(Self {
             meta,
             reader,
-            peeked_offset: SEG_HEADER_LEN,
+            peeked_offset: start_offset,
             pos,
             data_end,
             prev_account,
@@ -5988,13 +6137,14 @@ impl ActiveShardCursor {
             guard.runs.clone()
         };
         let mut runs = Vec::with_capacity(metas.len());
+        let start_account = range_filter.map(|(lo, _)| lo);
         for meta in metas {
             if let Some((lo, hi)) = range_filter
                 && (meta.max_account < lo || meta.min_account > hi)
             {
                 continue;
             }
-            runs.push(OpenStorageRun::open(meta)?);
+            runs.push(OpenStorageRun::open_at(meta, start_account)?);
         }
         let min_next_account = runs
             .iter()
@@ -6651,8 +6801,6 @@ struct HashStackFrame {
     branch: BranchNode,
 }
 
-type SubtrieHashResult = Result<Option<(Node, HashMap<Nibbles, H256>)>, SyncError>;
-
 #[allow(clippy::large_enum_variant)]
 enum HashCenterElem {
     Branch(BranchNode),
@@ -6679,32 +6827,38 @@ fn hash_create_parent(current: &HashCenter, next_path: &Nibbles) -> HashStackFra
     }
 }
 
+struct SubtrieHashScratch {
+    buf: Vec<u8>,
+    stack: Vec<HashStackFrame>,
+}
+
+impl SubtrieHashScratch {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(512),
+            stack: Vec::with_capacity(64),
+        }
+    }
+}
+
 fn attach_to_parent(
     current: HashCenter,
     parent: &mut HashStackFrame,
-    base_path: &Nibbles,
-    max_cache_depth: usize,
-    cached: &mut HashMap<Nibbles, H256>,
     buf: &mut Vec<u8>,
-) -> Result<(Nibbles, Node), SyncError> {
-    let mut rel = current.path.clone();
+) -> Result<Node, SyncError> {
+    let mut rel = current.path;
     rel.skip_prefix(&parent.path);
     let Some(index) = rel.next() else {
         return Err(SyncError::FileSystem(
             "duplicate or unsorted key in flat staging hash builder".into(),
         ));
     };
-    let top_rel_path = parent.path.append_new(index);
     let node: Node = match current.elem {
         HashCenterElem::Branch(branch) => {
             if rel.is_empty() {
                 branch.into()
             } else {
                 let child_hash = branch.compute_hash_no_alloc(buf, &NativeCrypto);
-                let branch_full = base_path.concat(&current.path);
-                if branch_full.len() <= max_cache_depth {
-                    cached.insert(branch_full, child_hash.finalize(&NativeCrypto));
-                }
                 ExtensionNode {
                     prefix: rel,
                     child: child_hash.into(),
@@ -6719,24 +6873,27 @@ fn attach_to_parent(
         .into(),
     };
     let node_hash = node.compute_hash_no_alloc(buf, &NativeCrypto);
-    let full_top = base_path.concat(&top_rel_path);
-    if full_top.len() <= max_cache_depth {
-        cached.insert(full_top, node_hash.finalize(&NativeCrypto));
-    }
     let Some(slot) = parent.branch.choices.get_mut(usize::from(index)) else {
         return Err(SyncError::FileSystem(
             "nibble index out of range in flat staging hash builder".into(),
         ));
     };
     *slot = node_hash.into();
-    Ok((top_rel_path, node))
+    Ok(node)
 }
 
-fn hash_sorted_subtrie_stream<I>(
+fn hash_sorted_subtrie_stream<I>(iter: &mut I) -> Result<Option<Node>, SyncError>
+where
+    I: Iterator<Item = Result<(Nibbles, Vec<u8>), SyncError>>,
+{
+    let mut scratch = SubtrieHashScratch::new();
+    hash_sorted_subtrie_stream_with_scratch(iter, &mut scratch)
+}
+
+fn hash_sorted_subtrie_stream_with_scratch<I>(
     iter: &mut I,
-    base_path: &Nibbles,
-    max_cache_depth: usize,
-) -> SubtrieHashResult
+    scratch: &mut SubtrieHashScratch,
+) -> Result<Option<Node>, SyncError>
 where
     I: Iterator<Item = Result<(Nibbles, Vec<u8>), SyncError>>,
 {
@@ -6744,8 +6901,7 @@ where
         return Ok(None);
     };
     let (first_path, first_val) = first?;
-    let mut cached = HashMap::new();
-    let mut buf = Vec::with_capacity(512);
+    scratch.stack.clear();
 
     if first_path.is_empty() || first_path.as_ref() == [16] {
         let leaf: Node = LeafNode {
@@ -6753,16 +6909,9 @@ where
             value: first_val,
         }
         .into();
-        if base_path.len() <= max_cache_depth {
-            let h = leaf
-                .compute_hash_no_alloc(&mut buf, &NativeCrypto)
-                .finalize(&NativeCrypto);
-            cached.insert(base_path.clone(), h);
-        }
-        return Ok(Some((leaf, cached)));
+        return Ok(Some(leaf));
     }
 
-    let mut stack: Vec<HashStackFrame> = Vec::with_capacity(64);
     let mut current_parent = HashStackFrame::default();
     let mut current_node = HashCenter {
         path: first_path,
@@ -6773,19 +6922,12 @@ where
         let (next_path, next_val) = next_res?;
 
         while !hash_is_child(&next_path, &current_parent) {
-            let _ = attach_to_parent(
-                current_node,
-                &mut current_parent,
-                base_path,
-                max_cache_depth,
-                &mut cached,
-                &mut buf,
-            )?;
+            let _ = attach_to_parent(current_node, &mut current_parent, &mut scratch.buf)?;
             let completed = HashCenter {
                 path: current_parent.path,
                 elem: HashCenterElem::Branch(current_parent.branch),
             };
-            current_parent = stack.pop().ok_or_else(|| {
+            current_parent = scratch.stack.pop().ok_or_else(|| {
                 SyncError::FileSystem("flat staging hash builder stack underflow".into())
             })?;
             current_node = completed;
@@ -6794,25 +6936,11 @@ where
         if current_node.path.count_prefix(&current_parent.path)
             == current_node.path.count_prefix(&next_path)
         {
-            let _ = attach_to_parent(
-                current_node,
-                &mut current_parent,
-                base_path,
-                max_cache_depth,
-                &mut cached,
-                &mut buf,
-            )?;
+            let _ = attach_to_parent(current_node, &mut current_parent, &mut scratch.buf)?;
         } else {
             let mut new_parent = hash_create_parent(&current_node, &next_path);
-            let _ = attach_to_parent(
-                current_node,
-                &mut new_parent,
-                base_path,
-                max_cache_depth,
-                &mut cached,
-                &mut buf,
-            )?;
-            stack.push(current_parent);
+            let _ = attach_to_parent(current_node, &mut new_parent, &mut scratch.buf)?;
+            scratch.stack.push(current_parent);
             current_parent = new_parent;
         }
 
@@ -6822,25 +6950,15 @@ where
         };
     }
 
-    let mut last_attached = attach_to_parent(
-        current_node,
-        &mut current_parent,
-        base_path,
-        max_cache_depth,
-        &mut cached,
-        &mut buf,
-    )?;
-    while let Some(mut parent_node) = stack.pop() {
-        last_attached = attach_to_parent(
+    let mut last_node = attach_to_parent(current_node, &mut current_parent, &mut scratch.buf)?;
+    while let Some(mut parent_node) = scratch.stack.pop() {
+        last_node = attach_to_parent(
             HashCenter {
                 path: current_parent.path,
                 elem: HashCenterElem::Branch(current_parent.branch),
             },
             &mut parent_node,
-            base_path,
-            max_cache_depth,
-            &mut cached,
-            &mut buf,
+            &mut scratch.buf,
         )?;
         current_parent = parent_node;
     }
@@ -6867,8 +6985,6 @@ where
         let nibble = u8::try_from(index).map_err(|_| {
             SyncError::FileSystem("child index out of range in hash builder".into())
         })?;
-        let (last_rel_path, mut last_node) = last_attached;
-        let last_full = base_path.concat(&last_rel_path);
         match &mut last_node {
             Node::Branch(_) => ExtensionNode {
                 prefix: Nibbles::from_hex(vec![nibble]),
@@ -6876,12 +6992,10 @@ where
             }
             .into(),
             Node::Extension(ext) => {
-                cached.remove(&last_full);
                 ext.prefix.prepend(nibble);
                 last_node
             }
             Node::Leaf(leaf) => {
-                cached.remove(&last_full);
                 leaf.partial.prepend(nibble);
                 last_node
             }
@@ -6890,14 +7004,7 @@ where
         current_parent.branch.into()
     };
 
-    if base_path.len() <= max_cache_depth {
-        let h = root_node
-            .compute_hash_no_alloc(&mut buf, &NativeCrypto)
-            .finalize(&NativeCrypto);
-        cached.insert(base_path.clone(), h);
-    }
-
-    Ok(Some((root_node, cached)))
+    Ok(Some(root_node))
 }
 
 // =============================================================================
@@ -11118,5 +11225,63 @@ mod tests {
         assert_eq!(snapshot(), (0, 0, 3, 0));
         drop(cache);
         assert_eq!(snapshot(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn build_storage_hash_index_parallel_matches_sequential_across_runs_and_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = SnapFlatStaging::open_fresh(dir.path().join("stage")).unwrap();
+        let acct = H256::from_slice(&[0x3a; 32]);
+        let shard = shard_for_account(acct);
+
+        // Spread slots across all 16 top-nibble subtrees, multiple on-disk runs, overwrites,
+        // and tombstones/overlay mutations so every merge path is exercised.
+        let mut run1 = Vec::new();
+        for i in 0u64..1_024 {
+            let slot = ethrex_common::utils::keccak(format!("slot-r1-{i}").as_bytes());
+            run1.push((acct, slot, U256::from(i + 1)));
+        }
+        staging.write_storage_batch(shard, run1).unwrap();
+
+        let mut run2 = Vec::new();
+        for i in 0u64..512 {
+            let slot = ethrex_common::utils::keccak(format!("slot-r1-{i}").as_bytes());
+            run2.push((acct, slot, U256::from(i + 10_000)));
+        }
+        for i in 0u64..512 {
+            let slot = ethrex_common::utils::keccak(format!("slot-r2-{i}").as_bytes());
+            run2.push((acct, slot, U256::from(i + 50_000)));
+        }
+        staging.write_storage_batch(shard, run2).unwrap();
+
+        // Add overlay upsert + tombstone without flushing.
+        let ov_add = ethrex_common::utils::keccak(b"overlay-added");
+        let ov_del = ethrex_common::utils::keccak(b"slot-r1-7");
+        let mut wb = StorageHealWriteBatch::default();
+        wb.push_upsert(acct, ov_add, U256::from(0xdead_beefu64));
+        wb.push_tombstone(acct, ov_del);
+        staging.apply_storage_heal_write_batch(&mut wb).unwrap();
+
+        let (seq_root, seq_idx) = staging
+            .build_storage_hash_index(acct, STORAGE_HASH_CACHE_DEPTH)
+            .unwrap();
+        let StorageIndexBuildOutcome::Ready(par_root, par_idx) = staging
+            .build_storage_hash_index_parallel(acct, STORAGE_HASH_CACHE_DEPTH, u64::MAX, 16)
+            .unwrap()
+        else {
+            panic!("expected Ready from parallel storage hash index build");
+        };
+
+        assert_eq!(par_root, seq_root);
+        assert_eq!(par_idx.root_hash(), seq_idx.root_hash());
+        assert_eq!(par_idx.nodes.len(), seq_idx.nodes.len());
+        for nib in 0u8..16 {
+            let p = Nibbles::from_hex(vec![nib]);
+            assert_eq!(
+                par_idx.nodes.get(&p).map(|(h, _)| *h),
+                seq_idx.nodes.get(&p).map(|(h, _)| *h),
+                "mismatch at nibble {nib:x}"
+            );
+        }
     }
 }

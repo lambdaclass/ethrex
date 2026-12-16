@@ -3339,6 +3339,19 @@ async fn snap1_ethrexdb_direct_sync(
                 .verified_storage_roots
                 .extend_from(early_out.verified_roots)
                 .map_err(|e| SyncError::FileSystem(format!("merge early verified roots: {e}")))?;
+            if !early_out.incomplete_accounts.is_empty() {
+                let incomplete_vec: Vec<H256> = early_out.incomplete_accounts.into_iter().collect();
+                let incomplete_count = incomplete_vec.len();
+                let mut clear_timings = FlatHealingTimings::default();
+                clear_escalated_storage_accounts(&staging, incomplete_vec, &mut clear_timings)
+                    .await?;
+                disk_write_ms = disk_write_ms.saturating_add(clear_timings.disk_write_ms);
+                info!(
+                    incomplete_count,
+                    clear_ms = clear_timings.disk_write_ms,
+                    "Cleared incomplete overlapped early multi-interval contracts before bulk storage"
+                );
+            }
             if early_verified_accounts > 0 || early_slots > 0 {
                 info!(
                     early_verified_accounts,

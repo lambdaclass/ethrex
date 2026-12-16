@@ -26,9 +26,9 @@ pub const MAX_ADAPTIVE_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 /// Minimum storage account batch size for slow peers.
 pub const MIN_ADAPTIVE_STORAGE_BATCH: usize = 64;
 /// Default storage account batch size for unproven/medium peers.
-pub const DEFAULT_ADAPTIVE_STORAGE_BATCH: usize = 300;
-/// Maximum storage account batch size for fast proven peers.
-pub const MAX_ADAPTIVE_STORAGE_BATCH: usize = 800;
+pub const DEFAULT_ADAPTIVE_STORAGE_BATCH: usize = 512;
+/// Maximum storage account batch size for fast proven peers (`<= CODEC_MAX_STORAGE_LISTS_PER_RESP`).
+pub const MAX_ADAPTIVE_STORAGE_BATCH: usize = 960;
 
 /// Lower clamp bound for adaptive peer timeouts (`clamp(3 * ewma_rtt, 1.5s, 6.0s)`).
 pub const MIN_ADAPTIVE_TIMEOUT: Duration = Duration::from_millis(1_500);
@@ -234,9 +234,8 @@ impl PeerSnapStats {
         };
 
         let storage_batch_size = match response_bytes {
-            b if b >= MAX_ADAPTIVE_RESPONSE_BYTES => MAX_ADAPTIVE_STORAGE_BATCH,
-            b if b >= 1_536 * 1024 => 512,
-            b if b >= 1_024 * 1024 => 400,
+            b if b >= 1_536 * 1024 => MAX_ADAPTIVE_STORAGE_BATCH,
+            b if b >= 1_024 * 1024 => 800,
             b if b >= DEFAULT_ADAPTIVE_RESPONSE_BYTES => DEFAULT_ADAPTIVE_STORAGE_BATCH,
             _ => 128,
         }

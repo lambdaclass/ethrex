@@ -57,9 +57,9 @@ use crate::sync::{
 };
 use crate::utils::current_unix_time;
 
-/// Bounded per-shard channel depth for storage writers (16 shards × 64, independently
-/// byte-capped to `MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB = 96 MiB`).
-pub const WRITER_SHARD_QUEUE_DEPTH: usize = 64;
+/// Bounded per-shard channel depth for storage writers (16 shards × 128, independently
+/// byte-capped to `MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB = 128 MiB`).
+pub const WRITER_SHARD_QUEUE_DEPTH: usize = 128;
 
 /// Bounded per-shard channel depth for flat account writers (16 shards × 4, independently
 /// byte-capped to `MAX_ACCOUNT_WRITER_QUEUE_KIB = 64 MiB`, P1-2).
@@ -85,10 +85,10 @@ const STORAGE_SHARD_FLUSH_SLOTS: usize = 98_304;
 const MAX_STORAGE_SHARD_PENDING_REPLACES: usize = 4_096;
 
 /// Aggregate logical RAM ceiling (in KiB) for unique queued `Arc<[(H256, U256)]>` payloads across
-/// all 16 shard writer channels (`96 MiB`). Charged once per shared-root `Arc` (preserving
-/// deduplication) to reduce writer-queue backpressure across 80 concurrent network workers while
-/// keeping queued payload memory strictly bounded.
-const MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB: usize = 96 * 1024;
+/// all 16 shard writer channels (`128 MiB`). Charged once per shared-root `Arc` (preserving
+/// deduplication) to eliminate writer-queue backpressure across 160 concurrent network workers
+/// while keeping queued payload memory strictly bounded.
+const MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB: usize = 128 * 1024;
 
 /// Aggregate logical RAM ceiling (in KiB) across all concurrent in-flight storage shard flush
 /// vectors, `sort_by` stable-sort scratch (`2x` vector capacity), 256 KiB write buffers, and
@@ -102,9 +102,9 @@ const MAX_STORAGE_WRITER_INFLIGHT_FLUSH_KIB: usize = 192 * 1024;
 
 /// Target actual eligible snap peer request slots reserved for concurrent `GetAccountRange`
 /// traffic when speculative `EarlyFlatStoragePipeline` dispatches background storage batches
-/// (keeps `>= 8` free when total eligible capacity `>= 16`, half of real eligible slots for
-/// degraded pools of `2..=15` slots, and yields to starved primary callers on 1-slot pools).
-const EARLY_STORAGE_ACCOUNT_RESERVED_SLOTS: usize = 8;
+/// (keeps `>= 12` free when total eligible capacity `>= 24`, half of real eligible slots for
+/// degraded pools of `2..=23` slots, and yields to starved primary callers on 1-slot pools).
+const EARLY_STORAGE_ACCOUNT_RESERVED_SLOTS: usize = 12;
 
 /// Number of trie nodes buffered per shard before issuing a RocksDB/Store write batch.
 const TRIE_SHARD_FLUSH_NODES: usize = 20_000;
@@ -1129,18 +1129,16 @@ const MIN_CURSOR_RAW_SCAN_CHUNK: usize = 16_384;
 /// Decoupled in-flight network worker cap + codec-enforced peak decoding & response budget:
 /// `rlpx/snap/codec.rs` pre-counts every `StorageRanges` and calls `reserve_exact` once. Outgoing
 /// `GetStorageRanges.response_bytes` is clamped to `512 KiB` (`MAX_STORAGE_RANGE_REQUEST_BYTES`,
-/// matching Geth's client-side `maxRequestSize`), bounding compressed payload to `960 KiB`
-/// (`1.00 MiB` jemalloc size class for the frame copy), decompressed payload to `800 KiB`
-/// (`0.875 MiB` jemalloc size class), slots to `18,432` (`<= 1.434 MiB` with worst-case 25%
-/// jemalloc size-class rounding across `<= 1,024` lists), and proof to `256 KiB` (`<= 0.38 MiB`
-/// with rounding): per-message size-class decode estimate is `3.689 MiB` (plus per-large-alloc
-/// allocator page padding, separate from the per-connection RLPx socket read buffer). Charging
-/// `152 × 64 KiB = 9.50 MiB` per hedged worker (`76 × 64 KiB = 4.75 MiB` per unhedged early
-/// worker) against the shared `12,288 × 64 KiB = 768 MiB` per-datadir budget unlocks **80
-/// concurrent hedged workers** (`760 MiB <= 768 MiB`) with ZERO extra RAM!
-const MAX_INFLIGHT_STORAGE_WORKERS: usize = 80;
-pub(crate) const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 12_288; // 12,288 * 64 KiB = 768 MiB
-const STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 152; // 9.50 MiB hedged decode budget
+/// matching Geth's client-side `maxRequestSize`), bounding per-message size-class decode peak to
+/// `3.689 MiB` (budgeted at `4.75 MiB` = `76 × 64 KiB` per primary or hedge request).
+///
+/// With on-demand hedge permit acquisition (hedges acquire `76` permits ONLY when a straggler
+/// actually hedges instead of pre-reserving `2×` on every worker), `14,336 × 64 KiB = 896 MiB`
+/// supports **160 concurrent primary bulk storage workers** (`760 MiB`) plus up to **28
+/// simultaneous straggler hedges** (`136 MiB`), doubling bulk peer fan-out at `<= 5.5 GiB` `VmHWM`!
+const MAX_INFLIGHT_STORAGE_WORKERS: usize = 160;
+pub(crate) const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 14_336; // 14,336 * 64 KiB = 896 MiB
+const STORAGE_WORKER_PRIMARY_PERMITS: u32 = 76; // 4.75 MiB single-request decode budget
 const EARLY_STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 76; // 4.75 MiB unhedged decode budget
 
 /// Bounded cross-window cache of cryptographically verified small shared proxy storage tries.
@@ -3166,12 +3164,12 @@ pub async fn stream_storage_ranges_flat_with_cursor(
             };
             peers_busy = false;
 
-            // P1-1: Enforce the codec-bounded 768 MiB decoded primary + hedge response budget
-            // BEFORE spawning (9.50 MiB = 152 permits per hedged worker regardless of peer
-            // response size; `verify_range` scratch is independently capped by
-            // `SNAP_VERIFY_CONCURRENCY = 16` and `SNAP_VERIFY_MEM_BUDGET = 256 MiB`).
+            // P1-1: Enforce the codec-bounded 896 MiB decoded primary + on-demand hedge response
+            // budget BEFORE spawning (`4.75 MiB = 76` permits per primary worker; hedges acquire
+            // an additional `76` permits on demand only when firing; `verify_range` scratch is
+            // independently capped by `SNAP_VERIFY_CONCURRENCY = 24` and `SNAP_VERIFY_MEM_BUDGET = 256 MiB`).
             let Ok(budget_permit) = Arc::clone(&response_budget)
-                .try_acquire_many_owned(STORAGE_WORKER_WORST_CASE_PERMITS)
+                .try_acquire_many_owned(STORAGE_WORKER_PRIMARY_PERMITS)
             else {
                 budget_busy = true;
                 continue;
@@ -3232,6 +3230,10 @@ pub async fn stream_storage_ranges_flat_with_cursor(
             let worker_peers = peers.clone();
             let task_backup = task.clone();
             let budget_hold = Arc::new(budget_permit);
+            let hedge_budget = (
+                Arc::clone(&response_budget),
+                STORAGE_WORKER_PRIMARY_PERMITS,
+            );
             let abort_handle = worker_set.spawn(request_flat_storage_worker(
                 worker_peers,
                 task,
@@ -3246,6 +3248,7 @@ pub async fn stream_storage_ranges_flat_with_cursor(
                 chunk_account_hashes,
                 chunk_storage_roots,
                 budget_hold,
+                hedge_budget,
             ));
             inflight_tasks.insert(abort_handle.id(), task_backup);
         }
@@ -3407,6 +3410,7 @@ async fn request_flat_storage_worker(
     chunk_account_hashes: Vec<H256>,
     chunk_storage_roots: Vec<H256>,
     budget_permit: Arc<OwnedSemaphorePermit>,
+    hedge_budget: (Arc<tokio::sync::Semaphore>, u32),
 ) -> (FlatStorageTaskResult, Arc<OwnedSemaphorePermit>) {
     let slot_count = task.slot_ids.len();
     let start_hash = task.start_hash;
@@ -3434,6 +3438,7 @@ async fn request_flat_storage_worker(
         sched_guard,
         tuning,
         Some(Arc::clone(&budget_permit)),
+        Some(hedge_budget),
         |request_id, response_bytes| {
             RLPxMessage::GetStorageRanges(GetStorageRanges {
                 id: request_id,
@@ -3686,15 +3691,15 @@ async fn request_flat_storage_worker(
 
 /// Compute a non-starving concurrent batch cap for early Account -> Storage overlap based on the
 /// live snap peer count so cold startup's initial account + header ramp always keeps priority,
-/// smoothly scaling up to `48` concurrent early batches as spare snap peers arrive (`>= 56` peers).
+/// smoothly scaling up to `96` concurrent early batches as spare snap peers arrive (`>= 104` peers).
 #[inline]
 pub(crate) fn early_storage_inflight_cap(snap_peers: usize) -> usize {
-    // Cap early unhedged workers at 48 (`48 × 4.75 MiB = 228 MiB` against the shared 768 MiB
+    // Cap early unhedged workers at 96 (`96 × 4.75 MiB = 456 MiB` against the shared 896 MiB
     // response budget): allows 1 worker for `1..=3` peers (single-peer/loopback compatibility,
     // yielding to starved primary callers via `SnapSlotReservation`), `snap_peers / 2` for
-    // `4..=15` peers, and `snap_peers - 8` (capped at 48) for `>= 16` peers, backed by
-    // scheduler-level `SnapSlotReservation::ReserveAtLeast(8)` over real eligible slots.
-    const MAX_EARLY_INFLIGHT: usize = 48;
+    // `4..=15` peers, and `snap_peers - 8` (capped at 96) for `>= 16` peers, backed by
+    // scheduler-level `SnapSlotReservation::ReserveAtLeast(12)` over real eligible slots.
+    const MAX_EARLY_INFLIGHT: usize = 96;
     if snap_peers == 0 {
         0
     } else if snap_peers < 4 {
@@ -3730,10 +3735,13 @@ impl Drop for EarlyFlatStoragePipeline {
 #[derive(Debug, Default)]
 pub struct EarlyStorageResult {
     /// Accounts whose full storage was downloaded and cryptographically verified during account
-    /// download (bounded-RAM 16-shard disk-spillable map). Because early overlap only writes
-    /// complete single-response accounts, `verified_roots.contains_key(acct)` is the exact set of
-    /// accounts touched during early overlap without duplicating a 6M-entry `HashSet`.
+    /// download (bounded-RAM 16-shard disk-spillable map).
     pub verified_roots: VerifiedStorageRoots,
+    /// Bounded set of multi-interval accounts that received partial writes during early overlap
+    /// and did not finish all `[0x00..=0xff]` intervals before pivot rotation or handoff.
+    /// Callers MUST clear these accounts from staging before entering Bulk Storage so
+    /// `CleanEmptyScope::All` remains strictly sound.
+    pub incomplete_accounts: HashSet<H256>,
     pub stats: StorageIngestStats,
 }
 
@@ -3766,13 +3774,18 @@ impl EarlyFlatStoragePipeline {
             verified_roots.attach_staging(&staging_worker);
             let mut result = EarlyStorageResult {
                 verified_roots,
+                incomplete_accounts: HashSet::new(),
                 stats: StorageIngestStats::default(),
             };
-            // Bounded VecDeque (4 MiB raw `(H256, H256)` pair payload; ~12–16 MiB logical footprint
+            // Bounded VecDeque (8 MiB raw `(H256, H256)` pair payload; ~24–32 MiB logical footprint
             // together with auxiliary `queued_accounts` and `latest_desired` tracking maps) holds
             // incoming contracts while grouping duplicate storage roots without back-pressuring
             // account downloads.
-            const MAX_EARLY_PENDING: usize = 65_536;
+            const MAX_EARLY_PENDING: usize = 131_072;
+            const MAX_EARLY_MULTI_INTERVAL_CONTRACTS: usize = 16;
+            const MAX_EARLY_MULTI_OWNERS_PER_CONTRACT: usize = 64;
+            const MAX_EARLY_MULTI_CHUNKS: usize = 128;
+            const MAX_EARLY_INTERVAL_RETRIES: u8 = 3;
             const HANDOFF_DRAIN_DEADLINE: Duration = Duration::from_secs(2);
             let mut pending: VecDeque<(H256, H256)> = VecDeque::new();
             let mut queued_accounts: HashSet<H256> = HashSet::new();
@@ -3781,17 +3794,23 @@ impl EarlyFlatStoragePipeline {
             // if a single worker panics/aborts while other workers stay active.
             let mut inflight_account_counts: HashMap<H256, usize> = HashMap::new();
             let mut inflight_by_task: HashMap<tokio::task::Id, Vec<H256>> = HashMap::new();
+            let mut inflight_interval_contracts: HashMap<tokio::task::Id, u64> = HashMap::new();
+            // Bounded multi-interval tracker for large contracts downloaded completely in parallel
+            // during cold Account+Header sync (strictly `<= MAX_EARLY_MULTI_INTERVAL_CONTRACTS`).
+            let mut next_multi_id: u64 = 1;
+            let mut multi_contracts: HashMap<u64, EarlyMultiContract> = HashMap::new();
+            let mut multi_owners: HashSet<H256> = HashSet::new();
+            let mut interval_queue: VecDeque<EarlyIntervalTask> = VecDeque::new();
             // Tracks latest desired `(epoch, storage_root)` for currently queued or in-flight
             // accounts (even on cache hits!) so `A -> B -> A` with a delayed `B` response can
             // never overwrite `A` (P2-2).
             let mut latest_desired: HashMap<H256, (u64, H256)> = HashMap::new();
             let mut current_pivot = pivot_header;
             let mut current_epoch: u64 = 0;
-            let mut worker_set: tokio::task::JoinSet<EarlyStorageBatchMsg> =
-                tokio::task::JoinSet::new();
+            let mut worker_set: tokio::task::JoinSet<EarlyWorkerMsg> = tokio::task::JoinSet::new();
             // Charge unhedged early storage requests (`4.75 MiB` = 76 permits) against the SAME
-            // shared per-datadir `768 MiB` storage response semaphore used by bulk & recovery
-            // rounds (while keeping the separate up-to-48 worker cap and scheduler-level
+            // shared per-datadir `896 MiB` storage response semaphore used by bulk & recovery
+            // rounds (while keeping the separate up-to-96 worker cap and scheduler-level
             // `EARLY_STORAGE_ACCOUNT_RESERVED_SLOTS` account slot reservation), guaranteeing early
             // late-draining mailbox frames count against bulk's budget across handoff!
             let early_response_budget = response_budget;
@@ -3806,6 +3825,29 @@ impl EarlyFlatStoragePipeline {
             let mut channel_closed = false;
             let mut closed_at: Option<Instant> = None;
 
+            let release_inflight_accounts =
+                |dispatched_accts: Vec<H256>,
+                 inflight_account_counts: &mut HashMap<H256, usize>,
+                 queued_accounts: &HashSet<H256>,
+                 latest_desired: &mut HashMap<H256, (u64, H256)>| {
+                    for acct in dispatched_accts {
+                        let remove_acct = match inflight_account_counts.get_mut(&acct) {
+                            Some(cnt) if *cnt > 1 => {
+                                *cnt = cnt.saturating_sub(1);
+                                false
+                            }
+                            Some(_) => true,
+                            None => false,
+                        };
+                        if remove_acct {
+                            inflight_account_counts.remove(&acct);
+                            if !queued_accounts.contains(&acct) {
+                                latest_desired.remove(&acct);
+                            }
+                        }
+                    }
+                };
+
             // P1-2: Unconditionally read `borrow_and_update()` (NEVER guard with `has_changed()`,
             // because `pivot_rx.changed()` already marks the value as seen!).
             let apply_pivot_update =
@@ -3814,18 +3856,43 @@ impl EarlyFlatStoragePipeline {
                  current_pivot: &mut BlockHeader,
                  pending: &mut VecDeque<(H256, H256)>,
                  queued_accounts: &mut HashSet<H256>,
-                 inflight_account_counts: &HashMap<H256, usize>,
+                 interval_queue: &mut VecDeque<EarlyIntervalTask>,
+                 multi_contracts: &mut HashMap<u64, EarlyMultiContract>,
+                 multi_owners: &mut HashSet<H256>,
+                 inflight_account_counts: &mut HashMap<H256, usize>,
                  latest_desired: &mut HashMap<H256, (u64, H256)>,
                  oldest_pending_since: &mut Option<Instant>| {
                     let (new_epoch, new_pivot) = pivot_rx.borrow_and_update().clone();
                     if new_epoch > *current_epoch {
                         *current_epoch = new_epoch;
                         *current_pivot = new_pivot;
-                        // Drop queued accounts from the old pivot so we never request old
-                        // storage roots against the new pivot's state_root, and prune
-                        // `latest_desired` to only accounts still in flight.
+                        // Drop queued accounts & queued intervals from the old pivot so we never
+                        // request old storage roots against the new pivot's state_root. Any active
+                        // multi-interval contract is marked aborted (all its owners are already in
+                        // `result.incomplete_accounts`); drop any with zero in-flight workers now.
                         pending.clear();
                         queued_accounts.clear();
+                        interval_queue.clear();
+                        let mut finished_aborted = Vec::new();
+                        for (&cid, contract) in multi_contracts.iter_mut() {
+                            contract.aborted = true;
+                            if contract.active_tasks == 0 {
+                                finished_aborted.push(cid);
+                            }
+                        }
+                        for cid in finished_aborted {
+                            if let Some(c) = multi_contracts.remove(&cid) {
+                                for &acct in &c.owners {
+                                    multi_owners.remove(&acct);
+                                }
+                                release_inflight_accounts(
+                                    c.owners,
+                                    inflight_account_counts,
+                                    queued_accounts,
+                                    latest_desired,
+                                );
+                            }
+                        }
                         latest_desired.retain(|acct, _| inflight_account_counts.contains_key(acct));
                         *oldest_pending_since = None;
                     }
@@ -3909,28 +3976,182 @@ impl EarlyFlatStoragePipeline {
                 Ok(())
             }
 
-            let release_inflight_accounts =
-                |dispatched_accts: Vec<H256>,
-                 inflight_account_counts: &mut HashMap<H256, usize>,
-                 queued_accounts: &HashSet<H256>,
-                 latest_desired: &mut HashMap<H256, (u64, H256)>| {
-                    for acct in dispatched_accts {
-                        let remove_acct = match inflight_account_counts.get_mut(&acct) {
-                            Some(cnt) if *cnt > 1 => {
-                                *cnt = cnt.saturating_sub(1);
-                                false
-                            }
-                            Some(_) => true,
-                            None => false,
-                        };
-                        if remove_acct {
-                            inflight_account_counts.remove(&acct);
-                            if !queued_accounts.contains(&acct) {
-                                latest_desired.remove(&acct);
+            // Shared handler for completed `EarlyWorkerMsg` tasks (both non-blocking drain and
+            // `select!` wakeup) so batch results, truncated tail requeues, and multi-interval
+            // contract progression stay in one place.
+            #[allow(clippy::too_many_arguments)]
+            async fn process_early_worker_join(
+                joined: Result<(tokio::task::Id, EarlyWorkerMsg), tokio::task::JoinError>,
+                peers: &PeerHandler,
+                writers: &ParallelFlatStorageWriters,
+                result: &mut EarlyStorageResult,
+                current_epoch: u64,
+                channel_closed: bool,
+                pending: &mut VecDeque<(H256, H256)>,
+                queued_accounts: &mut HashSet<H256>,
+                inflight_account_counts: &mut HashMap<H256, usize>,
+                inflight_by_task: &mut HashMap<tokio::task::Id, Vec<H256>>,
+                inflight_interval_contracts: &mut HashMap<tokio::task::Id, u64>,
+                next_multi_id: &mut u64,
+                multi_contracts: &mut HashMap<u64, EarlyMultiContract>,
+                multi_owners: &mut HashSet<H256>,
+                interval_queue: &mut VecDeque<EarlyIntervalTask>,
+                latest_desired: &mut HashMap<H256, (u64, H256)>,
+            ) -> Result<(), SyncError> {
+                let release_accts =
+                    |accts: Vec<H256>,
+                     counts: &mut HashMap<H256, usize>,
+                     queued: &HashSet<H256>,
+                     desired: &mut HashMap<H256, (u64, H256)>| {
+                        for acct in accts {
+                            let remove_acct = match counts.get_mut(&acct) {
+                                Some(cnt) if *cnt > 1 => {
+                                    *cnt = cnt.saturating_sub(1);
+                                    false
+                                }
+                                Some(_) => true,
+                                None => false,
+                            };
+                            if remove_acct {
+                                counts.remove(&acct);
+                                if !queued.contains(&acct) {
+                                    desired.remove(&acct);
+                                }
                             }
                         }
+                    };
+
+                match joined {
+                    Ok((
+                        task_id,
+                        EarlyWorkerMsg::Batch {
+                            peer_id,
+                            resp_epoch,
+                            dispatched_accts,
+                            outcome,
+                            worker_outcome,
+                            wait_ms,
+                            verify_ms,
+                            budget_hold,
+                        },
+                    )) => {
+                        let tracked = inflight_by_task
+                            .remove(&task_id)
+                            .unwrap_or(dispatched_accts);
+                        let apply_res = apply_early_worker_result(
+                            peers,
+                            writers,
+                            result,
+                            latest_desired,
+                            peer_id,
+                            resp_epoch,
+                            current_epoch,
+                            channel_closed,
+                            outcome,
+                            worker_outcome,
+                            wait_ms,
+                            verify_ms,
+                            pending,
+                            queued_accounts,
+                            inflight_account_counts,
+                            next_multi_id,
+                            multi_contracts,
+                            multi_owners,
+                            interval_queue,
+                            MAX_EARLY_PENDING,
+                            MAX_EARLY_MULTI_INTERVAL_CONTRACTS,
+                            MAX_EARLY_MULTI_OWNERS_PER_CONTRACT,
+                            MAX_EARLY_MULTI_CHUNKS,
+                        )
+                        .await;
+                        drop(budget_hold);
+                        release_accts(
+                            tracked,
+                            inflight_account_counts,
+                            queued_accounts,
+                            latest_desired,
+                        );
+                        apply_res?;
                     }
-                };
+                    Ok((
+                        task_id,
+                        EarlyWorkerMsg::Interval {
+                            contract_id,
+                            peer_id,
+                            resp_epoch,
+                            start_hash,
+                            end_hash,
+                            retries,
+                            outcome,
+                            worker_outcome,
+                            wait_ms,
+                            verify_ms,
+                            budget_hold,
+                        },
+                    )) => {
+                        inflight_interval_contracts.remove(&task_id);
+                        let apply_res = apply_early_interval_result(
+                            peers,
+                            writers,
+                            result,
+                            contract_id,
+                            peer_id,
+                            resp_epoch,
+                            current_epoch,
+                            channel_closed,
+                            start_hash,
+                            end_hash,
+                            retries,
+                            outcome,
+                            worker_outcome,
+                            wait_ms,
+                            verify_ms,
+                            multi_contracts,
+                            multi_owners,
+                            interval_queue,
+                            inflight_account_counts,
+                            queued_accounts,
+                            latest_desired,
+                            MAX_EARLY_INTERVAL_RETRIES,
+                        )
+                        .await;
+                        drop(budget_hold);
+                        apply_res?;
+                    }
+                    Err(join_err) => {
+                        let task_id = join_err.id();
+                        if let Some(tracked) = inflight_by_task.remove(&task_id) {
+                            release_accts(
+                                tracked,
+                                inflight_account_counts,
+                                queued_accounts,
+                                latest_desired,
+                            );
+                        }
+                        if let Some(cid) = inflight_interval_contracts.remove(&task_id)
+                            && let Some(c) = multi_contracts.get_mut(&cid)
+                        {
+                            c.active_tasks = c.active_tasks.saturating_sub(1);
+                            c.aborted = true;
+                            if c.active_tasks == 0
+                                && let Some(removed) = multi_contracts.remove(&cid)
+                            {
+                                for &acct in &removed.owners {
+                                    multi_owners.remove(&acct);
+                                }
+                                release_accts(
+                                    removed.owners,
+                                    inflight_account_counts,
+                                    queued_accounts,
+                                    latest_desired,
+                                );
+                            }
+                        }
+                        warn!(error = %join_err, "Early flat storage worker panicked/aborted; ignoring optional batch");
+                    }
+                }
+                Ok(())
+            }
 
             // P1-6: Always drain shard writers and JoinSet workers before returning.
             let loop_res: Result<(), SyncError> = async {
@@ -3945,7 +4166,10 @@ impl EarlyFlatStoragePipeline {
                         &mut current_pivot,
                         &mut pending,
                         &mut queued_accounts,
-                        &inflight_account_counts,
+                        &mut interval_queue,
+                        &mut multi_contracts,
+                        &mut multi_owners,
+                        &mut inflight_account_counts,
                         &mut latest_desired,
                         &mut oldest_pending_since,
                     );
@@ -3967,7 +4191,10 @@ impl EarlyFlatStoragePipeline {
                                             &mut current_pivot,
                                             &mut pending,
                                             &mut queued_accounts,
-                                            &inflight_account_counts,
+                                            &mut interval_queue,
+                                            &mut multi_contracts,
+                                            &mut multi_owners,
+                                            &mut inflight_account_counts,
                                             &mut latest_desired,
                                             &mut oldest_pending_since,
                                         );
@@ -4003,56 +4230,25 @@ impl EarlyFlatStoragePipeline {
                         if cancelled_worker.load(Ordering::Acquire) {
                             break;
                         }
-                        match joined {
-                            Ok((
-                                task_id,
-                                (
-                                    peer_id,
-                                    resp_epoch,
-                                    dispatched_accts,
-                                    outcome,
-                                    worker_outcome,
-                                    wms,
-                                    vms,
-                                    response_budget_hold,
-                                ),
-                            )) => {
-                                let tracked =
-                                    inflight_by_task.remove(&task_id).unwrap_or(dispatched_accts);
-                                let apply_res = apply_early_worker_result(
-                                    &peers,
-                                    &writers,
-                                    &mut result,
-                                    &latest_desired,
-                                    peer_id,
-                                    resp_epoch,
-                                    outcome,
-                                    worker_outcome,
-                                    wms,
-                                    vms,
-                                )
-                                .await;
-                                drop(response_budget_hold);
-                                release_inflight_accounts(
-                                    tracked,
-                                    &mut inflight_account_counts,
-                                    &queued_accounts,
-                                    &mut latest_desired,
-                                );
-                                apply_res?;
-                            }
-                            Err(join_err) => {
-                                if let Some(tracked) = inflight_by_task.remove(&join_err.id()) {
-                                    release_inflight_accounts(
-                                        tracked,
-                                        &mut inflight_account_counts,
-                                        &queued_accounts,
-                                        &mut latest_desired,
-                                    );
-                                }
-                                warn!(error = %join_err, "Early flat storage worker panicked/aborted; ignoring optional batch");
-                            }
-                        }
+                        process_early_worker_join(
+                            joined,
+                            &peers,
+                            &writers,
+                            &mut result,
+                            current_epoch,
+                            channel_closed,
+                            &mut pending,
+                            &mut queued_accounts,
+                            &mut inflight_account_counts,
+                            &mut inflight_by_task,
+                            &mut inflight_interval_contracts,
+                            &mut next_multi_id,
+                            &mut multi_contracts,
+                            &mut multi_owners,
+                            &mut interval_queue,
+                            &mut latest_desired,
+                        )
+                        .await?;
                     }
 
                     // Once account download closes the channel, stop dispatching NEW early batches
@@ -4078,65 +4274,137 @@ impl EarlyFlatStoragePipeline {
                             last_peer_poll = Instant::now();
                         }
                         let inflight_cap = early_storage_inflight_cap(cached_snap_peers);
-                        if pending.is_empty() {
-                            oldest_pending_since = None;
-                        } else if oldest_pending_since.is_none() {
-                            oldest_pending_since = Some(Instant::now());
-                        }
-                        let ready_to_dispatch = pending.len() >= STORAGE_BATCH_SIZE
-                            || oldest_pending_since
-                                .is_some_and(|t| t.elapsed() >= Duration::from_millis(50));
-                        if worker_set.len() < inflight_cap
-                            && ready_to_dispatch
-                            && let Ok(early_budget_permit) = Arc::clone(&early_response_budget)
-                                .try_acquire_many_owned(EARLY_STORAGE_WORKER_WORST_CASE_PERMITS)
-                            && let Ok(Some((peer_id, connection, permit, tuning, sched_guard))) =
-                                peers
-                                    .select_snap_peer_with_reservation(
-                                        &SUPPORTED_SNAP_CAPABILITIES,
-                                        SnapSlotReservation::ReserveAtLeast(
-                                            EARLY_STORAGE_ACCOUNT_RESERVED_SLOTS,
-                                        ),
-                                    )
-                                    .await
-                        {
-                            let batch = take_deduped_early_batch(
-                                &mut pending,
-                                &mut queued_accounts,
-                                tuning.storage_batch_size,
-                            );
-                            if pending.is_empty() {
-                                oldest_pending_since = None;
-                            }
-                            if !batch.is_empty() {
-                                let mut task_accts = Vec::new();
-                                for (_, owners) in &batch {
-                                    for &acct in owners {
-                                        let entry = inflight_account_counts.entry(acct).or_insert(0);
-                                        *entry = entry.saturating_add(1);
-                                        task_accts.push(acct);
-                                    }
+                        if worker_set.len() < inflight_cap {
+                            // Prune any stale/aborted tasks from the front of `interval_queue`
+                            // before checking dispatch readiness.
+                            while let Some(front) = interval_queue.front() {
+                                let valid = multi_contracts.get(&front.contract_id).is_some_and(
+                                    |c| !c.aborted && c.epoch == current_epoch && front.epoch == c.epoch,
+                                );
+                                if valid {
+                                    break;
                                 }
-                                let state_root = current_pivot.state_root;
-                                let dispatch_epoch = current_epoch;
-                                let early_budget_hold = Arc::new(early_budget_permit);
-                                let abort_handle = worker_set.spawn(async move {
-                                    run_early_storage_batch(
+                                interval_queue.pop_front();
+                            }
+
+                            if let Some(task) = interval_queue.pop_front() {
+                                if let Ok(early_budget_permit) =
+                                    Arc::clone(&early_response_budget)
+                                        .try_acquire_many_owned(
+                                            EARLY_STORAGE_WORKER_WORST_CASE_PERMITS,
+                                        )
+                                    && let Ok(Some((
                                         peer_id,
                                         connection,
                                         permit,
-                                        sched_guard,
                                         tuning,
-                                        state_root,
-                                        dispatch_epoch,
-                                        false,
-                                        batch,
-                                        early_budget_hold,
-                                    )
-                                    .await
-                                });
-                                inflight_by_task.insert(abort_handle.id(), task_accts);
-                                continue;
+                                        sched_guard,
+                                    ))) = peers
+                                        .select_snap_peer_with_reservation(
+                                            &SUPPORTED_SNAP_CAPABILITIES,
+                                            SnapSlotReservation::ReserveAtLeast(
+                                                EARLY_STORAGE_ACCOUNT_RESERVED_SLOTS,
+                                            ),
+                                        )
+                                        .await
+                                {
+                                    if let Some(c) = multi_contracts.get_mut(&task.contract_id) {
+                                        c.active_tasks = c.active_tasks.saturating_add(1);
+                                        let state_root = current_pivot.state_root;
+                                        let early_budget_hold = Arc::new(early_budget_permit);
+                                        let cid = task.contract_id;
+                                        let abort_handle = worker_set.spawn(async move {
+                                            run_early_storage_interval(
+                                                peer_id,
+                                                connection,
+                                                permit,
+                                                sched_guard,
+                                                tuning,
+                                                state_root,
+                                                task,
+                                                early_budget_hold,
+                                            )
+                                            .await
+                                        });
+                                        inflight_interval_contracts
+                                            .insert(abort_handle.id(), cid);
+                                        continue;
+                                    }
+                                } else {
+                                    interval_queue.push_front(task);
+                                }
+                            } else {
+                                if pending.is_empty() {
+                                    oldest_pending_since = None;
+                                } else if oldest_pending_since.is_none() {
+                                    oldest_pending_since = Some(Instant::now());
+                                }
+                                let ready_to_dispatch = pending.len() >= STORAGE_BATCH_SIZE
+                                    || oldest_pending_since.is_some_and(|t| {
+                                        t.elapsed() >= Duration::from_millis(50)
+                                    });
+                                if ready_to_dispatch
+                                    && let Ok(early_budget_permit) =
+                                        Arc::clone(&early_response_budget)
+                                            .try_acquire_many_owned(
+                                                EARLY_STORAGE_WORKER_WORST_CASE_PERMITS,
+                                            )
+                                    && let Ok(Some((
+                                        peer_id,
+                                        connection,
+                                        permit,
+                                        tuning,
+                                        sched_guard,
+                                    ))) = peers
+                                        .select_snap_peer_with_reservation(
+                                            &SUPPORTED_SNAP_CAPABILITIES,
+                                            SnapSlotReservation::ReserveAtLeast(
+                                                EARLY_STORAGE_ACCOUNT_RESERVED_SLOTS,
+                                            ),
+                                        )
+                                        .await
+                                {
+                                    let batch = take_deduped_early_batch(
+                                        &mut pending,
+                                        &mut queued_accounts,
+                                        tuning.storage_batch_size,
+                                    );
+                                    if pending.is_empty() {
+                                        oldest_pending_since = None;
+                                    }
+                                    if !batch.is_empty() {
+                                        let mut task_accts = Vec::new();
+                                        for (_, owners) in &batch {
+                                            for &acct in owners {
+                                                let entry = inflight_account_counts
+                                                    .entry(acct)
+                                                    .or_insert(0);
+                                                *entry = entry.saturating_add(1);
+                                                task_accts.push(acct);
+                                            }
+                                        }
+                                        let state_root = current_pivot.state_root;
+                                        let dispatch_epoch = current_epoch;
+                                        let early_budget_hold = Arc::new(early_budget_permit);
+                                        let abort_handle = worker_set.spawn(async move {
+                                            run_early_storage_batch(
+                                                peer_id,
+                                                connection,
+                                                permit,
+                                                sched_guard,
+                                                tuning,
+                                                state_root,
+                                                dispatch_epoch,
+                                                false,
+                                                batch,
+                                                early_budget_hold,
+                                            )
+                                            .await
+                                        });
+                                        inflight_by_task.insert(abort_handle.id(), task_accts);
+                                        continue;
+                                    }
+                                }
                             }
                         }
                     }
@@ -4152,7 +4420,10 @@ impl EarlyFlatStoragePipeline {
                                 &mut current_pivot,
                                 &mut pending,
                                 &mut queued_accounts,
-                                &inflight_account_counts,
+                                &mut interval_queue,
+                                &mut multi_contracts,
+                                &mut multi_owners,
+                                &mut inflight_account_counts,
                                 &mut latest_desired,
                                 &mut oldest_pending_since,
                             );
@@ -4167,7 +4438,10 @@ impl EarlyFlatStoragePipeline {
                                             &mut current_pivot,
                                             &mut pending,
                                             &mut queued_accounts,
-                                            &inflight_account_counts,
+                                            &mut interval_queue,
+                                            &mut multi_contracts,
+                                            &mut multi_owners,
+                                            &mut inflight_account_counts,
                                             &mut latest_desired,
                                             &mut oldest_pending_since,
                                         );
@@ -4193,57 +4467,25 @@ impl EarlyFlatStoragePipeline {
                         }
                         maybe_joined = worker_set.join_next_with_id(), if !worker_set.is_empty() => {
                             if let Some(joined) = maybe_joined {
-                                match joined {
-                                    Ok((
-                                        task_id,
-                                        (
-                                            peer_id,
-                                            resp_epoch,
-                                            dispatched_accts,
-                                            outcome,
-                                            worker_outcome,
-                                            wms,
-                                            vms,
-                                            response_budget_hold,
-                                        ),
-                                    )) => {
-                                        let tracked = inflight_by_task
-                                            .remove(&task_id)
-                                            .unwrap_or(dispatched_accts);
-                                        let apply_res = apply_early_worker_result(
-                                            &peers,
-                                            &writers,
-                                            &mut result,
-                                            &latest_desired,
-                                            peer_id,
-                                            resp_epoch,
-                                            outcome,
-                                            worker_outcome,
-                                            wms,
-                                            vms,
-                                        )
-                                        .await;
-                                        drop(response_budget_hold);
-                                        release_inflight_accounts(
-                                            tracked,
-                                            &mut inflight_account_counts,
-                                            &queued_accounts,
-                                            &mut latest_desired,
-                                        );
-                                        apply_res?;
-                                    }
-                                    Err(join_err) => {
-                                        if let Some(tracked) = inflight_by_task.remove(&join_err.id()) {
-                                            release_inflight_accounts(
-                                                tracked,
-                                                &mut inflight_account_counts,
-                                                &queued_accounts,
-                                                &mut latest_desired,
-                                            );
-                                        }
-                                        warn!(error = %join_err, "Early flat storage worker panicked/aborted; ignoring optional batch");
-                                    }
-                                }
+                                process_early_worker_join(
+                                    joined,
+                                    &peers,
+                                    &writers,
+                                    &mut result,
+                                    current_epoch,
+                                    channel_closed,
+                                    &mut pending,
+                                    &mut queued_accounts,
+                                    &mut inflight_account_counts,
+                                    &mut inflight_by_task,
+                                    &mut inflight_interval_contracts,
+                                    &mut next_multi_id,
+                                    &mut multi_contracts,
+                                    &mut multi_owners,
+                                    &mut interval_queue,
+                                    &mut latest_desired,
+                                )
+                                .await?;
                             }
                         }
                         _ = tokio::time::sleep(Duration::from_millis(25)) => {}
@@ -4360,46 +4602,132 @@ fn take_deduped_early_batch(
     grouped.into_iter().collect()
 }
 
+struct EarlyMultiContract {
+    epoch: u64,
+    root: H256,
+    owners: Vec<H256>,
+    intervals: Vec<(H256, H256)>,
+    active_tasks: usize,
+    aborted: bool,
+}
+
+struct EarlyIntervalTask {
+    contract_id: u64,
+    epoch: u64,
+    root: H256,
+    rep_account: H256,
+    start_hash: H256,
+    end_hash: H256,
+    retries: u8,
+}
+
 type EarlyStorageVerifiedBatch = Vec<(Vec<H256>, H256, Arc<[(H256, U256)]>)>;
-type EarlyStorageBatchOutcome = Result<EarlyStorageVerifiedBatch, ()>;
-type EarlyStorageBatchMsg = (
-    H256,
-    u64,
-    Vec<H256>,
-    EarlyStorageBatchOutcome,
-    WorkerOutcome,
-    u64,
-    u64,
-    Arc<OwnedSemaphorePermit>,
-);
+
+struct EarlyPartialContract {
+    owners: Vec<H256>,
+    root: H256,
+    prefix_slots: Arc<[(H256, U256)]>,
+    last_hash: H256,
+}
+
+struct EarlyBatchPayload {
+    completed: EarlyStorageVerifiedBatch,
+    partial: Option<EarlyPartialContract>,
+    unserved_tail: Vec<(H256, Vec<H256>)>,
+}
+
+type EarlyStorageBatchOutcome = Result<EarlyBatchPayload, ()>;
+
+enum EarlyIntervalOutcome {
+    EmptyVerified,
+    Complete(Arc<[(H256, U256)]>),
+    Partial(Arc<[(H256, U256)]>, H256),
+    Failed,
+}
+
+enum EarlyWorkerMsg {
+    Batch {
+        peer_id: H256,
+        resp_epoch: u64,
+        dispatched_accts: Vec<H256>,
+        outcome: EarlyStorageBatchOutcome,
+        worker_outcome: WorkerOutcome,
+        wait_ms: u64,
+        verify_ms: u64,
+        budget_hold: Arc<OwnedSemaphorePermit>,
+    },
+    Interval {
+        contract_id: u64,
+        peer_id: H256,
+        resp_epoch: u64,
+        start_hash: H256,
+        end_hash: H256,
+        retries: u8,
+        outcome: EarlyIntervalOutcome,
+        worker_outcome: WorkerOutcome,
+        wait_ms: u64,
+        verify_ms: u64,
+        budget_hold: Arc<OwnedSemaphorePermit>,
+    },
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn apply_early_worker_result(
     peers: &PeerHandler,
     writers: &ParallelFlatStorageWriters,
     result: &mut EarlyStorageResult,
-    latest_desired: &HashMap<H256, (u64, H256)>,
+    latest_desired: &mut HashMap<H256, (u64, H256)>,
     peer_id: H256,
     resp_epoch: u64,
+    current_epoch: u64,
+    channel_closed: bool,
     outcome: EarlyStorageBatchOutcome,
     worker_outcome: WorkerOutcome,
     wms: u64,
     vms: u64,
+    pending: &mut VecDeque<(H256, H256)>,
+    queued_accounts: &mut HashSet<H256>,
+    inflight_account_counts: &mut HashMap<H256, usize>,
+    next_multi_id: &mut u64,
+    multi_contracts: &mut HashMap<u64, EarlyMultiContract>,
+    multi_owners: &mut HashSet<H256>,
+    interval_queue: &mut VecDeque<EarlyIntervalTask>,
+    max_early_pending: usize,
+    max_multi_contracts: usize,
+    max_multi_owners: usize,
+    max_multi_chunks: usize,
 ) -> Result<(), SyncError> {
     result.stats.wait_peer_ms = result.stats.wait_peer_ms.saturating_add(wms);
     result.stats.verify_cpu_ms = result.stats.verify_cpu_ms.saturating_add(vms);
-    let _ = record_worker_feedback(peers, peer_id, worker_outcome);
-    if let Ok(completed_list) = outcome {
-        // Offload any spilled-shard owner checks in one blocking batch reusing `writers.cycle_guard()`
+    // Avoid penalizing honest peers for proof mismatches on responses from a superseded pivot epoch.
+    if resp_epoch == current_epoch || !matches!(worker_outcome, WorkerOutcome::InvalidProof) {
+        let _ = record_worker_feedback(peers, peer_id, worker_outcome);
+    }
+    if let Ok(payload) = outcome {
+        // Offload any spilled-shard owner checks (covering BOTH completed accounts and any
+        // partial large-contract candidate!) in one blocking batch reusing `writers.cycle_guard()`
         // so Tokio workers never perform per-account spill opens or nested barrier acquisitions.
         let spilled_existing: Option<FxHashMap<H256, H256>> =
             if result.verified_roots.has_spilled_shards() {
                 let mut to_check: Vec<H256> = Vec::new();
-                for (owners, root, _) in &completed_list {
+                for (owners, root, _) in &payload.completed {
                     for &acct in owners {
                         if let Some(&(desired_ep, desired_root)) = latest_desired.get(&acct)
                             && (resp_epoch < desired_ep
                                 || (resp_epoch == desired_ep && *root != desired_root))
+                        {
+                            continue;
+                        }
+                        if result.verified_roots.contains_key_hot(&acct).is_none() {
+                            to_check.push(acct);
+                        }
+                    }
+                }
+                if let Some(partial) = &payload.partial {
+                    for &acct in &partial.owners {
+                        if let Some(&(desired_ep, desired_root)) = latest_desired.get(&acct)
+                            && (resp_epoch < desired_ep
+                                || (resp_epoch == desired_ep && partial.root != desired_root))
                         {
                             continue;
                         }
@@ -4422,11 +4750,15 @@ async fn apply_early_worker_result(
                 None
             };
         let mut pending_inserts: Vec<(H256, H256)> = Vec::new();
-        for (owners, root, slots) in completed_list {
+        for (owners, root, slots) in payload.completed {
             let mut fresh_owners: Vec<H256> = Vec::new();
             let mut replace_owners: Vec<H256> = Vec::new();
             for acct in owners {
-                // P2-2: Reject any response superseded by a newer desired `(epoch, root)`.
+                // P2-2: Reject any response superseded by a newer desired `(epoch, root)`, or
+                // currently owned by an active multi-interval download.
+                if multi_owners.contains(&acct) {
+                    continue;
+                }
                 if let Some(&(desired_ep, desired_root)) = latest_desired.get(&acct)
                     && (resp_epoch < desired_ep
                         || (resp_epoch == desired_ep && root != desired_root))
@@ -4445,6 +4777,9 @@ async fn apply_early_worker_result(
                 match existing {
                     Some(existing) if existing == root => continue,
                     Some(_) => replace_owners.push(acct),
+                    None if result.incomplete_accounts.contains(&acct) => {
+                        replace_owners.push(acct);
+                    }
                     None => fresh_owners.push(acct),
                 }
             }
@@ -4459,6 +4794,7 @@ async fn apply_early_worker_result(
                     .push_shared_with_replace(&fresh_owners, Arc::clone(&slots), false)
                     .await?;
                 for acct in fresh_owners {
+                    result.incomplete_accounts.remove(&acct);
                     pending_inserts.push((acct, root));
                 }
             }
@@ -4467,6 +4803,7 @@ async fn apply_early_worker_result(
                     .push_shared_with_replace(&replace_owners, slots, true)
                     .await?;
                 for acct in replace_owners {
+                    result.incomplete_accounts.remove(&acct);
                     pending_inserts.push((acct, root));
                 }
             }
@@ -4477,6 +4814,66 @@ async fn apply_early_worker_result(
                 result.stats.accounts_completed.saturating_add(owners_u64);
             METRICS.storage_leaves_downloaded.inc_by(n_u64);
         }
+        // Determine clean-empty eligible owners for any partial large contract BEFORE inserting
+        // `pending_inserts` into `result.verified_roots` so an insert-triggered shard spill
+        // cannot invalidate `spilled_existing`.
+        let mut completed_accounts_seen: HashSet<H256> = HashSet::new();
+        for (acct, _) in &pending_inserts {
+            completed_accounts_seen.insert(*acct);
+        }
+        let partial_admit = if let Some(partial) = payload.partial
+            && resp_epoch == current_epoch
+            && !channel_closed
+            && multi_contracts.len() < max_multi_contracts
+            && partial.last_hash < HASH_MAX
+            && !partial.prefix_slots.is_empty()
+        {
+            let EarlyPartialContract {
+                owners,
+                root,
+                prefix_slots,
+                last_hash,
+            } = partial;
+            let mut eligible_owners = Vec::new();
+            for acct in owners {
+                if eligible_owners.len() >= max_multi_owners {
+                    break;
+                }
+                if completed_accounts_seen.contains(&acct)
+                    || multi_owners.contains(&acct)
+                    || result.incomplete_accounts.contains(&acct)
+                {
+                    continue;
+                }
+                if let Some(&(desired_ep, desired_root)) = latest_desired.get(&acct)
+                    && (resp_epoch < desired_ep
+                        || (resp_epoch == desired_ep && root != desired_root))
+                {
+                    continue;
+                }
+                let existing = match result.verified_roots.contains_key_hot(&acct) {
+                    Some(false) => None,
+                    Some(true) => result.verified_roots.try_get(&acct).map_err(|e| {
+                        SyncError::FileSystem(format!("early multi verified roots read: {e}"))
+                    })?,
+                    None => spilled_existing
+                        .as_ref()
+                        .and_then(|m| m.get(&acct).copied()),
+                };
+                if existing.is_none() {
+                    eligible_owners.push(acct);
+                }
+            }
+            (!eligible_owners.is_empty()).then_some((
+                eligible_owners,
+                root,
+                prefix_slots,
+                last_hash,
+            ))
+        } else {
+            None
+        };
+
         if !pending_inserts.is_empty() {
             if result.verified_roots.has_spilled_shards()
                 || result
@@ -4500,6 +4897,342 @@ async fn apply_early_worker_result(
                 }
             }
         }
+
+        // Admit a partial large contract (`Ok(true)`) into the bounded multi-interval pipeline
+        // ONLY for strictly clean-empty owners on the current pivot epoch so we download
+        // hundreds of millions of mega-contract slots in parallel during Account+Header sync!
+        if let Some((eligible_owners, root, prefix_slots, last_hash)) = partial_admit
+            && let Some(&rep_account) = eligible_owners.first()
+        {
+            // Fail-closed: record every owner in `incomplete_accounts` BEFORE pushing any
+            // partial prefix slots to `writers` so cancellation/pivot-change/handoff always
+            // leaves an exact superset of partial writes to clear before Bulk Storage.
+            for &acct in &eligible_owners {
+                result.incomplete_accounts.insert(acct);
+                multi_owners.insert(acct);
+                let cnt = inflight_account_counts.entry(acct).or_insert(0);
+                *cnt = cnt.saturating_add(1);
+                latest_desired.insert(acct, (resp_epoch, root));
+            }
+            let prefix_len = prefix_slots.len();
+            SNAP_TELEMETRY.record_storage_batch_verified(prefix_len, eligible_owners.len(), 0);
+            writers
+                .push_shared_with_replace(&eligible_owners, prefix_slots, false)
+                .await?;
+            let n_u64 = u64::try_from(prefix_len).unwrap_or(u64::MAX);
+            result.stats.slots_downloaded = result.stats.slots_downloaded.saturating_add(n_u64);
+            METRICS.storage_leaves_downloaded.inc_by(n_u64);
+
+            let start_hash_u256 = U256::from_big_endian(&last_hash.0).saturating_add(1.into());
+            let missing_storage_range = U256::MAX.saturating_sub(start_hash_u256);
+            let storage_density = start_hash_u256
+                .checked_div(U256::from(prefix_len.max(1)))
+                .unwrap_or(U256::one());
+            let target_width = storage_density
+                .saturating_mul(U256::from(10_000))
+                .max(U256::one());
+            let chunk_count = missing_storage_range
+                .checked_div(target_width)
+                .and_then(|q| usize::try_from(q).ok())
+                .unwrap_or(max_multi_chunks)
+                .clamp(1, max_multi_chunks);
+            let chunk_size = missing_storage_range
+                .checked_div(U256::from(chunk_count))
+                .unwrap_or(U256::zero());
+
+            let cid = *next_multi_id;
+            *next_multi_id = next_multi_id.saturating_add(1);
+            let mut intervals = Vec::with_capacity(chunk_count);
+            for i in 0..chunk_count {
+                let start =
+                    start_hash_u256.saturating_add(chunk_size.saturating_mul(U256::from(i)));
+                let end = if i.saturating_add(1) == chunk_count {
+                    U256::MAX
+                } else {
+                    start.saturating_add(chunk_size).saturating_sub(U256::one())
+                };
+                let sh = H256::from_uint(&start);
+                let eh = H256::from_uint(&end);
+                intervals.push((sh, eh));
+                interval_queue.push_back(EarlyIntervalTask {
+                    contract_id: cid,
+                    epoch: resp_epoch,
+                    root,
+                    rep_account,
+                    start_hash: sh,
+                    end_hash: eh,
+                    retries: 0,
+                });
+            }
+            multi_contracts.insert(
+                cid,
+                EarlyMultiContract {
+                    epoch: resp_epoch,
+                    root,
+                    owners: eligible_owners,
+                    intervals,
+                    active_tasks: 0,
+                    aborted: false,
+                },
+            );
+        }
+
+        // Re-queue any accounts from the unserved tail of a byte-capped batch so encountering
+        // a large contract at index 5 never drops contracts 6..799 on the floor!
+        if resp_epoch == current_epoch && !channel_closed && !payload.unserved_tail.is_empty() {
+            let mut avail = max_early_pending.saturating_sub(pending.len());
+            for (root, owners) in payload.unserved_tail {
+                if avail == 0 {
+                    break;
+                }
+                for acct in owners {
+                    if avail == 0 {
+                        break;
+                    }
+                    if multi_owners.contains(&acct) {
+                        continue;
+                    }
+                    if let Some(&(desired_ep, desired_root)) = latest_desired.get(&acct)
+                        && (resp_epoch < desired_ep
+                            || (resp_epoch == desired_ep && root != desired_root))
+                    {
+                        continue;
+                    }
+                    if queued_accounts.insert(acct) {
+                        latest_desired.insert(acct, (resp_epoch, root));
+                        pending.push_back((acct, root));
+                        avail = avail.saturating_sub(1);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_early_interval_result(
+    peers: &PeerHandler,
+    writers: &ParallelFlatStorageWriters,
+    result: &mut EarlyStorageResult,
+    contract_id: u64,
+    peer_id: H256,
+    resp_epoch: u64,
+    current_epoch: u64,
+    channel_closed: bool,
+    start_hash: H256,
+    end_hash: H256,
+    retries: u8,
+    outcome: EarlyIntervalOutcome,
+    worker_outcome: WorkerOutcome,
+    wms: u64,
+    vms: u64,
+    multi_contracts: &mut HashMap<u64, EarlyMultiContract>,
+    multi_owners: &mut HashSet<H256>,
+    interval_queue: &mut VecDeque<EarlyIntervalTask>,
+    inflight_account_counts: &mut HashMap<H256, usize>,
+    queued_accounts: &HashSet<H256>,
+    latest_desired: &mut HashMap<H256, (u64, H256)>,
+    max_retries: u8,
+) -> Result<(), SyncError> {
+    result.stats.wait_peer_ms = result.stats.wait_peer_ms.saturating_add(wms);
+    result.stats.verify_cpu_ms = result.stats.verify_cpu_ms.saturating_add(vms);
+    if resp_epoch == current_epoch || !matches!(worker_outcome, WorkerOutcome::InvalidProof) {
+        let _ = record_worker_feedback(peers, peer_id, worker_outcome);
+    }
+
+    let Some(contract) = multi_contracts.get_mut(&contract_id) else {
+        return Ok(());
+    };
+    contract.active_tasks = contract.active_tasks.saturating_sub(1);
+
+    if contract.aborted || contract.epoch != current_epoch || resp_epoch != contract.epoch {
+        contract.aborted = true;
+    } else {
+        // Prune any owner superseded by a newer desired `(epoch, root)` (leaving it in
+        // `result.incomplete_accounts` so it gets cleared before Bulk Storage).
+        let c_epoch = contract.epoch;
+        let c_root = contract.root;
+        let mut superseded = Vec::new();
+        contract.owners.retain(|acct| {
+            let still_valid = latest_desired
+                .get(acct)
+                .is_none_or(|&(ep, r)| c_epoch >= ep && (c_epoch > ep || r == c_root));
+            if !still_valid {
+                superseded.push(*acct);
+            }
+            still_valid
+        });
+        for acct in superseded {
+            multi_owners.remove(&acct);
+            if let Some(cnt) = inflight_account_counts.get_mut(&acct) {
+                if *cnt > 1 {
+                    *cnt = cnt.saturating_sub(1);
+                } else {
+                    inflight_account_counts.remove(&acct);
+                    if !queued_accounts.contains(&acct) {
+                        latest_desired.remove(&acct);
+                    }
+                }
+            }
+        }
+        if contract.owners.is_empty() {
+            contract.aborted = true;
+        }
+    }
+
+    if !contract.aborted {
+        match outcome {
+            EarlyIntervalOutcome::EmptyVerified => {
+                if let Some(pos) = contract
+                    .intervals
+                    .iter()
+                    .position(|iv| *iv == (start_hash, end_hash))
+                {
+                    contract.intervals.swap_remove(pos);
+                }
+            }
+            EarlyIntervalOutcome::Complete(slots) => {
+                if !slots.is_empty() {
+                    let n = slots.len();
+                    SNAP_TELEMETRY.record_storage_batch_verified(n, contract.owners.len(), 0);
+                    writers
+                        .push_shared_with_replace(&contract.owners, slots, false)
+                        .await?;
+                    let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
+                    result.stats.slots_downloaded =
+                        result.stats.slots_downloaded.saturating_add(n_u64);
+                    METRICS.storage_leaves_downloaded.inc_by(n_u64);
+                }
+                if let Some(pos) = contract
+                    .intervals
+                    .iter()
+                    .position(|iv| *iv == (start_hash, end_hash))
+                {
+                    contract.intervals.swap_remove(pos);
+                }
+            }
+            EarlyIntervalOutcome::Partial(slots, next_start) => {
+                if !slots.is_empty() {
+                    let n = slots.len();
+                    SNAP_TELEMETRY.record_storage_batch_verified(n, contract.owners.len(), 0);
+                    writers
+                        .push_shared_with_replace(&contract.owners, slots, false)
+                        .await?;
+                    let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
+                    result.stats.slots_downloaded =
+                        result.stats.slots_downloaded.saturating_add(n_u64);
+                    METRICS.storage_leaves_downloaded.inc_by(n_u64);
+                }
+                if !channel_closed
+                    && next_start <= end_hash
+                    && let Some((old_start, _)) = contract
+                        .intervals
+                        .iter_mut()
+                        .find(|iv| **iv == (start_hash, end_hash))
+                {
+                    *old_start = next_start;
+                    if let Some(&rep_account) = contract.owners.first() {
+                        interval_queue.push_front(EarlyIntervalTask {
+                            contract_id,
+                            epoch: contract.epoch,
+                            root: contract.root,
+                            rep_account,
+                            start_hash: next_start,
+                            end_hash,
+                            retries: 0,
+                        });
+                    }
+                } else {
+                    contract.aborted = true;
+                }
+            }
+            EarlyIntervalOutcome::Failed => {
+                let next_retries = retries.saturating_add(1);
+                if !channel_closed
+                    && next_retries < max_retries
+                    && let Some(&rep_account) = contract.owners.first()
+                {
+                    interval_queue.push_back(EarlyIntervalTask {
+                        contract_id,
+                        epoch: contract.epoch,
+                        root: contract.root,
+                        rep_account,
+                        start_hash,
+                        end_hash,
+                        retries: next_retries,
+                    });
+                } else {
+                    contract.aborted = true;
+                }
+            }
+        }
+    }
+
+    let should_finalize_verified =
+        !contract.aborted && contract.intervals.is_empty() && contract.active_tasks == 0;
+    let should_drop_aborted = contract.aborted && contract.active_tasks == 0;
+
+    if should_finalize_verified {
+        if let Some(finished) = multi_contracts.remove(&contract_id) {
+            let owners_u64 = u64::try_from(finished.owners.len()).unwrap_or(u64::MAX);
+            let pending_inserts: Vec<(H256, H256)> = finished
+                .owners
+                .iter()
+                .map(|&acct| (acct, finished.root))
+                .collect();
+            if result.verified_roots.has_spilled_shards()
+                || result
+                    .verified_roots
+                    .could_spill_on_ops(pending_inserts.len())
+            {
+                let vr = std::mem::take(&mut result.verified_roots);
+                let (vr, ins_res) = batch_insert_verified_roots_blocking(
+                    writers.cycle_guard(),
+                    vr,
+                    pending_inserts,
+                )
+                .await?;
+                result.verified_roots = vr;
+                ins_res?;
+            } else {
+                for (acct, root) in pending_inserts {
+                    result.verified_roots.try_insert(acct, root).map_err(|e| {
+                        SyncError::FileSystem(format!("early multi verified roots spill: {e}"))
+                    })?;
+                }
+            }
+            for acct in finished.owners {
+                result.incomplete_accounts.remove(&acct);
+                multi_owners.remove(&acct);
+                if let Some(cnt) = inflight_account_counts.get_mut(&acct) {
+                    if *cnt > 1 {
+                        *cnt = cnt.saturating_sub(1);
+                    } else {
+                        inflight_account_counts.remove(&acct);
+                        if !queued_accounts.contains(&acct) {
+                            latest_desired.remove(&acct);
+                        }
+                    }
+                }
+            }
+            result.stats.accounts_completed =
+                result.stats.accounts_completed.saturating_add(owners_u64);
+        }
+    } else if should_drop_aborted && let Some(aborted) = multi_contracts.remove(&contract_id) {
+        for acct in aborted.owners {
+            multi_owners.remove(&acct);
+            if let Some(cnt) = inflight_account_counts.get_mut(&acct) {
+                if *cnt > 1 {
+                    *cnt = cnt.saturating_sub(1);
+                } else {
+                    inflight_account_counts.remove(&acct);
+                    if !queued_accounts.contains(&acct) {
+                        latest_desired.remove(&acct);
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -4515,7 +5248,7 @@ fn classify_early_verify_error(roots_may_be_stale: bool) -> VerifyFailure {
 
 #[inline]
 fn map_early_verify_result(
-    verify_res: Result<(EarlyStorageVerifiedBatch, u64), VerifyFailure>,
+    verify_res: Result<(EarlyBatchPayload, u64), VerifyFailure>,
     rtt: Duration,
 ) -> (EarlyStorageBatchOutcome, WorkerOutcome) {
     match verify_res {
@@ -4532,6 +5265,33 @@ fn map_early_verify_result(
     }
 }
 
+#[inline]
+fn map_early_interval_verify_result(
+    verify_res: Result<(EarlyIntervalOutcome, u64), VerifyFailure>,
+    rtt: Duration,
+) -> (EarlyIntervalOutcome, WorkerOutcome) {
+    match verify_res {
+        Ok((out, wire_bytes)) => (
+            out,
+            WorkerOutcome::Verified {
+                verified_bytes: wire_bytes,
+                rtt,
+            },
+        ),
+        Err(VerifyFailure::InvalidProof) => {
+            (EarlyIntervalOutcome::Failed, WorkerOutcome::InvalidProof)
+        }
+        Err(VerifyFailure::StaleRootMismatch) => (
+            EarlyIntervalOutcome::Failed,
+            WorkerOutcome::StaleRootMismatch,
+        ),
+        Err(_) => (
+            EarlyIntervalOutcome::Failed,
+            WorkerOutcome::TimeoutOrEmpty { rtt },
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_early_storage_batch(
     peer_id: H256,
@@ -4544,7 +5304,7 @@ async fn run_early_storage_batch(
     roots_may_be_stale: bool,
     batch: Vec<(H256, Vec<H256>)>,
     response_budget: Arc<OwnedSemaphorePermit>,
-) -> EarlyStorageBatchMsg {
+) -> EarlyWorkerMsg {
     let dispatched_accts: Vec<H256> = batch
         .iter()
         .flat_map(|(_, owners)| owners.iter().copied())
@@ -4589,8 +5349,10 @@ async fn run_early_storage_batch(
                 let wire_bytes = u64::try_from(slots.length().saturating_add(proof.length()))
                     .unwrap_or(u64::MAX);
                 let proof_vecs = encodable_to_proof(&proof);
-                let last_idx = slots.len().saturating_sub(1);
-                let mut out = Vec::with_capacity(slots.len());
+                let served_len = slots.len();
+                let last_idx = served_len.saturating_sub(1);
+                let mut completed = Vec::with_capacity(served_len);
+                let mut partial = None;
                 for (i, acct_slots) in slots.into_iter().enumerate() {
                     if acct_slots.is_empty() {
                         return Err(VerifyFailure::TimeoutOrEmpty);
@@ -4619,16 +5381,40 @@ async fn run_early_storage_batch(
                                 .map(|s| (s.hash, s.data))
                                 .collect::<Vec<_>>()
                                 .into();
-                            out.push((owners.clone(), *root, flat));
+                            completed.push((owners.clone(), *root, flat));
                         }
-                        Ok(true) => {
-                            // Partial large contract: leave for main storage downloader to split cleanly.
+                        Ok(true) if i == last_idx => {
+                            // Verified prefix of a large contract: return it so the early pipeline
+                            // can split `[last_hash+1..=HASH_MAX]` into parallel sub-intervals!
+                            if let Some(&last_hash) = keys.last() {
+                                let flat: Arc<[(H256, U256)]> = acct_slots
+                                    .into_iter()
+                                    .map(|s| (s.hash, s.data))
+                                    .collect::<Vec<_>>()
+                                    .into();
+                                partial = Some(EarlyPartialContract {
+                                    owners: owners.clone(),
+                                    root: *root,
+                                    prefix_slots: flat,
+                                    last_hash,
+                                });
+                            }
                             break;
                         }
-                        Err(_) => return Err(classify_early_verify_error(roots_may_be_stale)),
+                        Ok(true) | Err(_) => {
+                            return Err(classify_early_verify_error(roots_may_be_stale));
+                        }
                     }
                 }
-                Ok((out, wire_bytes))
+                let unserved_tail = batch.get(served_len..).unwrap_or_default().to_vec();
+                Ok((
+                    EarlyBatchPayload {
+                        completed,
+                        partial,
+                        unserved_tail,
+                    },
+                    wire_bytes,
+                ))
             })
             .await;
             map_early_verify_result(verify_res, rtt)
@@ -4638,16 +5424,135 @@ async fn run_early_storage_batch(
     let verify_elapsed = verify_t0.elapsed();
     SNAP_TELEMETRY.record_verify_cpu(verify_elapsed);
     let verify_ms = u64::try_from(verify_elapsed.as_millis()).unwrap_or(u64::MAX);
-    (
+    EarlyWorkerMsg::Batch {
         peer_id,
-        pivot_epoch,
+        resp_epoch: pivot_epoch,
         dispatched_accts,
         outcome,
         worker_outcome,
         wait_ms,
         verify_ms,
-        response_budget,
-    )
+        budget_hold: response_budget,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_early_storage_interval(
+    peer_id: H256,
+    mut connection: PeerConnection,
+    permit: RequestPermit,
+    sched_guard: SnapInFlightGuard,
+    tuning: PeerRequestTuning,
+    state_root: H256,
+    task: EarlyIntervalTask,
+    response_budget: Arc<OwnedSemaphorePermit>,
+) -> EarlyWorkerMsg {
+    let request = RLPxMessage::GetStorageRanges(GetStorageRanges {
+        id: rand::random(),
+        root_hash: state_root,
+        account_hashes: vec![task.rep_account],
+        starting_hash: task.start_hash,
+        limit_hash: task.end_hash,
+        response_bytes: tuning
+            .response_bytes
+            .min(crate::snap::client::MAX_STORAGE_RANGE_REQUEST_BYTES),
+    });
+
+    let peer_t0 = Instant::now();
+    let response = connection
+        .outgoing_request_with_budget(request, tuning.timeout, Some(Arc::clone(&response_budget)))
+        .await;
+    drop(permit);
+    drop(sched_guard);
+    let rtt = peer_t0.elapsed();
+    let wait_ms = u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX);
+
+    let verify_t0 = Instant::now();
+    let start_hash = task.start_hash;
+    let end_hash = task.end_hash;
+    let storage_root = task.root;
+    let (outcome, worker_outcome) = match response {
+        Ok(msg) => {
+            let verify_res = crate::snap::client::run_bounded_verify(msg, &|msg| {
+                let RLPxMessage::StorageRanges(StorageRanges { slots, proof, .. }) = msg else {
+                    return Err(VerifyFailure::TimeoutOrEmpty);
+                };
+                let is_empty = slots.is_empty()
+                    || (slots.len() == 1 && slots.first().is_some_and(Vec::is_empty));
+                if is_empty && !proof.is_empty() {
+                    let wire_bytes = u64::try_from(slots.length().saturating_add(proof.length()))
+                        .unwrap_or(u64::MAX);
+                    let proof_vecs = encodable_to_proof(&proof);
+                    return match verify_range(storage_root, &start_hash, &[], &[], &proof_vecs) {
+                        Ok(false) => Ok((EarlyIntervalOutcome::EmptyVerified, wire_bytes)),
+                        _ => Err(VerifyFailure::InvalidProof),
+                    };
+                }
+                if slots.len() != 1 {
+                    return Err(VerifyFailure::TimeoutOrEmpty);
+                }
+                let wire_bytes = u64::try_from(slots.length().saturating_add(proof.length()))
+                    .unwrap_or(u64::MAX);
+                let proof_vecs = encodable_to_proof(&proof);
+                let Some(acct_slots) = slots.into_iter().next() else {
+                    return Err(VerifyFailure::TimeoutOrEmpty);
+                };
+                if acct_slots.is_empty() {
+                    return Err(VerifyFailure::TimeoutOrEmpty);
+                }
+                let mut keys = Vec::with_capacity(acct_slots.len());
+                let mut vals = Vec::with_capacity(acct_slots.len());
+                for s in &acct_slots {
+                    keys.push(s.hash);
+                    let mut rlp = Vec::with_capacity(33);
+                    s.data.encode(&mut rlp);
+                    vals.push(rlp);
+                }
+                let more = match verify_range(storage_root, &start_hash, &keys, &vals, &proof_vecs)
+                {
+                    Ok(m) => m,
+                    Err(_) => return Err(VerifyFailure::InvalidProof),
+                };
+                let last_hash = keys.last().copied();
+                let flat: Arc<[(H256, U256)]> = acct_slots
+                    .into_iter()
+                    .filter(|s| s.hash >= start_hash && s.hash <= end_hash)
+                    .map(|s| (s.hash, s.data))
+                    .collect::<Vec<_>>()
+                    .into();
+                if more && let Some(last_h) = last_hash {
+                    let next_u256 = U256::from_big_endian(&last_h.0).saturating_add(1.into());
+                    let next_h = H256::from_uint(&next_u256);
+                    if last_h < HASH_MAX && next_h <= end_hash {
+                        return Ok((EarlyIntervalOutcome::Partial(flat, next_h), wire_bytes));
+                    }
+                }
+                Ok((EarlyIntervalOutcome::Complete(flat), wire_bytes))
+            })
+            .await;
+            map_early_interval_verify_result(verify_res, rtt)
+        }
+        Err(_) => (
+            EarlyIntervalOutcome::Failed,
+            WorkerOutcome::TimeoutOrEmpty { rtt },
+        ),
+    };
+    let verify_elapsed = verify_t0.elapsed();
+    SNAP_TELEMETRY.record_verify_cpu(verify_elapsed);
+    let verify_ms = u64::try_from(verify_elapsed.as_millis()).unwrap_or(u64::MAX);
+    EarlyWorkerMsg::Interval {
+        contract_id: task.contract_id,
+        peer_id,
+        resp_epoch: task.epoch,
+        start_hash,
+        end_hash,
+        retries: task.retries,
+        outcome,
+        worker_outcome,
+        wait_ms,
+        verify_ms,
+        budget_hold: response_budget,
+    }
 }
 
 #[cfg(test)]
@@ -4751,7 +5656,8 @@ mod tests {
         assert_eq!(early_storage_inflight_cap(16), 8);
         assert_eq!(early_storage_inflight_cap(32), 24);
         assert_eq!(early_storage_inflight_cap(56), 48);
-        assert_eq!(early_storage_inflight_cap(64), 48);
+        assert_eq!(early_storage_inflight_cap(64), 56);
+        assert_eq!(early_storage_inflight_cap(120), 96);
 
         let root_a = keccak(b"root-a");
         let root_b = keccak(b"root-b");
@@ -5114,12 +6020,12 @@ mod tests {
         roots_round1.set_storage_response_budget(Arc::clone(&sem_round1));
 
         // Simulate a late decoded response still sitting in a peer connection mailbox from round 1
-        // holding one full worker reservation (`STORAGE_WORKER_WORST_CASE_PERMITS` = 9.50 MiB).
+        // holding one primary worker reservation (`STORAGE_WORKER_PRIMARY_PERMITS` = 4.75 MiB).
         let retained_mailbox_permit = Arc::clone(&roots_round1.storage_response_budget.0)
-            .try_acquire_many_owned(STORAGE_WORKER_WORST_CASE_PERMITS)
+            .try_acquire_many_owned(STORAGE_WORKER_PRIMARY_PERMITS)
             .expect("acquire round 1 permit");
         let expected_remaining = STORAGE_RESPONSE_BUDGET_PERMITS
-            - usize::try_from(STORAGE_WORKER_WORST_CASE_PERMITS).unwrap_or(0);
+            - usize::try_from(STORAGE_WORKER_PRIMARY_PERMITS).unwrap_or(0);
         assert_eq!(
             roots_round1.storage_response_budget.0.available_permits(),
             expected_remaining
