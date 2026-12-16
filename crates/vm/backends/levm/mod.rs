@@ -6735,24 +6735,27 @@ impl ReadAhead {
                     Some(next) if missed_slot => {
                         strategy = MissingSlotStrategy::Constant(next);
                     }
-                    _ if seer_eligible
-                        && fallback_answer.is_zero()
-                        && let Some((oracle, _)) = view
-                            .extract_seer_lite_oracle(U256::from(SEER_LARGE_SLOT_ANSWER), 1) =>
-                    {
-                        // Both `1` and `0` failed (or `0` passed earlier unset guards and tripped
-                        // a downstream magnitude guard at `last_site`): flip ONLY `last_site` to
-                        // `1 << 96` while keeping earlier passing sites at `0`.
-                        tried_seer_lite = true;
-                        tried_site_oracle = true;
-                        unseen_before_oracle = unseen;
-                        fallback_next_answer = None;
-                        strategy = MissingSlotStrategy::SiteOracle {
-                            fallback: U256::zero(),
-                            oracle,
-                        };
+                    _ => {
+                        if seer_eligible
+                            && fallback_answer.is_zero()
+                            && let Some((oracle, _)) =
+                                view.extract_seer_lite_oracle(U256::from(SEER_LARGE_SLOT_ANSWER), 1)
+                        {
+                            // Both `1` and `0` failed (or `0` passed earlier unset guards and
+                            // tripped a downstream magnitude guard at `last_site`): flip ONLY
+                            // `last_site` to `1 << 96` while keeping earlier passing sites at `0`.
+                            tried_seer_lite = true;
+                            tried_site_oracle = true;
+                            unseen_before_oracle = unseen;
+                            fallback_next_answer = None;
+                            strategy = MissingSlotStrategy::SiteOracle {
+                                fallback: U256::zero(),
+                                oracle,
+                            };
+                        } else {
+                            break;
+                        }
                     }
-                    _ => break,
                 }
             } else {
                 // If the site-oracle retry succeeded cleanly or incrementally unlocked a batch of
