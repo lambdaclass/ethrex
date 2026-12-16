@@ -335,6 +335,19 @@ pub trait Database: Send + Sync {
     ) -> Result<U256, DatabaseError> {
         self.get_storage_value(address, key)
     }
+    /// Reads a storage slot on behalf of an `SLOAD` instruction at `(code_hash, pc)` in
+    /// `address`'s storage context. Default: delegates to [`Self::get_storage_value`], ignoring
+    /// the instruction site (zero overhead for normal storage backends).
+    #[inline(always)]
+    fn get_storage_value_at_site(
+        &self,
+        address: Address,
+        key: H256,
+        _code_hash: H256,
+        _pc: usize,
+    ) -> Result<U256, DatabaseError> {
+        self.get_storage_value(address, key)
+    }
     fn get_block_hash(&self, block_number: u64) -> Result<H256, DatabaseError>;
     fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError>;
     fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError>;
