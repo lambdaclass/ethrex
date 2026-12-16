@@ -6857,7 +6857,7 @@ async fn finish_snap_sync_inner(
     store: &Store,
     block_sync_state: &mut SnapBlockSyncState,
     pivot_header: &BlockHeader,
-    mut code_hash_collector: CodeHashCollector,
+    code_hash_collector: CodeHashCollector,
     datadir: &Path,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
     target: &super::full::SyncTargetGuard,
@@ -7583,7 +7583,7 @@ async fn prepare_pivot_dependencies(
     peers: &mut PeerHandler,
     store: &Store,
     pivot_header: &BlockHeader,
-    mut code_hash_collector: CodeHashCollector,
+    code_hash_collector: CodeHashCollector,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
     target: Option<&super::full::SyncTargetGuard>,
 ) -> Result<(), SyncError> {

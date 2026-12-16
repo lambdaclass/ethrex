@@ -91,14 +91,19 @@ impl CodeHashCollector {
         Ok(())
     }
 
-    /// Drain known hashes, skipping any bytecode already persisted in `store`.
-    /// Healing can register more code after this pass.
+    /// Download every collected code hash, skipping any bytecode already persisted in
+    /// `store`.
     ///
     /// Every hash collected here is required, so the download runs until each is stored. It
     /// is the bounded streaming downloader that does it: a code hash no peer serves fails the
     /// call once the download stops making progress, instead of being re-requested forever.
+    ///
+    /// This takes the collector: the hashes leave its buffer and dedup set as they are
+    /// handed to the downloader, before they are stored, so a collector that saw the
+    /// download fail could not retry it without skipping them. The spill files stay on
+    /// failure, and a later sync collects again.
     pub async fn download_pending(
-        &mut self,
+        self,
         peers: &mut PeerHandler,
         store: &Store,
     ) -> Result<(), SyncError> {
@@ -110,7 +115,7 @@ impl CodeHashCollector {
 
     /// [`Self::download_pending`] with the downloader injected. It is handed the hashes not
     /// seen before, in batches, and is expected to skip those already in the store.
-    async fn download_pending_via<F, Fut>(&mut self, download: F) -> Result<(), SyncError>
+    async fn download_pending_via<F, Fut>(mut self, download: F) -> Result<(), SyncError>
     where
         F: FnOnce(Vec<H256>, mpsc::Receiver<Vec<H256>>) -> Fut,
         Fut: std::future::Future<Output = Result<u64, SyncError>>,
@@ -797,10 +802,10 @@ mod tests {
         );
     }
 
-    /// Hashes whose code is already stored need no peer: the download completes,
-    /// removes the spill files, and does not hand the same hashes over again.
+    /// Hashes whose code is already stored need no peer: the download completes and
+    /// removes the spill files.
     #[tokio::test]
-    async fn stored_codes_complete_without_peers_and_are_not_requested_twice() {
+    async fn stored_codes_complete_without_peers() {
         let store = Store::new("", EngineType::InMemory).expect("store");
         let present = stored_code(&store).await;
         let dir = tempfile::tempdir().expect("tempdir");
@@ -825,9 +830,19 @@ mod tests {
                 .is_empty(),
             "spill files are removed once every hash is stored"
         );
+    }
 
-        // A second pass over the same hash hands the downloader nothing.
-        collector.add(present);
+    /// A hash both in the buffer and in a spill file is handed to the downloader once.
+    #[tokio::test]
+    async fn a_hash_buffered_and_spilled_is_requested_once() {
+        let hash = H256::repeat_byte(0x42);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut collector = CodeHashCollector::new(dir.path().to_path_buf());
+        collector.add(hash);
+        let spilled = std::mem::take(&mut collector.buffer);
+        collector.flush_buffer(spilled).await;
+        collector.add(hash);
+
         let handed = std::sync::Mutex::new(Vec::new());
         collector
             .download_pending_via(|first_batch, mut rx| {
@@ -842,6 +857,6 @@ mod tests {
             })
             .await
             .expect("download completes");
-        assert!(handed.into_inner().expect("handed").is_empty());
+        assert_eq!(handed.into_inner().expect("handed"), vec![hash]);
     }
 }
