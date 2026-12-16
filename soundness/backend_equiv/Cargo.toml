@@ -23,7 +23,9 @@ secp256k1.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+ethrex-p2p = { path = "../../crates/networking/p2p", features = ["rocksdb", "sync-test"] }
 tempfile.workspace = true
+tokio-util = { version = "0.7.15", features = ["rt"] }
 
 [lints]
 workspace = true

@@ -99,11 +99,13 @@ parallel-equiv:
 	cargo test --locked --manifest-path "$(ROOT_DIR)/Cargo.toml" -p ethrex-vm --no-default-features --features secp256k1,rayon --lib block_stm_compiled_bb_ir_speculative_reuse | tee "$$log"; \
 	grep -Fq "test backends::levm::cross_sender_speculative_forwarding_tests::block_stm_compiled_bb_ir_speculative_reuse ... ok" "$$log" || { echo "ERROR: non-TCO Compiled BB-IR + Block-STM cross-feature test did not pass!" >&2; exit 1; }
 
+ETHREXDB_PATH_SANITIZE := env -u ETHREXDB_CODE_SLAB_PATH -u ETHREXDB_SFLT_PATH -u ETHREXDB_LIDX_PATH
+
 backend-equiv:
 	@set -euo pipefail; $(TOOLCHAIN_ENV); \
 	log=$$(mktemp "$${TMPDIR:-/tmp}/ethrex-backend-equiv.XXXXXX"); \
 	trap 'rm -f "$$log"' EXIT; \
-	env -u ETHREXDB_CODE_SLAB_PATH -u ETHREXDB_SFLT_PATH -u ETHREXDB_LIDX_PATH ETHREXDB_CODE_SLAB=1 ETHREXDB_LIDX=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test backend_equiv -- --test-threads=1 | tee "$$log"; \
+	$(ETHREXDB_PATH_SANITIZE) ETHREXDB_CODE_SLAB=1 ETHREXDB_LIDX=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test backend_equiv -- --test-threads=1 | tee "$$log"; \
 	grep -Fq "test result: ok. 4 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: backend-equiv did not run all 4 expected tests!" >&2; exit 1; }; \
 	for t in \
 		six_way_cross_backend_metamorphic_equivalence_prague \
@@ -112,7 +114,7 @@ backend-equiv:
 		ethrexdb_rejects_corrupted_state_root_and_preserves_canonical_state; do \
 		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required backend-equiv test did not pass: $$t" >&2; exit 1; }; \
 	done; \
-	env -u ETHREXDB_CODE_SLAB_PATH -u ETHREXDB_SFLT_PATH -u ETHREXDB_LIDX_PATH ETHREXDB_CODE_SLAB=1 ETHREXDB_LIDX=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test optimization_independence -- --test-threads=1 | tee "$$log"; \
+	$(ETHREXDB_PATH_SANITIZE) ETHREXDB_CODE_SLAB=1 ETHREXDB_LIDX=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test optimization_independence -- --test-threads=1 | tee "$$log"; \
 	grep -Fq "test result: ok. 6 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: optimization_independence did not run all 6 expected tests!" >&2; exit 1; }; \
 	for t in \
 		opt_indep_missing_wrong_and_stale_predictions_produce_exact_canonical_state \
@@ -123,7 +125,7 @@ backend-equiv:
 		opt_indep_storage_errors_distinguished_from_invalid_blocks_and_recovery; do \
 		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required optimization_independence test did not pass: $$t" >&2; exit 1; }; \
 	done; \
-	cargo test --locked --manifest-path "$(ROOT_DIR)/Cargo.toml" -p ethrex-storage --features ethrexdb --lib ira_arena::tests::ira_arena_singleflight_coalesces_publishes_and_never_deadlocks | tee "$$log"; \
+	$(ETHREXDB_PATH_SANITIZE) cargo test --locked --manifest-path "$(ROOT_DIR)/Cargo.toml" -p ethrex-storage --features ethrexdb --lib ira_arena::tests::ira_arena_singleflight_coalesces_publishes_and_never_deadlocks | tee "$$log"; \
 	grep -Fq "test backend::ira_arena::tests::ira_arena_singleflight_coalesces_publishes_and_never_deadlocks ... ok" "$$log" || { echo "ERROR: deterministic IraReadArena single-flight test did not pass!" >&2; exit 1; }; \
 	cargo test --locked --manifest-path "$(ROOT_DIR)/Cargo.toml" -p ethrex-vm --lib -- backends::levm::read_ahead_retry_tests::site_oracle_ignores_varying_linked_list_pointers backends::levm::read_ahead_retry_tests::site_observations_state_machine_and_self_pointer_guard | tee "$$log"; \
 	grep -Fq "test result: ok. 2 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: Tier-3 Varying/self-pointer site-oracle tests did not pass!" >&2; exit 1; }; \
@@ -132,7 +134,7 @@ backend-equiv:
 		backends::levm::read_ahead_retry_tests::site_observations_state_machine_and_self_pointer_guard; do \
 		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required site-oracle test did not pass: $$t" >&2; exit 1; }; \
 	done; \
-	env -u ETHREXDB_CODE_SLAB_PATH -u ETHREXDB_SFLT_PATH -u ETHREXDB_LIDX_PATH ETHREXDB_CODE_SLAB=1 ETHREXDB_LIDX=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test hybrid_sigkill_crash -- --test-threads=1 | tee "$$log"; \
+	$(ETHREXDB_PATH_SANITIZE) ETHREXDB_CODE_SLAB=1 ETHREXDB_LIDX=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test hybrid_sigkill_crash -- --test-threads=1 | tee "$$log"; \
 	grep -Fq "test result: ok. 4 passed; 0 failed; 1 ignored;" "$$log" || { echo "ERROR: hybrid_sigkill_crash did not run all 4 expected tests (plus 1 ignored child dispatcher)!" >&2; exit 1; }; \
 	for t in \
 		hybrid_sigkill_mid_commit_and_repeated_kill_restart_storm \
@@ -140,6 +142,15 @@ backend-equiv:
 		hybrid_sigkill_auto_sflt_and_corrupt_sidecars_fail_closed_recovery \
 		full_block_invalid_rejection_parity_ethrexdb_vs_rocksdb; do \
 		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required hybrid_sigkill_crash test did not pass: $$t" >&2; exit 1; }; \
+	done; \
+	$(ETHREXDB_PATH_SANITIZE) env -u SKIP_START_SNAP_SYNC -u SNAP_LIMIT -u SECONDS_PER_BLOCK -u EXECUTE_BATCH_SIZE ETHREXDB_CODE_SLAB=1 ETHREXDB_LIDX=1 MIN_FULL_BLOCKS=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test snap_sync_metamorphic_equiv -- --test-threads=4 | tee "$$log"; \
+	grep -Fq "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;" "$$log" || { echo "ERROR: snap_sync_metamorphic_equiv did not run all 4 expected tests!" >&2; exit 1; }; \
+	for t in \
+		snap1_real_sync_ethrexdb_v6_lidx_vs_full_sync_metamorphic_equiv \
+		post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv \
+		mid_sync_pivot_advance_chunked_healing_and_amsterdam_bal_snap2_equiv \
+		adversarial_byzantine_snap_proof_bytecode_and_incomplete_pivot_rejection; do \
+		grep -Fxq "test $$t ... ok" "$$log" || { echo "ERROR: required snap_sync_metamorphic_equiv test did not pass: $$t" >&2; exit 1; }; \
 	done
 
 # NOTE: Every new soundness integration test (including VOPR and future Block-STM
