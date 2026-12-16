@@ -12,11 +12,13 @@ ethrex-blockchain.workspace = true
 ethrex-common.workspace = true
 ethrex-crypto.workspace = true
 ethrex-guest-program.workspace = true
+ethrex-levm.workspace = true
 ethrex-rlp.workspace = true
 ethrex-soundness-parallel-equiv = { path = "../parallel_equiv" }
-ethrex-storage.workspace = true
+ethrex-storage = { path = "../../crates/storage", features = ["rocksdb", "ethrexdb", "testing"] }
 ethrex-trie.workspace = true
 ethrex-vm.workspace = true
+rayon.workspace = true
 secp256k1.workspace = true
 tokio.workspace = true
 

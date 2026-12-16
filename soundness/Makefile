@@ -37,7 +37,7 @@ help:
 	@echo "  drift-guard       Run compile-time enum/constant locks, syn protocol-ordering anchors, TLA+ registry lock, and unsafe-inventory check"
 	@echo "  tla               Run Rust BFS & trace validation tests + real TLA+ TLC model checker (set REQUIRE_TLC=1 to fail closed)"
 	@echo "  parallel-equiv    Run Optimized (pipeline / FlatStateCache / BAL) == Naive Serial equivalence & live reorg suite (incl. RocksDB)"
-	@echo "  backend-equiv     Run 6-way Cross-Backend Metamorphic Equivalence (RocksDB == EthrexDB v6 == restart == reorg == build_payload == stateless guest + IraReadArena/CodeSlab parity)"
+	@echo "  backend-equiv     Run 6-way Cross-Backend Metamorphic Equivalence (P0.G2) & 6-dimension Optimization-Independence Matrix (P0.G3)"
 	@echo "  vopr              Run TigerBeetle-style multi-node deterministic VOPR integration tests & 5/5 planted-bug gate"
 	@echo "  vopr-sim          Run spawned 0.9.2 --cfg spawned_sim deterministic L2<->L1 actor simulation tests"
 	@echo "  vopr-soak         Run 200-seed release ethrex-vopr soak + planted-bug + determinism verification"
@@ -111,6 +111,26 @@ backend-equiv:
 		ethrexdb_amsterdam_bal_pipeline_matches_rocksdb_and_stateless_guest \
 		ethrexdb_rejects_corrupted_state_root_and_preserves_canonical_state; do \
 		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required backend-equiv test did not pass: $$t" >&2; exit 1; }; \
+	done; \
+	ETHREXDB_CODE_SLAB=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test optimization_independence -- --test-threads=1 | tee "$$log"; \
+	grep -Fq "test result: ok. 6 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: optimization_independence did not run all 6 expected tests!" >&2; exit 1; }; \
+	for t in \
+		opt_indep_missing_wrong_and_stale_predictions_produce_exact_canonical_state \
+		opt_indep_worker_counts_and_single_flight_concurrency_orders \
+		opt_indep_cold_warm_and_partially_populated_caches \
+		opt_indep_cancellation_during_speculative_execution_and_prewarm \
+		opt_indep_reorg_during_and_after_speculative_work \
+		opt_indep_storage_errors_distinguished_from_invalid_blocks_and_recovery; do \
+		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required optimization_independence test did not pass: $$t" >&2; exit 1; }; \
+	done; \
+	cargo test --locked --manifest-path "$(ROOT_DIR)/Cargo.toml" -p ethrex-storage --features ethrexdb --lib ira_arena::tests::ira_arena_singleflight_coalesces_publishes_and_never_deadlocks | tee "$$log"; \
+	grep -Fq "test backend::ira_arena::tests::ira_arena_singleflight_coalesces_publishes_and_never_deadlocks ... ok" "$$log" || { echo "ERROR: deterministic IraReadArena single-flight test did not pass!" >&2; exit 1; }; \
+	cargo test --locked --manifest-path "$(ROOT_DIR)/Cargo.toml" -p ethrex-vm --lib -- backends::levm::read_ahead_retry_tests::site_oracle_ignores_varying_linked_list_pointers backends::levm::read_ahead_retry_tests::site_observations_state_machine_and_self_pointer_guard | tee "$$log"; \
+	grep -Fq "test result: ok. 2 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: Tier-3 Varying/self-pointer site-oracle tests did not pass!" >&2; exit 1; }; \
+	for t in \
+		backends::levm::read_ahead_retry_tests::site_oracle_ignores_varying_linked_list_pointers \
+		backends::levm::read_ahead_retry_tests::site_observations_state_machine_and_self_pointer_guard; do \
+		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required site-oracle test did not pass: $$t" >&2; exit 1; }; \
 	done
 
 # NOTE: Every new soundness integration test (including VOPR and future Block-STM

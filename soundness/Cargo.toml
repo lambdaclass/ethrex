@@ -38,6 +38,7 @@ ethrex-vm = { path = "../crates/vm", features = ["ethrexdb"] }
 bytes = "1.6.0"
 proc-macro2 = "1.0"
 quote = "1.0"
+rayon = "1.12.0"
 rustc-hash = "2.1.1"
 secp256k1 = { version = "0.30.0", default-features = false, features = ["global-context", "recovery", "rand"] }
 serde_json = "1.0.117"
