@@ -614,7 +614,7 @@ impl BackgroundCodeDownloader {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::peer_table::PeerTableServer;
     use crate::snap::client::request_bytecodes_streaming_with_limits;
@@ -711,7 +711,7 @@ mod tests {
     }
 
     /// A peer handler whose peer table never gains a peer.
-    fn peerless_handler(store: &Store) -> PeerHandler {
+    pub(crate) fn peerless_handler(store: &Store) -> PeerHandler {
         let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
         let node = crate::types::Node::new(
             std::net::Ipv4Addr::LOCALHOST.into(),
