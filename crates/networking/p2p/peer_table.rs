@@ -641,6 +641,9 @@ pub struct PeerTableServer {
     /// allows (k-buckets: 256 × 16 = 4,096 max; this pool: up to 50,000).
     /// K-buckets are still used for all Kademlia protocol operations.
     connection_pool: IndexMap<H256, Node>,
+    /// Highest accepted ENR sequence per node in [`Self::connection_pool`] so re-admitted ENRs
+    /// after K-bucket eviction never regress a pooled endpoint to an older sequence.
+    connection_pool_seqs: FxHashMap<H256, u64>,
     /// FIFO priority queue of fork-valid ENRs advertising the `snap` capability so
     /// outbound dialing connects to productive snap peers first during bootstrap.
     snap_priority_pool: VecDeque<H256>,
@@ -703,6 +706,7 @@ impl PeerTableServer {
             filter,
             sessions: Default::default(),
             connection_pool: IndexMap::with_capacity(MAX_CONNECTION_POOL_SIZE),
+            connection_pool_seqs: FxHashMap::default(),
             snap_priority_pool: VecDeque::new(),
             snap_priority_set: FxHashSet::default(),
             known_snap_candidates: IndexMap::new(),
@@ -1500,10 +1504,34 @@ impl PeerTableServer {
         if self.connection_pool.contains_key(&node_id) {
             return;
         }
-        if self.connection_pool.len() >= MAX_CONNECTION_POOL_SIZE {
-            self.connection_pool.shift_remove_index(0);
+        if self.connection_pool.len() >= MAX_CONNECTION_POOL_SIZE
+            && let Some((evicted_id, _)) = self.connection_pool.shift_remove_index(0)
+        {
+            self.connection_pool_seqs.remove(&evicted_id);
         }
         self.connection_pool.insert(node_id, node);
+    }
+
+    /// Sequence-aware connection pool upsert for authenticated ENRs: inserts if absent, or
+    /// refreshes the endpoint only when `seq` is strictly newer than any previously recorded
+    /// ENR sequence for `node_id` (preventing older re-admitted ENRs from regressing endpoints).
+    fn upsert_connection_pool_enr(&mut self, node_id: H256, node: Node, seq: u64) {
+        if let Some(&prev_seq) = self.connection_pool_seqs.get(&node_id)
+            && seq <= prev_seq
+        {
+            if !self.connection_pool.contains_key(&node_id) {
+                self.insert_to_connection_pool(node_id, node);
+            }
+            return;
+        }
+        if !self.connection_pool.contains_key(&node_id)
+            && self.connection_pool.len() >= MAX_CONNECTION_POOL_SIZE
+            && let Some((evicted_id, _)) = self.connection_pool.shift_remove_index(0)
+        {
+            self.connection_pool_seqs.remove(&evicted_id);
+        }
+        self.connection_pool.insert(node_id, node);
+        self.connection_pool_seqs.insert(node_id, seq);
     }
 
     /// Look up a contact by node ID in either the main or replacement list.
@@ -2021,6 +2049,7 @@ impl PeerTableServer {
                     continue;
                 }
 
+                let enr_seq = node_record.seq;
                 let has_snap = node_record.pairs().snap.is_some();
 
                 // Always add to the connection pool (regardless of k-bucket capacity)
@@ -2055,9 +2084,9 @@ impl PeerTableServer {
                         }
                     }
                     if let Some(updated_node) = updated_node_for_pool {
-                        // Refresh endpoint in `connection_pool` so evicted snap candidates never
-                        // fall back to stale pre-update IP/port pairs on requeue.
-                        self.connection_pool.insert(node_id, updated_node);
+                        // Refresh endpoint in `connection_pool` monotonically by ENR sequence so
+                        // evicted snap candidates never fall back to stale IP/port pairs.
+                        self.upsert_connection_pool_enr(node_id, updated_node, enr_seq);
                     }
                     let (retained_has_snap, effective_passes, is_unwanted) = self
                         .get_contact_or_replacement(&node_id)
@@ -2082,10 +2111,10 @@ impl PeerTableServer {
                     contact.record = Some(node_record);
                     self.insert_contact(node_id, contact);
                     if has_snap && passes_filter {
-                        // Refresh endpoint in `connection_pool` so a previously K-bucket-evicted
-                        // contact with a newer ENR updates its stored IP/port instead of keeping
-                        // a stale entry.
-                        self.connection_pool.insert(node_id, node);
+                        // Refresh endpoint in `connection_pool` monotonically by ENR sequence so
+                        // a previously K-bucket-evicted contact updates on newer ENRs without
+                        // ever regressing to an older sequence.
+                        self.upsert_connection_pool_enr(node_id, node, enr_seq);
                         self.record_known_snap_candidate(node_id);
                         self.enqueue_snap_priority(node_id);
                     }

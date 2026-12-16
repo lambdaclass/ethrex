@@ -712,6 +712,17 @@ fn merge_storage_overlays(
 }
 
 /// Synchronized FD counters inside [`FdBudget`] (strict leaf lock: never acquires any other lock).
+/// Global count of FDs currently reserved across all active `SnapFlatStaging` instances.
+/// Exposed so outbound P2P ramp dialing coordinates with concurrent staging reservations
+/// without lock coupling.
+static ACTIVE_STAGING_RESERVED_FDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+pub(crate) fn active_staging_reserved_fds() -> usize {
+    ACTIVE_STAGING_RESERVED_FDS.load(Ordering::Acquire)
+}
+
 #[derive(Debug, Default)]
 struct FdBudgetState {
     reserved_fds: usize,
@@ -873,6 +884,7 @@ impl FdReservationGuard {
         self.cached_reader_count = 0;
         if let Ok(mut state) = self.budget.state.lock() {
             state.reserved_fds = state.reserved_fds.saturating_sub(released);
+            ACTIVE_STAGING_RESERVED_FDS.fetch_sub(released, Ordering::AcqRel);
             state.reserved_cached_reader_fds = state
                 .reserved_cached_reader_fds
                 .saturating_sub(released_cached);
@@ -922,6 +934,7 @@ impl FdReservationGuard {
         let retain_one = pending_sync_file.is_some();
         if let Ok(mut state) = self.budget.state.lock() {
             state.reserved_fds = state.reserved_fds.saturating_sub(released);
+            ACTIVE_STAGING_RESERVED_FDS.fetch_sub(released, Ordering::AcqRel);
             state.reserved_cached_reader_fds = state
                 .reserved_cached_reader_fds
                 .saturating_sub(released_cached);
@@ -959,6 +972,7 @@ impl Drop for FdReservationGuard {
         }
         if let Ok(mut state) = self.budget.state.lock() {
             state.reserved_fds = state.reserved_fds.saturating_sub(self.count);
+            ACTIVE_STAGING_RESERVED_FDS.fetch_sub(self.count, Ordering::AcqRel);
             state.reserved_cached_reader_fds = state
                 .reserved_cached_reader_fds
                 .saturating_sub(self.cached_reader_count);
@@ -1978,6 +1992,7 @@ impl SnapFlatStaging {
             {
                 let grant = eff.min(desired);
                 state.reserved_fds = state.reserved_fds.saturating_add(grant);
+                ACTIVE_STAGING_RESERVED_FDS.fetch_add(grant, Ordering::AcqRel);
                 let cached_reader_count = if for_cached_reader {
                     state.reserved_cached_reader_fds =
                         state.reserved_cached_reader_fds.saturating_add(grant);
@@ -5161,53 +5176,167 @@ impl FlatAccountHashIndex {
     }
 }
 
+/// Total prefix-tree slots at depths `0..=max_depth` (`sum_{d=0..=max_depth} 16^d`),
+/// capped at `STORAGE_HASH_CACHE_DEPTH` (`4` -> `69,905` slots = `8,744 B` bitset).
+#[inline]
+fn storage_prefix_total_slots(max_depth: usize) -> usize {
+    let d = max_depth.min(STORAGE_HASH_CACHE_DEPTH);
+    let mut total = 0usize;
+    let mut level = 1usize;
+    for _ in 0..=d {
+        total = total.saturating_add(level);
+        level = level.saturating_mul(16);
+    }
+    total
+}
+
+#[inline]
+fn storage_prefix_bitset_words(max_depth: usize) -> usize {
+    storage_prefix_total_slots(max_depth).div_ceil(64)
+}
+
+#[inline]
+fn storage_leaf_bitset_words(max_depth: usize) -> usize {
+    let d = max_depth.min(STORAGE_HASH_CACHE_DEPTH);
+    (1usize << d.saturating_mul(4)).div_ceil(64)
+}
+
+/// Exact worst-case dirty bitset memory (bytes) for `FlatStorageHashIndex` at `max_depth`
+/// (`<= 16,936 B` at `depth = 4`, fixed for the entire lifetime regardless of invalidation count).
+#[inline]
+fn storage_max_dirty_bitset_bytes(max_depth: usize) -> usize {
+    storage_prefix_bitset_words(max_depth)
+        .saturating_add(storage_leaf_bitset_words(max_depth))
+        .saturating_mul(std::mem::size_of::<u64>())
+}
+
+#[inline]
+fn storage_prefix_bit_index(path: &Nibbles, max_depth: usize) -> Option<usize> {
+    let len = path.len();
+    if len > max_depth.min(STORAGE_HASH_CACHE_DEPTH) {
+        return None;
+    }
+    let mut base = 0usize;
+    let mut level = 1usize;
+    for _ in 0..len {
+        base = base.saturating_add(level);
+        level = level.saturating_mul(16);
+    }
+    let mut idx = 0usize;
+    for &nib in path.as_ref() {
+        idx = (idx << 4) | usize::from(nib & 0x0f);
+    }
+    Some(base.saturating_add(idx))
+}
+
+#[inline]
+fn storage_leaf_bit_index(path: &Nibbles, max_depth: usize) -> Option<usize> {
+    let d = max_depth.min(STORAGE_HASH_CACHE_DEPTH);
+    if path.len() != d {
+        return None;
+    }
+    let mut idx = 0usize;
+    for &nib in path.as_ref() {
+        idx = (idx << 4) | usize::from(nib & 0x0f);
+    }
+    Some(idx)
+}
+
+#[inline]
+fn bitset_contains(words: &[u64], bit: usize) -> bool {
+    words
+        .get(bit >> 6)
+        .is_some_and(|&w| (w & (1u64 << (bit & 63))) != 0)
+}
+
+#[inline]
+fn bitset_insert(words: &mut Vec<u64>, total_words: usize, bit: usize) {
+    if words.is_empty() {
+        words.resize(total_words, 0);
+    }
+    if let Some(w) = words.get_mut(bit >> 6) {
+        *w |= 1u64 << (bit & 63);
+    }
+}
+
+#[inline]
+fn bitset_remove(words: &mut [u64], bit: usize) {
+    if let Some(w) = words.get_mut(bit >> 6) {
+        *w &= !(1u64 << (bit & 63));
+    }
+}
+
 /// Sparse cached upper-depth MPT hash index for a single contract's flat storage healing,
 /// supporting O(1) clean lookups and exact O(dirty) incremental bottom-up refreshes.
+///
+/// Dirty tracking uses lazily allocated fixed-size bitsets (`<= 16.5 KiB` worst-case at depth 4)
+/// so post-admission invalidations during healing have strictly bounded, near-zero heap growth.
 #[derive(Debug, Default)]
 pub struct FlatStorageHashIndex {
     max_depth: usize,
     nodes: HashMap<Nibbles, (H256, SubtrieSummary)>,
-    dirty_leaves: HashSet<Nibbles>,
-    dirty_prefixes: HashSet<Nibbles>,
+    dirty_leaf_bits: Vec<u64>,
+    dirty_prefix_bits: Vec<u64>,
 }
 
 impl FlatStorageHashIndex {
     pub fn empty(max_depth: usize) -> Self {
         Self {
-            max_depth,
+            max_depth: max_depth.min(STORAGE_HASH_CACHE_DEPTH),
             nodes: HashMap::new(),
-            dirty_leaves: HashSet::new(),
-            dirty_prefixes: HashSet::new(),
+            dirty_leaf_bits: Vec::new(),
+            dirty_prefix_bits: Vec::new(),
         }
     }
 
-    /// Conservative O(1) lifetime upper-bound heap-memory estimate (bytes) covering hash-table
-    /// buckets, per-node `Nibbles`/`SubtrieSummary` heap payloads, AND worst-case future
-    /// `dirty_leaves` + `dirty_prefixes` set growth over the entire healing lifetime of this
-    /// index (so subsequent invalidations during healing can never push aggregate memory past the
-    /// byte ceiling admitted at prep time).
+    /// Exact O(1) lifetime upper-bound heap-memory estimate (bytes) covering hash-table buckets,
+    /// per-node `Nibbles`/`SubtrieSummary` heap payloads, AND the fixed worst-case dirty bitsets
+    /// (`<= 16.5 KiB` at depth 4). Because dirty tracking is fixed-size bitsets, post-admission
+    /// `invalidate_key`/`invalidate_prefix` calls can NEVER exceed this admitted byte bound!
     pub fn approx_memory_bytes(&self) -> usize {
         let map_table = self.nodes.capacity().saturating_mul(
             std::mem::size_of::<(Nibbles, (H256, SubtrieSummary))>().saturating_add(16),
         );
-        let dirty_tables = self
-            .dirty_leaves
-            .capacity()
-            .saturating_add(self.dirty_prefixes.capacity())
-            .saturating_mul(std::mem::size_of::<Nibbles>().saturating_add(16));
-        // Reserve worst-case dirty-set growth assuming up to 100% of `nodes` become dirty
-        // (2 sets × 2x hash-table load factor × (size_of::<Nibbles>() + 16 + inline path bytes)).
-        let worst_case_dirty_growth = self.nodes.len().saturating_mul(
-            std::mem::size_of::<Nibbles>()
-                .saturating_add(48)
-                .saturating_mul(4),
-        );
-        // Conservative per-node heap allowance for key/rel_path/ext_prefix Nibbles + Single value Vecs.
         let entry_heap = self.nodes.len().saturating_mul(160);
         std::mem::size_of::<Self>()
             .saturating_add(map_table)
-            .saturating_add(dirty_tables.max(worst_case_dirty_growth))
+            .saturating_add(storage_max_dirty_bitset_bytes(self.max_depth))
             .saturating_add(entry_heap)
+    }
+
+    #[inline]
+    fn is_prefix_dirty(&self, path: &Nibbles) -> bool {
+        storage_prefix_bit_index(path, self.max_depth)
+            .is_some_and(|bit| bitset_contains(&self.dirty_prefix_bits, bit))
+    }
+
+    #[inline]
+    fn mark_prefix_dirty(&mut self, path: &Nibbles) {
+        if let Some(bit) = storage_prefix_bit_index(path, self.max_depth) {
+            bitset_insert(
+                &mut self.dirty_prefix_bits,
+                storage_prefix_bitset_words(self.max_depth),
+                bit,
+            );
+        }
+    }
+
+    #[inline]
+    fn clear_prefix_dirty(&mut self, path: &Nibbles) {
+        if let Some(bit) = storage_prefix_bit_index(path, self.max_depth) {
+            bitset_remove(&mut self.dirty_prefix_bits, bit);
+        }
+    }
+
+    #[inline]
+    fn mark_leaf_dirty(&mut self, path: &Nibbles) {
+        if let Some(bit) = storage_leaf_bit_index(path, self.max_depth) {
+            bitset_insert(
+                &mut self.dirty_leaf_bits,
+                storage_leaf_bitset_words(self.max_depth),
+                bit,
+            );
+        }
     }
 
     #[inline]
@@ -5244,7 +5373,7 @@ impl FlatStorageHashIndex {
                 if d > 0 {
                     next_parents.insert(p.slice(0, d.saturating_sub(1)));
                 }
-                self.dirty_prefixes.remove(&p);
+                self.clear_prefix_dirty(&p);
                 self.set_node(p, combined, buf);
             }
             active_parents = next_parents;
@@ -5253,14 +5382,14 @@ impl FlatStorageHashIndex {
 
     pub fn root_hash(&self) -> Option<H256> {
         let root = Nibbles::default();
-        if self.dirty_prefixes.contains(&root) {
+        if self.is_prefix_dirty(&root) {
             return None;
         }
         Some(self.nodes.get(&root).map_or(*EMPTY_TRIE_HASH, |(h, _)| *h))
     }
 
     pub fn is_empty_clean(&self, path: &Nibbles) -> Option<bool> {
-        if path.len() <= self.max_depth && !self.dirty_prefixes.contains(path) {
+        if path.len() <= self.max_depth && !self.is_prefix_dirty(path) {
             return Some(!self.nodes.contains_key(path));
         }
         None
@@ -5269,10 +5398,10 @@ impl FlatStorageHashIndex {
     pub fn invalidate_prefix(&mut self, path: &Nibbles) {
         let cap = path.len().min(self.max_depth);
         for d in 0..=cap {
-            self.dirty_prefixes.insert(path.slice(0, d));
+            self.mark_prefix_dirty(&path.slice(0, d));
         }
         if path.len() >= self.max_depth {
-            self.dirty_leaves.insert(path.slice(0, self.max_depth));
+            self.mark_leaf_dirty(&path.slice(0, self.max_depth));
         } else {
             // Mark any existing cached leaf buckets under `path` as dirty.
             let prefix_len = path.len();
@@ -5284,9 +5413,9 @@ impl FlatStorageHashIndex {
                 .collect();
             for leaf in matching_leaves {
                 for d in prefix_len..=self.max_depth {
-                    self.dirty_prefixes.insert(leaf.slice(0, d));
+                    self.mark_prefix_dirty(&leaf.slice(0, d));
                 }
-                self.dirty_leaves.insert(leaf);
+                self.mark_leaf_dirty(&leaf);
             }
         }
     }
@@ -5305,7 +5434,9 @@ impl FlatStorageHashIndex {
         cache: &mut StorageShardReaderCache,
         account_hash: H256,
     ) -> Result<usize, SyncError> {
-        if self.dirty_leaves.is_empty() && self.dirty_prefixes.is_empty() {
+        let any_dirty_leaf = self.dirty_leaf_bits.iter().any(|&w| w != 0);
+        let any_dirty_prefix = self.dirty_prefix_bits.iter().any(|&w| w != 0);
+        if !any_dirty_leaf && !any_dirty_prefix {
             return Ok(0);
         }
         let depth = self.max_depth;
@@ -5317,13 +5448,21 @@ impl FlatStorageHashIndex {
                 &Nibbles::default(),
             )?;
             self.set_node(Nibbles::default(), summary, &mut buf);
-            self.dirty_leaves.clear();
-            self.dirty_prefixes.clear();
+            self.dirty_leaf_bits.fill(0);
+            self.dirty_prefix_bits.fill(0);
             return Ok(1);
         }
 
-        let mut leaves: Vec<Nibbles> = self.dirty_leaves.iter().cloned().collect();
-        leaves.sort();
+        let mut leaves: Vec<Nibbles> = Vec::new();
+        for (word_idx, &word) in self.dirty_leaf_bits.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let tz = usize::try_from(bits.trailing_zeros()).unwrap_or(0);
+                let leaf_idx = word_idx.saturating_mul(64).saturating_add(tz);
+                leaves.push(leaf_idx_to_nibbles(leaf_idx, depth));
+                bits &= bits.wrapping_sub(1);
+            }
+        }
         let recomputed = leaves.len();
         let mut computed = Vec::with_capacity(recomputed);
         for leaf in leaves {
@@ -5333,13 +5472,13 @@ impl FlatStorageHashIndex {
         }
         let mut active_parents = HashSet::with_capacity(recomputed);
         for (leaf, summary) in computed {
-            self.dirty_prefixes.remove(&leaf);
+            self.clear_prefix_dirty(&leaf);
             active_parents.insert(leaf.slice(0, depth - 1));
             self.set_node(leaf, summary, &mut buf);
         }
         self.propagate_up(active_parents, &mut buf);
-        self.dirty_leaves.clear();
-        self.dirty_prefixes.clear();
+        self.dirty_leaf_bits.fill(0);
+        self.dirty_prefix_bits.fill(0);
         Ok(recomputed)
     }
 
@@ -5370,7 +5509,7 @@ impl FlatStorageHashIndex {
         expected_hash: H256,
     ) -> Result<bool, SyncError> {
         if storage_path.len() <= self.max_depth {
-            if self.dirty_prefixes.contains(storage_path) {
+            if self.is_prefix_dirty(storage_path) {
                 if storage_path.len() < self.max_depth {
                     return Ok(false);
                 }

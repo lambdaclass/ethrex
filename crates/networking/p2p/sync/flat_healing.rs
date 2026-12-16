@@ -1762,12 +1762,14 @@ fn pop_storage_prep_slot_batches(
 }
 
 /// Maximum aggregate lifetime estimated memory (bytes) held across all retained foreground and
-/// prefetched `FlatStorageHashIndex` structures during storage healing (`208 MiB`: up to
-/// `160 MiB` foreground and `48 MiB` background prefetch, leaving `48 MiB` headroom inside the
-/// `256 MiB` total ceiling for in-flight concurrent index construction while always admitting at
-/// least 1 contract so progress never stalls).
+/// prefetched `FlatStorageHashIndex` structures during storage healing (`224 MiB <= 256 MiB`:
+/// `160 MiB` foreground and `64 MiB` background prefetch, with worst-case dense depth-4 index
+/// size ~28 MiB including fixed 16.5 KiB dirty bitsets). Concurrent in-flight builders are
+/// dynamically capped to `remaining_budget / WORST_CASE_SINGLE_STORAGE_INDEX_BYTES` so even
+/// simultaneous dense-index construction stays strictly within the 256 MiB combined ceiling.
 const MAX_STORAGE_HEAL_FG_INDEX_BYTES: usize = 160 * 1024 * 1024;
-const MAX_STORAGE_HEAL_PREFETCH_INDEX_BYTES: usize = 48 * 1024 * 1024;
+const MAX_STORAGE_HEAL_PREFETCH_INDEX_BYTES: usize = 64 * 1024 * 1024;
+const WORST_CASE_SINGLE_STORAGE_INDEX_BYTES: usize = 32 * 1024 * 1024;
 
 /// Compute `(outer_wave_width, heavy_nibble_budget)` for storage-healing index prep.
 ///
@@ -1776,6 +1778,10 @@ const MAX_STORAGE_HEAL_PREFETCH_INDEX_BYTES: usize = 48 * 1024 * 1024;
 /// contract gets the full `min(cpus, avail_cache_slots, 16)` parallel nibble fan-out inside
 /// `build_storage_hash_index_parallel`, rather than dividing `cpus / active_shards` down to `1`
 /// and stranding a single 50M-slot contract on 1 CPU core for 2+ minutes!
+///
+/// During regular prep, cap `outer_wave_width` by `remaining_budget_bytes / 32 MiB` so concurrent
+/// in-flight index construction can never overshoot the aggregate byte ceiling even if every
+/// active worker constructs a full 65,536-bucket dense index simultaneously.
 #[inline]
 fn storage_prep_wave_plan(
     use_parallel_heavy: bool,
@@ -1783,12 +1789,17 @@ fn storage_prep_wave_plan(
     wave_width: usize,
     cpus: usize,
     avail_cache_slots: usize,
+    remaining_budget_bytes: usize,
 ) -> (usize, usize) {
     if use_parallel_heavy && !tight_fd_mode {
         let nibble_budget = cpus.min(avail_cache_slots).clamp(1, 16);
         (1, nibble_budget)
     } else {
-        (wave_width.max(1), 1)
+        let budget_width = remaining_budget_bytes
+            .checked_div(WORST_CASE_SINGLE_STORAGE_INDEX_BYTES)
+            .unwrap_or(1)
+            .max(1);
+        (wave_width.min(budget_width).max(1), 1)
     }
 }
 
@@ -1799,6 +1810,7 @@ fn run_storage_prep_batch_blocking(
     mut caches_in: Vec<StorageShardReaderCache>,
     remaining_slots: usize,
     remaining_index_bytes: usize,
+    slot_rotation: usize,
     staleness_timestamp: u64,
     prep_deadline: Option<Instant>,
     has_ready: Arc<AtomicBool>,
@@ -1849,6 +1861,10 @@ fn run_storage_prep_batch_blocking(
             (slot, cands, cache)
         })
         .collect();
+    if !paired_slots.is_empty() {
+        let rot = slot_rotation.checked_rem(paired_slots.len()).unwrap_or(0);
+        paired_slots.rotate_left(rot);
+    }
     let mut slot_res: Vec<Result<SlotPrepRes, SyncError>> = Vec::with_capacity(slot_count);
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -1879,12 +1895,15 @@ fn run_storage_prep_batch_blocking(
             .checked_div(peak_runs)
             .unwrap_or(0);
         let avail_cache_slots = total_cache_slots.min(free_cache_slots);
+        let remaining_budget_now =
+            remaining_index_bytes.saturating_sub(ready_bytes.load(Ordering::Acquire));
         let (outer_wave_width, heavy_nibble_budget) = storage_prep_wave_plan(
             use_parallel_heavy,
             tight_fd_mode,
             wave_width,
             cpus,
             avail_cache_slots,
+            remaining_budget_now,
         );
         let take = paired_slots.len().min(outer_wave_width);
         let chunk: Vec<_> = paired_slots.drain(..take).collect();
@@ -2185,6 +2204,7 @@ pub async fn heal_flat_storage(
     let mut draining_deferred_heavy = false;
     let mut group_stor_caches: Vec<StorageShardReaderCache> = Vec::new();
     let mut prefetched_next_wave: Option<StoragePrepBatchOutput> = None;
+    let mut wave_rotation: usize = 0;
 
     while storage_accounts.healed_accounts.len() > escalated_set.len() {
         if current_unix_time() > staleness_timestamp {
@@ -2568,6 +2588,8 @@ pub async fn heal_flat_storage(
                     .flatten();
                 let caches_in = std::mem::take(&mut group_stor_caches);
                 let total_prep_slots = healing_reader_cache_total_slots(staging);
+                let prep_rotation = wave_rotation;
+                wave_rotation = wave_rotation.wrapping_add(1);
                 let prep_out = staging
                     .spawn_blocking_guarded(move |st| {
                         run_storage_prep_batch_blocking(
@@ -2576,6 +2598,7 @@ pub async fn heal_flat_storage(
                             caches_in,
                             remaining_slots,
                             remaining_fg_index_bytes,
+                            prep_rotation,
                             staleness_timestamp,
                             prep_deadline,
                             has_ready,
@@ -2709,6 +2732,8 @@ pub async fn heal_flat_storage(
                 let has_ready_worker = Arc::clone(&has_ready_prefetch);
                 let ready_count_worker = Arc::clone(&ready_count_prefetch);
                 let prep_deadline = Instant::now().checked_add(STORAGE_HEAL_PREP_BUDGET);
+                let prefetch_rotation = wave_rotation;
+                wave_rotation = wave_rotation.wrapping_add(1);
                 let handle = staging
                     .spawn_blocking_guarded_handle(move |st| {
                         run_storage_prep_batch_blocking(
@@ -2717,6 +2742,7 @@ pub async fn heal_flat_storage(
                             caches_in,
                             STORAGE_HEAL_WAVE_SIZE,
                             MAX_STORAGE_HEAL_PREFETCH_INDEX_BYTES,
+                            prefetch_rotation,
                             staleness_timestamp,
                             prep_deadline,
                             has_ready_worker,
@@ -4109,13 +4135,43 @@ mod tests {
         // Heavy drain mode (`use_parallel_heavy = true`) MUST serialize outer shards to 1 so
         // every mega-contract gets the full parallel nibble fan-out instead of dividing by
         // active shards down to 1!
-        assert_eq!(storage_prep_wave_plan(true, false, 16, 16, 17), (1, 16));
-        assert_eq!(storage_prep_wave_plan(true, false, 16, 32, 12), (1, 12));
-        assert_eq!(storage_prep_wave_plan(true, false, 10, 16, 16), (1, 16));
+        assert_eq!(
+            storage_prep_wave_plan(true, false, 16, 16, 17, MAX_STORAGE_HEAL_FG_INDEX_BYTES),
+            (1, 16)
+        );
+        assert_eq!(
+            storage_prep_wave_plan(true, false, 16, 32, 12, MAX_STORAGE_HEAL_FG_INDEX_BYTES),
+            (1, 12)
+        );
+        assert_eq!(
+            storage_prep_wave_plan(true, false, 10, 16, 16, MAX_STORAGE_HEAL_FG_INDEX_BYTES),
+            (1, 16)
+        );
         // Tight FD mode keeps single-threaded nibble scan and outer width 1.
-        assert_eq!(storage_prep_wave_plan(true, true, 1, 16, 0), (1, 1));
-        // Regular (non-heavy) prep keeps outer shard concurrency and 1 nibble per contract.
-        assert_eq!(storage_prep_wave_plan(false, false, 16, 16, 17), (16, 1));
-        assert_eq!(storage_prep_wave_plan(false, false, 8, 16, 8), (8, 1));
+        assert_eq!(
+            storage_prep_wave_plan(true, true, 1, 16, 0, MAX_STORAGE_HEAL_FG_INDEX_BYTES),
+            (1, 1)
+        );
+        // Regular (non-heavy) prep caps outer concurrency by remaining byte budget / 32 MiB so
+        // concurrent dense-index builds cannot overshoot the aggregate memory ceiling.
+        assert_eq!(
+            storage_prep_wave_plan(false, false, 16, 16, 17, MAX_STORAGE_HEAL_FG_INDEX_BYTES),
+            (5, 1)
+        );
+        assert_eq!(
+            storage_prep_wave_plan(
+                false,
+                false,
+                16,
+                16,
+                17,
+                MAX_STORAGE_HEAL_PREFETCH_INDEX_BYTES
+            ),
+            (2, 1)
+        );
+        assert_eq!(
+            storage_prep_wave_plan(false, false, 8, 16, 8, 10 * 1024 * 1024),
+            (1, 1)
+        );
     }
 }

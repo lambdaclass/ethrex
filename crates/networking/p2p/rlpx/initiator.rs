@@ -78,8 +78,9 @@ fn read_soft_nofile_limit() -> Option<u64> {
     }
 }
 
-/// Live available outbound dial headroom above [`RAMP_DIAL_FD_HEADROOM_FLOOR`] on Linux.
-/// Returns `None` on non-Linux or when limits are unavailable, falling back to the semaphore cap.
+/// Live available outbound dial headroom above [`RAMP_DIAL_FD_HEADROOM_FLOOR`] on Linux,
+/// subtracting both currently open descriptors AND active `SnapFlatStaging` FD reservations.
+/// Fails closed (`Some(0)`) if `/proc/self/limits` or any `/proc/self/fd` entry cannot be read.
 fn live_ramp_dial_fd_headroom() -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
@@ -91,14 +92,21 @@ fn live_ramp_dial_fd_headroom() -> Option<usize> {
             return Some(usize::MAX);
         }
         let open = match std::fs::read_dir("/proc/self/fd") {
-            Ok(iter) => iter.count(),
+            Ok(mut iter) => {
+                match iter.try_fold(0usize, |acc, entry| entry.map(|_| acc.saturating_add(1))) {
+                    Ok(count) => count,
+                    Err(_) => return Some(0),
+                }
+            }
             // Failing to open `/proc/self/fd` on Linux can itself indicate `EMFILE`: fail closed.
             Err(_) => return Some(0),
         };
+        let staging_reserved = crate::sync::flat_staging::active_staging_reserved_fds();
         let soft_usize = usize::try_from(soft).unwrap_or(usize::MAX);
         Some(
             soft_usize
                 .saturating_sub(open)
+                .saturating_sub(staging_reserved)
                 .saturating_sub(RAMP_DIAL_FD_HEADROOM_FLOOR),
         )
     }
@@ -305,6 +313,11 @@ impl RLPxInitiator {
         let mut initiated = 0usize;
         for _ in 0..max_probes {
             if initiated >= budget {
+                break;
+            }
+            if self.ramp.is_some()
+                && live_ramp_dial_fd_headroom().is_some_and(|headroom| headroom == 0)
+            {
                 break;
             }
             let permit = if let Some(ramp) = &self.ramp {
