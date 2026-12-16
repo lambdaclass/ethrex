@@ -368,6 +368,16 @@ async fn boot_clamps_head_to_flushed_upto() {
         10,
         "boot must clamp LatestBlockNumber to the durable head"
     );
+    assert_eq!(
+        store.get_canonical_block_hash_sync(11).expect("canon 11"),
+        None,
+        "boot recovery must truncate stale canonical mapping at height 11"
+    );
+    assert_eq!(
+        store.get_canonical_block_hash_sync(12).expect("canon 12"),
+        None,
+        "boot recovery must truncate stale canonical mapping at height 12"
+    );
 }
 
 /// Crash-recovery, legacy DB: a node synced by a binary that predates deferred
@@ -784,8 +794,19 @@ fn open_state_trie_blocks_on_pending_root() {
     let (tx, rx) = mpsc::channel();
     let reader = store.clone();
     let handle = std::thread::spawn(move || {
-        // Must block here until the pending root is cleared.
-        let _trie = reader.open_state_trie(root).expect("open");
+        // Must block here until the pending root is cleared; once unblocked, the synthetic
+        // root has no backing layer or matching disk root, so it must report StateUnavailable
+        // rather than silently opening disk state.
+        let res = reader.open_state_trie(root);
+        assert!(
+            matches!(
+                &res,
+                Err(ethrex_storage::error::StoreError::StateUnavailable(err))
+                    if err.state_root == root
+            ),
+            "expected StateUnavailable for synthetic root after unblocking, got {:?}",
+            res.err()
+        );
         tx.send(()).unwrap();
     });
 

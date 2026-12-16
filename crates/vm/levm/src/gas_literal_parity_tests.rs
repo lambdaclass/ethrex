@@ -167,6 +167,9 @@ enum Path {
     Plain,
     /// `run_dispatch_fast`: inline arms, superinstructions and, Shanghai+, fused blocks.
     Fast,
+    /// `run_dispatch_fast` with `code.hash == H256::zero()` (no `BasicBlockTable`), exercising
+    /// `run_dispatch_fast`'s own inline superinstruction arms without BB-IR absorption.
+    FastUnfused,
     /// `run_dispatch_tco`: the tail-call interpreter.
     #[cfg_attr(
         not(all(
@@ -181,6 +184,7 @@ enum Path {
 }
 
 fn paths_for(fork: Fork) -> Vec<Path> {
+    #[allow(unused_mut)]
     let mut paths = vec![Path::Plain, Path::Fast];
     #[cfg(all(
         feature = "nightly-tco",
@@ -233,10 +237,11 @@ impl Run {
 
 /// Runs `bytecode` as the target's code through `path`.
 fn run(fork: Fork, bytecode: &[u8], path: Path) -> Run {
-    let code = Code::from_bytecode_unchecked(
-        Bytes::copy_from_slice(bytecode),
-        H256(ethrex_crypto::keccak::keccak_hash(bytecode)),
-    );
+    let hash = match path {
+        Path::FastUnfused => H256::zero(),
+        _ => H256(ethrex_crypto::keccak::keccak_hash(bytecode)),
+    };
+    let code = Code::from_bytecode_unchecked(Bytes::copy_from_slice(bytecode), hash);
     let sender = Address::from_low_u64_be(SENDER);
     let tx = Transaction::LegacyTransaction(LegacyTransaction {
         nonce: 0,
@@ -272,6 +277,10 @@ fn run(fork: Fork, bytecode: &[u8], path: Path) -> Run {
         None,
     )
     .unwrap_or_else(|e| panic!("VM::new failed on {fork:?}: {e:?}"));
+    #[cfg(feature = "debug")]
+    {
+        vm.debug_mode.enabled = false;
+    }
     vm.prepare_execution()
         .unwrap_or_else(|e| panic!("prepare_execution failed on {fork:?}: {e:?}"));
     let gas_before = vm.current_call_frame.gas_remaining;
@@ -283,7 +292,7 @@ fn run(fork: Fork, bytecode: &[u8], path: Path) -> Run {
             vm.opcode_tracer.cfg.disable_storage = true;
             vm.run_execution()
         }
-        Path::Fast => vm.run_dispatch_fast(),
+        Path::Fast | Path::FastUnfused => vm.run_dispatch_fast(),
         #[cfg(all(
             feature = "nightly-tco",
             not(feature = "perf_opcode_timings"),
@@ -1486,10 +1495,11 @@ enum Fusion {
 /// (`PUSHn + MLOAD/MSTORE/JUMP/JUMPI`, `EQ/ISZERO + PUSHn + JUMPI`, `DUP2 + SWAP1`,
 /// `SWAP1 + POP`), and a fused block entered at a `JUMPDEST`, each charge one literal for
 /// several opcodes. Each sequence must cost the sum of its opcodes' `gas_cost` constants on
-/// every path and every fork. A `CALLDATALOAD` (never fused) ahead of a pattern keeps the
-/// fuser off it so `run_dispatch_fast`'s own arm runs on Shanghai+ too; the fusion of every
-/// sequence is asserted, so a sequence cannot silently stop reaching its arm through the
-/// fuser.
+/// every path and every fork. Where applicable, `GASLIMIT` (never fused) breaks block fusion for
+/// `Fusion::None` sequences, and every sequence is also run via `Path::FastUnfused`
+/// (`code.hash == H256::zero()`, asserted to have `!had_block_table`) so `run_dispatch_fast`'s
+/// independent superinstruction arms (including `ISZERO + PUSHn + JUMPI` and `PUSHn + JUMP/JUMPI`)
+/// always execute on Shanghai+ without being absorbed by `BasicBlockTable`.
 #[test]
 fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
     use Asm::*;
@@ -1500,6 +1510,9 @@ fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
     // Grows memory to 96 bytes so the PUSH1 + MLOAD/MSTORE superinstructions stay in bounds.
     let grow = [Push1(0x2a), Push1(0x40), Op(0x52)];
     let grow_cost = 2 * g::PUSHN + ok(g::mstore(96, 0));
+    // Unfused memory-grow prelude (max 2 consecutive fusible ops so BasicBlockTable stays off it).
+    let grow_unfused = [Op(0x45), Push1(0x40), Op(0x52)];
+    let grow_unfused_cost = g::GASLIMIT + g::PUSHN + ok(g::mstore(96, 0));
     // Calldata is 40 bytes of 0x11: a load at 0 is nonzero, a load at 0x60 is zero.
     let nonzero_at = 0x00;
     let zero_at = 0x60;
@@ -1510,12 +1523,32 @@ fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
             "PUSH1+MLOAD in bounds".into(),
             [&grow[..], &[Push1(0x20), Op(0x51), Op(STOP)]].concat(),
             grow_cost + g::PUSHN + ok(g::mload(96, 96)),
+            Fusion::Any,
+        ),
+        (
+            "PUSH1+MLOAD in bounds unfused".into(),
+            [
+                &grow_unfused[..],
+                &[Op(0x45), Push1(0x20), Op(0x51), Op(STOP)],
+            ]
+            .concat(),
+            grow_unfused_cost + g::GASLIMIT + g::PUSHN + ok(g::mload(96, 96)),
             Fusion::None,
         ),
         (
             "PUSH1+MSTORE in bounds".into(),
             [&grow[..], &[Push1(7), Push1(0x20), Op(0x52), Op(STOP)]].concat(),
             grow_cost + 2 * g::PUSHN + ok(g::mstore(96, 96)),
+            Fusion::Any,
+        ),
+        (
+            "PUSH1+MSTORE in bounds unfused".into(),
+            [
+                &grow_unfused[..],
+                &[Op(0x45), Push1(0x20), Op(0x52), Op(STOP)],
+            ]
+            .concat(),
+            grow_unfused_cost + g::GASLIMIT + g::PUSHN + ok(g::mstore(96, 96)),
             Fusion::None,
         ),
         (
@@ -1546,26 +1579,24 @@ fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
             "DUP2+SWAP1 unfused".into(),
             vec![
                 Push1(1),
-                Push1(nonzero_at),
-                Op(CALLDATALOAD),
+                Op(0x45), // GASLIMIT (never fused by BasicBlockTable)
                 Op(0x81),
                 Op(0x90),
                 Op(STOP),
             ],
-            g::PUSHN + cdl + g::DUPN + g::SWAPN,
+            g::PUSHN + g::GASLIMIT + g::DUPN + g::SWAPN,
             Fusion::None,
         ),
         (
             "SWAP1+POP unfused".into(),
             vec![
                 Push1(1),
-                Push1(nonzero_at),
-                Op(CALLDATALOAD),
+                Op(0x45), // GASLIMIT (never fused by BasicBlockTable)
                 Op(0x90),
                 Op(0x50),
                 Op(STOP),
             ],
-            g::PUSHN + cdl + g::SWAPN + g::POP,
+            g::PUSHN + g::GASLIMIT + g::SWAPN + g::POP,
             Fusion::None,
         ),
         (
@@ -1602,6 +1633,19 @@ fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
                     Op(STOP),
                 ],
                 2 * g::PUSHN + g::JUMPI + land,
+                Fusion::Any,
+            ));
+            seqs.push((
+                format!("{push_name}+JUMPI taken={taken} unfused"),
+                vec![
+                    Op(if taken { 0x45 } else { 0x42 }), // GASLIMIT (nonzero) / TIMESTAMP (0)
+                    to("a"),
+                    Op(0x57),
+                    Op(fallthrough),
+                    Label("a"),
+                    Op(STOP),
+                ],
+                (if taken { g::GASLIMIT } else { g::TIMESTAMP }) + g::PUSHN + g::JUMPI + land,
                 Fusion::None,
             ));
             seqs.push((
@@ -1634,7 +1678,7 @@ fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
                     Op(STOP),
                 ],
                 2 * cdl + g::EQ + g::PUSHN + g::JUMPI + land,
-                Fusion::None,
+                Fusion::Any,
             ));
             seqs.push((
                 format!("ISZERO+{push_name}+JUMPI taken={taken}"),
@@ -1649,7 +1693,7 @@ fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
                     Op(STOP),
                 ],
                 cdl + g::ISZERO + g::PUSHN + g::JUMPI + land,
-                Fusion::None,
+                Fusion::Any,
             ));
         }
     }
@@ -1673,11 +1717,19 @@ fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
                     ),
                 }
             }
-            let runs: Vec<(Path, Run)> = paths_for(fork)
+            let mut paths = paths_for(fork);
+            paths.push(Path::FastUnfused);
+            let runs: Vec<(Path, Run)> = paths
                 .into_iter()
                 .map(|path| (path, run(fork, &code, path)))
                 .collect();
             for (path, r) in &runs {
+                if *path == Path::FastUnfused {
+                    assert!(
+                        !r.had_block_table,
+                        "{label} on {fork:?}: FastUnfused unexpectedly populated a block table"
+                    );
+                }
                 if r.consumed != *expected || !r.result.is_success() {
                     failures.push(format!(
                         "{label} on {fork:?} via {path:?}: consumed {} ({:?}), gas_cost says \

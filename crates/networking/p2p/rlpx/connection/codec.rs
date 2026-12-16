@@ -29,6 +29,14 @@ use tokio_util::codec::{Decoder, Encoder, Framed};
 // Taken from https://github.com/ethereum/go-ethereum/blob/82e963e5c981e36dc4b607dd0685c64cf4aabea8/p2p/rlpx/rlpx.go#L152
 const MAX_MESSAGE_SIZE: u32 = 0xFFFFFF;
 
+/// Cap incremental buffer reservation per `Decoder::decode` call so a 32-byte header
+/// advertising a 16 MiB frame cannot eagerly allocate 16 MiB before payload bytes arrive.
+const MAX_DECODE_RESERVE_STEP: usize = 64 * 1024;
+
+/// Once the read buffer drains after a frame, replace it if its retained capacity exceeds
+/// this threshold so a single large frame does not permanently pin megabytes on an idle peer.
+const MAX_IDLE_BUFFER_CAPACITY: usize = 256 * 1024;
+
 type Aes256Ctr64BE = ctr::Ctr64BE<aes::Aes256>;
 
 /// A request id is forgotten once this many newer requests were sent: requests are answered
@@ -142,6 +150,11 @@ impl Decoder for RLPxCodec {
 
     type Error = PeerConnectionError;
 
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::indexing_slicing
+    )]
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
         let mac_aes_cipher = Aes256Enc::new_from_slice(&self.mac_key.0)?;
 
@@ -212,11 +225,10 @@ impl Decoder for RLPxCodec {
         let total_message_size = (32 + padded_size + 16) as usize;
 
         if src.len() < total_message_size {
-            // The full string has not yet arrived.
-            //
-            // We reserve more space in the buffer. This is not strictly
-            // necessary, but is a good idea performance-wise.
-            src.reserve(total_message_size - src.len());
+            // The full frame has not yet arrived. Reserve at most one bounded chunk so a
+            // 32-byte header declaring a 16 MiB frame cannot force an eager 16 MiB
+            // allocation before payload bytes actually arrive over the socket.
+            src.reserve((total_message_size - src.len()).min(MAX_DECODE_RESERVE_STEP));
 
             // We inform the Framed that we need more bytes to form the next
             // frame.
@@ -232,6 +244,9 @@ impl Decoder for RLPxCodec {
             })?
             .to_vec();
         src.advance(total_message_size);
+        if src.is_empty() && src.capacity() > MAX_IDLE_BUFFER_CAPACITY {
+            *src = BytesMut::new();
+        }
 
         // The buffer contains the full message and will be consumed; update the ingress_mac and aes values
         self.ingress_mac = temp_ingress_mac.clone();
@@ -305,6 +320,7 @@ impl Decoder for RLPxCodec {
 impl Encoder<rlpx::Message> for RLPxCodec {
     type Error = PeerConnectionError;
 
+    #[allow(clippy::as_conversions)]
     fn encode(&mut self, message: rlpx::Message, buffer: &mut BytesMut) -> Result<(), Self::Error> {
         if let Some(id) = message.routed_request_id() {
             self.awaited_responses.insert(id);
@@ -611,5 +627,88 @@ mod tests {
         assert!(!awaited.take(0));
         assert!(awaited.take(MAX_AWAITED_RESPONSES as u64));
         assert!(awaited.take(1));
+    }
+
+    #[test]
+    fn large_frame_header_does_not_eagerly_reserve_16mib() {
+        let (mut a, mut b) = codec_pair();
+
+        // Construct a valid encrypted+MAC'd 32-byte header declaring a ~16 MiB frame
+        // (0xFFFFF0 is the largest 16-byte-aligned frame_size <= MAX_MESSAGE_SIZE).
+        let advertised_size: u32 = 0xFFFFF0;
+        let size_bytes = advertised_size.to_be_bytes();
+        let mut header = Vec::with_capacity(16);
+        header.extend_from_slice(&size_bytes[1..4]);
+        (0_u8, 0_u8).encode(&mut header);
+        header.resize(16, 0);
+
+        let mut sealed = BytesMut::new();
+        a.seal_frame(header, Vec::new(), &mut sealed)
+            .expect("seal header");
+        let mut src = BytesMut::from(&sealed[..32]);
+
+        let decoded = b
+            .decode(&mut src)
+            .expect("incomplete frame should not error");
+        assert!(decoded.is_none());
+        assert!(
+            src.capacity() <= 128 * 1024,
+            "32-byte 16 MiB header must not eagerly reserve 16 MiB (capacity was {})",
+            src.capacity()
+        );
+    }
+
+    #[test]
+    fn multi_megabyte_frame_decodes_incrementally_and_reclaims_idle_capacity() {
+        let (mut a, mut b) = codec_pair();
+
+        // Build an incompressible ~2 MiB message so the sealed wire frame exceeds
+        // MAX_IDLE_BUFFER_CAPACITY (256 KiB) by a wide margin.
+        let block_hashes: Vec<H256> = (0u64..65_536)
+            .map(|i| H256(keccak_hash(i.to_be_bytes())))
+            .collect();
+        let expected_len = block_hashes.len();
+        let mut wire = BytesMut::new();
+        a.encode(
+            Message::GetBlockAccessLists(GetBlockAccessLists {
+                id: 77,
+                block_hashes,
+            }),
+            &mut wire,
+        )
+        .expect("encode large frame");
+        assert!(
+            wire.len() > 2 * 1024 * 1024,
+            "test frame should be > 2 MiB, got {} bytes",
+            wire.len()
+        );
+
+        // Stream the frame in 64 KiB chunks into the decoder buffer.
+        let mut src = BytesMut::new();
+        let chunks: Vec<&[u8]> = wire.chunks(64 * 1024).collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            src.extend_from_slice(chunk);
+            let res = b.decode(&mut src).expect("decode chunk");
+            if idx + 1 < chunks.len() {
+                assert!(
+                    res.is_none(),
+                    "frame should not complete before final chunk"
+                );
+            } else {
+                match res {
+                    Some(Message::GetBlockAccessLists(msg)) => {
+                        assert_eq!(msg.id, 77);
+                        assert_eq!(msg.block_hashes.len(), expected_len);
+                    }
+                    other => panic!("expected decoded GetBlockAccessLists, got {other:?}"),
+                }
+            }
+        }
+        assert!(src.is_empty());
+        assert!(
+            src.capacity() <= MAX_IDLE_BUFFER_CAPACITY,
+            "idle buffer capacity must be reclaimed after large frame (capacity was {})",
+            src.capacity()
+        );
     }
 }

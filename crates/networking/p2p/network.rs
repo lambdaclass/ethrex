@@ -12,6 +12,7 @@ use crate::{
         message::Message,
         p2p::SUPPORTED_SNAP_CAPABILITIES,
     },
+    snap::telemetry::{SNAP_TELEMETRY, SnapTelemetrySnapshot},
     tx_broadcaster::{TxBroadcaster, TxBroadcasterError},
     types::{INITIAL_ENR_SEQ, NetworkConfig, Node, NodeError, NodeRecord, SharedLocalNode},
 };
@@ -263,6 +264,12 @@ pub async fn start_network(
     // decides what the node announces, discovery only republishes.
     let fork_id_rx = spawn_fork_id_publisher(&context, initial_fork_id);
 
+    #[cfg(feature = "ethrexdb")]
+    let seed_snap = context.storage.is_inline_merkle_v2()
+        && (config.discv4_enabled || config.discv5_enabled)
+        && context.storage.get_chain_config().chain_id == 1
+        && !context.blockchain.is_synced()
+        && !std::env::var("ETHREXDB_SNAP_DNS").is_ok_and(|v| v == "0");
     DiscoveryServer::spawn(
         context.local_node.clone(),
         local_node_record,
@@ -279,6 +286,18 @@ pub async fn start_network(
         error!("Failed to start discovery server: {e}");
     })?;
 
+    #[cfg(feature = "ethrexdb")]
+    if seed_snap {
+        let table = context.table.clone();
+        let blockchain = context.blockchain.clone();
+        let shutdown = context.shutdown.clone();
+        context.tracker.spawn(async move {
+            tokio::select! {
+                _ = shutdown.cancelled() => {},
+                _ = crate::discovery::snap_dns::bootstrap_and_maintain(table, blockchain) => {},
+            }
+        });
+    }
     context.tracker.spawn(serve_p2p_requests(context.clone()));
 
     Ok(())
@@ -372,13 +391,17 @@ impl PhaseCounters {
     }
 }
 
+#[allow(clippy::as_conversions)]
 pub async fn periodically_show_peer_stats_during_syncing(
     blockchain: Arc<Blockchain>,
     peer_table: &PeerTable,
 ) {
     let start = std::time::Instant::now();
+    let sync_start_telemetry = SNAP_TELEMETRY.snapshot();
     let mut previous_step = CurrentStepValue::None;
     let mut phase_start_time = std::time::Instant::now();
+    let mut last_interval_time = std::time::Instant::now();
+    let mut prev_telemetry = sync_start_telemetry;
     let mut sync_started_logged = false;
 
     // Track metrics at phase start for phase summaries
@@ -393,7 +416,10 @@ pub async fn periodically_show_peer_stats_during_syncing(
                 return;
             }
             // Log sync complete summary
-            let total_elapsed = format_duration(start.elapsed());
+            let total_duration = start.elapsed();
+            let total_elapsed = format_duration(total_duration);
+            let final_telemetry = SNAP_TELEMETRY.snapshot();
+            let total_report = final_telemetry.report_since(&sync_start_telemetry, total_duration);
             let headers_downloaded = METRICS.downloaded_headers.get();
             let accounts_downloaded = METRICS.downloaded_account_tries.load(Ordering::Relaxed);
             let storage_downloaded = METRICS.storage_leaves_downloaded.get();
@@ -429,11 +455,28 @@ pub async fn periodically_show_peer_stats_during_syncing(
             );
             info!("│ {:<76}│", headers_accounts);
             let storage_bytecodes = format!(
-                "  Storage: {:<14} │  Bytecodes: {}",
+                "  Unique slots: {:<10} │  Dedup slots: {} │ Bytecodes: {}",
                 format_thousands(storage_downloaded),
+                format_thousands(total_report.shared_root_dedup_slots),
                 format_thousands(bytecodes_downloaded)
             );
             info!("│ {:<76}│", storage_bytecodes);
+            let rates_line = format!(
+                "  Rates: {} B/s net │ {} unique/s │ {} persisted/s",
+                format_thousands(total_report.network_bytes_per_sec),
+                format_thousands(total_report.unique_verified_slots_per_sec),
+                format_thousands(total_report.persisted_slots_per_sec),
+            );
+            info!("│ {:<76}│", rates_line);
+            let timing_line = format!(
+                "  Time(ms): wait_peer={} verify={} disk={} rebuild={} heal={}",
+                total_report.wait_peer_ms,
+                total_report.verify_cpu_ms,
+                total_report.disk_write_ms,
+                total_report.rebuild_ms,
+                total_report.healing_ms,
+            );
+            info!("│ {:<76}│", timing_line);
             let healed = format!(
                 "  Healed: {} state paths + {} storage accounts",
                 format_thousands(healed_accounts),
@@ -442,6 +485,20 @@ pub async fn periodically_show_peer_stats_during_syncing(
             info!("│ {:<76}│", healed);
             info!(
                 "╰──────────────────────────────────────────────────────────────────────────────╯"
+            );
+            info!(
+                network_bytes_per_sec = total_report.network_bytes_per_sec,
+                unique_verified_slots_per_sec = total_report.unique_verified_slots_per_sec,
+                persisted_slots_per_sec = total_report.persisted_slots_per_sec,
+                shared_root_dedup_slots = total_report.shared_root_dedup_slots,
+                wait_peer_ms = total_report.wait_peer_ms,
+                verify_cpu_ms = total_report.verify_cpu_ms,
+                disk_write_ms = total_report.disk_write_ms,
+                rebuild_ms = total_report.rebuild_ms,
+                healing_ms = total_report.healing_ms,
+                hedges_triggered = total_report.hedges_triggered,
+                hedges_won = total_report.hedges_won,
+                "Snap sync final separated telemetry"
             );
             return;
         }
@@ -542,6 +599,9 @@ pub async fn periodically_show_peer_stats_during_syncing(
         // Log phase-specific progress update
         let phase_elapsed = phase_start_time.elapsed();
         let total_elapsed = format_duration(start.elapsed());
+        let telemetry_now_ts = std::time::Instant::now();
+        let interval_elapsed = telemetry_now_ts.saturating_duration_since(last_interval_time);
+        let current_telemetry = SNAP_TELEMETRY.snapshot();
 
         log_phase_progress(
             current_step,
@@ -551,6 +611,7 @@ pub async fn periodically_show_peer_stats_during_syncing(
             &prev_interval,
         )
         .await;
+        log_separated_telemetry_interval(&current_telemetry, &prev_telemetry, interval_elapsed);
 
         // Push progress + peer health to Prometheus
         #[cfg(feature = "metrics")]
@@ -568,8 +629,10 @@ pub async fn periodically_show_peer_stats_during_syncing(
             ethrex_metrics::sync::METRICS_SYNC.set_inflight_requests(inflight);
         }
 
-        // Update previous interval counters for next rate calculation
+        // Update previous interval counters using the exact snapshot timestamp to prevent clock skew.
         prev_interval = PhaseCounters::capture_current();
+        prev_telemetry = current_telemetry;
+        last_interval_time = telemetry_now_ts;
 
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
@@ -672,6 +735,7 @@ async fn phase_metrics(step: CurrentStepValue, phase_start: &PhaseCounters) -> S
 /// Interval in seconds between progress updates
 const PROGRESS_INTERVAL_SECS: u64 = 30;
 
+#[allow(clippy::as_conversions)]
 async fn log_phase_progress(
     step: CurrentStepValue,
     phase_elapsed: Duration,
@@ -836,9 +900,32 @@ async fn log_phase_progress(
     }
 }
 
+fn log_separated_telemetry_interval(
+    current: &SnapTelemetrySnapshot,
+    previous: &SnapTelemetrySnapshot,
+    elapsed: Duration,
+) {
+    let report = current.report_since(previous, elapsed);
+    info!(
+        network_bytes_per_sec = report.network_bytes_per_sec,
+        unique_verified_slots_per_sec = report.unique_verified_slots_per_sec,
+        persisted_slots_per_sec = report.persisted_slots_per_sec,
+        shared_root_dedup_slots = report.shared_root_dedup_slots,
+        wait_peer_ms = report.wait_peer_ms,
+        verify_cpu_ms = report.verify_cpu_ms,
+        disk_write_ms = report.disk_write_ms,
+        rebuild_ms = report.rebuild_ms,
+        healing_ms = report.healing_ms,
+        hedges_triggered = report.hedges_triggered,
+        hedges_won = report.hedges_won,
+        "Snap sync separated telemetry"
+    );
+}
+
 /// Push snap sync progress to Prometheus gauges (from METRICS atomics).
 /// Called each polling cycle. Rates are NOT computed here — use rate() in Grafana.
 #[cfg(feature = "metrics")]
+#[allow(clippy::as_conversions)]
 fn push_sync_prometheus_metrics(step: CurrentStepValue) {
     use ethrex_metrics::sync::METRICS_SYNC;
     use std::sync::atomic::Ordering::Relaxed;
@@ -908,6 +995,7 @@ fn push_sync_prometheus_metrics(step: CurrentStepValue) {
     }
 }
 
+#[allow(clippy::as_conversions)]
 fn progress_bar(percentage: f64, width: usize) -> String {
     let clamped_percentage = percentage.clamp(0.0, 100.0);
     let filled = ((clamped_percentage / 100.0) * width as f64) as usize;

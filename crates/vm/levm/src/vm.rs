@@ -1470,6 +1470,10 @@ pub struct VM<'a> {
     /// demand execution (keeps EIP-7702 authority cache insertions in the bounded probationary
     /// tier so speculative runs cannot evict demand-verified authorities).
     pub speculative: bool,
+    /// Pre-refund, pre-EIP-7623-floor gas consumed by the transaction (`intrinsic + execution`),
+    /// populated by `DefaultHook::finalize_execution` so speculative discovery yield gates can
+    /// separate actual EVM execution work from calldata gas floors without touching the hot loop.
+    pub pre_floor_gas_used: Option<u64>,
 
     /// Whether the top-level call-frame backup must be PRESERVED (deep-cloned) on the
     /// revert / invalid-tx paths because a `BackupHook` will read it in `finalize_execution`
@@ -2067,6 +2071,7 @@ impl<'a> VM<'a> {
             cancel_check: None,
             cancel_atomic: None,
             speculative: false,
+            pre_floor_gas_used: None,
             preserve_top_level_backup,
             root_revert_refunded_gas: None,
             state_gas_used: 0,
@@ -3726,6 +3731,7 @@ impl<'a> VM<'a> {
         // used before refunds. The EIP-7623 calldata floor then applies to the frame
         // and signature data: the mandatory costs are always charged, and the data
         // cost is floored against what execution actually consumed.
+        self.pre_floor_gas_used = Some(total_gas_used);
         let mandatory_gas = frame_tx.mandatory_gas();
         let applied_refund = self
             .substate
@@ -4434,9 +4440,6 @@ impl<'a> VM<'a> {
         let mut error = OnceCell::<VMError>::new();
         let opcode_table = self.opcode_table;
         let has_push0 = self.env.config.fork >= Fork::Shanghai;
-        if has_push0 {
-            self.ensure_current_frame_basic_blocks();
-        }
         let cancel_check = self.cancel_check;
         let cancel_atomic = self.cancel_atomic;
         let mut progress_countdown: u32 = if cancel_atomic.is_some_and(|a| a.has_progress()) {
@@ -4448,6 +4451,9 @@ impl<'a> VM<'a> {
         let debug_enabled = self.debug_mode.enabled;
         #[cfg(not(feature = "debug"))]
         let debug_enabled = false;
+        if has_push0 && !debug_enabled {
+            self.ensure_current_frame_basic_blocks();
+        }
         // Disable jump superinstruction fusion when cancellation is installed so every taken
         // `JUMP`/`JUMPI` polls cancellation cleanly in `run_dispatch_fast`.
         let allow_jump_fusion = !debug_enabled && cancel_check.is_none() && cancel_atomic.is_none();
@@ -4463,7 +4469,7 @@ impl<'a> VM<'a> {
                 let mut gas = frame.gas_remaining;
                 let bytecode = &frame.bytecode;
                 let raw_buf = bytecode.dispatch_buf();
-                let bb_table = if has_push0 {
+                let bb_table = if has_push0 && !debug_enabled {
                     frame.basic_blocks.as_ref().map(|h| h.as_table())
                 } else {
                     None
@@ -4472,9 +4478,18 @@ impl<'a> VM<'a> {
                 let vals = &mut frame.stack.values.0;
                 let memory = &mut frame.memory;
                 let to = &frame.to.0;
+                let origin = &self.env.origin.0;
                 let msg_sender = &frame.msg_sender.0;
                 let msg_value = &frame.msg_value;
+                let gas_price = &self.env.gas_price;
+                let chain_id = &self.env.chain_id;
+                let base_fee = &self.env.base_fee_per_gas;
+                let block_number = self.env.block_number;
                 let calldata = &frame.calldata;
+                let (cd_ptr, cd_len) = match calldata {
+                    crate::memory::CallData::Owned(b) => (b.as_ptr(), b.len()),
+                    crate::memory::CallData::CallerMemory(_) => (core::ptr::null(), calldata.len()),
+                };
                 let sub_return_data = &frame.sub_return_data;
 
                 let exit = loop {
@@ -4487,8 +4502,8 @@ impl<'a> VM<'a> {
                     pc = pc_of_current_op + 1;
 
                     match opcode {
-                        // Quickened fused basic-block sentinel (0xEE): single gas + stack check
-                        // for the entire block; returns updated `(pc, sp)` directly in registers.
+                        // Quickened compiled basic-block sentinel (0xEE): single gas + stack check
+                        // for the entire block; runs pre-decoded micro-ops and terminator.
                         crate::basic_block::FUSED_BLOCK_SENTINEL if has_push0 => {
                             if let Some(table) = bb_table
                                 && let Some(bb) = table.get(pc_of_current_op)
@@ -4497,43 +4512,127 @@ impl<'a> VM<'a> {
                                 if gas >= i64::from(bb.gas)
                                     && stack_len >= usize::from(bb.min_stack)
                                     && stack_len + usize::from(bb.max_growth) <= STACK_LIMIT
+                                    && (allow_jump_fusion
+                                        || bb.term_kind == crate::basic_block::TERM_FALLTHROUGH
+                                        || bb.term_pc_off > 0)
                                 {
-                                    gas -= i64::from(bb.gas);
                                     let fused_env = crate::basic_block::FusedBlockEnv {
                                         to,
+                                        origin,
                                         msg_sender,
                                         msg_value,
-                                        calldata_len: calldata.len(),
+                                        gas_price,
+                                        chain_id,
+                                        base_fee,
+                                        block_number,
+                                        calldata_ptr: cd_ptr,
+                                        calldata_len: cd_len,
                                         bytecode_len: bytecode.len(),
                                         sub_return_data_len: sub_return_data.len(),
-                                        memory_len: memory.len(),
                                     };
                                     #[expect(
                                         unsafe_code,
                                         reason = "stack_len >= min_stack, stack_len + max_growth <= STACK_LIMIT, and bb range validated above"
                                     )]
-                                    {
-                                        (pc, sp) = unsafe {
-                                            crate::basic_block::execute_fused_block_regs(
-                                                vals,
-                                                raw_buf,
-                                                &fused_env,
-                                                pc_of_current_op,
-                                                bb.end_pc as usize,
-                                                sp,
-                                            )
+                                    let (body_exit, term_eval) = unsafe {
+                                        let res = crate::basic_block::execute_compiled_block_body(
+                                            vals.as_mut_ptr(),
+                                            memory,
+                                            table,
+                                            &bb,
+                                            &fused_env,
+                                            pc_of_current_op,
+                                            sp,
+                                        );
+                                        let term = if let crate::basic_block::CompiledBodyExit::Done(
+                                            new_sp,
+                                        ) = res
+                                            && bb.term_kind != crate::basic_block::TERM_FALLTHROUGH
+                                            && allow_jump_fusion
+                                        {
+                                            Some(crate::basic_block::eval_block_terminator(
+                                                vals, &bb, new_sp,
+                                            ))
+                                        } else {
+                                            None
                                         };
+                                        (res, term)
+                                    };
+                                    match body_exit {
+                                        crate::basic_block::CompiledBodyExit::Done(new_sp) => {
+                                            #[cfg(test)]
+                                            crate::basic_block::test_probe::record(|p| {
+                                                p.blocks_executed += 1;
+                                                p.completed_blocks += 1;
+                                                p.record_completed_start_pc(pc_of_current_op);
+                                                if term_eval.is_some() {
+                                                    p.terminators_evaluated += 1;
+                                                }
+                                            });
+                                            gas -= i64::from(bb.body_gas);
+                                            if let Some((take, post_sp)) = term_eval {
+                                                sp = post_sp;
+                                                gas -= i64::from(bb.term_gas);
+                                                pc = if take {
+                                                    bb.term_target_pc as usize
+                                                } else {
+                                                    bb.end_pc as usize
+                                                };
+                                            } else {
+                                                sp = new_sp;
+                                                pc = if bb.term_kind
+                                                    == crate::basic_block::TERM_FALLTHROUGH
+                                                {
+                                                    bb.end_pc as usize
+                                                } else {
+                                                    pc_of_current_op + usize::from(bb.term_pc_off)
+                                                };
+                                            }
+                                            continue;
+                                        }
+                                        crate::basic_block::CompiledBodyExit::MemGrow {
+                                            sp: new_sp,
+                                            op_pc,
+                                            gas_spent,
+                                            is_mstore,
+                                        } => {
+                                            #[cfg(test)]
+                                            crate::basic_block::test_probe::record(|p| {
+                                                p.blocks_executed += 1;
+                                                p.mem_grow_bailouts += 1;
+                                            });
+                                            sp = new_sp;
+                                            gas -= i64::from(gas_spent);
+                                            pc = op_pc + 1;
+                                            break InnerExit::SlowOp(if is_mstore {
+                                                0x52
+                                            } else {
+                                                0x51
+                                            });
+                                        }
+                                        crate::basic_block::CompiledBodyExit::CalldataBail {
+                                            sp: new_sp,
+                                            op_pc,
+                                            gas_spent,
+                                        } => {
+                                            #[cfg(test)]
+                                            crate::basic_block::test_probe::record(|p| {
+                                                p.blocks_executed += 1;
+                                                p.calldata_bailouts += 1;
+                                            });
+                                            sp = new_sp;
+                                            gas -= i64::from(gas_spent);
+                                            pc = op_pc + 1;
+                                            break InnerExit::SlowOp(0x35);
+                                        }
                                     }
-                                    continue;
                                 }
-                                #[expect(
-                                    unsafe_code,
-                                    reason = "pc_of_current_op bounded by padded bytecode len"
-                                )]
-                                let raw_op = unsafe { *raw_buf.get_unchecked(pc_of_current_op) };
+                                let raw_op =
+                                    raw_buf.get(pc_of_current_op).copied().unwrap_or(opcode);
                                 break InnerExit::SlowOp(raw_op);
                             }
-                            break InnerExit::SlowOp(opcode);
+                            let raw_op = raw_buf.get(pc_of_current_op).copied().unwrap_or(opcode);
+                            break InnerExit::SlowOp(raw_op);
                         }
                         // STOP (0x00)
                         0x00 => break InnerExit::Stop,
@@ -4581,11 +4680,11 @@ impl<'a> VM<'a> {
                                     sp -= 1;
                                     #[expect(
                                         unsafe_code,
-                                        reason = "imm + 32 <= memory.len() and sp < STACK_LIMIT checked"
+                                        reason = "imm + 32 <= memory.len(), cached_base refreshed at loop entry, and sp < STACK_LIMIT checked"
                                     )]
                                     unsafe {
                                         vals.get_unchecked_mut(sp)
-                                            .write(memory.load_word_in_bounds(imm));
+                                            .write(memory.load_word_cached(imm));
                                     }
                                     continue;
                                 }
@@ -4598,11 +4697,11 @@ impl<'a> VM<'a> {
                                 {
                                     #[expect(
                                         unsafe_code,
-                                        reason = "sp < STACK_LIMIT and imm + 32 <= memory.len() checked"
+                                        reason = "sp < STACK_LIMIT, imm + 32 <= memory.len(), and cached_base refreshed at loop entry"
                                     )]
                                     unsafe {
                                         let val = vals.get_unchecked(sp).assume_init();
-                                        memory.store_word_in_bounds(imm, val);
+                                        memory.store_word_cached(imm, val);
                                     }
                                     gas -= 6;
                                     pc += 2;
@@ -5017,10 +5116,10 @@ impl<'a> VM<'a> {
                                     gas -= 3;
                                     #[expect(
                                         unsafe_code,
-                                        reason = "offset + 32 <= memory.len() checked"
+                                        reason = "offset + 32 <= memory.len() and cached_base refreshed at loop entry"
                                     )]
                                     {
-                                        *top = unsafe { memory.load_word_in_bounds(offset) };
+                                        *top = unsafe { memory.load_word_cached(offset) };
                                     }
                                     continue;
                                 }
@@ -5043,11 +5142,11 @@ impl<'a> VM<'a> {
                                 {
                                     #[expect(
                                         unsafe_code,
-                                        reason = "sp + 1 < STACK_LIMIT and offset + 32 <= memory.len() checked"
+                                        reason = "sp + 1 < STACK_LIMIT, offset + 32 <= memory.len(), and cached_base refreshed at loop entry"
                                     )]
                                     unsafe {
                                         let value = vals.get_unchecked(sp + 1).assume_init();
-                                        memory.store_word_in_bounds(offset, value);
+                                        memory.store_word_cached(offset, value);
                                     }
                                     gas -= 3;
                                     sp += 2;
@@ -5160,7 +5259,10 @@ impl<'a> VM<'a> {
                             }
                             break InnerExit::SlowOp(opcode);
                         }
-                        _ => break InnerExit::SlowOp(opcode),
+                        _ => {
+                            let raw_op = raw_buf.get(pc_of_current_op).copied().unwrap_or(opcode);
+                            break InnerExit::SlowOp(raw_op);
+                        }
                     }
                 };
                 (exit, pc, sp, gas)
@@ -6645,6 +6747,7 @@ impl<'a> VM<'a> {
             cancel_check: None,
             cancel_atomic: None,
             speculative: false,
+            pre_floor_gas_used: None,
             #[cfg(all(
                 feature = "nightly-tco",
                 not(feature = "perf_opcode_timings"),

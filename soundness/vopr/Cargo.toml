@@ -1,0 +1,31 @@
+[package]
+name = "ethrex-soundness-vopr"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "ethrex-vopr"
+path = "src/main.rs"
+
+[dependencies]
+bytes.workspace = true
+ethrex-blockchain.workspace = true
+ethrex-common.workspace = true
+ethrex-crypto.workspace = true
+ethrex-guest-program = { path = "../../crates/guest-program" }
+ethrex-rlp.workspace = true
+ethrex-soundness-parallel-equiv = { path = "../parallel_equiv" }
+ethrex-storage = { path = "../../crates/storage", features = ["rocksdb", "testing"] }
+ethrex-trie.workspace = true
+ethrex-vm.workspace = true
+secp256k1.workspace = true
+spawned-concurrency.workspace = true
+spawned-rt.workspace = true
+spawned-test.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

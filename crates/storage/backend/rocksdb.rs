@@ -1298,6 +1298,20 @@ fn batched_read_opts_no_cache() -> &'static ReadOptions {
 /// `rocksdb_writeoptions_t` allocation + free.
 static DEFAULT_WRITE_OPTS: LazyLock<WriteOptions> = LazyLock::new(WriteOptions::default);
 
+/// Eagerly initializes process-wide RocksDB `ReadOptions`/`WriteOptions` statics so the first
+/// `engine_newPayload` incurs zero lazy option allocation stalls without eagerly spawning the
+/// fallback `rocksdb-read` pool (registered persistent pools run batched reads inline).
+pub(crate) fn warm_up_runtime() {
+    std::hint::black_box(&*DEFAULT_READ_OPTS);
+    std::hint::black_box(&*DEFAULT_READ_OPTS_NO_CACHE);
+    std::hint::black_box(&*DEFAULT_WRITE_OPTS);
+    #[cfg(feature = "rocksdb-io-uring")]
+    {
+        std::hint::black_box(&*BATCHED_READ_OPTS);
+        std::hint::black_box(&*BATCHED_READ_OPTS_NO_CACHE);
+    }
+}
+
 /// Column families pre-resolved at DB open time, ordered with the hottest state/trie tables first.
 const CACHED_TABLES: [&str; 22] = [
     STORAGE_FLATKEYVALUE,
@@ -2935,6 +2949,13 @@ impl RocksDBBackend {
         Self::open_inner(path, block_cache_size, false)
     }
 
+    #[cfg(feature = "ethrexdb")]
+    pub(crate) fn sync_wal(&self) -> Result<(), StoreError> {
+        self.db
+            .flush_wal(true)
+            .map_err(|e| StoreError::Custom(format!("RocksDB flush_wal failed: {e}")))
+    }
+
     #[cfg(test)]
     pub(crate) fn open_with_stats_for_test(
         path: impl AsRef<Path>,
@@ -2943,11 +2964,7 @@ impl RocksDBBackend {
         Self::open_inner(path, block_cache_size, true)
     }
 
-    fn open_inner(
-        path: impl AsRef<Path>,
-        block_cache_size: usize,
-        force_statistics: bool,
-    ) -> Result<Self, StoreError> {
+    pub(crate) fn validate_block_cache_size(block_cache_size: usize) -> Result<(), StoreError> {
         if block_cache_size == 0 {
             return Err(StoreError::Custom(
                 "RocksDB block_cache_size must be greater than 0".to_string(),
@@ -2958,6 +2975,15 @@ impl RocksDBBackend {
                 "RocksDB block_cache_size ({block_cache_size}) exceeds maximum supported size ({MAX_VALID_ROCKSDB_BLOCK_CACHE_SIZE})"
             )));
         }
+        Ok(())
+    }
+
+    fn open_inner(
+        path: impl AsRef<Path>,
+        block_cache_size: usize,
+        force_statistics: bool,
+    ) -> Result<Self, StoreError> {
+        Self::validate_block_cache_size(block_cache_size)?;
         let memory_limit = detected_memory_limit_bytes();
         let cold_cache_bytes = cold_block_cache_bytes(block_cache_size, memory_limit);
         // Rocksdb optimizations options
@@ -3652,6 +3678,12 @@ impl StorageBackend for RocksDBBackend {
 
     fn has_read_cache(&self) -> bool {
         true
+    }
+
+    #[inline]
+    fn contains_raw_code_typed(&self, code_hash: &[u8; 32]) -> Option<bool> {
+        self.get_pinned_with(ACCOUNT_CODES, code_hash, &mut |_| ())
+            .ok()
     }
 
     fn db_stats(&self) -> Option<crate::api::RocksDbStats> {

@@ -12,6 +12,8 @@ members = [
     "drift_guard",
     "tla",
     "parallel_equiv",
+    "backend_equiv",
+    "vopr",
 ]
 
 [workspace.package]
@@ -21,16 +23,17 @@ authors = ["LambdaClass"]
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-ethrex-blockchain = { path = "../crates/blockchain" }
+ethrex-blockchain = { path = "../crates/blockchain", features = ["ethrexdb"] }
 ethrex-common = { path = "../crates/common" }
 ethrex-crypto = { path = "../crates/common/crypto" }
+ethrex-guest-program = { path = "../crates/guest-program" }
 ethrex-levm = { path = "../crates/vm/levm" }
 ethrex-p2p = { path = "../crates/networking/p2p" }
 ethrex-rlp = { path = "../crates/common/rlp" }
 ethrex-rpc = { path = "../crates/networking/rpc" }
-ethrex-storage = { path = "../crates/storage", features = ["rocksdb"] }
+ethrex-storage = { path = "../crates/storage", features = ["rocksdb", "ethrexdb"] }
 ethrex-trie = { path = "../crates/common/trie" }
-ethrex-vm = { path = "../crates/vm" }
+ethrex-vm = { path = "../crates/vm", features = ["ethrexdb"] }
 
 bytes = "1.6.0"
 proc-macro2 = "1.0"
@@ -38,15 +41,24 @@ quote = "1.0"
 rustc-hash = "2.1.1"
 secp256k1 = { version = "0.30.0", default-features = false, features = ["global-context", "recovery", "rand"] }
 serde_json = "1.0.117"
+spawned-concurrency = { version = "0.9.2", features = ["introspection"] }
+spawned-rt = "0.9.2"
+spawned-test = "0.9.2"
 syn = { version = "2.0", features = ["full", "visit"] }
 tempfile = "3.8"
 tokio = { version = "1.41.1", features = ["full"] }
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(spawned_sim)'] }
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
 redundant_clone = "warn"
 
 [profile.dev.package.ethrex-soundness-tla]
+opt-level = 2
+
+[profile.dev.package.ethrex-soundness-vopr]
 opt-level = 2
 
 [patch.crates-io]

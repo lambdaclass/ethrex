@@ -202,6 +202,55 @@ pub trait VmDatabase: Send + Sync + DynClone {
             ),
         ))
     }
+
+    fn supports_ira_read_arena(&self) -> bool {
+        false
+    }
+
+    fn ira_arena_recommended(&self) -> bool {
+        false
+    }
+
+    fn prepare_ira_primary(
+        &self,
+        _accounts: &[Address],
+        _slots: &[(Address, H256)],
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, EvmError> {
+        Ok(ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO)
+    }
+
+    fn prepare_ira_from_bal(
+        &self,
+        _bal: &ethrex_common::types::block_access_list::BlockAccessList,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, EvmError> {
+        Ok(false)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn get_mixed_state_batch_counted_with_root_hints(
+        &self,
+        _accounts: &[Address],
+        _slots: &[(Address, H256)],
+        _measure_io: bool,
+        _cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<
+        Option<(
+            Vec<VmAccountStateWithRootHint>,
+            Vec<Option<U256>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        )>,
+        EvmError,
+    > {
+        Ok(None)
+    }
+
+    fn cancel_ira_arena(&self) {}
+
+    fn is_ira_arena_cancelled(&self) -> bool {
+        false
+    }
 }
 
 dyn_clone::clone_trait_object!(VmDatabase);

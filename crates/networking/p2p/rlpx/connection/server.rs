@@ -39,7 +39,7 @@ use crate::{
         message::{EthCapVersion, SnapCapVersion},
         p2p::{
             self, Capability, DisconnectMessage, DisconnectReason, PingMessage, PongMessage,
-            SUPPORTED_ETH_CAPABILITIES, advertised_snap_capabilities,
+            SUPPORTED_ETH_CAPABILITIES, advertised_snap_capabilities_for_store,
         },
         serving_limiter::{BlockingRunError, BlockingServingLimiter},
         snap::{Snap2BlockAccessLists, Snap2GetBlockAccessLists, TrieNodes},
@@ -240,14 +240,21 @@ impl PeerConnection {
     }
 
     pub fn spawn_as_initiator(context: P2PContext, node: &Node) -> PeerConnection {
+        Self::spawn_outbound(context, node, None)
+    }
+
+    pub(crate) fn spawn_outbound(
+        context: P2PContext,
+        node: &Node,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> PeerConnection {
         let state = ConnectionState::Initiator(Initiator {
             context,
             node: node.clone(),
         });
-        // Outbound dials are not admission-capped (we initiate them); inbound is the attack surface.
         let connection = PeerConnectionServer {
             state,
-            _admission_permit: None,
+            _admission_permit: permit,
         };
         Self {
             handle: connection.start(),
@@ -273,11 +280,25 @@ impl PeerConnection {
             .map_err(|err| PeerConnectionError::InternalError(err.to_string()))
     }
 
+    #[allow(clippy::expect_used)]
     pub async fn outgoing_request(
         &mut self,
         message: Message,
         timeout: Duration,
     ) -> Result<Message, PeerConnectionError> {
+        struct CancelGuard {
+            handle: ActorRef<PeerConnectionServer>,
+            id: u64,
+            armed: bool,
+        }
+        impl Drop for CancelGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = self.handle.request_timeout(self.id);
+                }
+            }
+        }
+
         let id = message
             .request_id()
             .expect("Cannot wait on request without id");
@@ -287,11 +308,24 @@ impl PeerConnection {
             .outgoing_request(message, Arc::new(oneshot_tx))
             .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?;
 
+        let mut cancel_guard = CancelGuard {
+            handle: self.handle.clone(),
+            id,
+            armed: true,
+        };
+
         // Wait for the response or timeout. This blocks the calling task (and not the ConnectionServer task)
         match tokio::time::timeout(timeout, oneshot_rx).await {
-            Ok(Ok(response)) => Ok(response),
-            Ok(Err(error)) => Err(PeerConnectionError::RecvError(error.to_string())),
+            Ok(Ok(response)) => {
+                cancel_guard.armed = false;
+                Ok(response)
+            }
+            Ok(Err(error)) => {
+                cancel_guard.armed = false;
+                Err(PeerConnectionError::RecvError(error.to_string()))
+            }
             Err(_timeout) => {
+                cancel_guard.armed = false;
                 // Notify timeout on request id
                 self.handle
                     .request_timeout(id)
@@ -665,9 +699,8 @@ pub enum ConnectionState {
 #[derive(Debug)]
 pub struct PeerConnectionServer {
     state: ConnectionState,
-    /// Inbound-admission permit (Some for inbound connections, None for outbound dials we
-    /// initiate). Held for the actor's lifetime and released when the actor is dropped, so the
-    /// inbound connection count stays bounded. See `P2PContext::inbound_admission`.
+    /// Inbound connections hold a permit for the actor's lifetime. During snap
+    /// bootstrap an outbound dial holds a separate permit only through startup.
     _admission_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
@@ -690,6 +723,13 @@ impl PeerConnectionServer {
             self.state = ConnectionState::Established(established_state);
             return;
         }
+        // Keep inbound permits for the full connection lifetime. The local
+        // outbound permit drops on every exit, including a handshake timeout.
+        let _dial_permit = if matches!(&state, ConnectionState::Initiator(_)) {
+            self._admission_permit.take()
+        } else {
+            None
+        };
         // Bound the handshake: a peer that opens TCP and then stalls must not park this
         // actor + socket forever (otherwise established sockets accumulate above the peer
         // target). On timeout the handshake future is dropped, closing the socket.
@@ -710,16 +750,26 @@ impl PeerConnectionServer {
         match handshake_result {
             Ok((mut established_state, stream, peer_socket)) => {
                 trace!(peer=%established_state.node, "Starting RLPx connection");
-                if let Err(reason) = initialize_connection(
-                    ctx,
-                    &mut established_state,
-                    stream,
-                    peer_socket,
-                    eth_version,
-                    snap_version,
+                // Bound Hello + Status initialization as well so a peer that completes
+                // the cryptographic handshake and then stalls cannot retain outbound dial
+                // permits indefinitely.
+                let init_result = match tokio::time::timeout(
+                    HANDSHAKE_TIMEOUT,
+                    initialize_connection(
+                        ctx,
+                        &mut established_state,
+                        stream,
+                        peer_socket,
+                        eth_version,
+                        snap_version,
+                    ),
                 )
                 .await
                 {
+                    Ok(res) => res,
+                    Err(_elapsed) => Err(PeerConnectionError::Timeout),
+                };
+                if let Err(reason) = init_result {
                     match &reason {
                         PeerConnectionError::NoMatchingCapabilities
                         | PeerConnectionError::HandshakeError(_) => {
@@ -1255,9 +1305,9 @@ where
         .cloned()
         .collect();
 
-    let Some(session_id) = state
+    let session_id = match state
         .peer_table
-        .new_connected_peer(
+        .try_register_connected_peer(
             state.node.clone(),
             connection.clone(),
             state.connection_id,
@@ -1267,8 +1317,14 @@ where
             state.is_inbound,
         )
         .await?
-    else {
-        return Err(PeerConnectionError::AlreadyConnected);
+    {
+        crate::peer_table::RegisterPeerOutcome::Registered(session_id) => session_id,
+        crate::peer_table::RegisterPeerOutcome::AlreadyConnected => {
+            return Err(PeerConnectionError::AlreadyConnected);
+        }
+        crate::peer_table::RegisterPeerOutcome::TooManyPeers => {
+            return Err(PeerConnectionError::TooManyPeers);
+        }
     };
     state.broadcaster_session_id = Some(session_id);
     if let Err(e) = state
@@ -1386,6 +1442,7 @@ async fn send_all_pooled_tx_hashes(
     Ok(())
 }
 
+#[allow(clippy::arithmetic_side_effects)]
 async fn send_block_range_update(state: &mut Established) -> Result<(), PeerConnectionError> {
     // BlockRangeUpdate was introduced in eth/69
     if state
@@ -1402,6 +1459,7 @@ async fn send_block_range_update(state: &mut Established) -> Result<(), PeerConn
     Ok(())
 }
 
+#[allow(clippy::arithmetic_side_effects)]
 fn should_send_block_range_update(state: &Established) -> Result<bool, PeerConnectionError> {
     let latest_block = state.storage.get_latest_block_number()?;
     Ok(latest_block < state.last_block_range_update_block
@@ -1571,8 +1629,11 @@ where
     let offer_eth72 = state.blockchain.mempool.blob_sampling_enabled;
     // This allow is because in l2 we mut the capabilities
     // to include the l2 cap
-    let snap_capabilities =
-        advertised_snap_capabilities(state.blockchain.state_sync_needs_trie_nodes());
+    let snap_capabilities = advertised_snap_capabilities_for_store(
+        state.blockchain.is_state_sync_active(),
+        state.blockchain.state_sync_needs_trie_nodes(),
+        state.storage.is_inline_merkle_v2(),
+    );
     #[allow(unused_mut)]
     let mut supported_capabilities: Vec<Capability> = SUPPORTED_ETH_CAPABILITIES
         .iter()
@@ -1622,14 +1683,14 @@ where
                             negotiated_eth_version = cap.version;
                         }
                     }
-                    "snap" => {
-                        // Match against what this connection actually advertised, not the
-                        // full set: negotiating a version we withheld would hand back the
-                        // snap/2 the sync gate above deliberately kept off the wire.
-                        if snap_capabilities.contains(cap) && cap.version > negotiated_snap_version
-                        {
-                            negotiated_snap_version = cap.version;
-                        }
+                    // Match against what this connection actually advertised, not the
+                    // full set: negotiating a version we withheld would hand back the
+                    // snap/2 the sync gate above deliberately kept off the wire.
+                    "snap"
+                        if snap_capabilities.contains(cap)
+                            && cap.version > negotiated_snap_version =>
+                    {
+                        negotiated_snap_version = cap.version;
                     }
                     #[cfg(feature = "l2")]
                     "based" if state.l2_state.is_supported() => {
@@ -1951,6 +2012,7 @@ where
 /// announced sizes: an eth/72 answer carries blob transactions without their blobs, and
 /// nothing checks a blob transaction's announced size against what it delivers. An empty
 /// answer to a non-empty request is short.
+#[allow(clippy::arithmetic_side_effects)]
 fn is_short_tx_answer(requested_hashes: &[H256], delivered: &HashMap<H256, usize>) -> bool {
     let mut delivered_count = 0usize;
     let mut delivered_bytes = 0usize;
@@ -1983,6 +2045,7 @@ fn forget_delivered_alternates(state: &Established, delivered: HashMap<H256, usi
 /// announcers, since the delivered ones are not processed either, and the peer is disconnected.
 /// The peer's score is left alone: it ranks peers for sync, which transaction gossip says
 /// nothing about.
+#[allow(clippy::arithmetic_side_effects)]
 async fn account_tx_answer(
     state: &mut Established,
     requested_hashes: &[H256],
@@ -2047,6 +2110,11 @@ async fn account_tx_answer(
     ))
 }
 
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 async fn handle_incoming_message(
     state: &mut Established,
     message: Message,
@@ -2493,13 +2561,27 @@ async fn handle_incoming_message(
                 }
             }
         }
-        Message::GetPooledTransactions(msg) => {
+        Message::GetPooledTransactions(msg) if peer_supports_eth => {
             // eth/72: respond with PooledTransactions72 (elided blob payload).
             let is_eth72 = state
                 .negotiated_eth_capability
                 .as_ref()
                 .is_some_and(|cap| cap.version == 72);
-            let response = msg.handle(&state.blockchain, is_eth72)?;
+            let blockchain = state.blockchain.clone();
+            let response = state
+                .eth_serving_limiter
+                .run_blocking(&state.connection_closed, move |cancel| {
+                    match msg.handle_cancellable(&blockchain, is_eth72, cancel) {
+                        Ok(Some(response)) => Ok(response),
+                        Ok(None) => Err(BlockingRunError::Cancelled),
+                        Err(err) => Err(BlockingRunError::Work(err)),
+                    }
+                })
+                .await
+                .map_err(|e| map_eth_serving_err(e, &state.connection_closed))?;
+            if state.connection_closed.is_cancelled() {
+                return Err(PeerConnectionError::Disconnected);
+            }
             let batch_size = response.pooled_transactions.len() as u64;
             // Leech detection: disconnect peers that drain transactions but never contribute any.
             if state.txs_sent_to_peer + batch_size > LEECH_TX_SENT_THRESHOLD
@@ -3239,6 +3321,7 @@ fn receipt_wire_len_estimate(receipt: &Receipt, include_bloom: bool) -> usize {
 ///   always serving at least one block and preserving empty slots (`vec![]`, 1 byte `0xc0`)
 ///   for blocks with no receipts or unknown hashes.
 /// - Checks `cancel` before every hash and on every receipt scanned.
+#[allow(clippy::indexing_slicing)]
 pub(crate) fn fetch_receipts_bounded_sync(
     id: u64,
     block_hashes: &[H256],
@@ -3311,6 +3394,7 @@ pub(crate) fn fetch_receipts_bounded_sync(
 /// `RLP([id, last_block_incomplete, RLP([RLP(block_0), ...])])` against
 /// [`SOFT_RESPONSE_LIMIT`] during the receipt scan itself so trailing receipts of large
 /// blocks are never decoded unnecessarily.
+#[allow(clippy::indexing_slicing)]
 pub(crate) fn fetch_receipts_70_bounded_sync(
     id: u64,
     first_block_receipt_index: u64,
@@ -3420,6 +3504,11 @@ pub fn build_block_access_lists_response(
 }
 
 /// Cooperatively cancellable `eth/71` `GetBlockAccessLists` response builder.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 pub(crate) fn build_block_access_lists_response_cancellable(
     id: u64,
     block_hashes: &[H256],
@@ -3506,6 +3595,11 @@ pub fn build_snap2_bal_response(
 }
 
 /// Cooperatively cancellable `snap/2` `GetBlockAccessLists` response builder.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 pub(crate) fn build_snap2_bal_response_cancellable(
     req: Snap2GetBlockAccessLists,
     storage: &ethrex_storage::Store,
@@ -3559,6 +3653,13 @@ async fn handle_outgoing_message(
     state: &mut Established,
     message: Message,
 ) -> Result<(), PeerConnectionError> {
+    if let Message::Disconnect(disconnect) = message {
+        let reason = disconnect.reason();
+        // Use the acknowledged disconnect helper so the writer flushes the terminal frame
+        // before actor teardown cancels `connection_closed`.
+        send_disconnect_message(state, disconnect.reason).await;
+        return Err(PeerConnectionError::DisconnectSent(reason));
+    }
     trace!(
         peer=%state.node,
         %message,
@@ -3839,6 +3940,7 @@ fn queue_retried_request(state: &mut Established, announcement: &NewPooledTransa
 /// Drains the pending transaction request buffer and sends batched
 /// GetPooledTransactions requests, respecting the 256-hash-per-request
 /// limit from the devp2p ETH spec.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 async fn flush_pending_tx_requests(state: &mut Established) -> Result<(), PeerConnectionError> {
     if state.pending_tx_requests.is_empty() {
         return Ok(());
@@ -3942,6 +4044,7 @@ async fn flush_pending_tx_requests(state: &mut Established) -> Result<(), PeerCo
 /// announcer claimed. When hashes are chunked across multiple requests, each
 /// chunk's mask is the union of only the masks relevant to the hashes in that
 /// chunk (not a global OR across all announcements).
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 async fn flush_pending_tx_requests_72(state: &mut Established) -> Result<(), PeerConnectionError> {
     if state.pending_tx_requests_72.is_empty() {
         return Ok(());
@@ -4087,6 +4190,7 @@ async fn flush_pending_tx_requests_72(state: &mut Established) -> Result<(), Pee
 /// EIP-8070: flush buffered cell requests as batched GetCells messages.
 /// Mirrors flush_pending_tx_requests_72 but sends GetCells instead of
 /// GetPooledTransactions.
+#[allow(clippy::indexing_slicing)]
 async fn flush_pending_cell_requests(state: &mut Established) -> Result<(), PeerConnectionError> {
     if state.pending_cell_requests.is_empty() {
         return Ok(());
@@ -4147,6 +4251,7 @@ async fn flush_pending_cell_requests(state: &mut Established) -> Result<(), Peer
 /// - `MAX_FULL_BLOB_EXPANSIONS_PER_GET_CELLS` (16 full-blob KZG expansions per request).
 ///
 /// Always emits at least one hash per chunk so every entry makes forward progress.
+#[allow(clippy::arithmetic_side_effects)]
 fn pack_cell_request_chunks(entries: &[(H256, u128, usize)]) -> Vec<(Vec<H256>, u128)> {
     let mut chunks = Vec::new();
     let mut cur_hashes: Vec<H256> = Vec::new();

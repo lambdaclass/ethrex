@@ -86,6 +86,7 @@ impl PeerMask {
     #[inline]
     // Ensure that the internal bit vector can hold the given index
     // If not, resize the vector.
+    #[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
     fn ensure(&mut self, idx: u32) {
         let word = (idx as usize) / 64;
         if self.bits.len() <= word {
@@ -94,6 +95,7 @@ impl PeerMask {
     }
 
     #[inline]
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     fn is_set(&self, idx: u32) -> bool {
         let word = (idx as usize) / 64;
         if word >= self.bits.len() {
@@ -109,6 +111,7 @@ impl PeerMask {
     }
 
     #[inline]
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     fn set(&mut self, idx: u32) {
         self.ensure(idx);
         let word = (idx as usize) / 64;
@@ -119,6 +122,7 @@ impl PeerMask {
     #[inline]
     // Clear bit `idx`. Used when a peer's index is freed so a future peer that reuses the
     // index does not inherit a stale "already-sent" bit (which would suppress a real broadcast).
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     fn clear(&mut self, idx: u32) {
         let word = (idx as usize) / 64;
         if word < self.bits.len() {
@@ -434,6 +438,7 @@ impl TxBroadcaster {
 
     // Get or assign a unique index to the peer_id
     #[inline]
+    #[allow(clippy::arithmetic_side_effects)]
     fn peer_index(&mut self, peer_id: H256) -> u32 {
         if let Some(&idx) = self.peer_indexer.get(&peer_id) {
             idx
@@ -546,6 +551,7 @@ impl TxBroadcaster {
         (txs_to_send, hashes_to_mark, overflow_announce_txs)
     }
 
+    #[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
     async fn do_broadcast_txs(&mut self) -> Result<(), TxBroadcasterError> {
         let txs_to_broadcast = self
             .blockchain

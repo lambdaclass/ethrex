@@ -374,6 +374,7 @@ impl RLPEncode for Snap2OptionalBal {
 }
 
 impl RLPDecode for Snap2OptionalBal {
+    #[allow(clippy::indexing_slicing)]
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
         // INVARIANT: a `BlockAccessList` always encodes as an RLP list (first byte >= 0xc0),
         // so the short-string byte 0x80 is unambiguously the `None` sentinel (§50/§58). If

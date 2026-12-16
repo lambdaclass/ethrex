@@ -318,6 +318,14 @@ fn evm_error_lock(err: &EvmError) -> &'static str {
             assert_exact_type::<String>(msg);
             "SystemContractCallFailed"
         }
+        EvmError::Internal(msg) => {
+            assert_exact_type::<String>(msg);
+            "Internal"
+        }
+        EvmError::MissingState(msg) => {
+            assert_exact_type::<String>(msg);
+            "MissingState"
+        }
     }
 }
 
@@ -363,6 +371,12 @@ fn invalid_fork_choice_lock(err: &InvalidForkChoice) -> &'static str {
             "TooDeepReorg"
         }
         InvalidForkChoice::StateNotReachable => "StateNotReachable",
+        InvalidForkChoice::MissingBodies(hashes) => {
+            assert_exact_type::<Vec<H256>>(hashes);
+            "MissingBodies"
+        }
+        InvalidForkChoice::ReorgDeferred => "ReorgDeferred",
+        InvalidForkChoice::UnexecutedHead => "UnexecutedHead",
     }
 }
 
@@ -717,6 +731,18 @@ fn compile_time_exhaustive_enum_and_struct_surface_lock() {
         "StateNotReachable"
     );
     assert_eq!(
+        invalid_fork_choice_lock(&InvalidForkChoice::MissingBodies(Vec::new())),
+        "MissingBodies"
+    );
+    assert_eq!(
+        invalid_fork_choice_lock(&InvalidForkChoice::ReorgDeferred),
+        "ReorgDeferred"
+    );
+    assert_eq!(
+        invalid_fork_choice_lock(&InvalidForkChoice::UnexecutedHead),
+        "UnexecutedHead"
+    );
+    assert_eq!(
         evm_error_lock(&EvmError::InvalidDepositRequest),
         "InvalidDepositRequest"
     );
@@ -1041,13 +1067,19 @@ impl<'a> TopLevelExpectation<'a> {
 fn verify_classify_execution_arms(arms: &[MatchArmInfo]) -> Result<(), String> {
     let expected_signatures: &[(&str, Option<&str>)] = &[
         ("Err(ChainError::ParentNotFound)", None),
-        ("Err(ChainError::ParentStateNotFound)", None),
+        (
+            "Err(ChainError::ParentStateNotFound | ChainError::EvmError(EvmError::MissingState(_)))",
+            None,
+        ),
+        (
+            "Err(ChainError::EvmError(ethrex_vm::EvmError::DB(error)))",
+            None,
+        ),
         (
             "Err(error @ (ChainError::InvalidBlock(_) | ChainError::EvmError(_)))",
-            Some("reexecuting_canonical_block"),
+            Some("reexecuting_canonical_block && error.is_invalid_block()"),
         ),
-        ("Err(ChainError::InvalidBlock(error))", None),
-        ("Err(ChainError::EvmError(error))", None),
+        ("Err(error)", Some("error.is_invalid_block()")),
         ("Err(ChainError::StoreError(error))", None),
         ("Err(e)", None),
         ("Ok(witness)", None),
@@ -1116,7 +1148,19 @@ fn verify_classify_execution_arms(arms: &[MatchArmInfo]) -> Result<(), String> {
         );
     }
 
-    let canon_err_arm = &arms[2];
+    let evm_db_arm = &arms[2];
+    if !evm_db_arm
+        .stmts
+        .last()
+        .is_some_and(|s| s.matches_terminal_expr_anchor("Err(RpcErr::Internal(error))"))
+    {
+        return Err(
+            "DRIFT DETECTED: EvmError::DB arm terminal expression must be `Err(RpcErr::Internal(error))`!"
+                .to_string(),
+        );
+    }
+
+    let canon_err_arm = &arms[3];
     if !canon_err_arm.stmts.last().is_some_and(|s| {
         s.matches_terminal_expr_anchor("Ok(PayloadStatus::valid_with_hash(block_hash))")
     }) {
@@ -1126,7 +1170,7 @@ fn verify_classify_execution_arms(arms: &[MatchArmInfo]) -> Result<(), String> {
         );
     }
 
-    let invalid_arm = &arms[3];
+    let invalid_arm = &arms[4];
     check_ordered_top_level_stmts(
         "crates/networking/rpc/engine/payload.rs::classify_execution [arm InvalidBlock]",
         &invalid_arm.stmts,
@@ -1137,41 +1181,18 @@ fn verify_classify_execution_arms(arms: &[MatchArmInfo]) -> Result<(), String> {
             TopLevelExpectation::DirectTryAwaitExact(
                 "storage.add_bad_block(rebuild_bad_block()?).await?;",
             ),
+            TopLevelExpectation::DirectStmtExact(
+                "let validation_error = match error { ChainError::InvalidBlock(error) => error.to_string(), ChainError::EvmError(error) => error.to_string(), other => other.to_string(), };",
+            ),
         ],
     )?;
     if !invalid_arm.stmts.last().is_some_and(|s| {
-        s.matches_terminal_ok_call(
-            "PayloadStatus::invalid_with",
-            Some(&["latest_valid_hash", "error.to_string()"]),
+        s.matches_terminal_expr_anchor(
+            "super::fork_choice::invalid_payload_status_with_normalized_ancestor(&storage, latest_valid_hash, validation_error,)",
         )
     }) {
         return Err(
-            "DRIFT DETECTED: InvalidBlock arm terminal expression must be exact `Ok(PayloadStatus::invalid_with(latest_valid_hash, error.to_string()))`!"
-                .to_string(),
-        );
-    }
-
-    let evm_arm = &arms[4];
-    check_ordered_top_level_stmts(
-        "crates/networking/rpc/engine/payload.rs::classify_execution [arm EvmError]",
-        &evm_arm.stmts,
-        &[
-            TopLevelExpectation::DirectTryAwaitExact(
-                "storage.set_latest_valid_ancestor(block_hash, latest_valid_hash).await?;",
-            ),
-            TopLevelExpectation::DirectTryAwaitExact(
-                "storage.add_bad_block(rebuild_bad_block()?).await?;",
-            ),
-        ],
-    )?;
-    if !evm_arm.stmts.last().is_some_and(|s| {
-        s.matches_terminal_ok_call(
-            "PayloadStatus::invalid_with",
-            Some(&["latest_valid_hash", "error.to_string()"]),
-        )
-    }) {
-        return Err(
-            "DRIFT DETECTED: EvmError arm terminal expression must be exact `Ok(PayloadStatus::invalid_with(latest_valid_hash, error.to_string()))`!"
+            "DRIFT DETECTED: is_invalid_block arm terminal expression must be `super::fork_choice::invalid_payload_status_with_normalized_ancestor(&storage, latest_valid_hash, validation_error)`!"
                 .to_string(),
         );
     }
@@ -1624,13 +1645,13 @@ fn protocol_ordering_anchors_new_payload_persistence_and_reorg() {
             "let Err(e) = tx.send(PersistMessage::Block(job))",
         ],
         &[
-            "mutate_block_buffer(&self.block_data_buffer,",
             "self.pending_trie_roots.clear(last_state_root);",
             "return Err(",
         ],
     );
-    // Also inspect the ACTUAL closure body passed to `mutate_block_buffer` so hiding
-    // `b.rollback_staged(&staged_entries)` inside an `if` inside the closure is caught!
+    // Also inspect the ACTUAL closure body passed to `mutate_block_buffer` inside the
+    // returned-job rollback arm so hiding `b.rollback_staged(&returned_job.staged_entries)`
+    // inside a conditional is caught!
     assert_unconditional_closure_stmts_in_if(
         "crates/storage/store.rs",
         Some("Store"),
@@ -1638,9 +1659,10 @@ fn protocol_ordering_anchors_new_payload_persistence_and_reorg() {
         &[
             "!wait_for_flush",
             "let Err(e) = tx.send(PersistMessage::Block(job))",
+            "let PersistMessage::Block(returned_job) = e.0",
         ],
         "mutate_block_buffer",
-        &["b.rollback_staged(&staged_entries);"],
+        &["b.rollback_staged(&returned_job.staged_entries);"],
     );
 
     // 4. Persist worker side (`Store::from_backend_inner_with_options`): AST-structural lock
@@ -1675,9 +1697,12 @@ fn protocol_ordering_anchors_new_payload_persistence_and_reorg() {
             )
         });
         assert!(
-            commit_closure.len() == 1
-                && commit_closure[0].matches_terminal_direct_call("commit_trie_if_due"),
-            "DRIFT DETECTED: final `.and_then` closure of `let flushed = flush_block_data(...)` must be a single direct `commit_trie_if_due(...)` call with no preceding returns or trailing combinators!"
+            commit_closure.len() == 2
+                && commit_closure[0]
+                    .tokens
+                    .starts_with("let effective_commit_depth =")
+                && commit_closure[1].matches_terminal_direct_call("commit_trie_if_due"),
+            "DRIFT DETECTED: final `.and_then` closure of `let flushed = flush_block_data(...)` must compute `effective_commit_depth` and terminate in a direct `commit_trie_if_due(...)` call with no preceding returns or trailing combinators!"
         );
         let (ack_branch, err_branch) = extract_unique_spawn_loop_arm_if_else_stmts(
             &store_src,
@@ -1833,7 +1858,9 @@ fn protocol_ordering_anchors_new_payload_persistence_and_reorg() {
             TopLevelExpectation::DirectIfCond(
                 "storage.get_block_body_by_hash(block_hash).await?.is_none() || !storage.is_block_stashed_accepted_async(block_hash).await?",
             ),
-            TopLevelExpectation::Unconditional("return Ok(PayloadStatus::accepted());"),
+            TopLevelExpectation::Unconditional(
+                "return not_executed_payload_status(storage, parent_hash).await;",
+            ),
         ],
     );
     assert_unconditional_if_stmts(
@@ -1870,7 +1897,9 @@ fn protocol_ordering_anchors_new_payload_persistence_and_reorg() {
         &["parent_missing_state"],
         &[
             TopLevelExpectation::DirectTryAwaitCall("stash_accepted_block"),
-            TopLevelExpectation::Unconditional("return Ok(PayloadStatus::accepted());"),
+            TopLevelExpectation::Unconditional(
+                "return not_executed_payload_status(storage, block_parent_hash).await;",
+            ),
         ],
     );
     {
@@ -1985,12 +2014,102 @@ fn protocol_ordering_anchors_new_payload_persistence_and_reorg() {
             panic!("DRIFT DETECTED extracting terminal `match result` in classify_execution: {e}")
         });
         verify_classify_execution_arms(&arms).unwrap_or_else(|e| panic!("{e}"));
+
+        // Lock delegated classification semantics in `ChainError::is_invalid_block()` &
+        // `EvmError::is_local_failure()` so local node/DB failures can NEVER silently become
+        // `INVALID` even while the 7-arm match syntax stays unchanged!
+        use ethrex_blockchain::error::{ChainError, InvalidBlockError};
+        use ethrex_storage::error::StoreError;
+        use ethrex_vm::EvmError;
+        assert!(
+            ChainError::InvalidBlock(InvalidBlockError::StateRootMismatch).is_invalid_block(),
+            "StateRootMismatch MUST classify as invalid block"
+        );
+        assert!(
+            ChainError::InvalidTransaction("bad nonce".to_string()).is_invalid_block(),
+            "InvalidTransaction MUST classify as invalid block"
+        );
+        assert!(
+            !ChainError::StoreError(StoreError::Custom("io".to_string())).is_invalid_block(),
+            "StoreError MUST NOT classify as invalid block"
+        );
+        assert!(
+            !ChainError::EvmError(EvmError::DB("io".to_string())).is_invalid_block(),
+            "EvmError::DB MUST be a local failure, NEVER invalid block"
+        );
+        assert!(
+            !ChainError::EvmError(EvmError::Internal("panic".to_string())).is_invalid_block(),
+            "EvmError::Internal MUST be a local failure, NEVER invalid block"
+        );
+        assert!(
+            !ChainError::EvmError(EvmError::MissingState("missing".to_string())).is_invalid_block(),
+            "EvmError::MissingState MUST be a local failure, NEVER invalid block"
+        );
+        assert!(
+            !ChainError::EvmError(EvmError::InvalidEVM("cfg".to_string())).is_invalid_block(),
+            "EvmError::InvalidEVM MUST be a local failure, NEVER invalid block"
+        );
+        assert!(
+            EvmError::DB("io".to_string()).is_local_failure()
+                && EvmError::Internal("x".to_string()).is_local_failure()
+                && EvmError::MissingState("x".to_string()).is_local_failure()
+                && EvmError::InvalidEVM("x".to_string()).is_local_failure(),
+            "EvmError local node failure predicates drifted!"
+        );
+        // Positive protocol-invalid EVM variants (100% of remaining EvmError variants!) MUST NOT
+        // classify as local failures and MUST classify as invalid blocks!
+        for protocol_err in [
+            EvmError::Transaction("bad tx".to_string()),
+            EvmError::Header("bad header".to_string()),
+            EvmError::Precompile("bad precompile".to_string()),
+            EvmError::Custom("bad custom".to_string()),
+            EvmError::InvalidDepositRequest,
+            EvmError::SystemContractCallFailed("bad sys".to_string()),
+        ] {
+            assert!(
+                !protocol_err.is_local_failure(),
+                "protocol EVM error {protocol_err:?} MUST NOT be a local failure"
+            );
+            assert!(
+                ChainError::EvmError(protocol_err).is_invalid_block(),
+                "protocol EVM error MUST classify as invalid block"
+            );
+        }
+    }
+    // Lock `not_executed_payload_status` as an EXACT single-statement body (zero earlier
+    // conditional returns or bypass statements permitted!) verifying durable-head comparison
+    // and SYNCING vs ACCEPTED decision!
+    {
+        let payload_src =
+            std::fs::read_to_string(repo_root().join("crates/networking/rpc/engine/payload.rs"))
+                .unwrap_or_else(|e| panic!("read payload.rs: {e}"));
+        let stmts = extract_unique_fn_stmts(&payload_src, None, "not_executed_payload_status")
+            .unwrap_or_else(|e| {
+                panic!("DRIFT DETECTED extracting not_executed_payload_status: {e}")
+            });
+        assert_eq!(
+            stmts.len(),
+            1,
+            "DRIFT DETECTED: `not_executed_payload_status` must remain a single-statement body with zero earlier bypass statements (found {} statements)",
+            stmts.len()
+        );
+        assert_ordered_top_level_stmts(
+            "crates/networking/rpc/engine/payload.rs::not_executed_payload_status",
+            &stmts,
+            &[TopLevelExpectation::DirectStmtExact(
+                "Ok(if storage.durable_canonical_head_hash().await? == Some(parent_hash) { PayloadStatus::syncing() } else { PayloadStatus::accepted() },)",
+            )],
+        );
     }
     assert_unconditional_match_arm_if_stmts(
         "crates/networking/rpc/engine/payload.rs",
         None,
         "classify_execution",
-        ("result", "Err(ChainError::ParentStateNotFound)", None),
+        (
+            "result",
+            "Err(ChainError::ParentStateNotFound | ChainError::EvmError(EvmError::MissingState(_)))",
+            None,
+        ),
         &["reexecuting_canonical_block"],
         &["return Ok(PayloadStatus::valid_with_hash(block_hash));"],
     );
@@ -1998,11 +2117,15 @@ fn protocol_ordering_anchors_new_payload_persistence_and_reorg() {
         "crates/networking/rpc/engine/payload.rs",
         None,
         "classify_execution",
-        ("result", "Err(ChainError::ParentStateNotFound)", None),
+        (
+            "result",
+            "Err(ChainError::ParentStateNotFound | ChainError::EvmError(EvmError::MissingState(_)))",
+            None,
+        ),
         &["storage.get_block_header_by_hash(latest_valid_hash)?.is_some()"],
         &[
             "storage.stash_accepted_block(rebuild_bad_block()?).await?;",
-            "return Ok(PayloadStatus::accepted());",
+            "return not_executed_payload_status(&storage, latest_valid_hash).await;",
         ],
     );
 
@@ -2013,7 +2136,7 @@ fn protocol_ordering_anchors_new_payload_persistence_and_reorg() {
     //    `run_reorg_replay(..., false)` with transparent-only propagation!) ->
     //    direct top-level `if let Err(err) = store.forkchoice_update_locked_with_marker(..., Some(reorg_marker),).await`
     //    (with unconditional `return Err(err.into());`) -> `abort_guard.disarm()`!
-    let marker_fcu_cond = "let Err(err) = store.forkchoice_update_locked_with_marker(&fcu_guard, new_canonical_blocks, head.number, head_hash, safe_res.map(|h| h.number), finalized_res.map(|h| h.number), Some(reorg_marker),).await";
+    let marker_fcu_cond = "let Err(err) = store.forkchoice_update_locked_with_marker_and_callback(fcu_guard, new_canonical_blocks, head.number, head_hash, safe_res.map(|h| h.number), finalized_res.map(|h| h.number), Some(reorg_marker), Some(on_commit_finished), Some(quiesce_guard),).await";
     assert_ordered_fn_top_level_stmts(
         "crates/blockchain/fork_choice.rs",
         None,
@@ -2022,11 +2145,14 @@ fn protocol_ordering_anchors_new_payload_persistence_and_reorg() {
             TopLevelExpectation::DirectStmtPrefix(
                 "let Some(_reorg_guard) = blockchain.enter_reorg() else {",
             ),
-            TopLevelExpectation::Unconditional("let fcu_guard = store.lock_fcu().await;"),
+            TopLevelExpectation::DirectStmtPrefix("let fcu_guard = match preacquired_fcu_guard"),
+            TopLevelExpectation::Unconditional(
+                "let quiesce_guard = store.quiesce_safe_commits_for_reorg(&fcu_guard).await?;",
+            ),
             TopLevelExpectation::DirectTryMethodCall {
                 receiver: "store",
-                method: "install_overlay_for_reorg",
-                args_exact: Some(&["edge", "to_block", "|n| canonical_hashes.get(&n).copied()"]),
+                method: "install_overlay_for_reorg_at_current_edge",
+                args_exact: Some(&["edge", "to_block", "&canonical_hashes"]),
                 allowed_wrappers: &["map_err", "inspect_err"],
             },
             TopLevelExpectation::Unconditional("blockchain.clear_flat_state_cache();"),
@@ -2034,8 +2160,8 @@ fn protocol_ordering_anchors_new_payload_persistence_and_reorg() {
                 "let mut abort_guard = AbortReorgGuard::new(store, blockchain);",
             ),
             TopLevelExpectation::DirectTryCall("std::thread::scope("),
-            TopLevelExpectation::DirectIfCond(marker_fcu_cond),
             TopLevelExpectation::Unconditional("abort_guard.disarm();"),
+            TopLevelExpectation::DirectIfCond(marker_fcu_cond),
         ],
     );
     assert_unconditional_if_stmts(
@@ -2063,9 +2189,9 @@ fn protocol_ordering_anchors_new_payload_persistence_and_reorg() {
         assert!(
             replay_stmts.len() == 1
                 && replay_stmts[0].matches_terminal_expr_anchor(
-                    "run_reorg_replay(&handle, blockchain, store, replay_iter, false)",
+                    "run_reorg_replay(&handle, blockchain, store, replay_iter)",
                 ),
-            "DRIFT DETECTED: spawned replay closure in `reorg_apply_deep` must be a single `run_reorg_replay(&handle, blockchain, store, replay_iter, false)` expression with no preceding early returns!"
+            "DRIFT DETECTED: spawned replay closure in `reorg_apply_deep` must be a single `run_reorg_replay(&handle, blockchain, store, replay_iter)` expression with no preceding early returns!"
         );
     }
 }
@@ -2931,27 +3057,30 @@ fn sanitizer_and_tla_parser_self_tests() {
             Ok(PayloadStatus::syncing())
         }"#;
     let arm_parent_missing = r#"
-        Err(ChainError::ParentStateNotFound) => {
+        Err(ChainError::ParentStateNotFound | ChainError::EvmError(EvmError::MissingState(_))) => {
             if reexecuting_canonical_block { return Ok(PayloadStatus::valid_with_hash(block_hash)); }
-            if storage.get_block_header_by_hash(latest_valid_hash)?.is_some() { return Ok(PayloadStatus::accepted()); }
+            if storage.get_block_header_by_hash(latest_valid_hash)?.is_some() { return not_executed_payload_status(&storage, latest_valid_hash).await; }
             syncer.sync_to_head(block_hash);
             Ok(PayloadStatus::syncing())
         }"#;
     let arm_canon_err = r#"
-        Err(error @ (ChainError::InvalidBlock(_) | ChainError::EvmError(_))) if reexecuting_canonical_block => {
+        Err(error @ (ChainError::InvalidBlock(_) | ChainError::EvmError(_))) if reexecuting_canonical_block && error.is_invalid_block() => {
             Ok(PayloadStatus::valid_with_hash(block_hash))
         }"#;
     let arm_invalid = r#"
-        Err(ChainError::InvalidBlock(error)) => {
+        Err(error) if error.is_invalid_block() => {
             storage.set_latest_valid_ancestor(block_hash, latest_valid_hash).await?;
             storage.add_bad_block(rebuild_bad_block()?).await?;
-            Ok(PayloadStatus::invalid_with(latest_valid_hash, error.to_string()))
+            let validation_error = match error {
+                ChainError::InvalidBlock(error) => error.to_string(),
+                ChainError::EvmError(error) => error.to_string(),
+                other => other.to_string(),
+            };
+            super::fork_choice::invalid_payload_status_with_normalized_ancestor(&storage, latest_valid_hash, validation_error,)
         }"#;
-    let arm_evm = r#"
-        Err(ChainError::EvmError(error)) => {
-            storage.set_latest_valid_ancestor(block_hash, latest_valid_hash).await?;
-            storage.add_bad_block(rebuild_bad_block()?).await?;
-            Ok(PayloadStatus::invalid_with(latest_valid_hash, error.to_string()))
+    let arm_evm_db = r#"
+        Err(ChainError::EvmError(ethrex_vm::EvmError::DB(error))) => {
+            Err(RpcErr::Internal(error))
         }"#;
     let arm_store_err = r#"
         Err(ChainError::StoreError(error)) => {
@@ -2968,7 +3097,7 @@ fn sanitizer_and_tla_parser_self_tests() {
         }"#;
     // Control: valid complete 8-arm fixture passes shared `verify_classify_execution_arms`!
     let valid_classify_src = make_classify_fixture(&format!(
-        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_canon_err}\n{arm_invalid}\n{arm_evm}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
+        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{arm_canon_err}\n{arm_invalid}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
     ));
     let valid_arms = extract_unique_terminal_match_by_scrutinee(
         &valid_classify_src,
@@ -2980,9 +3109,9 @@ fn sanitizer_and_tla_parser_self_tests() {
     .unwrap_or_else(|e| panic!("valid classify fixture failed extraction: {e}"));
     verify_classify_execution_arms(&valid_arms)
         .unwrap_or_else(|e| panic!("valid classify fixture failed shared checker: {e}"));
-    // Negative 1: guarded arm moved below InvalidBlock -> rejected!
+    // Negative 1: guarded arm moved below is_invalid_block arm -> rejected!
     let swapped_invalid_src = make_classify_fixture(&format!(
-        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_invalid}\n{arm_canon_err}\n{arm_evm}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
+        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{arm_invalid}\n{arm_canon_err}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
     ));
     let swapped_invalid_arms = extract_unique_terminal_match_by_scrutinee(
         &swapped_invalid_src,
@@ -2994,27 +3123,11 @@ fn sanitizer_and_tla_parser_self_tests() {
     .unwrap_or_else(|e| panic!("extract failed: {e}"));
     assert!(
         verify_classify_execution_arms(&swapped_invalid_arms).is_err(),
-        "guarded canonical-reexecution arm below InvalidBlock MUST fail shared verify_classify_execution_arms!"
+        "guarded canonical-reexecution arm below is_invalid_block MUST fail shared verify_classify_execution_arms!"
     );
-    // Negative 2: guarded arm moved below EvmError -> rejected!
-    let swapped_evm_src = make_classify_fixture(&format!(
-        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm}\n{arm_canon_err}\n{arm_invalid}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
-    ));
-    let swapped_evm_arms = extract_unique_terminal_match_by_scrutinee(
-        &swapped_evm_src,
-        None,
-        "classify_execution",
-        "result",
-        &[],
-    )
-    .unwrap_or_else(|e| panic!("extract failed: {e}"));
-    assert!(
-        verify_classify_execution_arms(&swapped_evm_arms).is_err(),
-        "guarded canonical-reexecution arm below EvmError MUST fail shared verify_classify_execution_arms!"
-    );
-    // Negative 3: missing guarded arm -> rejected!
+    // Negative 2: missing guarded canonical arm -> rejected!
     let missing_canon_src = make_classify_fixture(&format!(
-        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_invalid}\n{arm_evm}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
+        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{arm_invalid}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
     ));
     let missing_canon_arms = extract_unique_terminal_match_by_scrutinee(
         &missing_canon_src,
@@ -3030,13 +3143,18 @@ fn sanitizer_and_tla_parser_self_tests() {
     );
     // Negative 4: `.map(...)` transforming terminal `Ok(PayloadStatus::invalid_with(...))` -> rejected!
     let mapped_invalid_arm = r#"
-        Err(ChainError::InvalidBlock(error)) => {
+        Err(error) if error.is_invalid_block() => {
             storage.set_latest_valid_ancestor(block_hash, latest_valid_hash).await?;
             storage.add_bad_block(rebuild_bad_block()?).await?;
-            Ok(PayloadStatus::invalid_with(latest_valid_hash, error.to_string())).map(|_| PayloadStatus::syncing())
+            let validation_error = match error {
+                ChainError::InvalidBlock(error) => error.to_string(),
+                ChainError::EvmError(error) => error.to_string(),
+                other => other.to_string(),
+            };
+            Ok(PayloadStatus::invalid_with(latest_valid_hash, validation_error)).map(|_| PayloadStatus::syncing())
         }"#;
     let mapped_invalid_src = make_classify_fixture(&format!(
-        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_canon_err}\n{mapped_invalid_arm}\n{arm_evm}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
+        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{arm_canon_err}\n{mapped_invalid_arm}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
     ));
     let mapped_invalid_arms = extract_unique_terminal_match_by_scrutinee(
         &mapped_invalid_src,
@@ -3046,20 +3164,27 @@ fn sanitizer_and_tla_parser_self_tests() {
         &[],
     )
     .unwrap_or_else(|e| panic!("extract failed: {e}"));
+    let mapped_err = verify_classify_execution_arms(&mapped_invalid_arms)
+        .expect_err("trailing `.map(...)` on `Ok(PayloadStatus::invalid_with(...))` MUST fail!");
     assert!(
-        verify_classify_execution_arms(&mapped_invalid_arms).is_err(),
-        "trailing `.map(...)` on `Ok(PayloadStatus::invalid_with(...))` MUST fail shared verify_classify_execution_arms!"
+        mapped_err.contains("is_invalid_block arm terminal expression"),
+        "expected terminal-expression diagnostic, got: {mapped_err}"
     );
     // Negative 5 (P2-6): swapped `(latest_valid_hash, block_hash)` arguments in `set_latest_valid_ancestor`
     // MUST fail directly through the shared `verify_classify_execution_arms` helper!
     let swapped_args_invalid_arm = r#"
-        Err(ChainError::InvalidBlock(error)) => {
+        Err(error) if error.is_invalid_block() => {
             storage.set_latest_valid_ancestor(latest_valid_hash, block_hash).await?;
             storage.add_bad_block(rebuild_bad_block()?).await?;
-            Ok(PayloadStatus::invalid_with(latest_valid_hash, error.to_string()))
+            let validation_error = match error {
+                ChainError::InvalidBlock(error) => error.to_string(),
+                ChainError::EvmError(error) => error.to_string(),
+                other => other.to_string(),
+            };
+            Ok(PayloadStatus::invalid_with(latest_valid_hash, validation_error))
         }"#;
     let swapped_args_classify_src = make_classify_fixture(&format!(
-        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_canon_err}\n{swapped_args_invalid_arm}\n{arm_evm}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
+        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{arm_canon_err}\n{swapped_args_invalid_arm}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
     ));
     let swapped_args_classify_arms = extract_unique_terminal_match_by_scrutinee(
         &swapped_args_classify_src,
@@ -3069,9 +3194,11 @@ fn sanitizer_and_tla_parser_self_tests() {
         &[],
     )
     .unwrap_or_else(|e| panic!("extract failed: {e}"));
+    let swapped_err = verify_classify_execution_arms(&swapped_args_classify_arms)
+        .expect_err("swapped `(latest_valid_hash, block_hash)` MUST fail!");
     assert!(
-        verify_classify_execution_arms(&swapped_args_classify_arms).is_err(),
-        "swapped `(latest_valid_hash, block_hash)` in `set_latest_valid_ancestor` MUST fail shared verify_classify_execution_arms!"
+        swapped_err.contains("set_latest_valid_ancestor"),
+        "expected set_latest_valid_ancestor diagnostic, got: {swapped_err}"
     );
     // Negative 6 (P1-6): intervening earlier overlapping guarded arm MUST fail shared verify_classify_execution_arms!
     let hijacking_arm = r#"
@@ -3079,7 +3206,7 @@ fn sanitizer_and_tla_parser_self_tests() {
             Ok(PayloadStatus::syncing())
         }"#;
     let hijacked_classify_src = make_classify_fixture(&format!(
-        "{arm_parent_not_found}\n{arm_parent_missing}\n{hijacking_arm}\n{arm_canon_err}\n{arm_invalid}\n{arm_evm}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
+        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{hijacking_arm}\n{arm_canon_err}\n{arm_invalid}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
     ));
     let hijacked_classify_arms = extract_unique_terminal_match_by_scrutinee(
         &hijacked_classify_src,
@@ -3095,13 +3222,18 @@ fn sanitizer_and_tla_parser_self_tests() {
     );
     // Negative 7 (P2-5): wrong first argument `block_hash` in `PayloadStatus::invalid_with` MUST fail shared verify_classify_execution_arms!
     let wrong_lvh_arm = r#"
-        Err(ChainError::InvalidBlock(error)) => {
+        Err(error) if error.is_invalid_block() => {
             storage.set_latest_valid_ancestor(block_hash, latest_valid_hash).await?;
             storage.add_bad_block(rebuild_bad_block()?).await?;
-            Ok(PayloadStatus::invalid_with(block_hash, error.to_string()))
+            let validation_error = match error {
+                ChainError::InvalidBlock(error) => error.to_string(),
+                ChainError::EvmError(error) => error.to_string(),
+                other => other.to_string(),
+            };
+            Ok(PayloadStatus::invalid_with(block_hash, validation_error))
         }"#;
     let wrong_lvh_src = make_classify_fixture(&format!(
-        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_canon_err}\n{wrong_lvh_arm}\n{arm_evm}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
+        "{arm_parent_not_found}\n{arm_parent_missing}\n{arm_evm_db}\n{arm_canon_err}\n{wrong_lvh_arm}\n{arm_store_err}\n{arm_other_err}\n{arm_ok}"
     ));
     let wrong_lvh_arms = extract_unique_terminal_match_by_scrutinee(
         &wrong_lvh_src,
@@ -3111,9 +3243,11 @@ fn sanitizer_and_tla_parser_self_tests() {
         &[],
     )
     .unwrap_or_else(|e| panic!("extract failed: {e}"));
+    let wrong_lvh_err = verify_classify_execution_arms(&wrong_lvh_arms)
+        .expect_err("passing `block_hash` instead of `latest_valid_hash` MUST fail!");
     assert!(
-        verify_classify_execution_arms(&wrong_lvh_arms).is_err(),
-        "passing `block_hash` instead of `latest_valid_hash` to `PayloadStatus::invalid_with` MUST fail shared verify_classify_execution_arms!"
+        wrong_lvh_err.contains("is_invalid_block arm terminal expression"),
+        "expected terminal-expression diagnostic, got: {wrong_lvh_err}"
     );
     // Discarded storage result in `store_block_with_depth_and_parent_root` arm MUST fail terminal expr check!
     let discarded_store_arm_src = r#"

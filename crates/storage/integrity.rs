@@ -769,14 +769,27 @@ fn stored_header(
     ))
 }
 
+enum CanonicalHeader {
+    /// No canonical hash is stored for this height, or its header row is absent.
+    Missing,
+    /// A stored header row exists under the canonical hash, but fails hash check or RLP decode.
+    Corrupt { hash: H256, detail: String },
+    /// A valid canonical header matching its stored canonical hash.
+    Valid(Box<BlockHeader>),
+}
+
 fn canonical_header(
     view: &dyn StorageReadView,
     number: u64,
-) -> Result<Option<BlockHeader>, StoreError> {
+) -> Result<CanonicalHeader, StoreError> {
     let Some(hash) = canonical_hash(view, number)? else {
-        return Ok(None);
+        return Ok(CanonicalHeader::Missing);
     };
-    Ok(stored_header(view, hash)?.and_then(Result::ok))
+    Ok(match stored_header(view, hash)? {
+        None => CanonicalHeader::Missing,
+        Some(Err(detail)) => CanonicalHeader::Corrupt { hash, detail },
+        Some(Ok(header)) => CanonicalHeader::Valid(Box::new(header)),
+    })
 }
 
 /// Checks the head pointers and finds the block the state on disk belongs to.
@@ -848,22 +861,41 @@ fn check_head(
     // The node starts from `min(latest, flushed_upto)` and walks down to the highest
     // height whose canonical header is on disk (see `anchor_to_durable_head`); a
     // database without the marker predates deferred persistence and is not walked.
+    // A stored header that fails hash verification or RLP decoding is corruption, not an
+    // absent buffered header, so stop immediately instead of rewinding past it.
     let mut durable = flushed.map_or(latest, |f| f.min(latest));
     let floor = earliest.unwrap_or(0);
-    let mut head_header = canonical_header(view, durable)?;
-    while head_header.is_none() && flushed.is_some() && durable > floor {
-        durable -= 1;
-        head_header = canonical_header(view, durable)?;
-    }
-    let Some(head_header) = head_header else {
-        sink.report(
-            ProblemKind::HeadPointer,
-            Location::Block { number: durable },
-            None,
-            None,
-            format!("head block {durable} has no canonical header"),
-        );
-        return Ok(summary);
+    let chain_from = opts.chain_from.or(earliest).unwrap_or(0);
+    let head_header = loop {
+        match canonical_header(view, durable)? {
+            CanonicalHeader::Valid(header) => break *header,
+            CanonicalHeader::Missing if flushed.is_some() && durable > floor => {
+                durable -= 1;
+            }
+            CanonicalHeader::Missing => {
+                sink.report(
+                    ProblemKind::HeadPointer,
+                    Location::Block { number: durable },
+                    None,
+                    None,
+                    format!("head block {durable} has no canonical header"),
+                );
+                return Ok(summary);
+            }
+            CanonicalHeader::Corrupt { hash, detail } => {
+                summary.durable_head = Some(durable);
+                if !(opts.chain && chain_from <= durable) {
+                    sink.report(
+                        ProblemKind::CorruptHeader,
+                        Location::Block { number: durable },
+                        Some(hash),
+                        None,
+                        detail,
+                    );
+                }
+                return Ok(summary);
+            }
+        }
     };
     summary.durable_head = Some(durable);
     if durable < latest {
@@ -874,9 +906,15 @@ fn check_head(
         ));
     }
 
+    let mut reported_corrupt_pointers: [Option<(u64, H256)>; 2] = [None, None];
+    let chain_will_scan = |n: u64| opts.chain && (chain_from..=durable).contains(&n);
+
     // Forkchoice records safe and finalized with the head, before the buffered blocks
     // flush, so after a crash they can sit above the durable head; that is not damage.
-    for (name, pointer) in [("safe", safe), ("finalized", finalized)] {
+    for (idx, (name, pointer)) in [("safe", safe), ("finalized", finalized)]
+        .into_iter()
+        .enumerate()
+    {
         let Some(n) = pointer else { continue };
         if n > latest {
             sink.report(
@@ -891,14 +929,32 @@ fn check_head(
                 "{name} block {n} is above the durable head {durable}; it is restored when \
                  the consensus client re-sends the blocks"
             ));
-        } else if canonical_header(view, n)?.is_none() {
-            sink.report(
-                ProblemKind::HeadPointer,
-                Location::Block { number: n },
-                None,
-                None,
-                format!("{name} block {n} has no canonical header"),
-            );
+        } else {
+            match canonical_header(view, n)? {
+                CanonicalHeader::Valid(_) => {}
+                CanonicalHeader::Missing => {
+                    sink.report(
+                        ProblemKind::HeadPointer,
+                        Location::Block { number: n },
+                        None,
+                        None,
+                        format!("{name} block {n} has no canonical header"),
+                    );
+                }
+                CanonicalHeader::Corrupt { hash, detail } => {
+                    if !chain_will_scan(n) && !reported_corrupt_pointers.contains(&Some((n, hash)))
+                    {
+                        reported_corrupt_pointers[idx] = Some((n, hash));
+                        sink.report(
+                            ProblemKind::CorruptHeader,
+                            Location::Block { number: n },
+                            Some(hash),
+                            None,
+                            detail,
+                        );
+                    }
+                }
+            }
         }
     }
     if let (Some(s), Some(f)) = (safe, finalized)
@@ -916,7 +972,17 @@ fn check_head(
     // A full-sync batch interrupted before its forkchoice update leaves the state of a
     // journaled block above the head on disk; the node adopts it on start when its
     // headers chain back to the head. Otherwise it falls back to the walk below.
-    let journal = check_journal(view, durable, &head_header, disk_state_root, sink, counters)?;
+    let journal = check_journal(
+        view,
+        opts,
+        chain_from,
+        durable,
+        &head_header,
+        disk_state_root,
+        sink,
+        counters,
+        &reported_corrupt_pointers,
+    )?;
 
     // A deep reorg made canonical before its reconciliation commit leaves the old
     // chain's state on disk; the node unwinds it to the pivot with the journal on start
@@ -979,6 +1045,7 @@ fn check_head(
     // so the highest one, which startup also picks, is the right replay start.
     let mut number = durable;
     let mut header = head_header.clone();
+    let mut corrupt_walk_header: Option<(u64, String)> = None;
     let found = loop {
         if header.state_root == disk_state_root {
             break Some(number);
@@ -988,8 +1055,25 @@ fn check_head(
         }
         number -= 1;
         match canonical_header(view, number)? {
-            Some(h) => header = h,
-            None => break None,
+            CanonicalHeader::Valid(h) => header = *h,
+            CanonicalHeader::Missing => break None,
+            CanonicalHeader::Corrupt { hash, detail } => {
+                let already_reported_in_journal = journal_entry_matches_hash(view, number, hash)?;
+                if !chain_will_scan(number)
+                    && !reported_corrupt_pointers.contains(&Some((number, hash)))
+                    && !already_reported_in_journal
+                {
+                    sink.report(
+                        ProblemKind::CorruptHeader,
+                        Location::Block { number },
+                        Some(hash),
+                        None,
+                        detail.clone(),
+                    );
+                }
+                corrupt_walk_header = Some((number, detail));
+                break None;
+            }
         }
     };
 
@@ -1006,10 +1090,15 @@ fn check_head(
             }
         }
         None => {
-            let why = journal
+            let mut why = journal
                 .rejected
                 .map(|why| format!("; the journal above the head was not adoptable: {why}"))
                 .unwrap_or_default();
+            if let Some((corrupt_n, corrupt_detail)) = corrupt_walk_header {
+                why.push_str(&format!(
+                    "; walk stopped at corrupt canonical header {corrupt_n}: {corrupt_detail}"
+                ));
+            }
             sink.report(
                 ProblemKind::HeadStateUnavailable,
                 Location::Database,
@@ -1095,15 +1184,55 @@ struct JournalVerdict {
     notes: Vec<String>,
 }
 
+/// Returns whether `STATE_HISTORY` holds a decodable entry for `number` naming `hash`.
+fn journal_entry_matches_hash(
+    view: &dyn StorageReadView,
+    number: u64,
+    hash: H256,
+) -> Result<bool, StoreError> {
+    let Some(bytes) = view.get(STATE_HISTORY, &number.to_be_bytes())? else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        JournalEntry::decode(&bytes),
+        Ok(entry) if entry.block_hash == hash
+    ))
+}
+
+/// Returns whether `check_chain` will scan `number` and see `hash` as its canonical hash.
+/// Malformed canonical-hash RLP is treated as uncovered (not a fatal abort) so header
+/// corruption is still reported here and `scan_chain` independently reports the decode error.
+fn canonical_hash_covered_by_chain(
+    view: &dyn StorageReadView,
+    opts: &IntegrityOptions,
+    chain_from: u64,
+    durable: u64,
+    number: u64,
+    hash: H256,
+) -> Result<bool, StoreError> {
+    if !opts.chain || !(chain_from..=durable).contains(&number) {
+        return Ok(false);
+    }
+    match canonical_hash(view, number) {
+        Ok(Some(canon)) => Ok(canon == hash),
+        Ok(None) | Err(StoreError::RLPDecode(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Decodes every journal entry (block hash and reverse diffs) and checks its block
 /// agrees with its key, then replays `adopt_committed_head_above` on the newest one.
+#[allow(clippy::too_many_arguments)]
 fn check_journal(
     view: &dyn StorageReadView,
+    opts: &IntegrityOptions,
+    chain_from: u64,
     durable: u64,
     head_header: &BlockHeader,
     disk_state_root: H256,
     sink: &Sink,
     counters: &Counters,
+    reported_corrupt_pointers: &[Option<(u64, H256)>; 2],
 ) -> Result<JournalVerdict, StoreError> {
     let mut verdict = JournalVerdict::default();
     let mut newest: Option<(u64, H256)> = None;
@@ -1149,7 +1278,28 @@ fn check_journal(
                     header.number
                 ),
             ),
-            Some(_) => {}
+            Some(Err(detail)) => {
+                let canonical_covered = canonical_hash_covered_by_chain(
+                    view,
+                    opts,
+                    chain_from,
+                    durable,
+                    number,
+                    entry.block_hash,
+                )?;
+                if !canonical_covered
+                    && !reported_corrupt_pointers.contains(&Some((number, entry.block_hash)))
+                {
+                    sink.report(
+                        ProblemKind::CorruptHeader,
+                        location,
+                        Some(entry.block_hash),
+                        None,
+                        detail,
+                    );
+                }
+            }
+            Some(Ok(_)) => {}
             None => headerless += 1,
         }
         newest = Some((number, entry.block_hash));
@@ -1174,8 +1324,14 @@ fn check_journal(
         notes: notes.clone(),
         ..Default::default()
     };
-    let Some(Ok(committed_header)) = stored_header(view, committed_hash)? else {
-        return Ok(reject(format!("block {committed} has no stored header")));
+    let committed_header = match stored_header(view, committed_hash)? {
+        Some(Ok(header)) => header,
+        Some(Err(detail)) => {
+            return Ok(reject(format!(
+                "block {committed} has a corrupt header: {detail}"
+            )));
+        }
+        None => return Ok(reject(format!("block {committed} has no stored header"))),
     };
     if committed_header.state_root != disk_state_root {
         return Ok(reject(format!(
@@ -1201,11 +1357,30 @@ fn check_journal(
             break;
         }
         let parent_hash = header.parent_hash;
-        let Some(Ok(parent)) = stored_header(view, parent_hash)? else {
-            return Ok(reject(format!(
-                "header {parent_hash:#x} of block {} is not stored",
-                number - 1
-            )));
+        let parent_number = number - 1;
+        let parent = match stored_header(view, parent_hash)? {
+            Some(Ok(parent)) => parent,
+            Some(Err(detail)) => {
+                if !journal_entry_matches_hash(view, parent_number, parent_hash)? {
+                    sink.report(
+                        ProblemKind::CorruptHeader,
+                        Location::Block {
+                            number: parent_number,
+                        },
+                        Some(parent_hash),
+                        None,
+                        detail.clone(),
+                    );
+                }
+                return Ok(reject(format!(
+                    "header {parent_hash:#x} of block {parent_number} is corrupt: {detail}"
+                )));
+            }
+            None => {
+                return Ok(reject(format!(
+                    "header {parent_hash:#x} of block {parent_number} is not stored"
+                )));
+            }
         };
         header = parent;
         hash = parent_hash;
@@ -2742,6 +2917,282 @@ mod tests {
                 .unwrap()
                 .map(|b| decode_block_number(b).unwrap()),
             Some(1)
+        );
+    }
+
+    /// Regression test for VOPR-Finding-1: corrupting the latest canonical header bytes
+    /// while `FLUSHED_UPTO_KEY` is set must report `ProblemKind::CorruptHeader` and keep
+    /// `durable_head` at the corrupted height instead of silently rewinding by 1.
+    #[tokio::test]
+    async fn corrupt_latest_canonical_header_does_not_silently_rewind_durable_head() {
+        use crate::EngineType;
+        use ethrex_common::types::{Block, BlockBody, Genesis};
+
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store
+            .add_initial_state(Genesis {
+                gas_limit: 30_000_000,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut parent = store.get_block_header(0).unwrap().unwrap();
+        let mut hashes = vec![parent.hash()];
+        let mut canonical = Vec::new();
+        for number in 1..=3u64 {
+            let header = BlockHeader {
+                parent_hash: parent.hash(),
+                number,
+                gas_limit: parent.gas_limit,
+                timestamp: parent.timestamp + 12,
+                state_root: parent.state_root,
+                ..Default::default()
+            };
+            let hash = header.hash();
+            store
+                .add_block(Block::new(header.clone(), BlockBody::default()))
+                .await
+                .unwrap();
+            hashes.push(hash);
+            canonical.push((number, hash));
+            parent = header;
+        }
+        store
+            .forkchoice_update(canonical, 3, hashes[3], Some(2), Some(1))
+            .await
+            .unwrap();
+        store.wait_for_persistence_idle().await.unwrap();
+
+        // Ensure `FLUSHED_UPTO_KEY` is explicitly persisted at the tip (matching post-boot DBs).
+        let backend = store.backend_for_integrity();
+        {
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(MISC_VALUES, FLUSHED_UPTO_KEY, &3u64.to_le_bytes())
+                .unwrap();
+            tx.commit().unwrap();
+        }
+
+        let base_opts = IntegrityOptions {
+            trie: false,
+            flat: false,
+            chain: true,
+            progress_interval: None,
+            workers: 1,
+            ..IntegrityOptions::default()
+        };
+        let clean =
+            check_view(backend.begin_snapshot_read().unwrap().as_ref(), &base_opts).unwrap();
+        assert!(clean.is_consistent(), "{clean:?}");
+        assert_eq!(clean.head.durable_head, Some(3));
+
+        // Flip a byte in the latest canonical header (block 3).
+        let tip_key = block_hash_key(hashes[3]);
+        let mut raw_tip = backend
+            .begin_read()
+            .unwrap()
+            .get(HEADERS, &tip_key)
+            .unwrap()
+            .unwrap();
+        let last_idx = raw_tip.len() - 1;
+        raw_tip[last_idx] ^= 0x01;
+        {
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(HEADERS, &tip_key, &raw_tip).unwrap();
+            tx.commit().unwrap();
+        }
+
+        for chain in [true, false] {
+            let opts = IntegrityOptions {
+                chain,
+                ..base_opts.clone()
+            };
+            let report =
+                check_view(backend.begin_snapshot_read().unwrap().as_ref(), &opts).unwrap();
+            assert!(
+                !report.is_consistent(),
+                "corrupted tip header must not pass check_view (chain={chain}): {report:?}"
+            );
+            assert_eq!(
+                report.head.durable_head,
+                Some(3),
+                "durable_head must NOT rewind past corrupt tip (chain={chain}): {report:?}"
+            );
+            assert_eq!(
+                report.total_problems, 1,
+                "corrupt tip header should be reported exactly once (chain={chain}): {report:?}"
+            );
+            assert!(
+                report
+                    .problems
+                    .iter()
+                    .any(|p| p.kind == ProblemKind::CorruptHeader
+                        && p.location == Location::Block { number: 3 }
+                        && p.expected == Some(hashes[3])),
+                "expected CorruptHeader at block 3 (chain={chain}): {report:?}"
+            );
+        }
+
+        // Also test the walk: delete block 3's header (legitimate missing unflushed tip)
+        // while corrupting block 2's header — the walk must stop at block 2 and report it
+        // instead of rewinding to block 1.
+        let h2_key = block_hash_key(hashes[2]);
+        let mut raw_h2 = backend
+            .begin_read()
+            .unwrap()
+            .get(HEADERS, &h2_key)
+            .unwrap()
+            .unwrap();
+        let h2_last = raw_h2.len() - 1;
+        raw_h2[h2_last] ^= 0x01;
+        {
+            let mut tx = backend.begin_write().unwrap();
+            tx.delete(HEADERS, &tip_key).unwrap();
+            tx.put(HEADERS, &h2_key, &raw_h2).unwrap();
+            tx.commit().unwrap();
+        }
+
+        for chain in [true, false] {
+            let opts = IntegrityOptions {
+                chain,
+                ..base_opts.clone()
+            };
+            let report =
+                check_view(backend.begin_snapshot_read().unwrap().as_ref(), &opts).unwrap();
+            assert!(
+                !report.is_consistent(),
+                "corrupted header reached during durable walk must fail (chain={chain}): {report:?}"
+            );
+            assert_eq!(
+                report.head.durable_head,
+                Some(2),
+                "durable_head must stop at corrupt block 2, not rewind to 1 (chain={chain}): {report:?}"
+            );
+            assert_eq!(
+                report.total_problems, 1,
+                "corrupt block 2 should be reported exactly once (chain={chain}): {report:?}"
+            );
+            assert!(
+                report
+                    .problems
+                    .iter()
+                    .any(|p| p.kind == ProblemKind::CorruptHeader
+                        && p.location == Location::Block { number: 2 }
+                        && p.expected == Some(hashes[2])),
+                "expected CorruptHeader at block 2 (chain={chain}): {report:?}"
+            );
+        }
+    }
+
+    /// Regression test for Codex audit P2-2: a corrupt intermediate parent traversed during
+    /// journal adoption (with no separate journal entry of its own) must still be reported
+    /// as `ProblemKind::CorruptHeader` even when the durable head shares the disk state root.
+    #[tokio::test]
+    async fn corrupt_journal_parent_header_is_reported_even_when_head_shares_state_root() {
+        use crate::EngineType;
+        use ethrex_common::types::{Block, BlockBody, Genesis};
+
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store
+            .add_initial_state(Genesis {
+                gas_limit: 30_000_000,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let genesis = store.get_block_header(0).unwrap().unwrap();
+        let mut parent = genesis.clone();
+        let mut canonical = Vec::new();
+        for number in 1..=3u64 {
+            let header = BlockHeader {
+                parent_hash: parent.hash(),
+                number,
+                gas_limit: parent.gas_limit,
+                timestamp: parent.timestamp + 12,
+                state_root: genesis.state_root,
+                ..Default::default()
+            };
+            let hash = header.hash();
+            store
+                .add_block(Block::new(header.clone(), BlockBody::default()))
+                .await
+                .unwrap();
+            canonical.push((number, hash));
+            parent = header;
+        }
+        let h3_hash = parent.hash();
+        store
+            .forkchoice_update(canonical, 3, h3_hash, None, None)
+            .await
+            .unwrap();
+        store.wait_for_persistence_idle().await.unwrap();
+
+        // Store headers 4 and 5 above durable head 3, journaling only block 5 (same state_root).
+        let h4 = BlockHeader {
+            parent_hash: h3_hash,
+            number: 4,
+            gas_limit: parent.gas_limit,
+            timestamp: parent.timestamp + 12,
+            state_root: genesis.state_root,
+            ..Default::default()
+        };
+        let h4_hash = h4.hash();
+        let h5 = BlockHeader {
+            parent_hash: h4_hash,
+            number: 5,
+            gas_limit: h4.gas_limit,
+            timestamp: h4.timestamp + 12,
+            state_root: genesis.state_root,
+            ..Default::default()
+        };
+        let h5_hash = h5.hash();
+        store.add_block_header(h4_hash, h4).await.unwrap();
+        store.add_block_header(h5_hash, h5).await.unwrap();
+
+        let backend = store.backend_for_integrity();
+        let h4_key = block_hash_key(h4_hash);
+        let mut raw_h4 = backend
+            .begin_read()
+            .unwrap()
+            .get(HEADERS, &h4_key)
+            .unwrap()
+            .unwrap();
+        let last = raw_h4.len() - 1;
+        raw_h4[last] ^= 0x01;
+        let entry_5 = JournalEntry {
+            block_hash: h5_hash,
+            parent_state_root: genesis.state_root,
+            account_trie_diff: vec![],
+            storage_trie_diff: vec![],
+            account_flat_diff: vec![],
+            storage_flat_diff: vec![],
+        }
+        .encode();
+        {
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(HEADERS, &h4_key, &raw_h4).unwrap();
+            tx.put(STATE_HISTORY, &5u64.to_be_bytes(), &entry_5)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+
+        let opts = IntegrityOptions {
+            trie: false,
+            flat: false,
+            chain: true,
+            progress_interval: None,
+            workers: 1,
+            ..IntegrityOptions::default()
+        };
+        let report = check_view(backend.begin_snapshot_read().unwrap().as_ref(), &opts).unwrap();
+        assert!(!report.is_consistent(), "{report:?}");
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.kind == ProblemKind::CorruptHeader
+                    && p.location == Location::Block { number: 4 }
+                    && p.expected == Some(h4_hash)),
+            "expected CorruptHeader for intermediate journal parent 4: {report:?}"
         );
     }
 

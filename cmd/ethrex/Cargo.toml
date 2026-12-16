@@ -106,6 +106,7 @@ c-kzg = [
 metrics = ["ethrex-blockchain/metrics", "ethrex-l2?/metrics", "ethrex-p2p/metrics"]
 rocksdb = ["ethrex-storage/rocksdb", "ethrex-p2p/rocksdb", "ethrex-l2?/rocksdb"]
 rocksdb-io-uring = ["rocksdb", "ethrex-storage/rocksdb-io-uring"]
+ethrexdb = ["rocksdb", "ethrex-storage/ethrexdb", "ethrex-p2p/ethrexdb", "ethrex-blockchain/ethrexdb"]
 jemalloc = ["dep:tikv-jemallocator"]
 jemalloc_profiling = [
   "jemalloc",

@@ -1,5 +1,18 @@
 # Ethrex Changelog
 
+## Soundness
+
+See [`soundness/CHANGELOG.md`](./soundness/CHANGELOG.md) for the full detailed soundness changelog, permanent bug-and-audit ledger, invariant history, and verification notes.
+
+### 2026-12-15
+
+- **Permanent Soundness Bug & Audit Ledger (`VOPR-Finding-1` fix, `#7939`, `#7940`, `#7934`, `#7931`, `#7933`):** Fixed `VOPR-Finding-1` in `crates/storage/integrity.rs` so a corrupted canonical header at the tip or during the durable-head walk reports `ProblemKind::CorruptHeader` instead of silently rewinding `durable_head` by 1 (with regression tests and tightened VOPR tip bit-flip probe); logged all bugs found, fixed, and Codex-audited across our soundness work in [`soundness/CHANGELOG.md`](./soundness/CHANGELOG.md) (merged `#7931` 32-bit/zkVM `RETURNDATACOPY` `checked_add` overflow, merged `#7939` 3 simulated L2 PCT actor concurrency races, merged `#7934` P0 `debug_executionWitnessByBlockHash` validated-block requirement, merged `#7940` Mega-Batch #4 `environment.rs` portable address fix + `-41` net `unsafe` reduction `1,281 → 1,240` + Two-Tier `ConflictCircuitBreaker` + 8 Block-STM adversarial tests in `soundness/Makefile`, and open `#7933` P0 RocksDB/FCU/Reorg `U1`/`U2`/`U4` + indeterminate-commit + ARM 2 MiB `Box::pin` stack fix).
+
+### 2026-12-14
+
+- **Wave 1.5 Miri torture suite & P1 `RETURNDATACOPY` fix (`#7931`):** Fixed LEVM `RETURNDATACOPY` `src_offset + len` integer overflow and added Miri torture tests covering `#7919`–`#7926`.
+- **Wave 1 root `soundness/` workspace (`#7930`):** Added standalone zero-leakage `soundness/` workspace (Model–Code Drift Guard, exhaustive `52,214,775`-state `EngineApiAndReorgCoherence.tla` TLC + Rust BFS model, `parallel_equiv` pipeline equivalence & live/RocksDB reorg suite, and 21-mutant planted-bug gate).
+
 ## Observability
 
 ### 2026-06-03
@@ -11,6 +24,16 @@
 - Add BAL (EIP-7928) Prometheus instruments (`bal_blocks_total`, `bal_size_bytes`, `bal_size_bytes_histogram`, `bal_account_count`, `bal_slot_count`) and a BAL row in the `ethrex_l1_perf` Grafana dashboard [#6678](https://github.com/lambdaclass/ethrex/pull/6678)
 
 ## Perf
+
+### 2026-12-14
+
+- **Mega-Batch #3 (`#7932`):** SIGMA 32 GiB RAM/thread rebalance, deeper cold `ReadAhead` and warm-chain shadow prewarm, `2×` BN254 `MULMOD` + ADX `g1`, and `O(N)` `OrderedTrie` / `CALL`-`LOG` trim.
+
+### 2026-12-13
+
+- Hash small storage tries on the calling thread during snap/2 reconstruction. Across five local trials per build with synthetic flat state, median reconstruction time fell from 5.650 s to 1.762 s for 250,000 accounts and from 2.806 s to 1.172 s for 100,000 accounts including a 500,000-slot contract. This measures reconstruction through pivot root verification only. [#7923](https://github.com/lambdaclass/ethrex/pull/7923)
+
+- Stream verified snap/1 storage subtrees to disk and overlap account trie construction with storage and bytecode downloads. Across five paired runs on six loopback peers, median state sync time fell from 2.430 s to 0.733 s for 250,000 accounts and from 1.517 s to 0.765 s for a workload with a 500,000-slot contract. These measurements preceded the final scheduling changes and exclude public-network sync and head catch-up. [#7923](https://github.com/lambdaclass/ethrex/pull/7923)
 
 ### 2026-12-08
 

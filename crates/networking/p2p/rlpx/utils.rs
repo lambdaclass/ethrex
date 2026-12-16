@@ -83,6 +83,7 @@ pub fn compress_pubkey(pk: H512) -> Option<PublicKey> {
     PublicKey::from_slice(&full_pk).ok()
 }
 
+#[allow(clippy::arithmetic_side_effects)]
 pub fn snappy_compress(encoded_data: Vec<u8>) -> Result<Vec<u8>, RLPEncodeError> {
     let mut snappy_encoder = SnappyEncoder::new();
     let mut msg_data = vec![0; max_compress_len(encoded_data.len()) + 1];
@@ -138,6 +139,11 @@ pub fn snappy_decompress_bounded(
 ///
 /// Raw snappy is a varint of the decompressed length followed by elements, each a literal run
 /// or a copy of earlier output. Elements are decoded in order until `len` bytes are out.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 pub fn snappy_decompress_prefix(data: &[u8], len: usize) -> Result<Vec<u8>, RLPDecodeError> {
     fn malformed(what: &str) -> RLPDecodeError {
         RLPDecodeError::InvalidCompression(format!("snappy block: {what}"))
@@ -150,11 +156,11 @@ pub fn snappy_decompress_prefix(data: &[u8], len: usize) -> Result<Vec<u8>, RLPD
     }
 
     // Decompressed length: a varint of at most five bytes.
-    let mut total: usize = 0;
-    let mut pos = 0;
+    let mut total: u64 = 0;
+    let mut pos: usize = 0;
     loop {
         let byte = *data.get(pos).ok_or_else(|| malformed("truncated length"))?;
-        total |= usize::from(byte & 0x7f) << (7 * pos);
+        total |= u64::from(byte & 0x7f) << (7 * pos);
         pos += 1;
         if byte & 0x80 == 0 {
             break;
@@ -163,33 +169,43 @@ pub fn snappy_decompress_prefix(data: &[u8], len: usize) -> Result<Vec<u8>, RLPD
             return Err(malformed("length varint too long"));
         }
     }
-    if total > MAX_SNAPPY_DECOMPRESSED_LEN {
+    if total > MAX_SNAPPY_DECOMPRESSED_LEN as u64 {
         return Err(malformed("decompressed length exceeds the maximum"));
     }
 
-    let want = len.min(total);
+    let want = len.min(total as usize);
     let mut out = Vec::with_capacity(want);
     while out.len() < want {
         let tag = *data
             .get(pos)
             .ok_or_else(|| malformed("truncated element"))?;
-        pos += 1;
+        pos = pos
+            .checked_add(1)
+            .ok_or_else(|| malformed("truncated element"))?;
         // Bytes the element holds after the tag, and its length and copy offset.
         let (extra, run, offset) = match tag & 3 {
             0 => {
                 let short = usize::from(tag >> 2);
                 let len_bytes = short.saturating_sub(59);
-                let len_field = data
-                    .get(pos..pos + len_bytes)
+                let len_end = pos
+                    .checked_add(len_bytes)
                     .ok_or_else(|| malformed("truncated literal length"))?;
-                let run = if len_bytes == 0 { short } else { le(len_field) } + 1;
-                pos += len_bytes;
+                let len_field = data
+                    .get(pos..len_end)
+                    .ok_or_else(|| malformed("truncated literal length"))?;
+                let run = if len_bytes == 0 { short } else { le(len_field) }
+                    .checked_add(1)
+                    .ok_or_else(|| malformed("literal length overflow"))?;
+                pos = len_end;
+                let lit_end = pos
+                    .checked_add(run)
+                    .ok_or_else(|| malformed("truncated literal"))?;
                 let literal = data
-                    .get(pos..pos + run)
+                    .get(pos..lit_end)
                     .ok_or_else(|| malformed("truncated literal"))?;
                 // A literal can run for a whole 64 KiB block; take only what is wanted.
                 out.extend_from_slice(&literal[..run.min(want - out.len())]);
-                pos += run;
+                pos = lit_end;
                 continue;
             }
             1 => {
@@ -201,19 +217,27 @@ pub fn snappy_decompress_prefix(data: &[u8], len: usize) -> Result<Vec<u8>, RLPD
                 )
             }
             2 => {
+                let field_end = pos
+                    .checked_add(2)
+                    .ok_or_else(|| malformed("truncated copy"))?;
                 let field = data
-                    .get(pos..pos + 2)
+                    .get(pos..field_end)
                     .ok_or_else(|| malformed("truncated copy"))?;
                 (2, 1 + usize::from(tag >> 2), le(field))
             }
             _ => {
+                let field_end = pos
+                    .checked_add(4)
+                    .ok_or_else(|| malformed("truncated copy"))?;
                 let field = data
-                    .get(pos..pos + 4)
+                    .get(pos..field_end)
                     .ok_or_else(|| malformed("truncated copy"))?;
                 (4, 1 + usize::from(tag >> 2), le(field))
             }
         };
-        pos += extra;
+        pos = pos
+            .checked_add(extra)
+            .ok_or_else(|| malformed("truncated copy"))?;
         if offset == 0 || offset > out.len() {
             return Err(malformed("copy offset outside the output"));
         }
@@ -338,5 +362,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn snappy_prefix_rejects_max_u32_literal_length_and_overflowing_varint() {
+        // Declared length = 16, tag = 0xfc (4-byte literal length, short = 63),
+        // followed by 0xFFFF_FFFF. On 32-bit targets `le(len_field) + 1` would overflow
+        // without checked arithmetic; on all targets this must return an error cleanly.
+        let malformed_literal = [0x10u8, 0xfc, 0xff, 0xff, 0xff, 0xff];
+        assert!(
+            matches!(
+                snappy_decompress_prefix(&malformed_literal, 16),
+                Err(RLPDecodeError::InvalidCompression(_))
+            ),
+            "0xFFFF_FFFF literal length must be rejected cleanly"
+        );
+
+        // 5-byte varint encoding 1 << 32 (would wrap to 0 on 32-bit `usize` shifts).
+        let overflowing_varint = [0x80u8, 0x80, 0x80, 0x80, 0x10, 0x00];
+        assert!(
+            matches!(
+                snappy_decompress_prefix(&overflowing_varint, 16),
+                Err(RLPDecodeError::InvalidCompression(_))
+            ),
+            "5-byte varint exceeding MAX_SNAPPY_DECOMPRESSED_LEN must be rejected"
+        );
     }
 }

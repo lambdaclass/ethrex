@@ -101,8 +101,14 @@ requires = ["inputs_reach_success_and_failure_of_every_precompile"]
 
 [harness.fuzz-decoders]
 # fuzz/: cargo-fuzz targets for RLP, RLPx frames and handshake, eth/snap/p2p message
-# dispatch, trie node decoding and GetBlockHeaders (#7740). `covers` is
-# pr-daily_fuzz.yaml's path filter.
+# dispatch, trie node decoding, GetBlockHeaders (#7740), discv4/discv5 packets, node
+# records, JSON-RPC requests and raw transactions. `covers` is the decoding code they
+# check, as planned when the discovery and JSON-RPC targets were split out (#7779): the
+# discovery packets, the node records, the RPC router whose methods the seeds must reach,
+# and the handler the RPC planted patch mutates. pr-daily_fuzz.yaml's path filter also
+# runs the fuzz CI, coverage tests included, on the rest of what the targets execute
+# (RPC handlers and decoders, blockchain, sync and peer code, fixtures, bootnodes),
+# which needs no harness change of its own.
 covers = [
     "crates/common/rlp/**",
     "crates/common/trie/rlp.rs",
@@ -111,12 +117,20 @@ covers = [
     "crates/common/trie/nibbles.rs",
     "crates/common/trie/node_hash.rs",
     "crates/common/types/**",
+    "crates/networking/p2p/discovery/**",
+    "crates/networking/p2p/discv4/**",
+    "crates/networking/p2p/discv5/**",
     "crates/networking/p2p/rlpx/**",
+    "crates/networking/p2p/types.rs",
+    "crates/networking/rpc/rpc.rs",
+    "crates/networking/rpc/eth/account.rs",
 ]
 harness = [
     "fuzz/**",
     ".github/workflows/pr-daily_fuzz.yaml",
     "crates/networking/p2p/rlpx/connection/fuzzing.rs",
+    "crates/networking/p2p/discovery/fuzzing.rs",
+    "crates/networking/rpc/test_utils.rs",
 ]
 planted = ["fuzz/planted/*.patch"]
 run = "cargo fuzz build"
@@ -137,6 +151,14 @@ requires = [
     "selectors_reach_every_version",
     "rlp_seeds_cover_every_type",
     "seeds_pass_the_targets_checks",
+    "discv4_seeds_reach_every_message",
+    "discv5_seeds_reach_every_message_and_packet_kind",
+    "enr_seeds_verify",
+    "rpc_method_table_covers_every_namespace",
+    "rpc_method_table_is_the_routers",
+    "rpc_seeds_reach_every_method",
+    "read_only_methods_leave_the_state_unchanged",
+    "raw_transaction_seeds_cover_every_type",
 ]
 
 [harness.miri-unsafe]
@@ -259,13 +281,6 @@ pr-daily_cargo_deny.yaml checks every lockfile change in the same PR; a new lock
 it does not list is a docs/developers/ci/cargo_deny.md decision, not drift."""
 
 # --- Open PRs: add each entry when its PR merges -------------------------------------
-#
-# TODO(#7779, split out of #7750): cargo-fuzz for discovery, ENR, JSON-RPC
-#   and raw transactions. Extend [harness.fuzz-decoders]: covers +=
-#   crates/networking/p2p/discovery/**, crates/networking/p2p/discv4/**,
-#   crates/networking/p2p/discv5/**, crates/networking/rpc/rpc.rs; harness +=
-#   crates/networking/p2p/discovery/fuzzing.rs; its new planted patches go in
-#   pr-daily_fuzz.yaml's planted matrix.
 #
 # Held open, so not entered: #7735 (ethrex-evm statetest for goevmlab), #7734
 # (deterministic simulation tests), #7754 (deep-reorg marker follow-up).

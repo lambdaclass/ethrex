@@ -109,6 +109,7 @@ impl BlockingServingLimiter {
 
     /// Acquires a permit (FIFO) unless `cancel` fires first or the limiter is closed, then
     /// runs `work` on Tokio's blocking pool with a cooperative cancellation token.
+    #[allow(clippy::arithmetic_side_effects)]
     pub async fn run_blocking<T, E, F>(
         &self,
         cancel: &CancellationToken,

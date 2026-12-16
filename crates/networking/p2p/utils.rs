@@ -20,6 +20,7 @@ pub fn current_unix_time() -> u64 {
         .as_secs()
 }
 
+#[allow(clippy::arithmetic_side_effects)]
 pub fn get_msg_expiration_from_seconds(seconds: u64) -> u64 {
     (SystemTime::now() + Duration::from_secs(seconds))
         .duration_since(UNIX_EPOCH)
@@ -27,6 +28,7 @@ pub fn get_msg_expiration_from_seconds(seconds: u64) -> u64 {
         .as_secs()
 }
 
+#[allow(clippy::as_conversions)]
 pub fn is_msg_expired(expiration: u64) -> bool {
     // this cast to a signed integer is needed as the rlp decoder doesn't take into account the sign
     // otherwise if a msg contains a negative expiration, it would pass since as it would wrap around the u64.

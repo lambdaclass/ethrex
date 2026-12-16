@@ -16,6 +16,7 @@ use crate::{
     },
     utils::RpcNamespace,
 };
+use axum::{extract::State, response::IntoResponse};
 use axum_extra::TypedHeader;
 use axum_extra::headers::{Authorization, authorization::Bearer};
 use bytes::Bytes;
@@ -551,11 +552,21 @@ fn context_with(
 /// This should only be used in tests as it won't be able to connect to the p2p network
 pub async fn dummy_sync_manager() -> SyncManager {
     let store = Store::new("", EngineType::InMemory).expect("Failed to start Store Engine");
+    dummy_sync_manager_with(dummy_peer_handler(store).await, CancellationToken::new()).await
+}
+
+/// [`dummy_sync_manager`] over `peer_handler`, its tasks stopped by `cancel_token`: a
+/// caller that builds many can share one peer handler and cancel each manager it drops.
+pub async fn dummy_sync_manager_with(
+    peer_handler: PeerHandler,
+    cancel_token: CancellationToken,
+) -> SyncManager {
+    let store = Store::new("", EngineType::InMemory).expect("Failed to start Store Engine");
     let blockchain = Arc::new(Blockchain::for_test_harness(store.clone()));
     SyncManager::new(
-        dummy_peer_handler(store).await,
+        peer_handler,
         &SyncMode::Full,
-        CancellationToken::new(),
+        cancel_token,
         blockchain,
         Store::new("temp.db", ethrex_storage::EngineType::InMemory)
             .expect("Failed to start Storage Engine"),
@@ -825,6 +836,50 @@ pub async fn call_http(context: &RpcApiContext, body: String) -> Value {
         .await
         .into_vec();
     serde_json::from_slice(&response).expect("the public HTTP handler answers with JSON")
+}
+
+/// `context` with fresh, empty RPC result and gas-tip caches (the rest shared), for a
+/// harness whose requests must not see the results earlier ones cached.
+pub fn with_fresh_caches(context: &RpcApiContext) -> RpcApiContext {
+    let mut context = context.clone();
+    context.result_cache = Default::default();
+    context.gas_tip_estimator = Arc::new(TokioMutex::new(GasTipEstimator::new()));
+    context
+}
+
+/// Drive the Auth-RPC handler on a body that already passed the JWT and body-budget layers,
+/// as [`authrpc_router`] hands it over, and return the response body and whether the
+/// request took its body-budget permit. With `with_permit` the request holds a permit, as
+/// every request on the live port does, so `engine_newPayloadV3`/`V4`/`V5` take the
+/// raw-JSON path, the only one that takes the permit; without one they take the generic
+/// dispatch.
+pub async fn call_authrpc_body(
+    context: &RpcApiContext,
+    body: String,
+    with_permit: bool,
+) -> (Vec<u8>, bool) {
+    let (permit, slot) = if with_permit {
+        let budget = Arc::new(tokio::sync::Semaphore::new(body.len().max(1)));
+        let (permit, slot) = crate::rpc::BodyBudgetPermit::holding_shared(
+            budget
+                .try_acquire_many_owned(u32::try_from(body.len().max(1)).unwrap_or(u32::MAX))
+                .expect("a fresh budget covers the body"),
+        );
+        (Some(permit), Some(slot))
+    } else {
+        (None, None)
+    };
+    // The live server records when a request arrived; it only labels metrics.
+    let ingress_at = Some(std::time::Instant::now());
+    let response =
+        crate::rpc::handle_authrpc_request(State(context.clone()), body, permit, ingress_at)
+            .await
+            .unwrap_or_else(|status| status.into_response());
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .map(|bytes| bytes.to_vec())
+        .unwrap_or_default();
+    (body, slot.is_some_and(|slot| slot.is_taken()))
 }
 
 // ── eth/72 (EIP-8070) internal-fn shims ─────────────────────────────────────

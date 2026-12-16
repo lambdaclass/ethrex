@@ -164,6 +164,14 @@ ARG BUILD_FLAGS=""
 # synchronous `pread` when a container's seccomp profile blocks `io_uring_setup`).
 # Pass `--build-arg IO_URING_FLAGS=""` to opt out.
 ARG IO_URING_FLAGS="--features rocksdb-io-uring"
+# Compile the opt-in EthrexDB hybrid storage backend into Linux Docker builds so
+# operators can select `--storage-backend ethrexdb` (or `ETHREX_STORAGE_BACKEND=ethrexdb`)
+# without a custom build, while keeping `--storage-backend rocksdb` as the runtime default.
+# `ethrexdb` uses the pure-Rust `io-uring` crate (zero `liburing.so` dependency); in
+# containers whose default seccomp profile blocks `io_uring_setup`, set
+# `ETHREXDB_IO_BACKEND=posix` (or allow `io_uring_setup` via seccomp) when opting into
+# `ethrexdb`. Pass `--build-arg ETHREXDB_FLAGS=""` to opt out at build time.
+ARG ETHREXDB_FLAGS="--features ethrexdb"
 
 # vergen-git2 reads .git unless these env vars are set. Pass via build args
 # so we don't ship the 1 GB .git directory into the build context.
@@ -184,7 +192,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 set -eu
 case "$PGO" in
     0)
-        cargo chef cook --profile "$PROFILE" --recipe-path recipe.json ${IO_URING_FLAGS:-} ${BUILD_FLAGS:-}
+        cargo chef cook --profile "$PROFILE" --recipe-path recipe.json ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
         ;;
     1)
         ;;
@@ -234,7 +242,7 @@ mkdir -p /ethrex/bin
 
 case "$PGO" in
     0)
-        cargo build --profile "$PROFILE" ${IO_URING_FLAGS:-} ${BUILD_FLAGS:-}
+        cargo build --profile "$PROFILE" ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
         cp "/ethrex/target/${PROFILE_DIR}/ethrex" /ethrex/bin/ethrex
         ;;
     1)
@@ -280,7 +288,7 @@ case "$PGO" in
                 --target "$HOST_TRIPLE" \
                 --profile "$PROFILE" \
                 --config "target.${HOST_TRIPLE}.rustflags=[\"-Cprofile-generate=/tmp/pgo-raw\"]" \
-                ${IO_URING_FLAGS:-} ${BUILD_FLAGS:-}
+                ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
 
         # Belt-and-suspenders: clear /tmp/pgo-raw before training so only the
         # steady-state training run's profiles can be merged.
@@ -350,7 +358,7 @@ case "$PGO" in
                     --target "$HOST_TRIPLE" \
                     --profile "$PROFILE" \
                     --config "target.${HOST_TRIPLE}.rustflags=[\"-Cprofile-use=/tmp/pgo.profdata\", \"-Clink-arg=-Wl,--emit-relocs\"]" \
-                    ${IO_URING_FLAGS:-} ${BUILD_FLAGS:-}
+                    ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
 
             PASS2_BIN="/tmp/pgo-target/${HOST_TRIPLE}/${PROFILE_DIR}/ethrex"
             if ! LC_ALL=C readelf -S "$PASS2_BIN" | grep -q '\.rela\.text'; then
@@ -489,7 +497,7 @@ case "$PGO" in
                     --target "$HOST_TRIPLE" \
                     --profile "$PROFILE" \
                     --config "target.${HOST_TRIPLE}.rustflags=[\"-Cprofile-use=/tmp/pgo.profdata\"]" \
-                    ${IO_URING_FLAGS:-} ${BUILD_FLAGS:-}
+                    ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
 
             cp "/tmp/pgo-target/${HOST_TRIPLE}/${PROFILE_DIR}/ethrex" /ethrex/bin/ethrex
         fi
@@ -514,9 +522,10 @@ EOF
 
 
 # --- Runtime ---
-# ubuntu:24.04 keeps glibc + libssl3 available. Network genesis/bootnodes are
-# embedded into the binary via include_str!, so no extra files are needed.
-FROM ubuntu:24.04
+# debian:bookworm-slim matches the rust:1.93-slim-bookworm builder glibc/OpenSSL ABI
+# with a smaller footprint. Network genesis/bootnodes are embedded into the binary
+# via include_str!, so no extra files are needed.
+FROM debian:bookworm-slim
 
 ARG GIT_SHA=unknown
 ARG VERSION=dev
@@ -534,6 +543,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
         libssl3 \
+        libstdc++6 \
         ca-certificates
 
 WORKDIR /usr/local/bin

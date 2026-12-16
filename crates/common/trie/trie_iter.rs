@@ -52,6 +52,11 @@ impl TrieIterator {
         // Pushes the first nodes that are equal or greater than the prefixes
         // of the `key`, recursively, skipping non-leaf nodes and manually adding
         // right children of traversed branches.
+        #[allow(
+            clippy::arithmetic_side_effects,
+            clippy::as_conversions,
+            clippy::indexing_slicing
+        )]
         fn first_ge(
             db: &dyn TrieDB,
             prefix_nibbles: Nibbles,
@@ -168,6 +173,7 @@ impl TrieIterator {
 impl Iterator for TrieIterator {
     type Item = (Nibbles, Node);
 
+    #[allow(clippy::as_conversions)]
     fn next(&mut self) -> Option<Self::Item> {
         if self.stack.is_empty() {
             return None;

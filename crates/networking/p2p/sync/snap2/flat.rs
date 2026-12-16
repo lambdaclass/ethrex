@@ -48,12 +48,14 @@ mod rocksdb_impl {
     use super::*;
     use crate::utils::{get_rocksdb_temp_accounts_dir, get_rocksdb_temp_storage_dir};
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     /// Flat state held in two temporary column stores, one keyed by account
     /// hash and one by account hash followed by slot hash.
+    #[derive(Clone)]
     pub struct FlatState {
-        accounts: rocksdb::DB,
-        storages: rocksdb::DB,
+        accounts: Arc<rocksdb::DB>,
+        storages: Arc<rocksdb::DB>,
         accounts_dir: PathBuf,
         storages_dir: PathBuf,
     }
@@ -64,10 +66,14 @@ mod rocksdb_impl {
             let storages_dir = get_rocksdb_temp_storage_dir(datadir);
             let mut options = rocksdb::Options::default();
             options.create_if_missing(true);
-            let accounts = rocksdb::DB::open(&options, &accounts_dir)
-                .map_err(|e| SyncError::AccountTempDBDirNotFound(e.to_string()))?;
-            let storages = rocksdb::DB::open(&options, &storages_dir)
-                .map_err(|e| SyncError::RocksDBError(e.into_string()))?;
+            let accounts = Arc::new(
+                rocksdb::DB::open(&options, &accounts_dir)
+                    .map_err(|e| SyncError::AccountTempDBDirNotFound(e.to_string()))?,
+            );
+            let storages = Arc::new(
+                rocksdb::DB::open(&options, &storages_dir)
+                    .map_err(|e| SyncError::RocksDBError(e.into_string()))?,
+            );
             Ok(Self {
                 accounts,
                 storages,
@@ -156,16 +162,30 @@ mod rocksdb_impl {
                 .map(|entry| {
                     let (key, value) =
                         entry.map_err(|e| SyncError::RocksDBError(e.into_string()))?;
+                    if key.len() != 32 {
+                        return Err(SyncError::RocksDBError(format!(
+                            "malformed snap2 account key length: {}",
+                            key.len()
+                        )));
+                    }
                     Ok((H256::from_slice(&key), value.to_vec()))
                 })
         }
 
         /// One account's slots in hash order, as the RLP the trie build
-        /// consumes.
-        pub fn iter_slots(&self, account_hash: H256) -> impl Iterator<Item = (H256, Vec<u8>)> + '_ {
+        /// consumes. Surfaces RocksDB iterator errors and malformed keys
+        /// instead of silently truncating them as EOF.
+        pub fn iter_slots(
+            &self,
+            account_hash: H256,
+        ) -> impl Iterator<Item = Result<(H256, Vec<u8>), SyncError>> + '_ {
             let mut iter = self.storages.raw_iterator();
             iter.seek(slot_key(account_hash, H256::zero()));
-            SlotIter { iter, account_hash }
+            SlotIter {
+                iter,
+                account_hash,
+                done: false,
+            }
         }
 
         /// Drop the flat state and the space it occupies. Called once the tries
@@ -201,22 +221,47 @@ mod rocksdb_impl {
     struct SlotIter<'a> {
         iter: rocksdb::DBRawIterator<'a>,
         account_hash: H256,
+        done: bool,
     }
 
     impl Iterator for SlotIter<'_> {
-        type Item = (H256, Vec<u8>);
+        type Item = Result<(H256, Vec<u8>), SyncError>;
 
+        #[allow(clippy::indexing_slicing)]
         fn next(&mut self) -> Option<Self::Item> {
-            let (key, value) = match (self.iter.key(), self.iter.value()) {
-                (Some(key), Some(value)) if key.len() == 64 => (key, value),
-                _ => return None,
+            if self.done {
+                return None;
+            }
+            if !self.iter.valid() {
+                self.done = true;
+                if let Err(err) = self.iter.status() {
+                    return Some(Err(SyncError::RocksDBError(err.into_string())));
+                }
+                return None;
+            }
+            let (Some(key), Some(value)) = (self.iter.key(), self.iter.value()) else {
+                self.done = true;
+                if let Err(err) = self.iter.status() {
+                    return Some(Err(SyncError::RocksDBError(err.into_string())));
+                }
+                return Some(Err(SyncError::RocksDBError(
+                    "valid snap2 slot iterator returned missing key/value".to_string(),
+                )));
             };
+            if key.len() != 64 {
+                self.done = true;
+                return Some(Err(SyncError::RocksDBError(format!(
+                    "malformed snap2 slot key length: {}",
+                    key.len()
+                ))));
+            }
             if key[..32] != self.account_hash.0 {
+                self.done = true;
                 return None;
             }
             let slot = (H256::from_slice(&key[32..]), value.to_vec());
             self.iter.next();
-            Some(slot)
+            Some(Ok(slot))
         }
     }
 }
@@ -226,7 +271,7 @@ mod memory_impl {
     use super::*;
     use crate::utils::AccountsWithStorage;
     use std::collections::BTreeMap;
-    use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+    use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
     /// A storage chunk file as written by the download: groups of accounts
     /// sharing a storage root, each with that root's slots.
@@ -238,10 +283,10 @@ mod memory_impl {
     /// which takes `&self` throughout because the backend does its own
     /// synchronization. The download shares one flat state across its workers
     /// and cannot hand out `&mut`.
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     pub struct FlatState {
-        accounts: RwLock<BTreeMap<H256, Vec<u8>>>,
-        storages: RwLock<BTreeMap<[u8; 64], Vec<u8>>>,
+        accounts: Arc<RwLock<BTreeMap<H256, Vec<u8>>>>,
+        storages: Arc<RwLock<BTreeMap<[u8; 64], Vec<u8>>>>,
     }
 
     impl FlatState {
@@ -357,16 +402,19 @@ mod memory_impl {
 
         /// One account's slots in hash order, as the RLP the trie build
         /// consumes.
-        pub fn iter_slots(&self, account_hash: H256) -> impl Iterator<Item = (H256, Vec<u8>)> {
-            let Ok(storages) = read(&self.storages) else {
-                return Vec::new().into_iter();
-            };
-            storages
-                .range(slot_key(account_hash, H256::zero())..)
-                .take_while(|(key, _)| key[..32] == account_hash.0)
-                .map(|(key, value)| (H256::from_slice(&key[32..]), value.clone()))
-                .collect::<Vec<_>>()
-                .into_iter()
+        pub fn iter_slots(
+            &self,
+            account_hash: H256,
+        ) -> impl Iterator<Item = Result<(H256, Vec<u8>), SyncError>> {
+            match read(&self.storages) {
+                Ok(storages) => storages
+                    .range(slot_key(account_hash, H256::zero())..)
+                    .take_while(|(key, _)| key[..32] == account_hash.0)
+                    .map(|(key, value)| Ok((H256::from_slice(&key[32..]), value.clone())))
+                    .collect::<Vec<_>>(),
+                Err(err) => vec![Err(err)],
+            }
+            .into_iter()
         }
 
         pub async fn destroy(self) -> Result<(), SyncError> {

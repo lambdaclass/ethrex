@@ -255,15 +255,26 @@ pub async fn init_store(datadir: impl AsRef<Path>, genesis: Genesis) -> Result<S
     init_store_with_config(datadir, genesis, StoreConfig::default()).await
 }
 
+/// Opens a Store with the supplied [`StoreConfig`] and explicit storage backend override, then
+/// loads the initial state.
+pub async fn init_store_with_config_and_backend(
+    datadir: impl AsRef<Path>,
+    genesis: Genesis,
+    config: StoreConfig,
+    backend_override: Option<&str>,
+) -> Result<Store, StoreError> {
+    let mut store = open_store_with_backend(datadir.as_ref(), backend_override, config)?;
+    store.add_initial_state(genesis).await?;
+    Ok(store)
+}
+
 /// Opens a Store with the supplied [`StoreConfig`] and loads the initial state.
 pub async fn init_store_with_config(
     datadir: impl AsRef<Path>,
     genesis: Genesis,
     config: StoreConfig,
 ) -> Result<Store, StoreError> {
-    let mut store = open_store_with_config(datadir.as_ref(), config)?;
-    store.add_initial_state(genesis).await?;
-    Ok(store)
+    init_store_with_config_and_backend(datadir, genesis, config, None).await
 }
 
 /// Like [`init_store`], but trusts a pre-existing datadir's genesis instead of
@@ -275,6 +286,19 @@ pub async fn init_store_skip_validation(
     init_store_skip_validation_with_config(datadir, genesis, StoreConfig::default()).await
 }
 
+/// Like [`init_store_with_config_and_backend`], but trusts a pre-existing datadir's genesis
+/// instead of validating it against `genesis`.
+pub async fn init_store_skip_validation_with_config_and_backend(
+    datadir: impl AsRef<Path>,
+    genesis: Genesis,
+    config: StoreConfig,
+    backend_override: Option<&str>,
+) -> Result<Store, StoreError> {
+    let mut store = open_store_with_backend(datadir.as_ref(), backend_override, config)?;
+    store.add_initial_state_skip_validation(genesis).await?;
+    Ok(store)
+}
+
 /// Like [`init_store_with_config`], but trusts a pre-existing datadir's genesis
 /// instead of validating it against `genesis`.
 pub async fn init_store_skip_validation_with_config(
@@ -282,14 +306,12 @@ pub async fn init_store_skip_validation_with_config(
     genesis: Genesis,
     config: StoreConfig,
 ) -> Result<Store, StoreError> {
-    let mut store = open_store_with_config(datadir.as_ref(), config)?;
-    store.add_initial_state_skip_validation(genesis).await?;
-    Ok(store)
+    init_store_skip_validation_with_config_and_backend(datadir, genesis, config, None).await
 }
 
 /// Initializes a pre-existing Store with default tunables. See [`load_store_with_config`].
 pub async fn load_store(datadir: &Path) -> Result<Store, StoreError> {
-    load_store_with_config(datadir, StoreConfig::default()).await
+    load_store_with_config_and_backend(datadir, StoreConfig::default(), None).await
 }
 
 /// Initializes a pre-existing Store, applying the supplied [`StoreConfig`].
@@ -297,7 +319,16 @@ pub async fn load_store_with_config(
     datadir: &Path,
     config: StoreConfig,
 ) -> Result<Store, StoreError> {
-    let store = open_store_with_config(datadir, config)?;
+    load_store_with_config_and_backend(datadir, config, None).await
+}
+
+/// Initializes a pre-existing Store with an explicit storage backend override and [`StoreConfig`].
+pub async fn load_store_with_config_and_backend(
+    datadir: &Path,
+    config: StoreConfig,
+    backend_override: Option<&str>,
+) -> Result<Store, StoreError> {
+    let store = open_store_with_backend(datadir, backend_override, config)?;
     store.load_initial_state().await?;
     Ok(store)
 }
@@ -310,12 +341,52 @@ pub fn open_store(datadir: &Path) -> Result<Store, StoreError> {
 
 /// Opens a pre-existing Store or creates a new one, applying the supplied [`StoreConfig`].
 pub fn open_store_with_config(datadir: &Path, config: StoreConfig) -> Result<Store, StoreError> {
+    open_store_with_backend(datadir, None, config)
+}
+
+/// Opens a pre-existing Store or creates a new one with an explicit optional storage backend
+/// override (`"rocksdb"` or `"ethrexdb"`), falling back to `ETHREX_STORAGE_BACKEND`.
+pub fn open_store_with_backend(
+    datadir: &Path,
+    backend_override: Option<&str>,
+    config: StoreConfig,
+) -> Result<Store, StoreError> {
     if is_memory_datadir(datadir) {
         Store::new_with_config(datadir, EngineType::InMemory, config)
     } else {
-        #[cfg(feature = "rocksdb")]
-        let engine_type = EngineType::RocksDB;
-        Store::new_with_config(datadir, engine_type, config)
+        let env_backend = std::env::var("ETHREX_STORAGE_BACKEND").ok();
+        let requested_raw = backend_override
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                env_backend
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+            });
+        let requested_backend =
+            crate::labs_self_heal::normalize_storage_backend_name(requested_raw)?;
+        match requested_backend {
+            "ethrexdb" => {
+                #[cfg(feature = "ethrexdb")]
+                {
+                    Store::new_with_config(datadir, EngineType::EthrexDbHybrid, config)
+                }
+                #[cfg(not(feature = "ethrexdb"))]
+                {
+                    Err(StoreError::Custom(
+                        "ETHREX_STORAGE_BACKEND=ethrexdb requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
+                            .to_string(),
+                    ))
+                }
+            }
+            "rocksdb" => {
+                #[cfg(feature = "rocksdb")]
+                let engine_type = EngineType::RocksDB;
+                Store::new_with_config(datadir, engine_type, config)
+            }
+            _ => unreachable!("normalize_storage_backend_name only yields rocksdb or ethrexdb"),
+        }
     }
 }
 
@@ -394,6 +465,34 @@ pub async fn init_rpc_api(
     tracker: TaskTracker,
     log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
 ) -> eyre::Result<CancellationToken> {
+    init_rpc_api_with_prebound(
+        opts,
+        datadir,
+        peer_handler,
+        shared_local_node,
+        store,
+        blockchain,
+        cancel_token,
+        tracker,
+        log_filter_handler,
+        None,
+    )
+    .await
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn init_rpc_api_with_prebound(
+    opts: &Options,
+    datadir: &Path,
+    peer_handler: PeerHandler,
+    shared_local_node: SharedLocalNode,
+    store: Store,
+    blockchain: Arc<Blockchain>,
+    cancel_token: CancellationToken,
+    tracker: TaskTracker,
+    log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
+    prebound: Option<ethrex_rpc::PreboundRpcListeners>,
+) -> eyre::Result<CancellationToken> {
     if !is_memory_datadir(datadir) {
         init_datadir(datadir);
     }
@@ -434,54 +533,87 @@ pub async fn init_rpc_api(
     )
     .await;
 
-    let ws_config = if opts.ws_enabled {
-        Some(WebSocketConfig {
-            addr: get_ws_socket_addr(opts),
-            subscription_manager: ethrex_rpc::SubscriptionManager::spawn(store.clone()),
-        })
-    } else {
-        None
+    let (http_addr, authrpc_addr, ws_addr) = match prebound.as_ref() {
+        Some(p) => (p.http_addr, p.authrpc_addr, p.ws_addr),
+        None => (
+            get_http_socket_addr(opts),
+            get_authrpc_socket_addr(opts),
+            opts.ws_enabled.then(|| get_ws_socket_addr(opts)),
+        ),
     };
+    let ws_config = ws_addr.map(|addr| WebSocketConfig {
+        addr,
+        subscription_manager: ethrex_rpc::SubscriptionManager::spawn(store.clone()),
+    });
 
     // Reject conflicting listener addresses at config time, before anything binds, with an
     // error naming both flags to change.
     validate_rpc_addrs(
-        get_http_socket_addr(opts),
-        Some(get_authrpc_socket_addr(opts)),
+        http_addr,
+        Some(authrpc_addr),
         ws_config.as_ref().map(|ws| ws.addr),
     )?;
 
-    // Bind in the foreground so a failure (e.g. a port collision) aborts node startup with
-    // an actionable error, instead of being swallowed by a detached task. Serving runs in
-    // the background once every listener is bound.
-    let ipc = opts
-        .ipc_path
-        .as_deref()
-        .map(ethrex_rpc::IpcListener::bind)
-        .transpose()?;
-    let bound = ethrex_rpc::bind_api(
-        cancel_token.clone(),
-        get_http_socket_addr(opts),
-        ws_config,
-        get_authrpc_socket_addr(opts),
-        store,
-        blockchain,
-        read_jwtsecret_file(&opts.authrpc_jwtsecret),
-        shared_local_node,
-        syncer,
-        peer_handler,
-        get_client_version(),
-        log_filter_handler,
-        opts.gas_limit,
-        opts.rpc_gas_cap,
-        opts.extra_data.clone(),
-        opts.http_api.iter().copied().collect(),
-        get_log_query_limits(opts),
-        // Saturating: the budget is clamped to what the semaphore can count anyway.
-        usize::try_from(opts.authrpc_max_inflight_body_size).unwrap_or(usize::MAX),
-        ipc,
-    )
-    .await?;
+    // Bind in the foreground (or consume listeners already reserved during preflight) so a failure
+    // (e.g. a port collision) aborts node startup with an actionable error, instead of being
+    // swallowed by a detached task. Serving runs in the background once every listener is bound.
+    let bound = match prebound {
+        Some(prebound) => {
+            ethrex_rpc::bind_api_with_listeners(
+                cancel_token.clone(),
+                http_addr,
+                ws_config,
+                authrpc_addr,
+                store,
+                blockchain,
+                read_jwtsecret_file(&opts.authrpc_jwtsecret),
+                shared_local_node,
+                syncer,
+                peer_handler,
+                get_client_version(),
+                log_filter_handler,
+                opts.gas_limit,
+                opts.rpc_gas_cap,
+                opts.extra_data.clone(),
+                opts.http_api.iter().copied().collect(),
+                get_log_query_limits(opts),
+                // Saturating: the budget is clamped to what the semaphore can count anyway.
+                usize::try_from(opts.authrpc_max_inflight_body_size).unwrap_or(usize::MAX),
+                prebound,
+            )
+            .await?
+        }
+        None => {
+            let ipc = opts
+                .ipc_path
+                .as_deref()
+                .map(ethrex_rpc::IpcListener::bind)
+                .transpose()?;
+            ethrex_rpc::bind_api(
+                cancel_token.clone(),
+                http_addr,
+                ws_config,
+                authrpc_addr,
+                store,
+                blockchain,
+                read_jwtsecret_file(&opts.authrpc_jwtsecret),
+                shared_local_node,
+                syncer,
+                peer_handler,
+                get_client_version(),
+                log_filter_handler,
+                opts.gas_limit,
+                opts.rpc_gas_cap,
+                opts.extra_data.clone(),
+                opts.http_api.iter().copied().collect(),
+                get_log_query_limits(opts),
+                // Saturating: the budget is clamped to what the semaphore can count anyway.
+                usize::try_from(opts.authrpc_max_inflight_body_size).unwrap_or(usize::MAX),
+                ipc,
+            )
+            .await?
+        }
+    };
 
     let authrpc_done = bound.authrpc_done();
 
@@ -537,6 +669,24 @@ pub async fn init_dev_network(
     tracker: TaskTracker,
     cancel_token: CancellationToken,
 ) {
+    init_dev_network_with_authrpc_addr(
+        opts,
+        get_authrpc_socket_addr(opts),
+        store,
+        tracker,
+        cancel_token,
+    )
+    .await;
+}
+
+#[cfg(feature = "dev")]
+async fn init_dev_network_with_authrpc_addr(
+    opts: &Options,
+    authrpc_socket_addr: SocketAddr,
+    store: &Store,
+    tracker: TaskTracker,
+    cancel_token: CancellationToken,
+) {
     info!("Running in DEV_MODE");
 
     let chain_config = store.get_chain_config();
@@ -560,10 +710,7 @@ pub async fn init_dev_network(
 
     let max_tries = 3;
 
-    let url = format!(
-        "http://{authrpc_socket_addr}",
-        authrpc_socket_addr = get_authrpc_socket_addr(opts)
-    );
+    let url = format!("http://{authrpc_socket_addr}");
 
     let block_producer_engine = ethrex_dev::block_producer::start_block_producer(
         url,
@@ -618,11 +765,13 @@ pub fn get_signer(datadir: &Path) -> SecretKey {
         return SecretKey::new(&mut OsRng);
     }
 
-    // Get the signer from the default directory, create one if the key file is not present.
+    // Get the signer from the default directory; only generate a new key when `node.key` is
+    // genuinely absent (`NotFound`), using exclusive creation (`create_new(true)`), so transient
+    // read errors (e.g. `EACCES`, `EIO`) can never silently overwrite an operator's node identity.
     let key_path = datadir.join("node.key");
-    match fs::read(key_path.clone()) {
+    match fs::read(&key_path) {
         Ok(content) => SecretKey::from_slice(&content).expect("Signing key could not be created."),
-        Err(_) => {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             info!(
                 "Key file not found, creating a new key and saving to {:?}",
                 key_path
@@ -631,9 +780,21 @@ pub fn get_signer(datadir: &Path) -> SecretKey {
                 fs::create_dir_all(parent).expect("Key file path could not be created.")
             }
             let signer = SecretKey::new(&mut OsRng);
-            fs::write(key_path, signer.secret_bytes())
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&key_path)
+                .expect("Newly created signer could not be created exclusively on disk.");
+            std::io::Write::write_all(&mut file, &signer.secret_bytes())
+                .and_then(|()| file.sync_all())
                 .expect("Newly created signer could not be saved to disk.");
             signer
+        }
+        Err(err) => {
+            panic!(
+                "Failed to read existing node identity key at {:?}: {err} (refusing to overwrite)",
+                key_path
+            );
         }
     }
 }
@@ -716,6 +877,21 @@ fn resolve_p2p_endpoints(
 }
 
 pub fn get_local_p2p_node(opts: &Options, signer: &SecretKey) -> (Node, NetworkConfig) {
+    let (bind_addr, external_addr) = resolve_p2p_endpoints(
+        opts.p2p_addr.as_deref(),
+        opts.nat_extip.as_deref(),
+        local_ip().ok(),
+        local_ipv6().ok(),
+    );
+    get_local_p2p_node_with_endpoints(opts, signer, bind_addr, external_addr)
+}
+
+fn get_local_p2p_node_with_endpoints(
+    opts: &Options,
+    signer: &SecretKey,
+    bind_addr: IpAddr,
+    external_addr: IpAddr,
+) -> (Node, NetworkConfig) {
     let tcp_port = opts.p2p_port.parse().expect("Failed to parse p2p port");
     let udp_port = opts
         .discovery_port
@@ -723,13 +899,6 @@ pub fn get_local_p2p_node(opts: &Options, signer: &SecretKey) -> (Node, NetworkC
         .expect("Failed to parse discovery port");
 
     let local_public_key = public_key_from_signing_key(signer);
-
-    let (bind_addr, external_addr) = resolve_p2p_endpoints(
-        opts.p2p_addr.as_deref(),
-        opts.nat_extip.as_deref(),
-        local_ip().ok(),
-        local_ipv6().ok(),
-    );
 
     // Advertise the detected address immediately, even when it is RFC1918 private.
     // On a flat private network (local / kurtosis devnet) the private IP is the
@@ -801,6 +970,9 @@ pub fn get_log_query_limits(opts: &Options) -> ethrex_rpc::LogQueryLimits {
 /// EADDRINUSE, but on macOS/BSD `SO_REUSEADDR` lets the specific bind succeed and silently
 /// shadow the wildcard listener for that address.
 fn rpc_addrs_conflict(a: SocketAddr, b: SocketAddr) -> bool {
+    if a.port() == 0 || b.port() == 0 {
+        return false;
+    }
     a == b
         || (a.port() == b.port()
             && a.is_ipv4() == b.is_ipv4()
@@ -850,6 +1022,572 @@ pub(crate) fn validate_rpc_addrs(
     Ok(())
 }
 
+/// On Linux with `net.ipv6.bindv6only=0` (the default), an IPv6 wildcard (`[::]:P`) binds dual-stack
+/// and conflicts with any IPv4 listener on the same port `P`. Checking this in L1 startup preflight
+/// prevents a destructive datadir transition from running right before TCP bind fails.
+fn validate_dual_stack_rpc_conflicts(
+    http: SocketAddr,
+    authrpc: SocketAddr,
+    ws: Option<SocketAddr>,
+) -> eyre::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let bind_v6_only = fs::read_to_string("/proc/sys/net/ipv6/bindv6only")
+            .ok()
+            .is_some_and(|v| v.trim() == "1");
+        if !bind_v6_only {
+            use ethrex_rpc::RpcRole;
+            let ws = ws.filter(|ws| *ws != http);
+            let http = (RpcRole::Http, http);
+            let authrpc = (RpcRole::AuthRpc, authrpc);
+            let ws = ws.map(|addr| (RpcRole::Ws, addr));
+            let pairs = [
+                Some((http, authrpc)),
+                ws.map(|w| (http, w)),
+                ws.map(|w| (authrpc, w)),
+            ];
+            for ((role_a, a), (role_b, b)) in pairs.into_iter().flatten() {
+                if a.port() == 0 || a.port() != b.port() || a.is_ipv4() == b.is_ipv4() {
+                    continue;
+                }
+                let (wildcard_role, wildcard_addr, other_role, other_addr) =
+                    if a.is_ipv6() && a.ip().is_unspecified() && b.is_ipv4() {
+                        (role_a, a, role_b, b)
+                    } else if b.is_ipv6() && b.ip().is_unspecified() && a.is_ipv4() {
+                        (role_b, b, role_a, a)
+                    } else {
+                        continue;
+                    };
+                eyre::bail!(
+                    "{other_addr} ({other_role}) conflicts with dual-stack IPv6 wildcard {wildcard_addr} ({wildcard_role}) while net.ipv6.bindv6only=0; change {} or {}.",
+                    wildcard_role.flags(),
+                    other_role.flags(),
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (http, authrpc, ws);
+    }
+    Ok(())
+}
+
+/// Normalizes a filesystem path (even if the final file does not yet exist) by making it absolute
+/// and canonicalizing its nearest existing ancestor directory, so path-collision checks catch
+/// relative/symlinked aliases between `node.key`, `--authrpc.jwtsecret`, and `--ipcpath`.
+fn normalize_path_for_collision_check(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for comp in tail.into_iter().rev() {
+                out.push(comp);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    abs
+}
+
+/// Normalizes a filesystem path's parent directory while preserving the final pathname entry
+/// itself (without dereferencing a final-component symlink), so symlinks located inside wipeable
+/// datadir subdirectories (e.g. `<datadir>/snap1_trie_scratch/jwt.hex`) are still detected even
+/// when they point outside `datadir`.
+fn normalize_path_preserving_leaf(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for comp in tail.into_iter().rev() {
+                out.push(comp);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    abs
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
+}
+
+fn same_existing_inode(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+    }
+    false
+}
+
+/// Rejects a configured file path (`--authrpc.jwtsecret`, `node.key`, or `--ipcpath`) that targets
+/// a reserved datadir storage/identity artifact OR traverses any wipeable/L2/reserved datadir
+/// component — inspecting EVERY intermediate path prefix AND every symlink hop (up to 40 hops) so
+/// neither `snap1_trie_scratch/secrets/jwt.hex` (where `secrets -> /external`) nor
+/// `node.key -> snap1_trie_scratch/key-link -> /external/key` can survive preflight and later get
+/// unlinked by recursive cleanup.
+pub(crate) fn reject_datadir_artifact_collision(
+    flag_label: &str,
+    candidate: &Path,
+    datadir: &Path,
+    allow_jwt_names: bool,
+) -> eyre::Result<()> {
+    let norm_datadir = normalize_path_for_collision_check(datadir);
+    let check_one = |check_path: &Path| -> eyre::Result<()> {
+        let Ok(rel) = check_path.strip_prefix(&norm_datadir) else {
+            return Ok(());
+        };
+        let mut comps = rel.components();
+        let Some(first) = comps.next().and_then(|c| c.as_os_str().to_str()) else {
+            eyre::bail!(
+                "Invalid {flag_label} {}: cannot point directly to datadir {}",
+                candidate.display(),
+                datadir.display()
+            );
+        };
+        if comps.next().is_some() {
+            if crate::labs_self_heal::is_wipeable_or_l2_datadir_subdir(first)
+                || crate::labs_self_heal::is_reserved_datadir_artifact_name(first)
+            {
+                eyre::bail!(
+                    "Invalid {flag_label} {}: cannot reside inside or traverse reserved/wipeable datadir component '{first}'",
+                    candidate.display()
+                );
+            }
+            return Ok(());
+        }
+        let collides = if allow_jwt_names {
+            crate::labs_self_heal::is_reserved_non_jwt_datadir_artifact_name(first)
+        } else {
+            crate::labs_self_heal::is_reserved_datadir_artifact_name(first)
+        };
+        if collides {
+            eyre::bail!(
+                "Invalid {flag_label} {}: collides with reserved storage/identity artifact in datadir {}",
+                candidate.display(),
+                datadir.display()
+            );
+        }
+        Ok(())
+    };
+
+    // 1) Check the configured pathname (preserving leaf) and its fully resolved path.
+    check_one(&normalize_path_preserving_leaf(candidate))?;
+    check_one(&normalize_path_for_collision_check(candidate))?;
+
+    // 2) Walk every lexical prefix of the absolute candidate path (catching intermediate symlinked
+    //    directories such as `<datadir>/snap1_trie_scratch/secrets/jwt.hex` where `secrets` is a
+    //    symlink pointing outside `datadir`) AND follow each symlink hop one hop at a time.
+    let abs_candidate = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(candidate))
+            .unwrap_or_else(|_| candidate.to_path_buf())
+    };
+    let mut prefix = PathBuf::new();
+    let mut remaining_comps: Vec<std::ffi::OsString> = abs_candidate
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let mut hops = 0usize;
+    let mut idx = 0usize;
+    while idx < remaining_comps.len() {
+        let comp = &remaining_comps[idx];
+        let is_final = idx + 1 == remaining_comps.len();
+        if comp == std::ffi::OsStr::new("..") {
+            match fs::symlink_metadata(&prefix) {
+                Ok(meta) if meta.is_dir() => {
+                    prefix.pop();
+                    if is_final {
+                        check_one(&normalize_path_preserving_leaf(&prefix))?;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                Ok(_) => {
+                    eyre::bail!(
+                        "Invalid {flag_label} {}: traverses '..' through non-directory {}",
+                        candidate.display(),
+                        prefix.display()
+                    );
+                }
+                Err(e) => {
+                    eyre::bail!(
+                        "Invalid {flag_label} {}: contains unresolved parent traversal ('..') through missing/inaccessible directory {}: {e}",
+                        candidate.display(),
+                        prefix.display()
+                    );
+                }
+            }
+        }
+        prefix.push(comp);
+        // Check the lexical prefix (with its parent canonicalized if present) before resolving any
+        // symlink at this component.
+        let check_prefix = normalize_path_preserving_leaf(&prefix);
+        if is_final {
+            check_one(&check_prefix)?;
+        } else if let Ok(rel) = check_prefix.strip_prefix(&norm_datadir)
+            && let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str())
+            && (crate::labs_self_heal::is_wipeable_or_l2_datadir_subdir(first)
+                || crate::labs_self_heal::is_reserved_datadir_artifact_name(first))
+        {
+            eyre::bail!(
+                "Invalid {flag_label} {}: intermediate path component traverses reserved/wipeable datadir component '{first}'",
+                candidate.display()
+            );
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                hops += 1;
+                if hops > 40 {
+                    eyre::bail!(
+                        "Invalid {flag_label} {}: symlink loop detected",
+                        candidate.display()
+                    );
+                }
+                let link_target = fs::read_link(&prefix).map_err(|e| {
+                    eyre::eyre!(
+                        "Invalid {flag_label} {}: failed to read symlink component {}: {e}",
+                        candidate.display(),
+                        prefix.display()
+                    )
+                })?;
+                let resolved_hop = if link_target.is_absolute() {
+                    link_target
+                } else {
+                    prefix
+                        .parent()
+                        .map(|p| p.join(&link_target))
+                        .unwrap_or(link_target)
+                };
+                let mut rebuilt: Vec<std::ffi::OsString> = resolved_hop
+                    .components()
+                    .map(|c| c.as_os_str().to_os_string())
+                    .collect();
+                rebuilt.extend_from_slice(&remaining_comps[idx + 1..]);
+                remaining_comps = rebuilt;
+                prefix = PathBuf::new();
+                idx = 0;
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eyre::bail!(
+                    "Invalid {flag_label} {}: failed to inspect path component {}: {e}",
+                    candidate.display(),
+                    prefix.display()
+                );
+            }
+        }
+        idx += 1;
+    }
+    Ok(())
+}
+
+fn is_directory_form_path_str(raw: &str) -> bool {
+    raw.is_empty()
+        || raw == "."
+        || raw == ".."
+        || raw.ends_with('/')
+        || raw.ends_with(std::path::MAIN_SEPARATOR)
+        || raw.ends_with("/.")
+        || raw.ends_with("/..")
+        || (std::path::MAIN_SEPARATOR != '/'
+            && (raw.ends_with(&format!("{}.", std::path::MAIN_SEPARATOR))
+                || raw.ends_with(&format!("{}..", std::path::MAIN_SEPARATOR))))
+        || Path::new(raw).file_name().is_none()
+}
+
+/// Cross-checks configured AND persisted external CodeSlab/index/tmp paths against
+/// `--authrpc.jwtsecret`, `node.key`, and `--ipcpath` (checking equality, ancestor/descendant
+/// nesting, AND existing hard-link `(dev, ino)` identity) before any destructive wipe or
+/// EthrexDB open. Shared by L1 startup AND offline `import` / `import-bench` commands.
+pub(crate) fn validate_external_code_slab_collisions(
+    datadir: &Path,
+    jwt_secret_path: &str,
+    ipc_path: Option<&Path>,
+) -> eyre::Result<()> {
+    let external_slab_paths: Vec<PathBuf> =
+        ethrex_storage::configured_external_code_slab_paths(datadir)?
+            .into_iter()
+            .map(|p| normalize_path_for_collision_check(&p))
+            .collect();
+    if external_slab_paths.is_empty() {
+        return Ok(());
+    }
+    let norm_jwt = normalize_path_for_collision_check(Path::new(jwt_secret_path));
+    let norm_key = normalize_path_for_collision_check(&datadir.join("node.key"));
+    let norm_ipc = ipc_path.map(normalize_path_for_collision_check);
+    for slab_p in &external_slab_paths {
+        if paths_overlap(slab_p, &norm_jwt) || same_existing_inode(slab_p, &norm_jwt) {
+            eyre::bail!(
+                "ETHREXDB_CODE_SLAB_PATH artifact {} collides with --authrpc.jwtsecret ({})",
+                slab_p.display(),
+                jwt_secret_path
+            );
+        }
+        if paths_overlap(slab_p, &norm_key) || same_existing_inode(slab_p, &norm_key) {
+            eyre::bail!(
+                "ETHREXDB_CODE_SLAB_PATH artifact {} collides with node identity key",
+                slab_p.display()
+            );
+        }
+        if let Some(ref ipc_p) = norm_ipc
+            && (paths_overlap(slab_p, ipc_p) || same_existing_inode(slab_p, ipc_p))
+        {
+            eyre::bail!(
+                "ETHREXDB_CODE_SLAB_PATH artifact {} collides with --ipcpath",
+                slab_p.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Validates any pre-existing `node.key` and Engine API JWT secret file BEFORE destructive datadir
+/// preparation so malformed operator identity files, dangling symlinks, unwritable JWT parent
+/// directories, or `node.key` / reserved-artifact / wipeable-subdir collisions fail closed with
+/// zero data loss.
+fn validate_existing_identity_files(datadir: &Path, jwt_secret_path: &str) -> eyre::Result<()> {
+    if is_directory_form_path_str(jwt_secret_path) {
+        eyre::bail!(
+            "Invalid --authrpc.jwtsecret '{jwt_secret_path}': must specify a file path, not a directory"
+        );
+    }
+    if !is_memory_datadir(datadir) {
+        let key_path = datadir.join("node.key");
+        let norm_key = normalize_path_for_collision_check(&key_path);
+        let norm_jwt = normalize_path_for_collision_check(Path::new(jwt_secret_path));
+        if norm_key == norm_jwt {
+            eyre::bail!(
+                "--authrpc.jwtsecret ({jwt_secret_path}) cannot point to the node identity key path {}",
+                key_path.display()
+            );
+        }
+        reject_datadir_artifact_collision(
+            "--authrpc.jwtsecret",
+            Path::new(jwt_secret_path),
+            datadir,
+            true,
+        )?;
+        // If `node.key` is a symlink traversing or pointing into any wipeable/reserved datadir
+        // component (including multi-hop chains `node.key -> snap1_trie_scratch/link -> /ext`),
+        // reject BEFORE any destructive wipe can unlink an intermediate hop or target.
+        match fs::symlink_metadata(&key_path) {
+            Ok(sym_meta) if sym_meta.file_type().is_symlink() => {
+                let first_hop = fs::read_link(&key_path).map_err(|e| {
+                    eyre::eyre!(
+                        "Failed to read node identity key symlink {}: {e}",
+                        key_path.display()
+                    )
+                })?;
+                let hop_path = if first_hop.is_absolute() {
+                    first_hop
+                } else {
+                    datadir.join(first_hop)
+                };
+                reject_datadir_artifact_collision("node.key symlink", &hop_path, datadir, false)?;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eyre::bail!(
+                    "Failed to inspect node identity key path {}: {e}",
+                    key_path.display()
+                );
+            }
+        }
+        match fs::read(&key_path) {
+            Ok(bytes) => {
+                SecretKey::from_slice(&bytes).map_err(|e| {
+                    eyre::eyre!(
+                        "Invalid existing node identity key at {}: {e}",
+                        key_path.display()
+                    )
+                })?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match fs::symlink_metadata(&key_path) {
+                    Ok(_) => {
+                        eyre::bail!(
+                            "Existing node identity key path {} is a dangling symlink",
+                            key_path.display()
+                        );
+                    }
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(meta_err) => {
+                        eyre::bail!(
+                            "Failed to inspect node identity key path {}: {meta_err}",
+                            key_path.display()
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                eyre::bail!(
+                    "Failed to read existing node identity key at {}: {err}",
+                    key_path.display()
+                );
+            }
+        }
+    }
+
+    match fs::read_to_string(jwt_secret_path) {
+        Ok(contents) => {
+            let trimmed = contents
+                .strip_prefix("0x")
+                .unwrap_or(&contents)
+                .trim_end_matches('\n');
+            let secret = hex::decode(trimmed).map_err(|e| {
+                eyre::eyre!("Invalid hex in existing JWT secret file {jwt_secret_path}: {e}")
+            })?;
+            if secret.len() != crate::decode::JWT_SECRET_LEN {
+                eyre::bail!(
+                    "Invalid existing JWT secret file {jwt_secret_path}: must be {} bytes ({} hex characters), got {} bytes",
+                    crate::decode::JWT_SECRET_LEN,
+                    crate::decode::JWT_SECRET_LEN * 2,
+                    secret.len()
+                );
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            match fs::symlink_metadata(jwt_secret_path) {
+                Ok(_) => {
+                    eyre::bail!(
+                        "Existing JWT secret file path {jwt_secret_path} is a dangling symlink"
+                    );
+                }
+                Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                    // Missing JWT secret will be auto-generated later via `write_jwtsecret_file`;
+                    // probe that its target/ancestor parent directory is a writable directory
+                    // BEFORE any destructive datadir transition so an unwritable path fails closed
+                    // with zero data loss.
+                    let jwt_path = Path::new(jwt_secret_path);
+                    let parent = match jwt_path.parent() {
+                        Some(p) if !p.as_os_str().is_empty() => p,
+                        _ => Path::new("."),
+                    };
+                    let mut existing_ancestor = parent;
+                    loop {
+                        match fs::symlink_metadata(existing_ancestor) {
+                            Ok(sym_meta) => {
+                                if sym_meta.file_type().is_symlink() {
+                                    let target_meta = fs::metadata(existing_ancestor).map_err(|e| {
+                                        eyre::eyre!(
+                                            "Cannot create JWT secret file {jwt_secret_path}: ancestor symlink {} is dangling or unreadable: {e}",
+                                            existing_ancestor.display()
+                                        )
+                                    })?;
+                                    if !target_meta.is_dir() {
+                                        eyre::bail!(
+                                            "Cannot create JWT secret file {jwt_secret_path}: ancestor symlink {} does not point to a directory",
+                                            existing_ancestor.display()
+                                        );
+                                    }
+                                } else if !sym_meta.is_dir() {
+                                    eyre::bail!(
+                                        "Cannot create JWT secret file {jwt_secret_path}: ancestor {} is not a directory",
+                                        existing_ancestor.display()
+                                    );
+                                }
+                                break;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                let Some(next) = existing_ancestor.parent() else {
+                                    eyre::bail!(
+                                        "Cannot create JWT secret file {jwt_secret_path}: parent directory {} does not exist",
+                                        parent.display()
+                                    );
+                                };
+                                existing_ancestor = if next.as_os_str().is_empty() {
+                                    Path::new(".")
+                                } else {
+                                    next
+                                };
+                            }
+                            Err(e) => {
+                                eyre::bail!(
+                                    "Cannot inspect parent directory for JWT secret file {jwt_secret_path}: {e}"
+                                );
+                            }
+                        }
+                    }
+                    let nanos = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let probe_path = existing_ancestor
+                        .join(format!(".ethrex_jwt_probe.{}.{nanos}", std::process::id()));
+                    struct JwtProbeCleanup(PathBuf);
+                    impl Drop for JwtProbeCleanup {
+                        fn drop(&mut self) {
+                            let _ = fs::remove_file(&self.0);
+                        }
+                    }
+                    let _cleanup = JwtProbeCleanup(probe_path.clone());
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&probe_path)
+                        .map_err(|e| {
+                            eyre::eyre!(
+                                "Cannot create JWT secret file {jwt_secret_path}: parent directory {} is not writable: {e}",
+                                existing_ancestor.display()
+                            )
+                        })?;
+                }
+                Err(meta_err) => {
+                    eyre::bail!(
+                        "Failed to inspect JWT secret file path {jwt_secret_path}: {meta_err}"
+                    );
+                }
+            }
+        }
+        Err(err) => {
+            eyre::bail!("Failed to read existing JWT secret file {jwt_secret_path}: {err}");
+        }
+    }
+    Ok(())
+}
+
 pub fn get_ws_socket_addr(opts: &Options) -> SocketAddr {
     // When unset, WebSocket inherits the HTTP address/port, so an enabled WS shares the
     // HTTP listener by default (a single-port setup, matching geth/reth/nethermind).
@@ -885,11 +1623,13 @@ async fn set_sync_block(store: &Store) {
     }
 }
 
+#[allow(clippy::type_complexity)]
 pub async fn init_l1(
     opts: Options,
     log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
 ) -> eyre::Result<(
     PathBuf,
+    Option<crate::labs_self_heal::DatadirLock>,
     CancellationToken,
     CancellationToken,
     PeerTable,
@@ -899,20 +1639,279 @@ pub async fn init_l1(
     P2PContext,
 )> {
     let network = get_network(&opts);
-    let datadir = crate::cli::compute_effective_datadir(&opts.datadir, &network, opts.dev);
+    // Validate genesis ONCE up front and derive `datadir` strictly from that validated genesis so
+    // a transient read/decode failure on a custom `--network <path>` can never collapse
+    // `datadir_suffix()` to `None`.
+    let genesis = network.get_genesis()?;
+    let datadir = crate::cli::compute_effective_datadir_with_genesis(
+        &opts.datadir,
+        &network,
+        &genesis,
+        opts.dev,
+    );
 
     raise_fd_limit()?;
 
-    migrate_datadir_if_needed(&opts.datadir, &datadir, &network, opts.no_migrate);
-
-    if !is_memory_datadir(&datadir) {
-        init_datadir(&datadir);
+    // Serialize any base->network datadir migration under an exclusive lock on `opts.datadir`
+    // BEFORE creating the network subdirectory `datadir` (creating `datadir` first would make
+    // `migrate_datadir_if_needed` skip migrating an existing unsuffixed database).
+    if !is_memory_datadir(&datadir) && opts.datadir != datadir && opts.datadir.exists() {
+        let _base_migration_lock = crate::labs_self_heal::DatadirLock::try_acquire(&opts.datadir)?;
+        migrate_datadir_if_needed_with_chain_id(
+            &opts.datadir,
+            &datadir,
+            &network,
+            genesis.config.chain_id,
+            opts.no_migrate,
+        );
     }
 
-    let genesis = network.get_genesis()?;
+    // Acquire an OS-enforced, lifetime-scoped datadir lock on the effective datadir BEFORE any
+    // destructive recovery or DB open so overlapping startups or concurrent CLI tools can never
+    // mutate or wipe files underneath a live process.
+    let datadir_lock = if !is_memory_datadir(&datadir) {
+        init_datadir(&datadir);
+        Some(crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?)
+    } else {
+        None
+    };
+
     display_chain_initialization(&genesis);
     debug!("Preloading KZG trusted setup");
     ethrex_crypto::kzg::warm_up_trusted_setup();
+
+    // Validate ALL startup listener, wildcard conflict, port, IP, address-family, and EthrexDB
+    // I/O configuration BEFORE any destructive datadir transition or wipe so operator
+    // typos/misconfigurations always fail closed with zero data loss.
+    let http_socket = parse_socket_addr(&opts.http_addr, &opts.http_port)?;
+    let authrpc_socket = parse_socket_addr(&opts.authrpc_addr, &opts.authrpc_port)?;
+    let ws_socket = if opts.ws_enabled {
+        let ws_addr = opts.ws_addr.as_deref().unwrap_or(&opts.http_addr);
+        let ws_port = opts.ws_port.as_deref().unwrap_or(&opts.http_port);
+        let resolved = parse_socket_addr(ws_addr, ws_port)?;
+        if !resolved.ip().is_loopback() {
+            warn!(
+                "WebSocket RPC is bound to {resolved}, reachable from all matching interfaces; bind 127.0.0.1 (the default) unless it sits behind a trusted proxy."
+            );
+        }
+        Some(resolved)
+    } else {
+        None
+    };
+    validate_rpc_addrs(http_socket, Some(authrpc_socket), ws_socket)?;
+    validate_dual_stack_rpc_conflicts(http_socket, authrpc_socket, ws_socket)?;
+    validate_existing_identity_files(&datadir, &opts.authrpc_jwtsecret)?;
+    let p2p_port: u16 = opts
+        .p2p_port
+        .parse()
+        .map_err(|e| eyre::eyre!("Invalid --p2p.port '{}': {e}", opts.p2p_port))?;
+    let discovery_port: u16 = opts
+        .discovery_port
+        .parse()
+        .map_err(|e| eyre::eyre!("Invalid --discovery.port '{}': {e}", opts.discovery_port))?;
+    let parsed_p2p_ip = if let Some(ref addr) = opts.p2p_addr {
+        Some(
+            addr.parse::<IpAddr>()
+                .map_err(|e| eyre::eyre!("Invalid --p2p.addr '{addr}': {e}"))?,
+        )
+    } else {
+        None
+    };
+    let parsed_nat_ip = if let Some(ref extip) = opts.nat_extip {
+        Some(
+            extip
+                .parse::<IpAddr>()
+                .map_err(|e| eyre::eyre!("Invalid --nat.extip '{extip}': {e}"))?,
+        )
+    } else {
+        None
+    };
+    if let (Some(p2p_ip), Some(nat_ip)) = (parsed_p2p_ip, parsed_nat_ip)
+        && p2p_ip.is_ipv4() != nat_ip.is_ipv4()
+    {
+        return Err(eyre::eyre!(
+            "Address family mismatch between --p2p.addr ({p2p_ip}) and --nat.extip ({nat_ip})"
+        ));
+    }
+    ethrex_storage::validate_ethrexdb_io_env()?;
+
+    let storage_policy = crate::labs_self_heal::resolve_l1_storage_policy(
+        &datadir,
+        is_memory_datadir(&datadir),
+        opts.storage_backend
+            .map(crate::cli::StorageBackendArg::as_str),
+        &opts.syncmode,
+        opts.dev,
+    )?;
+    let requested_backend = storage_policy.backend;
+    let requested_epoch = storage_policy.data_epoch.clone();
+    let auto_reset_on_mismatch = storage_policy.auto_reset_on_mismatch;
+    let auto_reset_on_corrupt = storage_policy.auto_reset_on_corrupt;
+    let max_boot_failures = storage_policy.max_boot_failures;
+    let expected_identity = crate::labs_self_heal::ExpectedDbIdentity {
+        chain_id: genesis.config.chain_id,
+        genesis_hash: genesis.get_block().hash(),
+        sync_mode: if opts.dev {
+            "dev"
+        } else if opts.syncmode == SyncMode::Full {
+            "full"
+        } else {
+            "snap"
+        },
+    };
+
+    if storage_policy.auto_detected_existing_backend {
+        info!(
+            datadir = %datadir.display(),
+            storage_backend = requested_backend,
+            syncmode = ?opts.syncmode,
+            dev = opts.dev,
+            "Auto-detected existing datadir storage backend without explicit --storage-backend; opening safely without reset"
+        );
+    }
+
+    if let Some(cache_size) = opts.rocksdb_block_cache_size {
+        ethrex_storage::validate_rocksdb_block_cache_size(cache_size)?;
+    }
+
+    if requested_backend == "ethrexdb" && !is_memory_datadir(&datadir) {
+        ethrex_storage::probe_ethrexdb_io_capabilities(&datadir)?;
+    }
+
+    // Reject `--ipcpath` colliding with any reserved storage/identity artifact OR nested inside a
+    // wipeable/L2 datadir subdirectory BEFORE binding IPC so binding can never manufacture a
+    // spurious backend mismatch or have its socket unlinked by recursive cleanup.
+    if !is_memory_datadir(&datadir)
+        && let Some(ipc_path) = opts.ipc_path.as_deref()
+    {
+        reject_datadir_artifact_collision("--ipcpath", ipc_path, &datadir, false)?;
+    }
+
+    // Cross-check configured AND persisted external CodeSlab/index/tmp paths against
+    // `--authrpc.jwtsecret`, `node.key`, and `--ipcpath` ONLY when EthrexDB is selected so
+    // RocksDB startup is unaffected by unused `ETHREXDB_CODE_SLAB_PATH`.
+    if requested_backend == "ethrexdb" && !is_memory_datadir(&datadir) {
+        validate_external_code_slab_collisions(
+            &datadir,
+            &opts.authrpc_jwtsecret,
+            opts.ipc_path.as_deref(),
+        )?;
+    }
+
+    // Reserve and retain all RPC TCP and IPC listeners BEFORE destructive datadir preparation so
+    // occupied ports (from unrelated processes), dual-stack conflicts, or invalid/unwritable IPC
+    // socket paths always abort startup before any database state is modified.
+    let prebound_rpc = {
+        let http = ethrex_rpc::bind_listener(ethrex_rpc::RpcRole::Http, http_socket).await?;
+        let authrpc =
+            ethrex_rpc::bind_listener(ethrex_rpc::RpcRole::AuthRpc, authrpc_socket).await?;
+        let ws = match ws_socket {
+            Some(ws_addr) if ws_addr != http_socket => {
+                Some(ethrex_rpc::bind_listener(ethrex_rpc::RpcRole::Ws, ws_addr).await?)
+            }
+            _ => None,
+        };
+        let ipc = opts
+            .ipc_path
+            .as_deref()
+            .map(ethrex_rpc::IpcListener::bind)
+            .transpose()?;
+        let bound_http_addr = http.local_addr()?;
+        let bound_authrpc_addr = authrpc.local_addr()?;
+        let bound_ws_addr = match (&ws, ws_socket) {
+            (Some(ws_listener), _) => Some(ws_listener.local_addr()?),
+            (None, Some(_)) => Some(bound_http_addr),
+            (None, None) => None,
+        };
+        ethrex_rpc::PreboundRpcListeners {
+            http_addr: bound_http_addr,
+            authrpc_addr: bound_authrpc_addr,
+            ws_addr: bound_ws_addr,
+            http,
+            authrpc,
+            ws,
+            ipc,
+        }
+    };
+    let bound_authrpc_addr = prebound_rpc.authrpc_addr;
+
+    // Re-validate identity files AFTER IPC socket binding so a `--ipcpath` colliding with a
+    // previously nonexistent `--authrpc.jwtsecret` or `node.key` fails closed BEFORE any wipe.
+    validate_existing_identity_files(&datadir, &opts.authrpc_jwtsecret)?;
+
+    // Resolve local P2P endpoints ONCE before destructive preparation for EVERY startup mode
+    // (including `--p2p.disabled` / `--dev` on network-isolated hosts where loopback fallback is
+    // used when networking is disabled), and probe UDP/TCP bindability while `prebound_rpc` is
+    // ALREADY bound and held.
+    let (p2p_bind_addr, p2p_external_addr) = {
+        let local_v4 = local_ip().ok();
+        let local_v6 = local_ipv6().ok();
+        if opts.p2p_addr.is_none()
+            && opts.nat_extip.is_none()
+            && local_v4.is_none()
+            && local_v6.is_none()
+        {
+            if opts.p2p_disabled || opts.dev {
+                let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+                (loopback, loopback)
+            } else {
+                eyre::bail!(
+                    "Neither IPv4 nor IPv6 local address could be detected for P2P networking"
+                );
+            }
+        } else {
+            resolve_p2p_endpoints(
+                opts.p2p_addr.as_deref(),
+                opts.nat_extip.as_deref(),
+                local_v4,
+                local_v6,
+            )
+        }
+    };
+    if !opts.dev && !opts.p2p_disabled {
+        let udp_probe = tokio::net::UdpSocket::bind((p2p_bind_addr, discovery_port))
+            .await
+            .map_err(|e| {
+                eyre::eyre!(
+                    "Failed to bind P2P discovery UDP port {p2p_bind_addr}:{discovery_port} (--discovery.port): {e}"
+                )
+            })?;
+        let tcp_probe = tokio::net::TcpListener::bind((p2p_bind_addr, p2p_port))
+            .await
+            .map_err(|e| {
+                eyre::eyre!(
+                    "Failed to bind P2P TCP port {p2p_bind_addr}:{p2p_port} (--p2p.port): {e}"
+                )
+            })?;
+        drop((udp_probe, tcp_probe));
+    }
+
+    let prepare_outcome = if let Some(ref lock) = datadir_lock {
+        crate::labs_self_heal::prepare_datadir_for_backend_and_epoch_checked(
+            lock,
+            requested_backend,
+            requested_epoch.as_deref(),
+            auto_reset_on_mismatch,
+            storage_policy.explicit_mismatch_opt_in,
+            auto_reset_on_mismatch,
+            auto_reset_on_corrupt,
+            &expected_identity,
+        )?
+    } else {
+        crate::labs_self_heal::DatadirPrepareOutcome::Ready
+    };
+
+    // Verify sidecar persisted chain ID before opening the store; authoritative RocksDB persisted
+    // `ChainConfig.chain_id` enforcement runs inside `Store::add_initial_state_inner()` prior to
+    // `set_chain_config()` without swallowing operational errors.
+    if !is_memory_datadir(&datadir)
+        && prepare_outcome == crate::labs_self_heal::DatadirPrepareOutcome::Ready
+        && let Some(meta) = crate::labs_self_heal::read_storage_meta_checked(&datadir)?
+        && let Some(meta_cid) = meta.chain_id
+        && meta_cid != expected_identity.chain_id
+    {
+        return Err(StoreError::IncompatibleChainConfig.into());
+    }
 
     // An explicit size skips memory detection entirely; the default path runs
     // it once and logs the derivation.
@@ -923,12 +1922,43 @@ pub async fn init_l1(
             .map(StoreConfig::with_rocksdb_block_cache_size)
             .unwrap_or_default()
     };
-    let store_result = if opts.skip_genesis_validation {
-        init_store_skip_validation_with_config(&datadir, genesis, store_config).await
-    } else {
-        init_store_with_config(&datadir, genesis, store_config).await
+    let open_l1_store = |genesis_arg: Genesis, cfg_arg: StoreConfig| {
+        let datadir = datadir.clone();
+        let skip_genesis = opts.skip_genesis_validation;
+        async move {
+            if skip_genesis {
+                init_store_skip_validation_with_config_and_backend(
+                    &datadir,
+                    genesis_arg,
+                    cfg_arg,
+                    Some(requested_backend),
+                )
+                .await
+            } else {
+                init_store_with_config_and_backend(
+                    &datadir,
+                    genesis_arg,
+                    cfg_arg,
+                    Some(requested_backend),
+                )
+                .await
+            }
+        }
     };
-    let store = match store_result {
+    let mut store_result = open_l1_store(genesis.clone(), store_config).await;
+    if let Err(ref err) = store_result
+        && crate::labs_self_heal::maybe_reset_on_corrupt_open_error_with_identity(
+            err,
+            datadir_lock.as_ref(),
+            auto_reset_on_corrupt,
+            requested_backend,
+            requested_epoch.as_deref(),
+            &expected_identity,
+        )?
+    {
+        store_result = open_l1_store(genesis.clone(), store_config).await;
+    }
+    let mut store = match store_result {
         Ok(store) => store,
         // Written by a newer ethrex. The data is intact and needs no resync; the
         // fix is the binary, not the database. `removedb` is only mentioned as the
@@ -956,10 +1986,85 @@ pub async fn init_l1(
         Err(error) => return Err(eyre::eyre!("Failed to create Store: {error}")),
     };
 
-    if opts.syncmode == SyncMode::Full {
-        store.generate_flatkeyvalue()?;
+    // Validate cross-DB genesis compatibility BEFORE stamping validated metadata or evaluating
+    // the crash-loop circuit breaker so a protected genesis mismatch can NEVER poison metadata
+    // or trigger automatic database deletion.
+    if store.is_inline_merkle_v2() {
+        store.verify_v2_genesis_compatibility()?;
     }
 
+    // Stamp validated `(backend, data_epoch, sync_mode, chain_id, genesis_hash)` ONLY AFTER
+    // store open + schema + chain-config + cross-DB genesis validation have succeeded. Query the
+    // actual stored canonical block-0 hash so `--skip-genesis-validation` records the true DB
+    // genesis hash rather than an unverified recomputed one.
+    let actual_genesis_hash = store
+        .get_canonical_block_hash(0)
+        .await?
+        .unwrap_or(expected_identity.genesis_hash);
+    let validated_identity = crate::labs_self_heal::ExpectedDbIdentity {
+        genesis_hash: actual_genesis_hash,
+        ..expected_identity
+    };
+    if let Some(ref lock) = datadir_lock {
+        crate::labs_self_heal::stamp_validated_storage_meta(
+            lock,
+            requested_backend,
+            requested_epoch.as_deref(),
+            &validated_identity,
+        )?;
+    }
+
+    let out_of_band_genesis = actual_genesis_hash != expected_identity.genesis_hash;
+    // Gate BOTH crash-loop threshold evaluation AND in-flight boot recording on whether this
+    // datadir is actually eligible for automatic corruption resets (strictly snap-mode datadirs),
+    // so a protected full-sync datadir can never accumulate boot failures or drop a healthy store
+    // to attempt a reset that persisted full-mode protection will refuse.
+    let corrupt_reset_eligible_for_boot = if auto_reset_on_corrupt && !out_of_band_genesis {
+        crate::labs_self_heal::is_corrupt_reset_eligible_for_datadir(
+            &datadir,
+            validated_identity.sync_mode,
+        )?
+    } else {
+        false
+    };
+
+    // Only AFTER store open + schema + chain-config + cross-DB genesis validation succeed,
+    // evaluate the crash-loop circuit breaker (so repeated downgrade or wrong-network boots can
+    // NEVER increment the counter or wipe the DB).
+    if let Some(ref lock) = datadir_lock
+        && let Some((prior_failures, threshold)) =
+            crate::labs_self_heal::crash_loop_threshold_reached(
+                &datadir,
+                corrupt_reset_eligible_for_boot,
+                max_boot_failures,
+            )
+    {
+        if out_of_band_genesis {
+            return Err(eyre::eyre!(
+                "Refusing automatic crash-loop database reset for {}: stored canonical genesis hash ({actual_genesis_hash:#x}) differs from configured genesis ({:#x}, --skip-genesis-validation). Reinitializing would destroy an out-of-band chain state.",
+                datadir.display(),
+                expected_identity.genesis_hash
+            ));
+        }
+        drop(store);
+        crate::labs_self_heal::execute_crash_loop_reset_with_identity(
+            lock,
+            requested_backend,
+            requested_epoch.as_deref(),
+            prior_failures,
+            threshold,
+            &validated_identity,
+        )?;
+        store = open_l1_store(genesis, store_config)
+            .await
+            .map_err(|error| {
+                eyre::eyre!("Failed to reopen Store after crash-loop reset: {error}")
+            })?;
+    }
+
+    // Complete non-DB configuration/resource initialization (`set_sync_block`, `Blockchain::new`,
+    // thread-pool & mempool allocation) BEFORE arming `record_in_flight_boot` so invalid test
+    // env vars or resource/config panics can never increment the crash-loop counter.
     #[cfg(feature = "sync-test")]
     set_sync_block(&store).await;
 
@@ -988,7 +2093,111 @@ pub async fn init_l1(
         },
     );
 
-    regenerate_head_state(&store, &blockchain).await?;
+    blockchain.warm_up_for_execution();
+
+    // Read the snap-recovery marker UNCONDITIONALLY BEFORE arming `record_in_flight_boot` so an
+    // operational DB read error here (in either Full or Snap mode) can never increment the
+    // crash-loop counter without protected restoration, and reuse the result during regeneration.
+    let snap_recovery_in_progress = store.is_snap_recovery_in_progress()?;
+    let should_generate_fkv = opts.syncmode == SyncMode::Full && !snap_recovery_in_progress;
+
+    // Record this validated boot in flight strictly right before genuine DB recovery work
+    // (`generate_flatkeyvalue` + `regenerate_head_state`). Never arm crash-loop counting on an
+    // out-of-band `--skip-genesis-validation` DB or a protected `full`-sync datadir.
+    let auto_reset_on_corrupt_for_boot = corrupt_reset_eligible_for_boot;
+    let mut prior_boot_state = crate::labs_self_heal::BootFailureState::default();
+    if let Some(ref lock) = datadir_lock {
+        prior_boot_state = crate::labs_self_heal::read_boot_failure_state(&datadir);
+        crate::labs_self_heal::record_in_flight_boot(
+            lock,
+            auto_reset_on_corrupt_for_boot,
+            max_boot_failures,
+        )?;
+    }
+
+    if should_generate_fkv && let Err(err) = store.generate_flatkeyvalue() {
+        let report: eyre::Report = err.into();
+        if let Some(ref lock) = datadir_lock
+            && auto_reset_on_corrupt_for_boot
+            && crate::labs_self_heal::is_protected_startup_error(&report)
+        {
+            crate::labs_self_heal::restore_boot_failure_state(lock, &prior_boot_state);
+        }
+        return Err(report);
+    }
+
+    let reconcile_started = std::time::Instant::now();
+    if let Err(err) =
+        regenerate_head_state_with_recovery_status(&store, &blockchain, snap_recovery_in_progress)
+            .await
+    {
+        // If head regeneration/checkpointing failed with a protected error (cross-DB chain
+        // incompatibility, disk full / ENOSPC, read-only FS, permissions, locks, OOM), restore
+        // the prior boot-failure counter so transient operational failures never trigger a DB wipe.
+        if let Some(ref lock) = datadir_lock
+            && auto_reset_on_corrupt_for_boot
+            && crate::labs_self_heal::is_protected_startup_error(&err)
+        {
+            crate::labs_self_heal::restore_boot_failure_state(lock, &prior_boot_state);
+        }
+        return Err(err);
+    }
+    let reconcile_duration_ms = reconcile_started.elapsed().as_millis() as u64;
+    let canonical_head = store.get_latest_block_number().unwrap_or(0);
+    let durable_head = store
+        .inline_merkle_v2_durable_head_block()
+        .map(|(n, _, _)| n)
+        .unwrap_or(canonical_head);
+    let boot_failures = if is_memory_datadir(&datadir) {
+        0
+    } else {
+        crate::labs_self_heal::read_boot_failure_state(&datadir).consecutive_failures
+    };
+    info!(
+        version = %get_client_version_string(),
+        storage_backend = requested_backend,
+        is_default_backend = storage_policy.is_default_backend,
+        auto_detected_existing_backend = storage_policy.auto_detected_existing_backend,
+        format = if store.is_inline_merkle_v2() { "ethrexdb-v6" } else { "rocksdb" },
+        data_epoch = ?requested_epoch,
+        transition_outcome = ?prepare_outcome,
+        canonical_head,
+        durable_head,
+        lag_blocks = canonical_head.saturating_sub(durable_head),
+        reconcile_duration_ms,
+        boot_failures,
+        auto_reset_on_mismatch,
+        auto_reset_on_corrupt,
+        "Storage initialized and reconciled"
+    );
+
+    // RAII unwind/error guard covering post-recovery configuration, listener binding, JWT, and
+    // networking setup: if ANY of those steps returns an error OR panics (e.g. invalid
+    // `ETHREX_HTTP_PORT`, P2P/WS port, or JWT permissions), `Drop` restores `prior_boot_state`
+    // so operator configuration mistakes can never accumulate toward a destructive DB wipe.
+    struct BootConfigGuard<'a> {
+        lock: Option<&'a crate::labs_self_heal::DatadirLock>,
+        prior: crate::labs_self_heal::BootFailureState,
+        armed: bool,
+    }
+    impl Drop for BootConfigGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed
+                && let Some(lock) = self.lock
+            {
+                crate::labs_self_heal::restore_boot_failure_state(lock, &self.prior);
+            }
+        }
+    }
+    let mut boot_config_guard = BootConfigGuard {
+        lock: datadir_lock.as_ref(),
+        prior: prior_boot_state,
+        armed: auto_reset_on_corrupt_for_boot,
+    };
+
+    // Re-warm head storage in case recovery adopted a committed head whose state root was not
+    // yet active before `regenerate_head_state_with_recovery_status`.
+    blockchain.warm_up_head_storage();
 
     if !is_memory_datadir(&datadir) {
         blockchain.configure_warm_start(datadir.clone());
@@ -996,7 +2205,8 @@ pub async fn init_l1(
 
     let signer = get_signer(&datadir);
 
-    let (local_p2p_node, network_config) = get_local_p2p_node(&opts, &signer);
+    let (local_p2p_node, network_config) =
+        get_local_p2p_node_with_endpoints(&opts, &signer, p2p_bind_addr, p2p_external_addr);
 
     let local_node_record = get_local_node_record(&datadir, &local_p2p_node, &signer);
 
@@ -1033,10 +2243,15 @@ pub async fn init_l1(
 
     let peer_handler = PeerHandler::new(peer_table.clone(), initiator);
 
+    // Subscribe to canonical FCU commits BEFORE starting RPC/networking so an early committed FCU
+    // can never be swallowed into `initial_epoch` before the health monitor spawns.
+    let mut canonical_rx = store.canonical_commit_changes();
+    let initial_commit_epoch = *canonical_rx.borrow();
+
     // Track Auth-RPC shutdown completion independently of public HTTP/WS servers so
     // `server_shutdown` waits for Auth-RPC connection/classifier drain without being
     // delayed by a stalled public HTTP client before flushing the database.
-    let authrpc_done = init_rpc_api(
+    let authrpc_done = init_rpc_api_with_prebound(
         &opts,
         &datadir,
         peer_handler.clone(),
@@ -1046,6 +2261,7 @@ pub async fn init_l1(
         cancel_token.clone(),
         tracker.clone(),
         log_filter_handler,
+        Some(prebound_rpc),
     )
     .await?;
 
@@ -1057,7 +2273,14 @@ pub async fn init_l1(
 
     if opts.dev {
         #[cfg(feature = "dev")]
-        init_dev_network(&opts, &store, tracker.clone(), cancel_token.clone()).await;
+        init_dev_network_with_authrpc_addr(
+            &opts,
+            bound_authrpc_addr,
+            &store,
+            tracker.clone(),
+            cancel_token.clone(),
+        )
+        .await;
     } else if !opts.p2p_disabled {
         init_network(
             &opts,
@@ -1074,8 +2297,48 @@ pub async fn init_l1(
         info!("P2P is disabled");
     }
 
+    // All startup configuration, listeners, JWT, and networking succeeded; disarm the config
+    // rollback guard so only runtime crashes before healthy steady-state count toward recovery.
+    boot_config_guard.armed = false;
+    drop(boot_config_guard);
+
+    // Clear the boot-failure crash-loop counter once the node stays healthy for 60s OR completes
+    // a real canonical FCU commit (strictly observing committed canonical epoch advancement
+    // captured before RPC/P2P startup, never sync-request or diagnostic notifications).
+    if !is_memory_datadir(&datadir) && auto_reset_on_corrupt {
+        let health_datadir = datadir.clone();
+        let health_cancel = cancel_token.clone();
+        tracker.spawn(async move {
+            if *canonical_rx.borrow() > initial_commit_epoch {
+                crate::labs_self_heal::clear_boot_failures(&health_datadir);
+                return;
+            }
+            let sleep_60s = tokio::time::sleep(std::time::Duration::from_secs(60));
+            tokio::pin!(sleep_60s);
+            loop {
+                tokio::select! {
+                    _ = health_cancel.cancelled() => break,
+                    _ = &mut sleep_60s => {
+                        crate::labs_self_heal::clear_boot_failures(&health_datadir);
+                        break;
+                    }
+                    res = canonical_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        if *canonical_rx.borrow() > initial_commit_epoch {
+                            crate::labs_self_heal::clear_boot_failures(&health_datadir);
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     Ok((
         datadir.clone(),
+        datadir_lock,
         cancel_token,
         authrpc_done,
         peer_handler.peer_table,
@@ -1099,6 +2362,28 @@ pub fn migrate_datadir_if_needed(
     base_datadir: &Path,
     network_datadir: &Path,
     network: &Network,
+    no_migrate: bool,
+) {
+    let expected_chain_id = match network.get_genesis() {
+        Ok(genesis) => genesis.config.chain_id,
+        Err(_) => return,
+    };
+    migrate_datadir_if_needed_with_chain_id(
+        base_datadir,
+        network_datadir,
+        network,
+        expected_chain_id,
+        no_migrate,
+    );
+}
+
+/// Variant of [`migrate_datadir_if_needed`] that uses the already-validated `expected_chain_id`
+/// from the single upfront genesis parse, eliminating independent re-reads of custom genesis files.
+pub fn migrate_datadir_if_needed_with_chain_id(
+    base_datadir: &Path,
+    network_datadir: &Path,
+    network: &Network,
+    expected_chain_id: u64,
     no_migrate: bool,
 ) {
     // No suffix applied — nothing to migrate.
@@ -1136,10 +2421,6 @@ pub fn migrate_datadir_if_needed(
         );
         return;
     };
-    let expected_chain_id = match network.get_genesis() {
-        Ok(genesis) => genesis.config.chain_id,
-        Err(_) => return,
-    };
     if db_chain_id != expected_chain_id {
         warn!(
             "Existing database at {base_datadir:?} has chain ID {db_chain_id}, \
@@ -1176,10 +2457,16 @@ pub fn migrate_datadir_if_needed(
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
 
-        // Build the list of (src, dest) pairs, skipping the network subdir itself.
+        // Build the list of (src, dest) pairs, skipping the network subdir itself and any active
+        // base datadir lock file.
         let moves: Vec<_> = entries
             .iter()
-            .filter(|entry| entry.file_name().to_string_lossy() != network_dir_name)
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                name_str != network_dir_name
+                    && name_str != crate::labs_self_heal::DATADIR_LOCK_FILENAME
+            })
             .map(|entry| (entry.path(), network_datadir.join(entry.file_name())))
             .collect();
 
@@ -1221,12 +2508,119 @@ pub async fn regenerate_head_state(
     store: &Store,
     blockchain: &Arc<Blockchain>,
 ) -> eyre::Result<()> {
+    let snap_recovery_in_progress = store.is_snap_recovery_in_progress()?;
+    regenerate_head_state_with_recovery_status(store, blockchain, snap_recovery_in_progress).await
+}
+
+async fn regenerate_head_state_with_recovery_status(
+    store: &Store,
+    blockchain: &Arc<Blockchain>,
+    snap_recovery_in_progress: bool,
+) -> eyre::Result<()> {
+    regenerate_head_state_inner(store, blockchain, snap_recovery_in_progress).await?;
+
+    // Run optional final EthrexDB durable verification on EVERY successful startup path
+    // (`InSync`, `Rewound`, already-current, replay, or replay-fallback) so zero-lag graceful
+    // restarts never silently bypass `ETHREX_VERIFY_V2_FINAL=1`.
+    if store.is_inline_merkle_v2()
+        && std::env::var("ETHREX_VERIFY_V2_FINAL")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+    {
+        let durable_head = store.inline_merkle_v2_durable_head_block();
+        let exec_head = store.inline_merkle_v2_head_block();
+        let verified_root = store.verify_inline_merkle_v2()?;
+        if let Some(root) = verified_root {
+            info!(
+                durable_block = durable_head.map(|(n, _, _)| n),
+                durable_hash = ?durable_head.map(|(_, h, _)| h),
+                durable_state_root = %format!("{root:#x}"),
+                exec_block = exec_head.map(|(n, _, _)| n),
+                exec_state_root = ?exec_head.map(|(_, _, r)| r),
+                "[VERIFY_V2_FINAL] PASS durable_state_root={root:#x}"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+async fn regenerate_head_state_inner(
+    store: &Store,
+    blockchain: &Arc<Blockchain>,
+    snap_recovery_in_progress: bool,
+) -> eyre::Result<()> {
+    // Startup Two-DB Head Reconciler for EthrexDB Format v6: compare RocksDB's canonical head
+    // against EthrexDB's durable checkpoint before walking state. Automatically rewinds RocksDB
+    // canonical/safe/finalized pointers to EthrexDB's exact durable block on SIGKILL missing-body
+    // gaps, fork mismatches, or when `ETHREX_STARTUP_REWIND_TO_DURABLE=1` is set.
+    if store.is_inline_merkle_v2() {
+        let reconcile_t0 = std::time::Instant::now();
+        let force_rewind = std::env::var("ETHREX_STARTUP_REWIND_TO_DURABLE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"));
+        let outcome = store.reconcile_v2_head_on_startup(force_rewind)?;
+        let duration_ms = reconcile_t0.elapsed().as_millis() as u64;
+        match outcome {
+            ethrex_storage::V2StartupReconcileOutcome::InSync {
+                block_number,
+                block_hash,
+            } => {
+                info!(
+                    outcome = "in_sync",
+                    block_number,
+                    block_hash = %block_hash,
+                    duration_ms,
+                    "EthrexDB startup head reconciliation complete"
+                );
+                return Ok(());
+            }
+            ethrex_storage::V2StartupReconcileOutcome::Rewound {
+                from_latest,
+                to_number,
+                to_hash,
+            } => {
+                warn!(
+                    outcome = "rewound",
+                    from_latest,
+                    to_number,
+                    to_hash = %to_hash,
+                    duration_ms,
+                    "EthrexDB startup head reconciliation rewound RocksDB to durable head"
+                );
+                return Ok(());
+            }
+            ethrex_storage::V2StartupReconcileOutcome::ReplayableLag {
+                durable_number,
+                rocks_latest,
+            } => {
+                info!(
+                    outcome = "replayable_lag",
+                    durable_number,
+                    rocks_latest,
+                    lag_blocks = rocks_latest.saturating_sub(durable_number),
+                    duration_ms,
+                    "EthrexDB durable head lags RocksDB; replaying canonical blocks"
+                );
+            }
+            ethrex_storage::V2StartupReconcileOutcome::NotApplicable => {}
+        }
+    }
+
     // Precondition: the store was opened via `add_initial_state`/`load_initial_state`,
     // which clamp `LatestBlockNumber` to `flushed_upto`. All blocks up to
     // `head_block_number` are therefore on disk; callers that skip that clamp
     // would break this assumption.
     let head_block_number = store.get_latest_block_number()?;
     debug!("regenerate_head_state head clamped to durable block {head_block_number}");
+
+    if snap_recovery_in_progress {
+        warn!(
+            head_block_number,
+            "Interrupted Snap state recovery detected on disk; deferring state regeneration so SnapSync can resume cleanly"
+        );
+        return Ok(());
+    }
 
     let Some(last_header) = store.get_block_header(head_block_number)? else {
         unreachable!("Database is empty, genesis block should be present");
@@ -1278,8 +2672,8 @@ pub async fn regenerate_head_state(
 
     let mut current_last_header = last_header;
 
-    // Find the last block with a known state root
-    while !store.has_state_root(current_last_header.state_root)? {
+    // Find the last block with a known exact block state (avoids equal-state-root aliasing on v2/v6).
+    while !store.has_block_state(&current_last_header)? {
         if current_last_header.number == 0 {
             return Err(eyre::eyre!(
                 "Unknown state found in DB. Please run `ethrex removedb` and restart node"
@@ -1307,8 +2701,43 @@ pub async fn regenerate_head_state(
 
     info!("Regenerating state from block {last_state_number} to {head_block_number}");
 
-    // Re-apply blocks from the last known state root to the head block
+    // Re-apply blocks from the last known state root to the head block.
+    // On Format v2 inline-Merkle storage, bound unsealed replay depth by the configured rollback
+    // window (`ETHREXDB_RING_CAPACITY`) so restarting with a smaller ring capacity than the prior
+    // checkpoint lag can still replay all already-canonical blocks without exhausting the ring.
+    let v2_max_unsealed = if store.is_inline_merkle_v2() {
+        store
+            .inline_merkle_v2_rollback_window()
+            .saturating_sub(1)
+            .max(1)
+    } else {
+        usize::MAX
+    };
     for i in (last_state_number + 1)..=head_block_number {
+        if store.is_inline_merkle_v2() && store.inline_merkle_v2_unsealed_depth() >= v2_max_unsealed
+        {
+            // Every block up to `i - 1` is already durably canonical in RocksDB and materialized
+            // in EthrexDB; advance EthrexDB's durable checkpoint to free rollback headroom while
+            // keeping as much of the configured lag as fits in `v2_max_unsealed`.
+            let prev_num = i.saturating_sub(1);
+            let keep_unsealed = store
+                .inline_merkle_v2_fcu_checkpoint_lag()
+                .min(v2_max_unsealed.saturating_sub(1) as u64);
+            let floor = store.inline_merkle_v2_rollback_floor().unwrap_or(0);
+            let candidate_num = prev_num.saturating_sub(keep_unsealed);
+            let ckpt_num = if candidate_num > floor {
+                candidate_num
+            } else {
+                prev_num
+            };
+            let ckpt_hash = store
+                .get_canonical_block_hash_sync(ckpt_num)?
+                .ok_or_else(|| {
+                    eyre::eyre!("Canonical hash for block {ckpt_num} missing during recovery")
+                })?;
+            store.checkpoint_inline_merkle_v2_through(ckpt_hash)?;
+        }
+
         debug!("Re-applying block {i} to regenerate state");
 
         let mut block = store
@@ -1323,11 +2752,21 @@ pub async fn regenerate_head_state(
         // Single canonical chain: commit by depth so the in-memory trie-layer
         // backlog stays bounded (~DB_COMMIT_THRESHOLD) instead of growing with the
         // regeneration gap and OOMing on a large gap.
-        blockchain.add_block_pipeline_bounded(block, None, DB_COMMIT_THRESHOLD)?;
+        if let Err(err) = blockchain.add_block_pipeline_bounded(block, None, DB_COMMIT_THRESHOLD) {
+            if store.is_inline_merkle_v2() {
+                warn!(
+                    block_number = i,
+                    error = %err,
+                    "EthrexDB startup replay failed; rewinding RocksDB canonical pointers to EthrexDB durable head so the CL can replay cleanly"
+                );
+                store.reconcile_v2_head_on_startup(true)?;
+                return Ok(());
+            }
+            return Err(err.into());
+        }
     }
 
     info!("Finished regenerating state");
-
     Ok(())
 }
 
@@ -1592,7 +3031,10 @@ mod interrupted_batch_recovery_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_p2p_endpoints, validate_rpc_addrs};
+    use super::{
+        resolve_p2p_endpoints, validate_dual_stack_rpc_conflicts, validate_existing_identity_files,
+        validate_rpc_addrs,
+    };
     use std::net::{IpAddr, SocketAddr};
 
     fn ip(s: &str) -> IpAddr {
@@ -1746,5 +3188,46 @@ mod tests {
         let (bind, ext) = resolve_p2p_endpoints(None, None, Some(docker_ip), None);
         assert_eq!(bind, docker_ip);
         assert_eq!(ext, docker_ip, "private IP must be announced, not 0.0.0.0");
+    }
+
+    #[test]
+    fn round15_jwt_terminal_dot_and_ephemeral_dual_stack_regressions() {
+        let dir = tempfile::tempdir().unwrap();
+        // P1-4: Directory-form JWT paths including terminal `/.` and `/..` must fail preflight.
+        for bad_jwt in [
+            "",
+            ".",
+            "..",
+            "/tmp/missing-jwt/",
+            "/tmp/missing-jwt/.",
+            "/tmp/missing-jwt/..",
+        ] {
+            let err = validate_existing_identity_files(dir.path(), bad_jwt)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("must specify a file path, not a directory"),
+                "expected directory-form rejection for '{bad_jwt}', got: {err}"
+            );
+        }
+
+        // P2-3: Ephemeral port 0 requests independent kernel-allocated ports and MUST NOT be
+        // statically rejected as either a same-family or dual-stack conflict.
+        validate_rpc_addrs(addr("127.0.0.1:0"), Some(addr("127.0.0.1:0")), None)
+            .expect("127.0.0.1:0 + 127.0.0.1:0 must be allowed");
+        validate_dual_stack_rpc_conflicts(addr("[::]:0"), addr("127.0.0.1:0"), None)
+            .expect("[::]:0 + 127.0.0.1:0 must be allowed");
+
+        // P1-2: Unresolved parent traversal `..` through a missing intermediate directory MUST
+        // be rejected so `<datadir>/missing/../node.key` cannot bypass collision checks.
+        let missing_dotdot_jwt = dir.path().join("missing/../node.key");
+        let err =
+            validate_existing_identity_files(dir.path(), missing_dotdot_jwt.to_str().unwrap())
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("unresolved parent traversal"),
+            "expected unresolved parent traversal rejection, got: {err}"
+        );
     }
 }

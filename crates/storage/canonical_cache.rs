@@ -130,6 +130,20 @@ impl CanonicalChainCache {
         }
     }
 
+    /// Clears every cached height->hash slot while advancing the epoch so concurrent readers
+    /// cannot repopulate stale entries. Used for bulk snap-sync canonical commits instead of
+    /// acquiring slot locks millions of times.
+    pub(crate) fn clear_hashes(&self) -> u64 {
+        let epoch = self.epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        for slot in self.hashes.iter() {
+            *slot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                (EMPTY_SLOT, BlockHash::zero());
+        }
+        epoch
+    }
+
     fn remove(&self, numbers: RangeInclusive<BlockNumber>) {
         if numbers.is_empty() {
             return;

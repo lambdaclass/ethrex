@@ -252,6 +252,12 @@ P2P options:
           [env: ETHREX_BLOB_EAGER_PROVIDER=]
 
 Storage options:
+      --storage-backend <BACKEND>
+          Storage backend engine (`rocksdb` or `ethrexdb`). When omitted, Linux L1 snap-sync builds compiled with `--features ethrexdb` default to `ethrexdb` (with automatic crash-atomic datadir transition); full-sync, L2, and non-Linux/default builds default to `rocksdb`. Selecting `ethrexdb` requires building with `--features ethrexdb` and is currently supported for L1 nodes only.
+          
+          [env: ETHREX_STORAGE_BACKEND=]
+          [possible values: rocksdb, ethrexdb]
+
       --rocksdb.block-cache-size <BYTES>
           RocksDB shared block cache size in bytes, the effective ceiling on RocksDB's resident memory. Defaults to 40% of the memory available to the process (physical or cgroup limit, whichever is lower), clamped to 512 MiB..=12 GiB (..=8.5 GiB when that memory is 8 to 32 GiB; separately, the flat state cache defaults to 2 GiB on 8..<28 GiB hosts, 3 GiB on 28..=32 GiB hosts, and 4 GiB on >32 GiB hosts); where no limit can be detected (no readable /proc, e.g. outside Linux) it defaults to the 12 GiB ceiling.
           

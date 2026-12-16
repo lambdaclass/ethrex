@@ -78,6 +78,7 @@ impl<T> OnceLock<T> {
     }
 
     #[inline]
+    #[allow(clippy::panic)]
     fn try_init<E>(&self, f: impl FnOnce() -> Result<T, E>) -> Result<&T, E> {
         let val = f()?;
         // `f` may have initialized this same cell (reentrant init) and handed out a
@@ -251,6 +252,7 @@ impl NodeRef {
     /// Like [`Self::estimated_in_memory_bytes_bounded`], but also stops early and returns `None`
     /// if the traversal visits more than `max_nodes` in-memory nodes so bounded-quantum workers
     /// never spend unbounded time sizing an unusually large subtree.
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn estimated_in_memory_bytes_bounded_nodes(
         &self,
         budget: usize,
@@ -280,6 +282,7 @@ impl NodeRef {
         let mut inline_len = 0usize;
         let mut spill_stack: Vec<&Node> = Vec::new();
         #[inline]
+        #[allow(clippy::arithmetic_side_effects)]
         fn push<'a>(
             child: &'a Node,
             inline_stack: &mut [Option<&'a Node>; 64],
@@ -535,6 +538,7 @@ impl NodeRef {
     /// Commits all unhashed nodes in this subtrie without re-cloning uniquely owned
     /// `Arc<Node>`s, batching Keccak-256 via SIMD (`keccak256_batch`) and optionally
     /// parallelizing across dirty root branch children on multi-threaded native hosts.
+    #[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
     fn commit_ref(
         &self,
         path: Nibbles,
@@ -579,7 +583,7 @@ impl NodeRef {
                     .map(|(choice, child)| {
                         let mut local = Vec::new();
                         if matches!(child, NodeRef::Node(_, h) if h.get().is_none()) {
-                            child.commit_subtrie_simd(
+                            child.commit_subtrie_simd::<true>(
                                 path.append_new(choice as u8),
                                 &mut local,
                                 crypto,
@@ -601,10 +605,26 @@ impl NodeRef {
             }
         }
 
-        self.commit_subtrie_simd(path, acc, crypto)
+        self.commit_subtrie_simd::<true>(path, acc, crypto)
     }
 
-    fn commit_subtrie_simd(
+    /// Encode the reconstructed portion of a snap range. The storage writer
+    /// only needs trie nodes. Flat key/value rows are generated after healing.
+    pub(crate) fn commit_range_nodes(
+        &mut self,
+        acc: &mut Vec<(Nibbles, Vec<u8>)>,
+        crypto: &(impl Crypto + ?Sized),
+    ) -> NodeHash {
+        self.ensure_unique_dirty();
+        self.commit_subtrie_simd::<false>(Nibbles::default(), acc, crypto)
+    }
+
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::indexing_slicing
+    )]
+    fn commit_subtrie_simd<const FLAT_ROWS: bool>(
         &self,
         root_path: Nibbles,
         acc: &mut Vec<(Nibbles, Vec<u8>)>,
@@ -623,7 +643,9 @@ impl NodeRef {
             let mut buf = Vec::with_capacity(128);
             root_node.encode_into_vec(&mut buf);
             let h = *root_hash.get_or_init(|| NodeHash::from_encoded(&buf, crypto));
-            acc.push((root_path.concat(&leaf.partial), leaf.value.clone()));
+            if FLAT_ROWS {
+                acc.push((root_path.concat(&leaf.partial), leaf.value.clone()));
+            }
             acc.push((root_path, buf));
             return h;
         }
@@ -670,13 +692,20 @@ impl NodeRef {
             collected.push((depth, node_path, node, hash_lock));
         }
 
-        Self::commit_collected_nodes_simd(collected, max_depth, &depth_counts, acc, crypto);
+        Self::commit_collected_nodes_simd::<FLAT_ROWS>(
+            collected,
+            max_depth,
+            &depth_counts,
+            acc,
+            crypto,
+        );
         root_hash.get().copied().unwrap_or_default()
     }
 
     /// Ensures uniqueness (`Arc::make_mut`) only along the bounded post-order dirty frontier
     /// of up to `remaining` dirty nodes. Returns `true` iff this entire subtree was covered
     /// within the remaining budget.
+    #[allow(clippy::arithmetic_side_effects)]
     fn ensure_unique_dirty_budgeted(&mut self, remaining: &mut usize) -> bool {
         let NodeRef::Node(arc, hash) = self else {
             return true;
@@ -721,6 +750,7 @@ impl NodeRef {
 
     /// Collects up to `remaining` dirty nodes in post-order such that every collected node's
     /// children are either already hashed or also in `out` at a strictly greater depth.
+    #[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
     fn collect_dirty_budgeted<'a>(
         &'a self,
         depth: usize,
@@ -790,6 +820,7 @@ impl NodeRef {
     /// Already-committed subtrees have their `OnceLock<NodeHash>` populated and are skipped in
     /// O(1) on subsequent calls, so each call touches at most `max_nodes + depth` dirty nodes and
     /// produces the exact same hashes and emitted `(Nibbles, Vec<u8>)` set as `commit_sequential`.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn commit_sequential_budgeted(
         &mut self,
         root_path: Nibbles,
@@ -826,11 +857,12 @@ impl NodeRef {
                 depth_counts[depth] += 1;
             }
         }
-        Self::commit_collected_nodes_simd(collected, max_depth, &depth_counts, acc, crypto);
+        Self::commit_collected_nodes_simd::<true>(collected, max_depth, &depth_counts, acc, crypto);
         done
     }
 
-    fn commit_collected_nodes_simd(
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn commit_collected_nodes_simd<const FLAT_ROWS: bool>(
         mut collected: Vec<(usize, Nibbles, &Node, &OnceLock<NodeHash>)>,
         max_depth: usize,
         depth_counts: &[usize; 66],
@@ -846,7 +878,7 @@ impl NodeRef {
                 let mut buf = Vec::new();
                 node.encode_into_vec(&mut buf);
                 let _ = hash_lock.set(NodeHash::from_encoded(&buf, crypto));
-                if let Node::Leaf(leaf) = node {
+                if FLAT_ROWS && let Node::Leaf(leaf) = node {
                     acc.push((node_path.concat(&leaf.partial), leaf.value.clone()));
                 }
                 acc.push((node_path, buf));
@@ -926,7 +958,7 @@ impl NodeRef {
                 for (j, &cidx) in chunk.iter().enumerate() {
                     let (_, node_path, node, _) = &mut collected[cidx];
                     let node_path = core::mem::take(node_path);
-                    if let Node::Leaf(leaf) = *node {
+                    if FLAT_ROWS && let Node::Leaf(leaf) = *node {
                         acc.push((node_path.concat(&leaf.partial), leaf.value.clone()));
                     }
                     acc.push((node_path, core::mem::take(&mut encoded[j])));
@@ -939,6 +971,11 @@ impl NodeRef {
     /// pooling dirty nodes across all trees at the same depth so 4/8-way SIMD
     /// `keccak256_batch` stays saturated even when each individual tree has only
     /// 1-2 dirty leaves.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::indexing_slicing
+    )]
     pub fn commit_many_sequential(
         roots: &mut [(Nibbles, &mut NodeRef)],
         accs: &mut [Vec<(Nibbles, Vec<u8>)>],
@@ -1070,7 +1107,12 @@ impl NodeRef {
         committed
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::indexing_slicing,
+        clippy::too_many_arguments
+    )]
     fn collect_dirty_budgeted_indexed<'a>(
         &'a self,
         trie_idx: usize,
@@ -1141,6 +1183,7 @@ impl NodeRef {
         }
     }
 
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     fn commit_many_collected_simd(
         mut collected: Vec<(usize, usize, Nibbles, &Node, &OnceLock<NodeHash>)>,
         max_depth: usize,
@@ -1323,6 +1366,7 @@ impl NodeRef {
         self.memoize_hashes(buf, crypto);
     }
 
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn memoize_hashes(&self, buf: &mut Vec<u8>, crypto: &(impl Crypto + ?Sized)) {
         let NodeRef::Node(root_node, root_hash) = self else {
             return;
@@ -1597,6 +1641,7 @@ impl Node {
 
     /// Zero-allocation slice-cursor variant of [`get`](Self::get).
     #[inline]
+    #[allow(clippy::indexing_slicing)]
     pub(crate) fn get_slice(
         &self,
         db: &dyn TrieDB,
@@ -1633,6 +1678,7 @@ impl Node {
 
     /// Zero-allocation slice-cursor variant of [`insert`](Self::insert).
     #[inline]
+    #[allow(clippy::indexing_slicing)]
     pub(crate) fn insert_slice(
         &mut self,
         db: &dyn TrieDB,

@@ -14,8 +14,9 @@ use ethrex_common::{
     seeded_hash::{SeededHashMap, SeededHashSet},
     types::{
         BYTES_PER_CELL, Blob, BlobTuple, BlobsBundle, BlockHeader, CELLS_PER_EXT_BLOB, ChainConfig,
-        Commitment, FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER, Fork, MempoolTransaction, Proof,
-        Transaction, TxType, kzg_commitment_to_versioned_hash,
+        Commitment, FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER, Fork, MempoolTransaction,
+        P2PTransaction, Proof, Transaction, TxType, WrappedEIP4844Transaction,
+        kzg_commitment_to_versioned_hash,
     },
     utils::keccak,
 };
@@ -2025,6 +2026,48 @@ impl Mempool {
             .map(|e| e.transaction().clone());
 
         Ok(tx)
+    }
+
+    /// Look up a broadcast-eligible P2P transaction by hash under a single read lock.
+    ///
+    /// Returns `Ok(None)` when the hash is absent, private (`--mempool.private`),
+    /// privileged, or a blob transaction missing its sidecar bundle. Avoids repeated
+    /// lock acquisitions and heap error formatting on normal misses.
+    pub fn get_p2p_transaction_by_hash(
+        &self,
+        hash: H256,
+    ) -> Result<Option<P2PTransaction>, StoreError> {
+        let inner = self.read()?;
+        if inner.private_pool.contains(&hash) {
+            return Ok(None);
+        }
+        let Some(entry) = inner.transaction_pool.get(&hash) else {
+            return Ok(None);
+        };
+        let tx = match entry.transaction() {
+            Transaction::LegacyTransaction(itx) => P2PTransaction::LegacyTransaction(itx.clone()),
+            Transaction::EIP2930Transaction(itx) => P2PTransaction::EIP2930Transaction(itx.clone()),
+            Transaction::EIP1559Transaction(itx) => P2PTransaction::EIP1559Transaction(itx.clone()),
+            Transaction::EIP4844Transaction(itx) => {
+                let Some(bundle) = inner.blobs_bundle_pool.get(&hash) else {
+                    return Ok(None);
+                };
+                P2PTransaction::EIP4844TransactionWithBlobs(WrappedEIP4844Transaction {
+                    tx: itx.clone(),
+                    wrapper_version: (bundle.version != 0).then_some(bundle.version),
+                    blobs_bundle: bundle.clone(),
+                })
+            }
+            Transaction::EIP7702Transaction(itx) => P2PTransaction::EIP7702Transaction(itx.clone()),
+            // Exclude privileged transactions as they are only created by the lead sequencer.
+            Transaction::PrivilegedL2Transaction(_) => return Ok(None),
+            Transaction::FeeTokenTransaction(itx) => {
+                P2PTransaction::FeeTokenTransaction(itx.clone())
+            }
+            // Frame transactions (EIP-8141) have no blobs bundle, so no bundle lookup is needed.
+            Transaction::FrameTransaction(itx) => P2PTransaction::FrameTransaction(itx.clone()),
+        };
+        Ok(Some(tx))
     }
 
     pub fn get_nonce(&self, address: &Address) -> Result<Option<u64>, MempoolError> {

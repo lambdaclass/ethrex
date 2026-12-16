@@ -32,6 +32,7 @@ use crate::rlpx::{
 
 type Aes128Ctr64BE = ctr::Ctr64BE<aes::Aes128>;
 
+#[allow(clippy::expect_used)]
 fn key(byte: u8) -> SecretKey {
     SecretKey::from_byte_array(&[byte; 32]).expect("valid secret key")
 }
@@ -39,6 +40,7 @@ fn key(byte: u8) -> SecretKey {
 /// One side's ephemeral key, nonce and handshake message.
 type Side<'a> = (&'a SecretKey, H256, &'a [u8]);
 
+#[allow(clippy::expect_used)]
 fn codec(
     (local_key, local_nonce, local_init): Side,
     (remote_key, remote_nonce, remote_init): Side,
@@ -96,6 +98,7 @@ impl FrameHarness {
 
     /// The 16-byte frame header the encoder writes for a body of `len` bytes, with the 13
     /// bytes after the frame size replaced by `header_data`.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn header_for(len: usize, header_data: [u8; 13]) -> [u8; 16] {
         let mut header = [0; 16];
         header[..3].copy_from_slice(&len.to_be_bytes()[size_of::<usize>() - 3..]);
@@ -105,6 +108,7 @@ impl FrameHarness {
 
     /// Encrypts and MACs `header` and `body` as the peer would. The header is not checked
     /// against the body, so its frame size may lie.
+    #[allow(clippy::expect_used)]
     pub fn seal(&mut self, header: [u8; 16], body: Vec<u8>) -> Vec<u8> {
         let mut wire = BytesMut::new();
         self.peer
@@ -149,6 +153,7 @@ impl Default for HandshakeHarness {
 }
 
 impl HandshakeHarness {
+    #[allow(clippy::expect_used)]
     pub fn new() -> Self {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -167,6 +172,7 @@ impl HandshakeHarness {
     }
 
     /// A well-formed, correctly signed auth body (before ECIES), the start of a real handshake.
+    #[allow(clippy::expect_used)]
     pub fn auth_body(&self, nonce: [u8; 32]) -> Vec<u8> {
         let nonce = H256(nonce);
         let shared = ecdh_xchng(&self.peer_static_key, &self.static_public_key())
@@ -601,6 +607,7 @@ impl Default for HeadersHarness {
 }
 
 impl HeadersHarness {
+    #[allow(clippy::expect_used)]
     pub fn new() -> Self {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -627,6 +634,7 @@ impl HeadersHarness {
     /// The headers the node sends back for `request`: those of `fetch_headers_sync`, the
     /// path a peer's request takes, checked against the async `fetch_headers` so the two
     /// implementations cannot drift apart unnoticed.
+    #[allow(clippy::expect_used)]
     pub fn serve(
         &self,
         request: &crate::rlpx::eth::blocks::GetBlockHeaders,

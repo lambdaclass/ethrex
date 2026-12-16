@@ -904,13 +904,7 @@ pub fn parse_duration(input: String) -> Option<Duration> {
                         }
                     }
                     // Nanosecond
-                    'n' => {
-                        if chars.next().is_some_and(|c| c == 's') {
-                            1
-                        } else {
-                            return None;
-                        }
-                    }
+                    'n' if chars.next().is_some_and(|c| c == 's') => 1,
                     _ => return None,
                 };
                 // Add duration component to result. A client sends this string: a

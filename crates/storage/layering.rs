@@ -1981,13 +1981,14 @@ impl TrieLayerCache {
         let mut layers_to_commit = vec![];
         let mut current_state_root = state_root;
         while let Some(entry) = self.layers.remove(&current_state_root) {
+            let layer_root = current_state_root;
             let layer = Arc::unwrap_or_clone(entry.layer);
             current_state_root = layer.parent;
-            layers_to_commit.push(layer);
+            layers_to_commit.push((layer_root, layer));
         }
         // `layers_to_commit` is built by walking parent links from `state_root`,
         // so `.first()` is the newest layer (the one at `state_root` itself).
-        let top_layer_id = layers_to_commit.first()?.id;
+        let top_layer_id = layers_to_commit.first()?.1.id;
         // older layers are useless
         let mut orphans = Vec::new();
         self.layers.retain(|_, entry| {
@@ -2012,6 +2013,7 @@ impl TrieLayerCache {
         self.index.retire(
             layers_to_commit
                 .iter()
+                .map(|(_, l)| l)
                 .chain(orphans.iter().map(Arc::as_ref)),
         );
         drop(orphans);
@@ -2020,9 +2022,10 @@ impl TrieLayerCache {
         let committed = layers_to_commit
             .into_iter()
             .rev()
-            .map(|layer| CommittedLayer {
+            .map(|(layer_root, layer)| CommittedLayer {
                 block_number: layer.block_number,
                 block_hash: layer.block_hash,
+                state_root: layer_root,
                 parent_state_root: layer.parent,
                 nodes: layer.nodes.into_vec(),
                 wiped_storages: layer.wiped_storages,
@@ -2043,6 +2046,8 @@ pub struct CommittedLayer {
     pub block_number: BlockNumber,
     /// Block hash of the committed block.
     pub block_hash: H256,
+    /// Post-state root produced by this layer.
+    pub state_root: H256,
     /// Pre-state root of the committed block (the state to return to on rollback).
     pub parent_state_root: H256,
     /// Merged trie node updates in oldest-first order, ready for a sequential disk write.
@@ -2084,12 +2089,7 @@ impl TrieWrapper {
     /// Constructs a `TrieWrapper` reusing a [`PinnedTrieRoot`] already resolved for
     /// `(inner, state_root)`.
     pub fn new_pinned(pinned: PinnedTrieRoot, db: Box<dyn TrieDB>, prefix: Option<H256>) -> Self {
-        let prefix_bytes = prefix.map(|p| {
-            let mut buf = [0u8; 66];
-            buf[..65].copy_from_slice(&account_leaf_key(&p));
-            buf[65] = 17;
-            buf
-        });
+        let prefix_bytes = prefix.map(storage_trie_prefix);
         Self {
             pinned,
             db,
@@ -2175,10 +2175,23 @@ pub fn apply_prefix(prefix: Option<H256>, path: Nibbles) -> Nibbles {
     }
 }
 
+/// Account prefix shared by all nodes of one storage trie.
+#[inline]
+pub(crate) fn storage_trie_prefix(account: H256) -> [u8; 66] {
+    let mut prefix = [0; 66];
+    prefix[..65].copy_from_slice(&account_leaf_key(&account));
+    prefix[65] = 17;
+    prefix
+}
+
 /// Assembles `prefix + key` into a stack buffer (up to 131 bytes, covering every valid
 /// 66-byte storage prefix + 65-byte nibble path) without heap allocation.
 #[inline]
-fn with_prefixed_key<R>(prefix: Option<&[u8; 66]>, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
+pub(crate) fn with_prefixed_key<R>(
+    prefix: Option<&[u8; 66]>,
+    key: &[u8],
+    f: impl FnOnce(&[u8]) -> R,
+) -> R {
     let Some(prefix_bytes) = prefix else {
         return f(key);
     };

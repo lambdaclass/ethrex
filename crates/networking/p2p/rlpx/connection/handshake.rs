@@ -208,6 +208,11 @@ pub(crate) async fn perform(
             ));
         }
     };
+    // Do not hold Hello, Status or a small snap request waiting for
+    // acknowledgement of a previous write.
+    if let Err(err) = peer_socket.set_nodelay(true) {
+        debug!(%err, "Could not enable TCP_NODELAY for RLPx");
+    }
     let (sink, stream) = framed.split();
     let connection_closed = context.shutdown.child_token();
     // Move the socket sink into a dedicated writer task; the actor keeps only a bounded
@@ -361,6 +366,7 @@ pub(crate) async fn receive_ack<S: AsyncRead + std::marker::Unpin>(
     })
 }
 
+#[allow(clippy::as_conversions, clippy::indexing_slicing)]
 async fn receive_handshake_msg<S: AsyncRead + std::marker::Unpin>(
     mut stream: S,
 ) -> Result<Vec<u8>, PeerConnectionError> {
@@ -543,6 +549,7 @@ fn encrypt_message(
 
 /// [`encrypt_message`] with its random inputs (padding length, per-message key and IV) given,
 /// so the fuzz harness can build deterministic handshake messages.
+#[allow(clippy::arithmetic_side_effects)]
 pub(crate) fn encrypt_message_with(
     remote_static_pubkey: &PublicKey,
     mut encoded_msg: Vec<u8>,

@@ -70,6 +70,7 @@ impl RLPEncode for OptionalBalRef<'_> {
 }
 
 impl RLPDecode for OptionalBal {
+    #[allow(clippy::indexing_slicing)]
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
         if rlp.first() == Some(&0x80) {
             return Ok((OptionalBal(None), &rlp[1..]));

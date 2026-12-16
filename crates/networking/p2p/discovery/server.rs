@@ -49,7 +49,7 @@ const PRUNE_INTERVAL: Duration = Duration::from_secs(5);
 /// Lookup interval bounds for iterative lookups. Each iterative lookup
 /// generates ~16 FindNode messages (vs 1 in the old approach), so we use
 /// longer intervals to produce similar per-second traffic.
-const ITERATIVE_LOOKUP_INITIAL_MS: f64 = 500.0; // 6 FindNode/sec at startup (alpha=3 × 2 ticks/sec)
+const ITERATIVE_LOOKUP_INITIAL_MS: f64 = 250.0; // 12 FindNode/sec at cold startup (alpha=3 × 4 ticks/sec)
 const ITERATIVE_LOOKUP_INTERVAL_MS: f64 = 10_000.0; // ~6 lookups/min at steady-state
 
 #[derive(Debug, Error)]
@@ -424,6 +424,7 @@ impl DiscoveryServer {
 
     /// `source` names the protocol/path that produced the winning vote
     /// ("discv4", "discv5", or "timeout"), purely for the convergence log line.
+    #[allow(clippy::expect_used)]
     pub fn apply_predicted_ip(&mut self, winning_ip: IpAddr, source: &str) {
         // `winning_ip` is already routability-filtered upstream: `record_ip_vote`
         // drops only unroutable addresses (loopback/link-local/unspecified) via
@@ -486,6 +487,7 @@ impl DiscoveryServer {
     /// not an error worth logging every tick. A `None` in the channel is the seed for
     /// a chain that could not supply a fork id at startup; there is nothing to
     /// republish until the publisher replaces it.
+    #[allow(clippy::expect_used)]
     fn refresh_fork_id(&mut self) {
         if !self.fork_id.has_changed().unwrap_or(false) {
             return;
@@ -516,6 +518,7 @@ impl DiscoveryServer {
 }
 
 /// Check if a packet is a discv4 packet by verifying the hash.
+#[allow(clippy::indexing_slicing)]
 pub fn is_discv4_packet(data: &[u8]) -> bool {
     if data.len() < DISCV4_MIN_PACKET_SIZE {
         return false;

@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
-use ethrex_storage::Store;
+use ethrex_storage::{Store, error::StoreError};
 use tokio_util::sync::CancellationToken;
 
 use crate::rlpx::serving_limiter::{BlockingRunError, BlockingServingLimiter};
@@ -75,6 +75,7 @@ pub async fn process_account_range_request(
     process_account_range_request_bounded(request, store, &limiter, &cancel).await
 }
 
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub async fn process_account_range_request_bounded(
     request: GetAccountRange,
     store: Store,
@@ -82,13 +83,33 @@ pub async fn process_account_range_request_bounded(
     cancel: &CancellationToken,
 ) -> Result<AccountRange, SnapError> {
     run_snap_blocking(limiter, cancel, move |cancel| {
+        if store.is_inline_merkle_v2() {
+            return Ok(AccountRange {
+                id: request.id,
+                accounts: vec![],
+                proof: vec![],
+            });
+        }
         // `responseBytes` is a soft limit chosen by the requester; clamp it to our server
         // maximum so a peer cannot request an unbounded walk of the whole state trie
         // (a single such request buffers every account into memory before replying — OOM).
         let byte_budget = request.response_bytes.min(MAX_RESPONSE_BYTES);
         let mut accounts = vec![];
         let mut bytes_used = 0;
-        let trie_ctx = store.open_snap_range_read_context(request.root_hash)?;
+        let trie_ctx = match store.open_snap_range_read_context(request.root_hash) {
+            Ok(ctx) => ctx,
+            // Per the Snap/1 specification, when the requested state root is unavailable
+            // locally, reply with an empty account range and empty proof carrying the
+            // original request ID rather than leaving the peer's request unanswered.
+            Err(StoreError::StateUnavailable(_)) => {
+                return Ok(AccountRange {
+                    id: request.id,
+                    accounts: vec![],
+                    proof: vec![],
+                });
+            }
+            Err(err) => return Err(err.into()),
+        };
         for (hash, account) in trie_ctx.iter_accounts_from(request.starting_hash)? {
             if cancel.is_cancelled() {
                 return Err(SnapError::Cancelled);
@@ -126,6 +147,7 @@ pub async fn process_storage_ranges_request(
     process_storage_ranges_request_bounded(request, store, &limiter, &cancel).await
 }
 
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub async fn process_storage_ranges_request_bounded(
     request: GetStorageRanges,
     store: Store,
@@ -133,6 +155,13 @@ pub async fn process_storage_ranges_request_bounded(
     cancel: &CancellationToken,
 ) -> Result<StorageRanges, SnapError> {
     run_snap_blocking(limiter, cancel, move |cancel| {
+        if store.is_inline_merkle_v2() {
+            return Ok(StorageRanges {
+                id: request.id,
+                slots: vec![],
+                proof: vec![],
+            });
+        }
         // Same soft-limit clamp as the account-range handler: bound the attacker-supplied
         // budget so a peer cannot walk a contract's entire storage trie into memory.
         let byte_budget = request.response_bytes.min(MAX_RESPONSE_BYTES);
@@ -146,12 +175,36 @@ pub async fn process_storage_ranges_request_bounded(
                 proof,
             });
         }
-        let trie_ctx = store.open_snap_range_read_context(request.root_hash)?;
+        let trie_ctx = match store.open_snap_range_read_context(request.root_hash) {
+            Ok(ctx) => ctx,
+            // Per the Snap/1 specification, reply with an empty storage range and empty
+            // proof when the requested state root is unavailable locally.
+            Err(StoreError::StateUnavailable(_)) => {
+                return Ok(StorageRanges {
+                    id: request.id,
+                    slots: vec![],
+                    proof: vec![],
+                });
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        // Per snap/1, non-default `starting_hash` or `limit_hash` bounds apply to a single
+        // partial-account request: when either bound is set, serve at most one account so a
+        // peer cannot repeat an account hash with a non-zero `starting_hash` past all slots
+        // and force `MAX_SERVE_LOOKUPS` proofs.
+        let is_partial_range =
+            !request.starting_hash.is_zero() || request.limit_hash != H256([0xff; 32]);
+        let max_accounts = if is_partial_range {
+            1
+        } else {
+            MAX_SERVE_LOOKUPS
+        };
 
         // Cap the number of accounts probed per request (`MAX_SERVE_LOOKUPS`): each opens a
         // storage trie, and an all-miss `account_hashes` list returns nothing, so the byte
         // budget alone wouldn't bound the walk. Partial responses are protocol-legal.
-        for hashed_address in request.account_hashes.into_iter().take(MAX_SERVE_LOOKUPS) {
+        for hashed_address in request.account_hashes.into_iter().take(max_accounts) {
             if cancel.is_cancelled() {
                 return Err(SnapError::Cancelled);
             }
@@ -182,9 +235,10 @@ pub async fn process_storage_ranges_request_bounded(
             }
 
             // Generate proofs only if the response doesn't contain the full storage range for the account
-            // Aka if the starting hash is not zero or if the response was capped due to byte limit
-            if !request.starting_hash.is_zero() || res_capped && !account_slots.is_empty() {
-                proof.extend(proof_to_encodable(
+            // (non-default starting/limit hash or capped due to byte limit) and charge proof bytes
+            // against `bytes_used`.
+            if is_partial_range || (res_capped && !account_slots.is_empty()) {
+                let account_proof = proof_to_encodable(
                     trie_ctx
                         .get_storage_range_proof(
                             hashed_address,
@@ -192,7 +246,10 @@ pub async fn process_storage_ranges_request_bounded(
                             account_slots.last().map(|acc| acc.hash),
                         )?
                         .unwrap_or_default(),
-                ));
+                );
+                let proof_bytes: u64 = account_proof.iter().map(|node| node.length() as u64).sum();
+                bytes_used = bytes_used.saturating_add(proof_bytes);
+                proof.extend(account_proof);
             }
 
             // Absent accounts / empty ranges return no slots and aren't included; the
@@ -201,7 +258,7 @@ pub async fn process_storage_ranges_request_bounded(
                 slots.push(account_slots);
             }
 
-            if bytes_used >= byte_budget {
+            if is_partial_range || bytes_used >= byte_budget {
                 break;
             }
         }
@@ -223,6 +280,7 @@ pub async fn process_byte_codes_request(
     process_byte_codes_request_bounded(request, store, &limiter, &cancel).await
 }
 
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub async fn process_byte_codes_request_bounded(
     request: GetByteCodes,
     store: Store,
@@ -270,6 +328,11 @@ pub async fn process_trie_nodes_request(
     process_trie_nodes_request_bounded(request, store, &limiter, &cancel).await
 }
 
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 pub async fn process_trie_nodes_request_bounded(
     request: GetTrieNodes,
     store: Store,
@@ -292,7 +355,7 @@ pub async fn process_trie_nodes_request_bounded(
         // Tracked across pathsets and applied *before* the lookup so an oversized pathset can't
         // blow past it in a single call.
         let mut remaining_lookups = MAX_SERVE_LOOKUPS;
-        if request.paths.is_empty() {
+        if request.paths.is_empty() || store.is_inline_merkle_v2() {
             return Ok(TrieNodes {
                 id: request.id,
                 nodes,
@@ -994,5 +1057,190 @@ mod tests {
         assert!(saw_cancel.load(Ordering::SeqCst));
         assert_eq!(limiter.available_permits(), 1);
         assert_eq!(limiter.active_jobs(), 0);
+    }
+
+    #[tokio::test]
+    async fn unavailable_root_returns_empty_snap_range_responses() {
+        let mut store = Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
+        store
+            .add_initial_state(ethrex_common::types::Genesis::default())
+            .await
+            .unwrap();
+        let missing_root = H256::repeat_byte(0xde);
+
+        let acct_resp = process_account_range_request(
+            GetAccountRange {
+                id: 77,
+                root_hash: missing_root,
+                starting_hash: H256::zero(),
+                limit_hash: H256::repeat_byte(0xff),
+                response_bytes: 1024,
+            },
+            store.clone(),
+        )
+        .await
+        .expect("unavailable root must return empty AccountRange per Snap/1 spec");
+        assert_eq!(acct_resp.id, 77);
+        assert!(acct_resp.accounts.is_empty());
+        assert!(acct_resp.proof.is_empty());
+
+        let stor_resp = process_storage_ranges_request(
+            GetStorageRanges {
+                id: 88,
+                root_hash: missing_root,
+                account_hashes: vec![H256::repeat_byte(0x11)],
+                starting_hash: H256::zero(),
+                limit_hash: H256::repeat_byte(0xff),
+                response_bytes: 1024,
+            },
+            store,
+        )
+        .await
+        .expect("unavailable root must return empty StorageRanges per Snap/1 spec");
+        assert_eq!(stor_resp.id, 88);
+        assert!(stor_resp.slots.is_empty());
+        assert!(stor_resp.proof.is_empty());
+    }
+
+    #[tokio::test]
+    async fn storage_ranges_partial_bounds_serve_at_most_one_account_and_charge_proof_bytes() {
+        let mut store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let addr = Address::from_low_u64_be(0x5555);
+        let mut storage = BTreeMap::new();
+        for i in 1..=16u64 {
+            storage.insert(U256::from(i), U256::from(i * 100));
+        }
+        let mut alloc = BTreeMap::new();
+        alloc.insert(
+            addr,
+            GenesisAccount {
+                code: Bytes::new(),
+                storage,
+                balance: U256::from(1u64),
+                nonce: 1,
+            },
+        );
+        store
+            .add_initial_state(Genesis {
+                alloc,
+                ..Default::default()
+            })
+            .await
+            .expect("genesis");
+        let root = store
+            .get_block_header(0)
+            .expect("hdr")
+            .expect("genesis")
+            .state_root;
+        let hashed_addr = H256(keccak_hash(addr.as_bytes()));
+        let limiter = SnapServingLimiter::new(1);
+        let cancel = CancellationToken::new();
+
+        // 1,024 duplicate account hashes with non-zero starting_hash past all slots must
+        // process at most 1 account (single proof, not 1,024x proof amplification).
+        let past_all_slots = H256([0xff; 32]);
+        let expected_single_proof = proof_to_encodable(
+            store
+                .get_storage_range_proof(root, hashed_addr, past_all_slots, None)
+                .expect("proof")
+                .expect("account"),
+        );
+        assert!(!expected_single_proof.is_empty());
+
+        let res = process_storage_ranges_request_bounded(
+            GetStorageRanges {
+                id: 1,
+                root_hash: root,
+                account_hashes: vec![hashed_addr; 1024],
+                starting_hash: past_all_slots,
+                limit_hash: H256([0xff; 32]),
+                response_bytes: 1024 * 1024,
+            },
+            store.clone(),
+            &limiter,
+            &cancel,
+        )
+        .await
+        .expect("storage ranges");
+        assert!(res.slots.is_empty());
+        assert_eq!(res.proof, expected_single_proof);
+
+        // Non-zero starting_hash before slots also stops after the first account.
+        let res = process_storage_ranges_request_bounded(
+            GetStorageRanges {
+                id: 2,
+                root_hash: root,
+                account_hashes: vec![hashed_addr; 1024],
+                starting_hash: H256::from_low_u64_be(1),
+                limit_hash: H256([0xff; 32]),
+                response_bytes: 1024 * 1024,
+            },
+            store.clone(),
+            &limiter,
+            &cancel,
+        )
+        .await
+        .expect("storage ranges");
+        assert_eq!(res.slots.len(), 1);
+        let expected_proof = proof_to_encodable(
+            store
+                .get_storage_range_proof(
+                    root,
+                    hashed_addr,
+                    H256::from_low_u64_be(1),
+                    res.slots[0].last().map(|s| s.hash),
+                )
+                .expect("proof")
+                .expect("account"),
+        );
+        assert_eq!(res.proof, expected_proof);
+
+        // Non-max limit_hash (specifically targeting the smallest hashed slot) also stops
+        // after the first account and returns a non-empty slot range + proof.
+        let min_slot_hash = (1..=16u64)
+            .map(|i| H256(keccak_hash(U256::from(i).to_big_endian())))
+            .min()
+            .expect("min slot hash");
+        let res = process_storage_ranges_request_bounded(
+            GetStorageRanges {
+                id: 3,
+                root_hash: root,
+                account_hashes: vec![hashed_addr; 1024],
+                starting_hash: H256::zero(),
+                limit_hash: min_slot_hash,
+                response_bytes: 1024 * 1024,
+            },
+            store.clone(),
+            &limiter,
+            &cancel,
+        )
+        .await
+        .expect("storage ranges");
+        assert_eq!(res.slots.len(), 1);
+        assert_eq!(res.slots[0].len(), 1);
+        assert_eq!(res.slots[0][0].hash, min_slot_hash);
+        assert!(!res.proof.is_empty());
+
+        // Proof-byte charging: with two accounts and a response budget that leaves room for
+        // slots but is exhausted once the capped first account's proof bytes are charged,
+        // the second account must not be served.
+        let res = process_storage_ranges_request_bounded(
+            GetStorageRanges {
+                id: 4,
+                root_hash: root,
+                account_hashes: vec![hashed_addr, hashed_addr],
+                starting_hash: H256::zero(),
+                limit_hash: H256([0xff; 32]),
+                response_bytes: 64,
+            },
+            store,
+            &limiter,
+            &cancel,
+        )
+        .await
+        .expect("storage ranges");
+        assert_eq!(res.slots.len(), 1);
+        assert_eq!(res.slots[0].len(), 1);
+        assert!(!res.proof.is_empty());
     }
 }
