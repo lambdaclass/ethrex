@@ -2135,7 +2135,9 @@ impl SnapFlatStaging {
     }
 
     /// Compute a headroom-aware wave width (`1..=max_width`) accounting for active `FdBudget`
-    /// reservations, retained writer FDs, and open readers.
+    /// reservations, retained writer FDs, open readers, and an async-networking socket reserve
+    /// (`min(soft_limit / 4, 256)` so outbound dialing + P2P sockets never hit `EMFILE` during
+    /// parallel shard scans under `ulimit -n 1024`).
     fn adaptive_shard_wave_width(&self, fds_per_shard: usize, max_width: usize) -> usize {
         let per_shard = fds_per_shard.max(1);
         let cap = max_width.max(1);
@@ -2152,6 +2154,9 @@ impl SnapFlatStaging {
             })
             .unwrap_or((0, 0, 0));
         let (soft_limit, open_fds) = probe_fd_limits_atomic();
+        let net_reserve = soft_limit
+            .map(|soft| usize::try_from(soft / 4).unwrap_or(256).min(256))
+            .unwrap_or(256);
         compute_effective_fd_headroom(
             soft_limit,
             open_fds,
@@ -2161,7 +2166,11 @@ impl SnapFlatStaging {
             open_reader_fds,
         )
         .map_or(1, |avail| {
-            avail.checked_div(per_shard).unwrap_or(1).clamp(1, cap)
+            avail
+                .saturating_sub(net_reserve)
+                .checked_div(per_shard)
+                .unwrap_or(1)
+                .clamp(1, cap)
         })
     }
 
@@ -2257,13 +2266,16 @@ impl SnapFlatStaging {
             dedup_keep_last(&mut entries, |a, b| a.0 == b.0 && a.1 == b.1);
         } else {
             entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            debug_assert!(
-                entries.windows(2).all(|w| match w {
-                    [a, b] => a.0 != b.0 || a.1 != b.1,
-                    _ => true,
-                }),
-                "write_storage_batch_sorted_mode(needs_stable_sort=false) received duplicate key"
-            );
+            // Release-mode uniqueness guard: reject duplicate keys loudly instead of silently
+            // writing ambiguously ordered records if a future caller violates the contract.
+            if entries.windows(2).any(|w| match w {
+                [a, b] => a.0 == b.0 && a.1 == b.1,
+                _ => false,
+            }) {
+                return Err(io_err(
+                    "write_storage_batch_sorted_mode(needs_stable_sort=false) received duplicate key",
+                ));
+            }
         }
         let _io_guard = self
             .storage_io_lock(shard)?
@@ -5167,6 +5179,26 @@ impl FlatStorageHashIndex {
             dirty_leaves: HashSet::new(),
             dirty_prefixes: HashSet::new(),
         }
+    }
+
+    /// Conservative O(1) heap-memory estimate (bytes) covering hash-table buckets plus per-node
+    /// `Nibbles` and `SubtrieSummary` heap allocations. Used by `flat_healing` to enforce an
+    /// aggregate byte ceiling across retained and prefetched contract hash indexes.
+    pub fn approx_memory_bytes(&self) -> usize {
+        let map_table = self.nodes.capacity().saturating_mul(
+            std::mem::size_of::<(Nibbles, (H256, SubtrieSummary))>().saturating_add(16),
+        );
+        let dirty_tables = self
+            .dirty_leaves
+            .capacity()
+            .saturating_add(self.dirty_prefixes.capacity())
+            .saturating_mul(std::mem::size_of::<Nibbles>().saturating_add(16));
+        // Conservative per-node heap allowance for key/rel_path/ext_prefix Nibbles + Single value Vecs.
+        let entry_heap = self.nodes.len().saturating_mul(160);
+        std::mem::size_of::<Self>()
+            .saturating_add(map_table)
+            .saturating_add(dirty_tables)
+            .saturating_add(entry_heap)
     }
 
     #[inline]
@@ -11624,6 +11656,17 @@ mod tests {
                 _ => panic!("expected ready outcomes"),
             }
         }
+
+        // Duplicate entries with `needs_stable_sort = false` MUST be rejected loudly even in release builds.
+        assert!(
+            st_fast
+                .write_storage_batch_sorted_mode(
+                    shard,
+                    vec![(acct_a, s2, U256::from(100)), (acct_a, s2, U256::from(200))],
+                    false,
+                )
+                .is_err()
+        );
 
         // Duplicate entries with `needs_stable_sort = true` MUST keep the last value.
         let dup_entries = vec![(acct_a, s2, U256::from(100)), (acct_a, s2, U256::from(200))];

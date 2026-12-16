@@ -40,13 +40,49 @@ pub struct RLPxInitiator {
     ramp: Option<DialRamp>,
 }
 
-/// Maximum concurrent outbound RLPx handshakes allowed during active snap sync ramp.
-/// Bounded to avoid CPU or file-descriptor starvation while rapidly reaching 100–140 healthy
-/// snap peers within 2–3 minutes under Mainnet dial failure / timeout rates.
+/// Maximum concurrent outbound RLPx handshakes allowed during active snap sync ramp on hosts
+/// with ample file-descriptor headroom (`RLIMIT_NOFILE >= 4,096`). Dynamically scaled down to
+/// `<= 64` under tight FD limits (e.g. `ulimit -n 1024`) so concurrent staging scans + dials
+/// never hit `EMFILE`.
 const MAX_CONCURRENT_RAMP_DIALS: usize = 192;
-/// Cooldown before re-dialing the same endpoint during ramp (matches handshake timeout window),
-/// preventing duplicate concurrent dials when a small candidate pool resets.
-const ENDPOINT_DIAL_DEDUP_WINDOW: Duration = Duration::from_secs(15);
+const LOW_NOFILE_MAX_CONCURRENT_RAMP_DIALS: usize = 64;
+const FALLBACK_CONCURRENT_RAMP_DIALS: usize = 96;
+/// Cooldown before re-dialing the same endpoint during ramp. Strictly exceeds the full
+/// `2 * HANDSHAKE_TIMEOUT` (`20s`: cryptographic handshake + Hello/Status init) lifetime so a
+/// previous outbound attempt has always exited before the same identity can be dialed again.
+const ENDPOINT_DIAL_DEDUP_WINDOW: Duration = Duration::from_secs(25);
+
+fn read_soft_nofile_limit() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/self/limits").ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("Max open files") {
+                let first = rest.split_whitespace().next()?;
+                if first == "unlimited" {
+                    return Some(u64::MAX);
+                }
+                return first.parse::<u64>().ok();
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[inline]
+fn ramp_dial_limit_for_nofile(soft_nofile: Option<u64>) -> usize {
+    match soft_nofile {
+        Some(soft) if soft >= 4_096 => MAX_CONCURRENT_RAMP_DIALS,
+        Some(soft) => usize::try_from(soft / 16)
+            .unwrap_or(LOW_NOFILE_MAX_CONCURRENT_RAMP_DIALS)
+            .clamp(16, LOW_NOFILE_MAX_CONCURRENT_RAMP_DIALS),
+        None => FALLBACK_CONCURRENT_RAMP_DIALS,
+    }
+}
 
 #[derive(Debug, Clone)]
 struct DialRamp {
@@ -56,8 +92,12 @@ struct DialRamp {
 
 impl DialRamp {
     fn new() -> Self {
+        Self::with_permit_limit(ramp_dial_limit_for_nofile(read_soft_nofile_limit()))
+    }
+
+    fn with_permit_limit(limit: usize) -> Self {
         Self {
-            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_RAMP_DIALS)),
+            permits: Arc::new(Semaphore::new(limit.max(1))),
             recent_dials: FxHashMap::default(),
         }
     }
@@ -275,7 +315,16 @@ mod tests {
     use super::*;
     #[test]
     fn dial_ramp_caps_concurrency_and_reverts_to_normal_cadence() {
-        let mut ramp = DialRamp::new();
+        assert_eq!(ramp_dial_limit_for_nofile(Some(65_536)), 192);
+        assert_eq!(ramp_dial_limit_for_nofile(Some(4_096)), 192);
+        assert_eq!(ramp_dial_limit_for_nofile(Some(1_024)), 64);
+        assert_eq!(ramp_dial_limit_for_nofile(Some(256)), 16);
+        assert_eq!(
+            ramp_dial_limit_for_nofile(None),
+            FALLBACK_CONCURRENT_RAMP_DIALS
+        );
+
+        let mut ramp = DialRamp::with_permit_limit(MAX_CONCURRENT_RAMP_DIALS);
         assert_eq!(ramp.budget(0.1, 80), 24);
         assert_eq!(ramp.budget(0.1, 2), 2);
         assert_eq!(ramp.budget(0.1, 0), 0);

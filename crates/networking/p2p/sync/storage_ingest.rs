@@ -464,8 +464,8 @@ impl ParallelFlatStorageWriters {
         // headroom is coordinated with other staging consumers via `SnapFlatStaging::reserve_fds`).
         let replace_scan_sem = Arc::new(tokio::sync::Semaphore::new(4));
         // Shared byte-budget semaphores (1 KiB permits):
-        // - `queue_mem_sem`: <= 128 MiB unique queued `Arc<[(H256, U256)]>` payloads across 16 channels
-        // - `flush_mem_sem`: <= 192 MiB concurrent in-flight flush vectors + write buffers + replaces
+        // - `queue_mem_sem`: <= 256 MiB unique queued `Arc<[(H256, U256)]>` payloads across 16 channels
+        // - `flush_mem_sem`: <= 384 MiB concurrent in-flight flush vectors + write buffers + replaces
         let queue_mem_sem = Arc::new(tokio::sync::Semaphore::new(
             MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB,
         ));
@@ -3182,7 +3182,7 @@ pub async fn stream_storage_ranges_flat_with_cursor(
             };
             peers_busy = false;
 
-            // P1-1: Enforce the codec-bounded 893 MiB decoded primary + on-demand hedge response
+            // P1-1: Enforce the codec-bounded 1,235 MiB decoded primary + on-demand hedge response
             // budget BEFORE spawning (`4.75 MiB = 76` permits per primary worker; hedges acquire
             // an additional `76` permits on demand only when firing; `verify_range` scratch is
             // independently capped by `SNAP_VERIFY_CONCURRENCY = 24` and `SNAP_VERIFY_MEM_BUDGET = 256 MiB`).

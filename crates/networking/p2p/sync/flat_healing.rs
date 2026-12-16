@@ -1761,6 +1761,14 @@ fn pop_storage_prep_slot_batches(
     slot_batches
 }
 
+/// Maximum aggregate estimated memory (bytes) held across all retained foreground and prefetched
+/// `FlatStorageHashIndex` structures during storage healing (`256 MiB`: up to `192 MiB` foreground
+/// and `64 MiB` background prefetch, preventing multi-GiB spikes if 512 mega-contracts each
+/// populate 65,536 depth-4 buckets while always admitting at least 1 contract so progress never
+/// stalls).
+const MAX_STORAGE_HEAL_FG_INDEX_BYTES: usize = 192 * 1024 * 1024;
+const MAX_STORAGE_HEAL_PREFETCH_INDEX_BYTES: usize = 64 * 1024 * 1024;
+
 /// Compute `(outer_wave_width, heavy_nibble_budget)` for storage-healing index prep.
 ///
 /// During `use_parallel_heavy` (draining mega-contracts such as USDT/USDC that previously exceeded
@@ -1790,6 +1798,7 @@ fn run_storage_prep_batch_blocking(
     slot_batches: Vec<Vec<(H256, H256)>>,
     mut caches_in: Vec<StorageShardReaderCache>,
     remaining_slots: usize,
+    remaining_index_bytes: usize,
     staleness_timestamp: u64,
     prep_deadline: Option<Instant>,
     has_ready: Arc<AtomicBool>,
@@ -1800,6 +1809,7 @@ fn run_storage_prep_batch_blocking(
     let slot_count = slot_batches.len();
     caches_in.resize_with(slot_count, StorageShardReaderCache::new);
     let ready_total = ready_counter.unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
+    let ready_bytes = AtomicUsize::new(0);
     let stale_flag = AtomicBool::new(false);
     let budget_flag = AtomicBool::new(false);
 
@@ -1875,7 +1885,10 @@ fn run_storage_prep_batch_blocking(
                     let mut idx_iter = cands.into_iter();
                     while let Some((account_hash, storage_root)) = idx_iter.next() {
                         let ready_now = ready_total.load(Ordering::Acquire);
-                        if ready_now >= remaining_slots {
+                        if ready_now >= remaining_slots
+                            || (has_ready.load(Ordering::Acquire)
+                                && ready_bytes.load(Ordering::Acquire) >= remaining_index_bytes)
+                        {
                             unprocessed.push((account_hash, storage_root));
                             unprocessed.extend(idx_iter);
                             break;
@@ -1954,12 +1967,31 @@ fn run_storage_prep_batch_blocking(
                                     ));
                                     continue;
                                 }
+                                let idx_bytes = idx.approx_memory_bytes();
+                                let reserved_bytes = ready_bytes
+                                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                        let allow_first = cur == 0
+                                            && !has_ready.load(Ordering::Acquire)
+                                            && remaining_index_bytes > 0;
+                                        (allow_first
+                                            || cur.saturating_add(idx_bytes)
+                                                <= remaining_index_bytes)
+                                            .then_some(cur.saturating_add(idx_bytes))
+                                    })
+                                    .is_ok();
+                                if !reserved_bytes {
+                                    budget_flag.store(true, Ordering::Release);
+                                    unprocessed.push((account_hash, storage_root));
+                                    unprocessed.extend(idx_iter);
+                                    break;
+                                }
                                 let reserved = ready_total
                                     .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                                         (cur < remaining_slots).then_some(cur.saturating_add(1))
                                     })
                                     .is_ok();
                                 if !reserved {
+                                    ready_bytes.fetch_sub(idx_bytes, Ordering::AcqRel);
                                     unprocessed.push((account_hash, storage_root));
                                     unprocessed.extend(idx_iter);
                                     break;
@@ -2468,6 +2500,15 @@ pub async fn heal_flat_storage(
                 }
 
                 let remaining_slots = STORAGE_HEAL_WAVE_SIZE.saturating_sub(target_roots.len());
+                let fg_used_bytes: usize = hash_indices
+                    .values()
+                    .map(FlatStorageHashIndex::approx_memory_bytes)
+                    .fold(0usize, usize::saturating_add);
+                let remaining_fg_index_bytes =
+                    MAX_STORAGE_HEAL_FG_INDEX_BYTES.saturating_sub(fg_used_bytes);
+                if !target_roots.is_empty() && remaining_fg_index_bytes == 0 {
+                    break;
+                }
                 let slot_batches = if draining_deferred_heavy {
                     // Drain deferred heavy contracts at 1 per active shard with no prep deadline
                     // so every selected heavy contract finishes in a single uninterrupted pass
@@ -2514,6 +2555,7 @@ pub async fn heal_flat_storage(
                             slot_batches,
                             caches_in,
                             remaining_slots,
+                            remaining_fg_index_bytes,
                             staleness_timestamp,
                             prep_deadline,
                             has_ready,
@@ -2654,6 +2696,7 @@ pub async fn heal_flat_storage(
                             prefetch_batches,
                             caches_in,
                             STORAGE_HEAL_WAVE_SIZE,
+                            MAX_STORAGE_HEAL_PREFETCH_INDEX_BYTES,
                             staleness_timestamp,
                             prep_deadline,
                             has_ready_worker,
