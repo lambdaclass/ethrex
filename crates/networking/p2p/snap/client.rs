@@ -159,11 +159,11 @@ pub(crate) const MAX_ACCEPTED_PROOF_ELEMENTS: usize = 4_096;
 /// and `CODEC_MAX_ACCOUNTS_PER_RESP`, P1-4).
 pub(crate) const MAX_ACCOUNT_RANGE_REQUEST_BYTES: u64 = 1_048_576;
 
-/// Soft byte cap for outgoing `GetStorageRanges` requests (`512 KiB`, matching Geth's default
-/// `softResponseLimit`), ensuring even Geth's worst-case 10% finish-account slack
+/// Soft byte cap for outgoing `GetStorageRanges` requests (`512 KiB`, matching Geth's client-side
+/// `maxRequestSize`), ensuring even Geth's worst-case 10% finish-account slack
 /// (`512 KiB × 1.10 = 576,717 B`) at minimum 33 B/slot yields `<= 17,477` slots
-/// (`< CODEC_MAX_STORAGE_SLOTS_PER_RESP = 18,432`) and bounding per-message jemalloc-inclusive
-/// decode peak to `<= 3.69 MiB` (budgeted at `4.75 MiB` single / `9.50 MiB` primary+hedge -> `80`
+/// (`< CODEC_MAX_STORAGE_SLOTS_PER_RESP = 18,432`) and bounding per-message size-class decode
+/// consumption to `~3.69 MiB` (budgeted at `4.75 MiB` single / `9.50 MiB` primary+hedge -> `80`
 /// workers in `768 MiB`).
 pub(crate) const MAX_STORAGE_RANGE_REQUEST_BYTES: u64 = 524_288;
 

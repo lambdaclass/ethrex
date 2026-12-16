@@ -1103,15 +1103,15 @@ const MIN_CURSOR_RAW_SCAN_CHUNK: usize = 16_384;
 /// Decoupled in-flight network worker cap + codec-enforced peak decoding & response budget:
 /// `rlpx/snap/codec.rs` pre-counts every `StorageRanges` and calls `reserve_exact` once. Outgoing
 /// `GetStorageRanges.response_bytes` is clamped to `512 KiB` (`MAX_STORAGE_RANGE_REQUEST_BYTES`,
-/// matching Geth's default soft limit), bounding compressed payload to `960 KiB` (`1.00 MiB`
-/// jemalloc class for the frame copy), decompressed payload to `800 KiB` (`0.875 MiB` jemalloc
-/// class), slots to `18,432` (`<= 1.434 MiB` with worst-case 25% jemalloc rounding across
-/// `<= 1,024` lists), and proof to `256 KiB` (`<= 0.38 MiB` with rounding): jemalloc-inclusive
-/// per-message decode peak is `3.689 MiB` (separate from the per-connection RLPx socket read
-/// buffer). Charging `152 × 64 KiB = 9.50 MiB` per hedged worker (`76 × 64 KiB = 4.75 MiB` per
-/// unhedged early worker, >1 MiB per-message headroom above the 3.689 MiB decode peak) against
-/// the shared `12,288 × 64 KiB = 768 MiB` per-datadir budget unlocks **80 concurrent hedged
-/// workers** (`760 MiB <= 768 MiB`) with ZERO extra RAM!
+/// matching Geth's client-side `maxRequestSize`), bounding compressed payload to `960 KiB`
+/// (`1.00 MiB` jemalloc size class for the frame copy), decompressed payload to `800 KiB`
+/// (`0.875 MiB` jemalloc size class), slots to `18,432` (`<= 1.434 MiB` with worst-case 25%
+/// jemalloc size-class rounding across `<= 1,024` lists), and proof to `256 KiB` (`<= 0.38 MiB`
+/// with rounding): per-message size-class decode estimate is `3.689 MiB` (plus per-large-alloc
+/// allocator page padding, separate from the per-connection RLPx socket read buffer). Charging
+/// `152 × 64 KiB = 9.50 MiB` per hedged worker (`76 × 64 KiB = 4.75 MiB` per unhedged early
+/// worker) against the shared `12,288 × 64 KiB = 768 MiB` per-datadir budget unlocks **80
+/// concurrent hedged workers** (`760 MiB <= 768 MiB`) with ZERO extra RAM!
 const MAX_INFLIGHT_STORAGE_WORKERS: usize = 80;
 pub(crate) const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 12_288; // 12,288 * 64 KiB = 768 MiB
 const STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 152; // 9.50 MiB hedged decode budget
@@ -2898,10 +2898,10 @@ pub async fn stream_storage_ranges_flat_with_cursor(
             };
             peers_busy = false;
 
-            // P1-1: Enforce the codec-bounded 640 MiB worst-case decoded primary + hedge response
-            // budget BEFORE spawning (exact 10 MiB per worker regardless of peer response size;
-            // `verify_range` scratch is independently capped by `SNAP_VERIFY_CONCURRENCY = 16` and
-            // `SNAP_VERIFY_MEM_BUDGET = 256 MiB`).
+            // P1-1: Enforce the codec-bounded 768 MiB decoded primary + hedge response budget
+            // BEFORE spawning (9.50 MiB = 152 permits per hedged worker regardless of peer
+            // response size; `verify_range` scratch is independently capped by
+            // `SNAP_VERIFY_CONCURRENCY = 16` and `SNAP_VERIFY_MEM_BUDGET = 256 MiB`).
             let Ok(budget_permit) = Arc::clone(&response_budget)
                 .try_acquire_many_owned(STORAGE_WORKER_WORST_CASE_PERMITS)
             else {
@@ -3416,8 +3416,8 @@ async fn request_flat_storage_worker(
 /// while spare peers saturate storage downloads once `>= 16` peers connect.
 #[inline]
 pub(crate) fn early_storage_inflight_cap(snap_peers: usize) -> usize {
-    // Cap early unhedged workers at 24 (`24 × 8 MiB <= 192 MiB` exact peak including live
-    // decompressed buffer, P1-2).
+    // Cap early unhedged workers at 24 (`24 × 4.75 MiB = 114 MiB` against the shared 768 MiB
+    // response budget, P1-2).
     const MAX_EARLY_INFLIGHT: usize = 24;
     if snap_peers == 0 {
         0
@@ -3508,7 +3508,7 @@ impl EarlyFlatStoragePipeline {
             let mut current_epoch: u64 = 0;
             let mut worker_set: tokio::task::JoinSet<EarlyStorageBatchMsg> =
                 tokio::task::JoinSet::new();
-            // Charge unhedged early storage requests (`3.25 MiB` = 52 permits) against the SAME
+            // Charge unhedged early storage requests (`4.75 MiB` = 76 permits) against the SAME
             // shared per-datadir `768 MiB` storage response semaphore used by bulk & recovery
             // rounds (while keeping the separate 24-worker concurrency limit), guaranteeing early
             // late-draining mailbox frames count against bulk's budget across handoff!
@@ -4679,7 +4679,7 @@ mod tests {
         roots_round1.set_storage_response_budget(Arc::clone(&sem_round1));
 
         // Simulate a late decoded response still sitting in a peer connection mailbox from round 1
-        // holding one full worker reservation (`STORAGE_WORKER_WORST_CASE_PERMITS` = 16 MiB).
+        // holding one full worker reservation (`STORAGE_WORKER_WORST_CASE_PERMITS` = 9.50 MiB).
         let retained_mailbox_permit = Arc::clone(&roots_round1.storage_response_budget.0)
             .try_acquire_many_owned(STORAGE_WORKER_WORST_CASE_PERMITS)
             .expect("acquire round 1 permit");

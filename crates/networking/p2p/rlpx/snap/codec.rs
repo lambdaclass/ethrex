@@ -18,15 +18,15 @@ use crate::rlpx::{
 /// request cap and Geth's 10% finish-account slack: `512 KiB × 1.10 / 33 B = 17,477` slots
 /// `< 18,432`). Combined with zero-reallocation pre-counting below (single
 /// `reserve_exact(exact_count)` per container), this bounds per-message decoding & retained
-/// allocations (jemalloc-inclusive, separate from the per-connection RLPx socket read buffer):
+/// allocations (separate from the per-connection RLPx socket read buffer):
 /// - `AccountRange`: `1.5 MiB` decompressed, `4.25 MiB` (`32,768 × 136 B`), and `1.125 MiB` proof
-///   = `6.875 MiB <= 8.0 MiB` peak during decode (`<= 5.375 MiB` retained after decode).
-/// - `StorageRanges`: `1.00 MiB` exact-sized frame copy (`<= 983,040 B` compressed), `0.875 MiB`
-///   decompressed (jemalloc class for `819,200 B`), `1.434 MiB` (`18,432 × 64 B` with worst-case
-///   25% jemalloc size-class rounding across `<= 1,024` lists and outer `Vec`), and `0.38 MiB`
-///   (`256 KiB` proof and `<= 2,048` `Bytes` headers with 25% rounding) = `3.689 MiB` decode peak
-///   (budgeted at `4.75 MiB` single / `9.50 MiB` simultaneous primary+hedge -> 80 workers in
-///   768 MiB, leaving `> 1.00 MiB` per-message slack).
+///   = `6.875 MiB <= 8.0 MiB` nominal decode peak (`<= 5.375 MiB` retained after decode).
+/// - `StorageRanges`: `1.00 MiB` frame copy (`<= 983,040 B` compressed), `0.875 MiB` decompressed
+///   (jemalloc size class for `819,200 B`), `1.434 MiB` (`18,432 × 64 B` with worst-case 25%
+///   jemalloc size-class rounding across `<= 1,024` lists and outer `Vec`), and `0.38 MiB` (`256 KiB`
+///   proof and `<= 2,048` `Bytes` headers with 25% rounding) = `3.689 MiB` size-class decode
+///   estimate (plus per-large-allocation allocator page padding; budgeted at `4.75 MiB` single /
+///   `9.50 MiB` simultaneous primary+hedge -> 80 workers in 768 MiB).
 const MAX_ACCOUNT_RANGE_DECOMPRESSED_LEN: usize = 1_572_864;
 const MAX_STORAGE_RANGES_DECOMPRESSED_LEN: usize = 819_200;
 /// Maximum compressed Snappy payload accepted for `StorageRanges`: comfortably above Snappy's
