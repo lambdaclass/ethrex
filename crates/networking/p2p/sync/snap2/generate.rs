@@ -29,6 +29,7 @@ use ethrex_storage::{
     store::StorageUpdates,
 };
 use ethrex_trie::trie_sorted::trie_from_sorted_accounts_wrap;
+use std::cell::Cell;
 use std::sync::atomic::Ordering;
 use tracing::{debug, info};
 
@@ -48,6 +49,58 @@ fn count_account_inserted() {
 /// Count one slot written into a rebuilt storage trie, for the progress report.
 fn count_slot_inserted() {
     METRICS.storage_leaves_inserted.inc();
+}
+
+/// Hands EthrexDB's bulk loader the slots of one contract at a time, counting
+/// each slot into the progress report once.
+///
+/// The loader opens a contract too large to cache up to three times, for its
+/// storage root, its anchors and its writes, and opens contracts in ascending
+/// order on every pass. A contract at or below the last one counted is being read
+/// again, so its slots are not counted twice. Remembering one hash keeps this
+/// free of a set that would grow with every contract on the chain.
+struct FlatStateOpener<'a> {
+    flat: &'a FlatState,
+    last_counted: Cell<Option<H256>>,
+    count_slot: fn(),
+}
+
+impl<'a> FlatStateOpener<'a> {
+    fn new(flat: &'a FlatState) -> Self {
+        Self {
+            flat,
+            last_counted: Cell::new(None),
+            count_slot: count_slot_inserted,
+        }
+    }
+
+    /// Whether this is the first time the slots of `account_hash` are read.
+    fn first_read(&self, account_hash: H256) -> bool {
+        if self
+            .last_counted
+            .get()
+            .is_some_and(|last| account_hash <= last)
+        {
+            return false;
+        }
+        self.last_counted.set(Some(account_hash));
+        true
+    }
+}
+
+impl FlatStateSlotOpener for FlatStateOpener<'_> {
+    fn open_slots<'a>(&'a self, account_hash: H256) -> Result<BulkSlotIter<'a>, StoreError> {
+        let count_slot = self.first_read(account_hash).then_some(self.count_slot);
+        let iter = self.flat.iter_slots(account_hash).map(move |entry| {
+            let (slot_hash, raw) = entry.map_err(|e| StoreError::Custom(e.to_string()))?;
+            let val = U256::decode(&raw).map_err(StoreError::RLPDecode)?;
+            if let Some(count_slot) = count_slot {
+                count_slot();
+            }
+            Ok((slot_hash, val))
+        });
+        Ok(Box::new(iter))
+    }
 }
 
 /// Rebuild every trie from `flat` and check the resulting state root against
@@ -91,30 +144,13 @@ pub(crate) async fn reconstruct_and_stage_ethrexdb_pivot(
         if cancel_clone.is_cancelled() {
             return Err(SyncError::TargetSuperseded);
         }
-        struct FlatStateOpener<'a>(&'a FlatState);
-
-        impl FlatStateSlotOpener for FlatStateOpener<'_> {
-            fn open_slots<'a>(
-                &'a self,
-                account_hash: H256,
-            ) -> Result<BulkSlotIter<'a>, StoreError> {
-                let iter = self.0.iter_slots(account_hash).map(|entry| {
-                    let (slot_hash, raw) = entry.map_err(|e| StoreError::Custom(e.to_string()))?;
-                    let val = U256::decode(&raw).map_err(StoreError::RLPDecode)?;
-                    count_slot_inserted();
-                    Ok((slot_hash, val))
-                });
-                Ok(Box::new(iter))
-            }
-        }
-
         let accounts: BulkAccountIter<'_> = Box::new(flat.iter_accounts().map(|entry| {
             let (account_hash, encoded) = entry.map_err(|e| StoreError::Custom(e.to_string()))?;
             let account = AccountState::decode(&encoded).map_err(StoreError::RLPDecode)?;
             count_account_inserted();
             Ok((account_hash, account))
         }));
-        let opener = FlatStateOpener(&flat);
+        let opener = FlatStateOpener::new(&flat);
 
         let staged = match store.stage_inline_merkle_v2_pivot(
             pivot.number,
@@ -223,27 +259,13 @@ fn reconstruct_and_verify_inline_merkle_v2(
     pivot: &BlockHeader,
     staged_pivot: bool,
 ) -> Result<(), SyncError> {
-    struct FlatStateOpener<'a>(&'a FlatState);
-
-    impl FlatStateSlotOpener for FlatStateOpener<'_> {
-        fn open_slots<'a>(&'a self, account_hash: H256) -> Result<BulkSlotIter<'a>, StoreError> {
-            let iter = self.0.iter_slots(account_hash).map(|entry| {
-                let (slot_hash, raw) = entry.map_err(|e| StoreError::Custom(e.to_string()))?;
-                let val = U256::decode(&raw).map_err(StoreError::RLPDecode)?;
-                count_slot_inserted();
-                Ok((slot_hash, val))
-            });
-            Ok(Box::new(iter))
-        }
-    }
-
     let accounts: BulkAccountIter<'_> = Box::new(flat.iter_accounts().map(|entry| {
         let (account_hash, encoded) = entry.map_err(|e| StoreError::Custom(e.to_string()))?;
         let account = AccountState::decode(&encoded).map_err(StoreError::RLPDecode)?;
         count_account_inserted();
         Ok((account_hash, account))
     }));
-    let opener = FlatStateOpener(flat);
+    let opener = FlatStateOpener::new(flat);
 
     let load_res = if staged_pivot {
         store.bulk_load_inline_merkle_v2_staged_pivot(
@@ -440,5 +462,56 @@ fn build_state_trie(
     match failure {
         Some(err) => Err(err),
         None => Ok(state_root),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static COUNTED: AtomicU64 = AtomicU64::new(0);
+
+    fn count() {
+        COUNTED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The bulk loader reads a large contract's slots up to three times, and
+    /// each slot SHALL be counted once, on the first read.
+    #[test]
+    fn slots_read_again_are_counted_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let flat = FlatState::open(dir.path()).expect("flat state");
+        let (small, large) = (H256::repeat_byte(0x10), H256::repeat_byte(0x20));
+        for n in 1..=2u64 {
+            flat.put_slot(small, H256::from_low_u64_be(n), U256::from(n))
+                .expect("put slot");
+        }
+        for n in 1..=5u64 {
+            flat.put_slot(large, H256::from_low_u64_be(n), U256::from(n))
+                .expect("put slot");
+        }
+        let opener = FlatStateOpener {
+            flat: &flat,
+            last_counted: Cell::new(None),
+            count_slot: count,
+        };
+        let read = |account| {
+            let mut slots = 0;
+            for slot in opener.open_slots(account).expect("open") {
+                slot.expect("slot");
+                slots += 1;
+            }
+            slots
+        };
+
+        // The first pass reads both contracts, the next ones the large one again.
+        assert_eq!(read(small), 2);
+        assert_eq!(read(large), 5);
+        assert_eq!(read(large), 5);
+        assert_eq!(read(large), 5);
+        assert_eq!(read(small), 2);
+
+        assert_eq!(COUNTED.load(Ordering::Relaxed), 7);
     }
 }
