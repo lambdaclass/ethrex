@@ -1353,6 +1353,10 @@ fn start_block_executor_inner(
                 // Every block on this channel was assembled from an engine payload
                 // (`engine::payload::enqueue_block` is the only sender), which is what
                 // `add_block_pipeline_from_payload_with_deferred_cleanup` requires.
+                // Hold the KZG priority fence for the duration of synchronous block execution
+                // even if the leader HTTP request disconnects mid-flight, releasing it as soon
+                // as execution returns (before deferred post-VALID cleanup).
+                let kzg_fence = ethrex_blockchain::enter_new_payload_kzg_fence();
                 let (result, deferred_logs, post_valid_cleanup) = blockchain
                     .add_block_pipeline_from_payload_with_deferred_cleanup(
                         sized_block,
@@ -1361,6 +1365,7 @@ fn start_block_executor_inner(
                         make_witness,
                         telemetry,
                     );
+                drop(kzg_fence);
                 // Cancel any remaining early ECDSA recovery immediately once block execution
                 // finishes (never blocking on it) so stale recovery never burns CPU on later
                 // blocks.
