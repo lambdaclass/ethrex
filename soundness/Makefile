@@ -1,5 +1,5 @@
 SHELL := /usr/bin/env bash
-.PHONY: help fmt-check drift-guard tla bounded-proofs kani parallel-equiv backend-equiv vopr vopr-sim vopr-soak planted unsafe-inventory miri fuzz-diff clippy check-all
+.PHONY: help fmt-check drift-guard tla bounded-proofs kani parallel-equiv backend-equiv vopr vopr-sweep vopr-sim vopr-soak planted unsafe-inventory miri fuzz-diff clippy check-all
 
 ROOT_DIR := $(abspath $(CURDIR)/..)
 MANIFEST := $(CURDIR)/Cargo.toml
@@ -40,7 +40,8 @@ help:
 	@echo "  kani              Run #[cfg(kani)] formal CBMC harnesses in soundness/kani (requires cargo-kani)"
 	@echo "  parallel-equiv    Run P1.1 bounded-proofs + Optimized (pipeline / FlatStateCache / BAL) == Naive Serial equivalence & live reorg suite"
 	@echo "  backend-equiv     Run Cross-Backend Metamorphic Equivalence (P0.G2), Optimization-Independence Matrix (P0.G3), & Real OS SIGKILL Crash Suite (P0.G4)"
-	@echo "  vopr              Run TigerBeetle-style multi-node deterministic VOPR integration tests & 5/5 planted-bug gate"
+	@echo "  vopr              Run TigerBeetle-style multi-node deterministic VOPR integration tests, 5/5 planted-bug gate, corpus replay, delta-shrinker proof, & bounded vopr-sweep"
+	@echo "  vopr-sweep        Run parallel deterministic multi-seed VOPR sweep (VOPR_SEEDS, VOPR_START_SEED, VOPR_THREADS, VOPR_STEPS, VOPR_CORPUS_DIR, VOPR_RELEASE=0|1)"
 	@echo "  vopr-sim          Run spawned 0.9.2 --cfg spawned_sim deterministic L2<->L1 actor simulation tests"
 	@echo "  vopr-soak         Run 200-seed release ethrex-vopr soak + planted-bug + determinism verification"
 	@echo "  planted           Run isolated planted-bug mutation checks proving tests kill 21 injected regressions (incl. 3 TLC mutants; set REQUIRE_TLC=1)"
@@ -222,12 +223,56 @@ backend-equiv:
 		osaka_multitx_seeded_fuzz_and_clz_five_way_differential_vs_revm \
 		mutated_invalid_multitx_blocks_differential_parity_vs_revm; do \
 		grep -Fxq "test $$t ... ok" "$$log" || { echo "ERROR: required revm_multitx_diff test did not pass: $$t" >&2; exit 1; }; \
+	done; \
+	env -u SKIP_START_SNAP_SYNC -u SNAP_LIMIT -u SECONDS_PER_BLOCK -u EXECUTE_BATCH_SIZE cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test control_plane_fault_injection -- --test-threads=1 | tee "$$log"; \
+	grep -Fq "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;" "$$log" || { echo "ERROR: control_plane_fault_injection did not run all 3 expected tests!" >&2; exit 1; }; \
+	for t in \
+		mc1_kzg_priority_fence_fairness_anti_starvation_and_panic_unwind \
+		mc1_kzg_limiter_concurrent_burst_overload_cancel_and_zero_deadlock \
+		snap_phase4_pivot_update_fault_injection_and_inconclusive_retention; do \
+		grep -Fxq "test $$t ... ok" "$$log" || { echo "ERROR: required control_plane_fault_injection test did not pass: $$t" >&2; exit 1; }; \
+	done; \
+	cargo test --locked --manifest-path "$(ROOT_DIR)/Cargo.toml" -p ethrex-blockchain --features c-kzg --lib kzg_verify_limiter_ | tee "$$log"; \
+	grep -Fq "test result: ok. 7 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: ethrex-blockchain MC-1 KzgVerifyLimiter unit tests did not run all 7 expected tests!" >&2; exit 1; }; \
+	for t in \
+		reorg_guard_tests::kzg_verify_limiter_caps_pending_and_releases_on_cancel \
+		reorg_guard_tests::kzg_verify_limiter_holds_permit_until_cancelled_job_exits \
+		reorg_guard_tests::kzg_verify_limiter_yields_to_active_new_payload_and_resumes_on_drop \
+		reorg_guard_tests::kzg_verify_limiter_new_payload_guard_unwinds_cleanly_on_panic \
+		reorg_guard_tests::kzg_verify_limiter_new_payload_fence_respects_bounded_safety_timeout \
+		reorg_guard_tests::kzg_verify_limiter_fence_cancel_and_uncontended_drop_leave_clean_state \
+		reorg_guard_tests::kzg_verify_limiter_fence_respects_deadline_under_repeated_turnover_and_handoff; do \
+		grep -Fxq "test $$t ... ok" "$$log" || { echo "ERROR: required MC-1 KzgVerifyLimiter test did not pass: $$t" >&2; exit 1; }; \
+	done; \
+	cargo test --locked --manifest-path "$(ROOT_DIR)/Cargo.toml" -p ethrex-p2p --lib -- \
+		sync::snap_sync::snap_sync_soundness_tests::competing_target_blocks_superseded_snap_pivot_and_clears_checkpoint \
+		sync::snap_sync::snap_sync_soundness_tests::refreshed_pivot_above_target_and_inconclusive_and_mixed_branch_and_recovery_fallback \
+		sync::snap_sync::snap_sync_soundness_tests::superseded_snap_pivot_does_not_leave_unexecuted_body_canonicalizable_by_fcu \
+		sync::snap_sync::block_sync_state_tests::proactive_storage_pivot_refresh_triggers_at_420s_or_half_window \
+		sync::snap_sync::block_sync_state_tests::proactive_pivot_refresh_times_out_cleanly_without_blocking_fresh_pivot \
+		sync::snap_sync::block_sync_state_tests::plan_and_apply_header_contiguity_preserves_verified_flag_across_rev_changes | tee "$$log"; \
+	grep -Fq "test result: ok. 6 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: ethrex-p2p Snap Phase 4 Inconclusive/pivot-retention unit tests did not run all 6 expected tests!" >&2; exit 1; }; \
+	for t in \
+		sync::snap_sync::snap_sync_soundness_tests::competing_target_blocks_superseded_snap_pivot_and_clears_checkpoint \
+		sync::snap_sync::snap_sync_soundness_tests::refreshed_pivot_above_target_and_inconclusive_and_mixed_branch_and_recovery_fallback \
+		sync::snap_sync::snap_sync_soundness_tests::superseded_snap_pivot_does_not_leave_unexecuted_body_canonicalizable_by_fcu \
+		sync::snap_sync::block_sync_state_tests::proactive_storage_pivot_refresh_triggers_at_420s_or_half_window \
+		sync::snap_sync::block_sync_state_tests::proactive_pivot_refresh_times_out_cleanly_without_blocking_fresh_pivot \
+		sync::snap_sync::block_sync_state_tests::plan_and_apply_header_contiguity_preserves_verified_flag_across_rev_changes; do \
+		grep -Fxq "test $$t ... ok" "$$log" || { echo "ERROR: required Snap Phase 4 Inconclusive/pivot test did not pass: $$t" >&2; exit 1; }; \
 	done
 
 # NOTE: Every new soundness integration test (including VOPR and future Block-STM
 # adversarial suites) MUST be explicitly listed by exact test identity in its gate
 # target below so no test can ever sit unrun or be silently skipped by env overrides.
 SIM_ENV_SANITIZE := env -u SPAWNED_SIM_SEED -u SPAWNED_SIM_SEEDS -u SPAWNED_SIM_STRATEGY -u SPAWNED_SIM_ITERATIONS -u SPAWNED_SIM_TAPE -u SPAWNED_SIM_FAIR_AFTER -u SPAWNED_SIM_MAX_STEPS -u SPAWNED_SIM_SPIN -u SPAWNED_SIM_POLL_TIMEOUT -u SPAWNED_SIM_TURN_BUDGET -u SPAWNED_SIM_TURN_BUDGET_CONFIRM -u SPAWNED_SIM_STRICT -u SPAWNED_SIM_SHRINK -u SPAWNED_SIM_TAPE_DIR -u CARGO_ENCODED_RUSTFLAGS
+
+VOPR_START_SEED ?= 1
+VOPR_SEEDS ?= 16
+VOPR_THREADS ?= 4
+VOPR_STEPS ?= 24
+VOPR_CORPUS_DIR ?= $(CURDIR)/corpus/vopr
+VOPR_RELEASE ?= 0
 
 vopr:
 	@set -euo pipefail; $(TOOLCHAIN_ENV); \
@@ -254,7 +299,28 @@ vopr:
 		spawned_sim_l2_stalled_actor_is_caught_by_watchdog \
 		spawned_sim_l2_beyond_confirmation_reorg_is_detected; do \
 		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required vopr test did not pass: $$t" >&2; exit 1; }; \
-	done
+	done; \
+	$(SIM_ENV_SANITIZE) cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-vopr --test vopr_corpus_and_shrinker | tee "$$log"; \
+	grep -Fq "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;" "$$log" || { echo "ERROR: vopr_corpus_and_shrinker did not run all 4 expected tests!" >&2; exit 1; }; \
+	for t in \
+		vopr_corpus_replays_all_json_fixtures_in_soundness_corpus_vopr \
+		vopr_delta_minimizer_catches_shrinks_and_serializes_planted_failures \
+		vopr_parallel_seed_sweep_is_thread_count_independent_and_deterministic \
+		vopr_sweep_auto_shrinks_and_dumps_failing_seed_to_corpus_dir; do \
+		grep -Fxq "test $$t ... ok" "$$log" || { echo "ERROR: required vopr_corpus_and_shrinker test did not pass: $$t" >&2; exit 1; }; \
+	done; \
+	$(MAKE) --no-print-directory -C "$(CURDIR)" vopr-sweep VOPR_START_SEED=1 VOPR_SEEDS=16 VOPR_THREADS=4 VOPR_STEPS=24 VOPR_RELEASE=0
+
+vopr-sweep:
+	@set -euo pipefail; $(TOOLCHAIN_ENV); \
+	if [ "$(VOPR_RELEASE)" = "1" ]; then \
+		$(SIM_ENV_SANITIZE) cargo build --locked --release --manifest-path "$(MANIFEST)" -p ethrex-soundness-vopr --bin ethrex-vopr; \
+		bin="$${CARGO_TARGET_DIR:-$(CURDIR)/target}/release/ethrex-vopr"; \
+	else \
+		$(SIM_ENV_SANITIZE) cargo build --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-vopr --bin ethrex-vopr; \
+		bin="$${CARGO_TARGET_DIR:-$(CURDIR)/target}/debug/ethrex-vopr"; \
+	fi; \
+	$(SIM_ENV_SANITIZE) "$$bin" --start-seed "$(VOPR_START_SEED)" --seeds "$(VOPR_SEEDS)" --threads "$(VOPR_THREADS)" --steps "$(VOPR_STEPS)" --corpus-dir "$(VOPR_CORPUS_DIR)"
 
 vopr-sim:
 	@set -euo pipefail; $(TOOLCHAIN_ENV); \
@@ -279,7 +345,8 @@ vopr-soak:
 	bin="$${CARGO_TARGET_DIR:-$(CURDIR)/target}/release/ethrex-vopr"; \
 	$(SIM_ENV_SANITIZE) "$$bin" --verify-planted; \
 	$(SIM_ENV_SANITIZE) "$$bin" --verify-determinism --seed 0xdead_beef_cafe_2026 --steps 32; \
-	$(SIM_ENV_SANITIZE) "$$bin" --sweep 1 --count 200 --steps 24
+	$(SIM_ENV_SANITIZE) "$$bin" --replay-corpus "$(CURDIR)/corpus/vopr"; \
+	$(SIM_ENV_SANITIZE) "$$bin" --sweep 1 --count 200 --steps 24 --threads "$(VOPR_THREADS)" --corpus-dir "$(VOPR_CORPUS_DIR)"
 
 planted:
 	@REQUIRE_TLC=$(REQUIRE_TLC) bash "$(CURDIR)/planted/check_planted.sh"

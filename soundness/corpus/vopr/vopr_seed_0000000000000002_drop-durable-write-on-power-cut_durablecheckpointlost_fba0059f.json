@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "description": "CLI minimized VOPR failure seed=0x2 (24 -> 4 actions, 15 -> 2 faults): [tick 4] node 3 lost durable checkpoint (expected >= 1, recovered 0): recovered height 0 != expected checkpoint height 1 (volatile_kept=0)",
+  "seed": 2,
+  "original_steps": 24,
+  "original_action_count": 24,
+  "original_fault_count": 15,
+  "minimized_action_count": 4,
+  "minimized_fault_count": 2,
+  "planted_bug": "DropDurableWriteOnPowerCut",
+  "expected_violation": {
+    "kind_tag": "DurableCheckpointLost",
+    "reason": "",
+    "node_id": 3,
+    "mutation": null
+  },
+  "expected_run_digest": null,
+  "expected_final_height": null,
+  "config": {
+    "seed": 2,
+    "honest_nodes": 4,
+    "byzantine_peers": 2,
+    "max_reorg_depth": 4,
+    "payload_cadence": 1,
+    "reorg_prob_pct": 40,
+    "invalid_block_prob_pct": 29,
+    "missed_slot_prob_pct": 19,
+    "partition_prob_pct": 26,
+    "reorder_delay_prob_pct": 37,
+    "crash_prob_pct": 17,
+    "volatile_drop_all_prob_pct": 59,
+    "byzantine_attack_prob_pct": 33,
+    "l2_l1_reorg_prob_pct": 19,
+    "l2_gas_spike_prob_pct": 15,
+    "l2_stale_rpc_prob_pct": 39,
+    "l2_tx_drop_prob_pct": 35
+  },
+  "actions": [
+    {
+      "ExtendCanonical": {
+        "count": 1,
+        "slot_skip_seconds": 0
+      }
+    },
+    {
+      "ExtendCanonical": {
+        "count": 1,
+        "slot_skip_seconds": 0
+      }
+    },
+    {
+      "PowerCutReboot": {
+        "node_id": 3,
+        "drop_all_unsynced": false,
+        "keep_prefix_pct": 62
+      }
+    },
+    {
+      "PowerCutReboot": {
+        "node_id": 3,
+        "drop_all_unsynced": true,
+        "keep_prefix_pct": 0
+      }
+    }
+  ]
+}
