@@ -1282,98 +1282,85 @@ pub(crate) async fn sync_cycle_snap_with_target(
         if !manifest_exists {
             if probe.as_ref().is_none_or(|h| h.hash() != sync_head) {
                 // Re-probe when `probe` was cleared by an advancing FCU revision at startup or
-                // missed while cold peers were still connecting, so cold EthrexDB snap sync
-                // reliably enters overlapped Header + Account download instead of falling back
-                // to sequential headers.
-                if let Some(hdr) = store.get_block_header_by_hash(sync_head)?
-                    && hdr.hash() == sync_head
-                {
-                    probe = Some(hdr);
-                } else if let Ok(Some(pending)) = store.get_pending_block(sync_head).await
-                    && pending.header.hash() == sync_head
-                {
-                    probe = Some(pending.header);
-                } else {
-                    // Wait up to an absolute 20s wall-clock budget for cold peer discovery to
-                    // yield an eligible head header, adopting normal same-epoch Lighthouse 12s
-                    // slot ticks along the way so cold EthrexDB snap sync reliably enters
-                    // overlapped Header + Account download instead of falling back to 15-minute
-                    // sequential headers! The ENTIRE probe loop (including `lock_fcu`, blocking
-                    // DB reads offloaded via `spawn_blocking`, `get_pending_block`, and peer
-                    // requests) runs inside ONE `timeout_at(probe_deadline)` raced against
-                    // `cancel_token` so total probe latency is strictly <= 20s (P1-2).
-                    const OVERLAP_REPROBE_MAX_WALL_TIME: Duration = Duration::from_secs(20);
-                    const OVERLAP_REPROBE_RETRY_INTERVAL: Duration = Duration::from_millis(500);
-                    let probe_deadline = tokio::time::Instant::now()
-                        .checked_add(OVERLAP_REPROBE_MAX_WALL_TIME)
-                        .unwrap_or_else(tokio::time::Instant::now);
-                    let mut attempts = 0usize;
-                    let probe_loop = async {
-                        loop {
-                            if cancel_token.is_cancelled()
-                                || store.fcu_epoch() != target.target_fcu_epoch
-                                || !store.is_snap_sync_active()
+                // missed while cold peers were still connecting, adopting normal same-epoch
+                // Lighthouse 12s slot ticks along the way so cold EthrexDB snap sync reliably
+                // enters overlapped Header + Account download instead of falling back to 15-minute
+                // sequential headers! The deadline is established BEFORE the very first DB/FCU
+                // lookup and the ENTIRE probe loop runs inside ONE `sleep_until(probe_deadline)`
+                // raced against `cancel_token` (returning immediately on cancellation, P1-2).
+                const OVERLAP_REPROBE_MAX_WALL_TIME: Duration = Duration::from_secs(20);
+                const OVERLAP_REPROBE_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+                let probe_deadline = tokio::time::Instant::now()
+                    .checked_add(OVERLAP_REPROBE_MAX_WALL_TIME)
+                    .unwrap_or_else(tokio::time::Instant::now);
+                let mut attempts = 0usize;
+                let probe_loop = async {
+                    loop {
+                        if cancel_token.is_cancelled()
+                            || store.fcu_epoch() != target.target_fcu_epoch
+                            || !store.is_snap_sync_active()
+                        {
+                            break;
+                        }
+                        {
+                            let auth_guard = store.lock_fcu().await;
+                            if store.fcu_epoch() == target.target_fcu_epoch
+                                && target.is_explicit_fcu_under_fcu_lock(&auth_guard)
                             {
-                                break;
-                            }
-                            {
-                                let auth_guard = store.lock_fcu().await;
-                                if store.fcu_epoch() == target.target_fcu_epoch
-                                    && target.is_explicit_fcu_under_fcu_lock(&auth_guard)
-                                {
-                                    let (cur_rev, cur_head) = target.current_rev_and_head();
-                                    if cur_rev != target.target_rev && !cur_head.is_zero() {
-                                        target.rebind_target(cur_rev, cur_head);
-                                        sync_head = cur_head;
-                                    }
+                                let (cur_rev, cur_head) = target.current_rev_and_head();
+                                if cur_rev != target.target_rev && !cur_head.is_zero() {
+                                    target.rebind_target(cur_rev, cur_head);
+                                    sync_head = cur_head;
                                 }
                             }
-                            let store_for_read = store.clone();
-                            let head_for_read = sync_head;
-                            if let Ok(Ok(Some(hdr))) = tokio::task::spawn_blocking(move || {
-                                store_for_read.get_block_header_by_hash(head_for_read)
-                            })
-                            .await
-                                && hdr.hash() == sync_head
-                            {
-                                probe = Some(hdr);
-                                break;
-                            }
-                            if let Ok(Some(pending)) = store.get_pending_block(sync_head).await
-                                && pending.header.hash() == sync_head
-                            {
-                                probe = Some(pending.header);
-                                break;
-                            }
-                            attempts = attempts.saturating_add(1);
-                            if let Ok(HeaderFetchOutcome::Headers(headers)) = peers
-                                .request_block_headers_from_hash(
-                                    sync_head,
-                                    BlockRequestOrder::NewToOld,
-                                )
-                                .await
-                                && let Some(hdr) =
-                                    headers.into_iter().find(|h| h.hash() == sync_head)
-                            {
-                                probe = Some(hdr);
-                                break;
-                            }
-                            tokio::time::sleep(OVERLAP_REPROBE_RETRY_INTERVAL).await;
                         }
-                    };
-                    tokio::select! {
-                        biased;
-                        _ = cancel_token.cancelled() => {}
-                        _ = tokio::time::sleep_until(probe_deadline) => {}
-                        _ = probe_loop => {}
+                        let store_for_read = store.clone();
+                        let head_for_read = sync_head;
+                        if let Ok(Ok(Some(hdr))) = tokio::task::spawn_blocking(move || {
+                            store_for_read.get_block_header_by_hash(head_for_read)
+                        })
+                        .await
+                            && hdr.hash() == sync_head
+                        {
+                            probe = Some(hdr);
+                            break;
+                        }
+                        if let Ok(Some(pending)) = store.get_pending_block(sync_head).await
+                            && pending.header.hash() == sync_head
+                        {
+                            probe = Some(pending.header);
+                            break;
+                        }
+                        attempts = attempts.saturating_add(1);
+                        if let Ok(HeaderFetchOutcome::Headers(headers)) = peers
+                            .request_block_headers_from_hash(sync_head, BlockRequestOrder::NewToOld)
+                            .await
+                            && let Some(hdr) = headers.into_iter().find(|h| h.hash() == sync_head)
+                        {
+                            probe = Some(hdr);
+                            break;
+                        }
+                        tokio::time::sleep(OVERLAP_REPROBE_RETRY_INTERVAL).await;
                     }
-                    if probe.is_none() {
-                        info!(
-                            %sync_head,
-                            attempts,
-                            "Cold EthrexDB overlap probe did not obtain head header within 20s; falling back to sequential snap"
-                        );
+                };
+                let mut cancelled_during_probe = false;
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => {
+                        cancelled_during_probe = true;
                     }
+                    _ = tokio::time::sleep_until(probe_deadline) => {}
+                    _ = probe_loop => {}
+                }
+                if cancelled_during_probe || cancel_token.is_cancelled() {
+                    return Ok(());
+                }
+                if probe.is_none() {
+                    info!(
+                        %sync_head,
+                        attempts,
+                        "Cold EthrexDB overlap probe did not obtain head header within 20s; falling back to sequential snap"
+                    );
                 }
             }
             if let Some(head) = probe.filter(|h| eligible_probe(h, sync_head)) {

@@ -37,6 +37,12 @@ const MAX_DECODE_RESERVE_STEP: usize = 64 * 1024;
 /// this threshold so a single large frame does not permanently pin megabytes on an idle peer.
 const MAX_IDLE_BUFFER_CAPACITY: usize = 256 * 1024;
 
+/// Shrink an oversized `BytesMut` backing buffer before calling `Message::decode` whenever a
+/// smaller frame (such as `StorageRanges` <= 1.25 MiB) landed inside a >2 MiB backing allocation
+/// left over from a larger preceding frame or coalesced TCP read (P1-1).
+const MAX_INPLACE_DECODE_BACKING_CAP: usize = 2 * 1024 * 1024;
+const MAX_SHRINK_FRAME_LEN: usize = 1_310_720;
+
 type Aes256Ctr64BE = ctr::Ctr64BE<aes::Aes256>;
 
 /// A request id is forgotten once this many newer requests were sent: requests are answered
@@ -348,19 +354,21 @@ impl Decoder for RLPxCodec {
                 return Ok(None);
             }
 
-            // Split the complete frame out of `src` in place (zero copy!) so we never retain BOTH
-            // a multi-MiB `BytesMut` receive buffer AND a duplicate `.to_vec()` frame copy during
-            // snappy decompression + RLP decoding (P1-1).
+            // Split the complete frame out of `src` in place (zero copy!) while ensuring neither
+            // `src` nor `raw_frame` pins an oversized backing allocation from an earlier larger
+            // frame during snappy decompression + RLP decoding (P1-1).
+            let orig_cap = src.capacity();
             let mut raw_frame = src.split_to(total_message_size);
-            if src.is_empty() && src.capacity() > MAX_IDLE_BUFFER_CAPACITY {
-                *src = BytesMut::new();
-            } else if !src.is_empty()
-                && src.len() <= MAX_IDLE_BUFFER_CAPACITY
-                && src.capacity() > MAX_IDLE_BUFFER_CAPACITY
-            {
-                // Detach a small trailing partial frame from the oversized backing buffer so
-                // dropping `raw_frame` immediately releases the multi-MiB allocation.
-                *src = BytesMut::from(src.as_ref());
+            if src.is_empty() {
+                if orig_cap > MAX_IDLE_BUFFER_CAPACITY {
+                    *src = BytesMut::new();
+                }
+            } else if orig_cap > MAX_IDLE_BUFFER_CAPACITY {
+                // Detach any trailing frame bytes into a right-sized buffer so dropping
+                // `raw_frame` immediately releases the prior oversized backing allocation.
+                let mut tail = BytesMut::with_capacity(src.len().max(8 * 1024));
+                tail.extend_from_slice(src.as_ref());
+                *src = tail;
             }
             let frame_data = raw_frame.get_mut(32..total_message_size).ok_or_else(|| {
                 PeerConnectionError::CryptographyError("Invalid frame data length".to_owned())
@@ -396,11 +404,41 @@ impl Decoder for RLPxCodec {
             // decrypt frame
             self.ingress_aes.try_apply_keystream(frame_ciphertext)?;
 
-            let (frame_data, _padding) = frame_ciphertext
-                .split_at_checked(frame_size as usize)
+            // If a compact frame (e.g. `StorageRanges` <= 1.25 MiB) landed inside a >2 MiB
+            // backing allocation (for example from a coalesced multi-frame TCP read), copy ONLY
+            // the decrypted frame bytes into an exact-sized buffer and drop the >2 MiB backing
+            // allocation BEFORE decompression & RLP decoding (P1-1).
+            let frame_end = 32usize
+                .checked_add(frame_size as usize)
+                .filter(|&end| end <= 32usize.saturating_add(padded_size as usize))
                 .ok_or_else(|| {
                     PeerConnectionError::CryptographyError("Invalid frame size".to_owned())
                 })?;
+            let mut raw_frame = Some(raw_frame);
+            let compact_frame: Option<Vec<u8>> = if orig_cap > MAX_INPLACE_DECODE_BACKING_CAP
+                && total_message_size <= MAX_SHRINK_FRAME_LEN
+            {
+                let taken = raw_frame.take();
+                let decrypted = taken
+                    .as_deref()
+                    .and_then(|buf| buf.get(32..frame_end))
+                    .ok_or_else(|| {
+                        PeerConnectionError::CryptographyError("Invalid frame size".to_owned())
+                    })?
+                    .to_vec();
+                Some(decrypted)
+            } else {
+                None
+            };
+            let frame_data: &[u8] = match compact_frame.as_deref() {
+                Some(buf) => buf,
+                None => raw_frame
+                    .as_deref()
+                    .and_then(|buf| buf.get(32..frame_end))
+                    .ok_or_else(|| {
+                        PeerConnectionError::CryptographyError("Invalid frame size".to_owned())
+                    })?,
+            };
 
             let (msg_id, msg_data): (u8, _) = RLPDecode::decode_unfinished(frame_data)?;
             let eth_ver = *self
@@ -1081,5 +1119,114 @@ mod tests {
             16,
             "mismatched response must release codec budget hold immediately"
         );
+    }
+
+    #[test]
+    fn consecutive_large_then_small_frames_detach_oversized_receive_buffer() {
+        let (mut peer, mut local) = codec_pair();
+        *peer.snap_version.write().expect("lock snap") = Some(SnapCapVersion::V1);
+        *local.snap_version.write().expect("lock snap") = Some(SnapCapVersion::V1);
+
+        // Register awaited ids 500, 501, 502 via outgoing requests.
+        let mut req_wire = BytesMut::new();
+        for id in [500u64, 502] {
+            local
+                .encode(
+                    Message::GetByteCodes(crate::rlpx::snap::GetByteCodes {
+                        id,
+                        hashes: vec![H256::repeat_byte(1)],
+                        bytes: 1024,
+                    }),
+                    &mut req_wire,
+                )
+                .expect("encode req");
+        }
+        local
+            .encode(
+                Message::GetStorageRanges(crate::rlpx::snap::GetStorageRanges {
+                    id: 501,
+                    root_hash: H256::zero(),
+                    account_hashes: vec![H256::repeat_byte(2)],
+                    starting_hash: H256::zero(),
+                    limit_hash: H256::repeat_byte(0xff),
+                    response_bytes: 512 * 1024,
+                }),
+                &mut req_wire,
+            )
+            .expect("encode sr req");
+
+        // Pre-allocate an oversized >2 MiB receive buffer carrying a large ByteCodes frame
+        // followed immediately by a small StorageRanges frame AND a partial trailing frame.
+        let mut wire = BytesMut::with_capacity(4 * 1024 * 1024);
+        let big_code = bytes::Bytes::from(vec![0x5b; 512 * 1024]);
+        peer.encode(
+            Message::ByteCodes(crate::rlpx::snap::ByteCodes {
+                id: 500,
+                codes: vec![big_code],
+            }),
+            &mut wire,
+        )
+        .expect("encode large ByteCodes");
+        let sr = crate::rlpx::snap::StorageRanges {
+            id: 501,
+            slots: vec![vec![crate::rlpx::snap::StorageSlot {
+                hash: H256::repeat_byte(0x42),
+                data: ethrex_common::U256::from(7),
+            }]],
+            proof: Vec::new(),
+        };
+        peer.encode(Message::StorageRanges(sr), &mut wire)
+            .expect("encode small StorageRanges");
+        let mut trailing_frame = BytesMut::new();
+        peer.encode(
+            Message::ByteCodes(crate::rlpx::snap::ByteCodes {
+                id: 502,
+                codes: vec![bytes::Bytes::from_static(b"tail")],
+            }),
+            &mut trailing_frame,
+        )
+        .expect("encode trailing ByteCodes");
+        let partial_len = trailing_frame.len() / 2;
+        wire.extend_from_slice(&trailing_frame[..partial_len]);
+        assert!(wire.capacity() >= 4 * 1024 * 1024);
+
+        // 1. Decode large frame #1: `wire` MUST detach the remaining bytes from the 4 MiB buffer!
+        let msg1 = local.decode(&mut wire).expect("decode 1").expect("frame 1");
+        assert_eq!(msg1.request_id(), Some(500));
+        assert!(
+            wire.capacity() < MAX_IDLE_BUFFER_CAPACITY,
+            "trailing bytes must be detached from the 4 MiB backing buffer (cap={})",
+            wire.capacity()
+        );
+
+        // 2. Decode small frame #2 (even if placed inside a fresh >2 MiB buffer to exercise the
+        //    shrink-before-decode branch!).
+        let mut big_buf_for_small_frame = BytesMut::with_capacity(4 * 1024 * 1024);
+        big_buf_for_small_frame.extend_from_slice(&wire);
+        let msg2 = local
+            .decode(&mut big_buf_for_small_frame)
+            .expect("decode 2")
+            .expect("frame 2");
+        assert_eq!(msg2.request_id(), Some(501));
+        assert!(
+            big_buf_for_small_frame.capacity() < MAX_IDLE_BUFFER_CAPACITY,
+            "partial trailing frame must be detached from the 4 MiB backing buffer (cap={})",
+            big_buf_for_small_frame.capacity()
+        );
+
+        // 3. Partial trailing frame returns Ok(None), then completes cleanly once the rest arrives.
+        assert!(
+            local
+                .decode(&mut big_buf_for_small_frame)
+                .expect("partial decode")
+                .is_none()
+        );
+        big_buf_for_small_frame.extend_from_slice(&trailing_frame[partial_len..]);
+        let msg3 = local
+            .decode(&mut big_buf_for_small_frame)
+            .expect("decode 3")
+            .expect("frame 3");
+        assert_eq!(msg3.request_id(), Some(502));
+        assert!(big_buf_for_small_frame.is_empty());
     }
 }
