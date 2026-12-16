@@ -56,12 +56,8 @@ fn parse_node_from_enr_string() {
         H512::from_str("0xca634cae0d49acb401d8a4c6b6fe8c55b70d115bf400769cc1400f3258cd31387574077f301b421bc84df7266c44e9e6d569fc56be00812904767bf5ccd1fc7f")
             .unwrap();
     let socket_address = SocketAddr::from_str("127.0.0.1:30303").unwrap();
-    let expected_node = Node::new(
-        socket_address.ip(),
-        socket_address.port(),
-        socket_address.port(),
-        public_key,
-    );
+    // The record advertises UDP alone, so there is no TCP port to dial.
+    let expected_node = Node::new(socket_address.ip(), socket_address.port(), 0, public_key);
     assert_eq!(node, expected_node);
 }
 
@@ -460,6 +456,31 @@ fn edit_bumps_seq_once_and_preserves_untouched_entries() {
         pairs.extra(b"opaque"),
         Some(Bytes::from_static(&[0xfd, 0xca, 0x39, 0xb0]))
     );
+}
+
+/// The node stores its own record in `node_config.json`. Files written before the signed
+/// bytes were kept beside the typed fields must still load, into a record that verifies,
+/// and the format must not change under them.
+#[test]
+fn a_stored_record_keeps_its_format_and_loads_back() {
+    let mut pairs = NodeRecordPairs {
+        ip: Some(Ipv4Addr::LOCALHOST),
+        udp_port: Some(30303),
+        snap: Some(vec![1, 2]),
+        ..Default::default()
+    };
+    with_extra_entries(&mut pairs);
+    let record = NodeRecord::from_pairs(1, &test_signer(), pairs).unwrap();
+
+    let stored = serde_json::to_string(&record).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    let mut fields: Vec<_> = value.as_object().unwrap().keys().collect();
+    fields.sort();
+    assert_eq!(fields, ["pairs", "seq", "signature"]);
+
+    let loaded: NodeRecord = serde_json::from_str(&stored).unwrap();
+    assert_eq!(loaded, record);
+    assert!(loaded.verify_signature());
 }
 
 #[test]

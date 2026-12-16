@@ -8,17 +8,16 @@ use ethrex_rlp::{
     error::RLPDecodeError,
     structs::{Decoder, Encoder},
 };
+use rand::RngCore;
 use std::{array::TryFromSliceError, fmt::Display, net::SocketAddr};
 
-use crate::types::NodeRecord;
+use crate::{
+    discovery::{MAX_DISCOVERY_PACKET_SIZE, MIN_DISCOVERY_PACKET_SIZE},
+    types::NodeRecord,
+};
 
 type Aes128Ctr64BE = ctr::Ctr64BE<aes::Aes128>;
 
-// Max and min packet sizes as defined in
-// https://github.com/ethereum/devp2p/blob/master/discv5/discv5-wire.md#udp-communication
-// Used for package validation
-const MIN_PACKET_SIZE: usize = 63;
-const MAX_PACKET_SIZE: usize = 1280;
 /// 32 src-id + 1 sig-size + 1 eph-key-size
 const HANDSHAKE_AUTHDATA_HEAD: usize = 34;
 // protocol data
@@ -31,6 +30,9 @@ const STATIC_HEADER_SIZE: usize = 23;
 const STATIC_HEADER_END: usize = IV_MASKING_SIZE + STATIC_HEADER_SIZE;
 // Number of distances to include in a FindNode message
 pub const DISTANCES_PER_FIND_NODE_MSG: u8 = 3;
+/// Length of the random content sent in place of a message before a session exists: an
+/// empty message would already take the 16 bytes of its authentication tag.
+const RANDOM_MESSAGE_SIZE: usize = 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PacketCodecError {
@@ -72,7 +74,9 @@ pub struct Packet {
 impl Packet {
     #[allow(clippy::indexing_slicing)]
     pub fn decode(dest_id: &H256, encoded_packet: &[u8]) -> Result<Packet, PacketCodecError> {
-        if encoded_packet.len() < MIN_PACKET_SIZE || encoded_packet.len() > MAX_PACKET_SIZE {
+        if encoded_packet.len() < MIN_DISCOVERY_PACKET_SIZE
+            || encoded_packet.len() > MAX_DISCOVERY_PACKET_SIZE
+        {
             return Err(PacketCodecError::InvalidSize);
         }
 
@@ -187,33 +191,39 @@ impl PacketHeader {
     }
 }
 
+#[allow(clippy::arithmetic_side_effects)]
+fn build_header(
+    flag: u8,
+    nonce: &[u8; 12],
+    authdata: Vec<u8>,
+) -> Result<PacketHeader, PacketCodecError> {
+    let authdata_size = u16::try_from(authdata.len()).map_err(|_| PacketCodecError::InvalidSize)?;
+
+    let mut static_header: [u8; 23] = [0; 23];
+    static_header[0..6].copy_from_slice(PROTOCOL_ID);
+    static_header[6..8].copy_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    static_header[8] = flag;
+    static_header[9..21].copy_from_slice(nonce);
+    static_header[21..].copy_from_slice(&authdata_size.to_be_bytes());
+    let header_end_offset = 16 + authdata.len() + static_header.len();
+    Ok(PacketHeader {
+        static_header,
+        flag,
+        nonce: *nonce,
+        authdata,
+        header_end_offset,
+    })
+}
+
 pub trait PacketTrait {
     const TYPE_FLAG: u8;
     fn encode_authdata(&self, buf: &mut dyn BufMut) -> Result<(), PacketCodecError>;
     fn get_encoded_message(&self) -> Vec<u8>;
 
-    #[allow(clippy::arithmetic_side_effects)]
     fn build_header(&self, nonce: &[u8; 12]) -> Result<PacketHeader, PacketCodecError> {
         let mut authdata = Vec::new();
         self.encode_authdata(&mut authdata)?;
-
-        let authdata_size =
-            u16::try_from(authdata.len()).map_err(|_| PacketCodecError::InvalidSize)?;
-
-        let mut static_header: [u8; 23] = [0; 23];
-        static_header[0..6].copy_from_slice(PROTOCOL_ID);
-        static_header[6..8].copy_from_slice(&PROTOCOL_VERSION.to_be_bytes());
-        static_header[8] = Self::TYPE_FLAG;
-        static_header[9..21].copy_from_slice(nonce);
-        static_header[21..].copy_from_slice(&authdata_size.to_be_bytes());
-        let header_end_offset = 16 + authdata.len() + static_header.len();
-        Ok(PacketHeader {
-            static_header,
-            flag: Self::TYPE_FLAG,
-            nonce: *nonce,
-            authdata,
-            header_end_offset,
-        })
+        build_header(Self::TYPE_FLAG, nonce, authdata)
     }
 
     /// Encodes the packet
@@ -269,6 +279,24 @@ impl PacketTrait for Ordinary {
 }
 
 impl Ordinary {
+    /// The packet that opens a handshake: an ordinary packet from `src_id` whose message is
+    /// random bytes. Without a session there is no key to protect a real message with, and
+    /// the recipient only needs something it cannot decrypt to answer with WHOAREYOU.
+    pub fn random<R: RngCore>(
+        src_id: H256,
+        nonce: &[u8; 12],
+        masking_iv: [u8; 16],
+        rng: &mut R,
+    ) -> Result<Packet, PacketCodecError> {
+        let mut encrypted_message = vec![0; RANDOM_MESSAGE_SIZE];
+        rng.fill_bytes(&mut encrypted_message);
+        Ok(Packet {
+            masking_iv,
+            header: build_header(Self::TYPE_FLAG, nonce, src_id.as_bytes().to_vec())?,
+            encrypted_message,
+        })
+    }
+
     /// Extracts the 32-byte source node id from an ordinary packet's authdata.
     ///
     /// The authdata length is peer-controlled, so this is length-checked: an ordinary packet

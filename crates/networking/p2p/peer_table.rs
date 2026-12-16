@@ -1,15 +1,26 @@
 //! Unified peer table for both discv4 and discv5 discovery protocols.
 //!
 //! This module provides a protocol-agnostic peer table that stores contact
-//! information discovered through either discv4 or discv5. The key abstraction
-//! is using `Bytes` for ping identifiers:
-//! - discv4: converts H256 ping hash to Bytes
-//! - discv5: already uses Bytes for req_id
+//! information discovered through either discv4 or discv5.
 //!
-//! Each contact is tagged with the protocol that discovered it, allowing
-//! protocol-specific lookups to only query compatible contacts.
+//! Each contact keeps one outstanding PING per protocol, bound to the token it
+//! carried, the socket it was sent to and the time it left, and an explicit proof of
+//! the last correlated PONG. Only a PONG matching all of these validates a contact,
+//! so a discv5 revalidation never disturbs a discv4 bond and an unanswered PING is
+//! never mistaken for a successful one.
+//!
+//! Every learned endpoint passes through provenance-aware admission (see
+//! [`crate::discovery::admission`]) before it occupies the connection pool or a
+//! routing bucket.
 
 use crate::{
+    discovery::{
+        address::{DiscoveryEndpoint, DiversityKey},
+        admission::{
+            AdmittedContact, ContactOrigin, EVICTION_SAMPLE, MAX_BUCKET_PER_PREFIX,
+            MAX_BUCKET_PER_SENDER, PoolCounters, PoolEntry, VerifiedCandidate,
+        },
+    },
     metrics::METRICS,
     peer_filter::{EthForkIdFilter, PeerFilter},
     rlpx::{
@@ -17,7 +28,7 @@ use crate::{
         p2p::Capability,
     },
     snap::peer_scheduler::{HedgeGuard, PeerRequestTuning, SnapInFlightGuard, SnapPeerScheduler},
-    types::{Node, NodeRecord},
+    types::{Node, NodeError, NodeRecord},
     utils::distance,
 };
 use bytes::Bytes;
@@ -27,7 +38,7 @@ use indexmap::IndexMap;
 use rand::distributions::WeightedIndex;
 use rand::prelude::Distribution;
 use rand::seq::{IteratorRandom, SliceRandom};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use spawned_concurrency::{
     actor,
     error::ActorError,
@@ -74,6 +85,9 @@ const MAX_REPLACEMENTS_PER_BUCKET: usize = 10;
 const MAX_CONNECTION_POOL_SIZE: usize = 10_000;
 /// Maximum number of snap-capable ENR node IDs prioritized ahead of random contacts.
 const MAX_SNAP_PRIORITY_POOL_SIZE: usize = 2_048;
+/// How long a successful discv4 PONG proves a node at an IP. A proof exactly this
+/// old is still valid.
+pub const ENDPOINT_PROOF_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 
 /// A single k-bucket in the Kademlia routing table.
 /// Each bucket stores contacts at a specific XOR distance range from the local node.
@@ -126,17 +140,84 @@ impl KBucket {
             self.contacts.push((node_id, contact));
             true
         } else {
-            self.insert_replacement(node_id, contact);
+            self.insert_replacement(node_id, contact, Instant::now());
             false
         }
     }
 
-    /// Add a contact to the replacement list, evicting the oldest if full.
-    fn insert_replacement(&mut self, node_id: H256, contact: Contact) {
+    /// Add a contact to the replacement list. A full list makes room by dropping
+    /// its oldest unvalidated entry; a list of validated replacements keeps them
+    /// all and refuses the newcomer. Returns whether the contact was inserted.
+    fn insert_replacement(&mut self, node_id: H256, contact: Contact, now: Instant) -> bool {
         if self.replacements.len() >= MAX_REPLACEMENTS_PER_BUCKET {
-            self.replacements.remove(0);
+            let Some(idx) = self
+                .replacements
+                .iter()
+                .position(|(_, c)| !c.was_validated(now))
+            else {
+                return false;
+            };
+            self.replacements.remove(idx);
         }
         self.replacements.push((node_id, contact));
+        true
+    }
+
+    /// Remove a contact from either list, promoting a replacement if a main
+    /// entry left. Returns whether anything was removed.
+    fn remove_any(&mut self, node_id: &H256) -> bool {
+        if self.contacts.iter().any(|(id, _)| id == node_id) {
+            self.remove_and_promote(node_id);
+            return true;
+        }
+        let before = self.replacements.len();
+        self.replacements.retain(|(id, _)| id != node_id);
+        self.replacements.len() != before
+    }
+
+    /// Main and replacement entries whose endpoint counts against `key`.
+    fn endpoint_count(&self, key: DiversityKey) -> usize {
+        self.contacts
+            .iter()
+            .chain(self.replacements.iter())
+            .filter(|(_, c)| c.endpoint().diversity_key() == key)
+            .count()
+    }
+
+    /// Whether one more entry at `endpoint` keeps this bucket within its allowance per
+    /// public network or private host.
+    fn admits_endpoint(&self, endpoint: &DiscoveryEndpoint) -> bool {
+        self.endpoint_count(endpoint.diversity_key()) < MAX_BUCKET_PER_PREFIX
+    }
+
+    /// Whether one more contact of `origin` at `endpoint` fits this bucket: the endpoint
+    /// must be reachable over UDP, and the bucket within its allowances per referrer, per
+    /// endpoint location and per source, counting main and replacement entries together.
+    fn admits(&self, origin: &ContactOrigin, endpoint: &DiscoveryEndpoint) -> bool {
+        if endpoint.port == 0 {
+            return false;
+        }
+        let entries = || self.contacts.iter().chain(self.replacements.iter());
+        if let Some(sender) = origin.referrer()
+            && entries()
+                .filter(|(_, c)| c.origin.referrer() == Some(sender))
+                .count()
+                >= MAX_BUCKET_PER_SENDER
+        {
+            return false;
+        }
+        if !self.admits_endpoint(endpoint) {
+            return false;
+        }
+        if let Some(source) = origin.source_key()
+            && entries()
+                .filter(|(_, c)| c.origin.source_key() == Some(source))
+                .count()
+                >= MAX_BUCKET_PER_PREFIX
+        {
+            return false;
+        }
+        true
     }
 
     /// Remove a contact from the main list and promote a replacement if available.
@@ -190,6 +271,86 @@ pub enum DiscoveryProtocol {
 /// Contains symmetric keys derived from ECDH for message encryption/decryption.
 pub use crate::discv5::session::Session;
 
+/// The identifier a PONG must echo: the discv4 PING packet hash, or the discv5
+/// request id.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PingToken {
+    V4(H256),
+    V5(Bytes),
+}
+
+impl PingToken {
+    /// The discv5 request id, if this is a discv5 token.
+    pub fn into_v5(self) -> Option<Bytes> {
+        match self {
+            PingToken::V4(_) => None,
+            PingToken::V5(req_id) => Some(req_id),
+        }
+    }
+
+    pub fn protocol(&self) -> DiscoveryProtocol {
+        match self {
+            PingToken::V4(_) => DiscoveryProtocol::Discv4,
+            PingToken::V5(_) => DiscoveryProtocol::Discv5,
+        }
+    }
+}
+
+impl DiscoveryProtocol {
+    /// How long a PING of this protocol waits for its PONG.
+    pub fn ping_response_timeout(self) -> Duration {
+        match self {
+            DiscoveryProtocol::Discv4 => crate::discv4::server::PING_RESPONSE_TIMEOUT,
+            DiscoveryProtocol::Discv5 => crate::discv5::server::PING_RESPONSE_TIMEOUT,
+        }
+    }
+}
+
+/// A PING awaiting its PONG: what it carried, where it went and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPing {
+    pub token: PingToken,
+    pub endpoint: DiscoveryEndpoint,
+    pub sent_at: Instant,
+}
+
+/// The last correlated PONG of one protocol: proof that the node answered at `endpoint`.
+///
+/// For discv4 this is the bond: requests from the node are served while a proof for
+/// the sending IP is at most [`ENDPOINT_PROOF_TTL`] old. The port deliberately does not
+/// count there, so a NAT rebinding the node's source port does not drop the bond; each
+/// outstanding request is still bound to its exact destination socket. Relaying the
+/// node's record to others does require the exact socket to be proven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndpointProof {
+    pub endpoint: DiscoveryEndpoint,
+    pub received_at: Instant,
+}
+
+/// A discv4 ENRRequest awaiting its ENRResponse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingEnrRequest {
+    pub request_hash: H256,
+    pub endpoint: DiscoveryEndpoint,
+    pub sent_at: Instant,
+}
+
+/// How long a discv4 ENRRequest waits for its response. ENRResponse carries no
+/// expiration of its own.
+pub const ENR_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// What a correlated PONG established, read from the same contact state that
+/// accepted it.
+#[derive(Debug, Clone)]
+pub struct AcceptedPong {
+    pub node: Node,
+    pub cached_enr_seq: Option<u64>,
+    /// The UDP source the PONG came from, which is the socket the PING went to.
+    pub source: DiscoveryEndpoint,
+    /// Whether a discv4 ENRRequest to this node is still outstanding.
+    pub enr_request_outstanding: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Contact {
     pub node: Node,
@@ -197,18 +358,18 @@ pub struct Contact {
     pub is_discv4: bool,
     /// Whether this contact is reachable via discv5 protocol.
     pub is_discv5: bool,
-    /// The timestamp when the contact was last sent a ping.
-    /// If None, the contact has never been pinged.
-    pub validation_timestamp: Option<Instant>,
-    /// The identifier of the last unacknowledged ping sent to this contact, or
-    /// None if no ping was sent yet or it was already acknowledged.
-    /// - discv4: H256 hash converted to Bytes
-    /// - discv5: request ID as Bytes
-    pub ping_id: Option<Bytes>,
-
-    /// The hash of the last unacknowledged ENRRequest sent to this contact, or
-    /// None if no request was sent yet or it was already acknowledged.
-    pub enr_request_hash: Option<H256>,
+    /// How the contact was learned; bounds the routing-bucket capacity it may use.
+    pub origin: ContactOrigin,
+    /// Outstanding discv4 PING, if any.
+    pending_ping_v4: Option<PendingPing>,
+    /// Outstanding discv5 PING, if any.
+    pending_ping_v5: Option<PendingPing>,
+    /// Last correlated discv4 PONG.
+    proof_v4: Option<EndpointProof>,
+    /// Last correlated discv5 PONG.
+    proof_v5: Option<EndpointProof>,
+    /// Outstanding discv4 ENRRequest, if any.
+    enr_request: Option<PendingEnrRequest>,
 
     /// ENR associated with this contact, if it was provided by the peer.
     pub record: Option<NodeRecord>,
@@ -226,67 +387,233 @@ pub struct Contact {
     /// it permanently untriable. That is why bootnodes, which arrive as bare
     /// endpoints, are dialable before they have published anything.
     pub passes_filter: Option<bool>,
-    /// Session information for discv5 (None for discv4 contacts)
-    session: Option<Session>,
 }
 
 impl Contact {
-    pub fn was_validated(&self) -> bool {
-        self.validation_timestamp.is_some() && !self.has_pending_ping()
+    /// The canonical UDP endpoint discovery traffic for this contact goes to.
+    pub fn endpoint(&self) -> DiscoveryEndpoint {
+        DiscoveryEndpoint::of_node(&self.node)
     }
 
-    pub fn has_pending_ping(&self) -> bool {
-        self.ping_id.is_some()
-    }
-
-    pub fn record_ping_sent(&mut self, ping_id: Bytes) {
-        self.validation_timestamp = Some(Instant::now());
-        self.ping_id = Some(ping_id);
-    }
-
-    pub fn record_enr_request_sent(&mut self, request_hash: H256) {
-        self.enr_request_hash = Some(request_hash);
-    }
-
-    /// Stores `record` if it answers the ENR request we have outstanding.
-    ///
-    /// Returns whether it was stored, so the caller knows whether the contact's
-    /// cached [`Self::passes_filter`] still describes the record it holds. A
-    /// response whose hash does not match is ignored outright: letting it
-    /// through would let a peer restate its own standing from a record we
-    /// refused to keep.
-    pub fn record_enr_response_received(&mut self, request_hash: H256, record: NodeRecord) -> bool {
-        if self
-            .enr_request_hash
-            .take_if(|h| *h == request_hash)
-            .is_some()
-        {
-            self.record = Some(record);
-            return true;
+    fn ping_slot(&self, protocol: DiscoveryProtocol) -> &Option<PendingPing> {
+        match protocol {
+            DiscoveryProtocol::Discv4 => &self.pending_ping_v4,
+            DiscoveryProtocol::Discv5 => &self.pending_ping_v5,
         }
-        false
     }
 
-    pub fn has_pending_enr_request(&self) -> bool {
-        self.enr_request_hash.is_some()
+    fn ping_slot_mut(&mut self, protocol: DiscoveryProtocol) -> &mut Option<PendingPing> {
+        match protocol {
+            DiscoveryProtocol::Discv4 => &mut self.pending_ping_v4,
+            DiscoveryProtocol::Discv5 => &mut self.pending_ping_v5,
+        }
+    }
+
+    fn proof_slot(&self, protocol: DiscoveryProtocol) -> &Option<EndpointProof> {
+        match protocol {
+            DiscoveryProtocol::Discv4 => &self.proof_v4,
+            DiscoveryProtocol::Discv5 => &self.proof_v5,
+        }
+    }
+
+    /// The outstanding PING of `protocol`, expired or not.
+    pub fn pending_ping(&self, protocol: DiscoveryProtocol) -> Option<&PendingPing> {
+        self.ping_slot(protocol).as_ref()
+    }
+
+    /// Whether a PING of `protocol` is outstanding and still within its deadline.
+    pub fn has_pending_ping(&self, protocol: DiscoveryProtocol, now: Instant) -> bool {
+        self.pending_ping(protocol).is_some_and(|pending| {
+            now.saturating_duration_since(pending.sent_at) <= protocol.ping_response_timeout()
+        })
+    }
+
+    /// Registers a PING sent to `endpoint` at `sent_at`. A PING to anything other
+    /// than the contact's current endpoint is stale and ignored.
+    pub fn record_ping_sent(
+        &mut self,
+        token: PingToken,
+        endpoint: DiscoveryEndpoint,
+        sent_at: Instant,
+    ) {
+        if endpoint != self.endpoint() {
+            return;
+        }
+        let protocol = token.protocol();
+        *self.ping_slot_mut(protocol) = Some(PendingPing {
+            token,
+            endpoint,
+            sent_at,
+        });
+    }
+
+    /// Accepts a PONG echoing `token` from `from` at `now`, consuming the matching
+    /// PING exactly once and establishing proof of the endpoint at receipt time.
+    ///
+    /// A PONG with another token, or from any socket other than the one the PING went
+    /// to, leaves the legitimate PING in place. An expired PING is removed.
+    pub fn accept_pong(
+        &mut self,
+        token: &PingToken,
+        from: DiscoveryEndpoint,
+        now: Instant,
+    ) -> bool {
+        let protocol = token.protocol();
+        let current = self.endpoint();
+        let Some(pending) = self.ping_slot(protocol).as_ref() else {
+            return false;
+        };
+        if pending.token != *token || pending.endpoint != from {
+            return false;
+        }
+        if now.saturating_duration_since(pending.sent_at) > protocol.ping_response_timeout() {
+            *self.ping_slot_mut(protocol) = None;
+            return false;
+        }
+        if pending.endpoint != current {
+            *self.ping_slot_mut(protocol) = None;
+            return false;
+        }
+        *self.ping_slot_mut(protocol) = None;
+        let proof = Some(EndpointProof {
+            endpoint: from,
+            received_at: now,
+        });
+        match protocol {
+            DiscoveryProtocol::Discv4 => self.proof_v4 = proof,
+            DiscoveryProtocol::Discv5 => self.proof_v5 = proof,
+        }
+        true
+    }
+
+    /// The proof of `protocol` for the contact's current IP, if at most
+    /// [`ENDPOINT_PROOF_TTL`] old.
+    pub fn live_proof(&self, protocol: DiscoveryProtocol, now: Instant) -> Option<&EndpointProof> {
+        let ip = self.endpoint().ip;
+        self.proof_slot(protocol).as_ref().filter(|proof| {
+            proof.endpoint.ip == ip
+                && now.saturating_duration_since(proof.received_at) <= ENDPOINT_PROOF_TTL
+        })
+    }
+
+    /// Whether a live discv4 proof covers requests arriving from `ip`.
+    pub fn has_live_proof_v4_from(&self, ip: IpAddr, now: Instant) -> bool {
+        self.live_proof(DiscoveryProtocol::Discv4, now)
+            .is_some_and(|proof| proof.endpoint.ip == ip.to_canonical())
+    }
+
+    /// Whether a PING of either protocol was answered recently from the contact's exact
+    /// current socket. A discv4 bond alone survives a port change; this does not.
+    pub fn has_proven_endpoint(&self, now: Instant) -> bool {
+        let current = self.endpoint();
+        [DiscoveryProtocol::Discv4, DiscoveryProtocol::Discv5]
+            .into_iter()
+            .filter_map(|protocol| self.live_proof(protocol, now))
+            .any(|proof| proof.endpoint == current)
+    }
+
+    /// The contact's record, if it may be handed to other nodes: every UDP endpoint it
+    /// advertises, in either address family, must be the contact's current one and have
+    /// answered a PING recently. Relaying anything else would point strangers at an
+    /// address nobody has shown to run a node. The contact holds one endpoint, so a
+    /// record advertising two different ones is never relayed.
+    pub fn relayable_record(&self, now: Instant) -> Option<&NodeRecord> {
+        let current = self.endpoint();
+        self.record.as_ref().filter(|record| {
+            self.has_proven_endpoint(now)
+                && record.udp_endpoints().is_ok_and(|advertised| {
+                    !advertised.is_empty()
+                        && advertised
+                            .iter()
+                            .all(|socket| DiscoveryEndpoint::from_socket(*socket) == current)
+                })
+        })
+    }
+
+    /// Whether any protocol currently proves the contact's endpoint.
+    pub fn was_validated(&self, now: Instant) -> bool {
+        self.live_proof(DiscoveryProtocol::Discv4, now).is_some()
+            || self.live_proof(DiscoveryProtocol::Discv5, now).is_some()
+    }
+
+    /// When the contact's endpoint was last proven, by either protocol.
+    pub fn validated_at(&self, now: Instant) -> Option<Instant> {
+        let v4 = self
+            .live_proof(DiscoveryProtocol::Discv4, now)
+            .map(|p| p.received_at);
+        let v5 = self
+            .live_proof(DiscoveryProtocol::Discv5, now)
+            .map(|p| p.received_at);
+        v4.max(v5)
+    }
+
+    pub fn record_enr_request_sent(
+        &mut self,
+        request_hash: H256,
+        endpoint: DiscoveryEndpoint,
+        sent_at: Instant,
+    ) {
+        self.enr_request = Some(PendingEnrRequest {
+            request_hash,
+            endpoint,
+            sent_at,
+        });
+    }
+
+    /// The outstanding ENRRequest, expired or not.
+    pub fn pending_enr_request(&self) -> Option<&PendingEnrRequest> {
+        self.enr_request.as_ref()
+    }
+
+    /// Whether an ENRRequest is outstanding and still within its deadline. An
+    /// unanswered request never blocks the next one beyond that.
+    pub fn has_pending_enr_request(&self, now: Instant) -> bool {
+        self.enr_request.as_ref().is_some_and(|pending| {
+            now.saturating_duration_since(pending.sent_at) <= ENR_REQUEST_TIMEOUT
+        })
+    }
+
+    /// Moves the contact to `node`'s endpoint. An IP change voids every proof and
+    /// outstanding request; a port change voids the socket-bound requests and the
+    /// discv5 proof, while the discv4 bond, keyed by IP, survives.
+    pub fn move_endpoint(&mut self, node: Node) {
+        let old = self.endpoint();
+        let new = DiscoveryEndpoint::of_node(&node);
+        self.node = node;
+        if old == new {
+            return;
+        }
+        self.pending_ping_v4 = None;
+        self.pending_ping_v5 = None;
+        self.enr_request = None;
+        self.proof_v5 = None;
+        if old.ip != new.ip {
+            self.proof_v4 = None;
+        }
     }
 }
 
 impl Contact {
     pub fn new(node: Node, protocol: DiscoveryProtocol) -> Self {
+        Self::with_origin(node, protocol, ContactOrigin::Configured)
+    }
+
+    pub fn with_origin(node: Node, protocol: DiscoveryProtocol, origin: ContactOrigin) -> Self {
         Self {
             node,
             is_discv4: protocol == DiscoveryProtocol::Discv4,
             is_discv5: protocol == DiscoveryProtocol::Discv5,
-            validation_timestamp: None,
-            ping_id: None,
-            enr_request_hash: None,
+            origin,
+            pending_ping_v4: None,
+            pending_ping_v5: None,
+            proof_v4: None,
+            proof_v5: None,
+            enr_request: None,
             record: None,
             disposable: false,
             knows_us: true,
             unwanted: false,
             passes_filter: None,
-            session: None,
         }
     }
 
@@ -499,9 +826,7 @@ pub trait PeerTableServerProtocol: Send + Sync {
     /// back into the snap priority dial queue so DNS discovery wraparound can retry peers whose
     /// slots opened up without waiting for a full random connection-pool cycle.
     fn requeue_snap_candidates(&self) -> Result<(), ActorError>;
-    fn set_session_info(&self, node_id: H256, session: Session) -> Result<(), ActorError>;
-    /// Removes `node_id`'s entry if it was registered for `connection_id`, and drops
-    /// the node's discv5 session unless another connection still holds the entry.
+    /// Removes `node_id`'s entry if it was registered for `connection_id`.
     fn remove_peer(&self, node_id: H256, connection_id: ConnectionId) -> Result<(), ActorError>;
     fn dec_requests(&self, node_id: H256) -> Result<(), ActorError>;
     fn dec_requests_for_connection(
@@ -513,14 +838,22 @@ pub trait PeerTableServerProtocol: Send + Sync {
     fn record_success(&self, node_id: H256) -> Result<(), ActorError>;
     fn record_failure(&self, node_id: H256) -> Result<(), ActorError>;
     fn record_critical_failure(&self, node_id: H256) -> Result<(), ActorError>;
-    fn record_ping_sent(&self, node_id: H256, ping_id: Bytes) -> Result<(), ActorError>;
-    fn record_pong_received(&self, node_id: H256, ping_id: Bytes) -> Result<(), ActorError>;
-    fn record_enr_request_sent(&self, node_id: H256, request_hash: H256) -> Result<(), ActorError>;
-    fn record_enr_response_received(
+    /// Registers a PING that was sent to `endpoint` at `sent_at`. Queued before the
+    /// discovery actor handles anything else, so it is always applied before the
+    /// matching PONG is checked.
+    fn record_ping_sent(
+        &self,
+        node_id: H256,
+        token: PingToken,
+        endpoint: DiscoveryEndpoint,
+        sent_at: Instant,
+    ) -> Result<(), ActorError>;
+    fn record_enr_request_sent(
         &self,
         node_id: H256,
         request_hash: H256,
-        record: NodeRecord,
+        endpoint: DiscoveryEndpoint,
+        sent_at: Instant,
     ) -> Result<(), ActorError>;
     fn set_disposable(&self, node_id: H256) -> Result<(), ActorError>;
     fn mark_knows_us(&self, node_id: H256) -> Result<(), ActorError>;
@@ -606,13 +939,44 @@ pub trait PeerTableServerProtocol: Send + Sync {
     fn get_connected_nodes(&self) -> Response<Vec<Node>>;
     /// Every connected peer with the eth version negotiated for its session and its connection id.
     fn get_connected_peers(&self) -> Response<Vec<ConnectedPeer>>;
-    fn insert_if_new(&self, node: Node, protocol: DiscoveryProtocol) -> Response<bool>;
+    /// Admits a node that contacted us directly. If that gave it a routing-table contact
+    /// it did not have, returns the node the contact now holds, for the caller to bond
+    /// with. Its endpoint may differ from the one the node contacted us from.
+    fn insert_if_new(&self, node: Node, protocol: DiscoveryProtocol) -> Response<Option<Node>>;
+    /// Checks a discv4 request from `node_id` at `sender_ip` against its bond.
     fn validate_contact(&self, node_id: H256, sender_ip: IpAddr) -> Response<ContactValidation>;
+    /// Validates a PONG against the outstanding PING of the token's protocol and, on
+    /// success, records the endpoint proof, all in one step.
+    fn record_pong_received(
+        &self,
+        node_id: H256,
+        token: PingToken,
+        from: DiscoveryEndpoint,
+    ) -> Response<Option<AcceptedPong>>;
+    /// Validates and conditionally stores a discv4 ENRResponse. Returns whether the
+    /// record is now the one the contact holds.
+    fn accept_enr_response(
+        &self,
+        node_id: H256,
+        from: DiscoveryEndpoint,
+        request_hash: H256,
+        record: NodeRecord,
+    ) -> Response<bool>;
+    /// Admits verified discovery candidates learned with `origin` and returns the
+    /// records and endpoints the table retains for those it kept.
+    fn admit_discovery_batch(
+        &self,
+        origin: ContactOrigin,
+        protocol: DiscoveryProtocol,
+        candidates: Vec<VerifiedCandidate>,
+    ) -> Response<Vec<AdmittedContact>>;
+    /// Applies records verified as their owners' that name no endpoint. Such a record
+    /// can only update a node the table already holds, never introduce one.
+    fn refresh_known_records(&self, records: Vec<(H256, NodeRecord)>) -> Response<usize>;
     fn get_closest_nodes(&self, node_id: H256) -> Response<Vec<Node>>;
     fn get_nodes_at_distances(&self, distances: Vec<u32>) -> Response<Vec<NodeRecord>>;
     fn get_peers_data(&self) -> Response<Vec<PeerData>>;
     fn get_random_peer(&self, capabilities: Vec<Capability>) -> Response<Option<SelectedPeer>>;
-    fn get_session_info(&self, node_id: H256) -> Response<Option<Session>>;
     fn get_peer_diagnostics(&self) -> Response<Vec<PeerDiagnostics>>;
     fn get_peer_connection(&self, peer_id: H256) -> Response<Option<PeerConnection>>;
 }
@@ -627,15 +991,16 @@ pub struct PeerTableServer {
     /// arrives, over either discovery protocol; the answer is cached on the
     /// contact as [`Contact::passes_filter`].
     filter: Box<dyn PeerFilter>,
-    /// Standalone session store, independent of contacts.
-    /// Allows sessions to be stored even before the contact's ENR is known/parseable.
-    sessions: FxHashMap<H256, Session>,
     /// Flat pool of discovered contacts for RLPx connection initiation.
     /// Decoupled from the k-bucket routing table so that connection initiation
     /// has access to a much larger candidate pool than the k-bucket structure
-    /// allows (k-buckets: 256 × 16 = 4,096 max; this pool: up to 50,000).
-    /// K-buckets are still used for all Kademlia protocol operations.
-    connection_pool: IndexMap<H256, Node>,
+    /// allows (k-buckets: 256 × 16 = 4,096 max; this pool: up to 10,000).
+    /// K-buckets are still used for all Kademlia protocol operations. Every
+    /// routing-table contact is also a pool entry.
+    connection_pool: IndexMap<H256, PoolEntry>,
+    /// Resident pool entries per referrer and network, kept in step with
+    /// [`Self::connection_pool`].
+    pool_counters: PoolCounters,
     /// FIFO priority queue of fork-valid ENRs advertising the `snap` capability so
     /// outbound dialing connects to productive snap peers first during bootstrap.
     snap_priority_pool: VecDeque<H256>,
@@ -658,7 +1023,6 @@ impl std::fmt::Debug for PeerTableServer {
             .field("peers", &self.peers)
             .field("already_tried_peers", &self.already_tried_peers)
             .field("target_peers", &self.target_peers)
-            .field("sessions", &self.sessions)
             .field("connection_pool", &self.connection_pool)
             .finish_non_exhaustive()
     }
@@ -696,8 +1060,8 @@ impl PeerTableServer {
             already_tried_peers: Default::default(),
             target_peers,
             filter,
-            sessions: Default::default(),
             connection_pool: IndexMap::with_capacity(MAX_CONNECTION_POOL_SIZE),
+            pool_counters: PoolCounters::default(),
             snap_priority_pool: VecDeque::new(),
             snap_priority_set: FxHashSet::default(),
             known_snap_candidates: IndexMap::new(),
@@ -801,37 +1165,18 @@ impl PeerTableServer {
     }
 
     #[send_handler]
-    async fn handle_set_session_info(
-        &mut self,
-        msg: peer_table_server_protocol::SetSessionInfo,
-        _ctx: &Context<Self>,
-    ) {
-        // Store in the standalone sessions map (always succeeds, no contact required).
-        self.sessions.insert(msg.node_id, msg.session.clone());
-        // Also update the contact's cached session if the contact exists.
-        if let Some(contact) = self.get_contact_mut(&msg.node_id) {
-            contact.session = Some(msg.session);
-        }
-    }
-
-    #[send_handler]
     async fn handle_remove_peer(
         &mut self,
         msg: peer_table_server_protocol::RemovePeer,
         _ctx: &Context<Self>,
     ) {
         // The entry belongs to the connection that registered it. Another connection to
-        // the same node, such as a refused duplicate, leaves the entry and its discv5
-        // session alone.
-        if let Some(peer) = self.peers.get(&msg.node_id) {
-            if peer.connection_id != Some(msg.connection_id) {
-                return;
-            }
+        // the same node, such as a refused duplicate, leaves the entry alone.
+        if let Some(peer) = self.peers.get(&msg.node_id)
+            && peer.connection_id == Some(msg.connection_id)
+        {
             self.peers.swap_remove(&msg.node_id);
         }
-        // Also drop the standalone discv5 session so it isn't retained after the peer leaves
-        // (the sessions map was previously insert-only and grew per handshake).
-        self.sessions.remove(&msg.node_id);
     }
 
     #[send_handler]
@@ -874,10 +1219,13 @@ impl PeerTableServer {
         msg: peer_table_server_protocol::SetUnwanted,
         _ctx: &Context<Self>,
     ) {
+        if let Some(entry) = self.connection_pool.get_mut(&msg.node_id) {
+            entry.unwanted = true;
+        }
         if let Some(contact) = self.get_contact_mut(&msg.node_id) {
             contact.unwanted = true;
         }
-        self.known_snap_candidates.shift_remove(&msg.node_id);
+        self.forget_snap_candidate(&msg.node_id);
     }
 
     #[send_handler]
@@ -927,24 +1275,7 @@ impl PeerTableServer {
         _ctx: &Context<Self>,
     ) {
         if let Some(contact) = self.get_contact_mut(&msg.node_id) {
-            contact.record_ping_sent(msg.ping_id);
-        }
-    }
-
-    #[send_handler]
-    async fn handle_record_pong_received(
-        &mut self,
-        msg: peer_table_server_protocol::RecordPongReceived,
-        _ctx: &Context<Self>,
-    ) {
-        if let Some(contact) = self.get_contact_mut(&msg.node_id)
-            && contact
-                .ping_id
-                .as_ref()
-                .map(|value| *value == msg.ping_id)
-                .unwrap_or(false)
-        {
-            contact.ping_id = None;
+            contact.record_ping_sent(msg.token, msg.endpoint, msg.sent_at);
         }
     }
 
@@ -954,16 +1285,7 @@ impl PeerTableServer {
         msg: peer_table_server_protocol::RecordEnrRequestSent,
         _ctx: &Context<Self>,
     ) {
-        self.do_record_enr_request_sent(msg.node_id, msg.request_hash);
-    }
-
-    #[send_handler]
-    async fn handle_record_enr_response_received(
-        &mut self,
-        msg: peer_table_server_protocol::RecordEnrResponseReceived,
-        _ctx: &Context<Self>,
-    ) {
-        self.do_record_enr_response_received(msg.node_id, msg.request_hash, msg.record);
+        self.do_record_enr_request_sent(msg.node_id, msg.request_hash, msg.endpoint, msg.sent_at);
     }
 
     #[send_handler]
@@ -1301,20 +1623,12 @@ impl PeerTableServer {
         &mut self,
         msg: peer_table_server_protocol::InsertIfNew,
         _ctx: &Context<Self>,
-    ) -> bool {
-        let node_id = msg.node.node_id();
-        // Always add to the connection pool
-        self.insert_to_connection_pool(node_id, msg.node.clone());
-        if self.contact_exists(&node_id) {
-            return false;
+    ) -> Option<Node> {
+        let (retained, inserted) = self.do_insert_if_new(msg.node, msg.protocol, Instant::now());
+        if inserted {
+            METRICS.record_new_discovery().await;
         }
-        let contact = Contact::new(msg.node, msg.protocol);
-        // Return true for any genuinely new node, even if it overflows to the
-        // replacement list.  This ensures the caller sends a reciprocal ping
-        // which establishes the bond needed for FindNode validation.
-        self.insert_contact(node_id, contact);
-        METRICS.record_new_discovery().await;
-        true
+        retained
     }
 
     #[request_handler]
@@ -1323,7 +1637,64 @@ impl PeerTableServer {
         msg: peer_table_server_protocol::ValidateContact,
         _ctx: &Context<Self>,
     ) -> ContactValidation {
-        self.do_validate_contact(msg.node_id, msg.sender_ip)
+        self.do_validate_contact(msg.node_id, msg.sender_ip, Instant::now())
+    }
+
+    #[request_handler]
+    async fn handle_record_pong_received(
+        &mut self,
+        msg: peer_table_server_protocol::RecordPongReceived,
+        _ctx: &Context<Self>,
+    ) -> Option<AcceptedPong> {
+        self.do_record_pong_received(msg.node_id, &msg.token, msg.from, Instant::now())
+    }
+
+    #[request_handler]
+    async fn handle_accept_enr_response(
+        &mut self,
+        msg: peer_table_server_protocol::AcceptEnrResponse,
+        _ctx: &Context<Self>,
+    ) -> bool {
+        self.do_accept_enr_response(
+            msg.node_id,
+            msg.from,
+            msg.request_hash,
+            msg.record,
+            Instant::now(),
+        )
+    }
+
+    #[request_handler]
+    async fn handle_admit_discovery_batch(
+        &mut self,
+        msg: peer_table_server_protocol::AdmitDiscoveryBatch,
+        _ctx: &Context<Self>,
+    ) -> Vec<AdmittedContact> {
+        let now = Instant::now();
+        let mut admitted = Vec::with_capacity(msg.candidates.len());
+        let mut inserted_count = 0usize;
+        for candidate in msg.candidates {
+            let (retained, inserted) =
+                self.admit_candidate(msg.origin, msg.protocol, candidate, now);
+            if inserted {
+                inserted_count = inserted_count.saturating_add(1);
+            }
+            // Lookups query what they are fed over UDP.
+            admitted.extend(retained.filter(|contact| contact.node.udp_port != 0));
+        }
+        for _ in 0..inserted_count {
+            METRICS.record_new_discovery().await;
+        }
+        admitted
+    }
+
+    #[request_handler]
+    async fn handle_refresh_known_records(
+        &mut self,
+        msg: peer_table_server_protocol::RefreshKnownRecords,
+        _ctx: &Context<Self>,
+    ) -> usize {
+        self.do_refresh_known_records(msg.records)
     }
 
     #[request_handler]
@@ -1341,7 +1712,7 @@ impl PeerTableServer {
         msg: peer_table_server_protocol::GetNodesAtDistances,
         _ctx: &Context<Self>,
     ) -> Vec<NodeRecord> {
-        self.do_get_nodes_at_distances(&msg.distances)
+        self.do_get_nodes_at_distances(&msg.distances, Instant::now())
     }
 
     #[request_handler]
@@ -1371,19 +1742,6 @@ impl PeerTableServer {
             RequestPermit::new(ctx.actor_ref(), peer_id),
             capabilities,
         ))
-    }
-
-    #[request_handler]
-    async fn handle_get_session_info(
-        &mut self,
-        msg: peer_table_server_protocol::GetSessionInfo,
-        _ctx: &Context<Self>,
-    ) -> Option<Session> {
-        // Check standalone sessions map first; fall back to contact.session.
-        self.sessions
-            .get(&msg.node_id)
-            .cloned()
-            .or_else(|| self.get_contact(&msg.node_id)?.session.clone())
     }
 
     #[request_handler]
@@ -1481,16 +1839,416 @@ impl PeerTableServer {
         result
     }
 
-    /// Insert a node into the flat connection pool for RLPx initiation.
-    /// Evicts the oldest entry when the pool is at capacity.
-    fn insert_to_connection_pool(&mut self, node_id: H256, node: Node) {
+    // --- Admission ---
+
+    /// Admits one verified candidate learned with `origin`.
+    ///
+    /// The transaction normalizes and checks the endpoint, resolves the record the
+    /// table already retains, decides between an insertion and an endpoint move,
+    /// checks every applicable quota and reserves capacity before mutating anything,
+    /// then commits pool, bucket and counter updates together. A refusal leaves every
+    /// index unchanged.
+    ///
+    /// Returns the record and endpoint the table retains for the candidate (`None`
+    /// when refused) and whether it was newly inserted.
+    fn admit_candidate(
+        &mut self,
+        origin: ContactOrigin,
+        protocol: DiscoveryProtocol,
+        candidate: VerifiedCandidate,
+        now: Instant,
+    ) -> (Option<AdmittedContact>, bool) {
+        let node_id = candidate.node_id();
+        let endpoint = candidate.endpoint();
+        if node_id == self.local_node_id || !origin.permits_node(candidate.node()) {
+            return (None, false);
+        }
         if self.connection_pool.contains_key(&node_id) {
-            return;
+            let retained = self.update_admitted(origin, protocol, candidate.clone(), now);
+            if !self.contact_exists(&node_id) {
+                self.restore_routing_contact(origin, protocol, candidate.node(), now);
+                return (self.retained(&node_id), false);
+            }
+            return (retained, false);
+        }
+        if self.pool_counters.check(&origin, &endpoint).is_err() {
+            return (None, false);
         }
         if self.connection_pool.len() >= MAX_CONNECTION_POOL_SIZE {
-            self.connection_pool.shift_remove_index(0);
+            let Some(victim) = self.select_eviction_victim(&origin, now) else {
+                return (None, false);
+            };
+            self.evict_pool_entry(&victim);
         }
-        self.connection_pool.insert(node_id, node);
+
+        let (node_id, node, record) = candidate.into_parts();
+        let mut entry = PoolEntry::new(node.clone(), origin, now);
+        entry.passes_filter = record.as_ref().map(|r| self.filter.accepts(r));
+        entry.endpoint_is_referral_claim =
+            matches!(origin, ContactOrigin::Referral { .. }) && record.is_none();
+        entry.record = record;
+        let contact = self
+            .bucket_for(&node_id)
+            .and_then(|idx| self.buckets.get(idx))
+            .is_some_and(|bucket| bucket.admits(&origin, &endpoint))
+            .then(|| Self::contact_of(&entry, protocol, origin));
+        self.pool_counters.add(&entry);
+        self.connection_pool.insert(node_id, entry);
+        if let Some(contact) = contact {
+            self.insert_contact(node_id, contact);
+        }
+        self.index_snap_candidate(node_id);
+        (Some(AdmittedContact { node_id, node }), true)
+    }
+
+    /// Admits a node that contacted us from `node`'s endpoint. Returns the node its
+    /// routing contact holds if the node had no contact before, and whether the node was
+    /// new to the pool.
+    fn do_insert_if_new(
+        &mut self,
+        node: Node,
+        protocol: DiscoveryProtocol,
+        now: Instant,
+    ) -> (Option<Node>, bool) {
+        let node_id = node.node_id();
+        if let Some(entry) = self.connection_pool.get_mut(&node_id)
+            && entry.endpoint() == DiscoveryEndpoint::of_node(&node)
+        {
+            // Whoever named this endpoint first, the node itself was now seen at it.
+            entry.endpoint_is_referral_claim = false;
+        }
+        if let Some(contact) = self.get_contact_or_replacement_mut(&node_id) {
+            contact.add_protocol(protocol);
+            return (None, false);
+        }
+        let origin = ContactOrigin::direct(node_id, node.ip);
+        let Some(candidate) = VerifiedCandidate::from_node(node) else {
+            return (None, false);
+        };
+        let (_, inserted) = self.admit_candidate(origin, protocol, candidate, now);
+        // Set for any new routing-table contact, even one that went to the replacement
+        // list, so the caller sends the reciprocal ping that establishes the bond needed
+        // for FindNode validation, to the endpoint its PONG will be checked against.
+        let retained = self
+            .get_contact_or_replacement(&node_id)
+            .map(|contact| contact.node.clone());
+        (retained, inserted)
+    }
+
+    /// The routing contact for a pool entry: at the entry's endpoint, with its record,
+    /// filter verdict and exclusion.
+    fn contact_of(
+        entry: &PoolEntry,
+        protocol: DiscoveryProtocol,
+        origin: ContactOrigin,
+    ) -> Contact {
+        let mut contact = Contact::with_origin(entry.node.clone(), protocol, origin);
+        contact.record = entry.record.clone();
+        contact.passes_filter = entry.passes_filter;
+        contact.unwanted = entry.unwanted;
+        contact
+    }
+
+    /// Gives a node the pool holds without a routing contact one, if its bucket now
+    /// admits it. A node that contacted us itself is attributed to itself; any other
+    /// origin keeps the attribution the pool entry already carries.
+    ///
+    /// The contact goes to the endpoint the pool retains, with the record the pool
+    /// retains. Only when that endpoint is an unproven claim of some third party does the
+    /// endpoint the node contacted us from replace it, under the usual endpoint checks: a
+    /// PING proves who sent it but can be replayed from elsewhere, so it must never
+    /// displace an endpoint that is signed, was ever verified, was configured, was learned
+    /// from the node itself, or belongs to a connected peer. Whether the endpoint is such
+    /// a claim is kept on the pool entry, so it survives the loss of this contact too. A
+    /// retained record does not settle it: one that names no endpoint vouches for none.
+    /// A refusal changes nothing.
+    fn restore_routing_contact(
+        &mut self,
+        origin: ContactOrigin,
+        protocol: DiscoveryProtocol,
+        observed: &Node,
+        now: Instant,
+    ) {
+        let node_id = observed.node_id();
+        let Some(entry) = self.connection_pool.get(&node_id) else {
+            return;
+        };
+        let direct = matches!(origin, ContactOrigin::Direct { .. });
+        let unproven_claim = entry.endpoint_is_referral_claim
+            && entry.validated_at.is_none()
+            && !self.peers.contains_key(&node_id);
+        let observed_endpoint = DiscoveryEndpoint::of_node(observed);
+        let moves = direct && unproven_claim && observed_endpoint != entry.endpoint();
+        let attribution = if direct { origin } else { entry.origin };
+        let endpoint = if moves {
+            observed_endpoint
+        } else {
+            entry.endpoint()
+        };
+        let admitted = self
+            .bucket_for(&node_id)
+            .and_then(|idx| self.buckets.get(idx))
+            .is_some_and(|bucket| bucket.admits(&attribution, &endpoint));
+        if !admitted || (moves && !self.move_endpoint_checked(&node_id, observed, now)) {
+            return;
+        }
+        let Some(entry) = self.connection_pool.get_mut(&node_id) else {
+            return;
+        };
+        if direct && entry.endpoint() == observed_endpoint {
+            // The node itself was seen at this endpoint.
+            entry.endpoint_is_referral_claim = false;
+        }
+        let contact = Self::contact_of(entry, protocol, attribution);
+        self.insert_contact(node_id, contact);
+    }
+
+    /// How `record` relates to the one the pool retains for `node_id`, the authority both
+    /// discovery protocols compare against.
+    fn compare_record(&self, node_id: &H256, record: &NodeRecord) -> RecordOrder {
+        let held = self
+            .connection_pool
+            .get(node_id)
+            .and_then(|entry| entry.record.as_ref());
+        match held {
+            None => RecordOrder::Newer,
+            Some(held) if record.seq > held.seq => RecordOrder::Newer,
+            Some(held) if record == held => RecordOrder::Same,
+            Some(_) => RecordOrder::Stale,
+        }
+    }
+
+    /// Makes `record`, already found to be newer, the one retained for `node_id`, and
+    /// brings the filter verdict, the routing contact and the dialing indexes in line. The
+    /// entry already sits at the endpoint the record names, if it names one.
+    fn commit_record(&mut self, node_id: H256, record: NodeRecord) {
+        let passes_filter = Some(self.filter.accepts(&record));
+        let names_endpoint = record.endpoint().is_ok();
+        if let Some(contact) = self.get_contact_or_replacement_mut(&node_id) {
+            contact.record = Some(record.clone());
+            contact.passes_filter = passes_filter;
+        }
+        if let Some(entry) = self.connection_pool.get_mut(&node_id) {
+            entry.record = Some(record);
+            entry.passes_filter = passes_filter;
+            if names_endpoint {
+                entry.endpoint_is_referral_claim = false;
+            }
+        }
+        self.index_snap_candidate(node_id);
+    }
+
+    /// Applies records verified as their owners' that name no endpoint: a newer one
+    /// replaces the record a known node holds and its filter verdict, as an endpointless
+    /// discv4 ENRResponse does, and leaves the endpoint alone. Records of nodes the table
+    /// does not hold are dropped. Returns how many records were stored.
+    fn do_refresh_known_records(&mut self, records: Vec<(H256, NodeRecord)>) -> usize {
+        let mut stored = 0usize;
+        for (node_id, record) in records {
+            let known = self.connection_pool.contains_key(&node_id);
+            if known && self.compare_record(&node_id, &record) == RecordOrder::Newer {
+                self.commit_record(node_id, record);
+                stored = stored.saturating_add(1);
+            }
+        }
+        stored
+    }
+
+    /// Applies a candidate for a node the pool already holds. Only a strictly newer
+    /// signed record may replace the retained record or move the endpoint, and a
+    /// move passes the same endpoint checks as an insertion. Attribution never moves
+    /// to a different origin.
+    fn update_admitted(
+        &mut self,
+        origin: ContactOrigin,
+        protocol: DiscoveryProtocol,
+        candidate: VerifiedCandidate,
+        now: Instant,
+    ) -> Option<AdmittedContact> {
+        let node_id = candidate.node_id();
+        if let Some(contact) = self.get_contact_or_replacement_mut(&node_id) {
+            contact.add_protocol(protocol);
+        }
+        if origin.is_bootstrap()
+            && let Some(entry) = self.connection_pool.get_mut(&node_id)
+            && entry.origin.is_bootstrap()
+        {
+            // The operator's own sources refresh what they vouch for; referrals never do.
+            entry.unverified_since = now;
+        }
+        let newer = candidate
+            .record()
+            .is_some_and(|record| self.compare_record(&node_id, record) == RecordOrder::Newer);
+        if !newer {
+            return self.retained(&node_id);
+        }
+        let (node_id, node, record) = candidate.into_parts();
+        let record = record?;
+        if !self.move_endpoint_checked(&node_id, &node, now) {
+            return self.retained(&node_id);
+        }
+        self.commit_record(node_id, record);
+        self.retained(&node_id)
+    }
+
+    /// Moves a pool entry, and its routing contact if any, to `node`'s endpoint, if the
+    /// new location has room in the pool and in the contact's bucket. Returns whether the
+    /// entry now sits at `node`'s endpoint.
+    ///
+    /// The entry keeps its protection only as far as a proof of the contact still holds at
+    /// the new endpoint. A node that moved, over either transport, gets a fresh dial
+    /// attempt. One that no longer advertises a UDP port leaves the routing table and
+    /// stays a connection candidate.
+    fn move_endpoint_checked(&mut self, node_id: &H256, node: &Node, now: Instant) -> bool {
+        let Some(entry) = self.connection_pool.get(node_id) else {
+            return false;
+        };
+        let old = entry.endpoint();
+        let new = DiscoveryEndpoint::of_node(node);
+        let tcp_changes = entry.node.tcp_port != node.tcp_port;
+        if old == new {
+            if let Some(entry) = self.connection_pool.get_mut(node_id) {
+                entry.node = node.clone();
+            }
+            if let Some(contact) = self.get_contact_or_replacement_mut(node_id) {
+                contact.move_endpoint(node.clone());
+            }
+            if tcp_changes {
+                self.already_tried_peers.remove(node_id);
+            }
+            return true;
+        }
+        if old.diversity_key() != new.diversity_key() {
+            if self.pool_counters.check_endpoint(&new).is_err() {
+                return false;
+            }
+            if new.port != 0
+                && self.contact_exists(node_id)
+                && let Some(idx) = self.bucket_for(node_id)
+                && !self
+                    .buckets
+                    .get(idx)
+                    .is_some_and(|bucket| bucket.admits_endpoint(&new))
+            {
+                return false;
+            }
+        }
+        self.pool_counters.move_endpoint(&old, &new);
+        let validated_at = self
+            .get_contact_or_replacement_mut(node_id)
+            .and_then(|contact| {
+                contact.move_endpoint(node.clone());
+                contact.validated_at(now)
+            });
+        if let Some(entry) = self.connection_pool.get_mut(node_id) {
+            entry.move_endpoint(node.clone(), validated_at, now);
+        }
+        if new.port == 0 {
+            self.remove_contact(node_id);
+        }
+        self.already_tried_peers.remove(node_id);
+        true
+    }
+
+    /// What the table retains for `node_id`, whatever the incoming candidate said.
+    fn retained(&self, node_id: &H256) -> Option<AdmittedContact> {
+        self.connection_pool
+            .get(node_id)
+            .map(|entry| AdmittedContact {
+                node_id: *node_id,
+                node: entry.node.clone(),
+            })
+    }
+
+    /// Whether a pool entry is protected: proven reachable and the proof still live,
+    /// configured by the operator, or actively connected.
+    fn is_pool_entry_protected(&self, node_id: &H256, entry: &PoolEntry, now: Instant) -> bool {
+        entry.is_protected(now) || self.peers.contains_key(node_id)
+    }
+
+    /// Whether a pool entry may make room for a newcomer of any origin: unprotected
+    /// and expired, rejected by the filter, or failing to answer.
+    fn is_pool_entry_disposable(&self, node_id: &H256, entry: &PoolEntry, now: Instant) -> bool {
+        !self.is_pool_entry_protected(node_id, entry, now)
+            && (entry.is_expired(now)
+                || entry.passes_filter == Some(false)
+                || self
+                    .get_contact_or_replacement(node_id)
+                    .is_some_and(|c| c.disposable))
+    }
+
+    /// Picks a pool entry a newcomer of `origin` may replace in a full pool, from a
+    /// bounded random sample. Protected entries are never picked. An unverified
+    /// referral may only replace a disposable entry; other newcomers may also
+    /// replace the one sampled that has been unverified the longest.
+    #[allow(clippy::arithmetic_side_effects)]
+    fn select_eviction_victim(&self, origin: &ContactOrigin, now: Instant) -> Option<H256> {
+        let len = self.connection_pool.len();
+        if len == 0 {
+            return None;
+        }
+        let referral = origin.referrer().is_some();
+        let start = rand::random::<usize>() % len;
+        let mut longest_unverified: Option<(H256, Duration)> = None;
+        for offset in 0..EVICTION_SAMPLE.min(len) {
+            let idx = (start + offset) % len;
+            let Some((node_id, entry)) = self.connection_pool.get_index(idx) else {
+                continue;
+            };
+            if self.is_pool_entry_disposable(node_id, entry, now) {
+                return Some(*node_id);
+            }
+            let unverified_for = entry.unverified_for(now);
+            if !self.is_pool_entry_protected(node_id, entry, now)
+                && longest_unverified.is_none_or(|(_, longest)| unverified_for > longest)
+            {
+                longest_unverified = Some((*node_id, unverified_for));
+            }
+        }
+        if referral {
+            return None;
+        }
+        longest_unverified.map(|(node_id, _)| node_id)
+    }
+
+    /// Removes a pool entry together with its routing contact and every secondary
+    /// index that refers to it.
+    fn evict_pool_entry(&mut self, node_id: &H256) {
+        let Some(entry) = self.connection_pool.swap_remove(node_id) else {
+            return;
+        };
+        self.pool_counters.remove(&entry);
+        self.remove_contact(node_id);
+        self.forget_snap_candidate(node_id);
+        self.already_tried_peers.remove(node_id);
+    }
+
+    /// Removes a node's routing contact, leaving its pool entry alone.
+    fn remove_contact(&mut self, node_id: &H256) {
+        if let Some(bucket) = self
+            .bucket_for(node_id)
+            .and_then(|idx| self.buckets.get_mut(idx))
+        {
+            bucket.remove_any(node_id);
+        }
+    }
+
+    /// Drops unprotected pool entries that went [`UNVERIFIED_POOL_TTL`] without a live
+    /// endpoint proof.
+    ///
+    /// [`UNVERIFIED_POOL_TTL`]: crate::discovery::admission::UNVERIFIED_POOL_TTL
+    fn expire_pool_entries(&mut self, now: Instant) {
+        let stale: Vec<H256> = self
+            .connection_pool
+            .iter()
+            .filter(|(node_id, entry)| {
+                !self.is_pool_entry_protected(node_id, entry, now) && entry.is_expired(now)
+            })
+            .map(|(node_id, _)| *node_id)
+            .collect();
+        for node_id in stale {
+            self.evict_pool_entry(&node_id);
+        }
     }
 
     /// Look up a contact by node ID in either the main or replacement list.
@@ -1587,53 +2345,55 @@ impl PeerTableServer {
         self.known_snap_candidates.insert(node_id, ());
     }
 
+    /// Whether a pooled node's record passed the filter and advertises `snap`, and
+    /// nothing rules out dialing it.
+    fn is_snap_candidate(&self, node_id: &H256) -> bool {
+        !self.is_excluded_from_dialing(node_id)
+            && self.connection_pool.get(node_id).is_some_and(|entry| {
+                entry.passes_filter == Some(true)
+                    && entry
+                        .record
+                        .as_ref()
+                        .is_some_and(|record| record.pairs().snap.is_some())
+            })
+    }
+
+    /// Brings the snap dialing indexes in line with the node's current record.
+    fn index_snap_candidate(&mut self, node_id: H256) {
+        if self.is_snap_candidate(&node_id) {
+            self.record_known_snap_candidate(node_id);
+            self.enqueue_snap_priority(node_id);
+        } else {
+            self.forget_snap_candidate(&node_id);
+        }
+    }
+
+    /// Removes a node from every snap dialing index, so neither a later re-admission nor a
+    /// record without `snap` inherits its priority.
+    fn forget_snap_candidate(&mut self, node_id: &H256) {
+        self.known_snap_candidates.shift_remove(node_id);
+        if self.snap_priority_set.remove(node_id) {
+            self.snap_priority_pool.retain(|queued| queued != node_id);
+        }
+    }
+
     fn do_requeue_snap_candidates(&mut self) {
         let mut eligible_set = FxHashSet::default();
         for bucket in &self.buckets {
-            for (node_id, contact) in bucket.contacts.iter().chain(bucket.replacements.iter()) {
-                if self.peers.contains_key(node_id)
-                    || !contact.knows_us
-                    || contact.unwanted
-                    || contact.passes_filter != Some(true)
-                    || !self.connection_pool.contains_key(node_id)
-                {
-                    continue;
-                }
-                if contact
-                    .record
-                    .as_ref()
-                    .is_some_and(|r| r.pairs().snap.is_some())
-                {
+            for (node_id, _) in bucket.contacts.iter().chain(bucket.replacements.iter()) {
+                if !self.peers.contains_key(node_id) && self.is_snap_candidate(node_id) {
                     eligible_set.insert(*node_id);
                 }
             }
         }
-        // Also re-queue snap candidates evicted from full K-buckets while still present in
-        // `connection_pool` and not rejected by any retained contact state.
+        // Also re-queue snap candidates that have no routing contact.
         let mut stale_known = Vec::new();
         for &node_id in self.known_snap_candidates.keys() {
-            if !self.connection_pool.contains_key(&node_id) {
+            if !self.is_snap_candidate(&node_id) {
                 stale_known.push(node_id);
-                continue;
+            } else if !self.peers.contains_key(&node_id) {
+                eligible_set.insert(node_id);
             }
-            if self.peers.contains_key(&node_id) {
-                continue;
-            }
-            if let Some(contact) = self.get_contact_or_replacement(&node_id) {
-                let retained_has_snap = contact
-                    .record
-                    .as_ref()
-                    .is_some_and(|r| r.pairs().snap.is_some());
-                if !contact.knows_us
-                    || contact.unwanted
-                    || contact.passes_filter != Some(true)
-                    || !retained_has_snap
-                {
-                    stale_known.push(node_id);
-                    continue;
-                }
-            }
-            eligible_set.insert(node_id);
         }
         for id in stale_known {
             self.known_snap_candidates.shift_remove(&id);
@@ -1720,6 +2480,7 @@ impl PeerTableServer {
     /// Pruned contacts remain in the connection pool so they can be retried
     /// later — the RLPx handshake will reject them if they're truly bad.
     fn prune(&mut self) {
+        self.expire_pool_entries(Instant::now());
         for bucket in &mut self.buckets {
             // Collect disposable contacts from main list
             let main_disposable: Vec<H256> = bucket
@@ -1748,21 +2509,19 @@ impl PeerTableServer {
             self.snap_priority_set.remove(&node_id);
             if self.peers.contains_key(&node_id)
                 || self.already_tried_peers.contains(&node_id)
-                || self
-                    .get_contact_or_replacement(&node_id)
-                    .map(|c| !c.knows_us || c.unwanted || c.passes_filter == Some(false))
-                    .unwrap_or(false)
+                || self.is_excluded_from_dialing(&node_id)
             {
                 continue;
             }
-            let Some(node) = self.connection_pool.get(&node_id).cloned() else {
+            let Some(entry) = self.connection_pool.get(&node_id) else {
                 continue;
             };
+            let fallback = Self::contact_of(entry, DiscoveryProtocol::Discv5, entry.origin);
             self.already_tried_peers.insert(node_id);
             let contact = self
                 .get_contact_or_replacement(&node_id)
                 .cloned()
-                .unwrap_or_else(|| Contact::new(node, DiscoveryProtocol::Discv5));
+                .unwrap_or(fallback);
             return Some(contact);
         }
 
@@ -1777,27 +2536,24 @@ impl PeerTableServer {
         let start = rand::random::<usize>() % pool_len;
         for offset in 0..pool_len {
             let idx = (start + offset) % pool_len;
-            let Some((node_id, node)) = self.connection_pool.get_index(idx) else {
+            let Some((node_id, entry)) = self.connection_pool.get_index(idx) else {
                 continue;
             };
             let node_id = *node_id;
 
             if self.peers.contains_key(&node_id)
                 || self.already_tried_peers.contains(&node_id)
-                || self
-                    .get_contact_or_replacement(&node_id)
-                    .map(|c| !c.knows_us || c.unwanted || c.passes_filter == Some(false))
-                    .unwrap_or(false)
+                || self.is_excluded_from_dialing(&node_id)
             {
                 continue;
             }
 
-            let node = node.clone();
+            let fallback = Self::contact_of(entry, DiscoveryProtocol::Discv4, entry.origin);
             self.already_tried_peers.insert(node_id);
             let contact = self
                 .get_contact_or_replacement(&node_id)
                 .cloned()
-                .unwrap_or_else(|| Contact::new(node, DiscoveryProtocol::Discv4));
+                .unwrap_or(fallback);
             return Some(contact);
         }
 
@@ -1807,20 +2563,24 @@ impl PeerTableServer {
         None
     }
 
-    /// Get the `count` closest nodes from the connection pool, sorted by XOR distance to `target`.
+    /// Get the `count` closest nodes from the connection pool, sorted by XOR distance to
+    /// `target`. They seed lookups, so nodes without a UDP port are left out.
     #[allow(clippy::indexing_slicing)]
     fn do_get_closest_from_pool(&self, target: H256, count: usize) -> Vec<(H256, Node)> {
         let mut nodes: Vec<(H256, Node, H256)> = Vec::with_capacity(count);
 
-        for (node_id, node) in &self.connection_pool {
+        for (node_id, entry) in &self.connection_pool {
+            if entry.node.udp_port == 0 {
+                continue;
+            }
             let dist = xor_distance(&target, node_id);
             if nodes.len() < count {
-                nodes.push((*node_id, node.clone(), dist));
+                nodes.push((*node_id, entry.node.clone(), dist));
             } else if let Some((farthest_idx, _)) =
                 nodes.iter().enumerate().max_by_key(|(_, (_, _, d))| *d)
                 && dist < nodes[farthest_idx].2
             {
-                nodes[farthest_idx] = (*node_id, node.clone(), dist);
+                nodes[farthest_idx] = (*node_id, entry.node.clone(), dist);
             }
         }
 
@@ -1830,11 +2590,12 @@ impl PeerTableServer {
 
     /// Get contact for ENR lookup (discv4 only)
     fn do_get_contact_for_enr_lookup(&mut self) -> Option<Contact> {
+        let now = Instant::now();
         self.iter_contacts()
             .filter(|(_, c)| {
                 c.is_discv4
-                    && c.was_validated()
-                    && !c.has_pending_enr_request()
+                    && c.live_proof(DiscoveryProtocol::Discv4, now).is_some()
+                    && !c.has_pending_enr_request(now)
                     && c.record.is_none()
                     && !c.disposable
             })
@@ -1850,10 +2611,11 @@ impl PeerTableServer {
         revalidation_interval: Duration,
         protocol: DiscoveryProtocol,
     ) -> Option<Box<Contact>> {
+        let now = Instant::now();
         self.iter_contacts()
             .filter(|(_, c)| {
                 c.supports_protocol(protocol)
-                    && Self::is_validation_needed(c, revalidation_interval)
+                    && Self::is_validation_needed(c, revalidation_interval, protocol, now)
             })
             .map(|(_, c)| c)
             .choose(&mut rand::rngs::OsRng)
@@ -1861,20 +2623,53 @@ impl PeerTableServer {
             .map(Box::new)
     }
 
-    fn do_validate_contact(&self, node_id: H256, sender_ip: IpAddr) -> ContactValidation {
+    /// Checks a discv4 request against the sender's bond: a live discv4 proof for
+    /// the sender's identity and the IP the request came from.
+    fn do_validate_contact(
+        &self,
+        node_id: H256,
+        sender_ip: IpAddr,
+        now: Instant,
+    ) -> ContactValidation {
         let Some(contact) = self.get_contact(&node_id) else {
             return ContactValidation::UnknownContact;
         };
-        if !contact.was_validated() {
+        if contact.live_proof(DiscoveryProtocol::Discv4, now).is_none() {
             return ContactValidation::InvalidContact;
         }
 
         // Check that the IP address from which we receive the request matches the one we have stored
         // to prevent amplification attacks.
-        if sender_ip != contact.node.ip {
+        if !contact.has_live_proof_v4_from(sender_ip, now) {
             return ContactValidation::IpMismatch;
         }
         ContactValidation::Valid(Box::new(contact.clone()))
+    }
+
+    /// Correlates a PONG with the outstanding PING of the token's protocol and, if it
+    /// matches, records the endpoint proof on the contact and its pool entry.
+    fn do_record_pong_received(
+        &mut self,
+        node_id: H256,
+        token: &PingToken,
+        from: DiscoveryEndpoint,
+        now: Instant,
+    ) -> Option<AcceptedPong> {
+        let contact = self.get_contact_mut(&node_id)?;
+        if !contact.accept_pong(token, from, now) {
+            return None;
+        }
+        let accepted = AcceptedPong {
+            node: contact.node.clone(),
+            cached_enr_seq: contact.record.as_ref().map(|r| r.seq),
+            source: from,
+            enr_request_outstanding: contact.has_pending_enr_request(now),
+        };
+        if let Some(entry) = self.connection_pool.get_mut(&node_id) {
+            entry.validated_at = Some(now);
+            entry.endpoint_is_referral_claim = false;
+        }
+        Some(accepted)
     }
 
     /// Get closest nodes using raw XOR distance for accurate ordering.
@@ -1910,13 +2705,16 @@ impl PeerTableServer {
     /// Uses the discv5 spec log-distance: `floor(log2(XOR))` for non-zero XOR.
     /// Distance 0 is reserved for the local node itself (handled by the caller),
     /// so contacts start at distance >= 1.
+    ///
+    /// Only nodes whose advertised endpoint answered a PING recently are returned, as
+    /// the protocol requires of relayed records.
     #[allow(clippy::as_conversions)]
-    fn do_get_nodes_at_distances(&self, distances: &[u32]) -> Vec<NodeRecord> {
+    fn do_get_nodes_at_distances(&self, distances: &[u32], now: Instant) -> Vec<NodeRecord> {
         self.iter_contacts()
             .filter_map(|(contact_id, contact)| {
                 let dist = distance(&self.local_node_id, contact_id) as u32;
                 if distances.contains(&dist) {
-                    contact.record.clone()
+                    contact.relayable_record(now).cloned()
                 } else {
                     None
                 }
@@ -1925,27 +2723,28 @@ impl PeerTableServer {
             .collect()
     }
 
+    /// Admits the operator's configured bootnodes.
     async fn do_new_contacts(&mut self, nodes: Vec<Node>, protocol: DiscoveryProtocol) {
+        let now = Instant::now();
         for node in nodes {
-            let node_id = node.node_id();
-            if node_id == self.local_node_id {
-                continue;
-            }
             #[cfg(feature = "metrics")]
             let insert_start = std::time::Instant::now();
 
-            // Always add to the connection pool (regardless of k-bucket capacity)
-            self.insert_to_connection_pool(node_id, node.clone());
-
-            if self.contact_exists(&node_id) {
-                // Contact already exists (main or replacement list), update protocol
-                if let Some(contact) = self.get_contact_or_replacement_mut(&node_id) {
-                    contact.add_protocol(protocol);
-                }
-            } else {
-                let contact = Contact::new(node, protocol);
-                self.insert_contact(node_id, contact);
+            let Some(candidate) = VerifiedCandidate::from_node(node) else {
+                continue;
+            };
+            let node = candidate.node().clone();
+            let (retained, inserted) =
+                self.admit_candidate(ContactOrigin::Configured, protocol, candidate, now);
+            if inserted {
                 METRICS.record_new_discovery().await;
+            }
+            if retained.is_none() && node.node_id() != self.local_node_id {
+                tracing::warn!(
+                    %node,
+                    "Configured bootnode ignored: its address is not a usable discovery \
+                     endpoint, or too many bootnodes share it"
+                );
             }
 
             #[cfg(feature = "metrics")]
@@ -1956,117 +2755,110 @@ impl PeerTableServer {
         }
     }
 
-    fn do_record_enr_request_sent(&mut self, node_id: H256, request_hash: H256) {
-        if let Some(contact) = self.get_contact_mut(&node_id) {
-            contact.record_enr_request_sent(request_hash);
-        }
-    }
-
-    fn do_record_enr_response_received(
+    fn do_record_enr_request_sent(
         &mut self,
         node_id: H256,
         request_hash: H256,
-        record: NodeRecord,
+        endpoint: DiscoveryEndpoint,
+        sent_at: Instant,
     ) {
-        // The ENRResponse packet is signed by the sender, but the record inside
-        // carries its own signature and key. Keep it only if it is the sender's
-        // own, validly signed record: otherwise a bonded peer could make us store,
-        // and serve to others in discv5 NODES, an unsigned or forged record, or
-        // one naming a different node.
-        if !is_signed_record_of(&record, node_id) {
-            return;
-        }
-        // Filtered here, before the mutable borrow, so a record that reaches us
-        // over discv4 is judged by the same filter as one that arrives over
-        // discv5. The verdict is recorded only if the record was actually
-        // stored, so it always describes the record the contact holds.
-        let passes_filter = self.filter.accepts(&record);
-        if let Some(contact) = self.get_contact_mut(&node_id)
-            && contact.record_enr_response_received(request_hash, record)
-        {
-            contact.passes_filter = Some(passes_filter);
+        if let Some(contact) = self.get_contact_mut(&node_id) {
+            contact.record_enr_request_sent(request_hash, endpoint, sent_at);
         }
     }
 
-    async fn do_new_contact_records(&mut self, node_records: Vec<NodeRecord>) {
-        for node_record in node_records {
-            if !node_record.verify_signature() {
-                continue;
+    /// Validates a discv4 ENRResponse and stores its record if it is new.
+    ///
+    /// The response must come from a node with a live bond, from the socket the
+    /// request went to, within [`ENR_REQUEST_TIMEOUT`], and echo the request hash; the
+    /// request is then consumed once. The record must be the sender's own, validly
+    /// signed under the `v4` scheme: the packet is signed by the sender, but the
+    /// record carries its own signature and key, and storing someone else's would let
+    /// a bonded peer make us relay it in NODES. It is then compared with the record the
+    /// pool retains: an older one is refused, an identical one is idempotent and a
+    /// different one at the same sequence number conflicts. Only a newly stored record
+    /// goes through the filter, and a changed endpoint passes the same admission checks
+    /// as a discv5 record.
+    fn do_accept_enr_response(
+        &mut self,
+        node_id: H256,
+        from: DiscoveryEndpoint,
+        request_hash: H256,
+        record: NodeRecord,
+        now: Instant,
+    ) -> bool {
+        let Some(contact) = self.get_contact_mut(&node_id) else {
+            return false;
+        };
+        if !contact.has_live_proof_v4_from(from.ip, now) {
+            return false;
+        }
+        let Some(pending) = contact.pending_enr_request() else {
+            return false;
+        };
+        if now.saturating_duration_since(pending.sent_at) > ENR_REQUEST_TIMEOUT {
+            contact.enr_request = None;
+            return false;
+        }
+        if pending.endpoint != from || pending.request_hash != request_hash {
+            return false;
+        }
+        contact.enr_request = None;
+
+        if !is_signed_record_of(&record, node_id) {
+            return false;
+        }
+        match self.compare_record(&node_id, &record) {
+            RecordOrder::Newer => {}
+            RecordOrder::Same => return true,
+            RecordOrder::Stale => return false,
+        }
+        match Node::from_enr(&record) {
+            Ok(node) => {
+                let origin = ContactOrigin::direct(node_id, from.ip);
+                if !origin.permits_node(&node) || !self.move_endpoint_checked(&node_id, &node, now)
+                {
+                    return false;
+                }
             }
-            if let Ok(node) = Node::from_enr(&node_record) {
-                let node_id = node.node_id();
-                if node_id == self.local_node_id {
-                    continue;
-                }
+            // A validly signed record that names no endpoint still describes the node; it
+            // just cannot move it.
+            Err(NodeError::MissingEndpoint(_)) => {}
+            // One that names a malformed endpoint is not usable at all.
+            Err(_) => return false,
+        }
+        self.commit_record(node_id, record);
+        true
+    }
 
-                let has_snap = node_record.pairs().snap.is_some();
-
-                // Always add to the connection pool (regardless of k-bucket capacity)
-                self.insert_to_connection_pool(node_id, node.clone());
-
-                if self.contact_exists(&node_id) {
-                    // Check if we need to evaluate fork_id before taking
-                    // the mutable borrow.
-                    let should_update = self
-                        .get_contact_or_replacement(&node_id)
-                        .map(|c| match c.record.as_ref() {
-                            None => true,
-                            Some(r) => node_record.seq > r.seq,
-                        })
-                        .unwrap_or(false);
-                    // Filtered here, before the mutable borrow, and only when
-                    // the record is newer than the one we already hold.
-                    let passes_filter = should_update.then(|| self.filter.accepts(&node_record));
-                    let mut updated_node_for_pool = None;
-                    if let Some(contact) = self.get_contact_or_replacement_mut(&node_id) {
-                        contact.add_protocol(DiscoveryProtocol::Discv5);
-                        if should_update {
-                            if contact.node.ip != node.ip || contact.node.udp_port != node.udp_port
-                            {
-                                contact.validation_timestamp = None;
-                                contact.ping_id = None;
-                            }
-                            updated_node_for_pool = Some(node.clone());
-                            contact.node = node;
-                            contact.record = Some(node_record);
-                            contact.passes_filter = passes_filter;
-                        }
-                    }
-                    if let Some(updated_node) = updated_node_for_pool {
-                        // Refresh endpoint in `connection_pool` so evicted snap candidates never
-                        // fall back to stale pre-update IP/port pairs on requeue.
-                        self.connection_pool.insert(node_id, updated_node);
-                    }
-                    let (retained_has_snap, effective_passes, is_unwanted) = self
-                        .get_contact_or_replacement(&node_id)
-                        .map(|c| {
-                            (
-                                c.record.as_ref().is_some_and(|r| r.pairs().snap.is_some()),
-                                c.passes_filter,
-                                c.unwanted,
-                            )
-                        })
-                        .unwrap_or((false, None, false));
-                    if retained_has_snap && effective_passes == Some(true) && !is_unwanted {
-                        self.record_known_snap_candidate(node_id);
-                        self.enqueue_snap_priority(node_id);
-                    } else if should_update {
-                        self.known_snap_candidates.shift_remove(&node_id);
-                    }
-                } else {
-                    let passes_filter = self.filter.accepts(&node_record);
-                    let mut contact = Contact::new(node, DiscoveryProtocol::Discv5);
-                    contact.passes_filter = Some(passes_filter);
-                    contact.record = Some(node_record);
-                    self.insert_contact(node_id, contact);
-                    if has_snap && passes_filter {
-                        self.record_known_snap_candidate(node_id);
-                        self.enqueue_snap_priority(node_id);
-                    }
-                    METRICS.record_new_discovery().await;
-                }
+    /// Admits records from the signed EIP-1459 DNS tree.
+    async fn do_new_contact_records(&mut self, node_records: Vec<NodeRecord>) {
+        let now = Instant::now();
+        for node_record in node_records {
+            let Some(candidate) = VerifiedCandidate::from_record(node_record) else {
+                continue;
+            };
+            let (_, inserted) = self.admit_candidate(
+                ContactOrigin::Dns,
+                DiscoveryProtocol::Discv5,
+                candidate,
+                now,
+            );
+            if inserted {
+                METRICS.record_new_discovery().await;
             }
         }
+    }
+
+    /// Whether `node_id` must not be dialed: it advertises no TCP port, is unwanted or was
+    /// rejected by the filter, all of which its pool entry remembers whether or not it has
+    /// a routing contact, or its routing contact does not know us.
+    fn is_excluded_from_dialing(&self, node_id: &H256) -> bool {
+        self.connection_pool.get(node_id).is_some_and(|entry| {
+            entry.node.tcp_port == 0 || entry.unwanted || entry.passes_filter == Some(false)
+        }) || self
+            .get_contact_or_replacement(node_id)
+            .is_some_and(|contact| !contact.knows_us)
     }
 
     fn do_peer_count_by_capabilities(&self, capabilities: Vec<Capability>) -> usize {
@@ -2128,33 +2920,40 @@ impl PeerTableServer {
         Some((peers[idx].0, peers[idx].1.clone(), peers[idx].3.clone()))
     }
 
-    fn is_validation_needed(contact: &Contact, revalidation_interval: Duration) -> bool {
-        if contact.disposable {
+    /// Whether `contact` should be pinged over `protocol`: no PING of that protocol is
+    /// still within its deadline, and the protocol has no proof younger than
+    /// `revalidation_interval`.
+    fn is_validation_needed(
+        contact: &Contact,
+        revalidation_interval: Duration,
+        protocol: DiscoveryProtocol,
+        now: Instant,
+    ) -> bool {
+        if contact.disposable || contact.has_pending_ping(protocol, now) {
             return false;
         }
-
-        let sent_ping_ttl = Duration::from_secs(30);
-
-        if contact.has_pending_ping() {
-            // Outstanding ping — only re-ping if it timed out (stale).
-            contact
-                .validation_timestamp
-                .map(|ts| Instant::now().saturating_duration_since(ts) > sent_ping_ttl)
-                .unwrap_or(false)
-        } else {
-            // No pending ping — check if never validated or validation expired.
-            !contact.was_validated()
-                || contact
-                    .validation_timestamp
-                    .map(|ts| Instant::now().saturating_duration_since(ts) > revalidation_interval)
-                    .unwrap_or(false)
+        match contact.live_proof(protocol, now) {
+            None => true,
+            Some(proof) => now.saturating_duration_since(proof.received_at) > revalidation_interval,
         }
     }
 }
 
 pub type PeerTable = ActorRef<PeerTableServer>;
 
-/// Whether `record` is validly signed and its `secp256k1` key belongs to `node_id`.
+/// How a signed record relates to the one already retained for the same node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordOrder {
+    /// There is none yet, or its sequence number is lower.
+    Newer,
+    /// It is the very same record.
+    Same,
+    /// It is older, or claims the same sequence number with other content.
+    Stale,
+}
+
+/// Whether `record` is validly signed under the `v4` identity scheme and its
+/// `secp256k1` key belongs to `node_id`.
 pub(crate) fn is_signed_record_of(record: &NodeRecord, node_id: H256) -> bool {
     let Some(key) = record
         .pairs()
@@ -2166,12 +2965,15 @@ pub(crate) fn is_signed_record_of(record: &NodeRecord, node_id: H256) -> bool {
     let uncompressed = key.serialize_uncompressed();
     // The id comparison is the cheap check, so it runs before the signature check.
     crate::utils::node_id(&ethrex_common::H512::from_slice(&uncompressed[1..])) == node_id
-        && record.verify_signature()
+        && record.verify_v4_identity()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discovery::admission::{
+        MAX_POOL_PER_ENDPOINT_PREFIX, MAX_POOL_PER_SENDER, MAX_POOL_PER_SOURCE_PREFIX,
+    };
     use crate::types::NodeRecordPairs;
     use ethrex_common::H512;
     use std::net::Ipv4Addr;
@@ -2410,11 +3212,29 @@ mod tests {
             NodeRecordPairs {
                 ip: Some(Ipv4Addr::new(127, 0, 0, seed)),
                 udp_port: Some(30303),
+                tcp_port: Some(30303),
                 ..Default::default()
             },
         )
         .unwrap();
         (Node::from_enr(&record).unwrap().node_id(), record)
+    }
+
+    /// Bonds a contact over discv4, as a PING to its endpoint answered by the
+    /// matching PONG does, and returns that endpoint.
+    fn bond_v4(table: &mut PeerTableServer, node_id: H256, now: Instant) -> DiscoveryEndpoint {
+        let endpoint = table.get_contact(&node_id).expect("contact").endpoint();
+        let token = PingToken::V4(H256::repeat_byte(0x77));
+        table
+            .get_contact_mut(&node_id)
+            .expect("contact")
+            .record_ping_sent(token.clone(), endpoint, now);
+        assert!(
+            table
+                .do_record_pong_received(node_id, &token, endpoint, now)
+                .is_some()
+        );
+        endpoint
     }
 
     // --- the filter decides which contacts are dialable ---
@@ -2490,8 +3310,10 @@ mod tests {
         table
             .do_new_contacts(vec![node], DiscoveryProtocol::Discv4)
             .await;
-        table.do_record_enr_request_sent(node_id, request_hash);
-        table.do_record_enr_response_received(node_id, request_hash, record);
+        let now = Instant::now();
+        let endpoint = bond_v4(&mut table, node_id, now);
+        table.do_record_enr_request_sent(node_id, request_hash, endpoint, now);
+        table.do_accept_enr_response(node_id, endpoint, request_hash, record, now);
 
         assert_eq!(
             table.get_contact(&node_id).unwrap().passes_filter,
@@ -2511,8 +3333,10 @@ mod tests {
         table
             .do_new_contacts(vec![node], DiscoveryProtocol::Discv4)
             .await;
-        table.do_record_enr_request_sent(node_id, H256::repeat_byte(0x01));
-        table.do_record_enr_response_received(node_id, H256::repeat_byte(0x02), record);
+        let now = Instant::now();
+        let endpoint = bond_v4(&mut table, node_id, now);
+        table.do_record_enr_request_sent(node_id, H256::repeat_byte(0x01), endpoint, now);
+        table.do_accept_enr_response(node_id, endpoint, H256::repeat_byte(0x02), record, now);
 
         let contact = table.get_contact(&node_id).unwrap();
         assert_eq!(contact.passes_filter, None);
@@ -2535,8 +3359,10 @@ mod tests {
                 DiscoveryProtocol::Discv4,
             )
             .await;
-        table.do_record_enr_request_sent(node_id, request_hash);
-        table.do_record_enr_response_received(node_id, request_hash, other_record);
+        let now = Instant::now();
+        let endpoint = bond_v4(&mut table, node_id, now);
+        table.do_record_enr_request_sent(node_id, request_hash, endpoint, now);
+        table.do_accept_enr_response(node_id, endpoint, request_hash, other_record, now);
 
         let contact = table.get_contact(&node_id).unwrap();
         assert!(
@@ -2560,8 +3386,10 @@ mod tests {
                 DiscoveryProtocol::Discv4,
             )
             .await;
-        table.do_record_enr_request_sent(node_id, request_hash);
-        table.do_record_enr_response_received(node_id, request_hash, forged);
+        let now = Instant::now();
+        let endpoint = bond_v4(&mut table, node_id, now);
+        table.do_record_enr_request_sent(node_id, request_hash, endpoint, now);
+        table.do_accept_enr_response(node_id, endpoint, request_hash, forged, now);
 
         let contact = table.get_contact(&node_id).unwrap();
         assert!(
@@ -2878,5 +3706,1785 @@ mod tests {
         let mut expected = vec![snap_ids[1], snap_ids[2]];
         expected.sort();
         assert_eq!(redialed, expected);
+    }
+
+    // --- correlated PONG processing ---
+
+    /// A node with a valid key at `ip:30303`.
+    fn keyed_node(seed: u64, ip: &str) -> Node {
+        let mut secret = [0u8; 32];
+        secret[24..].copy_from_slice(&seed.saturating_add(1).to_be_bytes());
+        let signer = secp256k1::SecretKey::from_slice(&secret).expect("valid scalar");
+        Node::new(
+            ip.parse().expect("valid address"),
+            30303,
+            30303,
+            crate::utils::public_key_from_signing_key(&signer),
+        )
+    }
+
+    fn contact_at(ip: &str) -> Contact {
+        Contact::new(keyed_node(1, ip), DiscoveryProtocol::Discv4)
+    }
+
+    #[test]
+    fn v4_pong_requires_hash() {
+        let now = Instant::now();
+        let mut contact = contact_at("8.8.8.8");
+        let endpoint = contact.endpoint();
+        let sent = PingToken::V4(H256::repeat_byte(1));
+        contact.record_ping_sent(sent.clone(), endpoint, now);
+
+        assert!(
+            !contact.accept_pong(&PingToken::V4(H256::repeat_byte(2)), endpoint, now),
+            "V4_PONG_HASH: a PONG echoing another PING hash must be rejected"
+        );
+        assert!(
+            contact.pending_ping(DiscoveryProtocol::Discv4).is_some(),
+            "V4_PONG_HASH: a mismatched PONG must leave the legitimate PING pending"
+        );
+        assert!(
+            contact.live_proof(DiscoveryProtocol::Discv4, now).is_none(),
+            "V4_PONG_HASH: a mismatched PONG must not validate the contact"
+        );
+        assert!(
+            contact.accept_pong(&sent, endpoint, now),
+            "V4_PONG_HASH: the matching PONG must still be accepted"
+        );
+    }
+
+    #[test]
+    fn v5_pong_requires_endpoint() {
+        let now = Instant::now();
+        let mut contact = contact_at("8.8.8.8");
+        let endpoint = contact.endpoint();
+        let sent = PingToken::V5(Bytes::from_static(b"12345678"));
+        contact.record_ping_sent(sent.clone(), endpoint, now);
+
+        let other_port = DiscoveryEndpoint::new(endpoint.ip, endpoint.port.wrapping_add(1));
+        let other_ip = DiscoveryEndpoint::new("8.8.4.4".parse().unwrap(), endpoint.port);
+        for wrong in [other_port, other_ip] {
+            assert!(
+                !contact.accept_pong(&sent, wrong, now),
+                "V5_PONG_ENDPOINT: a PONG from another socket must be rejected"
+            );
+        }
+        assert!(
+            contact.live_proof(DiscoveryProtocol::Discv5, now).is_none(),
+            "V5_PONG_ENDPOINT: a PONG from another socket must not validate the contact"
+        );
+        assert!(
+            contact.accept_pong(&sent, endpoint, now),
+            "V5_PONG_ENDPOINT: the PONG from the PING's socket must be accepted"
+        );
+    }
+
+    #[test]
+    fn pong_without_request_expired_or_replayed_is_rejected() {
+        let now = Instant::now();
+        let mut contact = contact_at("8.8.8.8");
+        let endpoint = contact.endpoint();
+        let token = PingToken::V4(H256::repeat_byte(3));
+        assert!(
+            !contact.accept_pong(&token, endpoint, now),
+            "no PING outstanding"
+        );
+
+        contact.record_ping_sent(token.clone(), endpoint, now);
+        let late = now + DiscoveryProtocol::Discv4.ping_response_timeout() + Duration::from_secs(1);
+        assert!(!contact.accept_pong(&token, endpoint, late), "expired");
+        assert!(
+            contact.pending_ping(DiscoveryProtocol::Discv4).is_none(),
+            "an expired PING is removed"
+        );
+
+        contact.record_ping_sent(token.clone(), endpoint, now);
+        assert!(contact.accept_pong(&token, endpoint, now));
+        assert!(!contact.accept_pong(&token, endpoint, now), "replayed");
+    }
+
+    #[test]
+    fn discv4_and_discv5_pings_are_acknowledged_independently() {
+        let now = Instant::now();
+        let mut contact = contact_at("8.8.8.8");
+        let endpoint = contact.endpoint();
+        let v4 = PingToken::V4(H256::repeat_byte(4));
+        let v5 = PingToken::V5(Bytes::from_static(b"abcdefgh"));
+        contact.record_ping_sent(v4.clone(), endpoint, now);
+        contact.record_ping_sent(v5.clone(), endpoint, now);
+
+        assert!(contact.accept_pong(&v5, endpoint, now));
+        assert!(
+            contact.pending_ping(DiscoveryProtocol::Discv4).is_some(),
+            "a discv5 PONG must never consume the discv4 PING"
+        );
+        assert!(contact.live_proof(DiscoveryProtocol::Discv4, now).is_none());
+        assert!(contact.accept_pong(&v4, endpoint, now));
+        assert!(contact.live_proof(DiscoveryProtocol::Discv4, now).is_some());
+    }
+
+    #[test]
+    fn a_new_ping_neither_proves_nor_voids_a_live_proof() {
+        let now = Instant::now();
+        let mut contact = contact_at("8.8.8.8");
+        let endpoint = contact.endpoint();
+        assert!(!contact.was_validated(now));
+        let first = PingToken::V4(H256::repeat_byte(5));
+        contact.record_ping_sent(first.clone(), endpoint, now);
+        assert!(!contact.was_validated(now), "sending a PING proves nothing");
+        assert!(contact.accept_pong(&first, endpoint, now));
+
+        contact.record_ping_sent(PingToken::V4(H256::repeat_byte(6)), endpoint, now);
+        assert!(
+            contact.was_validated(now),
+            "a revalidation PING must not void a live proof"
+        );
+    }
+
+    #[test]
+    fn discv4_proof_lasts_exactly_twelve_hours_for_its_identity_and_ip() {
+        let mut table = table_with(FixedAnswer(true));
+        let now = Instant::now();
+        let node = keyed_node(7, "8.8.8.8");
+        let node_id = node.node_id();
+        let (_, inserted) = table.admit_candidate(
+            ContactOrigin::Configured,
+            DiscoveryProtocol::Discv4,
+            VerifiedCandidate::from_node(node).unwrap(),
+            now,
+        );
+        assert!(inserted);
+        let endpoint = bond_v4(&mut table, node_id, now);
+
+        let at_ttl = now + ENDPOINT_PROOF_TTL;
+        assert!(matches!(
+            table.do_validate_contact(node_id, endpoint.ip, at_ttl),
+            ContactValidation::Valid(_)
+        ));
+        assert!(matches!(
+            table.do_validate_contact(node_id, endpoint.ip, at_ttl + Duration::from_secs(1)),
+            ContactValidation::InvalidContact
+        ));
+        assert!(matches!(
+            table.do_validate_contact(node_id, "8.8.4.4".parse().unwrap(), now),
+            ContactValidation::IpMismatch
+        ));
+        assert!(matches!(
+            table.do_validate_contact(H256::repeat_byte(9), endpoint.ip, now),
+            ContactValidation::UnknownContact
+        ));
+    }
+
+    #[test]
+    fn an_endpoint_change_voids_proofs_and_socket_bound_requests() {
+        let now = Instant::now();
+        let mut contact = contact_at("8.8.8.8");
+        let endpoint = contact.endpoint();
+        let token = PingToken::V4(H256::repeat_byte(8));
+        contact.record_ping_sent(token.clone(), endpoint, now);
+        assert!(contact.accept_pong(&token, endpoint, now));
+
+        // A port change keeps the discv4 bond (keyed by IP) but voids pending requests.
+        let mut moved = contact.node.clone();
+        moved.udp_port = 30304;
+        contact.record_ping_sent(PingToken::V4(H256::repeat_byte(9)), endpoint, now);
+        contact.move_endpoint(moved);
+        assert!(contact.pending_ping(DiscoveryProtocol::Discv4).is_none());
+        assert!(contact.live_proof(DiscoveryProtocol::Discv4, now).is_some());
+
+        // An IP change voids the bond too.
+        let mut moved = contact.node.clone();
+        moved.ip = "8.8.4.4".parse().unwrap();
+        contact.move_endpoint(moved);
+        assert!(contact.live_proof(DiscoveryProtocol::Discv4, now).is_none());
+    }
+
+    #[test]
+    fn enr_response_requires_request() {
+        let mut table = table_with(FixedAnswer(true));
+        let (node_id, record) = record_for(12, 1);
+        let node = Node::from_enr(&record).unwrap();
+        let now = Instant::now();
+        table.admit_candidate(
+            ContactOrigin::Configured,
+            DiscoveryProtocol::Discv4,
+            VerifiedCandidate::from_node(node).unwrap(),
+            now,
+        );
+        let endpoint = bond_v4(&mut table, node_id, now);
+
+        // A request is outstanding, but the response echoes another hash.
+        table.do_record_enr_request_sent(node_id, H256::repeat_byte(0x01), endpoint, now);
+        assert!(
+            !table.do_accept_enr_response(
+                node_id,
+                endpoint,
+                H256::repeat_byte(0x02),
+                record.clone(),
+                now
+            ),
+            "V4_ENR_CORRELATION: a response to another request must be rejected"
+        );
+        assert!(
+            table.get_contact(&node_id).unwrap().record.is_none(),
+            "V4_ENR_CORRELATION: a response to another request must not be stored"
+        );
+        // From another socket.
+        let other = DiscoveryEndpoint::new(endpoint.ip, endpoint.port.wrapping_add(1));
+        assert!(
+            !table.do_accept_enr_response(
+                node_id,
+                other,
+                H256::repeat_byte(0x01),
+                record.clone(),
+                now
+            ),
+            "V4_ENR_CORRELATION: a response from another socket must be rejected"
+        );
+        // Too late.
+        let late = now + ENR_REQUEST_TIMEOUT + Duration::from_secs(1);
+        assert!(
+            !table.do_accept_enr_response(
+                node_id,
+                endpoint,
+                H256::repeat_byte(0x01),
+                record.clone(),
+                late
+            ),
+            "V4_ENR_CORRELATION: a response after the deadline must be rejected"
+        );
+        // Nothing outstanding any more.
+        assert!(
+            !table.do_accept_enr_response(
+                node_id,
+                endpoint,
+                H256::repeat_byte(0x01),
+                record.clone(),
+                now
+            ),
+            "V4_ENR_CORRELATION: a response without a request must be rejected"
+        );
+
+        // A fresh request is answered exactly once.
+        table.do_record_enr_request_sent(node_id, H256::repeat_byte(0x03), endpoint, now);
+        assert!(table.do_accept_enr_response(
+            node_id,
+            endpoint,
+            H256::repeat_byte(0x03),
+            record.clone(),
+            now
+        ));
+        assert!(
+            !table.do_accept_enr_response(node_id, endpoint, H256::repeat_byte(0x03), record, now),
+            "V4_ENR_CORRELATION: a replayed response must be rejected"
+        );
+    }
+
+    #[test]
+    fn enr_responses_never_go_back_in_sequence() {
+        let mut table = table_with(FixedAnswer(true));
+        let (node_id, newer) = record_for(13, 5);
+        let (_, older) = record_for(13, 4);
+        let now = Instant::now();
+        table.admit_candidate(
+            ContactOrigin::Configured,
+            DiscoveryProtocol::Discv4,
+            VerifiedCandidate::from_node(Node::from_enr(&newer).unwrap()).unwrap(),
+            now,
+        );
+        let endpoint = bond_v4(&mut table, node_id, now);
+        table.do_record_enr_request_sent(node_id, H256::repeat_byte(1), endpoint, now);
+        assert!(table.do_accept_enr_response(
+            node_id,
+            endpoint,
+            H256::repeat_byte(1),
+            newer.clone(),
+            now
+        ));
+
+        table.do_record_enr_request_sent(node_id, H256::repeat_byte(2), endpoint, now);
+        assert!(!table.do_accept_enr_response(node_id, endpoint, H256::repeat_byte(2), older, now));
+        assert_eq!(
+            table
+                .get_contact(&node_id)
+                .unwrap()
+                .record
+                .as_ref()
+                .map(|r| r.seq),
+            Some(5)
+        );
+
+        // The identical record again is idempotent.
+        table.do_record_enr_request_sent(node_id, H256::repeat_byte(3), endpoint, now);
+        assert!(table.do_accept_enr_response(node_id, endpoint, H256::repeat_byte(3), newer, now));
+    }
+
+    #[test]
+    fn a_rejected_request_does_not_block_the_next_one() {
+        let now = Instant::now();
+        let mut contact = contact_at("8.8.8.8");
+        let endpoint = contact.endpoint();
+        contact.record_enr_request_sent(H256::repeat_byte(1), endpoint, now);
+        assert!(contact.has_pending_enr_request(now));
+        assert!(
+            !contact.has_pending_enr_request(now + ENR_REQUEST_TIMEOUT + Duration::from_secs(1))
+        );
+    }
+
+    // --- provenance-aware admission ---
+
+    fn referral_from(sender_seed: u8, source: &str) -> ContactOrigin {
+        ContactOrigin::referral(H256::repeat_byte(sender_seed), source.parse().unwrap())
+    }
+
+    /// A public candidate in its own /24 for every `i`.
+    fn public_candidate(i: u32) -> VerifiedCandidate {
+        let [_, a, b, c] = (i + 1).to_be_bytes();
+        VerifiedCandidate::from_node(keyed_node(
+            u64::from(i).saturating_add(1000),
+            &format!("{}.{b}.{c}.1", 11u8.saturating_add(a)),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn pool_limits_referrer() {
+        let mut table = table_with(FixedAnswer(true));
+        let origin = referral_from(1, "8.8.8.8");
+        let now = Instant::now();
+        let mut admitted = 0usize;
+        for i in 0..40u32 {
+            if table
+                .admit_candidate(origin, DiscoveryProtocol::Discv5, public_candidate(i), now)
+                .0
+                .is_some()
+            {
+                admitted += 1;
+            }
+        }
+        assert_eq!(
+            admitted, MAX_POOL_PER_SENDER,
+            "POOL_REFERRER_LIMIT: one referrer must keep at most {MAX_POOL_PER_SENDER} referrals"
+        );
+        assert_eq!(
+            table.pool_counters.sender_count(&H256::repeat_byte(1)),
+            MAX_POOL_PER_SENDER,
+            "POOL_REFERRER_LIMIT: the counter must match the resident referrals"
+        );
+        // Another referrer still has room.
+        assert!(
+            table
+                .admit_candidate(
+                    referral_from(2, "9.9.9.9"),
+                    DiscoveryProtocol::Discv5,
+                    public_candidate(100),
+                    now
+                )
+                .0
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn pool_limits_source_and_endpoint_prefixes() {
+        let mut table = table_with(FixedAnswer(true));
+        let now = Instant::now();
+        // Many referrers on one source /24.
+        let mut admitted = 0usize;
+        for i in 0..70u32 {
+            let sender = u8::try_from(i % 250).unwrap().saturating_add(1);
+            let origin = ContactOrigin::referral(
+                H256::from_low_u64_be(u64::from(sender)),
+                format!("8.8.8.{sender}").parse().unwrap(),
+            );
+            if table
+                .admit_candidate(origin, DiscoveryProtocol::Discv5, public_candidate(i), now)
+                .0
+                .is_some()
+            {
+                admitted += 1;
+            }
+        }
+        assert_eq!(admitted, MAX_POOL_PER_SOURCE_PREFIX);
+
+        // Many advertised endpoints in one /24, from distinct sources.
+        let mut table = table_with(FixedAnswer(true));
+        let mut admitted = 0usize;
+        for i in 0..70u64 {
+            let [_, _, _, _, _, _, b, c] = i.to_be_bytes();
+            let origin = ContactOrigin::referral(
+                H256::from_low_u64_be(i.saturating_add(1)),
+                format!("9.{b}.{c}.1").parse().unwrap(),
+            );
+            let host = u8::try_from(i % 250).unwrap();
+            let candidate =
+                VerifiedCandidate::from_node(keyed_node(i + 5000, &format!("1.1.1.{host}")))
+                    .unwrap();
+            if table
+                .admit_candidate(origin, DiscoveryProtocol::Discv5, candidate, now)
+                .0
+                .is_some()
+            {
+                admitted += 1;
+            }
+        }
+        assert_eq!(admitted, MAX_POOL_PER_ENDPOINT_PREFIX);
+    }
+
+    #[test]
+    fn referrals_cannot_introduce_local_targets_from_public_peers() {
+        let mut table = table_with(FixedAnswer(true));
+        let now = Instant::now();
+        let origin = referral_from(1, "8.8.8.8");
+        for target in ["127.0.0.1", "10.0.0.1", "192.168.0.1"] {
+            let candidate = VerifiedCandidate::from_node(keyed_node(1, target)).unwrap();
+            assert!(
+                table
+                    .admit_candidate(origin, DiscoveryProtocol::Discv5, candidate, now)
+                    .0
+                    .is_none(),
+                "{target} must be refused"
+            );
+        }
+        assert!(table.connection_pool.is_empty());
+        // A private deployment learns private endpoints from private peers.
+        let private_origin = referral_from(2, "10.0.0.7");
+        let candidate = VerifiedCandidate::from_node(keyed_node(2, "10.0.0.1")).unwrap();
+        assert!(
+            table
+                .admit_candidate(private_origin, DiscoveryProtocol::Discv5, candidate, now)
+                .0
+                .is_some()
+        );
+    }
+
+    /// Keys whose node ids all fall in the farthest bucket of a table whose local
+    /// id is zero.
+    fn farthest_bucket_nodes(count: usize, ip: impl Fn(usize) -> String) -> Vec<Node> {
+        let mut nodes = Vec::new();
+        let mut seed = 0u64;
+        while nodes.len() < count {
+            seed += 1;
+            let node = keyed_node(seed, &ip(nodes.len()));
+            if node.node_id().as_bytes()[0] & 0x80 != 0 {
+                nodes.push(node);
+            }
+        }
+        nodes
+    }
+
+    #[test]
+    fn bucket_limits_prefix() {
+        let mut table = table_with(FixedAnswer(true));
+        let now = Instant::now();
+        let nodes = farthest_bucket_nodes(8, |i| format!("1.2.3.{}", i + 1));
+        for node in nodes {
+            table.admit_candidate(
+                ContactOrigin::Configured,
+                DiscoveryProtocol::Discv4,
+                VerifiedCandidate::from_node(node).unwrap(),
+                now,
+            );
+        }
+        let bucket = &table.buckets[NUMBER_OF_BUCKETS - 1];
+        assert_eq!(
+            bucket.contacts.len() + bucket.replacements.len(),
+            MAX_BUCKET_PER_PREFIX,
+            "BUCKET_PREFIX_LIMIT: one network must hold at most {MAX_BUCKET_PER_PREFIX} bucket entries"
+        );
+        assert_eq!(
+            table.connection_pool.len(),
+            8,
+            "BUCKET_PREFIX_LIMIT: candidates refused by the bucket must stay pool-eligible"
+        );
+    }
+
+    #[test]
+    fn bucket_limits_referrer() {
+        let mut table = table_with(FixedAnswer(true));
+        let now = Instant::now();
+        let origin = referral_from(1, "8.8.8.8");
+        let nodes = farthest_bucket_nodes(6, |i| format!("{}.2.3.1", i + 20));
+        for node in nodes {
+            table.admit_candidate(
+                origin,
+                DiscoveryProtocol::Discv4,
+                VerifiedCandidate::from_node(node).unwrap(),
+                now,
+            );
+        }
+        let bucket = &table.buckets[NUMBER_OF_BUCKETS - 1];
+        assert_eq!(
+            bucket.contacts.len() + bucket.replacements.len(),
+            MAX_BUCKET_PER_SENDER
+        );
+    }
+
+    /// Where `ip` is counted, derived here rather than by the production key: private and
+    /// loopback hosts one by one, public addresses by /24.
+    fn location(ip: IpAddr) -> String {
+        let IpAddr::V4(v4) = ip else {
+            panic!("these fixtures are IPv4");
+        };
+        let [a, b, c, _] = v4.octets();
+        if v4.is_private() || v4.is_loopback() {
+            v4.to_string()
+        } else {
+            format!("{a}.{b}.{c}.0/24")
+        }
+    }
+
+    /// Occupancy recounted from the live entries alone: per referrer, per source and per
+    /// advertised location.
+    type Occupancy = [std::collections::HashMap<String, usize>; 3];
+
+    fn recount<'a>(entries: impl Iterator<Item = (&'a ContactOrigin, IpAddr)>) -> Occupancy {
+        let mut occupancy = Occupancy::default();
+        for (origin, ip) in entries {
+            let (sender, source) = match origin {
+                ContactOrigin::Referral { sender, source } => (Some(*sender), Some(*source)),
+                ContactOrigin::Direct { source, .. } => (None, Some(*source)),
+                ContactOrigin::Configured | ContactOrigin::Dns => (None, None),
+            };
+            let keys = [
+                sender.map(|id| format!("{id:#x}")),
+                source.map(location),
+                Some(location(ip)),
+            ];
+            for (counts, key) in occupancy.iter_mut().zip(keys) {
+                if let Some(key) = key {
+                    *counts.entry(key).or_default() += 1;
+                }
+            }
+        }
+        occupancy
+    }
+
+    /// Checks every admission bound against a recount of the live table.
+    fn assert_occupancy_within_bounds(table: &PeerTableServer) {
+        let within = |occupancy: &Occupancy, limits: [usize; 3], place: &str| {
+            for (counts, limit) in occupancy.iter().zip(limits) {
+                for (key, count) in counts {
+                    assert!(*count <= limit, "{place}: {key} holds {count} of {limit}");
+                }
+            }
+        };
+        assert!(table.connection_pool.len() <= 10_000);
+        let pool = recount(
+            table
+                .connection_pool
+                .values()
+                .map(|entry| (&entry.origin, entry.node.ip)),
+        );
+        within(&pool, [32, 64, 64], "pool");
+        assert_eq!(
+            table.pool_counters.key_count(),
+            pool.iter().map(|counts| counts.len()).sum::<usize>(),
+            "the incremental counters track exactly the live keys"
+        );
+        for (index, bucket) in table.buckets.iter().enumerate() {
+            assert!(bucket.contacts.len() <= 16 && bucket.replacements.len() <= 10);
+            let contacts = || bucket.contacts.iter().chain(bucket.replacements.iter());
+            within(
+                &recount(contacts().map(|(_, c)| (&c.origin, c.node.ip))),
+                [2, 4, 4],
+                &format!("bucket {index}"),
+            );
+            assert!(contacts().all(|(id, _)| table.connection_pool.contains_key(id)));
+        }
+    }
+
+    /// A distinct node at `ip` whose key is not a curve point, which admission has no
+    /// reason to look at once a candidate is verified.
+    fn bare_node(seed: u32, ip: IpAddr) -> Node {
+        Node::new(ip, 30303, 30303, H512::from_low_u64_be(u64::from(seed) + 1))
+    }
+
+    /// Fills the pool through admission with nodes that contacted us themselves, each
+    /// from its own private host, and marks them proven if `validated`.
+    fn fill_pool(table: &mut PeerTableServer, validated: bool, now: Instant) {
+        for i in 0..u32::try_from(MAX_CONNECTION_POOL_SIZE).unwrap() {
+            let [_, a, b, c] = i.to_be_bytes();
+            let node = bare_node(i, Ipv4Addr::new(10, a, b, c).into());
+            let origin = ContactOrigin::direct(node.node_id(), node.ip);
+            let (_, inserted) = table.admit_candidate(
+                origin,
+                DiscoveryProtocol::Discv4,
+                VerifiedCandidate::assume_verified(node),
+                now,
+            );
+            assert!(inserted, "node {i} must be admitted");
+        }
+        if validated {
+            for entry in table.connection_pool.values_mut() {
+                entry.validated_at = Some(now);
+            }
+        }
+        assert_eq!(table.connection_pool.len(), MAX_CONNECTION_POOL_SIZE);
+        assert_occupancy_within_bounds(table);
+    }
+
+    #[test]
+    fn pool_preserves_verified_entries() {
+        let mut table = table_with(FixedAnswer(true));
+        let now = Instant::now();
+        fill_pool(&mut table, true, now);
+        let before: Vec<H256> = table.connection_pool.keys().copied().collect();
+
+        let newcomer = keyed_node(77, "10.200.0.1");
+        let origin = ContactOrigin::direct(newcomer.node_id(), newcomer.ip);
+        let candidate = VerifiedCandidate::from_node(newcomer).unwrap();
+        let (retained, inserted) =
+            table.admit_candidate(origin, DiscoveryProtocol::Discv4, candidate.clone(), now);
+        assert!(
+            retained.is_none() && !inserted,
+            "POOL_VERIFIED_EVICTION: a full pool of verified entries must refuse a newcomer"
+        );
+        assert_eq!(table.connection_pool.len(), MAX_CONNECTION_POOL_SIZE);
+        assert!(
+            before
+                .iter()
+                .all(|id| table.connection_pool.contains_key(id)),
+            "POOL_VERIFIED_EVICTION: no verified entry may be evicted for an unverified one"
+        );
+
+        // The protection lasts exactly as long as the proofs behind it.
+        assert!(
+            !table
+                .admit_candidate(
+                    origin,
+                    DiscoveryProtocol::Discv4,
+                    candidate.clone(),
+                    now + ENDPOINT_PROOF_TTL
+                )
+                .1
+        );
+        let expired = now + ENDPOINT_PROOF_TTL + Duration::from_secs(1);
+        assert!(
+            table
+                .admit_candidate(origin, DiscoveryProtocol::Discv4, candidate, expired)
+                .1,
+            "an entry whose proof expired must make room"
+        );
+        assert_eq!(table.connection_pool.len(), MAX_CONNECTION_POOL_SIZE);
+        assert_occupancy_within_bounds(&table);
+    }
+
+    #[test]
+    fn unverified_referral_cannot_evict_live_entries() {
+        let mut table = table_with(FixedAnswer(true));
+        let now = Instant::now();
+        fill_pool(&mut table, false, now);
+
+        let referral = referral_from(3, "10.254.0.1");
+        let candidate = VerifiedCandidate::from_node(keyed_node(88, "10.201.0.1")).unwrap();
+        assert!(
+            table
+                .admit_candidate(referral, DiscoveryProtocol::Discv5, candidate.clone(), now)
+                .0
+                .is_none(),
+            "a referral must not evict a live unverified entry"
+        );
+        // Once those entries outlive their unverified lifetime, they make room.
+        let later = now + crate::discovery::admission::UNVERIFIED_POOL_TTL;
+        assert!(
+            table
+                .admit_candidate(referral, DiscoveryProtocol::Discv5, candidate, later)
+                .0
+                .is_some()
+        );
+        assert_eq!(table.connection_pool.len(), MAX_CONNECTION_POOL_SIZE);
+        assert_occupancy_within_bounds(&table);
+    }
+
+    #[test]
+    fn concentrated_claims_stay_within_every_bound_up_to_a_full_pool() {
+        let mut table = table_with(FixedAnswer(true));
+        let now = Instant::now();
+        let mut admit = |seed: u32, ip: IpAddr, origin: ContactOrigin| {
+            let candidate = VerifiedCandidate::assume_verified(bare_node(seed, ip));
+            table
+                .admit_candidate(origin, DiscoveryProtocol::Discv5, candidate, now)
+                .1
+        };
+        let public = |i: u32| -> IpAddr {
+            let [_, a, b, c] = i.to_be_bytes();
+            Ipv4Addr::new(a + 11, b, c, 1).into()
+        };
+        let mut admitted = [0usize; 4];
+        for i in 0..500u32 {
+            // One referrer naming many networks.
+            admitted[0] += usize::from(admit(i, public(i), referral_from(1, "8.8.8.8")));
+            // Many referrers on one network naming many networks.
+            let neighbour = ContactOrigin::referral(
+                H256::from_low_u64_be(u64::from(i) + 1000),
+                Ipv4Addr::new(9, 9, 9, u8::try_from(i % 250).unwrap()).into(),
+            );
+            admitted[1] += usize::from(admit(i + 1000, public(i + 1000), neighbour));
+            // Many unrelated nodes on one advertised network.
+            let host = Ipv4Addr::new(7, 7, 7, u8::try_from(i % 250).unwrap());
+            let unrelated = ContactOrigin::referral(
+                H256::from_low_u64_be(u64::from(i) + 2000),
+                public(i + 2000),
+            );
+            admitted[2] += usize::from(admit(i + 2000, host.into(), unrelated));
+            // One private host under many identities.
+            let lan_host: IpAddr = Ipv4Addr::new(192, 168, 1, 9).into();
+            let identity = ContactOrigin::direct(bare_node(i + 3000, lan_host).node_id(), lan_host);
+            admitted[3] += usize::from(admit(i + 3000, lan_host, identity));
+        }
+        assert_eq!(admitted, [32, 64, 64, 64]);
+
+        // Unrelated nodes fill what is left; the pool stays full and within bounds.
+        for i in 10_000..22_000u32 {
+            let ip = public(i);
+            admit(i, ip, ContactOrigin::direct(bare_node(i, ip).node_id(), ip));
+        }
+        assert_eq!(table.connection_pool.len(), MAX_CONNECTION_POOL_SIZE);
+        assert_occupancy_within_bounds(&table);
+    }
+
+    #[test]
+    fn one_private_host_cannot_fill_a_bucket() {
+        for host in ["192.168.1.9", "fd00::9", "127.0.0.1"] {
+            let mut table = table_with(FixedAnswer(true));
+            let now = Instant::now();
+            for node in farthest_bucket_nodes(20, |_| host.to_string()) {
+                let origin = ContactOrigin::direct(node.node_id(), node.ip);
+                table.admit_candidate(
+                    origin,
+                    DiscoveryProtocol::Discv4,
+                    VerifiedCandidate::from_node(node).unwrap(),
+                    now,
+                );
+            }
+            let bucket = &table.buckets[NUMBER_OF_BUCKETS - 1];
+            assert_eq!(
+                bucket.contacts.len() + bucket.replacements.len(),
+                MAX_BUCKET_PER_PREFIX,
+                "{host} must not take a bucket over with many identities"
+            );
+        }
+    }
+
+    #[test]
+    fn a_flat_private_network_fills_buckets_freely() {
+        let mut table = table_with(FixedAnswer(true));
+        let now = Instant::now();
+        let total = MAX_NODES_PER_BUCKET + MAX_REPLACEMENTS_PER_BUCKET;
+        for node in farthest_bucket_nodes(total, |i| format!("172.16.0.{}", i + 1)) {
+            let origin = ContactOrigin::direct(node.node_id(), node.ip);
+            table.admit_candidate(
+                origin,
+                DiscoveryProtocol::Discv4,
+                VerifiedCandidate::from_node(node).unwrap(),
+                now,
+            );
+        }
+        let bucket = &table.buckets[NUMBER_OF_BUCKETS - 1];
+        assert_eq!(bucket.contacts.len(), MAX_NODES_PER_BUCKET);
+        assert_eq!(bucket.replacements.len(), MAX_REPLACEMENTS_PER_BUCKET);
+        assert_eq!(table.connection_pool.len(), total);
+    }
+
+    #[test]
+    fn expired_entries_are_pruned_and_counters_follow() {
+        let mut table = table_with(FixedAnswer(true));
+        let now = Instant::now();
+        for i in 0..10u32 {
+            table.admit_candidate(
+                referral_from(1, "8.8.8.8"),
+                DiscoveryProtocol::Discv5,
+                public_candidate(i),
+                now,
+            );
+        }
+        assert_eq!(table.connection_pool.len(), 10);
+        assert!(table.pool_counters.key_count() > 0);
+        table.expire_pool_entries(now + crate::discovery::admission::UNVERIFIED_POOL_TTL);
+        assert!(table.connection_pool.is_empty());
+        assert_eq!(table.pool_counters.key_count(), 0);
+        assert!(
+            table.iter_contacts().next().is_none(),
+            "routing contacts leave with their pool entry"
+        );
+    }
+
+    #[test]
+    fn repeated_referrals_neither_refresh_nor_move_attribution() {
+        let mut table = table_with(FixedAnswer(true));
+        let now = Instant::now();
+        let candidate = public_candidate(1);
+        let node_id = candidate.node_id();
+        table.admit_candidate(
+            referral_from(1, "8.8.8.8"),
+            DiscoveryProtocol::Discv5,
+            candidate.clone(),
+            now,
+        );
+        let later = now + Duration::from_secs(60);
+        table.admit_candidate(
+            referral_from(2, "9.9.9.9"),
+            DiscoveryProtocol::Discv5,
+            candidate,
+            later,
+        );
+        let entry = table.connection_pool.get(&node_id).unwrap();
+        assert_eq!(entry.unverified_since, now);
+        assert_eq!(entry.origin.referrer(), Some(H256::repeat_byte(1)));
+        assert_eq!(table.pool_counters.sender_count(&H256::repeat_byte(2)), 0);
+    }
+
+    #[test]
+    fn a_newer_record_moves_the_endpoint_and_its_accounting() {
+        let mut table = table_with(FixedAnswer(true));
+        let now = Instant::now();
+        let signer = secp256k1::SecretKey::from_slice(&[21u8; 32]).unwrap();
+        let record_at = |seq: u64, ip: Ipv4Addr| {
+            NodeRecord::from_pairs(
+                seq,
+                &signer,
+                NodeRecordPairs {
+                    ip: Some(ip),
+                    udp_port: Some(30303),
+                    tcp_port: Some(30303),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let first =
+            VerifiedCandidate::from_record(record_at(1, Ipv4Addr::new(1, 1, 1, 1))).unwrap();
+        let node_id = first.node_id();
+        table.admit_candidate(ContactOrigin::Dns, DiscoveryProtocol::Discv5, first, now);
+        let endpoint = bond_v4(&mut table, node_id, now);
+        assert!(table.get_contact(&node_id).unwrap().was_validated(now));
+
+        let moved =
+            VerifiedCandidate::from_record(record_at(2, Ipv4Addr::new(2, 2, 2, 2))).unwrap();
+        let retained = table
+            .admit_candidate(
+                referral_from(1, "8.8.8.8"),
+                DiscoveryProtocol::Discv5,
+                moved,
+                now,
+            )
+            .0
+            .unwrap();
+        assert_eq!(retained.node.ip, "2.2.2.2".parse::<IpAddr>().unwrap());
+        let contact = table.get_contact(&node_id).unwrap();
+        assert!(
+            !contact.was_validated(now),
+            "a moved endpoint must be validated afresh"
+        );
+        assert_ne!(contact.endpoint(), endpoint);
+        let count_at = |ip: &str| {
+            let key = DiversityKey::of(ip.parse().unwrap());
+            table.pool_counters.endpoint_count(&key)
+        };
+        assert_eq!(count_at("1.1.1.1"), 0);
+        assert_eq!(count_at("2.2.2.2"), 1);
+
+        // A stale record never moves it back, and lookups get the retained endpoint.
+        let stale =
+            VerifiedCandidate::from_record(record_at(1, Ipv4Addr::new(1, 1, 1, 1))).unwrap();
+        let retained = table
+            .admit_candidate(
+                referral_from(1, "8.8.8.8"),
+                DiscoveryProtocol::Discv5,
+                stale,
+                now,
+            )
+            .0
+            .unwrap();
+        assert_eq!(retained.node.ip, "2.2.2.2".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn a_filter_rejection_survives_the_loss_of_bucket_membership() {
+        let mut table = table_with(FixedAnswer(false));
+        let (node_id, record) = record_for(30, 1);
+        let now = Instant::now();
+        table.admit_candidate(
+            ContactOrigin::Dns,
+            DiscoveryProtocol::Discv5,
+            VerifiedCandidate::from_record(record).unwrap(),
+            now,
+        );
+        let idx = table.bucket_for(&node_id).unwrap();
+        assert!(table.buckets[idx].remove_any(&node_id));
+        assert!(table.connection_pool.contains_key(&node_id));
+        assert!(
+            table.do_get_contact_to_initiate().is_none(),
+            "a rejected pool entry must never be dialed"
+        );
+    }
+
+    #[test]
+    fn a_validated_replacement_is_never_evicted_by_an_unverified_newcomer() {
+        let now = Instant::now();
+        let mut bucket = KBucket::default();
+        for i in 0..MAX_NODES_PER_BUCKET {
+            let (id, c) = dummy_contact(u8::try_from(i).unwrap());
+            bucket.insert(id, c);
+        }
+        for i in 0..MAX_REPLACEMENTS_PER_BUCKET {
+            let node = keyed_node(u64::try_from(i).unwrap() + 300, "8.8.8.8");
+            let mut contact = Contact::new(node.clone(), DiscoveryProtocol::Discv4);
+            let token = PingToken::V4(H256::repeat_byte(1));
+            contact.record_ping_sent(token.clone(), contact.endpoint(), now);
+            assert!(contact.accept_pong(&token, contact.endpoint(), now));
+            assert!(bucket.insert_replacement(node.node_id(), contact, now));
+        }
+        let (newcomer_id, newcomer) = dummy_contact(200);
+        assert!(!bucket.insert_replacement(newcomer_id, newcomer, now));
+        assert_eq!(bucket.replacements.len(), MAX_REPLACEMENTS_PER_BUCKET);
+        assert!(
+            bucket
+                .replacements
+                .iter()
+                .all(|(_, c)| c.was_validated(now))
+        );
+    }
+
+    #[test]
+    fn a_pooled_node_gets_a_routing_contact_once_it_contacts_us() {
+        let mut table = table_with(FixedAnswer(true));
+        let now = Instant::now();
+        let referral = referral_from(1, "8.8.8.8");
+        let nodes = farthest_bucket_nodes(3, |i| format!("{}.2.3.1", i + 40));
+        for node in &nodes {
+            table.admit_candidate(
+                referral,
+                DiscoveryProtocol::Discv4,
+                VerifiedCandidate::from_node(node.clone()).unwrap(),
+                now,
+            );
+        }
+        // The bucket kept the referrer's quota; the third referral is pool-only.
+        let pooled = &nodes[2];
+        let pooled_id = pooled.node_id();
+        assert!(table.connection_pool.contains_key(&pooled_id));
+        assert!(!table.contact_exists(&pooled_id));
+
+        // It then pings us from another port: it becomes a routing contact at the
+        // endpoint it contacted us from, attributed to itself, and can be bonded.
+        let mut observed = pooled.clone();
+        observed.udp_port = 30400;
+        let (retained, inserted) = table.admit_candidate(
+            ContactOrigin::direct(pooled_id, observed.ip),
+            DiscoveryProtocol::Discv4,
+            VerifiedCandidate::from_node(observed.clone()).unwrap(),
+            now,
+        );
+        assert!(!inserted, "the node was already pooled");
+        assert_eq!(retained.unwrap().node.udp_port, 30400);
+        let contact = table.get_contact(&pooled_id).expect("routing contact");
+        assert_eq!(contact.endpoint(), DiscoveryEndpoint::of_node(&observed));
+        assert!(contact.origin.referrer().is_none());
+        let endpoint = bond_v4(&mut table, pooled_id, now);
+        assert_eq!(endpoint.port, 30400);
+        // Pool accounting still belongs to the original referral.
+        assert_eq!(
+            table
+                .connection_pool
+                .get(&pooled_id)
+                .unwrap()
+                .origin
+                .referrer(),
+            Some(H256::repeat_byte(1))
+        );
+        assert_eq!(table.pool_counters.sender_count(&H256::repeat_byte(1)), 3);
+    }
+
+    /// Signed records, at sequence number `seq`, for nodes in the farthest bucket, the
+    /// `i`-th one on network `60 + i`, each with the seed of its owner's key.
+    fn farthest_bucket_records(count: usize, seq: u64) -> Vec<(u8, NodeRecord)> {
+        let mut records = Vec::new();
+        let mut seed = 0u8;
+        while records.len() < count {
+            seed += 1;
+            let network = u8::try_from(records.len()).unwrap() + 60;
+            let record = signed_record(
+                seed,
+                seq,
+                NodeRecordPairs {
+                    ip: Some(Ipv4Addr::new(network, 2, 3, 1)),
+                    udp_port: Some(30303),
+                    tcp_port: Some(30303),
+                    snap: Some(vec![1]),
+                    ..Default::default()
+                },
+            );
+            if record.node_id().unwrap().as_bytes()[0] & 0x80 != 0 {
+                records.push((seed, record));
+            }
+        }
+        records
+    }
+
+    fn signed_record(seed: u8, seq: u64, pairs: NodeRecordPairs) -> NodeRecord {
+        let signer = secp256k1::SecretKey::from_slice(&[seed; 32]).unwrap();
+        NodeRecord::from_pairs(seq, &signer, pairs).unwrap()
+    }
+
+    /// `record` edited by its owner, whose key is `[seed; 32]`.
+    fn edited(
+        record: &NodeRecord,
+        seed: u8,
+        edit: impl FnOnce(&mut NodeRecordPairs),
+    ) -> NodeRecord {
+        let signer = secp256k1::SecretKey::from_slice(&[seed; 32]).unwrap();
+        let mut record = record.clone();
+        record.edit(&signer, edit).unwrap();
+        record
+    }
+
+    /// Admits `record` as learned with `origin` and returns its owner's id.
+    fn admit_record(
+        table: &mut PeerTableServer,
+        origin: ContactOrigin,
+        record: &NodeRecord,
+        now: Instant,
+    ) -> H256 {
+        table.admit_candidate(
+            origin,
+            DiscoveryProtocol::Discv5,
+            VerifiedCandidate::from_record(record.clone()).unwrap(),
+            now,
+        );
+        record.node_id().unwrap()
+    }
+
+    /// A table holding a signed referral in its pool that has no routing contact, because
+    /// its referrer already holds its share of the bucket. Also returns the referral's
+    /// record, at sequence number 5, and the seed of its owner's key.
+    fn table_with_pool_only_referral(now: Instant) -> (PeerTableServer, u8, NodeRecord) {
+        let mut table = table_with(FixedAnswer(true));
+        let records = farthest_bucket_records(3, 5);
+        for (_, record) in &records {
+            admit_record(&mut table, referral_from(1, "8.8.8.8"), record, now);
+        }
+        let (seed, pooled) = records[2].clone();
+        let node_id = pooled.node_id().unwrap();
+        assert!(table.connection_pool.contains_key(&node_id));
+        assert!(!table.contact_exists(&node_id));
+        (table, seed, pooled)
+    }
+
+    #[test]
+    fn a_restored_contact_carries_the_exact_pooled_record() {
+        let now = Instant::now();
+        let (mut table, seed, pooled) = table_with_pool_only_referral(now);
+        let node = Node::from_enr(&pooled).unwrap();
+        let node_id = node.node_id();
+
+        // A bare PING restores the contact with everything the pool knows.
+        let (retained, inserted) = table.do_insert_if_new(node, DiscoveryProtocol::Discv4, now);
+        assert!(retained.is_some() && !inserted);
+        let contact = table.get_contact(&node_id).expect("routing contact");
+        assert_eq!(contact.record.as_ref(), Some(&pooled));
+        assert_eq!(contact.passes_filter, Some(true));
+        let held = |table: &PeerTableServer| {
+            let pool = table.connection_pool.get(&node_id).unwrap();
+            let contact = table.get_contact(&node_id).unwrap();
+            assert_eq!(pool.record, contact.record, "pool and contact agree");
+            pool.record.clone().unwrap()
+        };
+
+        // A conflicting record at the same sequence number changes neither.
+        let conflicting = signed_record(
+            seed,
+            5,
+            NodeRecordPairs {
+                ip: Some(Ipv4Addr::new(66, 6, 6, 6)),
+                udp_port: Some(30303),
+                ..Default::default()
+            },
+        );
+        admit_record(&mut table, ContactOrigin::Dns, &conflicting, now);
+        assert_eq!(held(&table), pooled);
+
+        // A newer one replaces both.
+        let newer = edited(&pooled, seed, |pairs| pairs.tcp_port = Some(30305));
+        admit_record(&mut table, ContactOrigin::Dns, &newer, now);
+        assert_eq!(held(&table), newer);
+    }
+
+    #[test]
+    fn an_enr_response_never_rolls_back_the_pooled_record() {
+        let now = Instant::now();
+        let (mut table, seed, pooled) = table_with_pool_only_referral(now);
+        let node = Node::from_enr(&pooled).unwrap();
+        let node_id = node.node_id();
+        table.do_insert_if_new(node, DiscoveryProtocol::Discv4, now);
+        let endpoint = bond_v4(&mut table, node_id, now);
+
+        let mut respond = |record: &NodeRecord| {
+            let hash = H256::random();
+            table.do_record_enr_request_sent(node_id, hash, endpoint, now);
+            let stored = table.do_accept_enr_response(node_id, endpoint, hash, record.clone(), now);
+            let held = table.connection_pool.get(&node_id).unwrap().record.clone();
+            assert_eq!(held, table.get_contact(&node_id).unwrap().record);
+            (stored, held.unwrap())
+        };
+        // Older, and same sequence number with other content.
+        for seq in [4, 5] {
+            let other = signed_record(
+                seed,
+                seq,
+                NodeRecordPairs {
+                    ip: pooled.pairs().ip,
+                    udp_port: Some(30303),
+                    tcp_port: Some(1),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(respond(&other), (false, pooled.clone()), "seq {seq}");
+        }
+        assert_eq!(respond(&pooled), (true, pooled.clone()), "idempotent");
+        let newer = edited(&pooled, seed, |pairs| pairs.snap = None);
+        assert_eq!(respond(&newer), (true, newer.clone()));
+    }
+
+    #[test]
+    fn an_enr_response_naming_a_malformed_port_is_refused() {
+        let mut table = table_with(FixedAnswer(true));
+        let now = Instant::now();
+        let seed = 41;
+        let node = Node::from_enr(&signed_record(
+            seed,
+            1,
+            NodeRecordPairs {
+                ip6: Some("2a01:4f8::1".parse().unwrap()),
+                udp_port: Some(30303),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        let node_id = node.node_id();
+        table.do_insert_if_new(node, DiscoveryProtocol::Discv4, now);
+        let endpoint = bond_v4(&mut table, node_id, now);
+
+        let mut pairs = NodeRecordPairs {
+            ip6: Some("2a01:4f8::1".parse().unwrap()),
+            udp_port: Some(30303),
+            ..Default::default()
+        };
+        // Three bytes are no port.
+        assert!(pairs.set_extra(b"udp6", Bytes::from_static(&[1, 2, 3])));
+        let malformed = signed_record(seed, 2, pairs);
+        table.do_record_enr_request_sent(node_id, H256::repeat_byte(1), endpoint, now);
+        assert!(!table.do_accept_enr_response(
+            node_id,
+            endpoint,
+            H256::repeat_byte(1),
+            malformed,
+            now
+        ));
+        let contact = table.get_contact(&node_id).unwrap();
+        assert!(contact.record.is_none(), "it must not be cached");
+        assert_eq!(contact.passes_filter, None, "nor judged by the filter");
+
+        // One that names no endpoint is kept, and leaves the contact where it is.
+        let endpointless = signed_record(seed, 3, Default::default());
+        table.do_record_enr_request_sent(node_id, H256::repeat_byte(2), endpoint, now);
+        assert!(table.do_accept_enr_response(
+            node_id,
+            endpoint,
+            H256::repeat_byte(2),
+            endpointless.clone(),
+            now
+        ));
+        let contact = table.get_contact(&node_id).unwrap();
+        assert_eq!(contact.record, Some(endpointless));
+        assert_eq!(contact.endpoint(), endpoint);
+    }
+
+    #[test]
+    fn a_reciprocal_ping_targets_the_retained_endpoint_and_bonds() {
+        let now = Instant::now();
+        let (mut table, _, pooled) = table_with_pool_only_referral(now);
+        let signed = Node::from_enr(&pooled).unwrap();
+        let node_id = signed.node_id();
+
+        // The PING arrives from elsewhere; the signed endpoint is kept and is the one to
+        // bond with.
+        let mut elsewhere = signed.clone();
+        elsewhere.ip = "66.6.6.6".parse().unwrap();
+        let (to_ping, _) = table.do_insert_if_new(elsewhere, DiscoveryProtocol::Discv4, now);
+        let to_ping = to_ping.expect("a new routing contact must be bonded with");
+        assert_eq!(to_ping.udp_addr(), signed.udp_addr());
+
+        // A PING sent there is registered, and its PONG completes the bond.
+        let target = DiscoveryEndpoint::of_node(&to_ping);
+        let token = PingToken::V4(H256::repeat_byte(3));
+        table
+            .get_contact_mut(&node_id)
+            .unwrap()
+            .record_ping_sent(token.clone(), target, now);
+        assert!(
+            table
+                .do_record_pong_received(node_id, &token, target, now)
+                .is_some()
+        );
+        assert!(matches!(
+            table.do_validate_contact(node_id, signed.ip, now),
+            ContactValidation::Valid(_)
+        ));
+        // An existing contact is not bonded with again.
+        assert!(
+            table
+                .do_insert_if_new(signed, DiscoveryProtocol::Discv4, now)
+                .0
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn only_an_unproven_claim_of_a_third_party_follows_a_ping() {
+        let now = Instant::now();
+        let home = keyed_node(501, "20.2.3.1");
+        let node_id = home.node_id();
+        let mut elsewhere = home.clone();
+        elsewhere.ip = "66.6.6.6".parse().unwrap();
+        let referral = referral_from(1, "8.8.8.8");
+        let direct = ContactOrigin::direct(node_id, home.ip);
+
+        // Where the contact sits after the node pings from elsewhere, for a pool entry of
+        // `origin` without a routing contact, prepared by `prepare`.
+        let after_ping = |origin: ContactOrigin, prepare: &dyn Fn(&mut PeerTableServer)| {
+            let mut table = table_with(FixedAnswer(true));
+            let candidate = VerifiedCandidate::from_node(home.clone()).unwrap();
+            table.admit_candidate(origin, DiscoveryProtocol::Discv4, candidate, now);
+            table.remove_contact(&node_id);
+            prepare(&mut table);
+            let (retained, _) =
+                table.do_insert_if_new(elsewhere.clone(), DiscoveryProtocol::Discv4, now);
+            let contact = table.get_contact(&node_id).unwrap();
+            assert_eq!(retained.as_ref(), Some(&contact.node));
+            contact.node.ip
+        };
+
+        assert_eq!(
+            after_ping(referral, &|_| {}),
+            elsewhere.ip,
+            "a bare referral is only a claim"
+        );
+        for origin in [direct, ContactOrigin::Configured, ContactOrigin::Dns] {
+            assert_eq!(after_ping(origin, &|_| {}), home.ip, "{origin:?}");
+        }
+        let connect = |table: &mut PeerTableServer| {
+            let peer = PeerData::new(home.clone(), None, None, vec![], None);
+            table.peers.insert(node_id, peer);
+        };
+        assert_eq!(after_ping(referral, &connect), home.ip, "connected");
+        let verify = |table: &mut PeerTableServer| {
+            table
+                .connection_pool
+                .get_mut(&node_id)
+                .unwrap()
+                .validated_at = Some(now);
+        };
+        assert_eq!(after_ping(referral, &verify), home.ip, "verified");
+    }
+
+    /// A signed node at `8.1.2.3:30303` with a routing contact bonded over discv4.
+    fn bonded_signed_contact(now: Instant) -> (PeerTableServer, H256, u8, NodeRecord) {
+        let mut table = table_with(FixedAnswer(true));
+        let seed = 31;
+        let record = signed_record(
+            seed,
+            1,
+            NodeRecordPairs {
+                ip: Some(Ipv4Addr::new(8, 1, 2, 3)),
+                udp_port: Some(30303),
+                tcp_port: Some(30303),
+                snap: Some(vec![1]),
+                ..Default::default()
+            },
+        );
+        let referral = referral_from(1, "8.8.8.8");
+        let node_id = admit_record(&mut table, referral, &record, now);
+        bond_v4(&mut table, node_id, now);
+        (table, node_id, seed, record)
+    }
+
+    #[test]
+    fn an_expired_proof_no_longer_protects_an_entry() {
+        let now = Instant::now();
+        let (mut table, node_id, _, _) = bonded_signed_contact(now);
+        let unverified_ttl = crate::discovery::admission::UNVERIFIED_POOL_TTL;
+
+        table.expire_pool_entries(now + ENDPOINT_PROOF_TTL);
+        assert!(table.connection_pool.contains_key(&node_id), "live proof");
+        let grace = now + ENDPOINT_PROOF_TTL + unverified_ttl - Duration::from_secs(1);
+        table.expire_pool_entries(grace);
+        assert!(
+            table.connection_pool.contains_key(&node_id),
+            "time to prove itself again"
+        );
+
+        // An active connection protects it whatever its proof.
+        let peer = PeerData::new(keyed_node(1, "8.1.2.3"), None, None, vec![], None);
+        table.peers.insert(node_id, peer);
+        let expired = now + ENDPOINT_PROOF_TTL + unverified_ttl;
+        table.expire_pool_entries(expired);
+        assert!(table.connection_pool.contains_key(&node_id), "connected");
+
+        table.peers.swap_remove(&node_id);
+        table.expire_pool_entries(expired);
+        assert!(
+            !table.connection_pool.contains_key(&node_id),
+            "an unreachable node must not hold its place forever"
+        );
+        assert_eq!(table.pool_counters.key_count(), 0);
+    }
+
+    #[test]
+    fn a_udp_port_change_keeps_the_protection_the_bond_still_gives() {
+        let now = Instant::now();
+        let (mut table, node_id, seed, record) = bonded_signed_contact(now);
+        // Well past the unverified lifetime of the original insertion.
+        let later = now + Duration::from_secs(60 * 60);
+        let moved = edited(&record, seed, |pairs| pairs.udp_port = Some(30399));
+        admit_record(&mut table, referral_from(1, "8.8.8.8"), &moved, later);
+
+        let contact = table.get_contact(&node_id).unwrap();
+        assert_eq!(contact.endpoint().port, 30399);
+        assert!(
+            contact
+                .live_proof(DiscoveryProtocol::Discv4, later)
+                .is_some()
+        );
+        table.expire_pool_entries(later);
+        assert!(
+            table.contact_exists(&node_id),
+            "a contact that is still bonded must not be pruned"
+        );
+
+        // An IP change does void the bond, and starts a full unverified period.
+        let moved = edited(&moved, seed, |pairs| {
+            pairs.ip = Some(Ipv4Addr::new(8, 1, 2, 4))
+        });
+        admit_record(&mut table, referral_from(1, "8.8.8.8"), &moved, later);
+        assert!(!table.get_contact(&node_id).unwrap().was_validated(later));
+        let unverified_ttl = crate::discovery::admission::UNVERIFIED_POOL_TTL;
+        table.expire_pool_entries(later + unverified_ttl - Duration::from_secs(1));
+        assert!(table.contact_exists(&node_id));
+        table.expire_pool_entries(later + unverified_ttl);
+        assert!(!table.connection_pool.contains_key(&node_id));
+    }
+
+    #[tokio::test]
+    async fn an_unwanted_node_stays_excluded_without_its_routing_contact() {
+        let now = Instant::now();
+        let (server, node_id, _, _) = bonded_signed_contact(now);
+        assert!(server.is_snap_candidate(&node_id), "dialable so far");
+
+        let table = server.start();
+        table.set_unwanted(node_id).unwrap();
+        // The contact becomes disposable and is pruned; the pool entry stays.
+        table.set_disposable(node_id).unwrap();
+        table.prune_table().unwrap();
+        assert!(table.get_contact(node_id).await.unwrap().is_none());
+        assert_eq!(
+            table
+                .get_closest_from_pool(H256::zero(), 1)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        for _ in 0..2 {
+            assert!(
+                table.get_contact_to_initiate().await.unwrap().is_none(),
+                "losing the contact must not make an unwanted node dialable again"
+            );
+            table.requeue_snap_candidates().unwrap();
+        }
+    }
+
+    fn snap_indexed(table: &PeerTableServer, node_id: &H256) -> [bool; 4] {
+        [
+            table.known_snap_candidates.contains_key(node_id),
+            table.snap_priority_set.contains(node_id),
+            table.snap_priority_pool.contains(node_id),
+            table.already_tried_peers.contains(node_id),
+        ]
+    }
+
+    #[test]
+    fn eviction_and_a_lost_capability_clear_every_dialing_index() {
+        let now = Instant::now();
+        let (mut table, node_id, _, _) = bonded_signed_contact(now);
+        assert_eq!(snap_indexed(&table, &node_id), [true, true, true, false]);
+        table.already_tried_peers.insert(node_id);
+        table.evict_pool_entry(&node_id);
+        assert_eq!(snap_indexed(&table, &node_id), [false; 4], "evicted");
+
+        let (mut table, node_id, seed, record) = bonded_signed_contact(now);
+        let without_snap = edited(&record, seed, |pairs| pairs.snap = None);
+        admit_record(&mut table, referral_from(1, "8.8.8.8"), &without_snap, now);
+        assert_eq!(
+            snap_indexed(&table, &node_id),
+            [false; 4],
+            "a record without snap gives up its priority"
+        );
+        // It is still an ordinary connection candidate.
+        assert!(table.do_get_contact_to_initiate().is_some());
+    }
+
+    #[test]
+    fn a_tcp_port_change_allows_an_immediate_redial() {
+        let now = Instant::now();
+        let (mut table, node_id, seed, record) = bonded_signed_contact(now);
+        let dialed = table.do_get_contact_to_initiate().expect("first attempt");
+        assert_eq!(dialed.node.tcp_port, 30303);
+        assert!(table.already_tried_peers.contains(&node_id));
+
+        let moved = edited(&record, seed, |pairs| pairs.tcp_port = Some(30310));
+        admit_record(&mut table, referral_from(1, "8.8.8.8"), &moved, now);
+        let dialed = table
+            .do_get_contact_to_initiate()
+            .expect("the new listener must be tried at once");
+        assert_eq!(dialed.node.tcp_port, 30310);
+        assert!(
+            table.get_contact(&node_id).unwrap().was_validated(now),
+            "the UDP endpoint did not move"
+        );
+    }
+
+    #[test]
+    fn a_record_is_relayed_only_while_its_own_endpoint_is_proven() {
+        let now = Instant::now();
+        let mut table = table_with(FixedAnswer(true));
+        let seed = 31;
+        let record = signed_record(
+            seed,
+            1,
+            NodeRecordPairs {
+                ip: Some(Ipv4Addr::new(8, 1, 2, 3)),
+                udp_port: Some(30303),
+                ..Default::default()
+            },
+        );
+        let referral = referral_from(1, "8.8.8.8");
+        let node_id = admit_record(&mut table, referral, &record, now);
+        let all: Vec<u32> = (1..=256).collect();
+        assert!(
+            table.do_get_nodes_at_distances(&all, now).is_empty(),
+            "a signed referral nobody verified must not be relayed"
+        );
+
+        bond_v4(&mut table, node_id, now);
+        assert_eq!(
+            table.do_get_nodes_at_distances(&all, now),
+            std::slice::from_ref(&record)
+        );
+        let expired = now + ENDPOINT_PROOF_TTL + Duration::from_secs(1);
+        assert!(table.do_get_nodes_at_distances(&all, expired).is_empty());
+
+        // The bond survives a port change, but says nothing about the new socket.
+        let moved = edited(&record, seed, |pairs| pairs.udp_port = Some(30399));
+        admit_record(&mut table, referral, &moved, now);
+        assert!(table.get_contact(&node_id).unwrap().was_validated(now));
+        assert!(
+            !table
+                .get_contact(&node_id)
+                .unwrap()
+                .has_proven_endpoint(now)
+        );
+        assert!(table.do_get_nodes_at_distances(&all, now).is_empty());
+        bond_v4(&mut table, node_id, now);
+        assert_eq!(table.do_get_nodes_at_distances(&all, now), [moved]);
+    }
+
+    #[test]
+    fn a_dual_stack_record_is_not_relayed_on_the_proof_of_one_address() {
+        let now = Instant::now();
+        let mut table = table_with(FixedAnswer(true));
+        let seed = 32;
+        let record = signed_record(
+            seed,
+            1,
+            NodeRecordPairs {
+                ip: Some(Ipv4Addr::new(8, 1, 2, 3)),
+                ip6: Some("2a01:4f8::7".parse().unwrap()),
+                udp_port: Some(30303),
+                ..Default::default()
+            },
+        );
+        let referral = referral_from(1, "8.8.8.8");
+        let node_id = admit_record(&mut table, referral, &record, now);
+        bond_v4(&mut table, node_id, now);
+        assert!(
+            table
+                .get_contact(&node_id)
+                .unwrap()
+                .has_proven_endpoint(now)
+        );
+        let all: Vec<u32> = (1..=256).collect();
+        assert!(
+            table.do_get_nodes_at_distances(&all, now).is_empty(),
+            "a recipient preferring IPv6 would get an address nobody proved"
+        );
+
+        // Once the record names only the proven address, it is relayed.
+        let single = edited(&record, seed, |pairs| pairs.ip6 = None);
+        admit_record(&mut table, referral, &single, now);
+        assert_eq!(table.do_get_nodes_at_distances(&all, now), [single]);
+    }
+
+    #[test]
+    fn an_endpoint_the_node_was_seen_at_stays_put_through_repeated_restorations() {
+        let now = Instant::now();
+        let home = keyed_node(601, "20.2.3.1");
+        let node_id = home.node_id();
+        let mut table = table_with(FixedAnswer(true));
+        let candidate = VerifiedCandidate::from_node(home.clone()).unwrap();
+        table.admit_candidate(
+            referral_from(1, "8.8.8.8"),
+            DiscoveryProtocol::Discv4,
+            candidate,
+            now,
+        );
+        let ping_from = |table: &mut PeerTableServer, ip: &str| {
+            table.remove_contact(&node_id);
+            let mut node = home.clone();
+            node.ip = ip.parse().unwrap();
+            let (retained, _) = table.do_insert_if_new(node, DiscoveryProtocol::Discv4, now);
+            retained.expect("a restored contact").ip
+        };
+
+        // The referral was a bare claim: the node's own PING moves it.
+        let first: IpAddr = "30.3.3.3".parse().unwrap();
+        assert_eq!(ping_from(&mut table, "30.3.3.3"), first);
+        // Seen once at that address, it no longer follows a PING from elsewhere.
+        assert_eq!(ping_from(&mut table, "40.4.4.4"), first);
+        assert_eq!(ping_from(&mut table, "50.5.5.5"), first);
+        let entry = table.connection_pool.get(&node_id).unwrap();
+        assert_eq!(entry.endpoint().ip, first);
+        assert_eq!(
+            entry.origin.referrer(),
+            Some(H256::repeat_byte(1)),
+            "the referrer still pays for the entry"
+        );
+    }
+
+    #[test]
+    fn a_ping_pins_the_referred_endpoint_it_came_from_while_the_contact_exists() {
+        let now = Instant::now();
+        let home = keyed_node(602, "20.2.3.1");
+        let node_id = home.node_id();
+        let at = |ip: &str| {
+            let mut node = home.clone();
+            node.ip = ip.parse().unwrap();
+            node
+        };
+        // Seen at the referred endpoint, the node stays there. Seen only elsewhere, the
+        // endpoint is still a bare claim, and the node's next PING moves it.
+        for (first_ping, then_at) in [("20.2.3.1", "20.2.3.1"), ("30.3.3.3", "40.4.4.4")] {
+            let mut table = table_with(FixedAnswer(true));
+            table.admit_candidate(
+                referral_from(1, "8.8.8.8"),
+                DiscoveryProtocol::Discv4,
+                VerifiedCandidate::from_node(home.clone()).unwrap(),
+                now,
+            );
+            assert!(table.contact_exists(&node_id));
+            let (restored, _) =
+                table.do_insert_if_new(at(first_ping), DiscoveryProtocol::Discv4, now);
+            assert!(restored.is_none(), "the contact was already there");
+            let entry = table.connection_pool.get(&node_id).unwrap();
+            assert_eq!(entry.endpoint(), DiscoveryEndpoint::of_node(&home));
+
+            table.remove_contact(&node_id);
+            let (restored, _) =
+                table.do_insert_if_new(at("40.4.4.4"), DiscoveryProtocol::Discv4, now);
+            assert_eq!(restored.unwrap().ip, at(then_at).ip);
+            let entry = table.connection_pool.get(&node_id).unwrap();
+            assert_eq!(entry.endpoint().ip, at(then_at).ip);
+            assert_eq!(
+                entry.origin.referrer(),
+                Some(H256::repeat_byte(1)),
+                "the referrer still pays for the entry"
+            );
+        }
+    }
+
+    #[test]
+    fn a_ping_pins_the_referred_endpoint_it_came_from_even_without_bucket_room() {
+        let now = Instant::now();
+        let mut table = table_with(FixedAnswer(true));
+        // One more node of a bucket and network than the bucket holds of that network.
+        let nodes: Vec<Node> = (700u64..)
+            .map(|seed| keyed_node(seed, "20.2.3.1"))
+            .filter(|node| node.node_id().as_bytes()[0] & 0x80 != 0)
+            .take(MAX_BUCKET_PER_PREFIX + 1)
+            .collect();
+        for (i, node) in (1u8..).zip(&nodes) {
+            table.admit_candidate(
+                referral_from(i, &format!("8.8.{i}.8")),
+                DiscoveryProtocol::Discv4,
+                VerifiedCandidate::from_node(node.clone()).unwrap(),
+                now,
+            );
+        }
+        let home = nodes.last().unwrap();
+        let node_id = home.node_id();
+        for ip in ["20.2.3.1", "40.4.4.4"] {
+            let mut node = home.clone();
+            node.ip = ip.parse().unwrap();
+            let (restored, _) = table.do_insert_if_new(node, DiscoveryProtocol::Discv4, now);
+            assert!(restored.is_none(), "its network has no room in the bucket");
+            let entry = table.connection_pool.get(&node_id).unwrap();
+            assert_eq!(entry.endpoint(), DiscoveryEndpoint::of_node(home));
+        }
+    }
+
+    #[test]
+    fn only_a_record_naming_an_endpoint_settles_a_referred_one() {
+        let now = Instant::now();
+        let seed = 33;
+        let signed = signed_record(
+            seed,
+            1,
+            NodeRecordPairs {
+                ip: Some(Ipv4Addr::new(20, 2, 3, 1)),
+                udp_port: Some(30303),
+                tcp_port: Some(30303),
+                ..Default::default()
+            },
+        );
+        let endpointless = signed_record(seed, 2, NodeRecordPairs::default());
+        let home = Node::from_enr(&signed).unwrap();
+        let node_id = home.node_id();
+        let mut elsewhere = home.clone();
+        elsewhere.ip = "40.4.4.4".parse().unwrap();
+
+        for (record, then_at) in [(&endpointless, &elsewhere), (&signed, &home)] {
+            let mut table = table_with(FixedAnswer(true));
+            let referral = referral_from(1, "8.8.8.8");
+            table.admit_candidate(
+                referral,
+                DiscoveryProtocol::Discv4,
+                VerifiedCandidate::from_node(home.clone()).unwrap(),
+                now,
+            );
+            if record.endpoint().is_ok() {
+                admit_record(&mut table, referral, record, now);
+            } else {
+                let stored = table.do_refresh_known_records(vec![(node_id, record.clone())]);
+                assert_eq!(stored, 1);
+            }
+            let entry = table.connection_pool.get(&node_id).unwrap();
+            assert_eq!(entry.record.as_ref(), Some(record));
+            assert_eq!(
+                entry.endpoint_is_referral_claim,
+                record.endpoint().is_err(),
+                "a record vouches only for the endpoint it names"
+            );
+            table.remove_contact(&node_id);
+            table.do_insert_if_new(elsewhere.clone(), DiscoveryProtocol::Discv4, now);
+            let contact = table.get_contact(&node_id).unwrap();
+            assert_eq!(contact.node.ip, then_at.ip);
+            assert_eq!(contact.record.as_ref(), Some(record));
+        }
+    }
+
+    #[test]
+    fn an_endpointless_record_updates_only_a_known_node() {
+        let now = Instant::now();
+        let (mut table, node_id, seed, record) = bonded_signed_contact(now);
+        let endpoint = table.get_contact(&node_id).unwrap().endpoint();
+        let endpointless = edited(&record, seed, |pairs| {
+            pairs.ip = None;
+            pairs.udp_port = None;
+            pairs.tcp_port = None;
+            pairs.snap = None;
+        });
+        assert_eq!(
+            table.do_refresh_known_records(vec![(node_id, record.clone())]),
+            0,
+            "the same record changes nothing"
+        );
+        assert_eq!(
+            table.do_refresh_known_records(vec![(node_id, endpointless.clone())]),
+            1
+        );
+        let contact = table.get_contact(&node_id).unwrap();
+        assert_eq!(contact.record, Some(endpointless.clone()));
+        assert_eq!(contact.endpoint(), endpoint);
+        let entry = table.connection_pool.get(&node_id).unwrap();
+        assert_eq!(entry.record, Some(endpointless));
+        assert_eq!(
+            snap_indexed(&table, &node_id)[..3],
+            [false; 3],
+            "a record without snap gives up its priority"
+        );
+        assert_eq!(
+            table.do_refresh_known_records(vec![(node_id, record)]),
+            0,
+            "an older record is refused"
+        );
+
+        // A node the table does not hold is never introduced by one.
+        let stranger = signed_record(99, 3, NodeRecordPairs::default());
+        let stranger_id = stranger.node_id().unwrap();
+        assert_eq!(
+            table.do_refresh_known_records(vec![(stranger_id, stranger)]),
+            0
+        );
+        assert!(!table.connection_pool.contains_key(&stranger_id));
+    }
+
+    #[test]
+    fn each_transport_is_used_only_when_advertised() {
+        let now = Instant::now();
+        let mut table = table_with(FixedAnswer(true));
+        let record = |seed: u8, udp_port, tcp_port| {
+            signed_record(
+                seed,
+                1,
+                NodeRecordPairs {
+                    ip: Some(Ipv4Addr::new(8, 1, seed, 3)),
+                    udp_port,
+                    tcp_port,
+                    snap: Some(vec![1]),
+                    ..Default::default()
+                },
+            )
+        };
+        let udp_only = record(1, Some(30303), None);
+        let tcp_only = record(2, None, Some(30303));
+        let udp_only = admit_record(&mut table, ContactOrigin::Dns, &udp_only, now);
+        let tcp_only = admit_record(&mut table, ContactOrigin::Dns, &tcp_only, now);
+
+        // Discovery: only the UDP node is a routing contact and a lookup seed.
+        assert!(table.contact_exists(&udp_only));
+        assert!(!table.contact_exists(&tcp_only));
+        let seeds = table.do_get_closest_from_pool(H256::zero(), 16);
+        assert_eq!(
+            seeds.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [udp_only]
+        );
+
+        // Connections: only the TCP node is ever dialed, without burning an attempt on
+        // the other.
+        let dialed = table.do_get_contact_to_initiate().expect("TCP-only node");
+        assert_eq!(dialed.node.node_id(), tcp_only);
+        assert!(table.do_get_contact_to_initiate().is_none());
+        assert!(!table.already_tried_peers.contains(&udp_only));
+
+        // A node that stops advertising UDP leaves the routing table but not the pool.
+        let gone = edited(&record(1, Some(30303), None), 1, |pairs| {
+            pairs.udp_port = None;
+            pairs.tcp_port = Some(30303);
+        });
+        admit_record(&mut table, ContactOrigin::Dns, &gone, now);
+        assert!(!table.contact_exists(&udp_only));
+        assert!(table.connection_pool.contains_key(&udp_only));
+        assert_occupancy_within_bounds(&table);
     }
 }

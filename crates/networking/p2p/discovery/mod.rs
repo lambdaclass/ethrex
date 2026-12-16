@@ -10,6 +10,8 @@
 //! 1. If packet length >= 98 bytes AND `packet[0..32] == keccak256(packet[32..])` → DiscV4
 //! 2. Otherwise → DiscV5
 
+pub mod address;
+pub(crate) mod admission;
 pub mod codec;
 mod discv4_handlers;
 mod discv5_handlers;
@@ -25,6 +27,16 @@ pub use ip_predictor::IpPredictor;
 pub use server::{DiscoveryServer, DiscoveryServerError, is_discv4_packet};
 
 use std::time::Duration;
+
+/// Largest datagram either discovery protocol may send or accept (discv4 and the
+/// discv5 wire specification both fix 1280 bytes).
+pub const MAX_DISCOVERY_PACKET_SIZE: usize = 1280;
+/// Smallest datagram worth decoding: the discv5 minimum. Every valid discv4 packet
+/// (hash, signature and type: at least 98 bytes) is larger.
+pub const MIN_DISCOVERY_PACKET_SIZE: usize = 63;
+/// Most records a single FINDNODE (discv5) or FindNode (discv4) request may return,
+/// across all of its response packets.
+pub const MAX_FINDNODE_RECORDS: usize = 16;
 
 /// Configuration for which discovery protocols to enable.
 #[derive(Debug, Clone)]

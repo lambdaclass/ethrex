@@ -3,7 +3,7 @@ use ethrex_common::types::ForkId;
 use ethrex_common::{H256, H264, H512};
 use ethrex_crypto::keccak::keccak_hash;
 use ethrex_rlp::{
-    decode::RLPDecode,
+    decode::{RLPDecode, decode_rlp_item},
     encode::RLPEncode,
     error::RLPDecodeError,
     structs::{self, Decoder, Encoder},
@@ -81,10 +81,20 @@ pub enum NodeError {
     RLPDecodeError(#[from] RLPDecodeError),
     #[error("Missing field: {0}")]
     MissingField(String),
+    /// The record names no address, or no port to reach it at: it describes the node
+    /// without saying where it is.
+    #[error("Record advertises no endpoint: {0}")]
+    MissingEndpoint(String),
+    /// The record names an endpoint that does not decode, which is not the same as
+    /// naming none.
+    #[error("Record advertises an invalid endpoint: {0}")]
+    InvalidEndpoint(String),
     #[error("Signature error: {0}")]
     SignatureError(String),
 }
 
+/// Largest complete RLP encoding of a node record (EIP-778), for received and local
+/// records alike.
 const MAX_NODE_RECORD_ENCODED_SIZE: usize = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,9 +260,11 @@ impl Node {
         Node::from_enr(&record)
     }
 
+    /// The node a record describes. A transport the record does not advertise gets port
+    /// 0, so a UDP-only record is never dialed over TCP and a TCP-only one never
+    /// receives discovery packets.
     pub fn from_enr(record: &NodeRecord) -> Result<Self, NodeError> {
-        let pairs = record.pairs();
-        let public_key = pairs.secp256k1.ok_or(NodeError::MissingField(
+        let public_key = record.pairs().secp256k1.ok_or(NodeError::MissingField(
             "public key not found in record".into(),
         ))?;
         let verifying_key = PublicKey::from_slice(public_key.as_bytes()).map_err(|_| {
@@ -260,28 +272,11 @@ impl Node {
         })?;
         let encoded = verifying_key.serialize_uncompressed();
         let public_key = H512::from_slice(&encoded[1..]);
-
-        let ip: IpAddr = match (pairs.ip, pairs.ip6) {
-            (None, None) => {
-                return Err(NodeError::MissingField(
-                    "Ip not found in record, can't construct node".into(),
-                ));
-            }
-            (None, Some(ipv6)) => IpAddr::from(ipv6),
-            (Some(ipv4), None) => IpAddr::from(ipv4),
-            (Some(ipv4), Some(_ipv6)) => IpAddr::from(ipv4),
-        };
-
-        // both udp and tcp can be defined in the pairs or only one
-        // in the latter case, we have to default both ports to the one provided
-        let udp_port = pairs
-            .udp_port
-            .or(pairs.tcp_port)
-            .ok_or(NodeError::MissingField("No port found in record".into()))?;
-        let tcp_port = pairs
-            .tcp_port
-            .or(pairs.udp_port)
-            .ok_or(NodeError::MissingField("No port found in record".into()))?;
+        let Endpoint {
+            ip,
+            udp_port,
+            tcp_port,
+        } = record.endpoint()?;
 
         Ok(Self::new(ip, udp_port, tcp_port, public_key))
     }
@@ -367,7 +362,6 @@ pub struct NodeRecordPairs {
     /// the values they cannot express, such as the RLP list EIP-7636 `client`
     /// carries, and then keeping the key unique is the caller's job.
     pub extra_fields: Vec<(Bytes, Bytes)>,
-    // TODO implement ipv6 specific ports
 }
 
 impl NodeRecordPairs {
@@ -449,6 +443,16 @@ impl NodeRecordPairs {
         // Sort pairs by key to ensure they are in the correct order for RLP encoding.
         pairs.sort_by(|(left_key, _), (right_key, _)| left_key.cmp(right_key));
         pairs
+    }
+
+    /// [`Self::encode_pairs`] back to back, the form a record's signature covers.
+    fn encode_to_bytes(&self) -> Bytes {
+        let mut encoded = Vec::new();
+        for (key, value) in self.encode_pairs() {
+            key.encode(&mut encoded);
+            encoded.extend_from_slice(&value);
+        }
+        encoded.into()
     }
 
     /// Whether `key` belongs to a typed field, and so may not be used for an
@@ -536,20 +540,111 @@ pub const INITIAL_ENR_SEQ: u64 = 1;
 
 /// Reference: [ENR records](https://github.com/ethereum/devp2p/blob/master/enr.md#record-structure)
 #[derive(Debug, PartialEq, Clone, Eq, Default, Serialize, Deserialize)]
+#[serde(from = "NodeRecordFields")]
 pub struct NodeRecord {
     pub signature: H512,
     pub seq: u64,
-    /// The remainder of the record consists of key/value pairs represented as NodeRecordPairs
+    /// The typed view of the key/value pairs. It may hold less than the record does: an
+    /// `eth` entry, for one, may carry list elements past the fork id that are ignored.
     pairs: NodeRecordPairs,
+    /// The key/value pairs exactly as signed, RLP-encoded back to back. Signature
+    /// verification and re-encoding use these bytes and never the typed view, so a
+    /// record is judged on, and relayed with, precisely what its owner signed.
+    #[serde(skip_serializing)]
+    encoded_pairs: Bytes,
+}
+
+/// The stored form of a [`NodeRecord`], whose encoded pairs are rebuilt from the typed
+/// ones. Only records this node signed itself are stored, and those hold nothing the
+/// typed view does not.
+#[derive(Deserialize)]
+struct NodeRecordFields {
+    signature: H512,
+    seq: u64,
+    pairs: NodeRecordPairs,
+}
+
+impl From<NodeRecordFields> for NodeRecord {
+    fn from(fields: NodeRecordFields) -> Self {
+        Self::new(fields.signature, fields.seq, fields.pairs)
+    }
 }
 
 impl NodeRecord {
     pub fn new(signature: H512, seq: u64, pairs: NodeRecordPairs) -> Self {
+        let encoded_pairs = pairs.encode_to_bytes();
         Self {
             signature,
             seq,
             pairs,
+            encoded_pairs,
         }
+    }
+
+    /// The `udp6` or `tcp6` entry, which the typed view does not decode. A present entry
+    /// that is not a port makes the record's endpoint invalid rather than absent.
+    fn ipv6_port(&self, key: &[u8]) -> Result<Option<u16>, NodeError> {
+        let entry = self
+            .pairs
+            .extra_fields
+            .iter()
+            .find(|(k, _)| k.as_ref() == key);
+        entry
+            .map(|(_, value)| u16::decode(value))
+            .transpose()
+            .map_err(|_| NodeError::InvalidEndpoint("malformed IPv6 port entry".into()))
+    }
+
+    /// The endpoint the record advertises, with port 0 for a transport it does not.
+    ///
+    /// The IPv4 address is preferred, but an address counts only with a port to reach it
+    /// at. An IPv6 endpoint uses `udp6`/`tcp6` when present, falling back to `udp`/`tcp`
+    /// (EIP-778). Every endpoint entry is checked whichever address is used, so a
+    /// malformed one makes the whole endpoint invalid rather than being treated as absent.
+    pub fn endpoint(&self) -> Result<Endpoint, NodeError> {
+        let pairs = &self.pairs;
+        let (udp6, tcp6) = (self.ipv6_port(b"udp6")?, self.ipv6_port(b"tcp6")?);
+        let ipv4 = pairs
+            .ip
+            .map(|ip| (IpAddr::from(ip), pairs.udp_port, pairs.tcp_port));
+        let ipv6 = pairs.ip6.map(|ip| {
+            let (udp, tcp) = (udp6.or(pairs.udp_port), tcp6.or(pairs.tcp_port));
+            (IpAddr::from(ip), udp, tcp)
+        });
+        [ipv4, ipv6]
+            .into_iter()
+            .flatten()
+            .map(|(ip, udp, tcp)| Endpoint {
+                ip,
+                udp_port: udp.unwrap_or(0),
+                tcp_port: tcp.unwrap_or(0),
+            })
+            .find(|endpoint| endpoint.udp_port != 0 || endpoint.tcp_port != 0)
+            .ok_or_else(|| {
+                NodeError::MissingEndpoint("no IP address with a UDP or TCP port".into())
+            })
+    }
+
+    /// Every UDP endpoint a recipient of the record could pick: one per address family
+    /// with an address and a nonzero port. A dual-stack record has two.
+    pub fn udp_endpoints(&self) -> Result<Vec<SocketAddr>, NodeError> {
+        let pairs = &self.pairs;
+        let udp6 = self.ipv6_port(b"udp6")?;
+        self.ipv6_port(b"tcp6")?;
+        let ipv4 = pairs
+            .ip
+            .zip(pairs.udp_port)
+            .map(|(ip, port)| (IpAddr::from(ip), port));
+        let ipv6 = pairs
+            .ip6
+            .zip(udp6.or(pairs.udp_port))
+            .map(|(ip, port)| (IpAddr::from(ip), port));
+        Ok([ipv4, ipv6]
+            .into_iter()
+            .flatten()
+            .filter(|(_, port)| *port != 0)
+            .map(|(ip, port)| SocketAddr::new(ip, port))
+            .collect())
     }
 
     pub fn enr_url(&self) -> Result<String, NodeError> {
@@ -588,6 +683,8 @@ impl NodeRecord {
     /// identity scheme and the signer, not chosen by the caller. Every other
     /// entry is taken verbatim, so a node with no TCP listener simply leaves
     /// `tcp_port` unset rather than encoding that intent as a port of 0.
+    ///
+    /// Fails if the complete encoding would exceed the 300 bytes every peer enforces.
     pub fn from_pairs(
         seq: u64,
         signer: &SecretKey,
@@ -598,14 +695,23 @@ impl NodeRecord {
             &PublicKey::from_secret_key(secp256k1::SECP256K1, signer).serialize(),
         ));
 
-        let mut record = NodeRecord {
-            seq,
-            pairs,
-            ..Default::default()
-        };
+        let mut record = NodeRecord::new(H512::zero(), seq, pairs);
+        record.ensure_encoded_size()?;
         record.signature = record.sign_record(signer)?;
 
         Ok(record)
+    }
+
+    /// Refuses a record no peer would decode. The signature has a fixed length, so this
+    /// may run before signing.
+    fn ensure_encoded_size(&self) -> Result<(), NodeError> {
+        let size = self.encode_to_vec().len();
+        if size > MAX_NODE_RECORD_ENCODED_SIZE {
+            return Err(NodeError::InvalidFormat(format!(
+                "node record of {size} bytes exceeds the {MAX_NODE_RECORD_ENCODED_SIZE}-byte limit"
+            )));
+        }
+        Ok(())
     }
 
     pub fn set_fork_id(&mut self, fork_id: ForkId, signer: &SecretKey) -> Result<(), NodeError> {
@@ -619,9 +725,9 @@ impl NodeRecord {
     /// The single path for changing a local record: apply `apply_edit` to the
     /// entry set, bump `seq` once, and re-sign.
     ///
-    /// All or nothing. The edit lands on a copy that is committed only once the
-    /// new signature is in hand, so a failure leaves the record exactly as it
-    /// was instead of at a bumped `seq` its signature no longer covers. A
+    /// All or nothing. The edit lands on a copy that is committed only once it fits
+    /// the size limit and the new signature is in hand, so a failure leaves the record
+    /// exactly as it was instead of at a bumped `seq` its signature no longer covers. A
     /// half-updated record is worse than an unchanged one: it verifies nowhere,
     /// and the next edit bumps past the `seq` peers have already seen.
     ///
@@ -629,14 +735,18 @@ impl NodeRecord {
     /// carries the entries [`Self::from_node`] knows how to derive, so anything
     /// the caller added separately is silently lost, and stitching the lost
     /// entries back on afterwards bumps `seq` a second time.
-    #[allow(clippy::arithmetic_side_effects)]
     pub fn edit<F>(&mut self, signer: &SecretKey, apply_edit: F) -> Result<(), NodeError>
     where
         F: FnOnce(&mut NodeRecordPairs),
     {
-        let mut edited = self.clone();
-        apply_edit(&mut edited.pairs);
-        edited.seq += 1;
+        let mut pairs = self.pairs.clone();
+        apply_edit(&mut pairs);
+        let seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| NodeError::InvalidFormat("ENR sequence number exhausted".into()))?;
+        let mut edited = NodeRecord::new(self.signature, seq, pairs);
+        edited.ensure_encoded_size()?;
         edited.signature = edited.sign_record(signer)?;
 
         *self = edited;
@@ -658,7 +768,7 @@ impl NodeRecord {
         let mut rlp = vec![];
         structs::Encoder::new(&mut rlp)
             .encode_field(&self.seq)
-            .encode_key_value_list::<Bytes>(&self.pairs.encode_pairs())
+            .encode_raw(&self.encoded_pairs)
             .finish();
         keccak_hash(&rlp)
     }
@@ -689,6 +799,20 @@ impl NodeRecord {
             .is_ok()
     }
 
+    /// The node id the record's `secp256k1` key derives, if it carries a valid key.
+    pub fn node_id(&self) -> Option<H256> {
+        let key = PublicKey::from_slice(self.pairs.secp256k1?.as_bytes()).ok()?;
+        let uncompressed = key.serialize_uncompressed();
+        let public_key = H512::from_slice(uncompressed.get(1..)?);
+        Some(node_id(&public_key))
+    }
+
+    /// Whether the record uses the `v4` identity scheme, the only one this client
+    /// supports, and carries a valid signature under it.
+    pub fn verify_v4_identity(&self) -> bool {
+        self.pairs.id.as_deref() == Some("v4") && self.verify_signature()
+    }
+
     pub fn pairs(&self) -> &NodeRecordPairs {
         &self.pairs
     }
@@ -696,12 +820,22 @@ impl NodeRecord {
 
 impl RLPDecode for NodeRecord {
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
-        let decoder = Decoder::new(rlp)?;
-        if decoder.get_payload_len() > MAX_NODE_RECORD_ENCODED_SIZE {
+        // EIP-778 bounds the complete encoded record, its RLP list header included.
+        let (encoded_record, _) = ethrex_rlp::decode::get_item_with_prefix(rlp)?;
+        if encoded_record.len() > MAX_NODE_RECORD_ENCODED_SIZE {
             return Err(RLPDecodeError::InvalidLength);
         }
+        let decoder = Decoder::new(rlp)?;
         let (signature, decoder) = decoder.decode_field("signature")?;
         let (seq, decoder) = decoder.decode_field("seq")?;
+        // Everything after `seq` is the signed key/value list, kept as received.
+        let (_, payload, _) = decode_rlp_item(rlp)?;
+        let encoded_pairs = payload
+            .len()
+            .checked_sub(decoder.get_payload_len())
+            .and_then(|start| payload.get(start..))
+            .map(Bytes::copy_from_slice)
+            .ok_or(RLPDecodeError::InvalidLength)?;
         let (pairs, decoder) = decode_node_record_optional_fields(vec![], decoder)?;
 
         // all fields in pairs are optional except for id
@@ -712,6 +846,7 @@ impl RLPDecode for NodeRecord {
                 signature,
                 seq,
                 pairs,
+                encoded_pairs,
             };
             let remaining = decoder.finish()?;
             Ok((node_record, remaining))
@@ -729,9 +864,7 @@ impl RLPDecode for NodeRecord {
 /// Each value is the actual RLP encoding of the field including its prefix so it can be decoded as T::decode(value)
 ///
 /// The spec requires the keys to be sorted and unique, and a record in any other order is
-/// rejected: the signature covers the record as [`NodeRecordPairs::encode_pairs`] re-encodes
-/// it (sorted, one entry per key), so accepting another order or a repeated key would
-/// accept, as validly signed, encodings the signer never produced.
+/// rejected, even when its signature covers it as it stands.
 fn decode_node_record_optional_fields(
     mut pairs: Vec<(Bytes, Bytes)>,
     decoder: Decoder,
@@ -756,7 +889,7 @@ impl RLPEncode for NodeRecord {
         structs::Encoder::new(buf)
             .encode_field(&self.signature)
             .encode_field(&self.seq)
-            .encode_key_value_list::<Bytes>(&self.pairs.encode_pairs())
+            .encode_raw(&self.encoded_pairs)
             .finish();
     }
 }
@@ -827,6 +960,246 @@ mod tests {
             (Bytes::from_static(b"udp"), 1u16.encode_to_vec().into()),
         );
         assert!(NodeRecord::decode(&encode(&repeated)).is_err());
+    }
+
+    /// A record whose `eth` entry carries list elements past the fork id, as the entry's
+    /// specification allows, signed over exactly those bytes by `signer`.
+    fn record_with_extended_eth(signer: &SecretKey) -> (NodeRecord, Vec<u8>) {
+        let fork_id = ForkId {
+            fork_hash: ethrex_common::H32::from_low_u64_be(0xdead_beef),
+            fork_next: 42,
+        };
+        let mut pairs = NodeRecordPairs {
+            ip: Some(Ipv4Addr::new(1, 2, 3, 4)),
+            udp_port: Some(30303),
+            tcp_port: Some(30303),
+            eth: Some(fork_id.clone()),
+            ..Default::default()
+        };
+        assert!(pairs.set_extra(b"unknown", Bytes::from_static(b"entry")));
+        let plain = NodeRecord::from_pairs(3, signer, pairs).unwrap();
+        let mut entries = plain.pairs().encode_pairs();
+        let mut extended = Vec::new();
+        structs::Encoder::new(&mut extended)
+            .encode_field(&fork_id)
+            .encode_field(&7u64)
+            .encode_field(&Bytes::from_static(b"later"))
+            .finish();
+        entries.iter_mut().find(|(k, _)| k == "eth").unwrap().1 = extended.into();
+
+        // Signed and encoded by hand, as another client would.
+        let mut content = Vec::new();
+        structs::Encoder::new(&mut content)
+            .encode_field(&3u64)
+            .encode_key_value_list::<Bytes>(&entries)
+            .finish();
+        let digest = secp256k1::Message::from_digest_slice(&keccak_hash(&content)).unwrap();
+        let signature = secp256k1::SECP256K1.sign_ecdsa(&digest, signer);
+        let mut wire = Vec::new();
+        structs::Encoder::new(&mut wire)
+            .encode_field(&H512::from_slice(&signature.serialize_compact()))
+            .encode_field(&3u64)
+            .encode_key_value_list::<Bytes>(&entries)
+            .finish();
+        (NodeRecord::decode(&wire).unwrap(), wire)
+    }
+
+    #[test]
+    fn a_record_is_verified_and_relayed_as_its_owner_signed_it() {
+        let signer = test_signer();
+        let (record, wire) = record_with_extended_eth(&signer);
+        assert_eq!(record.get_fork_id().unwrap().fork_next, 42);
+        assert!(
+            record.verify_v4_identity(),
+            "the signature covers the entry as received"
+        );
+        assert_eq!(record.encode_to_vec(), wire, "and so does what we relay");
+        assert!(NodeRecord::decode(&wire).unwrap().verify_v4_identity());
+
+        // The typed view alone is not what was signed.
+        let rebuilt = NodeRecord::new(record.signature, record.seq, record.pairs().clone());
+        assert!(!rebuilt.verify_signature());
+        assert_ne!(rebuilt, record);
+    }
+
+    fn record_of(pairs: NodeRecordPairs) -> NodeRecord {
+        NodeRecord::from_pairs(1, &test_signer(), pairs).unwrap()
+    }
+
+    #[test]
+    fn each_port_stands_for_its_own_transport() {
+        let pairs = |udp_port, tcp_port| NodeRecordPairs {
+            ip: Some(Ipv4Addr::new(1, 2, 3, 4)),
+            udp_port,
+            tcp_port,
+            ..Default::default()
+        };
+        let ports = |udp, tcp| {
+            let node = Node::from_enr(&record_of(pairs(udp, tcp))).unwrap();
+            (node.udp_port, node.tcp_port)
+        };
+        assert_eq!(ports(Some(1), Some(2)), (1, 2));
+        assert_eq!(ports(Some(1), None), (1, 0), "no TCP listener to dial");
+        assert_eq!(ports(None, Some(2)), (0, 2), "no discovery endpoint");
+        for (udp, tcp) in [(None, None), (Some(0), None), (Some(0), Some(0))] {
+            assert!(matches!(
+                Node::from_enr(&record_of(pairs(udp, tcp))),
+                Err(NodeError::MissingEndpoint(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_malformed_port_is_not_a_missing_one() {
+        let ipv6 = || NodeRecordPairs {
+            ip6: Some("2a01:4f8::1".parse().unwrap()),
+            udp_port: Some(1),
+            tcp_port: Some(2),
+            ..Default::default()
+        };
+        let ports = |pairs| Node::from_enr(&record_of(pairs)).map(|n| (n.udp_port, n.tcp_port));
+        assert_eq!(ports(ipv6()).unwrap(), (1, 2));
+        let mut own_ports = ipv6();
+        own_ports.set_extra_int(b"udp6", 3);
+        own_ports.set_extra_int(b"tcp6", 4);
+        assert_eq!(ports(own_ports).unwrap(), (3, 4));
+
+        for key in [b"udp6", b"tcp6"] {
+            let mut malformed = ipv6();
+            malformed.set_extra(key, Bytes::from_static(&[1, 2, 3]));
+            assert!(matches!(
+                ports(malformed),
+                Err(NodeError::InvalidEndpoint(_))
+            ));
+        }
+        assert!(matches!(
+            ports(NodeRecordPairs::default()),
+            Err(NodeError::MissingEndpoint(_))
+        ));
+    }
+
+    #[test]
+    fn every_endpoint_entry_of_a_dual_stack_record_is_checked() {
+        let dual_stack = || NodeRecordPairs {
+            ip: Some(Ipv4Addr::new(1, 2, 3, 4)),
+            ip6: Some("2a01:4f8::1".parse().unwrap()),
+            udp_port: Some(30303),
+            tcp_port: Some(30303),
+            ..Default::default()
+        };
+        let record = record_of(dual_stack());
+        let node = Node::from_enr(&record).unwrap();
+        assert_eq!(node.ip, IpAddr::from(Ipv4Addr::new(1, 2, 3, 4)));
+        let mut sockets = record.udp_endpoints().unwrap();
+        sockets.sort();
+        assert_eq!(
+            sockets,
+            ["1.2.3.4:30303", "[2a01:4f8::1]:30303"].map(|s| s.parse::<SocketAddr>().unwrap())
+        );
+
+        // The IPv4 endpoint is the one used, yet a malformed IPv6 port spoils the record.
+        for key in [b"udp6", b"tcp6"] {
+            let mut pairs = dual_stack();
+            pairs.set_extra(key, Bytes::from_static(&[1, 2, 3]));
+            let record = record_of(pairs);
+            assert!(matches!(
+                Node::from_enr(&record),
+                Err(NodeError::InvalidEndpoint(_))
+            ));
+            assert!(matches!(
+                record.udp_endpoints(),
+                Err(NodeError::InvalidEndpoint(_))
+            ));
+        }
+        let mut own_port = dual_stack();
+        own_port.set_extra_int(b"udp6", 9000);
+        assert!(
+            record_of(own_port)
+                .udp_endpoints()
+                .unwrap()
+                .contains(&"[2a01:4f8::1]:9000".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn an_address_without_a_port_leaves_the_endpoint_to_the_other_family() {
+        let ipv6: Ipv6Addr = "2a01:4f8::1".parse().unwrap();
+        let endpoint = |udp_port, tcp_port, udp6: Option<u64>, tcp6: Option<u64>| {
+            let mut pairs = NodeRecordPairs {
+                ip: Some(Ipv4Addr::new(1, 2, 3, 4)),
+                ip6: Some(ipv6),
+                udp_port,
+                tcp_port,
+                ..Default::default()
+            };
+            for (key, port) in [(b"udp6", udp6), (b"tcp6", tcp6)] {
+                if let Some(port) = port {
+                    pairs.set_extra_int(key, port);
+                }
+            }
+            let record = record_of(pairs);
+            let sockets = record.udp_endpoints().unwrap();
+            Node::from_enr(&record).map(|node| {
+                let udp = node.udp_addr();
+                assert!(udp.port() == 0 || sockets.contains(&udp));
+                (node.ip.is_ipv6(), node.udp_port, node.tcp_port)
+            })
+        };
+        assert_eq!(endpoint(None, None, Some(9), None).unwrap(), (true, 9, 0));
+        assert_eq!(endpoint(None, None, None, Some(8)).unwrap(), (true, 0, 8));
+        assert_eq!(
+            endpoint(Some(0), Some(0), Some(9), Some(8)).unwrap(),
+            (true, 9, 8)
+        );
+        // One usable IPv4 transport is enough to prefer IPv4.
+        assert_eq!(
+            endpoint(Some(1), None, Some(9), Some(8)).unwrap(),
+            (false, 1, 0)
+        );
+        assert_eq!(
+            endpoint(None, Some(2), Some(9), Some(8)).unwrap(),
+            (false, 0, 2)
+        );
+        for (udp6, tcp6) in [(None, None), (Some(0), None), (Some(0), Some(0))] {
+            assert!(matches!(
+                endpoint(None, None, udp6, tcp6),
+                Err(NodeError::MissingEndpoint(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_local_record_never_exceeds_the_size_peers_accept() {
+        let signer = test_signer();
+        let with_payload = |len: usize| {
+            let mut pairs = NodeRecordPairs::default();
+            pairs.set_extra(b"x", vec![7u8; len]);
+            NodeRecord::from_pairs(127, &signer, pairs)
+        };
+        let largest = (0..300)
+            .rev()
+            .find(|len| with_payload(*len).is_ok())
+            .unwrap();
+        let mut record = with_payload(largest).unwrap();
+        let encoded = record.encode_to_vec();
+        assert_eq!(encoded.len(), MAX_NODE_RECORD_ENCODED_SIZE);
+        assert!(NodeRecord::decode(&encoded).is_ok());
+        assert!(matches!(
+            with_payload(largest + 1),
+            Err(NodeError::InvalidFormat(_))
+        ));
+
+        // Bumping the sequence number to 128 takes one more byte, which no longer fits.
+        let before = record.clone();
+        assert!(record.edit(&signer, |_| {}).is_err());
+        assert_eq!(record, before, "a refused edit changes nothing");
+        record
+            .edit(&signer, |pairs| {
+                pairs.set_extra(b"x", vec![7u8; largest - 1]);
+            })
+            .unwrap();
+        assert_eq!(record.seq, 128);
+        assert!(record.verify_signature());
     }
 
     /// A NodeRecord built from a Node with an unspecified IP must omit the `ip` key entirely.

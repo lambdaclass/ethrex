@@ -8,6 +8,33 @@ For the living roadmap and invariant registry see [ROADMAP.md](./ROADMAP.md); fo
 
 ## Unreleased
 
+### UDP discovery hardening
+
+- Bounded discovery datagram size, retained receive storage and outstanding actor work.
+- Required live request and endpoint correlation before processing discv4 and discv5 responses.
+- Added canonical source-prefix voting for external address prediction while preserving locally configured and detected private addresses.
+- Validated discovery record identities and requested logarithmic distances and enforced per-request packet and record limits.
+- Added admission limits per referrer, per source and per advertised location to the connection pool and routing buckets, counting public addresses by network and private ones by host. Entries are protected while their endpoint proof is live, while connected, or if configured.
+- Kept the exact signed node record with every pool entry, so neither protocol can roll it back or replace it with a conflicting one, and records are verified and relayed as the bytes their owner signed. A newer record naming no endpoint updates a node already known over either protocol, and never introduces one.
+- Kept, with every pool entry, whether its endpoint is only a third party's unsigned claim, so an endpoint the node was seen at stays put however often its routing contact is lost. A record settles it only if it names an endpoint.
+- Relayed only records whose every advertised UDP endpoint, in either address family, answered a PING recently in discv5 NODES answers. Every endpoint entry of a record is checked, including those of the address family not in use, and an address without a port gives way to the other family's.
+- Changed discv5 session state only after a message authenticated, on both sides of a handshake: the keys of a handshake this node sends become the session once the peer answers under them, and a working session stays in place, and in use, until then. A newer session retires keys still waiting for an answer. Sent random content before a session exists, and checked handshake deadlines at use. Every WHOAREYOU sent counts against the rate limits.
+- Classified addresses by the longest matching IANA registry block. Carrier-grade NAT, documentation, benchmarking, translation and reserved space can no longer be discovery endpoints.
+- Added deterministic discovery regression tests, allocation ceilings, structural drift guards and isolated planted regressions.
+- Verified: `make -C soundness discovery` runs 148 named unit tests, the 4 real-socket saturation tests (also 50 times on an idle host and 50 times under load, without a failure) and 65 external discovery tests, and 256 retained 1280-byte datagrams peak at 393,272 heap bytes against the 524,288-byte ceiling. `drift-guard` runs 8 of 8 tests, all 36 Rust planted mutants are killed (the three TLC mutants need a TLC installation), and `check-all` succeeds.
+- Measured in ten alternating release pairs against `7ccdf6f2dc`, on one host with the same compiler and flags, with a harness kept outside the repository whose binaries count every allocation the same way on both sides (medians, base → candidate):
+  - Saturated ingress, 20,000 signed PINGs a second for 8 s: peak RSS 73.7 → 6.7 MiB, flat across the flood (6.6 and 6.7 MiB in its two halves, against 43.0 and 74.0 MiB); first answer once it ends 464.5 → 0.17 ms.
+  - Admission of one signed record: 28.2 → 27.9 µs into a pool with room, 51.7 → 28.9 µs (p99 55.3 → 30.5 µs) into a full 10,000-entry pool.
+  - Mixed discv4 and discv5 requests from 32 bonded peers: at 3,200 requests a second, p50/p95/p99 158/370/497 → 145/354/474 µs; as fast as answered, 25,674 → 28,972 requests a second.
+  - Correlated discv5 PONG handling: p50 2.65 → 2.72 µs, p99 4.26 → 4.38 µs.
+  - Valid five-packet NODES answers of fifteen records: p50 414 → 456 µs per answer, 35,690 → 32,462 records a second.
+  - 16 nodes on loopback with one bootnode, until every node has all 15 others in its discovery pool: both protocols 0.51 → 1.28 s; discv5 only, not within 60 s → 1.51 s; discv4 only, 0.26 → 20.1 s, bounded by the single FindNode per node until its 20-second deadline.
+- Allocations in the same pairs (medians of exact counts):
+  - Production codec, 1280-byte datagrams handed on at once: 0 → 1 allocation and 0 → 1,280 bytes per datagram, 25.3 → 77.8 ns. With a stalled consumer, 2,000 datagrams leave 131,152,000 bytes retained in 2,000 buffers, against 339,968 bytes in the 256 admitted.
+  - Correlated discv5 PONG: 7 → 4 allocations and 1,034 → 760 bytes per PONG.
+  - Valid five-packet NODES answer: 643.4 → 396.7 allocations and 61,536 → 55,807 bytes per answer.
+  - Signed-record admission: 26.0 → 11.0 allocations and 3,077 → 1,018 bytes per record into a pool with room; 26.0 → 11.0 and 2,997 → 814 bytes into a full pool.
+
 ### `P0.G3` — 6-Dimension Optimization-Independence Correctness Matrix (`feat/soundness-p0g3-optimization-independence`)
 - Added `soundness/backend_equiv/tests/optimization_independence.rs` and wired it (alongside `ethrex-storage`'s deterministic `ira_arena_singleflight_coalesces_publishes_and_never_deadlocks` `wait_bounded` proof and `ethrex-vm`'s `site_oracle_ignores_varying_linked_list_pointers` + `site_observations_state_machine_and_self_pointer_guard` tests) into `make -C soundness backend-equiv` & `Soundness (core & equiv)` PR CI, verifying bit-identical consensus outputs across `IraReadArena` + single-flight (`#7946`, `#7955`), `CodeSlab` metadata (`#7955`), Tier-3 Per-Site Stable-Hit Value Oracle (`#7960`), inline-1 `OverlayHistory`/`SpecSlotWriters` (`#7962`), `Block-STM` / `WarmedTxs` / `StreamingReceiptsHasher` (`#7940`, `#7953`), `FlatStateCache`, and Amsterdam BAL toggles across:
   1. Missing (`spawn_warmer = false`), wrong/bogus `IraReadArena` hints, stale competing-fork `PrewarmedTxMap` captures (with target-specific `6..7` compatible control `reused_holds_passed() == 1`, env-mismatch rejection, and divergent-state `reused_holds_passed() == 0` rejection), genuine `results = Some(&warmed)` Tier-3 upfront discovery (asserting all 28 remaining cold guarded slots `4..32` are extrapolated in a single SiteOracle batch round with `0` uncached point reads after 2-item bootstrap seeding), plus `ethrex-vm`'s direct `Varying` & self-pointer guard unit tests.

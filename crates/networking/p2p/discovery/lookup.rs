@@ -11,6 +11,11 @@ pub const LOOKUP_BUCKET_SIZE: usize = 16;
 /// Maximum duration before a lookup is considered timed out.
 pub const LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Identifies one iterative lookup, so a response is fed only to the lookup whose
+/// query it answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LookupId(pub u64);
+
 /// A single entry in the iterative lookup result set.
 #[derive(Debug, Clone)]
 pub struct LookupEntry {
@@ -27,6 +32,7 @@ pub struct LookupEntry {
 /// convergence (no more unqueried entries closer than what we have, or timeout).
 #[derive(Debug)]
 pub struct IterativeLookup {
+    pub id: LookupId,
     pub target: H256,
     result: Vec<LookupEntry>,
     seen: FxHashSet<H256>,
@@ -36,7 +42,7 @@ pub struct IterativeLookup {
 
 impl IterativeLookup {
     /// Create a new iterative lookup seeded with the given nodes.
-    pub fn new(target: H256, seed_nodes: Vec<(H256, Node)>) -> Self {
+    pub fn new(id: LookupId, target: H256, seed_nodes: Vec<(H256, Node)>) -> Self {
         let mut seen = FxHashSet::default();
         let mut result: Vec<LookupEntry> = Vec::with_capacity(LOOKUP_BUCKET_SIZE);
 
@@ -57,6 +63,7 @@ impl IterativeLookup {
         result.truncate(LOOKUP_BUCKET_SIZE);
 
         Self {
+            id,
             target,
             result,
             seen,
@@ -121,7 +128,18 @@ impl IterativeLookup {
         }
     }
 
-    /// Record that a response was received (decrements in-flight counter).
+    /// Whether `node_id` was ever seeded into or fed to this lookup.
+    pub fn has_seen(&self, node_id: &H256) -> bool {
+        self.seen.contains(node_id)
+    }
+
+    /// Number of queries sent and not yet completed or timed out.
+    pub fn queries_in_flight(&self) -> usize {
+        self.queries_in_flight
+    }
+
+    /// Record that a query completed (decrements in-flight counter). Called once
+    /// per query, when its request ends.
     pub fn record_response(&mut self) {
         self.queries_in_flight = self.queries_in_flight.saturating_sub(1);
     }
@@ -160,7 +178,7 @@ mod tests {
     fn new_sorts_by_distance_and_truncates() {
         let target = H256::zero();
         let seeds: Vec<_> = (1..=20).map(make_node).collect();
-        let lookup = IterativeLookup::new(target, seeds);
+        let lookup = IterativeLookup::new(LookupId(1), target, seeds);
 
         assert!(lookup.result.len() <= LOOKUP_BUCKET_SIZE);
         for w in lookup.result.windows(2) {
@@ -172,7 +190,7 @@ mod tests {
     fn next_to_query_returns_alpha_entries() {
         let target = H256::zero();
         let seeds: Vec<_> = (1..=10).map(make_node).collect();
-        let mut lookup = IterativeLookup::new(target, seeds);
+        let mut lookup = IterativeLookup::new(LookupId(1), target, seeds);
 
         let batch = lookup.next_to_query(LOOKUP_ALPHA);
         assert_eq!(batch.len(), LOOKUP_ALPHA);
@@ -183,7 +201,7 @@ mod tests {
     fn feed_results_deduplicates() {
         let target = H256::zero();
         let seeds: Vec<_> = (1..=3).map(make_node).collect();
-        let mut lookup = IterativeLookup::new(target, seeds.clone());
+        let mut lookup = IterativeLookup::new(LookupId(1), target, seeds.clone());
 
         let initial_len = lookup.result.len();
         // Feed the same nodes again
@@ -195,7 +213,7 @@ mod tests {
     fn is_finished_when_all_queried() {
         let target = H256::zero();
         let seeds: Vec<_> = (1..=2).map(make_node).collect();
-        let mut lookup = IterativeLookup::new(target, seeds);
+        let mut lookup = IterativeLookup::new(LookupId(1), target, seeds);
 
         assert!(!lookup.is_finished());
 

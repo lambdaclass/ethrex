@@ -22,6 +22,12 @@ See [ROADMAP.md](./ROADMAP.md) for the full multi-wave soundness roadmap and Inv
 | `vopr/` | Wave 3 | **Shipped (Foundation)** | **TigerBeetle-Style Deterministic VOPR (`ethrex-vopr` + `--cfg spawned_sim`):** single-seed deterministic multi-node simulator (`N = 3..=5` real `ethrex` `Blockchain`/`Store` nodes with `set_commit_threshold_for_test(4)` over volatile page-cache `FaultInjectingStorage` + competing `build_payload` & `ethrex_guest_program` stateless witness proving + hard-partitioned P2P peer sync + Byzantine peers incl. real `ethrex_trie::verify_range` proofs + `spawned 0.9.2` L2 sequencer↔Chaos L1 actors with PCT/Bounded-DFS/`Watchdog::check_now()` D1–D4/`sometimes!()` & unfiltered block-level `spawned_test::linearizability`), continuous invariant checker against raw persisted KV tables + isolated naive-serial reference + pure-Rust `IndependentSlotModel` + `FlatStateCache::for_each_entry` + `ethrex_storage::integrity::check_view`, named 4-stage `sometimes!()` coverage gate, fixed-point shrinking minimizer, and 5/5 planted-bug mutation gate. |
 | `chaos/` | Wave 4 | Planned | Real-hardware `SIGKILL` / `dm-flakey` power-cut loops, `ENOSPC` drills, swap-off cgroup RAM-cap soaks, and 5-CL live fleet verification. |
 
+Discovery coverage spans three of these directories:
+
+- `drift_guard/` also pins every discovery ingress, correlation, handshake, response-budget and admission constant to its declaration and to the function that consumes it, and the order of each discovery guard (size → permit → copy, correlation → voting and refresh, request → budgets → signatures → admission, authentication → session state, quotas → mutation). Its separate `discovery_memory` binary measures the production decoder with a counting allocator of its own.
+- `planted/` adds 2 controls and 18 discovery regressions, one production rule of `crates/networking/p2p/` each, to those listed above: 6 controls and 39 regressions in total.
+- `make -C soundness discovery` runs the unit, real-socket and external discovery suites of the root workspace by exact name or count.
+
 ---
 
 ## Quick Start
@@ -38,8 +44,11 @@ Or run individual gates:
 # 1. Formatting check
 make -C soundness fmt-check
 
-# 2. Model-Code Drift Guard (6 named tests enforced)
+# 2. Model-Code Drift Guard (8 named tests enforced)
 make -C soundness drift-guard
+
+# 2b. Discovery suites (148 named unit tests, 4 real-socket tests, 65 external tests) + allocation ceiling
+make -C soundness discovery
 
 # 3. TLA+ exhaustive Rust BFS + trace validation + real TLC (exact 52,214,775-state parity)
 REQUIRE_TLC=1 make -C soundness tla
@@ -55,7 +64,7 @@ make -C soundness vopr
 make -C soundness vopr-sim
 make -C soundness vopr-soak
 
-# 7. Planted-bug mutation gate (verifies 4 controls pass & all 21 mutants are killed in an isolated temp workspace)
+# 7. Planted-bug mutation gate (6 controls, then all 39 mutants must be killed in an isolated temp workspace)
 REQUIRE_TLC=1 make -C soundness planted
 
 # 8. Clippy lints (-D warnings, unwrap_used = deny)

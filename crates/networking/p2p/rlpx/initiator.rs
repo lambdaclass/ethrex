@@ -189,6 +189,10 @@ impl RLPxInitiator {
         msg: rlpx_initiator_protocol::Initiate,
         _ctx: &Context<Self>,
     ) {
+        if !has_tcp_listener(&msg.node) {
+            debug!(node = %msg.node, "Not dialing a node that advertises no TCP port");
+            return;
+        }
         PeerConnection::spawn_as_initiator(self.context.clone(), &msg.node);
         METRICS.record_new_rlpx_conn_attempt().await;
     }
@@ -237,6 +241,10 @@ impl RLPxInitiator {
             let Some(contact) = self.context.table.get_contact_to_initiate().await? else {
                 break;
             };
+            // The table does not offer such nodes; dialing port 0 could only fail.
+            if !has_tcp_listener(&contact.node) {
+                continue;
+            }
             if let Some(ramp) = &mut self.ramp
                 && !ramp.mark_dial_attempt(contact.node.node_id(), now)
             {
@@ -270,9 +278,34 @@ impl RLPxInitiator {
     }
 }
 
+/// Whether `node` advertises a TCP port to connect to. A record or enode of a
+/// discovery-only node leaves it at 0.
+fn has_tcp_listener(node: &Node) -> bool {
+    node.tcp_port != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_only_nodes_are_not_dialed() {
+        let signer = secp256k1::SecretKey::from_slice(&[9; 32]).unwrap();
+        let with_ports = |udp_port, tcp_port| {
+            let pairs = crate::types::NodeRecordPairs {
+                ip: Some([1, 2, 3, 4].into()),
+                udp_port,
+                tcp_port,
+                ..Default::default()
+            };
+            let record = crate::types::NodeRecord::from_pairs(1, &signer, pairs).unwrap();
+            Node::from_enr(&record).unwrap()
+        };
+        assert!(!has_tcp_listener(&with_ports(Some(30303), None)));
+        assert!(has_tcp_listener(&with_ports(Some(30303), Some(30303))));
+        assert!(has_tcp_listener(&with_ports(None, Some(30303))));
+    }
+
     #[test]
     fn dial_ramp_caps_concurrency_and_reverts_to_normal_cadence() {
         let mut ramp = DialRamp::new();

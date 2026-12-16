@@ -1,22 +1,21 @@
 Planted bug for the enr fuzz target (see .github/workflows/pr-daily_fuzz.yaml).
 Accepts a node record whose keys are out of order or repeated, as the decoder did
-before the target found it: the signature covers the sorted re-encoding, so the node
-accepts bytes the signer never produced. The scheduled job applies this and requires
-a short fuzz run to crash here; pull requests only check that it still applies.
+before the target found it: EIP-778 forbids both, and other clients reject such a
+record, so the node would keep and relay what nobody else accepts. The scheduled job
+applies this and requires a short fuzz run to crash here; pull requests only check that
+it still applies.
 
-Either of the target's two encoding checks catches it, depending on the input: an
-unsorted extra entry changes the record across encode and decode, while unsorted
-dictionary keys decode to the same record and fail the canonical-encoding check once
-the record is re-signed. Both messages start with the expected prefix. The path is
-matched without `fuzz/`: the panic location of the fuzz crate's own code is relative
-to its workspace, and only a symbolized backtrace shows the full path.
+The target's key-order check catches it on any input whose keys are not sorted,
+whether or not the record is validly signed. The path is matched without `fuzz/`: the
+panic location of the fuzz crate's own code is relative to its workspace, and only a
+symbolized backtrace shows the full path.
 
 Expect: src/discovery.rs
 Expect: ENR encoding check failed:
 
 --- a/crates/networking/p2p/types.rs
 +++ b/crates/networking/p2p/types.rs
-@@ -735,11 +735,6 @@ fn decode_node_record_optional_fields(
+@@ -840,11 +840,6 @@ fn decode_node_record_optional_fields(
  ) -> Result<(Vec<(Bytes, Bytes)>, Decoder), RLPDecodeError> {
      let (key, decoder): (Option<Bytes>, Decoder) = decoder.decode_optional_field();
      if let Some(k) = key {

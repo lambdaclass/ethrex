@@ -135,7 +135,7 @@ fn compressed_shared_secret(dest_pubkey: &PublicKey, ephemeral_key: &SecretKey) 
 /// hashes to `src_id`: a record naming another node, or one without a usable key, cannot
 /// vouch for the handshake.
 pub fn handshake_record_pubkey(record: &NodeRecord, src_id: &H256) -> Option<PublicKey> {
-    if !record.verify_signature() {
+    if !record.verify_v4_identity() {
         return None;
     }
     let pubkey = PublicKey::from_slice(record.pairs().secp256k1?.as_bytes()).ok()?;

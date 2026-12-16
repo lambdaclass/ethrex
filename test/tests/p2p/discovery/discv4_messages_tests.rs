@@ -242,10 +242,10 @@ fn test_encode_enr_response() {
         seq,
         NodeRecordPairs::try_from_raw_pairs(pairs).unwrap(),
     );
-    let msg = Message::ENRResponse(ENRResponseMessage {
+    let msg = Message::ENRResponse(Box::new(ENRResponseMessage {
         request_hash,
         node_record,
-    });
+    }));
 
     let key_bytes =
         H256::from_str("2e6a09427ba14acc853cbbff291c75c3cb57754ac1e3df8df9cac086b3a83aa4").unwrap();
@@ -363,10 +363,10 @@ fn test_decode_enr_response() {
         seq,
         NodeRecordPairs::try_from_raw_pairs(pairs).unwrap(),
     );
-    let expected = Message::ENRResponse(ENRResponseMessage {
+    let expected = Message::ENRResponse(Box::new(ENRResponseMessage {
         request_hash,
         node_record,
-    });
+    }));
 
     assert_eq!(decoded, expected);
 }

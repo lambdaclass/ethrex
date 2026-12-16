@@ -1,4 +1,5 @@
 use crate::{
+    discovery::MAX_DISCOVERY_PACKET_SIZE,
     types::{Endpoint, Node, NodeRecord},
     utils::{current_unix_time, node_id},
 };
@@ -56,7 +57,10 @@ impl Packet {
         let signature_len = 65;
         let header_size = hash_len + signature_len; // 97
 
-        if encoded_packet.len() < header_size + 1 {
+        // Bounded before any hashing or signature recovery is spent on it.
+        if encoded_packet.len() < header_size + 1
+            || encoded_packet.len() > MAX_DISCOVERY_PACKET_SIZE
+        {
             return Err(PacketDecodeErr::InvalidSize);
         };
 
@@ -128,7 +132,8 @@ pub enum Message {
     FindNode(FindNodeMessage),
     Neighbors(NeighborsMessage),
     ENRRequest(ENRRequestMessage),
-    ENRResponse(ENRResponseMessage),
+    /// Boxed: a node record is several times the size of every other message.
+    ENRResponse(Box<ENRResponseMessage>),
 }
 
 impl std::fmt::Display for Message {
@@ -206,7 +211,7 @@ impl Message {
             }
             0x06 => {
                 let (enr_response_msg, _rest) = ENRResponseMessage::decode_unfinished(msg)?;
-                Ok(Message::ENRResponse(enr_response_msg))
+                Ok(Message::ENRResponse(Box::new(enr_response_msg)))
             }
             _ => Err(RLPDecodeError::MalformedData),
         }

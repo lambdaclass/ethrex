@@ -72,13 +72,15 @@ use ethrex_soundness_drift_guard::{
     Fnv1a64, MatchArmInfo, NextActionForm, TopLevelStmt, compact_rust_tokens,
     extract_tla_operator_body, extract_tla_param_operator_body,
     extract_unique_builder_spawn_loop_stmts, extract_unique_closure_stmts_in_if,
+    extract_unique_const, extract_unique_fn_let_else_return_guards,
     extract_unique_fn_method_closure_stmts, extract_unique_fn_scoped_spawn_stmts,
-    extract_unique_fn_stmts, extract_unique_fn_tokens, extract_unique_if_then_stmts,
-    extract_unique_match_arm_async_spawn_stmts, extract_unique_match_arm_if_stmts,
-    extract_unique_match_arm_stmts, extract_unique_match_by_scrutinee,
-    extract_unique_spawn_loop_arm_if_else_stmts, extract_unique_spawn_loop_match_arm_with_chain,
-    extract_unique_terminal_match_by_scrutinee, fn_has_rebinding_or_assignment_after,
-    has_active_test_fn, has_active_tla_module_header, has_unsafe_keyword_token,
+    extract_unique_fn_stmt_calls, extract_unique_fn_stmts, extract_unique_fn_tokens,
+    extract_unique_if_then_stmts, extract_unique_match_arm_async_spawn_stmts,
+    extract_unique_match_arm_if_stmts, extract_unique_match_arm_stmts,
+    extract_unique_match_by_scrutinee, extract_unique_spawn_loop_arm_if_else_stmts,
+    extract_unique_spawn_loop_match_arm_with_chain, extract_unique_terminal_match_by_scrutinee,
+    fn_consumes_const, fn_has_rebinding_or_assignment_after, has_active_test_fn,
+    has_active_tla_module_header, has_unsafe_keyword_token,
     if_branch_has_rebinding_or_assignment_after, parse_tla_cfg, parse_tla_next_actions,
     verify_tla_spec_and_fairness,
 };
@@ -2231,6 +2233,46 @@ fn sanitizer_and_tla_parser_self_tests() {
         "extract_unique_fn_tokens must fail closed on duplicate function names!"
     );
 
+    // 1b. Constant consumption is judged on expressions, never on text that merely names
+    //     the constant, and call collection sees through branches and closures.
+    let consumes = |body: &str| {
+        let src = format!("struct S; impl S {{ fn f(&self, x: usize) -> bool {{ {body} }} }}");
+        fn_consumes_const(&src, Some("S"), "f", "LIMIT")
+    };
+    for body in [
+        "x < LIMIT",
+        "if x > self::bounds::LIMIT { return false; } true",
+        "(0..=LIMIT).contains(&x)",
+        "let clamp = |v: usize| v.min(LIMIT); clamp(x) == x",
+    ] {
+        assert_eq!(consumes(body), Ok(true), "{body}");
+    }
+    for body in [
+        "true // LIMIT\n",
+        r#"log("LIMIT"); true"#,
+        "trace!(LIMIT); true",
+        "let _ = LIMIT; true",
+        "LIMIT; true",
+        "x < OTHER_LIMIT",
+        "x < self.LIMIT",
+        "fn nested() -> usize { LIMIT } true",
+        "#[cfg(LIMIT)] { run(); } true",
+    ] {
+        assert_eq!(consumes(body), Ok(false), "{body}");
+    }
+    assert!(consumes("let LIMIT = 9; x < LIMIT").is_err(), "rebound");
+    let calls = extract_unique_fn_stmt_calls(
+        "fn g() { let y = first(); if y { (|| self.second(third()))(); } /* fourth() */ }",
+        None,
+        "g",
+    )
+    .unwrap_or_else(|e| panic!("call extraction failed: {e}"));
+    let names: Vec<Vec<&str>> = calls
+        .iter()
+        .map(|(_, calls)| calls.iter().map(String::as_str).collect())
+        .collect();
+    assert_eq!(names, [vec!["first"], vec!["second", "third"]]);
+
     // 2. AST has_active_test_fn rejects #[ignore], #[should_panic], #[cfg(any())], and cfg_attr!
     assert!(
         has_active_test_fn("#[test]\nfn ok_test() {}", "ok_test")
@@ -4014,4 +4056,1056 @@ fn unsafe_inventory_exists_and_passes_verification() {
             );
         }
     }
+}
+
+// ============================================================================
+// PILLAR 6: DISCOVERY INGRESS, RESPONSE AND ADMISSION BOUNDS
+// ============================================================================
+
+const P2P: &str = "crates/networking/p2p";
+
+fn p2p_source(rel: &str) -> String {
+    let full_path = repo_root().join(P2P).join(rel);
+    std::fs::read_to_string(&full_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", full_path.display()))
+}
+
+/// Pins one production constant: a unique declaration with exactly this type and value.
+fn assert_discovery_const(marker: &str, rel: &str, name: &str, ty: &str, value: &str) {
+    let found = extract_unique_const(&p2p_source(rel), name)
+        .unwrap_or_else(|e| panic!("DRIFT DETECTED ({marker}): `{P2P}/{rel}::{name}`: {e}"));
+    assert_eq!(
+        found,
+        (compact_rust_tokens(ty), compact_rust_tokens(value)),
+        "DRIFT DETECTED ({marker}): `{P2P}/{rel}::{name}` must be declared `{ty} = {value}`"
+    );
+}
+
+/// Requires the constant `ident` to appear as an expression path in the body of the unique
+/// function `(impl_type, fn_name)`. That shows the function refers to the constant, not
+/// that the constant decides what the function does: the named tests check behaviour.
+fn assert_consumed_by(
+    marker: &str,
+    ident: &str,
+    rel: &str,
+    impl_type: Option<&str>,
+    fn_name: &str,
+) {
+    let consumed =
+        fn_consumes_const(&p2p_source(rel), impl_type, fn_name, ident).unwrap_or_else(|e| {
+            panic!("DRIFT DETECTED ({marker}): inspecting `{P2P}/{rel}::{fn_name}`: {e}")
+        });
+    assert!(
+        consumed,
+        "DRIFT DETECTED ({marker}): `{ident}` is no longer consumed by `{P2P}/{rel}::{fn_name}`"
+    );
+}
+
+#[test]
+fn discovery_protocol_bounds_lock() {
+    use ethrex_p2p::discovery::{
+        MAX_DISCOVERY_PACKET_SIZE, MAX_FINDNODE_RECORDS, MIN_DISCOVERY_PACKET_SIZE,
+        codec::MAX_BUFFERED_DISCOVERY_PACKETS,
+    };
+
+    // Datagram size and ingress capacity, as declared and as compiled.
+    for (name, ty, value) in [
+        ("MAX_DISCOVERY_PACKET_SIZE", "usize", "1280"),
+        ("MIN_DISCOVERY_PACKET_SIZE", "usize", "63"),
+        ("MAX_FINDNODE_RECORDS", "usize", "16"),
+    ] {
+        assert_discovery_const("DISCOVERY_SIZE_BOUND", "discovery/mod.rs", name, ty, value);
+    }
+    assert_discovery_const(
+        "DISCOVERY_SIZE_BOUND",
+        "discovery/codec.rs",
+        "MAX_BUFFERED_DISCOVERY_PACKETS",
+        "usize",
+        "256",
+    );
+    assert_eq!(
+        (
+            MAX_DISCOVERY_PACKET_SIZE,
+            MIN_DISCOVERY_PACKET_SIZE,
+            MAX_BUFFERED_DISCOVERY_PACKETS,
+            MAX_FINDNODE_RECORDS
+        ),
+        (1280, 63, 256, 16),
+        "DRIFT DETECTED (DISCOVERY_SIZE_BOUND): compiled discovery bounds changed"
+    );
+    for (ident, rel, impl_type, fn_name) in [
+        (
+            "MAX_DISCOVERY_PACKET_SIZE",
+            "discovery/codec.rs",
+            Some("DiscriminatingCodec"),
+            "decode",
+        ),
+        (
+            "MIN_DISCOVERY_PACKET_SIZE",
+            "discovery/codec.rs",
+            Some("DiscriminatingCodec"),
+            "decode",
+        ),
+        (
+            "MAX_DISCOVERY_PACKET_SIZE",
+            "discv4/messages.rs",
+            Some("Packet"),
+            "decode",
+        ),
+        (
+            "MAX_DISCOVERY_PACKET_SIZE",
+            "discv5/messages.rs",
+            Some("Packet"),
+            "decode",
+        ),
+        (
+            "MAX_DISCOVERY_PACKET_SIZE",
+            "discovery/server.rs",
+            Some("DiscoveryServer"),
+            "ensure_outbound_size",
+        ),
+        (
+            "MAX_BUFFERED_DISCOVERY_PACKETS",
+            "discovery/server.rs",
+            Some("DiscoveryServer"),
+            "spawn",
+        ),
+    ] {
+        assert_consumed_by("DISCOVERY_SIZE_BOUND", ident, rel, impl_type, fn_name);
+    }
+
+    // External address prediction.
+    for (rel, name, ty, value) in [
+        (
+            "discovery/ip_predictor.rs",
+            "IP_VOTE_THRESHOLD",
+            "usize",
+            "10",
+        ),
+        (
+            "discovery/ip_predictor.rs",
+            "IP_VOTE_WINDOW",
+            "Duration",
+            "Duration::from_secs(300)",
+        ),
+        (
+            "discovery/ip_predictor.rs",
+            "MAX_IP_VOTERS",
+            "usize",
+            "1024",
+        ),
+        ("discovery/address.rs", "IPV4_PREFIX_BITS", "usize", "24"),
+        ("discovery/address.rs", "IPV6_PREFIX_BITS", "usize", "48"),
+        (
+            "discovery/address.rs",
+            "IPV4_PREFIX_BYTES",
+            "usize",
+            "IPV4_PREFIX_BITS / 8",
+        ),
+        (
+            "discovery/address.rs",
+            "IPV6_PREFIX_BYTES",
+            "usize",
+            "IPV6_PREFIX_BITS / 8",
+        ),
+    ] {
+        assert_discovery_const("IP_VOTE_BOUND", rel, name, ty, value);
+    }
+    assert_consumed_by(
+        "IP_VOTE_BOUND",
+        "IP_VOTE_THRESHOLD",
+        "discovery/ip_predictor.rs",
+        Some("IpPredictor"),
+        "winner",
+    );
+    assert_consumed_by(
+        "IP_VOTE_BOUND",
+        "IP_VOTE_WINDOW",
+        "discovery/ip_predictor.rs",
+        Some("IpPredictor"),
+        "check_timeout_at",
+    );
+    assert_consumed_by(
+        "IP_VOTE_BOUND",
+        "MAX_IP_VOTERS",
+        "discovery/ip_predictor.rs",
+        Some("IpPredictor"),
+        "contribute",
+    );
+
+    // Request lifetimes, response budgets, sessions and identifiers.
+    for (rel, name, ty, value) in [
+        ("discv4/server.rs", "EXPIRATION_SECONDS", "u64", "20"),
+        (
+            "discv4/server.rs",
+            "PING_RESPONSE_TIMEOUT",
+            "Duration",
+            "Duration::from_secs(EXPIRATION_SECONDS)",
+        ),
+        (
+            "discv4/server.rs",
+            "PENDING_FINDNODE_TIMEOUT",
+            "Duration",
+            "Duration::from_secs(EXPIRATION_SECONDS)",
+        ),
+        ("discv4/server.rs", "MAX_NEIGHBORS_RESPONSES", "usize", "2"),
+        ("discv4/server.rs", "MAX_PENDING_FINDNODES", "usize", "1024"),
+        (
+            "discv5/server.rs",
+            "PING_RESPONSE_TIMEOUT",
+            "Duration",
+            "Duration::from_secs(10)",
+        ),
+        (
+            "discv5/server.rs",
+            "PENDING_FINDNODE_TIMEOUT",
+            "Duration",
+            "Duration::from_secs(10)",
+        ),
+        ("discv5/server.rs", "MAX_PENDING_FINDNODES", "usize", "1024"),
+        ("discv5/server.rs", "MAX_NODES_RESPONSES", "u64", "5"),
+        ("discv5/server.rs", "MAX_SESSIONS", "usize", "1024"),
+        (
+            "discv5/server.rs",
+            "MAX_PENDING_CHALLENGES",
+            "usize",
+            "1024",
+        ),
+        ("discv5/server.rs", "MAX_STAGED_SESSIONS", "usize", "1024"),
+        (
+            "discv5/server.rs",
+            "SESSION_TTL",
+            "Duration",
+            "Duration::from_secs(3600)",
+        ),
+        (
+            "discv5/server.rs",
+            "HANDSHAKE_TIMEOUT",
+            "Duration",
+            "Duration::from_secs(2)",
+        ),
+        ("discv5/server.rs", "MAX_REQUEST_ID_LEN", "usize", "8"),
+        (
+            "discovery/discv5_handlers.rs",
+            "WHOAREYOU_RATE_LIMIT",
+            "Duration",
+            "Duration::from_secs(1)",
+        ),
+        (
+            "discovery/discv5_handlers.rs",
+            "GLOBAL_WHOAREYOU_RATE_LIMIT",
+            "u32",
+            "100",
+        ),
+        (
+            "discovery/discv5_handlers.rs",
+            "MAX_ENRS_PER_MESSAGE",
+            "usize",
+            "3",
+        ),
+        (
+            "peer_table.rs",
+            "ENDPOINT_PROOF_TTL",
+            "Duration",
+            "Duration::from_secs(12 * 60 * 60)",
+        ),
+        (
+            "peer_table.rs",
+            "ENR_REQUEST_TIMEOUT",
+            "Duration",
+            "Duration::from_secs(20)",
+        ),
+        ("types.rs", "MAX_NODE_RECORD_ENCODED_SIZE", "usize", "300"),
+    ] {
+        assert_discovery_const("DISCOVERY_RESPONSE_BOUND", rel, name, ty, value);
+    }
+    for (ident, rel, impl_type, fn_name) in [
+        (
+            "MAX_NEIGHBORS_RESPONSES",
+            "discv4/server.rs",
+            Some("Discv4State"),
+            "accept_neighbors_packet",
+        ),
+        (
+            "MAX_FINDNODE_RECORDS",
+            "discv4/server.rs",
+            Some("Discv4State"),
+            "accept_neighbors_packet",
+        ),
+        (
+            "PENDING_FINDNODE_TIMEOUT",
+            "discv4/server.rs",
+            Some("Discv4State"),
+            "accept_neighbors_packet",
+        ),
+        (
+            "MAX_PENDING_FINDNODES",
+            "discv4/server.rs",
+            Some("Discv4State"),
+            "can_send_find_node",
+        ),
+        (
+            "MAX_NODES_RESPONSES",
+            "discv5/server.rs",
+            Some("Discv5State"),
+            "accept_nodes_packet",
+        ),
+        (
+            "MAX_FINDNODE_RECORDS",
+            "discv5/server.rs",
+            Some("Discv5State"),
+            "accept_nodes_packet",
+        ),
+        (
+            "PENDING_FINDNODE_TIMEOUT",
+            "discv5/server.rs",
+            Some("Discv5State"),
+            "accept_nodes_packet",
+        ),
+        (
+            "MAX_PENDING_FINDNODES",
+            "discv5/server.rs",
+            Some("Discv5State"),
+            "has_findnode_capacity",
+        ),
+        (
+            "MAX_SESSIONS",
+            "discv5/server.rs",
+            Some("Discv5State"),
+            "default",
+        ),
+        (
+            "MAX_PENDING_CHALLENGES",
+            "discv5/server.rs",
+            Some("Discv5State"),
+            "default",
+        ),
+        (
+            "MAX_STAGED_SESSIONS",
+            "discv5/server.rs",
+            Some("Discv5State"),
+            "default",
+        ),
+        (
+            "HANDSHAKE_TIMEOUT",
+            "discv5/server.rs",
+            Some("StagedSession"),
+            "is_live",
+        ),
+        (
+            "SESSION_TTL",
+            "discv5/server.rs",
+            Some("Discv5State"),
+            "peek_session",
+        ),
+        (
+            "HANDSHAKE_TIMEOUT",
+            "discv5/server.rs",
+            Some("Discv5State"),
+            "take_challenged_message",
+        ),
+        (
+            "HANDSHAKE_TIMEOUT",
+            "discv5/server.rs",
+            Some("PendingChallenge"),
+            "is_live",
+        ),
+        (
+            "WHOAREYOU_RATE_LIMIT",
+            "discovery/discv5_handlers.rs",
+            Some("DiscoveryServer"),
+            "discv5_send_who_are_you",
+        ),
+        (
+            "GLOBAL_WHOAREYOU_RATE_LIMIT",
+            "discovery/discv5_handlers.rs",
+            Some("DiscoveryServer"),
+            "discv5_send_who_are_you",
+        ),
+        (
+            "MAX_NODES_RESPONSES",
+            "discovery/discv5_handlers.rs",
+            None,
+            "nodes_response",
+        ),
+        (
+            "MAX_ENRS_PER_MESSAGE",
+            "discovery/discv5_handlers.rs",
+            None,
+            "nodes_response",
+        ),
+        (
+            "MAX_REQUEST_ID_LEN",
+            "discovery/discv5_handlers.rs",
+            Some("DiscoveryServer"),
+            "discv5_handle_pong",
+        ),
+        (
+            "ENDPOINT_PROOF_TTL",
+            "peer_table.rs",
+            Some("Contact"),
+            "live_proof",
+        ),
+        (
+            "ENR_REQUEST_TIMEOUT",
+            "peer_table.rs",
+            Some("PeerTableServer"),
+            "do_accept_enr_response",
+        ),
+        (
+            "MAX_NODE_RECORD_ENCODED_SIZE",
+            "types.rs",
+            Some("NodeRecord"),
+            "decode_unfinished",
+        ),
+        (
+            "MAX_NODE_RECORD_ENCODED_SIZE",
+            "types.rs",
+            Some("NodeRecord"),
+            "ensure_encoded_size",
+        ),
+    ] {
+        assert_consumed_by("DISCOVERY_RESPONSE_BOUND", ident, rel, impl_type, fn_name);
+    }
+
+    // Contact admission.
+    for (rel, name, ty, value) in [
+        (
+            "discovery/admission.rs",
+            "MAX_POOL_PER_SENDER",
+            "usize",
+            "32",
+        ),
+        (
+            "discovery/admission.rs",
+            "MAX_POOL_PER_SOURCE_PREFIX",
+            "usize",
+            "64",
+        ),
+        (
+            "discovery/admission.rs",
+            "MAX_POOL_PER_ENDPOINT_PREFIX",
+            "usize",
+            "64",
+        ),
+        (
+            "discovery/admission.rs",
+            "MAX_BUCKET_PER_SENDER",
+            "usize",
+            "2",
+        ),
+        (
+            "discovery/admission.rs",
+            "MAX_BUCKET_PER_PREFIX",
+            "usize",
+            "4",
+        ),
+        (
+            "discovery/admission.rs",
+            "UNVERIFIED_POOL_TTL",
+            "Duration",
+            "Duration::from_secs(30 * 60)",
+        ),
+        (
+            "peer_table.rs",
+            "MAX_CONNECTION_POOL_SIZE",
+            "usize",
+            "10_000",
+        ),
+        ("peer_table.rs", "MAX_NODES_PER_BUCKET", "usize", "16"),
+        (
+            "peer_table.rs",
+            "MAX_REPLACEMENTS_PER_BUCKET",
+            "usize",
+            "10",
+        ),
+    ] {
+        assert_discovery_const("POOL_ADMISSION_BOUND", rel, name, ty, value);
+    }
+    for (ident, rel, impl_type, fn_name) in [
+        (
+            "MAX_POOL_PER_SENDER",
+            "discovery/admission.rs",
+            Some("PoolCounters"),
+            "check",
+        ),
+        (
+            "MAX_POOL_PER_SOURCE_PREFIX",
+            "discovery/admission.rs",
+            Some("PoolCounters"),
+            "check",
+        ),
+        (
+            "MAX_POOL_PER_ENDPOINT_PREFIX",
+            "discovery/admission.rs",
+            Some("PoolCounters"),
+            "check_endpoint",
+        ),
+        (
+            "UNVERIFIED_POOL_TTL",
+            "discovery/admission.rs",
+            Some("PoolEntry"),
+            "is_expired",
+        ),
+        (
+            "MAX_BUCKET_PER_SENDER",
+            "peer_table.rs",
+            Some("KBucket"),
+            "admits",
+        ),
+        (
+            "MAX_BUCKET_PER_PREFIX",
+            "peer_table.rs",
+            Some("KBucket"),
+            "admits",
+        ),
+        (
+            "MAX_BUCKET_PER_PREFIX",
+            "peer_table.rs",
+            Some("KBucket"),
+            "admits_endpoint",
+        ),
+        (
+            "ENDPOINT_PROOF_TTL",
+            "discovery/admission.rs",
+            Some("PoolEntry"),
+            "has_live_proof",
+        ),
+        (
+            "MAX_CONNECTION_POOL_SIZE",
+            "peer_table.rs",
+            Some("PeerTableServer"),
+            "admit_candidate",
+        ),
+        (
+            "MAX_REPLACEMENTS_PER_BUCKET",
+            "peer_table.rs",
+            Some("KBucket"),
+            "insert_replacement",
+        ),
+    ] {
+        assert_consumed_by("POOL_ADMISSION_BOUND", ident, rel, impl_type, fn_name);
+    }
+}
+
+/// Requires the direct top-level statements of `(impl_type, fn_name)` in `rel` to contain
+/// `ordered` strictly in order, reporting `marker` on any violation.
+fn assert_discovery_order(
+    marker: &str,
+    rel: &str,
+    impl_type: Option<&str>,
+    fn_name: &str,
+    ordered: &[TopLevelExpectation<'_>],
+) {
+    let stmts = extract_unique_fn_stmts(&p2p_source(rel), impl_type, fn_name).unwrap_or_else(|e| {
+        panic!("DRIFT DETECTED ({marker}): extracting `{P2P}/{rel}::{fn_name}`: {e}")
+    });
+    assert_ordered_top_level_stmts(&format!("{marker} {P2P}/{rel}::{fn_name}"), &stmts, ordered);
+}
+
+/// Requires `prefix` to start a direct top-level `let ... else { ...; return ... }` guard
+/// of `(impl_type, fn_name)`: a guard that cannot fall through.
+fn assert_returning_let_else(
+    marker: &str,
+    rel: &str,
+    impl_type: Option<&str>,
+    fn_name: &str,
+    prefix: &str,
+) {
+    let guards = extract_unique_fn_let_else_return_guards(&p2p_source(rel), impl_type, fn_name)
+        .unwrap_or_else(|e| {
+            panic!("DRIFT DETECTED ({marker}): extracting `{P2P}/{rel}::{fn_name}`: {e}")
+        });
+    let prefix = compact_rust_tokens(prefix);
+    assert!(
+        guards.iter().any(|guard| guard.starts_with(&prefix)),
+        "DRIFT DETECTED ({marker}): `{P2P}/{rel}::{fn_name}` lost its returning guard `{prefix}`"
+    );
+}
+
+/// The direct top-level statements of `(impl_type, fn_name)` with the calls each makes, up
+/// to and including the first one starting with `first`, and after it.
+type StmtCalls = Vec<(String, BTreeSet<String>)>;
+
+fn split_calls_at(
+    marker: &str,
+    rel: &str,
+    impl_type: Option<&str>,
+    fn_name: &str,
+    first: &str,
+) -> (StmtCalls, StmtCalls) {
+    let mut stmts = extract_unique_fn_stmt_calls(&p2p_source(rel), impl_type, fn_name)
+        .unwrap_or_else(|e| {
+            panic!("DRIFT DETECTED ({marker}): extracting `{P2P}/{rel}::{fn_name}`: {e}")
+        });
+    let first = compact_rust_tokens(first);
+    let first_at = stmts
+        .iter()
+        .position(|(tokens, _)| tokens.starts_with(&first))
+        .unwrap_or_else(|| {
+            panic!("DRIFT DETECTED ({marker}): `{P2P}/{rel}::{fn_name}` lost `{first}`")
+        });
+    let late = stmts.split_off(first_at + 1);
+    (stmts, late)
+}
+
+/// Requires every call of `then` to come after the first direct top-level statement
+/// starting with `first`: each must be called, and only from later top-level statements.
+fn assert_precedes_calls(
+    marker: &str,
+    rel: &str,
+    impl_type: Option<&str>,
+    fn_name: &str,
+    first: &str,
+    then: &[&str],
+) {
+    let (early, late) = split_calls_at(marker, rel, impl_type, fn_name, first);
+    for call in then {
+        assert!(
+            !early.iter().any(|(_, calls)| calls.contains(*call)),
+            "DRIFT DETECTED (ORDERING VIOLATION) ({marker}): in `{P2P}/{rel}::{fn_name}` every call of `{call}` must follow `{first}`"
+        );
+        assert!(
+            late.iter().any(|(_, calls)| calls.contains(*call)),
+            "DRIFT DETECTED ({marker}): `{P2P}/{rel}::{fn_name}` no longer calls `{call}`"
+        );
+    }
+}
+
+/// Requires the first direct top-level statement starting with `first` to come before
+/// anything the function sends to a peer, under whatever name.
+fn assert_nothing_sent_before(
+    marker: &str,
+    rel: &str,
+    impl_type: Option<&str>,
+    fn_name: &str,
+    first: &str,
+) {
+    let (early, _) = split_calls_at(marker, rel, impl_type, fn_name, first);
+    let sent = early
+        .iter()
+        .flat_map(|(_, calls)| calls)
+        .find(|call| call.starts_with("discv4_send") || call.starts_with("discv5_send"));
+    assert!(
+        sent.is_none(),
+        "DRIFT DETECTED (ORDERING VIOLATION) ({marker}): in `{P2P}/{rel}::{fn_name}` {sent:?} must follow `{first}`"
+    );
+}
+
+#[test]
+fn discovery_protocol_ordering_lock() {
+    use TopLevelExpectation::{DirectIfCond, DirectStmtExact, DirectStmtPrefix, Unconditional};
+
+    // Ingress: size guard -> permit -> tight copy -> clear -> return, so a dropped
+    // datagram never allocates and an admitted one never aliases the receive buffer.
+    let codec = "discovery/codec.rs";
+    assert_discovery_order(
+        "DISCOVERY_ADMISSION_ORDER",
+        codec,
+        Some("DiscriminatingCodec"),
+        "decode",
+        &[
+            DirectIfCond("!(MIN_DISCOVERY_PACKET_SIZE..=MAX_DISCOVERY_PACKET_SIZE).contains(&len)"),
+            DirectStmtPrefix("let Ok(permit) = self.permits.clone().try_acquire_owned() else"),
+            Unconditional("let data = Bytes::copy_from_slice(src.as_ref());"),
+            Unconditional("src.clear();"),
+            DirectStmtExact("Ok(Some(IngressDatagram { data, permit }))"),
+        ],
+    );
+    assert_returning_let_else(
+        "DISCOVERY_ADMISSION_ORDER",
+        codec,
+        Some("DiscriminatingCodec"),
+        "decode",
+        "let Ok(permit) = self.permits.clone().try_acquire_owned() else",
+    );
+
+    // The live listener is built from the bounded codec, and each datagram keeps its
+    // permit until routing has finished.
+    let server = "discovery/server.rs";
+    assert_discovery_order(
+        "DISCOVERY_INGRESS_PERMIT",
+        server,
+        Some("DiscoveryServer"),
+        "started",
+        &[
+            Unconditional(
+                "let codec = DiscriminatingCodec::with_permits(self.ingress_permits.clone());",
+            ),
+            DirectStmtPrefix(
+                "spawn_listener(ctx.clone(), ingress_stream(self.udp_socket.clone(), codec)",
+            ),
+        ],
+    );
+    assert_discovery_order(
+        "DISCOVERY_INGRESS_PERMIT",
+        server,
+        Some("DiscoveryServer"),
+        "handle_raw_packet",
+        &[Unconditional(
+            "self.handle_ingress_datagram(msg.packet, msg.from).await;",
+        )],
+    );
+    assert_discovery_order(
+        "DISCOVERY_INGRESS_PERMIT",
+        server,
+        Some("DiscoveryServer"),
+        "handle_ingress_datagram",
+        &[
+            Unconditional("let (data, permit) = packet.into_parts();"),
+            Unconditional("self.route_packet(&data, from).await;"),
+            Unconditional("drop(permit);"),
+        ],
+    );
+    assert!(
+        !fn_has_rebinding_or_assignment_after(
+            &p2p_source(server),
+            Some("DiscoveryServer"),
+            "handle_ingress_datagram",
+            "let (data, permit) = packet.into_parts();",
+            "permit",
+            true,
+        )
+        .unwrap_or_else(|e| panic!("DRIFT DETECTED (DISCOVERY_INGRESS_PERMIT): {e}")),
+        "DRIFT DETECTED (DISCOVERY_INGRESS_PERMIT): the ingress permit must not be rebound or released early"
+    );
+
+    // PONGs: correlation dominates voting and refresh.
+    assert_discovery_order(
+        "DISCOVERY_PONG_ORDER",
+        "discovery/discv4_handlers.rs",
+        Some("DiscoveryServer"),
+        "discv4_handle_pong",
+        &[
+            DirectIfCond("is_msg_expired(message.expiration)"),
+            DirectStmtPrefix("let Some(accepted) = self.peer_table.record_pong_received("),
+            Unconditional(
+                r#"self.observe_external_address(accepted.source.ip, message.to.ip, "discv4");"#,
+            ),
+        ],
+    );
+    assert_returning_let_else(
+        "DISCOVERY_PONG_ORDER",
+        "discovery/discv4_handlers.rs",
+        Some("DiscoveryServer"),
+        "discv4_handle_pong",
+        "let Some(accepted) = self.peer_table.record_pong_received(",
+    );
+    assert_discovery_order(
+        "DISCOVERY_PONG_ORDER",
+        "discovery/discv5_handlers.rs",
+        Some("DiscoveryServer"),
+        "discv5_handle_pong",
+        &[
+            DirectIfCond("pong_message.req_id.len() > MAX_REQUEST_ID_LEN"),
+            DirectStmtPrefix("let Some(accepted) = self.peer_table.record_pong_received("),
+            DirectStmtPrefix(
+                "self.observe_external_address(accepted.source.ip, pong_message.recipient_addr.ip(),",
+            ),
+        ],
+    );
+    assert_returning_let_else(
+        "DISCOVERY_PONG_ORDER",
+        "discovery/discv5_handlers.rs",
+        Some("DiscoveryServer"),
+        "discv5_handle_pong",
+        "let Some(accepted) = self.peer_table.record_pong_received(",
+    );
+    // The vote and the record refresh, wherever they are nested, only follow a correlated
+    // PONG.
+    for (rel, fn_name, refresh) in [
+        (
+            "discovery/discv4_handlers.rs",
+            "discv4_handle_pong",
+            "discv4_send_enr_request",
+        ),
+        (
+            "discovery/discv5_handlers.rs",
+            "discv5_handle_pong",
+            "discv5_send_find_node",
+        ),
+    ] {
+        let correlation = "let Some(accepted) = self.peer_table.record_pong_received(";
+        assert_precedes_calls(
+            "DISCOVERY_PONG_ORDER",
+            rel,
+            Some("DiscoveryServer"),
+            fn_name,
+            correlation,
+            &["observe_external_address", refresh],
+        );
+        assert_nothing_sent_before(
+            "DISCOVERY_PONG_ORDER",
+            rel,
+            Some("DiscoveryServer"),
+            fn_name,
+            correlation,
+        );
+    }
+    assert_discovery_order(
+        "DISCOVERY_PONG_ORDER",
+        "peer_table.rs",
+        Some("Contact"),
+        "accept_pong",
+        &[
+            DirectStmtPrefix("let Some(pending) = self.ping_slot(protocol).as_ref() else"),
+            DirectIfCond("pending.token != *token || pending.endpoint != from"),
+            DirectIfCond(
+                "now.saturating_duration_since(pending.sent_at) > protocol.ping_response_timeout()",
+            ),
+            DirectIfCond("pending.endpoint != current"),
+            Unconditional("*self.ping_slot_mut(protocol) = None;"),
+        ],
+    );
+
+    // Address prediction: eligibility and the canonical prefix precede any contribution,
+    // and an expired round is finalized before the new observation joins.
+    assert_discovery_order(
+        "DISCOVERY_VOTE_ORDER",
+        "discovery/ip_predictor.rs",
+        Some("IpPredictor"),
+        "record_at",
+        &[
+            DirectIfCond(
+                "!same_family(source, reported) || !same_family(reported, local) || !is_public_ip(source) || !is_public_ip(reported)",
+            ),
+            Unconditional("let prefix = NetworkPrefix::of(source);"),
+            Unconditional("let expired_winner = self.check_timeout_at(now);"),
+            Unconditional("self.contribute(prefix, reported);"),
+        ],
+    );
+
+    // NODES: the live request and its deadline precede packet and record accounting,
+    // which precede signature work, which precedes admission and lookup feedback.
+    let discv5 = "discv5/server.rs";
+    assert_discovery_order(
+        "DISCOVERY_NODES_ORDER",
+        discv5,
+        Some("Discv5State"),
+        "accept_nodes_packet",
+        &[
+            DirectStmtPrefix("let Some(pending) = self.pending_findnodes.get_mut(&key) else"),
+            DirectIfCond("pending.endpoint != sender"),
+            DirectIfCond(
+                "now.saturating_duration_since(pending.created_at) >= PENDING_FINDNODE_TIMEOUT",
+            ),
+            DirectIfCond("total == 0"),
+            Unconditional("pending.received_packets = pending.received_packets.saturating_add(1);"),
+            DirectIfCond("total != expected_total || pending.received_packets > packet_budget"),
+            Unconditional(
+                "let received_records = pending.received_records.saturating_add(records.len());",
+            ),
+            DirectIfCond("received_records > MAX_FINDNODE_RECORDS"),
+            DirectStmtPrefix("for record in records"),
+        ],
+    );
+    assert_precedes_calls(
+        "DISCOVERY_NODES_ORDER",
+        "discovery/discv5_handlers.rs",
+        Some("DiscoveryServer"),
+        "discv5_handle_nodes_message",
+        "let outcome = discv5.accept_nodes_packet(",
+        &["admit_discovery_batch", "feed_results"],
+    );
+
+    // Sessions: an incoming packet changes session state only after it authenticated. The
+    // lookup that precedes decryption leaves no trace, the keys of a handshake this node
+    // sent become the session only under an authenticated answer, and a handshake from a
+    // peer installs its keys and admits its record once its message decrypted and decoded
+    // under them.
+    let handlers = "discovery/discv5_handlers.rs";
+    assert_precedes_calls(
+        "DISCOVERY_SESSION_ORDER",
+        handlers,
+        Some("DiscoveryServer"),
+        "discv5_handle_ordinary",
+        "let Some((ordinary, session)) = discv5.authenticate(",
+        &["discv5_handle_message"],
+    );
+    let discv5_state = "discv5/server.rs";
+    let authenticate = extract_unique_fn_stmt_calls(
+        &p2p_source(discv5_state),
+        Some("Discv5State"),
+        "authenticate",
+    )
+    .unwrap_or_else(|e| panic!("DRIFT DETECTED (DISCOVERY_SESSION_ORDER): {e}"));
+    assert!(
+        authenticate
+            .iter()
+            .filter(|(_, calls)| calls.contains("touch_session"))
+            .all(|(_, calls)| calls.contains("decode")),
+        "DRIFT DETECTED (DISCOVERY_SESSION_ORDER): a session may only be refreshed by the statement that authenticates under it"
+    );
+    assert_precedes_calls(
+        "DISCOVERY_SESSION_ORDER",
+        discv5_state,
+        Some("Discv5State"),
+        "authenticate",
+        "let ordinary = Ordinary::decode(packet, &staged.inbound_key)",
+        &["insert_session"],
+    );
+    assert_discovery_order(
+        "DISCOVERY_SESSION_ORDER",
+        handlers,
+        Some("DiscoveryServer"),
+        "discv5_handle_handshake",
+        &[
+            DirectStmtPrefix(
+                "let Some(PendingChallenge { challenge_data, .. }) = discv5.take_challenge(",
+            ),
+            DirectStmtPrefix("let Some(session) = accept_handshake("),
+            DirectStmtPrefix("decrypt_message(&session.inbound_key, &packet, &mut encrypted)?"),
+            DirectStmtPrefix("let message = Message::decode(&encrypted)?"),
+            DirectStmtPrefix("discv5.insert_session(src_id, endpoint, session.clone(),"),
+        ],
+    );
+    assert_precedes_calls(
+        "DISCOVERY_SESSION_ORDER",
+        handlers,
+        Some("DiscoveryServer"),
+        "discv5_handle_handshake",
+        "let message = Message::decode(&encrypted)?",
+        &[
+            "insert_session",
+            "admit_discovery_batch",
+            "discv5_handle_message",
+        ],
+    );
+    // A challenge from a peer is checked against what is still outstanding before any key
+    // is derived from it.
+    assert_precedes_calls(
+        "DISCOVERY_SESSION_ORDER",
+        handlers,
+        Some("DiscoveryServer"),
+        "discv5_handle_who_are_you",
+        "let Some((node, message)) = discv5.take_challenged_message(",
+        &[
+            "derive_session_keys",
+            "discv5_send_handshake",
+            "stage_session",
+        ],
+    );
+    // The keys of a handshake this node sends are staged once it left, and never installed.
+    assert_discovery_order(
+        "DISCOVERY_SESSION_ORDER",
+        handlers,
+        Some("DiscoveryServer"),
+        "discv5_handle_who_are_you",
+        &[
+            DirectStmtPrefix("self.discv5_send_handshake("),
+            Unconditional("discv5.stage_session(node_id, endpoint, session, Instant::now());"),
+        ],
+    );
+    let who_are_you = extract_unique_fn_stmt_calls(
+        &p2p_source(handlers),
+        Some("DiscoveryServer"),
+        "discv5_handle_who_are_you",
+    )
+    .unwrap_or_else(|e| panic!("DRIFT DETECTED (DISCOVERY_SESSION_ORDER): {e}"));
+    assert!(
+        !who_are_you
+            .iter()
+            .any(|(_, calls)| calls.contains("insert_session")),
+        "DRIFT DETECTED (DISCOVERY_SESSION_ORDER): a challenge must never install keys the peer has not used"
+    );
+    // Both limits come before anything leaves, the resend of a pending challenge included.
+    assert_discovery_order(
+        "DISCOVERY_WHOAREYOU_ORDER",
+        handlers,
+        Some("DiscoveryServer"),
+        "discv5_send_who_are_you",
+        &[
+            DirectIfCond("discv5.whoareyou_global_count >= GLOBAL_WHOAREYOU_RATE_LIMIT"),
+            DirectIfCond(
+                "let Some(last_sent) = discv5.whoareyou_rate_limit.get(&rate_key) && now.duration_since(*last_sent) < WHOAREYOU_RATE_LIMIT",
+            ),
+            Unconditional("discv5.whoareyou_rate_limit.push(rate_key, now);"),
+            DirectStmtPrefix("discv5.whoareyou_global_count += 1"),
+            DirectStmtPrefix("if let Some(challenge) = discv5.pending_challenges.get("),
+        ],
+    );
+    assert_precedes_calls(
+        "DISCOVERY_WHOAREYOU_ORDER",
+        handlers,
+        Some("DiscoveryServer"),
+        "discv5_send_who_are_you",
+        "discv5.whoareyou_global_count += 1",
+        &["send_to"],
+    );
+
+    // Neighbors: correlation and budgets precede admission.
+    assert_discovery_order(
+        "DISCOVERY_NEIGHBORS_ORDER",
+        "discv4/server.rs",
+        Some("Discv4State"),
+        "accept_neighbors_packet",
+        &[
+            DirectStmtPrefix("let Some(pending) = self.pending_find_node.get_mut(&sender_id) else"),
+            DirectIfCond(
+                "pending.endpoint != from || pending.completed || now.saturating_duration_since(pending.created_at) >= PENDING_FINDNODE_TIMEOUT",
+            ),
+            DirectIfCond(
+                "received_packets > MAX_NEIGHBORS_RESPONSES || received_records > MAX_FINDNODE_RECORDS",
+            ),
+            DirectStmtPrefix("for node in nodes"),
+        ],
+    );
+    assert_precedes_calls(
+        "DISCOVERY_NEIGHBORS_ORDER",
+        "discovery/discv4_handlers.rs",
+        Some("DiscoveryServer"),
+        "discv4_handle_neighbors",
+        "let outcome = discv4.accept_neighbors_packet(",
+        &["admit_discovery_batch", "feed_results"],
+    );
+
+    // ENRResponse: bond, live request, exact hash and socket, the signed identity and the
+    // comparison with the retained record all precede storage.
+    let peer_table = "peer_table.rs";
+    assert_discovery_order(
+        "DISCOVERY_ENR_ORDER",
+        peer_table,
+        Some("PeerTableServer"),
+        "do_accept_enr_response",
+        &[
+            DirectStmtPrefix("let Some(contact) = self.get_contact_mut(&node_id) else"),
+            DirectIfCond("!contact.has_live_proof_v4_from(from.ip, now)"),
+            DirectStmtPrefix("let Some(pending) = contact.pending_enr_request() else"),
+            DirectIfCond("now.saturating_duration_since(pending.sent_at) > ENR_REQUEST_TIMEOUT"),
+            DirectIfCond("pending.endpoint != from || pending.request_hash != request_hash"),
+            Unconditional("contact.enr_request = None;"),
+            DirectIfCond("!is_signed_record_of(&record, node_id)"),
+            DirectStmtPrefix("match self.compare_record(&node_id, &record)"),
+            DirectStmtPrefix("match Node::from_enr(&record)"),
+            Unconditional("self.commit_record(node_id, record);"),
+        ],
+    );
+
+    // Pool admission: endpoint policy and quotas, then capacity, then mutation.
+    assert_discovery_order(
+        "DISCOVERY_POOL_ORDER",
+        peer_table,
+        Some("PeerTableServer"),
+        "admit_candidate",
+        &[
+            DirectIfCond("node_id == self.local_node_id || !origin.permits_node(candidate.node())"),
+            DirectIfCond("self.pool_counters.check(&origin, &endpoint).is_err()"),
+            DirectIfCond("self.connection_pool.len() >= MAX_CONNECTION_POOL_SIZE"),
+            Unconditional("self.pool_counters.add(&entry);"),
+            Unconditional("self.connection_pool.insert(node_id, entry);"),
+        ],
+    );
+    // Endpoint updates: a successful checked move precedes replacing the record.
+    assert_discovery_order(
+        "DISCOVERY_POOL_ORDER",
+        peer_table,
+        Some("PeerTableServer"),
+        "update_admitted",
+        &[
+            DirectStmtPrefix("let newer = candidate.record().is_some_and("),
+            DirectIfCond("!newer"),
+            DirectIfCond("!self.move_endpoint_checked(&node_id, &node, now)"),
+            Unconditional("self.commit_record(node_id, record);"),
+        ],
+    );
 }
