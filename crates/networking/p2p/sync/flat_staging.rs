@@ -646,8 +646,22 @@ fn merge_storage_overlays(
 #[derive(Debug, Default)]
 struct FdBudgetState {
     reserved_fds: usize,
-    open_reader_fds: usize,
+    /// Open descriptors held by independently progressing streaming iterators ([`LiveAccountIter`]).
+    /// Callers never invoke `reserve_fds()` while holding a streaming iterator, so waiting on
+    /// `open_streaming_reader_fds > 0` during temporary scan bursts is strictly deadlock-free.
+    open_streaming_reader_fds: usize,
+    /// Open descriptors held by reusable shard reader caches (`AccountShardReaderCache` /
+    /// `StorageShardReaderCache`), which callers may retain across waves while requesting more FDs.
+    open_cached_reader_fds: usize,
     retained_writer_fds: usize,
+}
+
+impl FdBudgetState {
+    #[inline]
+    fn total_open_reader_fds(&self) -> usize {
+        self.open_streaming_reader_fds
+            .saturating_add(self.open_cached_reader_fds)
+    }
 }
 
 /// Cross-shard file descriptor admission budget so concurrent flushes, compactions, and reader
@@ -659,10 +673,20 @@ struct FdBudget {
     notify: Condvar,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReaderLeaseKind {
+    /// Finite, self-progressing streaming scan ([`LiveAccountIter`]); safe for `reserve_fds` to
+    /// wait on when temporarily saturating FD headroom across parallel shard scans.
+    Streaming,
+    /// Reusable reader cache retained across waves; counted against capacity but never waited on.
+    Cached,
+}
+
 /// RAII lease tracking open staging reader descriptors (atomically converted from [`FdReservationGuard`]).
 struct OpenFdLease {
     budget: Arc<FdBudget>,
     count: usize,
+    kind: ReaderLeaseKind,
 }
 
 impl Drop for OpenFdLease {
@@ -671,7 +695,16 @@ impl Drop for OpenFdLease {
             return;
         }
         if let Ok(mut state) = self.budget.state.lock() {
-            state.open_reader_fds = state.open_reader_fds.saturating_sub(self.count);
+            match self.kind {
+                ReaderLeaseKind::Streaming => {
+                    state.open_streaming_reader_fds =
+                        state.open_streaming_reader_fds.saturating_sub(self.count);
+                }
+                ReaderLeaseKind::Cached => {
+                    state.open_cached_reader_fds =
+                        state.open_cached_reader_fds.saturating_sub(self.count);
+                }
+            }
         }
         self.budget.notify.notify_all();
     }
@@ -723,18 +756,32 @@ impl FdReservationGuard {
 
     /// Atomically convert this transient reservation into a persistent reader lease for
     /// `opened_count` actually opened descriptors under the single `FdBudget` lock.
-    fn convert_to_reader_lease(mut self, opened_count: usize) -> Option<OpenFdLease> {
+    fn convert_to_reader_lease(
+        mut self,
+        opened_count: usize,
+        kind: ReaderLeaseKind,
+    ) -> Option<OpenFdLease> {
         let released = self.count;
         self.count = 0;
         if let Ok(mut state) = self.budget.state.lock() {
             state.reserved_fds = state.reserved_fds.saturating_sub(released);
-            state.open_reader_fds = state.open_reader_fds.saturating_add(opened_count);
+            match kind {
+                ReaderLeaseKind::Streaming => {
+                    state.open_streaming_reader_fds =
+                        state.open_streaming_reader_fds.saturating_add(opened_count);
+                }
+                ReaderLeaseKind::Cached => {
+                    state.open_cached_reader_fds =
+                        state.open_cached_reader_fds.saturating_add(opened_count);
+                }
+            }
         }
         self.budget.notify.notify_all();
         if opened_count > 0 {
             Some(OpenFdLease {
                 budget: Arc::clone(&self.budget),
                 count: opened_count,
+                kind,
             })
         } else {
             None
@@ -1650,7 +1697,7 @@ impl SnapFlatStaging {
                 FD_PROBE_SUPPORTED,
                 state.reserved_fds,
                 state.retained_writer_fds,
-                state.open_reader_fds,
+                state.total_open_reader_fds(),
             );
             if let Some(eff) = effective_avail
                 && eff >= min_fds
@@ -1662,9 +1709,10 @@ impl SnapFlatStaging {
                     count: grant,
                 });
             }
-            if state.reserved_fds > 0 {
-                // Concurrent staging operations are actively using transient FDs and will
-                // release them on completion without acquiring any `io_lock`; serialize cleanly.
+            if state.reserved_fds > 0 || state.open_streaming_reader_fds > 0 {
+                // Concurrent staging operations or finite streaming iterators (`LiveAccountIter`)
+                // are independently progressing and will release their descriptors on completion
+                // without acquiring any `io_lock` or re-entering `reserve_fds`; serialize cleanly.
                 let _waited = self
                     .fd_budget
                     .notify
@@ -2621,9 +2669,12 @@ impl SnapFlatStaging {
                 AccountMergeIter::from_runs(&guard.runs, Some(overlay_slice), lo, hi, false)?;
             let retained_file_sources = inner.open_file_source_count();
             drop(guard);
-            // Atomically convert transient reservation into a reader lease sized strictly to the
-            // retained open file sources (never overcharging filtered-out or exhausted runs).
-            let fd_lease = fd_guard.and_then(|g| g.convert_to_reader_lease(retained_file_sources));
+            // Atomically convert transient reservation into a streaming reader lease sized
+            // strictly to the retained open file sources (never overcharging filtered-out or
+            // exhausted runs).
+            let fd_lease = fd_guard.and_then(|g| {
+                g.convert_to_reader_lease(retained_file_sources, ReaderLeaseKind::Streaming)
+            });
             return Ok(LiveAccountIter {
                 inner,
                 _fd_lease: fd_lease,
@@ -3024,12 +3075,46 @@ impl SnapFlatStaging {
             return Ok((root, index));
         }
 
+        let max_acct_runs = self
+            .account_shards
+            .iter()
+            .filter_map(|lock| lock.read().ok().map(|g| g.runs.len()))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let scan_wave_width = {
+            let (reserved_fds, retained_writer_fds, open_reader_fds) = self
+                .fd_budget
+                .state
+                .lock()
+                .map(|s| {
+                    (
+                        s.reserved_fds,
+                        s.retained_writer_fds,
+                        s.total_open_reader_fds(),
+                    )
+                })
+                .unwrap_or((0, 0, 0));
+            compute_effective_fd_headroom(
+                process_nofile_soft_limit(),
+                process_open_fd_count(),
+                FD_PROBE_SUPPORTED,
+                reserved_fds,
+                retained_writer_fds,
+                open_reader_fds,
+            )
+            .map_or(1, |avail| {
+                avail
+                    .checked_div(max_acct_runs)
+                    .unwrap_or(1)
+                    .clamp(1, MAX_PARALLEL_ACCOUNT_SCAN_SHARDS)
+            })
+        };
+
         let mut shard_buckets: Vec<Result<Vec<(usize, SubtrieSummary)>, SyncError>> =
             Vec::with_capacity(SHARD_COUNT);
-        for wave_start in (0..SHARD_COUNT).step_by(MAX_PARALLEL_ACCOUNT_SCAN_SHARDS) {
-            let wave_end = wave_start
-                .saturating_add(MAX_PARALLEL_ACCOUNT_SCAN_SHARDS)
-                .min(SHARD_COUNT);
+        for wave_start in (0..SHARD_COUNT).step_by(scan_wave_width) {
+            let wave_end = wave_start.saturating_add(scan_wave_width).min(SHARD_COUNT);
             let wave_res: Vec<Result<Vec<(usize, SubtrieSummary)>, SyncError>> = (wave_start
                 ..wave_end)
                 .into_par_iter()
@@ -4544,7 +4629,8 @@ impl AccountShardReaderCache {
                 opened.push(CachedAccountRun::open(meta)?);
             }
             let opened_len = opened.len();
-            let fd_lease = fd_guard.and_then(|g| g.convert_to_reader_lease(opened_len));
+            let fd_lease = fd_guard
+                .and_then(|g| g.convert_to_reader_lease(opened_len, ReaderLeaseKind::Cached));
             self.active = Some((shard, guard.runs_epoch, opened, fd_lease));
             drop(guard);
             let (_, _, runs, _) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
@@ -4893,7 +4979,8 @@ impl StorageShardReaderCache {
                 opened.push(CachedStorageRun::open(meta)?);
             }
             let opened_len = opened.len();
-            let fd_lease = fd_guard.and_then(|g| g.convert_to_reader_lease(opened_len));
+            let fd_lease = fd_guard
+                .and_then(|g| g.convert_to_reader_lease(opened_len, ReaderLeaseKind::Cached));
             self.active = Some((shard, guard.runs_epoch, opened, fd_lease));
             drop(guard);
             let (_, _, runs, _) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
@@ -9628,14 +9715,19 @@ mod tests {
             ManifestLoadOutcome::Corrupt(_)
         ));
 
-        // 4. Explicit legacy v2 manifest header MUST be rejected (no silent downgrade).
+        // 4. Explicit legacy v2 manifest header MUST be rejected by version validation even with
+        //    a valid recomputed SHA-256 trailer (isolating version check from checksum failure).
         let mut legacy_v2 = valid_bytes.clone();
         legacy_v2[8..12].copy_from_slice(&MANIFEST_VERSION_V2.to_le_bytes());
+        resign(&mut legacy_v2);
         fs::write(&manifest_path, &legacy_v2).unwrap();
-        assert!(matches!(
-            load_manifest(tmp.path()).unwrap(),
-            ManifestLoadOutcome::Corrupt(_)
-        ));
+        match load_manifest(tmp.path()).unwrap() {
+            ManifestLoadOutcome::Corrupt(msg) => assert!(
+                msg.contains("legacy manifest version 2"),
+                "legacy v2 manifest must be rejected by version check, got: {msg}"
+            ),
+            _ => panic!("legacy v2 manifest must be rejected"),
+        }
 
         // 5. Restoring the valid v3 manifest loads cleanly and preserves all metadata.
         fs::write(&manifest_path, &valid_bytes).unwrap();
@@ -9699,14 +9791,17 @@ mod tests {
                 occupied.push(File::open("/dev/null").unwrap());
             }
 
-            // Concurrent streaming account readers (`iter_account_shard_all`) + 6 shard writers
-            // + compactions must all coordinate via `FdBudget` with zero `EMFILE`.
+            // Concurrent streaming account readers (`iter_account_shard_all`) across multiple
+            // shards + 6 shard writers + compactions must all coordinate via `FdBudget` with zero
+            // `EMFILE` (and temporary streaming-reader saturation must serialize cleanly rather
+            // than aborting with `SyncError::FileSystem`).
             let scan_st = Arc::clone(&staging);
             let scanner = std::thread::spawn(move || {
                 for _ in 0..4 {
                     let count = scan_st.iter_account_shard_all(0).unwrap().count();
                     assert_eq!(count, 3);
                 }
+                let (_root, _idx) = scan_st.build_account_hash_index(1).unwrap();
             });
 
             let handles: Vec<_> = (0usize..6)
@@ -9766,5 +9861,103 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn fd_budget_lease_transitions_and_cleanup_counters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let genesis_hash = H256::repeat_byte(0x88);
+        let (staging, _) =
+            SnapFlatStaging::open_or_resume(tmp.path().to_path_buf(), genesis_hash).unwrap();
+
+        let snapshot = || {
+            let s = staging.fd_budget.state.lock().unwrap();
+            (
+                s.reserved_fds,
+                s.open_streaming_reader_fds,
+                s.open_cached_reader_fds,
+                s.retained_writer_fds,
+            )
+        };
+        assert_eq!(snapshot(), (0, 0, 0, 0));
+
+        // 1. Direct reservation -> atomic conversion to cached/streaming reader leases -> drop.
+        let r1 = staging.reserve_fds(false, 0, 2, 2).unwrap();
+        assert_eq!(snapshot(), (2, 0, 0, 0));
+        let cached_lease = r1.convert_to_reader_lease(2, ReaderLeaseKind::Cached);
+        assert_eq!(snapshot(), (0, 0, 2, 0));
+        let r2 = staging.reserve_fds(false, 0, 3, 3).unwrap();
+        assert_eq!(snapshot(), (3, 0, 2, 0));
+        let stream_lease = r2.convert_to_reader_lease(1, ReaderLeaseKind::Streaming);
+        assert_eq!(snapshot(), (0, 1, 2, 0));
+        drop(cached_lease);
+        drop(stream_lease);
+        assert_eq!(snapshot(), (0, 0, 0, 0));
+
+        // 2. Writing 3 account runs retains writer leases (when headroom permits) and draining to 0
+        //    returns `retained_writer_fds` cleanly to 0 on last-`Arc` drop.
+        let mut keys = Vec::new();
+        for run_idx in 0u64..3 {
+            let mut acct = H256::zero();
+            acct.0[0] = 0x00;
+            acct.0[31] = u8::try_from(run_idx + 1).unwrap();
+            keys.push(acct);
+            let state = AccountState {
+                nonce: run_idx + 1,
+                balance: U256::from(100u64 + run_idx),
+                storage_root: *EMPTY_TRIE_HASH,
+                code_hash: *EMPTY_KECCAK_HASH,
+            };
+            staging.write_account_batch(0, vec![(acct, state)]).unwrap();
+        }
+        let retained_before_drain = staging
+            .account_shard(0)
+            .unwrap()
+            .read()
+            .unwrap()
+            .runs
+            .iter()
+            .filter(|r| r.pending_sync_file.is_some())
+            .count();
+        assert_eq!(snapshot().3, retained_before_drain);
+        staging.drain_all_shards_unsynced_fds_to_cap(0).unwrap();
+        assert_eq!(snapshot(), (0, 0, 0, 0));
+
+        // 3. `open_account_shard_range` leases ONLY overlapping retained file sources (0 for a
+        //    disjoint key range, 1 for a single-key range matching 1 of 3 runs) and releases on drop.
+        let disjoint_lo = H256::from_slice(&[
+            0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0x00,
+        ]);
+        let disjoint_hi = H256::from_slice(&[
+            0x0f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff,
+        ]);
+        let disjoint_iter = staging
+            .open_account_shard_range(0, disjoint_lo, disjoint_hi)
+            .unwrap();
+        assert_eq!(snapshot(), (0, 0, 0, 0));
+        drop(disjoint_iter);
+
+        let single_iter = staging
+            .open_account_shard_range(0, keys[1], keys[1])
+            .unwrap();
+        assert_eq!(snapshot(), (0, 1, 0, 0));
+        drop(single_iter);
+        assert_eq!(snapshot(), (0, 0, 0, 0));
+
+        // 4. `AccountShardReaderCache` leases all 3 runs in shard 0 and releases cleanly on drop.
+        let mut cache = AccountShardReaderCache::new();
+        assert!(
+            staging
+                .get_account_cached(&mut cache, keys[0])
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(snapshot(), (0, 0, 3, 0));
+        drop(cache);
+        assert_eq!(snapshot(), (0, 0, 0, 0));
     }
 }

@@ -1559,7 +1559,7 @@ mod tests {
         for i in 1u64..=100 {
             let id = peer(i);
             candidates.push(id);
-            // 6 blazing-fast peers (18 MiB/s, 80ms) + 94 solid peers (2 MiB/s, 200ms).
+            // 6 blazing-fast peers (~18 MiB/s, 28ms RTT) + 94 solid peers (~2 MiB/s, 250ms RTT).
             if i <= 6 {
                 for _ in 0..3 {
                     sched.record_success(id, 512 * 1024, Duration::from_millis(28), now);
@@ -1907,5 +1907,31 @@ mod tests {
         );
         drop(other_guards);
         drop(b_guards);
+
+        // Independently verify `conn_rem == 0` dispatch rejection: `fast_backup` now has 0
+        // in-flight Snap requests (strictly below its scheduler cap) and outranks `primary`, so
+        // hedging MUST reject it when `conn_rem == 0` and MUST select it when `conn_rem == 1`.
+        assert!(
+            sched
+                .select_hedge_peer_for_bytes_with_capacity(
+                    &[(primary, 0usize), (fast_backup, 0usize)],
+                    primary,
+                    DEFAULT_ADAPTIVE_RESPONSE_BYTES,
+                    now,
+                )
+                .is_none(),
+            "hedge selection must reject a faster backup whose remaining physical permits are 0"
+        );
+        let hedge_ok = sched.select_hedge_peer_for_bytes_with_capacity(
+            &[(primary, 0usize), (fast_backup, 1usize)],
+            primary,
+            DEFAULT_ADAPTIVE_RESPONSE_BYTES,
+            now,
+        );
+        assert_eq!(
+            hedge_ok.map(|(id, _, _, _)| id),
+            Some(fast_backup),
+            "hedge selection must pick the faster backup once a physical permit is available"
+        );
     }
 }

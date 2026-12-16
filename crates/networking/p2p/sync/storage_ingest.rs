@@ -1586,8 +1586,8 @@ async fn pop_and_group_memory_accounts(
         }
         (to_remove, pairs, 0u64)
     } else {
-        // Move `verified_storage_roots` into the guarded blocking task and ALWAYS restore it
-        // before propagating any lookup error.
+        // Move `verified_storage_roots` into the guarded blocking task and restore it on all
+        // normal and lookup-error returns (a blocking-task panic or cancellation aborts the round).
         let verified_roots = std::mem::take(&mut roots.verified_storage_roots);
         let (verified_roots, work_res) = staging
             .spawn_blocking_guarded(move |st| {
@@ -1615,7 +1615,8 @@ async fn pop_and_group_memory_accounts(
                 }
 
                 // Batch spilled verified-root checks per shard in sorted account order (zero
-                // Tokio worker blocking, single sequential pass per touched spilled shard).
+                // Tokio worker blocking, delegating sparse vs dense spilled-shard scan strategy to
+                // `VerifiedStorageRoots::try_lookup_sorted_shard_batch`).
                 let mut per_shard_queries: [Vec<(H256, H256)>; SHARD_COUNT] = Default::default();
                 for (account, root, intervals) in &resolved {
                     if intervals.is_empty() && *root != *ethrex_common::constants::EMPTY_TRIE_HASH {
