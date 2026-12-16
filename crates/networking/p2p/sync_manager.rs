@@ -72,6 +72,8 @@ pub struct SyncManager {
     recovery_status_unknown: Arc<AtomicBool>,
     /// Configured operator Snap permission (`matches!(sync_mode, SyncMode::Snap)`).
     snap_permitted: bool,
+    /// Configured snap protocol version for state sync (`--snap-version`).
+    snap_version: SnapVersion,
     blockchain: Arc<Blockchain>,
     syncer: Arc<Mutex<Syncer>>,
     /// Active sync target, readable without a lock:
@@ -348,6 +350,7 @@ impl SyncManager {
             ));
         }
         let sync_manager = Self {
+            snap_version,
             snap_enabled,
             recovery_status_unknown: Arc::new(AtomicBool::new(recovery_status_unknown)),
             snap_permitted,
@@ -598,6 +601,11 @@ impl SyncManager {
         } else {
             SyncMode::Full
         }
+    }
+
+    /// The snap protocol version state sync is configured to use.
+    pub fn snap_version(&self) -> SnapVersion {
+        self.snap_version
     }
 
     /// Disables snapsync mode unless committed Snap state recovery is actively in progress

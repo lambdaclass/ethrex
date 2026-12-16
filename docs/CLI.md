@@ -180,7 +180,7 @@ P2P options:
 
       --snap-version <SNAP_VERSION>
           One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise. "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Only applies with --syncmode snap.
-          
+
           [env: ETHREX_SNAP_VERSION=]
           [default: auto]
 
@@ -494,6 +494,12 @@ P2P options:
 
           [env: ETHREX_SYNCMODE=]
           [default: snap]
+
+      --snap-version <SNAP_VERSION>
+          One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise. "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Only applies with --syncmode snap.
+
+          [env: ETHREX_SNAP_VERSION=]
+          [default: auto]
 
       --p2p.disabled
 
