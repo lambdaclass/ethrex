@@ -57,20 +57,10 @@ Audited against live `main` (`aea3a3a8`, post-`#7955`). Ethrex already has an un
 
 #### Three Immediate P0 Gaps (Top Priority)
 
-1. **[ ] P0.G1 — Make Core `soundness/Makefile` (`check-all`) a Mandatory PR Merge Gate in CI:**
-   - `soundness/Makefile` defines the standalone verification suite (`drift-guard`, `tla`, `parallel-equiv` + Block-STM, `vopr`, `vopr-sim`, `planted`, `check-all`), but no GitHub Actions workflow currently runs `make -C soundness check-all` as a required merge gate (`soundness_sync.yaml` only enforces harness-map drift).
-   - **Target:** Wire a required PR CI job executing `soundness`'s core gate (and a nightly extended seed/soak sweep) so zero shipped soundness tests sit local-only.
-2. **[ ] P0.G2 — Enable `ethrexdb` in `soundness/Cargo.toml` + Cross-Backend Metamorphic Equivalence:**
-   - `soundness/Cargo.toml` currently enables RocksDB without enabling the `ethrexdb` backend. Now that EthrexDB v6 is the Linux L1 Snap Sync default (`#7952`), `soundness/` must test EthrexDB as a first-class backend.
-   - **Target — Continuous 6-Way Cross-Backend Metamorphic Chain:**
-     ```text
-     RocksDB execution
-         == EthrexDB execution
-         == EthrexDB after restart
-         == EthrexDB after reorg
-         == EthrexDB after Snap Sync
-         == Independent reference execution
-     ```
+1. **[x] P0.G1 — Make Core `soundness/Makefile` Gate Mandatory in PR CI (`.github/workflows/pr_soundness.yaml`):**
+   - Wired `.github/workflows/pr_soundness.yaml` on `ubuntu-26.04` running two fast parallel deterministic PR jobs (`Soundness (core & equiv)`: `fmt-check`, `clippy`, `drift-guard`, `tla` Rust BFS, `parallel-equiv`, `backend-equiv`, and root `cargo tree` zero-leakage check; `Soundness (VOPR & sim)`: `vopr` + `vopr-sim`), skipping docs/metadata-only (`inert_only`) PRs, plus a nightly/dispatch job running `planted` + `vopr-soak`.
+2. **[x] P0.G2 — Enable `ethrexdb` in `soundness/Cargo.toml` + Cross-Backend Metamorphic Equivalence (`soundness/backend_equiv/`):**
+   - Enabled `ethrexdb` strictly inside `soundness/Cargo.toml` (zero leakage into root default `Cargo.toml`) and shipped `make -C soundness backend-equiv` verifying `RocksDB == EthrexDB v6 == EthrexDB cold restart == EthrexDB multi-block reorg == build_payload (P1-11 StateBranch + competing candidate isolation) == guest-program stateless validation` (plus `IraReadArena` forced OFF vs ON, `CodeSlab` `ACCOUNT_CODE_METADATA` parity, Amsterdam parallel BAL parity, and corrupted `state_root` rejection). *(Snap Sync leg to be added alongside the Snap Sync harness.)*
 3. **[ ] P0.G3 — Explicit Optimization-Independence Correctness Invariant (Mandatory for Every Perf PR):**
    - Every speculative/caching/parallel optimization (`IraReadArena` + single-flight, `CodeSlab` metadata, Block-STM, LEVM BB-IR, Tier-3 `ReadAhead`, EIP-4788/2935 prefetch, streaming receipts, dependency-driven Merkle, future Mithril/Seer/Baleen) must be tested under:
      - Missing, incorrect, and stale predictions.

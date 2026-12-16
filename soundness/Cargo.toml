@@ -12,6 +12,7 @@ members = [
     "drift_guard",
     "tla",
     "parallel_equiv",
+    "backend_equiv",
     "vopr",
 ]
 
@@ -22,16 +23,17 @@ authors = ["LambdaClass"]
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-ethrex-blockchain = { path = "../crates/blockchain" }
+ethrex-blockchain = { path = "../crates/blockchain", features = ["ethrexdb"] }
 ethrex-common = { path = "../crates/common" }
 ethrex-crypto = { path = "../crates/common/crypto" }
+ethrex-guest-program = { path = "../crates/guest-program" }
 ethrex-levm = { path = "../crates/vm/levm" }
 ethrex-p2p = { path = "../crates/networking/p2p" }
 ethrex-rlp = { path = "../crates/common/rlp" }
 ethrex-rpc = { path = "../crates/networking/rpc" }
-ethrex-storage = { path = "../crates/storage", features = ["rocksdb"] }
+ethrex-storage = { path = "../crates/storage", features = ["rocksdb", "ethrexdb"] }
 ethrex-trie = { path = "../crates/common/trie" }
-ethrex-vm = { path = "../crates/vm" }
+ethrex-vm = { path = "../crates/vm", features = ["ethrexdb"] }
 
 bytes = "1.6.0"
 proc-macro2 = "1.0"
