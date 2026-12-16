@@ -3,8 +3,8 @@ set -euo pipefail
 
 # Planted-bug mutation gate ("tests that test the tests").
 #
-# Runs 4 passing controls in an isolated temporary workspace first (verifying exact
-# executed test names, counts, and anchored TLC state counts!), then injects 21
+# Runs 6 passing controls in an isolated temporary workspace first (verifying exact
+# executed test names, counts, and anchored TLC state counts!), then injects 39
 # controlled regressions inside fresh isolated temporary copies (NEVER modifying
 # the real working tree, symlinking `.git`, or touching an inherited caller
 # `CARGO_TARGET_DIR` root) and asserts that every mutant is KILLED by the exact
@@ -16,8 +16,10 @@ set -euo pipefail
 #     Control 3: parallel_equiv Prague Block N + N+1 (exact 1 named test passed)
 #     Control 4: Real TLC EngineApiAndReorgCoherence.tla (0 errors + anchored
 #                `356156654 states generated, 52214775 distinct states found, 0 states left on queue.`)
+#     Control 5: drift_guard discovery bounds + ordering locks (exact 2 named tests passed)
+#     Control 6: ethrex-p2p discovery regressions (exact 16 named tests passed)
 #
-#   Mutants (21 total: 18 Rust + 3 TLC):
+#   Mutants (39 total: 36 Rust + 3 TLC):
 #     Mutant 1a (drift_guard ordering): Swap `set_latest_valid_ancestor` /
 #         `add_bad_block` inside `classify_execution`'s `InvalidBlock` arm.
 #     Mutant 1b (drift_guard control-flow): Wrap `pending_trie_roots.clear` inside
@@ -74,6 +76,25 @@ set -euo pipefail
 #     Mutant 4  (parallel_equiv real production bug): Perturb normalized slot
 #         values by 1 bit inside `crates/blockchain/flat_state_cache.rs` ->
 #         corrupts Block N+1 execution (`World State Root does not match`).
+#     Mutants D01-D18 (discovery, one production rule each in `crates/networking/p2p/`):
+#         D01 datagram size bound drifts            -> discovery_protocol_bounds_lock
+#         D02 ingress permit taken after allocating -> discovery_protocol_ordering_lock
+#         D03 decoded frame aliases receive storage -> ingress_owns_tight_payload
+#         D04 ingress permit released before routing-> ingress_holds_permit
+#         D05 IPv4 /24 vote deduplication regresses -> ipv4_prefix_votes_once
+#         D06 IPv6 /48 vote deduplication regresses -> ipv6_prefix_votes_once
+#         D07 external-address quorum weakened      -> three_votes_cannot_finalize
+#         D08 discv4 PONG hash ignored              -> v4_pong_requires_hash
+#         D09 discv5 PONG source socket ignored     -> v5_pong_requires_endpoint
+#         D10 distance-zero identity check omitted  -> nodes_zero_requires_sender
+#         D11 requested-distance membership omitted -> nodes_require_requested_distance
+#         D12 NODES packet limit weakened           -> nodes_packet_budget
+#         D13 NODES record limit weakened           -> nodes_record_budget
+#         D14 Neighbors packet limit weakened       -> neighbors_packet_budget
+#         D15 ENRResponse hash correlation omitted  -> enr_response_requires_request
+#         D16 referral sender quota omitted         -> pool_limits_referrer
+#         D17 bucket prefix diversity omitted       -> bucket_limits_prefix
+#         D18 verified-entry eviction protection weakened -> pool_preserves_verified_entries
 
 PLANTED_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SOUNDNESS_DIR="$(cd "$PLANTED_DIR/.." && pwd -P)"
@@ -172,7 +193,13 @@ setup_isolated_repo() {
         "$PLANTED_TARGET_DIR/debug/build/ethrex-blockchain-"* \
         "$PLANTED_TARGET_DIR/debug/deps/libethrex_soundness_"* \
         "$PLANTED_TARGET_DIR/debug/deps/ethrex_soundness_"* \
-        "$PLANTED_TARGET_DIR/debug/deps/libethrex_blockchain"*
+        "$PLANTED_TARGET_DIR/debug/deps/libethrex_blockchain"* \
+        "$PLANTED_TARGET_DIR/debug/.fingerprint/ethrex-p2p-"* \
+        "$PLANTED_TARGET_DIR/debug/build/ethrex-p2p-"* \
+        "$PLANTED_TARGET_DIR/debug/build/ethrex-p2p" \
+        "$PLANTED_TARGET_DIR/debug/build/ethrex-blockchain" \
+        "$PLANTED_TARGET_DIR/debug/deps/libethrex_p2p"* \
+        "$PLANTED_TARGET_DIR/debug/deps/ethrex_p2p-"*
     ln -s "$REPO_ROOT/crates" "$dst/crates"
 }
 
@@ -288,6 +315,7 @@ assert_cargo_killed() {
         tail -n 60 "$log_file"
         exit 1
     fi
+    KILLED_COUNT=$((KILLED_COUNT + 1))
     echo "KILLED: $name (test=${expected_test}, matched=${pat1}${pat2:+ + $pat2})"
 }
 
@@ -311,10 +339,12 @@ assert_tlc_killed() {
         tail -n 60 "$log_file"
         exit 1
     fi
+    KILLED_COUNT=$((KILLED_COUNT + 1))
     echo "KILLED: $name (TLC matched: ${pat1}${pat2:+ + $pat2})"
 }
 
 echo "=== Planted-Bug Mutation Gate (isolated temp workspace: $TMP_ROOT) ==="
+KILLED_COUNT=0
 
 HAS_TLC=0
 set +e
@@ -364,6 +394,39 @@ if [[ "$HAS_TLC" == "1" ]]; then
         bash "$RUN_TLC" "$CTRL/soundness/tla/EngineApiAndReorgCoherence.tla" "$CTRL/soundness/tla/EngineApiAndReorgCoherence.cfg"
 fi
 
+# Discovery regression tests, by fully qualified identity, with the mutant each one kills.
+DISCOVERY_LIB_TESTS=(
+    discovery::codec::tests::ingress_owns_tight_payload
+    discovery::server::tests::ingress_holds_permit
+    discovery::ip_predictor::tests::ipv4_prefix_votes_once
+    discovery::ip_predictor::tests::ipv6_prefix_votes_once
+    discovery::ip_predictor::tests::three_votes_cannot_finalize
+    peer_table::tests::v4_pong_requires_hash
+    peer_table::tests::v5_pong_requires_endpoint
+    discv5::server::tests::nodes_zero_requires_sender
+    discv5::server::tests::nodes_require_requested_distance
+    discv5::server::tests::nodes_packet_budget
+    discv5::server::tests::nodes_record_budget
+    discv4::server::tests::neighbors_packet_budget
+    peer_table::tests::enr_response_requires_request
+    peer_table::tests::pool_limits_referrer
+    peer_table::tests::bucket_limits_prefix
+    peer_table::tests::pool_preserves_verified_entries
+)
+
+assert_cargo_passes \
+    "Control 5 (drift_guard discovery bounds + ordering locks)" 2 \
+    "discovery_protocol_bounds_lock,discovery_protocol_ordering_lock" \
+    cargo test --locked --manifest-path "$CTRL/soundness/Cargo.toml" \
+        -p ethrex-soundness-drift-guard --test drift_guard \
+        -- --exact discovery_protocol_bounds_lock discovery_protocol_ordering_lock
+
+assert_cargo_passes \
+    "Control 6 (ethrex-p2p discovery regressions)" "${#DISCOVERY_LIB_TESTS[@]}" \
+    "$(IFS=,; echo "${DISCOVERY_LIB_TESTS[*]}")" \
+    cargo test --locked --manifest-path "$CTRL/Cargo.toml" \
+        -p ethrex-p2p --lib -- --exact "${DISCOVERY_LIB_TESTS[@]}"
+
 # ---------------------------------------------------------------------------
 # Mutant 1a: Protocol-ordering regression in classify_execution InvalidBlock arm
 # ---------------------------------------------------------------------------
@@ -411,13 +474,17 @@ python3 - "$M1B/crates/storage/store.rs" <<'PY'
 import sys
 p = sys.argv[1]
 src = open(p).read()
-old = """                let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
-                    b.rollback_staged(&staged_entries);
-                });
+old = """                if let PersistMessage::Block(returned_job) = e.0 {
+                    let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
+                        b.rollback_staged(&returned_job.staged_entries);
+                    });
+                }
                 self.pending_trie_roots.clear(last_state_root);"""
-new = """                let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
-                    b.rollback_staged(&staged_entries);
-                });
+new = """                if let PersistMessage::Block(returned_job) = e.0 {
+                    let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
+                        b.rollback_staged(&returned_job.staged_entries);
+                    });
+                }
                 if tracked {
                     self.pending_trie_roots.clear(last_state_root);
                 }"""
@@ -445,14 +512,14 @@ python3 - "$M1C/crates/storage/store.rs" <<'PY'
 import sys
 p = sys.argv[1]
 src = open(p).read()
-old = """                let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
-                    b.rollback_staged(&staged_entries);
-                });"""
-new = """                let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
-                    if tracked {
-                        b.rollback_staged(&staged_entries);
-                    }
-                });"""
+old = """                    let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
+                        b.rollback_staged(&returned_job.staged_entries);
+                    });"""
+new = """                    let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
+                        if tracked {
+                            b.rollback_staged(&returned_job.staged_entries);
+                        }
+                    });"""
 assert src.count(old) == 1, f"expected unique mutate_block_buffer closure in store.rs, found {src.count(old)}"
 open(p, "w").write(src.replace(old, new, 1))
 PY
@@ -1082,8 +1149,145 @@ assert_cargo_killed \
         -p ethrex-soundness-parallel-equiv --test parallel_equiv \
         -- --exact prague_optimized_pipeline_matches_naive_serial_across_block_n_and_n_plus_1
 
+# ---------------------------------------------------------------------------
+# Mutants D01-D18: one discovery rule each, in its own isolated workspace.
+# ---------------------------------------------------------------------------
+# Applies discovery mutation `$2` to the materialized copy `$1`. Every anchor must
+# occur exactly once.
+mutate_discovery() {
+    python3 - "$1" "$2" <<'PY'
+import sys
+path, mutant = sys.argv[1], sys.argv[2]
+MUTATIONS = {
+    "D01": ("pub const MAX_DISCOVERY_PACKET_SIZE: usize = 1280;",
+            "pub const MAX_DISCOVERY_PACKET_SIZE: usize = 1500;"),
+    "D02": ("""        let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+            src.clear();
+            return Ok(None);
+        };
+
+        let data = Bytes::copy_from_slice(src.as_ref());
+        src.clear();""",
+            """        let data = Bytes::copy_from_slice(src.as_ref());
+        let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+            src.clear();
+            return Ok(None);
+        };
+
+        src.clear();"""),
+    "D03": ("""        let data = Bytes::copy_from_slice(src.as_ref());
+        src.clear();""",
+            """        let data = src.split().freeze();"""),
+    "D04": ("""        self.route_packet(&data, from).await;
+
+        drop(permit);""",
+            """        drop(permit);
+
+        self.route_packet(&data, from).await;"""),
+    "D05": ("pub const IPV4_PREFIX_BITS: usize = 24;", "pub const IPV4_PREFIX_BITS: usize = 32;"),
+    "D06": ("pub const IPV6_PREFIX_BITS: usize = 48;", "pub const IPV6_PREFIX_BITS: usize = 64;"),
+    "D07": ("pub const IP_VOTE_THRESHOLD: usize = 10;", "pub const IP_VOTE_THRESHOLD: usize = 3;"),
+    "D08": ("        if pending.token != *token || pending.endpoint != from {",
+            "        if pending.endpoint != from {"),
+    "D09": ("        if pending.token != *token || pending.endpoint != from {",
+            "        if pending.token != *token {"),
+    "D10": ("""    if record_id == sender_id {
+        return distances.contains(&0).then_some(record_id);""",
+            """    if distances.contains(&0) {
+        return distances.contains(&0).then_some(record_id);"""),
+    "D11": ("""    if !distances.contains(&log_distance) {
+        return None;
+    }
+""", ""),
+    "D12": ("expected_total.min(MAX_NODES_RESPONSES)", "expected_total"),
+    "D13": ("        if received_records > MAX_FINDNODE_RECORDS {",
+            "        if received_records > MAX_FINDNODE_RECORDS * 4 {"),
+    "D14": ("pub const MAX_NEIGHBORS_RESPONSES: usize = 2;",
+            "pub const MAX_NEIGHBORS_RESPONSES: usize = 3;"),
+    "D15": ("        if pending.endpoint != from || pending.request_hash != request_hash {",
+            "        if pending.endpoint != from {"),
+    "D16": ("""        if let Some(sender) = origin.referrer()
+            && self.sender_count(&sender) >= MAX_POOL_PER_SENDER
+        {
+            return Err(QuotaRefusal::Sender);
+        }
+""", ""),
+    "D17": ("""        if !self.admits_endpoint(endpoint) {
+            return false;
+        }
+""", ""),
+    "D18": ("        self.has_live_proof(now) || self.origin == ContactOrigin::Configured",
+            "        self.origin == ContactOrigin::Configured"),
+}
+old, new = MUTATIONS[mutant]
+src = open(path).read()
+assert src.count(old) == 1, f"{mutant}: expected a unique anchor in {path}, found {src.count(old)}"
+open(path, "w").write(src.replace(old, new, 1))
+PY
+}
+
+# ID | file under crates/networking/p2p | suite | exact test | diagnostic | second pattern
+DISCOVERY_MUTANTS=(
+    "D01|discovery/mod.rs|drift|discovery_protocol_bounds_lock|DRIFT DETECTED (DISCOVERY_SIZE_BOUND)|discovery/mod.rs::MAX_DISCOVERY_PACKET_SIZE"
+    "D02|discovery/codec.rs|drift|discovery_protocol_ordering_lock|DRIFT DETECTED (ORDERING VIOLATION)|DISCOVERY_ADMISSION_ORDER"
+    "D03|discovery/codec.rs|lib|discovery::codec::tests::ingress_owns_tight_payload|INGRESS_STORAGE_ALIAS|Compiling ethrex-p2p"
+    "D04|discovery/server.rs|lib|discovery::server::tests::ingress_holds_permit|INGRESS_PERMIT_LIFETIME|Compiling ethrex-p2p"
+    "D05|discovery/address.rs|lib|discovery::ip_predictor::tests::ipv4_prefix_votes_once|IP_VOTE_V4_PREFIX|Compiling ethrex-p2p"
+    "D06|discovery/address.rs|lib|discovery::ip_predictor::tests::ipv6_prefix_votes_once|IP_VOTE_V6_PREFIX|Compiling ethrex-p2p"
+    "D07|discovery/ip_predictor.rs|lib|discovery::ip_predictor::tests::three_votes_cannot_finalize|IP_VOTE_QUORUM|Compiling ethrex-p2p"
+    "D08|peer_table.rs|lib|peer_table::tests::v4_pong_requires_hash|V4_PONG_HASH|Compiling ethrex-p2p"
+    "D09|peer_table.rs|lib|peer_table::tests::v5_pong_requires_endpoint|V5_PONG_ENDPOINT|Compiling ethrex-p2p"
+    "D10|discv5/server.rs|lib|discv5::server::tests::nodes_zero_requires_sender|NODES_ZERO_IDENTITY|Compiling ethrex-p2p"
+    "D11|discv5/server.rs|lib|discv5::server::tests::nodes_require_requested_distance|NODES_DISTANCE|Compiling ethrex-p2p"
+    "D12|discv5/server.rs|lib|discv5::server::tests::nodes_packet_budget|NODES_PACKET_BUDGET|Compiling ethrex-p2p"
+    "D13|discv5/server.rs|lib|discv5::server::tests::nodes_record_budget|NODES_RECORD_BUDGET|Compiling ethrex-p2p"
+    "D14|discv4/server.rs|lib|discv4::server::tests::neighbors_packet_budget|V4_NEIGHBORS_BUDGET|Compiling ethrex-p2p"
+    "D15|peer_table.rs|lib|peer_table::tests::enr_response_requires_request|V4_ENR_CORRELATION|Compiling ethrex-p2p"
+    "D16|discovery/admission.rs|lib|peer_table::tests::pool_limits_referrer|POOL_REFERRER_LIMIT|Compiling ethrex-p2p"
+    "D17|peer_table.rs|lib|peer_table::tests::bucket_limits_prefix|BUCKET_PREFIX_LIMIT|Compiling ethrex-p2p"
+    "D18|discovery/admission.rs|lib|peer_table::tests::pool_preserves_verified_entries|POOL_VERIFIED_EVICTION|Compiling ethrex-p2p"
+)
+
+for spec in "${DISCOVERY_MUTANTS[@]}"; do
+    IFS='|' read -r mid rel suite test_name diagnostic second <<< "$spec"
+    MD="$TMP_ROOT/$(echo "$mid" | tr '[:upper:]' '[:lower:]')"
+    setup_isolated_repo "$MD"
+    materialize_crate_file "$MD" "networking/p2p/$rel"
+    target="$MD/crates/networking/p2p/$rel"
+    resolved="$(cd "$(dirname "$target")" && pwd -P)/$(basename "$target")"
+    if [[ -L "$target" || "$resolved" != "$MD"/* ]]; then
+        echo "FAIL: $mid mutation target $target resolves outside the isolated workspace ($resolved)"
+        exit 1
+    fi
+    mutate_discovery "$target" "$mid"
+    if [[ "$suite" == "drift" ]]; then
+        assert_cargo_killed \
+            "Mutant $mid (discovery, crates/networking/p2p/$rel)" \
+            "$test_name" "$diagnostic" "$second" \
+            cargo test --locked --manifest-path "$MD/soundness/Cargo.toml" \
+                -p ethrex-soundness-drift-guard --test drift_guard \
+                -- --exact "$test_name"
+    else
+        assert_cargo_killed \
+            "Mutant $mid (discovery, crates/networking/p2p/$rel)" \
+            "$test_name" "$diagnostic" "$second" \
+            cargo test --locked --manifest-path "$MD/Cargo.toml" \
+                -p ethrex-p2p --lib \
+                -- --exact "$test_name"
+    fi
+done
+
 if [[ "$TLC_MUTANTS_RUN" == "1" ]]; then
-    echo "=== ALL 21 PLANTED MUTANTS KILLED (incl. closure control-flow, precedence, epoch-only + saturation-only fills, split overlays, recovery head + watermark rewrite, real upstream bugs P0.C6/P0.C7/P0.C8/P0.C9/P0.C10, TLC safety & isolated fairness)! Working tree untouched. ==="
+    EXPECTED_KILLS=39
 else
-    echo "=== 18/18 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
+    EXPECTED_KILLS=36
+fi
+if [[ "$KILLED_COUNT" -ne "$EXPECTED_KILLS" ]]; then
+    echo "FAIL: $KILLED_COUNT mutants killed, expected $EXPECTED_KILLS"
+    exit 1
+fi
+if [[ "$TLC_MUTANTS_RUN" == "1" ]]; then
+    echo "=== 39/39 PLANTED MUTANTS KILLED (36 Rust, incl. 18 discovery rules, and 3 TLC). Working tree untouched. ==="
+else
+    echo "=== 36/36 RUST PLANTED MUTANTS KILLED (incl. 18 discovery rules; 3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
 fi

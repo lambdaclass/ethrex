@@ -12,7 +12,10 @@
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
 use std::collections::{BTreeMap, BTreeSet};
-use syn::{Attribute, Block, Expr, ExprCall, Item, Stmt, Type};
+use syn::{
+    Attribute, Block, Expr, ExprCall, Item, Pat, Stmt, Type,
+    visit::{self, Visit},
+};
 
 /// Standard bytewise FNV-1a 64-bit hash (offset basis `0xcbf29ce484222325`,
 /// prime `0x00000100000001b3`) for deterministic protocol-constant fingerprints.
@@ -161,6 +164,181 @@ pub fn extract_unique_fn_stmts(
 ) -> Result<Vec<TopLevelStmt>, String> {
     let block = extract_unique_fn_block(src, impl_type, fn_name)?;
     Ok(block_top_level_stmts(&block))
+}
+
+fn attr_is_cfg_test(attr: &Attribute) -> bool {
+    attr.path().is_ident("cfg")
+        && compact_rust_tokens(&attr.meta.to_token_stream().to_string()) == "cfg(test)"
+}
+
+fn collect_module_consts(items: &[Item], name: &str, out: &mut Vec<(String, String)>) {
+    for item in items {
+        match item {
+            Item::Const(item_const) if item_const.ident == name => out.push((
+                compact_rust_tokens(&item_const.ty.to_token_stream().to_string()),
+                compact_rust_tokens(&item_const.expr.to_token_stream().to_string()),
+            )),
+            Item::Mod(item_mod) if !item_mod.attrs.iter().any(attr_is_cfg_test) => {
+                if let Some((_, mod_items)) = &item_mod.content {
+                    collect_module_consts(mod_items, name, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Parse `src` using `syn::parse_file`, locate the **unique** module-level `const` item
+/// named `name` (searching inline modules, skipping `#[cfg(test)]` ones), and return
+/// its declared type and value expression as compact token strings. Fails closed on zero
+/// or several declarations.
+pub fn extract_unique_const(src: &str, name: &str) -> Result<(String, String), String> {
+    let parsed = syn::parse_file(src).map_err(|e| format!("syn::parse_file failed: {e}"))?;
+    let mut matches = Vec::new();
+    collect_module_consts(&parsed.items, name, &mut matches);
+    match matches.len() {
+        0 => Err(format!("no `const {name}` declaration found")),
+        1 => Ok(matches.remove(0)),
+        n => Err(format!("ambiguous `const {name}`: {n} declarations")),
+    }
+}
+
+/// Looks for a constant among the expressions of a function body.
+struct ConstUse<'a> {
+    name: &'a str,
+    used: bool,
+    rebound: bool,
+}
+
+impl<'ast> Visit<'ast> for ConstUse<'_> {
+    // A nested item is another function or constant, not part of this body's execution.
+    fn visit_item(&mut self, _: &'ast Item) {}
+
+    fn visit_stmt(&mut self, stmt: &'ast Stmt) {
+        // `NAME;` and `let _ = ...;` evaluate the constant and throw it away.
+        let discards = match stmt {
+            Stmt::Expr(Expr::Path(_), Some(_)) => true,
+            Stmt::Local(local) => matches!(local.pat, Pat::Wild(_)),
+            _ => false,
+        };
+        if !discards {
+            visit::visit_stmt(self, stmt);
+        }
+    }
+
+    fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+        self.used |= path
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == self.name);
+        visit::visit_expr_path(self, path);
+    }
+
+    fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
+        self.rebound |= pat.ident == self.name;
+        visit::visit_pat_ident(self, pat);
+    }
+}
+
+/// Whether the **unique** function matching `(impl_type, fn_name)` uses the constant
+/// `name` as a value in its own body. Comments, strings, attributes, macro arguments,
+/// nested items and discarded expressions do not count. Fails closed if the body binds a
+/// local of the same name, since its uses would then be of that local.
+pub fn fn_consumes_const(
+    src: &str,
+    impl_type: Option<&str>,
+    fn_name: &str,
+    name: &str,
+) -> Result<bool, String> {
+    let block = extract_unique_fn_block(src, impl_type, fn_name)?;
+    let mut uses = ConstUse {
+        name,
+        used: false,
+        rebound: false,
+    };
+    uses.visit_block(&block);
+    if uses.rebound {
+        return Err(format!("`{fn_name}` rebinds `{name}`"));
+    }
+    Ok(uses.used)
+}
+
+/// Names of the functions and methods called anywhere inside a statement.
+#[derive(Default)]
+struct Calls(BTreeSet<String>);
+
+impl<'ast> Visit<'ast> for Calls {
+    fn visit_item(&mut self, _: &'ast Item) {}
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        self.0.insert(call.method.to_string());
+        visit::visit_expr_method_call(self, call);
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast ExprCall) {
+        if let Expr::Path(path) = peel_transparent_parens(&call.func)
+            && let Some(segment) = path.path.segments.last()
+        {
+            self.0.insert(segment.ident.to_string());
+        }
+        visit::visit_expr_call(self, call);
+    }
+}
+
+/// The direct top-level statements of the **unique** function matching
+/// `(impl_type, fn_name)`, as compact tokens, each with the names of every function and
+/// method called anywhere inside it, branches and closures included.
+pub fn extract_unique_fn_stmt_calls(
+    src: &str,
+    impl_type: Option<&str>,
+    fn_name: &str,
+) -> Result<Vec<(String, BTreeSet<String>)>, String> {
+    let block = extract_unique_fn_block(src, impl_type, fn_name)?;
+    Ok(block
+        .stmts
+        .iter()
+        .map(|stmt| {
+            let mut calls = Calls::default();
+            calls.visit_stmt(stmt);
+            let tokens = compact_rust_tokens(&stmt.to_token_stream().to_string());
+            (tokens, calls.0)
+        })
+        .collect())
+}
+
+fn block_ends_in_return(block: &Block) -> bool {
+    match block.stmts.last() {
+        Some(Stmt::Expr(expr, _)) => matches!(peel_transparent_parens(expr), Expr::Return(_)),
+        _ => false,
+    }
+}
+
+/// Parse `src` using `syn::parse_file`, locate the **unique** function matching
+/// `(impl_type, fn_name)`, and return the compact tokens of each of its direct top-level
+/// `let <pat> = <expr> else { ... }` guards whose `else` block ends by returning. A guard
+/// nested in a closure, block or branch is never returned.
+pub fn extract_unique_fn_let_else_return_guards(
+    src: &str,
+    impl_type: Option<&str>,
+    fn_name: &str,
+) -> Result<Vec<String>, String> {
+    let block = extract_unique_fn_block(src, impl_type, fn_name)?;
+    Ok(block
+        .stmts
+        .iter()
+        .filter_map(|stmt| match stmt {
+            Stmt::Local(local) => {
+                let diverge = local.init.as_ref()?.diverge.as_ref()?;
+                let Expr::Block(else_block) = peel_transparent_parens(&diverge.1) else {
+                    return None;
+                };
+                block_ends_in_return(&else_block.block)
+                    .then(|| compact_rust_tokens(&stmt.to_token_stream().to_string()))
+            }
+            _ => None,
+        })
+        .collect())
 }
 
 /// Parsed method-call chain: `(receiver_tokens, [(method_name, [arg_tokens...]), ...])`.
