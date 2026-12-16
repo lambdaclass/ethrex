@@ -61,7 +61,7 @@ const MIN_PROVEN_PEERS_BEFORE_THROTTLE: usize = 16;
 /// Number of invalid-proof strikes before immediately banning the peer from snap selection.
 pub const INVALID_PROOF_BAN_STRIKES: u32 = 1;
 /// Maximum number of concurrent straggler hedge requests globally to avoid retry storms.
-const MAX_CONCURRENT_HEDGES: usize = 32;
+const MAX_CONCURRENT_HEDGES: usize = 64;
 /// Maximum number of peer stats retained in memory (idle disconnected peers are LRU-evicted).
 const MAX_TRACKED_PEERS: usize = 512;
 

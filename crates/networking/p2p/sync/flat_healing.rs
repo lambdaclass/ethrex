@@ -64,6 +64,8 @@ pub struct FlatHealingTimings {
     pub state_leafs_healed: u64,
     pub storage_leafs_healed: u64,
     pub storage_accounts_reused: u64,
+    #[cfg(test)]
+    pub peak_storage_pending_nodes: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -191,10 +193,9 @@ pub async fn heal_flat_state_wrap(
             })
             .await?;
         *hash_index = returned_idx;
-        storage_accounts.accounts_with_storage_root.clear();
-        storage_accounts.healed_accounts.clear();
-        storage_accounts.incomplete_bulk_accounts.clear();
-        storage_accounts.verified_storage_roots.clear();
+        storage_accounts
+            .clear_all_for_empty_state()
+            .map_err(|e| SyncError::FileSystem(format!("clear empty state tracking: {e}")))?;
         timings.healing_ms = timings
             .healing_ms
             .saturating_add(duration_ms(pass_start.elapsed()));
@@ -361,14 +362,14 @@ async fn handle_state_response(
             *hash_index = returned_idx;
 
             for del in out.deleted_accounts {
-                storage_accounts.remove_deleted_account(del);
+                storage_accounts.remove_deleted_account_with_cleared(del, true);
             }
             for (account_hash, account) in out.upserted_accounts {
                 if account.code_hash != *EMPTY_KECCAK_HASH {
                     code_hash_collector.add(account.code_hash);
                 }
                 if account.storage_root == *EMPTY_TRIE_HASH {
-                    storage_accounts.mark_empty_storage(account_hash);
+                    storage_accounts.mark_empty_storage_with_cleared(account_hash, true);
                 } else if storage_accounts.is_verified_for_root(account_hash, account.storage_root)
                 {
                     storage_accounts.record_reused_storage();
@@ -1200,18 +1201,37 @@ pub async fn partition_healed_storage_for_bulk_redownload(
     let mut processed = 0usize;
 
     if storage_accounts.healed_accounts.len() <= MAX_HEALED_BULK_WAVE {
-        // Normal fast path (`<= 128k` candidates, `<= ~40 MiB` collections): partition all 16
-        // shards in parallel chunks bounded by `compute_storage_prep_concurrency`.
-        let mut per_shard: Vec<Vec<PartitionCandidateMeta>> = vec![Vec::new(); SHARD_COUNT];
+        // Normal fast path (`<= 128k` candidates, `<= ~40 MiB` collections): bucket by shard and
+        // run ONE sorted shard-batched merge-lookup per shard (zero random 16 KiB point reads, P2-4).
+        let mut per_shard_keys: Vec<Vec<H256>> = vec![Vec::new(); SHARD_COUNT];
         for (idx, &acct) in storage_accounts.healed_accounts.iter().enumerate() {
             if idx > 0 && idx.is_multiple_of(ASYNC_YIELD_CADENCE) {
                 tokio::task::yield_now().await;
             }
-            let verified_root = storage_accounts.verified_storage_roots.get(&acct).copied();
-            let is_incomplete_bulk = storage_accounts.incomplete_bulk_accounts.contains(&acct);
-            let is_exhausted = bulk_exhausted.contains(&acct);
-            if let Some(bucket) = per_shard.get_mut(shard_for_account(acct)) {
-                bucket.push((acct, verified_root, is_incomplete_bulk, is_exhausted));
+            if let Some(bucket) = per_shard_keys.get_mut(shard_for_account(acct)) {
+                bucket.push(acct);
+            }
+        }
+        let mut per_shard: Vec<Vec<PartitionCandidateMeta>> = vec![Vec::new(); SHARD_COUNT];
+        for (s, mut keys) in per_shard_keys.into_iter().enumerate() {
+            if keys.is_empty() {
+                continue;
+            }
+            keys.sort_unstable();
+            let verified_roots = storage_accounts
+                .verified_storage_roots
+                .try_lookup_sorted_shard_keys(s, &keys)
+                .map_err(|e| {
+                    SyncError::FileSystem(format!("verified roots shard {s} lookup: {e}"))
+                })?;
+            if let Some(bucket) = per_shard.get_mut(s) {
+                bucket.reserve(keys.len());
+                for (acct, verified_root) in keys.into_iter().zip(verified_roots) {
+                    let is_incomplete_bulk =
+                        storage_accounts.incomplete_bulk_accounts.contains(&acct);
+                    let is_exhausted = bulk_exhausted.contains(&acct);
+                    bucket.push((acct, verified_root, is_incomplete_bulk, is_exhausted));
+                }
             }
         }
 
@@ -1281,8 +1301,15 @@ pub async fn partition_healed_storage_for_bulk_redownload(
             timed_out |= shard_timed_out;
             for acct in empty_or_missing {
                 storage_accounts.healed_accounts.remove(&acct);
-                storage_accounts.incomplete_bulk_accounts.remove(&acct);
-                storage_accounts.verified_storage_roots.remove(&acct);
+                let had_verified = storage_accounts
+                    .verified_storage_roots
+                    .try_remove(&acct)
+                    .map_err(|e| SyncError::FileSystem(format!("verified roots remove: {e}")))?
+                    .is_some();
+                storage_accounts.retire_terminal_account_flags(&acct);
+                if had_verified {
+                    storage_accounts.mark_persisted_storage(acct);
+                }
                 pruned_empty_or_missing = pruned_empty_or_missing.saturating_add(1);
                 processed = processed.saturating_add(1);
                 if processed.is_multiple_of(ASYNC_YIELD_CADENCE) {
@@ -1291,7 +1318,7 @@ pub async fn partition_healed_storage_for_bulk_redownload(
             }
             for acct in reused {
                 storage_accounts.healed_accounts.remove(&acct);
-                storage_accounts.incomplete_bulk_accounts.remove(&acct);
+                storage_accounts.retire_terminal_account_flags(&acct);
                 storage_accounts.record_reused_storage();
                 timings.storage_accounts_reused = timings.storage_accounts_reused.saturating_add(1);
                 reused_verified = reused_verified.saturating_add(1);
@@ -1323,7 +1350,7 @@ pub async fn partition_healed_storage_for_bulk_redownload(
             }
             let target_byte =
                 u8::try_from(start_sub.saturating_add(sub_offset) % SUB_BUCKETS).unwrap_or(0);
-            let mut sub_candidates: Vec<PartitionCandidateMeta> = Vec::new();
+            let mut sub_keys: Vec<H256> = Vec::new();
             let mut sub_truncated = false;
             for (idx, &acct) in storage_accounts.healed_accounts.iter().enumerate() {
                 if idx > 0 && idx.is_multiple_of(ASYNC_YIELD_CADENCE) {
@@ -1332,11 +1359,25 @@ pub async fn partition_healed_storage_for_bulk_redownload(
                 if acct.as_bytes().first().copied() != Some(target_byte) {
                     continue;
                 }
-                if sub_candidates.len() >= MAX_SUBBUCKET_CANDIDATES {
+                if sub_keys.len() >= MAX_SUBBUCKET_CANDIDATES {
                     sub_truncated = true;
                     break;
                 }
-                let verified_root = storage_accounts.verified_storage_roots.get(&acct).copied();
+                sub_keys.push(acct);
+            }
+            sub_keys.sort_unstable();
+            let target_shard = usize::from(target_byte >> 4);
+            let verified_roots = storage_accounts
+                .verified_storage_roots
+                .try_lookup_sorted_shard_keys(target_shard, &sub_keys)
+                .map_err(|e| {
+                    SyncError::FileSystem(format!(
+                        "verified roots shard {target_shard} lookup: {e}"
+                    ))
+                })?;
+            let mut sub_candidates: Vec<PartitionCandidateMeta> =
+                Vec::with_capacity(sub_keys.len());
+            for (acct, verified_root) in sub_keys.into_iter().zip(verified_roots) {
                 let is_incomplete_bulk = storage_accounts.incomplete_bulk_accounts.contains(&acct);
                 let is_exhausted = bulk_exhausted.contains(&acct);
                 sub_candidates.push((acct, verified_root, is_incomplete_bulk, is_exhausted));
@@ -1348,8 +1389,15 @@ pub async fn partition_healed_storage_for_bulk_redownload(
                 .await?;
             for acct in empty_or_missing {
                 storage_accounts.healed_accounts.remove(&acct);
-                storage_accounts.incomplete_bulk_accounts.remove(&acct);
-                storage_accounts.verified_storage_roots.remove(&acct);
+                let had_verified = storage_accounts
+                    .verified_storage_roots
+                    .try_remove(&acct)
+                    .map_err(|e| SyncError::FileSystem(format!("verified roots remove: {e}")))?
+                    .is_some();
+                storage_accounts.retire_terminal_account_flags(&acct);
+                if had_verified {
+                    storage_accounts.mark_persisted_storage(acct);
+                }
                 pruned_empty_or_missing = pruned_empty_or_missing.saturating_add(1);
                 processed = processed.saturating_add(1);
                 if processed.is_multiple_of(ASYNC_YIELD_CADENCE) {
@@ -1358,7 +1406,7 @@ pub async fn partition_healed_storage_for_bulk_redownload(
             }
             for acct in reused {
                 storage_accounts.healed_accounts.remove(&acct);
-                storage_accounts.incomplete_bulk_accounts.remove(&acct);
+                storage_accounts.retire_terminal_account_flags(&acct);
                 storage_accounts.record_reused_storage();
                 timings.storage_accounts_reused = timings.storage_accounts_reused.saturating_add(1);
                 reused_verified = reused_verified.saturating_add(1);
@@ -1398,12 +1446,53 @@ pub async fn partition_healed_storage_for_bulk_redownload(
     })
 }
 
-/// Evict a single contract from slow `GetTrieNodes` healing and escalate it to fast bulk
-/// `GetStorageRanges` (2M+ slots/s) once its pending node fanout OR healed leaf count exceeds
+/// Evict an incomplete/unfetched contract from slow `GetTrieNodes` healing and escalate it to fast
+/// bulk `GetStorageRanges` (2M+ slots/s) once its pending node fanout OR healed leaf count exceeds
 /// these thresholds (e.g., partially downloaded mega-contracts left behind by a prior pivot
 /// switch or restart).
 pub const HEAVY_STORAGE_HEAL_PENDING_THRESHOLD: usize = 512;
 pub const HEAVY_STORAGE_HEAL_LEAF_THRESHOLD: u64 = 2_048;
+
+/// Much higher escalation ceiling for `delta_heal_eligible` contracts that ALREADY hold a complete
+/// verified storage base on disk: a 100M-slot Mainnet contract (USDT/USDC/WETH) mutates 500–1,500
+/// internal trie branch nodes in a single 20-minute pivot window (<0.002% of its trie). Delta-
+/// healing ~1,000 nodes takes <2s, whereas escalating it to bulk `GetStorageRanges` discards 100M
+/// slots and forces a 7-minute 230M-slot re-download that triggers a pivot-rotation loop!
+pub const HEAVY_DELTA_STORAGE_HEAL_PENDING_THRESHOLD: usize = 65_536;
+pub const HEAVY_DELTA_STORAGE_HEAL_LEAF_THRESHOLD: u64 = 131_072;
+
+/// Return `(pending_node_limit, leaf_limit)` for heavy-contract escalation from `GetTrieNodes` to
+/// bulk `GetStorageRanges`. Contracts with a complete verified storage base (`is_delta_base`) use
+/// the higher delta-healing thresholds so routine multi-hundred-node pivot mutations never discard
+/// and re-download 100M+ local slots; incomplete/partial contracts keep the tight `(512, 2_048)`
+/// limits.
+#[inline]
+pub(crate) const fn heavy_storage_heal_limits(is_delta_base: bool) -> (usize, u64) {
+    if is_delta_base {
+        (
+            HEAVY_DELTA_STORAGE_HEAL_PENDING_THRESHOLD,
+            HEAVY_DELTA_STORAGE_HEAL_LEAF_THRESHOLD,
+        )
+    } else {
+        (
+            HEAVY_STORAGE_HEAL_PENDING_THRESHOLD,
+            HEAVY_STORAGE_HEAL_LEAF_THRESHOLD,
+        )
+    }
+}
+
+#[inline]
+pub(crate) fn should_escalate_heavy_storage_contract(
+    storage_accounts: &AccountStorageRoots,
+    acct: &H256,
+    pending_nodes: usize,
+    account_leafs: u64,
+) -> bool {
+    let is_delta_base = storage_accounts.is_delta_heal_eligible(acct)
+        && !storage_accounts.incomplete_bulk_accounts.contains(acct);
+    let (pending_limit, leaf_limit) = heavy_storage_heal_limits(is_delta_base);
+    pending_nodes > pending_limit || account_leafs > leaf_limit
+}
 
 /// Flush escalated heavy contracts back to bulk `GetStorageRanges` early once this many accumulate.
 const HEAVY_ESCALATION_EARLY_RETURN_BATCH: usize = 64;
@@ -1468,7 +1557,11 @@ pub async fn clear_escalated_storage_accounts(
 
 enum StoragePrepAction {
     RemoveMissingOrEmpty(H256),
-    VerifiedMatch(H256, H256),
+    /// Already matched an existing verified storage root during shard-batched pre-check (no extra
+    /// point lookup required on the main thread, P2-2).
+    VerifiedReuse(H256),
+    /// Local flat storage trie was freshly hashed and matched `storage_root`.
+    VerifiedComputed(H256, H256),
     NeedsHeal {
         account_hash: H256,
         storage_root: H256,
@@ -1636,7 +1729,7 @@ fn run_storage_prep_batch_blocking(
                         }
                         StorageIndexBuildOutcome::Ready(local_root, idx) => {
                             if local_root == storage_root {
-                                actions.push(StoragePrepAction::VerifiedMatch(
+                                actions.push(StoragePrepAction::VerifiedComputed(
                                     account_hash,
                                     storage_root,
                                 ));
@@ -1729,21 +1822,18 @@ fn apply_storage_prep_output(
         match action {
             StoragePrepAction::RemoveMissingOrEmpty(account_hash) => {
                 storage_accounts.healed_accounts.remove(&account_hash);
-                storage_accounts
-                    .incomplete_bulk_accounts
-                    .remove(&account_hash);
+                storage_accounts.retire_terminal_account_flags(&account_hash);
                 storage_accounts
                     .verified_storage_roots
                     .remove(&account_hash);
             }
-            StoragePrepAction::VerifiedMatch(account_hash, storage_root) => {
-                if storage_accounts.is_verified_for_root(account_hash, storage_root) {
-                    storage_accounts.record_reused_storage();
-                    timings.storage_accounts_reused =
-                        timings.storage_accounts_reused.saturating_add(1);
-                } else {
-                    storage_accounts.record_verified_storage_root(account_hash, storage_root);
-                }
+            StoragePrepAction::VerifiedReuse(account_hash) => {
+                storage_accounts.record_reused_storage();
+                timings.storage_accounts_reused = timings.storage_accounts_reused.saturating_add(1);
+                storage_accounts.healed_accounts.remove(&account_hash);
+            }
+            StoragePrepAction::VerifiedComputed(account_hash, storage_root) => {
+                storage_accounts.record_verified_storage_root(account_hash, storage_root);
                 storage_accounts.healed_accounts.remove(&account_hash);
             }
             StoragePrepAction::NeedsHeal {
@@ -1793,6 +1883,10 @@ pub async fn heal_flat_storage(
     METRICS.current_step.set(CurrentStepValue::HealingStorage);
 
     if storage_accounts.healed_accounts.is_empty() {
+        storage_accounts
+            .verified_storage_roots
+            .check_healthy()
+            .map_err(|e| SyncError::FileSystem(format!("verified storage roots I/O error: {e}")))?;
         timings.healing_ms = timings
             .healing_ms
             .saturating_add(duration_ms(pass_start.elapsed()));
@@ -1940,10 +2034,11 @@ pub async fn heal_flat_storage(
                             raw_group.push(Vec::new());
                             continue;
                         };
-                        // Drain up to `RESOLVE_BATCH_PER_SHARD` in ascending order (pop from descending vec).
+                        // Drain up to `RESOLVE_BATCH_PER_SHARD` in strictly ascending order (pop
+                        // from descending vec) and batch-lookup verified roots once per shard (P2-4).
                         let cap = shard_vec.len().min(RESOLVE_BATCH_PER_SHARD);
-                        let mut cands = Vec::with_capacity(cap);
-                        while cands.len() < RESOLVE_BATCH_PER_SHARD {
+                        let mut cand_keys = Vec::with_capacity(cap);
+                        while cand_keys.len() < RESOLVE_BATCH_PER_SHARD {
                             let Some(account_hash) = shard_vec.pop() else {
                                 break;
                             };
@@ -1953,12 +2048,21 @@ pub async fn heal_flat_storage(
                             {
                                 continue;
                             }
-                            let verified_root = storage_accounts
-                                .verified_storage_roots
-                                .get(&account_hash)
-                                .copied();
-                            cands.push((account_hash, verified_root));
+                            cand_keys.push(account_hash);
                         }
+                        let cands = if cand_keys.is_empty() {
+                            Vec::new()
+                        } else {
+                            let verified_roots = storage_accounts
+                                .verified_storage_roots
+                                .try_lookup_sorted_shard_keys(shard, &cand_keys)
+                                .map_err(|e| {
+                                    SyncError::FileSystem(format!(
+                                        "verified roots shard {shard} lookup: {e}"
+                                    ))
+                                })?;
+                            cand_keys.into_iter().zip(verified_roots).collect()
+                        };
                         raw_group.push(cands);
                     }
 
@@ -2019,9 +2123,8 @@ pub async fn heal_flat_storage(
                                                     }
                                                     if verified_root == Some(account.storage_root) {
                                                         actions.push(
-                                                            StoragePrepAction::VerifiedMatch(
+                                                            StoragePrepAction::VerifiedReuse(
                                                                 account_hash,
-                                                                account.storage_root,
                                                             ),
                                                         );
                                                         continue;
@@ -2095,23 +2198,20 @@ pub async fn heal_flat_storage(
                         match action {
                             StoragePrepAction::RemoveMissingOrEmpty(account_hash) => {
                                 storage_accounts.healed_accounts.remove(&account_hash);
-                                storage_accounts
-                                    .incomplete_bulk_accounts
-                                    .remove(&account_hash);
+                                storage_accounts.retire_terminal_account_flags(&account_hash);
                                 storage_accounts
                                     .verified_storage_roots
                                     .remove(&account_hash);
                             }
-                            StoragePrepAction::VerifiedMatch(account_hash, storage_root) => {
-                                if storage_accounts.is_verified_for_root(account_hash, storage_root)
-                                {
-                                    storage_accounts.record_reused_storage();
-                                    timings.storage_accounts_reused =
-                                        timings.storage_accounts_reused.saturating_add(1);
-                                } else {
-                                    storage_accounts
-                                        .record_verified_storage_root(account_hash, storage_root);
-                                }
+                            StoragePrepAction::VerifiedReuse(account_hash) => {
+                                storage_accounts.record_reused_storage();
+                                timings.storage_accounts_reused =
+                                    timings.storage_accounts_reused.saturating_add(1);
+                                storage_accounts.healed_accounts.remove(&account_hash);
+                            }
+                            StoragePrepAction::VerifiedComputed(account_hash, storage_root) => {
+                                storage_accounts
+                                    .record_verified_storage_root(account_hash, storage_root);
                                 storage_accounts.healed_accounts.remove(&account_hash);
                             }
                             StoragePrepAction::NeedsHeal { .. } => {}
@@ -2392,6 +2492,10 @@ pub async fn heal_flat_storage(
     if !any_mismatched {
         debug!("Flat storage healing had zero mismatched contracts");
     }
+    storage_accounts
+        .verified_storage_roots
+        .check_healthy()
+        .map_err(|e| SyncError::FileSystem(format!("verified storage roots I/O error: {e}")))?;
     timings.healing_ms = timings
         .healing_ms
         .saturating_add(duration_ms(pass_start.elapsed()));
@@ -2770,6 +2874,12 @@ async fn heal_flat_storage_wave(
                 }
 
                 for (acct, node_leafs) in out.applied_per_account {
+                    if node_leafs > 0 {
+                        // P1-1: Any partial healing write persisted to staging must mark
+                        // `FLAG_PERSISTED_STORAGE` so an interrupted mid-bulk heal can never
+                        // falsely qualify for clean-empty promotion on a subsequent pivot.
+                        storage_accounts.mark_persisted_storage(acct);
+                    }
                     if !evicted_accounts.contains(&acct) {
                         let entry = leafs_per_account.entry(acct).or_insert(0);
                         *entry = entry.saturating_add(node_leafs);
@@ -2809,9 +2919,17 @@ async fn heal_flat_storage_wave(
                     }
                     let pending_nodes = pending_per_account.get(&acct).copied().unwrap_or(0);
                     let account_leafs = leafs_per_account.get(&acct).copied().unwrap_or(0);
-                    if pending_nodes > HEAVY_STORAGE_HEAL_PENDING_THRESHOLD
-                        || account_leafs > HEAVY_STORAGE_HEAL_LEAF_THRESHOLD
+                    #[cfg(test)]
                     {
+                        timings.peak_storage_pending_nodes =
+                            timings.peak_storage_pending_nodes.max(pending_nodes);
+                    }
+                    if should_escalate_heavy_storage_contract(
+                        storage_accounts,
+                        &acct,
+                        pending_nodes,
+                        account_leafs,
+                    ) {
                         evicted_accounts.insert(acct);
                         escalated_set.insert(acct);
                         escalated_accounts.push(acct);
@@ -2821,7 +2939,17 @@ async fn heal_flat_storage_wave(
                         leafs_per_account.remove(&acct);
                         storage_accounts.healed_accounts.insert(acct);
                         storage_accounts.incomplete_bulk_accounts.insert(acct);
-                        storage_accounts.verified_storage_roots.remove(&acct);
+                        if storage_accounts
+                            .verified_storage_roots
+                            .try_remove(&acct)
+                            .map_err(|e| {
+                                SyncError::FileSystem(format!("verified roots remove: {e}"))
+                            })?
+                            .is_some()
+                        {
+                            storage_accounts.mark_persisted_storage(acct);
+                        }
+                        storage_accounts.clear_delta_heal_eligible(&acct);
                         newly_evicted = true;
                         info!(
                             account = %acct,

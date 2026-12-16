@@ -26,10 +26,10 @@ const TOPUP_MAX_RECORDS: usize = 384;
 const DNS_CONCURRENCY: usize = 32;
 const TARGET_HEALTHY_SNAP_PEERS: usize = 128;
 /// Fast-ramp healthy snap peer floor: while below this threshold with free slots, poll DNS
-/// much more frequently so a cold node reaches 50+ healthy snap peers quickly.
-const FAST_RAMP_HEALTHY_SNAP_PEERS: usize = 50;
+/// much more frequently so a cold node reaches 96+ healthy snap peers quickly.
+const FAST_RAMP_HEALTHY_SNAP_PEERS: usize = 96;
 const FAST_TOPUP_INTERVAL: Duration = Duration::from_secs(10);
-const TOPUP_INTERVAL: Duration = Duration::from_secs(45);
+const TOPUP_INTERVAL: Duration = Duration::from_secs(20);
 /// Reset the dedup set once we have walked the full ~1,000-node Mainnet snap list (or
 /// whenever a walk yields zero new identities) so discovery never stalls at `submitted=0`.
 const SEEN_RESET_THRESHOLD: usize = 1_024;
@@ -337,11 +337,17 @@ mod tests {
         assert!(!should_reset_seen_identities(10, 500));
         assert!(!should_reset_seen_identities(0, 0));
 
-        // While starved (< 50 healthy snap peers with open slots), top up every 10s.
+        // While starved (< FAST_RAMP_HEALTHY_SNAP_PEERS with open slots), top up every 10s.
         assert_eq!(topup_interval_for(10, 90), FAST_TOPUP_INTERVAL);
-        assert_eq!(topup_interval_for(49, 10), FAST_TOPUP_INTERVAL);
-        // Once >= 50 healthy snap peers or no remaining slots, revert to steady 45s cadence.
-        assert_eq!(topup_interval_for(50, 50), TOPUP_INTERVAL);
+        assert_eq!(
+            topup_interval_for(FAST_RAMP_HEALTHY_SNAP_PEERS - 1, 10),
+            FAST_TOPUP_INTERVAL
+        );
+        // Once >= FAST_RAMP_HEALTHY_SNAP_PEERS or no remaining slots, revert to steady cadence.
+        assert_eq!(
+            topup_interval_for(FAST_RAMP_HEALTHY_SNAP_PEERS, 50),
+            TOPUP_INTERVAL
+        );
         assert_eq!(topup_interval_for(10, 0), TOPUP_INTERVAL);
     }
 

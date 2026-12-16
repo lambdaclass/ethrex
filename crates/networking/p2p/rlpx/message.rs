@@ -164,6 +164,13 @@ pub enum Message {
     L2(messages::L2Message),
 }
 
+/// Expected response wire variant for a budgeted request registered in `AwaitedResponses` (P1-2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpectedResponseKind {
+    AccountRange,
+    StorageRanges,
+}
+
 impl Message {
     #[allow(clippy::arithmetic_side_effects)]
     pub const fn code(&self, eth_version: EthCapVersion) -> u8 {
@@ -492,15 +499,39 @@ impl Message {
         }
     }
 
+    /// For requests that carry a tight response-size budget reservation, returns the only response
+    /// variant allowed to claim that reservation before full decompression/decoding (P1-2).
+    pub(crate) fn expected_response_kind(&self) -> Option<ExpectedResponseKind> {
+        match self {
+            Message::GetAccountRange(_) => Some(ExpectedResponseKind::AccountRange),
+            Message::GetStorageRanges(_) => Some(ExpectedResponseKind::StorageRanges),
+            _ => None,
+        }
+    }
+
     /// For a response to a request in [`Self::routed_request_id`], reads the request id
     /// without decoding the rest of the message. `None` for every other message code.
-    #[allow(clippy::arithmetic_side_effects)]
     pub fn routed_response_id(
         msg_id: u8,
         data: &[u8],
         eth_version: EthCapVersion,
         snap_version: Option<SnapCapVersion>,
     ) -> Result<Option<u64>, RLPDecodeError> {
+        Self::routed_response_info(msg_id, data, eth_version, snap_version)
+            .map(|opt| opt.map(|(id, _)| id))
+    }
+
+    /// Same as [`Self::routed_response_id`], also returning the wire response kind for
+    /// budgeted snap responses so [`RLPxCodec`] can reject unexpected response variants BEFORE
+    /// full decompression/decoding (P1-2).
+    #[allow(clippy::arithmetic_side_effects)]
+    pub(crate) fn routed_response_info(
+        msg_id: u8,
+        data: &[u8],
+        eth_version: EthCapVersion,
+        snap_version: Option<SnapCapVersion>,
+    ) -> Result<Option<(u64, Option<ExpectedResponseKind>)>, RLPDecodeError> {
+        let mut response_kind = None;
         let is_routed_response = if msg_id < eth_version.eth_capability_offset() {
             false
         } else if msg_id < eth_version.snap_capability_offset() {
@@ -514,15 +545,22 @@ impl Message {
             }
         } else if msg_id < eth_version.based_capability_offset() {
             let snap_code = msg_id - eth_version.snap_capability_offset();
-            snap_version.is_some_and(|version| version.is_valid_code(snap_code))
-                && matches!(
-                    snap_code,
-                    AccountRange::CODE
-                        | StorageRanges::CODE
-                        | ByteCodes::CODE
-                        | TrieNodes::CODE
-                        | Snap2BlockAccessLists::CODE
-                )
+            if snap_version.is_some_and(|version| version.is_valid_code(snap_code)) {
+                match snap_code {
+                    AccountRange::CODE => {
+                        response_kind = Some(ExpectedResponseKind::AccountRange);
+                        true
+                    }
+                    StorageRanges::CODE => {
+                        response_kind = Some(ExpectedResponseKind::StorageRanges);
+                        true
+                    }
+                    ByteCodes::CODE | TrieNodes::CODE | Snap2BlockAccessLists::CODE => true,
+                    _ => false,
+                }
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -542,7 +580,7 @@ impl Message {
                 .get(header_len..)
                 .ok_or(RLPDecodeError::MalformedData)?,
         )?;
-        Ok(Some(id))
+        Ok(Some((id, response_kind)))
     }
 
     pub fn request_id(&self) -> Option<u64> {

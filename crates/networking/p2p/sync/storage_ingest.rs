@@ -26,8 +26,9 @@ use ethrex_storage::Store;
 use ethrex_storage::store::StorageUpdates;
 use ethrex_trie::{TrieNode, verify_range};
 use indexmap::IndexMap;
-use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+use rustc_hash::{FxHashMap, FxHashSet};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, trace, warn};
 
 use crate::metrics::{CurrentStepValue, METRICS};
@@ -49,14 +50,27 @@ use crate::snap::{SnapError, encodable_to_proof};
 use crate::sync::flat_staging::{
     AccountShardReaderCache, SHARD_COUNT, SnapFlatStaging, shard_for_account,
 };
-use crate::sync::{AccountStorageRoots, SyncError, block_is_stale, snap_cycle_barrier};
+use crate::sync::verified_roots::VerifiedStorageRoots;
+use crate::sync::{
+    AccountStorageRoots, SyncError, block_is_stale, calculate_staleness_timestamp,
+    snap_cycle_barrier,
+};
 use crate::utils::current_unix_time;
 
-/// Bounded per-shard channel depth (16 shards × 64 = 1,024 queued batches max).
+/// Bounded per-shard channel depth for storage writers (16 shards × 64, independently
+/// byte-capped to `MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB = 32 MiB`).
 pub const WRITER_SHARD_QUEUE_DEPTH: usize = 64;
 
-/// Number of flat account entries buffered per shard before flushing a sorted segment (~18 MiB).
-const ACCOUNT_SHARD_FLUSH_ENTRIES: usize = 131_072;
+/// Bounded per-shard channel depth for flat account writers (16 shards × 4, independently
+/// byte-capped to `MAX_ACCOUNT_WRITER_QUEUE_KIB = 64 MiB`, P1-2).
+const ACCOUNT_WRITER_SHARD_QUEUE_DEPTH: usize = 4;
+
+/// Aggregate RAM ceiling (in KiB) for queued account batches across all 16 account shard writer
+/// channels (`64 MiB`).
+const MAX_ACCOUNT_WRITER_QUEUE_KIB: usize = 64 * 1024;
+
+/// Number of flat account entries buffered per shard before flushing a sorted segment (~9 MiB).
+const ACCOUNT_SHARD_FLUSH_ENTRIES: usize = 65_536;
 
 /// Number of flat storage slots buffered per shard before flushing a sorted segment (`3.0 MiB`
 /// exact capacity via `reserve_exact` + chunked ingestion — never doubles; `16 * 3 = 48 MiB`).
@@ -129,10 +143,9 @@ impl StorageRangeDeferralMode {
 pub enum CleanEmptyScope<'a> {
     /// No accounts are guaranteed empty (e.g., resumed staging or retry rounds).
     None,
-    /// Fresh empty staging where every account starts with zero staged storage.
+    /// Fresh empty staging where every account starts with zero staged storage (subject to
+    /// `AccountStorageRoots` persisted-storage and verified-root provenance guards).
     All,
-    /// Fresh staging where every account except those in the given set starts empty.
-    AllExcept(&'a HashSet<H256>),
     /// Only the explicitly listed accounts were proven empty (via `!account_has_any_storage_cached`
     /// or `clear_escalated_storage_accounts` in this sync generation with zero subsequent writes).
     Only(&'a HashSet<H256>),
@@ -144,7 +157,6 @@ impl CleanEmptyScope<'_> {
         match self {
             Self::None => false,
             Self::All => true,
-            Self::AllExcept(touched) => !touched.contains(&account),
             Self::Only(empty) => empty.contains(&account),
         }
     }
@@ -176,13 +188,18 @@ pub struct StorageIngestStats {
     pub disk_write_ms: u64,
     pub elapsed_ms: u64,
     pub pivot_went_stale: bool,
+    /// Set to `true` when `healed_accounts` reached `MAX_BULK_HEALED_CAP` while unscanned
+    /// accounts remain on disk so the caller immediately drains a bounded healing pass before
+    /// resuming the disk cursor (prevents recovery-set saturation stalls, P1-1).
+    pub needs_healing_flush: bool,
 }
 
 // =============================================================================
 // PARALLEL 16-SHARD FLAT ACCOUNT WRITERS (ETHREXDB PATH)
 // =============================================================================
 
-type AccountShardSender = mpsc::Sender<Vec<(H256, AccountState)>>;
+type AccountShardSender =
+    mpsc::Sender<(Vec<(H256, AccountState)>, tokio::sync::OwnedSemaphorePermit)>;
 
 /// 16 parallel account shard writers feeding [`SnapFlatStaging`] directly during
 /// account-range download (zero RocksDB SSTs or temporary account DBs).
@@ -192,6 +209,7 @@ pub struct ParallelFlatAccountWriters {
     cancelled: Arc<AtomicBool>,
     disk_write_us: Arc<AtomicU64>,
     queue_depth: Arc<AtomicUsize>,
+    queue_budget: Arc<tokio::sync::Semaphore>,
 }
 
 impl Drop for ParallelFlatAccountWriters {
@@ -209,12 +227,16 @@ impl ParallelFlatAccountWriters {
         let cancelled = Arc::new(AtomicBool::new(false));
         let disk_write_us = Arc::new(AtomicU64::new(0));
         let queue_depth = Arc::new(AtomicUsize::new(0));
+        let queue_budget = Arc::new(tokio::sync::Semaphore::new(MAX_ACCOUNT_WRITER_QUEUE_KIB));
         let mut senders: [Option<AccountShardSender>; SHARD_COUNT] = Default::default();
         let mut handles = Vec::with_capacity(SHARD_COUNT);
 
         for (shard, slot) in senders.iter_mut().enumerate() {
             let cycle_guard = barrier.clone().read_owned().await;
-            let (tx, mut rx) = mpsc::channel::<Vec<(H256, AccountState)>>(WRITER_SHARD_QUEUE_DEPTH);
+            let (tx, mut rx) = mpsc::channel::<(
+                Vec<(H256, AccountState)>,
+                tokio::sync::OwnedSemaphorePermit,
+            )>(ACCOUNT_WRITER_SHARD_QUEUE_DEPTH);
             *slot = Some(tx);
             let staging = staging.clone();
             let cancelled = cancelled.clone();
@@ -225,21 +247,29 @@ impl ParallelFlatAccountWriters {
                 let mut buf: Vec<(H256, AccountState)> =
                     Vec::with_capacity(ACCOUNT_SHARD_FLUSH_ENTRIES);
                 let mut prev_flush: Option<JoinHandle<Result<(), SyncError>>> = None;
-                while let Some(batch) = rx.recv().await {
+                while let Some((mut batch, _permit)) = rx.recv().await {
                     qdepth.fetch_sub(1, Ordering::Relaxed);
                     if cancelled.load(Ordering::Acquire) {
                         buf.clear();
                         break;
                     }
-                    buf.extend(batch);
-                    if buf.len() >= ACCOUNT_SHARD_FLUSH_ENTRIES {
+                    // P2-1: Chunk ingestion at `ACCOUNT_SHARD_FLUSH_ENTRIES` so `buf` never
+                    // doubles past its exact 65,536-entry capacity (~9 MiB/shard).
+                    let mut drain_iter = batch.drain(..);
+                    loop {
+                        let space = ACCOUNT_SHARD_FLUSH_ENTRIES.saturating_sub(buf.len());
+                        if space > 0 {
+                            buf.extend(drain_iter.by_ref().take(space));
+                        }
+                        if buf.len() < ACCOUNT_SHARD_FLUSH_ENTRIES {
+                            break;
+                        }
                         if let Some(handle) = prev_flush.take() {
                             handle.await??;
                         }
-                        let to_flush = std::mem::replace(
-                            &mut buf,
-                            Vec::with_capacity(ACCOUNT_SHARD_FLUSH_ENTRIES),
-                        );
+                        let mut next_buf = Vec::new();
+                        next_buf.reserve_exact(ACCOUNT_SHARD_FLUSH_ENTRIES);
+                        let to_flush = std::mem::replace(&mut buf, next_buf);
                         let st = staging.clone();
                         let dus = disk_us.clone();
                         prev_flush = Some(tokio::task::spawn_blocking(
@@ -256,6 +286,8 @@ impl ParallelFlatAccountWriters {
                             },
                         ));
                     }
+                    drop(drain_iter);
+                    drop(_permit);
                 }
                 if let Some(handle) = prev_flush.take() {
                     handle.await??;
@@ -286,6 +318,7 @@ impl ParallelFlatAccountWriters {
             cancelled,
             disk_write_us,
             queue_depth,
+            queue_budget,
         }
     }
 
@@ -300,13 +333,29 @@ impl ParallelFlatAccountWriters {
                 bucket.push((hash, state));
             }
         }
-        for (shard, batch) in buckets.into_iter().enumerate() {
+        let entry_bytes = std::mem::size_of::<(H256, AccountState)>();
+        for (shard, mut batch) in buckets.into_iter().enumerate() {
             if batch.is_empty() {
                 continue;
             }
             if let Some(Some(tx)) = self.senders.get(shard) {
+                // P2-1: Shrink before charging capacity so over-allocated bucket vectors cannot
+                // exceed the 64 MiB queue ceiling.
+                batch.shrink_to_fit();
+                let permits = u32::try_from(
+                    batch
+                        .capacity()
+                        .saturating_mul(entry_bytes)
+                        .div_ceil(1024)
+                        .clamp(1, MAX_ACCOUNT_WRITER_QUEUE_KIB),
+                )
+                .unwrap_or(1);
+                let permit = Arc::clone(&self.queue_budget)
+                    .acquire_many_owned(permits)
+                    .await
+                    .map_err(|_| SyncError::Send("flat account queue budget closed".into()))?;
                 self.queue_depth.fetch_add(1, Ordering::Relaxed);
-                tx.send(batch)
+                tx.send((batch, permit))
                     .await
                     .map_err(|_| SyncError::Send("flat account shard writer stopped".into()))?;
             }
@@ -970,12 +1019,16 @@ impl VerifiedFlatStorage {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct FlatStorageTask {
-    start_index: usize,
-    end_index: usize,
+    /// Active slab slot IDs covered by this task (`len == 1` for single-account / interval tasks,
+    /// up to `MAX_ADAPTIVE_STORAGE_BATCH` for bulk multi-account tasks).
+    slot_ids: Vec<usize>,
     start_hash: H256,
     end_hash: Option<H256>,
+    /// Multi-account batch peer failure counter stored directly on the task (eliminates stale
+    /// recycled-slab-ID failure leakage across refill windows).
+    peer_failures: u8,
 }
 
 enum FlatStorageOutcome {
@@ -990,14 +1043,14 @@ enum FlatStorageOutcome {
 }
 
 struct FlatStorageTaskResult {
-    start_index: usize,
+    slot_ids: Vec<usize>,
+    remaining_offset: usize,
     outcome: FlatStorageOutcome,
     worker_outcome: WorkerOutcome,
     peer_id: H256,
-    remaining_start: usize,
-    remaining_end: usize,
     remaining_hash_range: (H256, Option<H256>),
     task_start_hash: H256,
+    task_peer_failures: u8,
     rep_gen: usize,
     wait_peer_ms: u64,
     verify_cpu_ms: u64,
@@ -1029,62 +1082,465 @@ struct FlatStorageGroup {
     owners: FlatStorageOwners,
 }
 
-fn interval_owner(roots: &AccountStorageRoots, accounts: &[H256]) -> Option<H256> {
-    accounts.iter().copied().find(|account| {
-        roots
-            .accounts_with_storage_root
-            .get(account)
-            .is_some_and(|(_, ivs)| !ivs.is_empty())
-    })
+/// Active-window bounds for the continuous sliding-window bulk flat-storage feeder.
+/// Keeps network workers continuously saturated across all 29M+ Mainnet contracts with zero
+/// wave-drain barriers while bounding active slab + pending BTreeMap RAM to `<= ~140 MiB`.
+pub(crate) const SLIDING_WINDOW_MAX_ACCOUNTS: usize = 500_000;
+pub(crate) const SLIDING_WINDOW_REFILL_BATCH: usize = 250_000;
+const SLIDING_WINDOW_LOW_WATER_TASKS: usize = 512;
+
+/// Hard caps on initial-bulk deferred/healed set growth so sustained global peer failure across
+/// windows can never accumulate millions of accounts in memory (strict `<= 8 GiB` RSS safety).
+/// `MAX_BULK_HEALED_CAP = 1_000_000` reserves full headroom for `SLIDING_WINDOW_MAX_ACCOUNTS`
+/// active multi-interval owners plus up to `500_000` accumulated healing candidates (~64 MiB).
+pub(crate) const MAX_POST_HEAL_DEFERRED_ACCOUNTS: usize = 250_000;
+pub(crate) const MAX_BULK_HEALED_CAP: usize = 1_000_000;
+
+/// Minimum raw contract scan chunk per blocking disk read so filtering long runs of already-
+/// verified contracts never degenerates into repeated single-account shard seeks.
+const MIN_CURSOR_RAW_SCAN_CHUNK: usize = 16_384;
+
+/// Decoupled in-flight network worker cap + codec-enforced peak decoding & response budget:
+/// `rlpx/snap/codec.rs` pre-counts every `StorageRanges` and calls `reserve_exact` once. Outgoing
+/// `GetStorageRanges.response_bytes` is clamped to `512 KiB` (`MAX_STORAGE_RANGE_REQUEST_BYTES`,
+/// matching Geth's client-side `maxRequestSize`), bounding compressed payload to `960 KiB`
+/// (`1.00 MiB` jemalloc size class for the frame copy), decompressed payload to `800 KiB`
+/// (`0.875 MiB` jemalloc size class), slots to `18,432` (`<= 1.434 MiB` with worst-case 25%
+/// jemalloc size-class rounding across `<= 1,024` lists), and proof to `256 KiB` (`<= 0.38 MiB`
+/// with rounding): per-message size-class decode estimate is `3.689 MiB` (plus per-large-alloc
+/// allocator page padding, separate from the per-connection RLPx socket read buffer). Charging
+/// `152 × 64 KiB = 9.50 MiB` per hedged worker (`76 × 64 KiB = 4.75 MiB` per unhedged early
+/// worker) against the shared `12,288 × 64 KiB = 768 MiB` per-datadir budget unlocks **80
+/// concurrent hedged workers** (`760 MiB <= 768 MiB`) with ZERO extra RAM!
+const MAX_INFLIGHT_STORAGE_WORKERS: usize = 80;
+pub(crate) const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 12_288; // 12,288 * 64 KiB = 768 MiB
+const STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 152; // 9.50 MiB hedged decode budget
+const EARLY_STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 76; // 4.75 MiB unhedged decode budget
+
+/// Bounded cross-window cache of cryptographically verified small shared proxy storage tries.
+/// Pre-allocates a fixed `16_384`-entry table (~1.53 MiB buckets + control bytes) and caps
+/// `Arc<[(H256, U256)]>` payload + Arc header allocations at `14 MiB`, guaranteeing total
+/// allocated memory stays strictly under `16 MiB`.
+const SHARED_ROOT_CACHE_MAX_ENTRIES: usize = 16_384;
+const SHARED_ROOT_CACHE_MAX_SLOTS: usize = 16;
+const SHARED_ROOT_CACHE_MAX_PAYLOAD_BYTES: usize = 14 * 1024 * 1024;
+const SHARED_ROOT_CACHE_ARC_OVERHEAD_BYTES: usize = 32;
+
+struct SharedRootCache {
+    entries: FxHashMap<H256, Arc<[(H256, U256)]>>,
+    payload_bytes: usize,
 }
 
-fn clear_completed_interval(
-    roots: &mut AccountStorageRoots,
-    accounts: &[H256],
-    done: &mut bool,
-    interval: (H256, H256),
-) -> Result<bool, SnapError> {
-    let Some(acc_hash) = interval_owner(roots, accounts) else {
-        return Ok(false);
-    };
-    let (_, old_intervals) = roots
-        .accounts_with_storage_root
-        .get_mut(&acc_hash)
-        .ok_or_else(|| {
-            SnapError::InternalError("missing storage intervals for tracked account".into())
-        })?;
-    let pos = old_intervals
-        .iter()
-        .position(|iv| *iv == interval)
-        .ok_or_else(|| SnapError::InternalError("missing tracked storage interval".into()))?;
-    old_intervals.swap_remove(pos);
-    if old_intervals.is_empty() {
-        *done = true;
-        roots.healed_accounts.extend(accounts.iter().copied());
+impl Default for SharedRootCache {
+    fn default() -> Self {
+        Self::new()
     }
-    Ok(true)
 }
 
-/// Maximum pending contract accounts grouped into a single bulk flat-storage wave.
-/// Bounds per-wave grouping, skip-list, and owner-vec allocations (`1M` contracts across live
-/// `pairs`, `ordered`, `shared`, and multi-owner Vecs, freeing `pairs` before
-/// `ordered.extend(shared)`, vs `4.7+ GiB` for all 25M contracts at once in an `IndexMap`),
-/// while each 1M-contract wave still generates 1,250+ wire batches to saturate 150 snap peers.
-const MAX_ACCOUNTS_PER_FLAT_STORAGE_WAVE: usize = 1_000_000;
+impl SharedRootCache {
+    fn new() -> Self {
+        Self {
+            entries: FxHashMap::with_capacity_and_hasher(
+                SHARED_ROOT_CACHE_MAX_ENTRIES,
+                Default::default(),
+            ),
+            payload_bytes: 0,
+        }
+    }
 
-fn group_flat_storage_accounts(
+    #[inline]
+    fn get(&self, root: &H256) -> Option<Arc<[(H256, U256)]>> {
+        self.entries.get(root).cloned()
+    }
+
+    fn insert_if_eligible(&mut self, root: H256, slots: &Arc<[(H256, U256)]>) {
+        if slots.is_empty()
+            || slots.len() > SHARED_ROOT_CACHE_MAX_SLOTS
+            || self.entries.len() >= SHARED_ROOT_CACHE_MAX_ENTRIES
+            || self.entries.contains_key(&root)
+        {
+            return;
+        }
+        // Account for Arc strong/weak/len header (32B) + 64B per (H256, U256) slot.
+        let entry_bytes =
+            SHARED_ROOT_CACHE_ARC_OVERHEAD_BYTES.saturating_add(slots.len().saturating_mul(64));
+        if self.payload_bytes.saturating_add(entry_bytes) > SHARED_ROOT_CACHE_MAX_PAYLOAD_BYTES {
+            return;
+        }
+        self.entries.insert(root, Arc::clone(slots));
+        self.payload_bytes = self.payload_bytes.saturating_add(entry_bytes);
+    }
+}
+
+/// Zero-RAM streaming cursor over the 16 sorted account shards of [`SnapFlatStaging`].
+/// Eliminates the 29M-entry `accounts_with_storage_root` `BTreeMap` (~3.13 GiB RSS) during cold
+/// Account+Headers download, Pre-Storage State Heal, and Bulk Storage while preserving exact
+/// key-order boundaries for incremental mid-storage pivot refreshes.
+#[derive(Debug, Clone)]
+pub struct StagingPendingStorageCursor {
+    current_shard: usize,
+    next_key: Option<H256>,
+    /// Alternation bit persisted across refill ticks and pivot rounds so `heal_headroom == 1`
+    /// strictly alternates between in-memory retries and unscanned disk accounts (P1-4).
+    prefer_disk_on_tie: bool,
+}
+
+impl Default for StagingPendingStorageCursor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StagingPendingStorageCursor {
+    pub fn new() -> Self {
+        Self {
+            current_shard: 0,
+            next_key: Some(H256::zero()),
+            prefer_disk_on_tie: false,
+        }
+    }
+
+    /// Current logical scan position `(shard, next_key)` for durable cursor-progress tracking.
+    #[inline]
+    pub fn position(&self) -> (usize, Option<H256>) {
+        (self.current_shard, self.next_key)
+    }
+
+    /// Returns `true` once all 16 flat account shards have been completely streamed.
+    #[inline]
+    pub fn is_exhausted(&self) -> bool {
+        self.current_shard >= SHARD_COUNT
+    }
+
+    /// Returns `true` if `acct` lies strictly before the cursor's current scan position (i.e. it
+    /// was already streamed out of flat account staging).
+    #[inline]
+    pub fn has_passed(&self, acct: H256) -> bool {
+        let s = shard_for_account(acct);
+        if s < self.current_shard {
+            true
+        } else if s > self.current_shard {
+            false
+        } else {
+            match self.next_key {
+                None => true,
+                Some(lo) => acct < lo,
+            }
+        }
+    }
+
+    /// Stream up to `target_accounts` pending `(account_hash, storage_root)` contract entries
+    /// from on-disk flat account shards, skipping EOAs, already-verified roots, active slab
+    /// accounts, pending in-memory accounts, and delta-healing candidates.
+    ///
+    /// Automatically spills each completed shard of `roots.verified_storage_roots` as the cursor
+    /// crosses shard boundaries, and moves any mismatched prior verified entry into
+    /// `roots.persisted_storage_accounts` so stale prior slots can never qualify as clean-empty.
+    async fn next_pending_batch(
+        &mut self,
+        staging: &Arc<SnapFlatStaging>,
+        roots: &mut AccountStorageRoots,
+        active_accounts: &FxHashSet<H256>,
+        staleness_timestamp: u64,
+        target_accounts: usize,
+    ) -> Result<(Vec<(H256, H256)>, u64), SyncError> {
+        const ASYNC_YIELD_CADENCE: usize = 4_096;
+        let mut out: Vec<(H256, H256)> = Vec::new();
+        let mut reused = 0u64;
+        // Track logical cursor locally and commit to `self` only upon Ok return so an I/O error on
+        // a later chunk never loses earlier collected accounts while advancing `self` (P2-5).
+        let mut cur_shard = self.current_shard;
+        let mut cur_key = self.next_key;
+
+        while out.len() < target_accounts && cur_shard < SHARD_COUNT {
+            if current_unix_time() > staleness_timestamp {
+                break;
+            }
+            let shard = cur_shard;
+            let Some(lo) = cur_key else {
+                roots
+                    .verified_storage_roots
+                    .spill_shard(shard)
+                    .map_err(|e| {
+                        SyncError::FileSystem(format!("spill verified roots shard {shard}: {e}"))
+                    })?;
+                cur_shard = cur_shard.saturating_add(1);
+                cur_key = Some(H256::zero());
+                continue;
+            };
+            // P2-2: Scale raw shard read window proportionally to `remaining` when near-saturated
+            // so tiny `disk_budget` ticks (e.g. 1..64) do not rescan 16,384 contracts repeatedly.
+            let remaining = target_accounts.saturating_sub(out.len());
+            let raw_want = if remaining >= MIN_CURSOR_RAW_SCAN_CHUNK {
+                remaining
+            } else {
+                remaining
+                    .saturating_mul(2)
+                    .clamp(64, MIN_CURSOR_RAW_SCAN_CHUNK)
+            };
+            let (raw_contracts, chunk_end_shard, chunk_end_key, hit_stale) = staging
+                .spawn_blocking_guarded(move |st| {
+                    let mut contracts = Vec::with_capacity(raw_want.min(65_536));
+                    let mut iter = st.iter_account_shard_from(shard, lo)?;
+                    let mut scanned = 0usize;
+                    let mut last_key: Option<H256> = None;
+                    let mut stopped_early = false;
+                    let mut hit_stale = false;
+                    for entry in &mut iter {
+                        let (acct_hash, acct) = entry?;
+                        last_key = Some(acct_hash);
+                        scanned = scanned.saturating_add(1);
+                        if acct.storage_root != *ethrex_common::constants::EMPTY_TRIE_HASH {
+                            contracts.push((acct_hash, acct.storage_root));
+                            if contracts.len() >= raw_want {
+                                stopped_early = true;
+                                break;
+                            }
+                        }
+                        if scanned.is_multiple_of(16_384)
+                            && current_unix_time() > staleness_timestamp
+                        {
+                            stopped_early = true;
+                            hit_stale = true;
+                            break;
+                        }
+                    }
+                    let (new_shard, new_key) = if stopped_early {
+                        match last_key.and_then(next_h256_key) {
+                            Some(nk) => (shard, Some(nk)),
+                            None => (shard.saturating_add(1), Some(H256::zero())),
+                        }
+                    } else {
+                        (shard.saturating_add(1), Some(H256::zero()))
+                    };
+                    Ok((contracts, new_shard, new_key, hit_stale))
+                })
+                .await?;
+
+            // Sequential merge-lookup against `verified_storage_roots` for this sorted shard slice.
+            let verified_matches = roots
+                .verified_storage_roots
+                .try_lookup_sorted_shard_batch(shard, &raw_contracts)
+                .map_err(|e| {
+                    SyncError::FileSystem(format!("lookup verified roots shard {shard}: {e}"))
+                })?;
+
+            let mut consumed_all = true;
+            for (idx, ((acct, storage_root), verified_opt)) in
+                raw_contracts.into_iter().zip(verified_matches).enumerate()
+            {
+                if out.len() >= target_accounts {
+                    // Stop cleanly with logical cursor positioned at the first unconsumed contract.
+                    cur_shard = shard;
+                    cur_key = Some(acct);
+                    consumed_all = false;
+                    break;
+                }
+                if idx > 0 && idx.is_multiple_of(ASYNC_YIELD_CADENCE) {
+                    tokio::task::yield_now().await;
+                }
+                if let Some(verified_root) = verified_opt {
+                    if verified_root == storage_root {
+                        reused = reused.saturating_add(1);
+                        continue;
+                    }
+                    // Stale verified root on disk (e.g. account range updated across pivot after
+                    // early storage): remove stale entry and permanently mark persisted so
+                    // clean-empty promotion can never leave old slots behind.
+                    roots
+                        .verified_storage_roots
+                        .try_remove(&acct)
+                        .map_err(|e| {
+                            SyncError::FileSystem(format!("remove stale verified root: {e}"))
+                        })?;
+                    roots.mark_persisted_storage(acct);
+                }
+                if active_accounts.contains(&acct)
+                    || roots.accounts_with_storage_root.contains_key(&acct)
+                    || roots.healed_accounts.contains(&acct)
+                    || roots.is_post_heal_deferred(&acct)
+                {
+                    continue;
+                }
+                out.push((acct, storage_root));
+            }
+
+            if consumed_all {
+                cur_shard = chunk_end_shard;
+                cur_key = chunk_end_key;
+                if chunk_end_shard > shard {
+                    roots
+                        .verified_storage_roots
+                        .spill_shard(shard)
+                        .map_err(|e| {
+                            SyncError::FileSystem(format!(
+                                "spill completed verified roots shard {shard}: {e}"
+                            ))
+                        })?;
+                }
+            }
+
+            if hit_stale {
+                break;
+            }
+        }
+
+        self.current_shard = cur_shard;
+        self.next_key = cur_key;
+        Ok((out, reused))
+    }
+}
+
+#[inline]
+fn next_h256_key(h: H256) -> Option<H256> {
+    if h == H256::repeat_byte(0xff) {
+        return None;
+    }
+    let next = U256::from_big_endian(&h.0).saturating_add(U256::one());
+    Some(H256::from_uint(&next))
+}
+
+struct ActiveGroup {
+    group: FlatStorageGroup,
+    intervals: Vec<(H256, H256)>,
+    started_from_zero: bool,
+    completed: bool,
+    deferred_stale: bool,
+    rep_offset: usize,
+    active_tasks: usize,
+    peer_failure_count: u8,
+    proof_mismatch_count: u8,
+}
+
+#[derive(Default)]
+struct ActiveGroupSlab {
+    slots: Vec<Option<ActiveGroup>>,
+    free_slots: Vec<usize>,
+    active_accounts: FxHashSet<H256>,
+    preexisting_healed: FxHashSet<H256>,
+}
+
+impl ActiveGroupSlab {
+    fn insert(&mut self, entry: ActiveGroup, preexisting_healed_accounts: &[H256]) -> usize {
+        for &acct in entry.group.owners.accounts() {
+            self.active_accounts.insert(acct);
+        }
+        for &acct in preexisting_healed_accounts {
+            self.preexisting_healed.insert(acct);
+        }
+        if let Some(id) = self.free_slots.pop()
+            && let Some(slot) = self.slots.get_mut(id)
+        {
+            *slot = Some(entry);
+            return id;
+        }
+        let id = self.slots.len();
+        self.slots.push(Some(entry));
+        id
+    }
+
+    #[inline]
+    fn get(&self, id: usize) -> Option<&ActiveGroup> {
+        self.slots.get(id).and_then(Option::as_ref)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: usize) -> Option<&mut ActiveGroup> {
+        self.slots.get_mut(id).and_then(Option::as_mut)
+    }
+
+    #[inline]
+    fn is_deferred(&self, id: usize) -> bool {
+        self.get(id).is_none_or(|g| g.deferred_stale)
+    }
+
+    #[inline]
+    fn active_account_count(&self) -> usize {
+        self.active_accounts.len()
+    }
+
+    fn take_and_free(&mut self, id: usize) -> Option<ActiveGroup> {
+        let entry = self.slots.get_mut(id).and_then(Option::take)?;
+        for &acct in entry.group.owners.accounts() {
+            self.active_accounts.remove(&acct);
+        }
+        self.free_slots.push(id);
+        Some(entry)
+    }
+
+    /// Finalize a completed slot (recording `verified_storage_roots` and updating stats) and
+    /// reclaim its slab slot immediately so active memory stays strictly bounded.
+    fn finalize_and_free(
+        &mut self,
+        id: usize,
+        roots: &mut AccountStorageRoots,
+        clean_empty_scope: CleanEmptyScope<'_>,
+        stats: &mut StorageIngestStats,
+    ) {
+        let Some(entry) = self.take_and_free(id) else {
+            return;
+        };
+        if entry.completed && !entry.deferred_stale {
+            for &account in entry.group.owners.accounts() {
+                roots.incomplete_bulk_accounts.remove(&account);
+                let was_preexisting = self.preexisting_healed.remove(&account);
+                let had_prior_verified = roots.is_persisted_storage(&account)
+                    || roots.verified_storage_roots.contains_key(&account);
+                if entry.started_from_zero
+                    && clean_empty_scope.is_clean_empty(account)
+                    && !was_preexisting
+                    && !had_prior_verified
+                    && roots.healed_accounts.remove(&account)
+                {
+                    stats.clean_multi_interval_verified =
+                        stats.clean_multi_interval_verified.saturating_add(1);
+                }
+                if !roots.healed_accounts.contains(&account) {
+                    roots.record_verified_storage_root(account, entry.group.root);
+                    // P2-2: Retire partial-write touched provenance once durable verification
+                    // supersedes it (future pivot invalidation sets `FLAG_PERSISTED_STORAGE`).
+                    stats.touched_accounts.remove(&account);
+                } else {
+                    // P1-5: All intervals of this contract are now complete on disk (not
+                    // clean-empty eligible, so awaiting local-root verification / delta heal).
+                    // Mark delta-heal eligible + persisted so subsequent pivot rotations never
+                    // re-download the entire contract from zero!
+                    roots.mark_delta_heal_eligible(account);
+                    roots.mark_persisted_storage(account);
+                    roots.clear_cross_pivot_retry(&account);
+                }
+                stats.accounts_completed = stats.accounts_completed.saturating_add(1);
+            }
+        } else {
+            for &account in entry.group.owners.accounts() {
+                self.preexisting_healed.remove(&account);
+            }
+        }
+    }
+}
+
+type StorageInterval = (H256, H256);
+type GroupedMemoryAccounts = (Vec<FlatStorageGroup>, Vec<Vec<StorageInterval>>, u64);
+
+/// Pop up to `max_accounts` pending contracts from `roots.accounts_with_storage_root` (preserving
+/// any existing partial intervals), deduplicating identical roots in-place via sorted `Vec`.
+/// Returns `(ordered_groups, group_intervals, reused_count)`.
+fn pop_and_group_memory_accounts(
     roots: &mut AccountStorageRoots,
     staging: &SnapFlatStaging,
+    active_accounts: &FxHashSet<H256>,
     max_accounts: usize,
-) -> Result<(Vec<FlatStorageGroup>, bool, u64), SnapError> {
-    let mut has_intervals = false;
+) -> Result<GroupedMemoryAccounts, SnapError> {
     let mut reused = 0u64;
-    let mut to_skip: Vec<H256> = Vec::new();
+    let mut to_remove: Vec<H256> = Vec::new();
     let cap = roots.accounts_with_storage_root.len().min(max_accounts);
-    let mut pairs: Vec<(H256, H256)> = Vec::with_capacity(cap);
+    let mut pairs: Vec<(H256, H256, Vec<StorageInterval>)> = Vec::with_capacity(cap);
     let mut acct_cache = AccountShardReaderCache::new();
 
     for (&account, (known_root, intervals)) in &roots.accounts_with_storage_root {
+        if active_accounts.contains(&account) {
+            continue;
+        }
         let root = match known_root {
             Some(root) => *root,
             None => staging
@@ -1098,43 +1554,92 @@ fn group_flat_storage_accounts(
                 })?,
         };
         if root == *ethrex_common::constants::EMPTY_TRIE_HASH {
-            to_skip.push(account);
-            if to_skip.len() >= max_accounts {
+            to_remove.push(account);
+            if to_remove.len() >= max_accounts {
                 break;
             }
             continue;
         }
-        // P1: Skip any contract already verified for this exact storage_root!
         if intervals.is_empty() && roots.is_verified_for_root(account, root) {
-            to_skip.push(account);
+            to_remove.push(account);
             reused = reused.saturating_add(1);
-            if to_skip.len() >= max_accounts {
+            if to_remove.len() >= max_accounts {
                 break;
             }
             continue;
         }
-        has_intervals |= !intervals.is_empty();
-        pairs.push((root, account));
+        to_remove.push(account);
+        pairs.push((root, account, intervals.clone()));
         if pairs.len() >= max_accounts {
             break;
         }
     }
 
-    for acct in to_skip {
+    for acct in to_remove {
         roots.accounts_with_storage_root.remove(&acct);
     }
     roots.reused_storage_accounts = roots.reused_storage_accounts.saturating_add(reused);
 
-    // Sort `(storage_root, account_hash)` in-place instead of building a 25M-entry `IndexMap`,
-    // then scan linear runs of identical roots into `ordered` (`One`) and `shared` (`Shared`).
-    pairs.sort_unstable_by_key(|&(root, _)| root);
+    pairs.sort_unstable_by_key(|(root, _, ivs)| (*root, !ivs.is_empty()));
+    let mut ordered_groups = Vec::new();
+    let mut ordered_ivs = Vec::new();
+    let mut shared_groups = Vec::new();
+    let mut it = pairs.into_iter().peekable();
+    while let Some((root, first_acct, group_iv)) = it.next() {
+        // P2-7: Never merge owners that carry existing partial intervals into a shared group,
+        // preserving exact per-owner interval provenance!
+        if !group_iv.is_empty() {
+            ordered_groups.push(FlatStorageGroup {
+                root,
+                owners: FlatStorageOwners::One(first_acct),
+            });
+            ordered_ivs.push(group_iv);
+            continue;
+        }
+        let mut owners = FlatStorageOwners::One(first_acct);
+        while it
+            .peek()
+            .is_some_and(|(r, _, ivs)| *r == root && ivs.is_empty())
+        {
+            if let Some((_, next_acct, _)) = it.next() {
+                owners.push(next_acct);
+            }
+        }
+        let group = FlatStorageGroup { root, owners };
+        match group.owners {
+            FlatStorageOwners::One(_) => {
+                ordered_groups.push(group);
+                ordered_ivs.push(Vec::new());
+            }
+            FlatStorageOwners::Shared(_) => {
+                shared_groups.push((group, Vec::new()));
+            }
+        }
+    }
+    drop(it);
+    shared_groups.sort_by_key(|(group, _)| std::cmp::Reverse(group.owners.accounts().len()));
+    let shared_count = shared_groups.len();
+    ordered_groups.reserve_exact(shared_count);
+    ordered_ivs.reserve_exact(shared_count);
+    for (g, iv) in shared_groups {
+        ordered_groups.push(g);
+        ordered_ivs.push(iv);
+    }
+    ordered_groups.rotate_right(shared_count);
+    ordered_ivs.rotate_right(shared_count);
+    Ok((ordered_groups, ordered_ivs, reused))
+}
 
+/// Group raw `(account_hash, storage_root)` pairs streamed from disk staging in-place by
+/// `storage_root` (putting shared proxy roots first for immediate deduplication).
+fn group_raw_storage_pairs(mut pairs: Vec<(H256, H256)>) -> Vec<FlatStorageGroup> {
+    pairs.sort_unstable_by_key(|&(acct, root)| (root, acct));
     let mut ordered = Vec::new();
     let mut shared = Vec::new();
     let mut it = pairs.into_iter().peekable();
-    while let Some((root, first_acct)) = it.next() {
+    while let Some((first_acct, root)) = it.next() {
         let mut owners = FlatStorageOwners::One(first_acct);
-        while let Some(&(_, next_acct)) = it.peek().filter(|&&(r, _)| r == root) {
+        while let Some(&(next_acct, _)) = it.peek().filter(|&&(_, r)| r == root) {
             it.next();
             owners.push(next_acct);
         }
@@ -1150,18 +1655,13 @@ fn group_flat_storage_accounts(
     ordered.reserve_exact(shared_count);
     ordered.extend(shared);
     ordered.rotate_right(shared_count);
-    Ok((ordered, has_intervals, reused))
+    ordered
 }
 
 /// Download verified storage ranges directly into [`SnapFlatStaging`] using 16 parallel
-/// shard writers, bounded 1M-contract waves, zero
-/// intermediate trie nodes, unchanged-`storage_root` preservation, prompt staleness exit,
-/// and stall watchdog diagnostics.
-#[allow(
-    clippy::arithmetic_side_effects,
-    clippy::as_conversions,
-    clippy::indexing_slicing
-)] // hot flat-storage snap/1 downloader mirroring download_storage_ranges
+/// shard writers, a continuous sliding-window feeder (zero wave-drain barriers), bounded
+/// cross-window shared-root deduplication, decoupled 384-worker network concurrency, unchanged-root
+/// reuse, prompt staleness exit, and stall watchdog diagnostics.
 pub async fn stream_storage_ranges_flat(
     peers: &mut PeerHandler,
     account_storage_roots: &mut AccountStorageRoots,
@@ -1171,208 +1671,81 @@ pub async fn stream_storage_ranges_flat(
     replace_existing_slots: bool,
     clean_empty_scope: CleanEmptyScope<'_>,
 ) -> Result<StorageIngestStats, SyncError> {
-    let total_start = Instant::now();
-    let mut total = StorageIngestStats::default();
-    loop {
-        let before_pending = account_storage_roots.accounts_with_storage_root.len();
-        if before_pending == 0 {
-            break;
-        }
-        let (wave, mass_stale_triggered) = stream_storage_ranges_flat_wave(
-            peers,
-            account_storage_roots,
-            pivot_header,
-            staging,
-            deferral_mode,
-            replace_existing_slots,
-            clean_empty_scope,
-            MAX_ACCOUNTS_PER_FLAT_STORAGE_WAVE,
-        )
-        .await?;
-        total.slots_downloaded = total.slots_downloaded.saturating_add(wave.slots_downloaded);
-        total.accounts_completed = total
-            .accounts_completed
-            .saturating_add(wave.accounts_completed);
-        total.accounts_reused = total.accounts_reused.saturating_add(wave.accounts_reused);
-        total.accounts_deferred_stale_root = total
-            .accounts_deferred_stale_root
-            .saturating_add(wave.accounts_deferred_stale_root);
-        total.clean_multi_interval_verified = total
-            .clean_multi_interval_verified
-            .saturating_add(wave.clean_multi_interval_verified);
-        if deferral_mode != StorageRangeDeferralMode::FreshRootsInitialBulk {
-            total
-                .dispatched_failed_accounts
-                .extend(wave.dispatched_failed_accounts);
-        }
-        total.progressed_accounts.extend(wave.progressed_accounts);
-        if deferral_mode != StorageRangeDeferralMode::FreshRootsBoundedDeferral {
-            total.touched_accounts.extend(wave.touched_accounts);
-        }
-        total.wait_peer_ms = total.wait_peer_ms.saturating_add(wave.wait_peer_ms);
-        total.verify_cpu_ms = total.verify_cpu_ms.saturating_add(wave.verify_cpu_ms);
-        total.disk_write_ms = total.disk_write_ms.saturating_add(wave.disk_write_ms);
-        total.pivot_went_stale |= wave.pivot_went_stale;
-        if mass_stale_triggered {
-            // Wave 1's uncompleted accounts (<= MAX_ACCOUNTS_PER_FLAT_STORAGE_WAVE) were already
-            // transferred to `healed_accounts` + `incomplete_bulk_accounts`. Leave untouched
-            // subsequent waves in `accounts_with_storage_root` (avoiding copying 25M+ accounts
-            // into two global HashSets) and signal `pivot_went_stale` so the caller refreshes the
-            // pivot before resuming bounded waves.
-            total.pivot_went_stale = true;
-            break;
-        }
-        let after_pending = account_storage_roots.accounts_with_storage_root.len();
-        if wave.pivot_went_stale || after_pending == 0 || after_pending >= before_pending {
-            break;
-        }
-    }
-    total.elapsed_ms = u64::try_from(total_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    Ok(total)
+    stream_storage_ranges_flat_with_cursor(
+        peers,
+        account_storage_roots,
+        None,
+        pivot_header,
+        staging,
+        deferral_mode,
+        replace_existing_slots,
+        clean_empty_scope,
+    )
+    .await
 }
 
+/// Sliding-window bulk flat-storage downloader with optional disk-backed
+/// [`StagingPendingStorageCursor`]. When `disk_cursor` is `Some`, contract accounts are streamed
+/// directly from on-disk flat account shards in bounded 250k batches instead of holding a 29M-entry
+/// in-memory `BTreeMap` (~3.13 GiB).
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::as_conversions,
     clippy::indexing_slicing,
     clippy::too_many_arguments
 )]
-async fn stream_storage_ranges_flat_wave(
+pub async fn stream_storage_ranges_flat_with_cursor(
     peers: &mut PeerHandler,
     account_storage_roots: &mut AccountStorageRoots,
+    mut disk_cursor: Option<&mut StagingPendingStorageCursor>,
     pivot_header: &BlockHeader,
     staging: &Arc<SnapFlatStaging>,
     deferral_mode: StorageRangeDeferralMode,
     replace_existing_slots: bool,
     clean_empty_scope: CleanEmptyScope<'_>,
-    max_accounts: usize,
-) -> Result<(StorageIngestStats, bool), SyncError> {
+) -> Result<StorageIngestStats, SyncError> {
     let allow_bounded_deferral = deferral_mode.allow_bounded_deferral();
     let roots_may_be_stale = deferral_mode.roots_may_be_stale();
-    // Only record `progressed_accounts` in `FreshRootsBoundedDeferral` (the post-healing bulk
-    // retry path, typically hundreds/thousands of accounts) so initial 29M-account downloads
-    // never allocate a ~1 GiB tracking HashSet.
     let track_progressed = matches!(
         deferral_mode,
         StorageRangeDeferralMode::FreshRootsBoundedDeferral
     );
-    // `FreshRootsInitialBulk` (up to 29M accounts) never inspects `dispatched_failed_accounts`,
-    // so skip tracking it to avoid unbounded HashSet growth across waves while preserving full
-    // failure tracking for `FreshRootsBoundedDeferral` and `StalePivotRoots`.
     let track_dispatched_failures = !matches!(
         deferral_mode,
         StorageRangeDeferralMode::FreshRootsInitialBulk
     );
-    // Under `FreshRootsBoundedDeferral`, storage roots were freshly verified by State Healing and
-    // multi-interval mega-contracts issue 2,000+ parallel requests across 50+ peers. Require a
-    // streak of consecutive failures with ZERO verified progress before deferring so transient
-    // P2P noise never aborts a 50M-slot bulk download into slow `GetTrieNodes` healing.
     let empty_defer_threshold: u8 = if roots_may_be_stale { 2 } else { 16 };
     let peer_fail_defer_threshold: u8 = if roots_may_be_stale { 4 } else { 16 };
     let proof_mismatch_defer_threshold: u8 = if roots_may_be_stale { 2 } else { 6 };
+    let staleness_timestamp = calculate_staleness_timestamp(pivot_header.timestamp);
     let round_start = Instant::now();
     METRICS
         .current_step
         .set(CurrentStepValue::RequestingStorageRanges);
 
-    let (groups, has_intervals, reused) =
-        group_flat_storage_accounts(account_storage_roots, staging, max_accounts)?;
-
-    let mut stats = StorageIngestStats {
-        accounts_reused: reused,
-        ..Default::default()
-    };
-
-    if groups.is_empty() {
-        stats.elapsed_ms = round_start.elapsed().as_millis() as u64;
-        return Ok((stats, false));
-    }
-
-    // Snapshot which groups started with empty intervals and which accounts were already queued
-    // in `healed_accounts` before this round started, so clean multi-interval promotion only fires
-    // for accounts that downloaded their entire `[0x00..=0xff]` range cleanly in this round.
-    let started_from_zero: Vec<bool> = groups
-        .iter()
-        .map(|group| {
-            !has_intervals
-                || interval_owner(account_storage_roots, group.owners.accounts()).is_none()
-        })
-        .collect();
-    let preexisting_healed: HashSet<H256> = if matches!(clean_empty_scope, CleanEmptyScope::None)
-        || account_storage_roots.healed_accounts.is_empty()
-    {
-        HashSet::new()
-    } else {
-        groups
-            .iter()
-            .flat_map(|g| g.owners.accounts().iter().copied())
-            .filter(|acct| account_storage_roots.healed_accounts.contains(acct))
-            .collect()
-    };
-
-    let writers = ParallelFlatStorageWriters::spawn(staging.clone()).await;
+    let mut stats = StorageIngestStats::default();
+    let mut slab = ActiveGroupSlab::default();
+    let mut shared_root_cache = SharedRootCache::default();
     let mut tasks_queue_not_started = VecDeque::<FlatStorageTask>::new();
-    let mut bulk_chunk_start: Option<usize> = None;
+    let writers = ParallelFlatStorageWriters::spawn(staging.clone()).await;
 
-    for (i, group) in groups.iter().enumerate() {
-        if has_intervals
-            && let Some(owner) = interval_owner(account_storage_roots, group.owners.accounts())
-        {
-            let intervals = &account_storage_roots.accounts_with_storage_root[&owner].1;
-            if let Some(start) = bulk_chunk_start.take() {
-                tasks_queue_not_started.push_back(FlatStorageTask {
-                    start_index: start,
-                    end_index: i,
-                    start_hash: H256::zero(),
-                    end_hash: None,
-                });
-            }
-            for &(start_hash, end_hash) in intervals.iter() {
-                tasks_queue_not_started.push_back(FlatStorageTask {
-                    start_index: i,
-                    end_index: i + 1,
-                    start_hash,
-                    end_hash: Some(end_hash),
-                });
-            }
-        } else {
-            let chunk_start = *bulk_chunk_start.get_or_insert(i);
-            if i + 1 - chunk_start >= MAX_ADAPTIVE_STORAGE_BATCH {
-                tasks_queue_not_started.push_back(FlatStorageTask {
-                    start_index: chunk_start,
-                    end_index: i + 1,
-                    start_hash: H256::zero(),
-                    end_hash: None,
-                });
-                bulk_chunk_start = None;
-            }
-        }
-    }
-    if let Some(start) = bulk_chunk_start {
-        tasks_queue_not_started.push_back(FlatStorageTask {
-            start_index: start,
-            end_index: groups.len(),
-            start_hash: H256::zero(),
-            end_hash: None,
-        });
-    }
-
-    const MAX_STORAGE_RESPONSES: usize = 128;
-    let (task_sender, mut task_receiver) =
-        mpsc::channel::<FlatStorageTaskResult>(MAX_STORAGE_RESPONSES);
+    let mut worker_set: JoinSet<(FlatStorageTaskResult, Arc<OwnedSemaphorePermit>)> =
+        JoinSet::new();
+    let mut inflight_tasks: FxHashMap<tokio::task::Id, FlatStorageTask> = FxHashMap::default();
+    // P1-3: Share the long-lived pipeline storage response semaphore across initial bulk, pivot
+    // rotations, and post-heal recovery rounds so late decoded frames still draining from peer
+    // mailboxes count against the next round's budget!
+    let response_budget = Arc::clone(&account_storage_roots.storage_response_budget.0);
     let mut outstanding = 0usize;
-    let mut task_count = tasks_queue_not_started.len();
-    let mut completed_tasks = 0usize;
-    let mut completed = vec![false; groups.len()];
-    let mut deferred_stale = vec![false; groups.len()];
-    let mut rep_offsets = vec![0usize; groups.len()];
-    let mut proof_mismatch_counts: HashMap<usize, u8> = HashMap::new();
-    let mut peer_failure_counts: HashMap<usize, u8> = HashMap::new();
-    let mut bulk_peer_failures: HashMap<(usize, usize), u8> = HashMap::new();
     let mut consecutive_stale_responses: u32 = 0;
     let mut mass_stale_triggered = false;
     const MAX_CONSECUTIVE_STALE_RESPONSES: u32 = 64;
     let mut peers_busy = false;
+    let mut budget_busy = false;
+    let mark_deferred_post_heal = matches!(
+        deferral_mode,
+        StorageRangeDeferralMode::FreshRootsInitialBulk
+    );
 
     let mut progress_window = Instant::now();
     let mut telemetry_window_start = SNAP_TELEMETRY.snapshot();
@@ -1380,201 +1753,793 @@ async fn stream_storage_ranges_flat_wave(
     let mut failed_batches = 0u64;
     let mut last_slot_progress = Instant::now();
     let mut last_stall_warn = Instant::now();
-
     let mut loop_err: Option<SyncError> = None;
 
-    // P1-6: Wrap the coordinator loop so `writers.finish().await` ALWAYS runs on EVERY exit
-    // path (including `?` errors), guaranteeing zero shard writers can outlive this call.
-    let loop_res: Result<(), SyncError> = async {
-        loop {
-            if completed_tasks >= task_count {
-                break;
-            }
+    // Admit grouped accounts into `slab` and `tasks_queue_not_started`, serving cross-window
+    // cached shared proxy roots immediately without wire traffic. On any writer failure partway
+    // through admission, restores all unadmitted groups back into `roots.accounts_with_storage_root`
+    // so ownership guarantees hold even on error exits (P2-11).
+    async fn admit_groups(
+        groups: Vec<FlatStorageGroup>,
+        mut group_ivs: Vec<Vec<(H256, H256)>>,
+        slab: &mut ActiveGroupSlab,
+        shared_root_cache: &SharedRootCache,
+        tasks_queue: &mut VecDeque<FlatStorageTask>,
+        writers: &ParallelFlatStorageWriters,
+        roots: &mut AccountStorageRoots,
+        replace_existing_slots: bool,
+        clean_empty_scope: CleanEmptyScope<'_>,
+        stats: &mut StorageIngestStats,
+    ) -> Result<(), SyncError> {
+        let mut bulk_batch: Vec<usize> = Vec::with_capacity(MAX_ADAPTIVE_STORAGE_BATCH);
+        let check_preexisting = !matches!(clean_empty_scope, CleanEmptyScope::None);
+        let mut groups_iter = groups.into_iter().enumerate();
 
-        if progress_window.elapsed() >= Duration::from_secs(10) {
-            let elapsed = progress_window.elapsed();
-            let snap_peers = peers
-                .peer_table
-                .peer_count_by_capabilities(SUPPORTED_SNAP_CAPABILITIES.to_vec())
-                .await
-                .unwrap_or(0);
-            let telemetry_now = SNAP_TELEMETRY.snapshot();
-            let report = telemetry_now.report_since(&telemetry_window_start, elapsed);
-            let sched = peers.snap_scheduler.summary(Instant::now());
-            let pivot_age_s = current_unix_time().saturating_sub(pivot_header.timestamp);
-            info!(
-                pivot = pivot_header.number,
-                pivot_age_s,
-                snap_peers,
-                serving_peers = serving_peers.len(),
-                proven_peers = sched.proven_peers,
-                cooled_down_peers = sched.cooled_down_peers,
-                banned_peers = sched.banned_peers,
-                top_peer_bps = sched.top_peer_bps,
-                median_rtt_ms = sched.median_rtt_ms,
-                failed_batches,
-                network_bytes_per_sec = report.network_bytes_per_sec,
-                unique_verified_slots_per_sec = report.unique_verified_slots_per_sec,
-                persisted_slots_per_sec = report.persisted_slots_per_sec,
-                shared_root_dedup_slots = report.shared_root_dedup_slots,
-                wait_peer_ms = report.wait_peer_ms,
-                verify_cpu_ms = report.verify_cpu_ms,
-                disk_write_ms = report.disk_write_ms,
-                rebuild_ms = report.rebuild_ms,
-                healing_ms = report.healing_ms,
-                hedges_triggered = report.hedges_triggered,
-                hedges_won = report.hedges_won,
-                slots_total = stats.slots_downloaded,
-                active_workers = outstanding,
-                queued_tasks = tasks_queue_not_started.len(),
-                writer_queue_depth = writers.queue_depth(),
-                reused_accounts = stats.accounts_reused,
-                "Snap flat storage download progress"
-            );
-            serving_peers.clear();
-            telemetry_window_start = telemetry_now;
-            progress_window = Instant::now();
-            failed_batches = 0;
+        while let Some((i, group)) = groups_iter.next() {
+            let ivs = if i < group_ivs.len() {
+                std::mem::take(&mut group_ivs[i])
+            } else {
+                Vec::new()
+            };
 
-            if last_slot_progress.elapsed() >= Duration::from_secs(STORAGE_STALL_WARN_SECS)
-                && last_stall_warn.elapsed() >= Duration::from_secs(STORAGE_STALL_WARN_SECS)
+            // Cross-window shared-root deduplication hit for complete small proxies!
+            if ivs.is_empty()
+                && let Some(cached_slots) = shared_root_cache.get(&group.root)
             {
-                warn!(
-                    stall_secs = last_slot_progress.elapsed().as_secs(),
-                    pivot = pivot_header.number,
-                    pivot_age_s,
-                    snap_peers,
-                    active_workers = outstanding,
-                    queued_tasks = tasks_queue_not_started.len(),
-                    writer_queue_depth = writers.queue_depth(),
-                    ?deferral_mode,
-                    "Snap flat storage download stall detected (>10s without new slots)"
-                );
-                last_stall_warn = Instant::now();
-            }
-        }
-
-        // Never block longer than 1s waiting for a response so staleness is detected promptly.
-        let wait_for_resp =
-            tasks_queue_not_started.is_empty() || outstanding >= MAX_STORAGE_RESPONSES;
-        let waiting_on_peers = wait_for_resp || peers_busy;
-        let wait_start = waiting_on_peers.then(Instant::now);
-        let received = if wait_for_resp {
-            tokio::time::timeout(Duration::from_secs(1), task_receiver.recv())
-                .await
-                .ok()
-                .flatten()
-        } else if peers_busy {
-            tokio::time::timeout(Duration::from_millis(10), task_receiver.recv())
-                .await
-                .ok()
-                .flatten()
-        } else {
-            task_receiver.try_recv().ok()
-        };
-        if let Some(started) = wait_start {
-            SNAP_TELEMETRY.record_wait_peer(started.elapsed());
-        }
-
-        if let Some(result) = received {
-            let FlatStorageTaskResult {
-                start_index,
-                outcome,
-                worker_outcome,
-                peer_id,
-                remaining_start,
-                remaining_end,
-                remaining_hash_range: (hash_start, hash_end),
-                task_start_hash,
-                rep_gen,
-                wait_peer_ms,
-                verify_cpu_ms,
-            } = result;
-            outstanding -= 1;
-            completed_tasks += 1;
-            stats.wait_peer_ms += wait_peer_ms;
-            stats.verify_cpu_ms += verify_cpu_ms;
-
-            if (hash_end.is_some() && deferred_stale[start_index])
-                || (remaining_start + 1 == remaining_end && deferred_stale[remaining_start])
-            {
-                // Late reply for a group (or completed/failed sibling interval) already deferred to healing.
+                let owners = group.owners.accounts();
+                let slot_len = cached_slots.len();
+                if let Err(err) = writers
+                    .push_shared_with_replace(owners, cached_slots, replace_existing_slots)
+                    .await
+                {
+                    // Flush any already-allocated slab IDs in `bulk_batch` and restore this +
+                    // remaining unadmitted groups back into `roots.accounts_with_storage_root`.
+                    if !bulk_batch.is_empty() {
+                        tasks_queue.push_back(FlatStorageTask {
+                            slot_ids: bulk_batch,
+                            start_hash: H256::zero(),
+                            end_hash: None,
+                            peer_failures: 0,
+                        });
+                    }
+                    for &acct in owners {
+                        roots
+                            .accounts_with_storage_root
+                            .insert(acct, (Some(group.root), Vec::new()));
+                    }
+                    for (rem_i, rem_group) in groups_iter {
+                        let mut rem_ivs = if rem_i < group_ivs.len() {
+                            Some(std::mem::take(&mut group_ivs[rem_i]))
+                        } else {
+                            None
+                        };
+                        for &acct in rem_group.owners.accounts() {
+                            let iv = rem_ivs.take().unwrap_or_default();
+                            roots
+                                .accounts_with_storage_root
+                                .insert(acct, (Some(rem_group.root), iv));
+                        }
+                    }
+                    return Err(SyncError::Snap(err));
+                }
+                SNAP_TELEMETRY.record_shared_root_cache_hit(owners.len(), slot_len);
+                for &account in owners {
+                    roots.incomplete_bulk_accounts.remove(&account);
+                    if !roots.healed_accounts.contains(&account) {
+                        roots.record_verified_storage_root(account, group.root);
+                    }
+                    stats.accounts_completed = stats.accounts_completed.saturating_add(1);
+                }
                 continue;
             }
 
-            match outcome {
-                FlatStorageOutcome::PeerFailure => {
-                    record_worker_feedback(peers, peer_id, worker_outcome)?;
-                    failed_batches += 1;
-                    // Genuine timeout/disconnect: bisect bulk batches after 2 failures, and
-                    // defer repeatedly failing single-account tasks after 4 consecutive failures
-                    // so transport failures never spin indefinitely without hitting retry budget.
-                    if allow_bounded_deferral
-                        && remaining_start + 1 < remaining_end
-                        && hash_end.is_none()
-                    {
-                        let count = bulk_peer_failures
-                            .entry((remaining_start, remaining_end))
-                            .and_modify(|c| *c = c.saturating_add(1))
-                            .or_insert(1);
-                        if *count >= 2 {
-                            let mid = remaining_start + (remaining_end - remaining_start) / 2;
+            let preexisting: Vec<H256> = if check_preexisting {
+                group
+                    .owners
+                    .accounts()
+                    .iter()
+                    .copied()
+                    .filter(|acct| {
+                        roots.healed_accounts.contains(acct)
+                            || roots.is_persisted_storage(acct)
+                            || roots.verified_storage_roots.contains_key(acct)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let started_from_zero = ivs.is_empty();
+            let active_tasks = if ivs.is_empty() { 1 } else { ivs.len() };
+            let intervals_to_queue = if ivs.is_empty() {
+                None
+            } else {
+                Some(ivs.clone())
+            };
+            let slot_id = slab.insert(
+                ActiveGroup {
+                    group,
+                    intervals: ivs,
+                    started_from_zero,
+                    completed: false,
+                    deferred_stale: false,
+                    rep_offset: 0,
+                    active_tasks,
+                    peer_failure_count: 0,
+                    proof_mismatch_count: 0,
+                },
+                &preexisting,
+            );
+
+            if let Some(intervals) = intervals_to_queue {
+                if !bulk_batch.is_empty() {
+                    tasks_queue.push_back(FlatStorageTask {
+                        slot_ids: std::mem::replace(
+                            &mut bulk_batch,
+                            Vec::with_capacity(MAX_ADAPTIVE_STORAGE_BATCH),
+                        ),
+                        start_hash: H256::zero(),
+                        end_hash: None,
+                        peer_failures: 0,
+                    });
+                }
+                for (start_hash, end_hash) in intervals {
+                    tasks_queue.push_front(FlatStorageTask {
+                        slot_ids: vec![slot_id],
+                        start_hash,
+                        end_hash: Some(end_hash),
+                        peer_failures: 0,
+                    });
+                }
+            } else {
+                bulk_batch.push(slot_id);
+                if bulk_batch.len() >= MAX_ADAPTIVE_STORAGE_BATCH {
+                    tasks_queue.push_back(FlatStorageTask {
+                        slot_ids: std::mem::replace(
+                            &mut bulk_batch,
+                            Vec::with_capacity(MAX_ADAPTIVE_STORAGE_BATCH),
+                        ),
+                        start_hash: H256::zero(),
+                        end_hash: None,
+                        peer_failures: 0,
+                    });
+                }
+            }
+        }
+
+        if !bulk_batch.is_empty() {
+            tasks_queue.push_back(FlatStorageTask {
+                slot_ids: bulk_batch,
+                start_hash: H256::zero(),
+                end_hash: None,
+                peer_failures: 0,
+            });
+        }
+        Ok(())
+    }
+
+    /// Centralized per-owner deferral helper enforcing `MAX_BULK_HEALED_CAP` and
+    /// `MAX_POST_HEAL_DEFERRED_ACCOUNTS` per individual account across ALL deferral paths (P1-2).
+    /// Any owner that would overshoot `MAX_BULK_HEALED_CAP` under sustained global peer outage is
+    /// returned to `accounts_with_storage_root` (bounded by `SLIDING_WINDOW_MAX_ACCOUNTS`).
+    fn defer_owners_to_healing(
+        roots: &mut AccountStorageRoots,
+        owners: &[H256],
+        fallback_root: H256,
+        mark_post_heal: bool,
+        track_dispatched: bool,
+        stats: &mut StorageIngestStats,
+    ) -> u64 {
+        let mut deferred = 0u64;
+        for &acct in owners {
+            if roots.healed_accounts.contains(&acct)
+                || roots.healed_accounts.len() < MAX_BULK_HEALED_CAP
+            {
+                roots.healed_accounts.insert(acct);
+                roots.incomplete_bulk_accounts.insert(acct);
+                roots.accounts_with_storage_root.remove(&acct);
+                if mark_post_heal
+                    && roots.post_heal_deferred_count < MAX_POST_HEAL_DEFERRED_ACCOUNTS
+                {
+                    roots.mark_post_heal_deferred(acct);
+                }
+                if track_dispatched {
+                    stats.dispatched_failed_accounts.insert(acct);
+                }
+                deferred = deferred.saturating_add(1);
+            } else {
+                roots
+                    .accounts_with_storage_root
+                    .insert(acct, (Some(fallback_root), Vec::new()));
+            }
+        }
+        deferred
+    }
+
+    let loop_res: Result<(), SyncError> = async {
+        loop {
+            // Continuous sliding-window refill: keep `tasks_queue_not_started` well above
+            // `SLIDING_WINDOW_LOW_WATER_TASKS` while strictly enforcing:
+            // 1. Active slab `<= SLIDING_WINDOW_MAX_ACCOUNTS` (500k),
+            // 2. Combined active slab + pending BTreeMap `<= SLIDING_WINDOW_MAX_ACCOUNTS` before
+            //    admitting fresh disk work (P1-1: prevents reconstructing a multi-GiB pending map),
+            // 3. Recovery-set backpressure `healed_accounts.len() < MAX_BULK_HEALED_CAP` before
+            //    admitting fresh disk work (P1-2).
+            let feeder_has_more = !account_storage_roots.accounts_with_storage_root.is_empty()
+                || disk_cursor.as_ref().is_some_and(|c| !c.is_exhausted());
+
+            if feeder_has_more
+                && tasks_queue_not_started.len() < SLIDING_WINDOW_LOW_WATER_TASKS
+                && slab.active_account_count()
+                    <= SLIDING_WINDOW_MAX_ACCOUNTS.saturating_sub(SLIDING_WINDOW_REFILL_BATCH)
+                && !block_is_stale(pivot_header)
+                && !mass_stale_triggered
+            {
+                let has_mem = !account_storage_roots.accounts_with_storage_root.is_empty();
+                let in_mem_before_refill = slab
+                    .active_account_count()
+                    .saturating_add(account_storage_roots.accounts_with_storage_root.len());
+                let combined_disk_headroom =
+                    SLIDING_WINDOW_MAX_ACCOUNTS.saturating_sub(in_mem_before_refill);
+                // P1-3: Reserve active slab accounts against `MAX_BULK_HEALED_CAP` for BOTH
+                // memory retries and disk admission so active multi-interval splits cannot
+                // overshoot the 1M healing ceiling.
+                let heal_headroom = MAX_BULK_HEALED_CAP.saturating_sub(
+                    account_storage_roots
+                        .healed_accounts
+                        .len()
+                        .saturating_add(slab.active_account_count()),
+                );
+                let can_admit_disk = disk_cursor.as_ref().is_some_and(|c| !c.is_exhausted())
+                    && combined_disk_headroom > 0
+                    && heal_headroom > 0;
+                // P1-6 + P1-4 fairness guarantee: when BOTH memory retries and unscanned disk
+                // accounts have headroom, guarantee `disk_cursor` ALWAYS gets at least half the
+                // available `heal_headroom` (strictly alternating when `heal_headroom == 1`) so
+                // repeatedly mutating memory retries can never starve `disk_cursor`!
+                let mem_cap = if has_mem && can_admit_disk {
+                    if heal_headroom == 1 {
+                        let prefer_disk = disk_cursor
+                            .as_deref_mut()
+                            .is_some_and(|cursor| {
+                                let prev = cursor.prefer_disk_on_tie;
+                                cursor.prefer_disk_on_tie = !prev;
+                                prev
+                            });
+                        usize::from(!prefer_disk)
+                    } else {
+                        (SLIDING_WINDOW_REFILL_BATCH / 2).min(heal_headroom / 2)
+                    }
+                } else {
+                    SLIDING_WINDOW_REFILL_BATCH.min(heal_headroom)
+                };
+                let mut admitted_from_mem = 0usize;
+                if has_mem && mem_cap > 0 {
+                    let (groups, ivs, reused) = pop_and_group_memory_accounts(
+                        account_storage_roots,
+                        staging,
+                        &slab.active_accounts,
+                        mem_cap,
+                    )?;
+                    stats.accounts_reused = stats.accounts_reused.saturating_add(reused);
+                    if !groups.is_empty() {
+                        admitted_from_mem = groups
+                            .iter()
+                            .map(|g| g.owners.accounts().len())
+                            .sum();
+                        admit_groups(
+                            groups,
+                            ivs,
+                            &mut slab,
+                            &shared_root_cache,
+                            &mut tasks_queue_not_started,
+                            &writers,
+                            account_storage_roots,
+                            replace_existing_slots,
+                            clean_empty_scope,
+                            &mut stats,
+                        )
+                        .await?;
+                    }
+                }
+                let in_mem_after_mem = slab
+                    .active_account_count()
+                    .saturating_add(account_storage_roots.accounts_with_storage_root.len());
+                let post_mem_disk_headroom =
+                    SLIDING_WINDOW_MAX_ACCOUNTS.saturating_sub(in_mem_after_mem);
+                let post_mem_heal_headroom = MAX_BULK_HEALED_CAP.saturating_sub(
+                    account_storage_roots
+                        .healed_accounts
+                        .len()
+                        .saturating_add(slab.active_account_count()),
+                );
+                let disk_budget = SLIDING_WINDOW_REFILL_BATCH
+                    .saturating_sub(admitted_from_mem)
+                    .min(post_mem_disk_headroom)
+                    .min(post_mem_heal_headroom);
+                if disk_budget > 0
+                    && !block_is_stale(pivot_header)
+                    && let Some(cursor) = disk_cursor.as_deref_mut()
+                    && !cursor.is_exhausted()
+                {
+                    let (raw_pairs, reused) = cursor
+                        .next_pending_batch(
+                            staging,
+                            account_storage_roots,
+                            &slab.active_accounts,
+                            staleness_timestamp,
+                            disk_budget,
+                        )
+                        .await?;
+                    account_storage_roots.reused_storage_accounts = account_storage_roots
+                        .reused_storage_accounts
+                        .saturating_add(reused);
+                    stats.accounts_reused = stats.accounts_reused.saturating_add(reused);
+                    if !raw_pairs.is_empty() {
+                        let groups = group_raw_storage_pairs(raw_pairs);
+                        admit_groups(
+                            groups,
+                            Vec::new(),
+                            &mut slab,
+                            &shared_root_cache,
+                            &mut tasks_queue_not_started,
+                            &writers,
+                            account_storage_roots,
+                            replace_existing_slots,
+                            clean_empty_scope,
+                            &mut stats,
+                        )
+                        .await?;
+                    }
+                }
+            }
+
+            let more_pending = !account_storage_roots.accounts_with_storage_root.is_empty()
+                || disk_cursor.as_ref().is_some_and(|c| !c.is_exhausted());
+            if tasks_queue_not_started.is_empty() && outstanding == 0 {
+                if !more_pending {
+                    break;
+                }
+                // P1-1 + P1-2: If no work is queued or in flight AND admission is blocked by
+                // recovery-set saturation (whether or not pending memory retries remain!), exit
+                // cleanly with `needs_healing_flush = true` so the caller drains a bounded
+                // healing pass while preserving `accounts_with_storage_root`!
+                let heal_saturated = account_storage_roots
+                    .healed_accounts
+                    .len()
+                    .saturating_add(slab.active_account_count())
+                    >= MAX_BULK_HEALED_CAP;
+                if heal_saturated {
+                    stats.needs_healing_flush = true;
+                    break;
+                }
+            }
+
+            if progress_window.elapsed() >= Duration::from_secs(10) {
+                let elapsed = progress_window.elapsed();
+                let snap_peers = peers
+                    .peer_table
+                    .peer_count_by_capabilities(SUPPORTED_SNAP_CAPABILITIES.to_vec())
+                    .await
+                    .unwrap_or(0);
+                let telemetry_now = SNAP_TELEMETRY.snapshot();
+                let report = telemetry_now.report_since(&telemetry_window_start, elapsed);
+                let sched = peers.snap_scheduler.summary(Instant::now());
+                let pivot_age_s = current_unix_time().saturating_sub(pivot_header.timestamp);
+                info!(
+                    pivot = pivot_header.number,
+                    pivot_age_s,
+                    snap_peers,
+                    serving_peers = serving_peers.len(),
+                    proven_peers = sched.proven_peers,
+                    cooled_down_peers = sched.cooled_down_peers,
+                    banned_peers = sched.banned_peers,
+                    top_peer_bps = sched.top_peer_bps,
+                    median_rtt_ms = sched.median_rtt_ms,
+                    failed_batches,
+                    network_bytes_per_sec = report.network_bytes_per_sec,
+                    unique_verified_slots_per_sec = report.unique_verified_slots_per_sec,
+                    persisted_slots_per_sec = report.persisted_slots_per_sec,
+                    shared_root_dedup_slots = report.shared_root_dedup_slots,
+                    wait_peer_ms = report.wait_peer_ms,
+                    verify_cpu_ms = report.verify_cpu_ms,
+                    disk_write_ms = report.disk_write_ms,
+                    rebuild_ms = report.rebuild_ms,
+                    healing_ms = report.healing_ms,
+                    hedges_triggered = report.hedges_triggered,
+                    hedges_won = report.hedges_won,
+                    slots_total = stats.slots_downloaded,
+                    active_workers = outstanding,
+                    queued_tasks = tasks_queue_not_started.len(),
+                    active_window_accounts = slab.active_account_count(),
+                    shared_cache_roots = shared_root_cache.entries.len(),
+                    writer_queue_depth = writers.queue_depth(),
+                    reused_accounts = stats.accounts_reused,
+                    "Snap flat storage download progress"
+                );
+                serving_peers.clear();
+                telemetry_window_start = telemetry_now;
+                progress_window = Instant::now();
+                failed_batches = 0;
+
+                if last_slot_progress.elapsed() >= Duration::from_secs(STORAGE_STALL_WARN_SECS)
+                    && last_stall_warn.elapsed() >= Duration::from_secs(STORAGE_STALL_WARN_SECS)
+                {
+                    warn!(
+                        stall_secs = last_slot_progress.elapsed().as_secs(),
+                        pivot = pivot_header.number,
+                        pivot_age_s,
+                        snap_peers,
+                        active_workers = outstanding,
+                        queued_tasks = tasks_queue_not_started.len(),
+                        writer_queue_depth = writers.queue_depth(),
+                        ?deferral_mode,
+                        "Snap flat storage download stall detected (>10s without new slots)"
+                    );
+                    last_stall_warn = Instant::now();
+                }
+            }
+
+            // Never block longer than 1s waiting for a response so staleness is detected promptly.
+            let wait_for_resp = tasks_queue_not_started.is_empty()
+                || outstanding >= MAX_INFLIGHT_STORAGE_WORKERS
+                || budget_busy;
+            let waiting_on_peers = wait_for_resp || peers_busy;
+            let wait_start = waiting_on_peers.then(Instant::now);
+            let joined = if budget_busy && outstanding > 0 {
+                let res =
+                    tokio::time::timeout(Duration::from_millis(50), worker_set.join_next_with_id())
+                        .await
+                        .ok()
+                        .flatten();
+                if res.is_none() {
+                    budget_busy = false;
+                }
+                res
+            } else if budget_busy {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                budget_busy = false;
+                None
+            } else if wait_for_resp && outstanding > 0 {
+                tokio::time::timeout(Duration::from_secs(1), worker_set.join_next_with_id())
+                    .await
+                    .ok()
+                    .flatten()
+            } else if peers_busy && outstanding > 0 {
+                tokio::time::timeout(Duration::from_millis(10), worker_set.join_next_with_id())
+                    .await
+                    .ok()
+                    .flatten()
+            } else if peers_busy {
+                // P2-7: Avoid tight CPU busy-spinning when no snap peers are eligible and 0
+                // workers are in flight.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                None
+            } else {
+                worker_set.try_join_next_with_id()
+            };
+            if let Some(started) = wait_start {
+                SNAP_TELEMETRY.record_wait_peer(started.elapsed());
+            }
+
+            let received = match joined {
+                Some(Ok((task_id, (result, budget_permit)))) => {
+                    inflight_tasks.remove(&task_id);
+                    budget_busy = false;
+                    Some((result, budget_permit))
+                }
+                Some(Err(join_err)) => {
+                    outstanding = outstanding.saturating_sub(1);
+                    budget_busy = false;
+                    if let Some(mut aborted_task) = inflight_tasks.remove(&join_err.id()) {
+                        aborted_task.peer_failures = aborted_task.peer_failures.saturating_add(1);
+                        warn!(
+                            %join_err,
+                            slots = aborted_task.slot_ids.len(),
+                            attempts = aborted_task.peer_failures,
+                            "Flat storage worker terminated abnormally"
+                        );
+                        // P2-8: Bounded abnormal-termination retry/bisection/deferral accounting
+                        // so a repeatable worker failure can never loop forever.
+                        if aborted_task.slot_ids.len() > 1
+                            && aborted_task.end_hash.is_none()
+                            && aborted_task.peer_failures >= 2
+                        {
+                            let mut left = aborted_task.slot_ids;
+                            let mid = left.len() / 2;
+                            let right = left.split_off(mid);
                             tasks_queue_not_started.push_back(FlatStorageTask {
-                                start_index: remaining_start,
-                                end_index: mid,
+                                slot_ids: left,
                                 start_hash: H256::zero(),
                                 end_hash: None,
+                                peer_failures: 0,
                             });
                             tasks_queue_not_started.push_back(FlatStorageTask {
-                                start_index: mid,
-                                end_index: remaining_end,
+                                slot_ids: right,
                                 start_hash: H256::zero(),
                                 end_hash: None,
+                                peer_failures: 0,
                             });
-                            task_count += 2;
-                            continue;
-                        }
-                    } else if allow_bounded_deferral
-                        && remaining_start + 1 == remaining_end
-                        && rep_gen == rep_offsets[remaining_start]
-                    {
-                        let owners = groups[remaining_start].owners.accounts();
-                        let count = peer_failure_counts
-                            .entry(remaining_start)
-                            .and_modify(|c| *c = c.saturating_add(1))
-                            .or_insert(1);
-                        if *count >= peer_fail_defer_threshold {
-                            deferred_stale[remaining_start] = true;
-                            for &acct in owners {
-                                account_storage_roots.healed_accounts.insert(acct);
-                                account_storage_roots.incomplete_bulk_accounts.insert(acct);
-                                account_storage_roots
-                                    .accounts_with_storage_root
-                                    .remove(&acct);
-                                if track_dispatched_failures {
-                                    stats.dispatched_failed_accounts.insert(acct);
-                                }
+                        } else if aborted_task.slot_ids.len() == 1
+                            && aborted_task.peer_failures >= 3
+                            && let Some(&slot_id) = aborted_task.slot_ids.first()
+                            && let Some(slot) = slab.get_mut(slot_id)
+                        {
+                            slot.deferred_stale = true;
+                            slot.active_tasks = slot.active_tasks.saturating_sub(1);
+                            let owners: Vec<H256> = slot.group.owners.accounts().to_vec();
+                            let fallback_root = slot.group.root;
+                            let _ = defer_owners_to_healing(
+                                account_storage_roots,
+                                &owners,
+                                fallback_root,
+                                mark_deferred_post_heal,
+                                track_dispatched_failures,
+                                &mut stats,
+                            );
+                            if slot.active_tasks == 0 {
+                                slab.finalize_and_free(
+                                    slot_id,
+                                    account_storage_roots,
+                                    clean_empty_scope,
+                                    &mut stats,
+                                );
                             }
-                            stats.accounts_deferred_stale_root += owners.len() as u64;
-                            continue;
+                        } else {
+                            tasks_queue_not_started.push_back(aborted_task);
                         }
                     }
-                    tasks_queue_not_started.push_back(FlatStorageTask {
-                        start_index: remaining_start,
-                        end_index: remaining_end,
-                        start_hash: hash_start,
-                        end_hash: hash_end,
-                    });
-                    task_count += 1;
+                    None
                 }
-                FlatStorageOutcome::EmptyResponse => {
-                    record_worker_feedback(peers, peer_id, worker_outcome)?;
-                    failed_batches += 1;
-                    if allow_bounded_deferral {
-                        if roots_may_be_stale {
-                            if remaining_start + 1 < remaining_end
-                                || rep_gen == rep_offsets[remaining_start]
+                None => None,
+            };
+
+            if let Some((result, _budget_permit)) = received {
+                let FlatStorageTaskResult {
+                    mut slot_ids,
+                    remaining_offset,
+                    outcome,
+                    worker_outcome,
+                    peer_id,
+                    remaining_hash_range: (hash_start, hash_end),
+                    task_start_hash,
+                    task_peer_failures,
+                    rep_gen,
+                    wait_peer_ms,
+                    verify_cpu_ms,
+                } = result;
+                outstanding = outstanding.saturating_sub(1);
+                stats.wait_peer_ms = stats.wait_peer_ms.saturating_add(wait_peer_ms);
+                stats.verify_cpu_ms = stats.verify_cpu_ms.saturating_add(verify_cpu_ms);
+
+                // Late reply for a single-slot or interval group already deferred to healing.
+                if slot_ids.len() == 1 && slab.is_deferred(slot_ids[0]) {
+                    let id = slot_ids[0];
+                    if let Some(slot) = slab.get_mut(id) {
+                        slot.active_tasks = slot.active_tasks.saturating_sub(1);
+                        if slot.active_tasks == 0 {
+                            slab.finalize_and_free(
+                                id,
+                                account_storage_roots,
+                                clean_empty_scope,
+                                &mut stats,
+                            );
+                        }
+                    }
+                    continue;
+                }
+
+                match outcome {
+                    FlatStorageOutcome::PeerFailure => {
+                        record_worker_feedback(peers, peer_id, worker_outcome)?;
+                        failed_batches += 1;
+                        let rem = slot_ids.split_off(remaining_offset);
+                        let mut next_peer_failures = task_peer_failures;
+                        if allow_bounded_deferral && rem.len() > 1 && hash_end.is_none() {
+                            next_peer_failures = task_peer_failures.saturating_add(1);
+                            if next_peer_failures >= 2 {
+                                let mut left = rem;
+                                let mid = left.len() / 2;
+                                let right = left.split_off(mid);
+                                tasks_queue_not_started.push_back(FlatStorageTask {
+                                    slot_ids: left,
+                                    start_hash: H256::zero(),
+                                    end_hash: None,
+                                    peer_failures: 0,
+                                });
+                                tasks_queue_not_started.push_back(FlatStorageTask {
+                                    slot_ids: right,
+                                    start_hash: H256::zero(),
+                                    end_hash: None,
+                                    peer_failures: 0,
+                                });
+                                continue;
+                            }
+                        } else if allow_bounded_deferral
+                            && rem.len() == 1
+                            && let Some(slot) = slab.get_mut(rem[0])
+                            && rep_gen == slot.rep_offset
+                        {
+                            slot.peer_failure_count = slot.peer_failure_count.saturating_add(1);
+                            if slot.peer_failure_count >= peer_fail_defer_threshold {
+                                slot.deferred_stale = true;
+                                slot.active_tasks = slot.active_tasks.saturating_sub(1);
+                                let owners: Vec<H256> = slot.group.owners.accounts().to_vec();
+                                let fallback_root = slot.group.root;
+                                let deferred = defer_owners_to_healing(
+                                    account_storage_roots,
+                                    &owners,
+                                    fallback_root,
+                                    mark_deferred_post_heal,
+                                    track_dispatched_failures,
+                                    &mut stats,
+                                );
+                                stats.accounts_deferred_stale_root =
+                                    stats.accounts_deferred_stale_root.saturating_add(deferred);
+                                if slot.active_tasks == 0 {
+                                    slab.finalize_and_free(
+                                        rem[0],
+                                        account_storage_roots,
+                                        clean_empty_scope,
+                                        &mut stats,
+                                    );
+                                }
+                                continue;
+                            }
+                        }
+                        if !rem.is_empty() {
+                            tasks_queue_not_started.push_back(FlatStorageTask {
+                                slot_ids: rem,
+                                start_hash: hash_start,
+                                end_hash: hash_end,
+                                peer_failures: next_peer_failures,
+                            });
+                        }
+                    }
+                    FlatStorageOutcome::EmptyResponse => {
+                        record_worker_feedback(peers, peer_id, worker_outcome)?;
+                        failed_batches += 1;
+                        let rem = slot_ids.split_off(remaining_offset);
+                        if allow_bounded_deferral {
+                            if roots_may_be_stale {
+                                let matches_rep = rem.len() > 1
+                                    || rem
+                                        .first()
+                                        .and_then(|&id| slab.get(id))
+                                        .is_some_and(|s| rep_gen == s.rep_offset);
+                                if matches_rep {
+                                    consecutive_stale_responses =
+                                        consecutive_stale_responses.saturating_add(1);
+                                }
+                                if consecutive_stale_responses >= MAX_CONSECUTIVE_STALE_RESPONSES {
+                                    mass_stale_triggered = true;
+                                    warn!(
+                                        consecutive_stale_responses,
+                                        active_window_accounts = slab.active_account_count(),
+                                        "Mass stale/disappeared storage cohort detected on refreshed pivot; stopping round for pivot refresh"
+                                    );
+                                    break;
+                                }
+                            }
+                            if rem.len() > 1 && hash_end.is_none() {
+                                let mut left = rem;
+                                let mid = left.len() / 2;
+                                let right = left.split_off(mid);
+                                tasks_queue_not_started.push_back(FlatStorageTask {
+                                    slot_ids: left,
+                                    start_hash: H256::zero(),
+                                    end_hash: None,
+                                    peer_failures: 0,
+                                });
+                                tasks_queue_not_started.push_back(FlatStorageTask {
+                                    slot_ids: right,
+                                    start_hash: H256::zero(),
+                                    end_hash: None,
+                                    peer_failures: 0,
+                                });
+                                continue;
+                            }
+                            if rem.len() == 1
+                                && let Some(slot) = slab.get_mut(rem[0])
+                                && rep_gen == slot.rep_offset
                             {
+                                let max_reps = slot.group.owners.accounts().len().min(3);
+                                if slot.rep_offset + 1 < max_reps {
+                                    slot.rep_offset += 1;
+                                    slot.peer_failure_count = 0;
+                                } else {
+                                    slot.peer_failure_count =
+                                        slot.peer_failure_count.saturating_add(1);
+                                    if slot.peer_failure_count >= empty_defer_threshold {
+                                        slot.deferred_stale = true;
+                                        slot.active_tasks = slot.active_tasks.saturating_sub(1);
+                                        let owners: Vec<H256> =
+                                            slot.group.owners.accounts().to_vec();
+                                        let fallback_root = slot.group.root;
+                                        let deferred = defer_owners_to_healing(
+                                            account_storage_roots,
+                                            &owners,
+                                            fallback_root,
+                                            mark_deferred_post_heal,
+                                            track_dispatched_failures,
+                                            &mut stats,
+                                        );
+                                        stats.accounts_deferred_stale_root = stats
+                                            .accounts_deferred_stale_root
+                                            .saturating_add(deferred);
+                                        if slot.active_tasks == 0 {
+                                            slab.finalize_and_free(
+                                                rem[0],
+                                                account_storage_roots,
+                                                clean_empty_scope,
+                                                &mut stats,
+                                            );
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        if !rem.is_empty() {
+                            tasks_queue_not_started.push_back(FlatStorageTask {
+                                slot_ids: rem,
+                                start_hash: hash_start,
+                                end_hash: hash_end,
+                                peer_failures: 0,
+                            });
+                        }
+                    }
+                    FlatStorageOutcome::EmptyIntervalVerified => {
+                        consecutive_stale_responses = 0;
+                        record_worker_feedback(peers, peer_id, worker_outcome)?;
+                        serving_peers.insert(peer_id);
+                        if let Some(&id) = slot_ids.first()
+                            && let Some(slot) = slab.get_mut(id)
+                        {
+                            slot.peer_failure_count = 0;
+                            slot.proof_mismatch_count = 0;
+                            if track_progressed {
+                                for &acct in slot.group.owners.accounts() {
+                                    stats.progressed_accounts.insert(acct);
+                                }
+                            }
+                            if let Some(end_h) = hash_end {
+                                if let Some(pos) = slot
+                                    .intervals
+                                    .iter()
+                                    .position(|iv| *iv == (task_start_hash, end_h))
+                                {
+                                    slot.intervals.swap_remove(pos);
+                                }
+                                if slot.intervals.is_empty() {
+                                    slot.completed = true;
+                                    account_storage_roots
+                                        .healed_accounts
+                                        .extend(slot.group.owners.accounts().iter().copied());
+                                }
+                            }
+                            slot.active_tasks = slot.active_tasks.saturating_sub(1);
+                            if slot.active_tasks == 0 {
+                                slab.finalize_and_free(
+                                    id,
+                                    account_storage_roots,
+                                    clean_empty_scope,
+                                    &mut stats,
+                                );
+                            }
+                        }
+                    }
+                    FlatStorageOutcome::ProofMismatch => {
+                        record_worker_feedback(peers, peer_id, worker_outcome)?;
+                        failed_batches += 1;
+                        let rem = slot_ids.split_off(remaining_offset);
+                        if roots_may_be_stale {
+                            let matches_rep = rem.len() > 1
+                                || rem
+                                    .first()
+                                    .and_then(|&id| slab.get(id))
+                                    .is_some_and(|s| rep_gen == s.rep_offset);
+                            if matches_rep {
                                 consecutive_stale_responses =
                                     consecutive_stale_responses.saturating_add(1);
                             }
@@ -1582,518 +2547,572 @@ async fn stream_storage_ranges_flat_wave(
                                 mass_stale_triggered = true;
                                 warn!(
                                     consecutive_stale_responses,
-                                    "Mass stale/disappeared storage cohort detected on refreshed pivot; transferring remaining accounts to healing"
+                                    active_window_accounts = slab.active_account_count(),
+                                    "Mass proof-mismatch cohort detected on refreshed pivot; transferring active window to healing"
                                 );
-                                for (idx, group) in groups.iter().enumerate() {
-                                    if !completed[idx] && !deferred_stale[idx] {
-                                        deferred_stale[idx] = true;
-                                        for &acct in group.owners.accounts() {
-                                            account_storage_roots.healed_accounts.insert(acct);
-                                            account_storage_roots
-                                                .incomplete_bulk_accounts
-                                                .insert(acct);
-                                            account_storage_roots
-                                                .accounts_with_storage_root
-                                                .remove(&acct);
-                                        }
-                                        stats.accounts_deferred_stale_root +=
-                                            group.owners.accounts().len() as u64;
-                                    }
-                                }
                                 break;
                             }
                         }
-                        if remaining_start + 1 < remaining_end && hash_end.is_none() {
-                            let mid = remaining_start + (remaining_end - remaining_start) / 2;
-                            tasks_queue_not_started.push_back(FlatStorageTask {
-                                start_index: remaining_start,
-                                end_index: mid,
-                                start_hash: H256::zero(),
-                                end_hash: None,
-                            });
-                            tasks_queue_not_started.push_back(FlatStorageTask {
-                                start_index: mid,
-                                end_index: remaining_end,
-                                start_hash: H256::zero(),
-                                end_hash: None,
-                            });
-                            task_count += 2;
-                            continue;
-                        }
-                        if remaining_start + 1 == remaining_end
-                            && rep_gen == rep_offsets[remaining_start]
-                        {
-                            let owners = groups[remaining_start].owners.accounts();
-                            let max_reps = owners.len().min(3);
-                            if rep_offsets[remaining_start] + 1 < max_reps {
-                                rep_offsets[remaining_start] += 1;
-                                peer_failure_counts.remove(&remaining_start);
-                            } else {
-                                let count = peer_failure_counts
-                                    .entry(remaining_start)
-                                    .and_modify(|c| *c = c.saturating_add(1))
-                                    .or_insert(1);
-                                if *count >= empty_defer_threshold {
-                                    deferred_stale[remaining_start] = true;
-                                    for &acct in owners {
-                                        account_storage_roots.healed_accounts.insert(acct);
-                                        account_storage_roots.incomplete_bulk_accounts.insert(acct);
-                                        account_storage_roots
-                                            .accounts_with_storage_root
-                                            .remove(&acct);
-                                        if track_dispatched_failures {
-                                            stats.dispatched_failed_accounts.insert(acct);
-                                        }
+                        if allow_bounded_deferral && rem.len() == 1 {
+                            if let Some(slot) = slab.get_mut(rem[0])
+                                && rep_gen == slot.rep_offset
+                            {
+                                let max_reps = slot.group.owners.accounts().len().min(3);
+                                if slot.rep_offset + 1 < max_reps {
+                                    slot.rep_offset += 1;
+                                    slot.proof_mismatch_count = 0;
+                                    tasks_queue_not_started.push_back(FlatStorageTask {
+                                        slot_ids: rem,
+                                        start_hash: hash_start,
+                                        end_hash: hash_end,
+                                        peer_failures: 0,
+                                    });
+                                    continue;
+                                }
+                                slot.proof_mismatch_count =
+                                    slot.proof_mismatch_count.saturating_add(1);
+                                if slot.proof_mismatch_count >= proof_mismatch_defer_threshold {
+                                    slot.deferred_stale = true;
+                                    slot.active_tasks = slot.active_tasks.saturating_sub(1);
+                                    let owners: Vec<H256> =
+                                        slot.group.owners.accounts().to_vec();
+                                    let fallback_root = slot.group.root;
+                                    let deferred = defer_owners_to_healing(
+                                        account_storage_roots,
+                                        &owners,
+                                        fallback_root,
+                                        mark_deferred_post_heal,
+                                        track_dispatched_failures,
+                                        &mut stats,
+                                    );
+                                    stats.accounts_deferred_stale_root =
+                                        stats.accounts_deferred_stale_root.saturating_add(deferred);
+                                    if slot.active_tasks == 0 {
+                                        slab.finalize_and_free(
+                                            rem[0],
+                                            account_storage_roots,
+                                            clean_empty_scope,
+                                            &mut stats,
+                                        );
                                     }
-                                    stats.accounts_deferred_stale_root += owners.len() as u64;
                                     continue;
                                 }
                             }
-                        }
-                    }
-                    tasks_queue_not_started.push_back(FlatStorageTask {
-                        start_index: remaining_start,
-                        end_index: remaining_end,
-                        start_hash: hash_start,
-                        end_hash: hash_end,
-                    });
-                    task_count += 1;
-                }
-                FlatStorageOutcome::EmptyIntervalVerified => {
-                    consecutive_stale_responses = 0;
-                    peer_failure_counts.remove(&start_index);
-                    proof_mismatch_counts.remove(&start_index);
-                    if track_progressed {
-                        for &acct in groups[start_index].owners.accounts() {
-                            stats.progressed_accounts.insert(acct);
-                        }
-                    }
-                    record_worker_feedback(peers, peer_id, worker_outcome)?;
-                    serving_peers.insert(peer_id);
-                    if let Some(hash_end) = hash_end {
-                        clear_completed_interval(
-                            account_storage_roots,
-                            groups[start_index].owners.accounts(),
-                            &mut completed[start_index],
-                            (task_start_hash, hash_end),
-                        )?;
-                    }
-                }
-                FlatStorageOutcome::ProofMismatch => {
-                    // P0-1: On a refreshed pivot before state healing updates modified contracts'
-                    // storage roots:
-                    // 1. Bisect failed bulk tasks so one changed contract cannot block 299 others.
-                    // 2. For shared-root single groups, rotate across up to 3 owners (tracking
-                    //    `rep_gen` so stale replies from an older rep never consume the new rep's
-                    //    budget, P2-5).
-                    // 3. When deferring after 2 mismatches, ATOMICALLY remove all group owners from
-                    //    `accounts_with_storage_root` and transfer them to `healed_accounts` (with
-                    //    lazy O(1) skip of queued siblings via `deferred_stale`, P2-6).
-                    record_worker_feedback(peers, peer_id, worker_outcome)?;
-                    failed_batches += 1;
-                    if roots_may_be_stale {
-                        if remaining_start + 1 < remaining_end
-                            || rep_gen == rep_offsets[remaining_start]
-                        {
-                            consecutive_stale_responses =
-                                consecutive_stale_responses.saturating_add(1);
-                        }
-                        if consecutive_stale_responses >= MAX_CONSECUTIVE_STALE_RESPONSES {
-                            mass_stale_triggered = true;
-                            warn!(
-                                consecutive_stale_responses,
-                                "Mass proof-mismatch cohort detected on refreshed pivot; transferring remaining accounts to healing"
-                            );
-                            for (idx, group) in groups.iter().enumerate() {
-                                if !completed[idx] && !deferred_stale[idx] {
-                                    deferred_stale[idx] = true;
-                                    for &acct in group.owners.accounts() {
-                                        account_storage_roots.healed_accounts.insert(acct);
-                                        account_storage_roots.incomplete_bulk_accounts.insert(acct);
-                                        account_storage_roots
-                                            .accounts_with_storage_root
-                                            .remove(&acct);
-                                    }
-                                    stats.accounts_deferred_stale_root +=
-                                        group.owners.accounts().len() as u64;
-                                }
-                            }
-                            break;
-                        }
-                    }
-                    if allow_bounded_deferral && remaining_start + 1 == remaining_end {
-                        if rep_gen == rep_offsets[remaining_start] {
-                            let owners = groups[remaining_start].owners.accounts();
-                            let max_reps = owners.len().min(3);
-                            if rep_offsets[remaining_start] + 1 < max_reps {
-                                rep_offsets[remaining_start] += 1;
-                                proof_mismatch_counts.remove(&remaining_start);
-                                tasks_queue_not_started.push_back(FlatStorageTask {
-                                    start_index: remaining_start,
-                                    end_index: remaining_end,
-                                    start_hash: hash_start,
-                                    end_hash: hash_end,
-                                });
-                                task_count += 1;
-                                continue;
-                            }
-                            let count = proof_mismatch_counts
-                                .entry(remaining_start)
-                                .and_modify(|c| *c = c.saturating_add(1))
-                                .or_insert(1);
-                            if *count >= proof_mismatch_defer_threshold {
-                                deferred_stale[remaining_start] = true;
-                                for &acct in owners {
-                                    account_storage_roots.healed_accounts.insert(acct);
-                                    account_storage_roots.incomplete_bulk_accounts.insert(acct);
-                                    account_storage_roots
-                                        .accounts_with_storage_root
-                                        .remove(&acct);
-                                    if track_dispatched_failures {
-                                        stats.dispatched_failed_accounts.insert(acct);
-                                    }
-                                }
-                                stats.accounts_deferred_stale_root += owners.len() as u64;
-                                continue;
-                            }
-                        }
-                    } else if allow_bounded_deferral
-                        && remaining_start + 1 < remaining_end
-                        && hash_end.is_none()
-                    {
-                        let mid = remaining_start + (remaining_end - remaining_start) / 2;
-                        tasks_queue_not_started.push_back(FlatStorageTask {
-                            start_index: remaining_start,
-                            end_index: mid,
-                            start_hash: H256::zero(),
-                            end_hash: None,
-                        });
-                        tasks_queue_not_started.push_back(FlatStorageTask {
-                            start_index: mid,
-                            end_index: remaining_end,
-                            start_hash: H256::zero(),
-                            end_hash: None,
-                        });
-                        task_count += 2;
-                        continue;
-                    }
-                    tasks_queue_not_started.push_back(FlatStorageTask {
-                        start_index: remaining_start,
-                        end_index: remaining_end,
-                        start_hash: hash_start,
-                        end_hash: hash_end,
-                    });
-                    task_count += 1;
-                }
-                FlatStorageOutcome::Verified(account_storages) => {
-                    // Reset consecutive per-group failure counters whenever verified storage
-                    // arrives for those groups so transient P2P noise on a 16-interval
-                    // mega-contract never accumulates across 2,000+ successful requests.
-                    let verified_end = (start_index + account_storages.len()).min(groups.len());
-                    for (idx, group) in groups
-                        .iter()
-                        .enumerate()
-                        .take(verified_end)
-                        .skip(start_index)
-                    {
-                        peer_failure_counts.remove(&idx);
-                        proof_mismatch_counts.remove(&idx);
-                        if track_progressed {
-                            for &acct in group.owners.accounts() {
-                                stats.progressed_accounts.insert(acct);
-                            }
-                        }
-                    }
-                    if hash_end.is_none() {
-                        completed[start_index..remaining_start].fill(true);
-                    }
-
-                    if remaining_start < remaining_end {
-                        if hash_start.is_zero() {
+                        } else if allow_bounded_deferral && rem.len() > 1 && hash_end.is_none() {
+                            let mut left = rem;
+                            let mid = left.len() / 2;
+                            let right = left.split_off(mid);
                             tasks_queue_not_started.push_back(FlatStorageTask {
-                                start_index: remaining_start,
-                                end_index: remaining_end,
+                                slot_ids: left,
                                 start_hash: H256::zero(),
                                 end_hash: None,
+                                peer_failures: 0,
                             });
-                            task_count += 1;
-                        } else if let Some(hash_end) = hash_end {
-                            if hash_start <= hash_end {
-                                tasks_queue_not_started.push_back(FlatStorageTask {
-                                    start_index: remaining_start,
-                                    end_index: remaining_end,
-                                    start_hash: hash_start,
-                                    end_hash: Some(hash_end),
-                                });
-                                task_count += 1;
+                            tasks_queue_not_started.push_back(FlatStorageTask {
+                                slot_ids: right,
+                                start_hash: H256::zero(),
+                                end_hash: None,
+                                peer_failures: 0,
+                            });
+                            continue;
+                        }
+                        if !rem.is_empty() {
+                            tasks_queue_not_started.push_back(FlatStorageTask {
+                                slot_ids: rem,
+                                start_hash: hash_start,
+                                end_hash: hash_end,
+                                peer_failures: 0,
+                            });
+                        }
+                    }
+                    FlatStorageOutcome::Verified(account_storages) => {
+                        record_worker_feedback(peers, peer_id, worker_outcome)?;
+                        let verified_count = account_storages.len().min(slot_ids.len());
+                        for &id in &slot_ids[..verified_count] {
+                            if let Some(slot) = slab.get_mut(id) {
+                                slot.peer_failure_count = 0;
+                                slot.proof_mismatch_count = 0;
+                                if track_progressed {
+                                    for &acct in slot.group.owners.accounts() {
+                                        stats.progressed_accounts.insert(acct);
+                                    }
+                                }
+                            }
+                        }
 
-                                let accounts = groups[remaining_start].owners.accounts();
-                                let owner = interval_owner(account_storage_roots, accounts)
-                                    .ok_or_else(|| {
-                                        SnapError::InternalError(
-                                            "missing storage interval owner".into(),
-                                        )
-                                    })?;
-                                let (old_start, _) = account_storage_roots
-                                    .accounts_with_storage_root
-                                    .get_mut(&owner)
-                                    .and_then(|(_, ranges)| {
-                                        ranges
-                                            .iter_mut()
-                                            .find(|range| **range == (task_start_hash, hash_end))
-                                    })
-                                    .ok_or_else(|| {
-                                        SnapError::InternalError(
-                                            "missing partial storage interval".into(),
-                                        )
-                                    })?;
-                                *old_start = hash_start;
-                                account_storage_roots
-                                    .healed_accounts
-                                    .extend(accounts.iter().copied());
-                            } else {
-                                let found = clear_completed_interval(
-                                    account_storage_roots,
-                                    groups[remaining_start].owners.accounts(),
-                                    &mut completed[remaining_start],
-                                    (task_start_hash, hash_end),
-                                )?;
-                                if !found {
-                                    loop_err = Some(SyncError::Snap(SnapError::InternalError(
-                                        "Storage range overran an interval no account tracks"
-                                            .into(),
-                                    )));
+                        let last_prefix_slots = account_storages
+                            .last()
+                            .map(|v| v.len())
+                            .unwrap_or(1)
+                            .max(1);
+                        if !account_storages.is_empty() {
+                            serving_peers.insert(peer_id);
+                            let mut unique_slots = 0usize;
+                            for (i, s) in account_storages.iter().enumerate() {
+                                if let Some(slot) = slot_ids.get(i).and_then(|&id| slab.get(id)) {
+                                    let owners = slot.group.owners.accounts().len();
+                                    let u = s.len();
+                                    unique_slots += u;
+                                    SNAP_TELEMETRY.record_storage_batch_verified(u, owners, 0);
+                                }
+                            }
+                            if unique_slots > 0 {
+                                consecutive_stale_responses = 0;
+                                last_slot_progress = Instant::now();
+                                stats.slots_downloaded += unique_slots as u64;
+                                METRICS
+                                    .storage_leaves_downloaded
+                                    .inc_by(unique_slots as u64);
+                            }
+
+                            for (i, storage) in account_storages.into_iter().enumerate() {
+                                let Some(&id) = slot_ids.get(i) else {
+                                    break;
+                                };
+                                let Some(slot) = slab.get(id) else {
+                                    continue;
+                                };
+                                let accounts = slot.group.owners.accounts();
+                                let is_complete_range = task_start_hash.is_zero()
+                                    && hash_end.is_none()
+                                    && i < remaining_offset;
+                                if is_complete_range && accounts.len() >= 2 {
+                                    shared_root_cache
+                                        .insert_if_eligible(slot.group.root, &storage.slots);
+                                }
+                                if !is_complete_range
+                                    && deferral_mode
+                                        != StorageRangeDeferralMode::FreshRootsBoundedDeferral
+                                {
+                                    stats.touched_accounts.extend(accounts.iter().copied());
+                                }
+                                if let Err(err) = writers
+                                    .push_shared_with_replace(
+                                        accounts,
+                                        storage.slots,
+                                        replace_existing_slots && is_complete_range,
+                                    )
+                                    .await
+                                {
+                                    loop_err = Some(SyncError::Snap(err));
                                     break;
                                 }
                             }
+                            if loop_err.is_some() {
+                                break;
+                            }
                         } else {
-                            // Split big storage account into parallel sub-intervals.
-                            if remaining_start + 1 < remaining_end {
-                                tasks_queue_not_started.push_back(FlatStorageTask {
-                                    start_index: remaining_start + 1,
-                                    end_index: remaining_end,
-                                    start_hash: H256::zero(),
-                                    end_hash: None,
-                                });
-                                task_count += 1;
-                            }
-                            let start_hash_u256 = U256::from_big_endian(&hash_start.0);
-                            let missing_storage_range = U256::MAX - start_hash_u256;
-                            for account in groups[remaining_start].owners.accounts() {
-                                account_storage_roots.healed_accounts.insert(*account);
-                            }
-                            let slot_count = account_storages
-                                .last()
-                                .map(|v| v.len())
-                                .ok_or(SnapError::NoAccountStorages)?
-                                .max(1);
-                            let storage_density = start_hash_u256 / slot_count;
-                            let target_width = storage_density
-                                .saturating_mul(U256::from(10_000))
-                                .max(U256::one());
-                            let chunk_count = usize::try_from(missing_storage_range / target_width)
-                                .unwrap_or(ACCOUNT_RANGE_CHUNK_COUNT)
-                                .clamp(1, ACCOUNT_RANGE_CHUNK_COUNT);
-                            let chunk_size = missing_storage_range / chunk_count;
+                            failed_batches += 1;
+                        }
 
-                            let first_acc_hash = *groups[remaining_start]
-                                .owners
-                                .accounts()
-                                .first()
-                                .ok_or_else(|| {
-                                    SnapError::InternalError("Empty accounts vector".into())
-                                })?;
+                        // Partition completed vs remaining slots and update `active_tasks` cleanly.
+                        let split_at = remaining_offset.min(slot_ids.len());
+                        let mut remaining_ids = slot_ids.split_off(split_at);
+                        let done_ids = slot_ids;
 
-                            let (served_root, intervals) = account_storage_roots
-                                .accounts_with_storage_root
-                                .entry(first_acc_hash)
-                                .or_default();
-                            if intervals.is_empty() {
-                                *served_root = Some(groups[remaining_start].root);
-                                for i in 0..chunk_count {
-                                    let start = start_hash_u256 + chunk_size * i;
-                                    let end = if i + 1 == chunk_count {
-                                        U256::MAX
-                                    } else {
-                                        start + chunk_size - 1
-                                    };
-                                    intervals
-                                        .push((H256::from_uint(&start), H256::from_uint(&end)));
+                        if hash_end.is_none() {
+                            for id in done_ids {
+                                if let Some(slot) = slab.get_mut(id) {
+                                    slot.completed = true;
+                                    slot.active_tasks = slot.active_tasks.saturating_sub(1);
+                                    if slot.active_tasks == 0 {
+                                        slab.finalize_and_free(
+                                            id,
+                                            account_storage_roots,
+                                            clean_empty_scope,
+                                            &mut stats,
+                                        );
+                                    }
                                 }
                             }
-                            for &(start_hash, end_hash) in intervals.iter() {
-                                tasks_queue_not_started.push_back(FlatStorageTask {
-                                    start_index: remaining_start,
-                                    end_index: remaining_start + 1,
-                                    start_hash,
-                                    end_hash: Some(end_hash),
-                                });
-                                task_count += 1;
+                            if !remaining_ids.is_empty() {
+                                if hash_start.is_zero() {
+                                    tasks_queue_not_started.push_back(FlatStorageTask {
+                                        slot_ids: remaining_ids,
+                                        start_hash: H256::zero(),
+                                        end_hash: None,
+                                        peer_failures: 0,
+                                    });
+                                } else {
+                                    // Split big storage account into parallel sub-intervals and
+                                    // push them to the FRONT so mega-contracts never form tails!
+                                    let tail_ids = remaining_ids.split_off(1);
+                                    if !tail_ids.is_empty() {
+                                        tasks_queue_not_started.push_back(FlatStorageTask {
+                                            slot_ids: tail_ids,
+                                            start_hash: H256::zero(),
+                                            end_hash: None,
+                                            peer_failures: 0,
+                                        });
+                                    }
+                                    let mega_id = remaining_ids[0];
+                                    let start_hash_u256 = U256::from_big_endian(&hash_start.0);
+                                    let missing_storage_range = U256::MAX - start_hash_u256;
+                                    let storage_density = start_hash_u256 / last_prefix_slots;
+                                    let target_width = storage_density
+                                        .saturating_mul(U256::from(10_000))
+                                        .max(U256::one());
+                                    let chunk_count =
+                                        usize::try_from(missing_storage_range / target_width)
+                                            .unwrap_or(ACCOUNT_RANGE_CHUNK_COUNT)
+                                            .clamp(1, ACCOUNT_RANGE_CHUNK_COUNT);
+                                    let chunk_size = missing_storage_range / chunk_count;
+
+                                    if let Some(slot) = slab.get_mut(mega_id) {
+                                        account_storage_roots
+                                            .healed_accounts
+                                            .extend(slot.group.owners.accounts().iter().copied());
+                                        if slot.intervals.is_empty() {
+                                            for i in 0..chunk_count {
+                                                let start = start_hash_u256 + chunk_size * i;
+                                                let end = if i + 1 == chunk_count {
+                                                    U256::MAX
+                                                } else {
+                                                    start + chunk_size - 1
+                                                };
+                                                slot.intervals.push((
+                                                    H256::from_uint(&start),
+                                                    H256::from_uint(&end),
+                                                ));
+                                            }
+                                        }
+                                        let added_tasks = slot.intervals.len();
+                                        slot.active_tasks = slot
+                                            .active_tasks
+                                            .saturating_sub(1)
+                                            .saturating_add(added_tasks);
+                                        let to_push = slot.intervals.clone();
+                                        for (sh, eh) in to_push {
+                                            tasks_queue_not_started.push_front(FlatStorageTask {
+                                                slot_ids: vec![mega_id],
+                                                start_hash: sh,
+                                                end_hash: Some(eh),
+                                                peer_failures: 0,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(end_h) = hash_end {
+                            let id = remaining_ids
+                                .first()
+                                .or_else(|| done_ids.first())
+                                .copied();
+                            if let Some(id) = id {
+                                if !remaining_ids.is_empty()
+                                    && !hash_start.is_zero()
+                                    && hash_start <= end_h
+                                {
+                                    if let Some(slot) = slab.get_mut(id) {
+                                        if let Some((old_start, _)) = slot
+                                            .intervals
+                                            .iter_mut()
+                                            .find(|iv| **iv == (task_start_hash, end_h))
+                                        {
+                                            *old_start = hash_start;
+                                        } else {
+                                            loop_err = Some(SyncError::Snap(
+                                                SnapError::InternalError(
+                                                    "missing partial storage interval".into(),
+                                                ),
+                                            ));
+                                            break;
+                                        }
+                                        account_storage_roots
+                                            .healed_accounts
+                                            .extend(slot.group.owners.accounts().iter().copied());
+                                    }
+                                    tasks_queue_not_started.push_front(FlatStorageTask {
+                                        slot_ids: remaining_ids,
+                                        start_hash: hash_start,
+                                        end_hash: Some(end_h),
+                                        peer_failures: 0,
+                                    });
+                                } else if let Some(slot) = slab.get_mut(id) {
+                                    let Some(pos) = slot
+                                        .intervals
+                                        .iter()
+                                        .position(|iv| *iv == (task_start_hash, end_h))
+                                    else {
+                                        loop_err = Some(SyncError::Snap(
+                                            SnapError::InternalError(
+                                                "Storage range overran an interval no account tracks"
+                                                    .into(),
+                                            ),
+                                        ));
+                                        break;
+                                    };
+                                    slot.intervals.swap_remove(pos);
+                                    if slot.intervals.is_empty() {
+                                        slot.completed = true;
+                                        account_storage_roots
+                                            .healed_accounts
+                                            .extend(slot.group.owners.accounts().iter().copied());
+                                    }
+                                    slot.active_tasks = slot.active_tasks.saturating_sub(1);
+                                    if slot.active_tasks == 0 {
+                                        slab.finalize_and_free(
+                                            id,
+                                            account_storage_roots,
+                                            clean_empty_scope,
+                                            &mut stats,
+                                        );
+                                    }
+                                }
                             }
                         }
-                    } else if let Some(hash_end) = hash_end {
-                        clear_completed_interval(
-                            account_storage_roots,
-                            groups[start_index].owners.accounts(),
-                            &mut completed[start_index],
-                            (task_start_hash, hash_end),
-                        )?;
-                    }
-
-                    record_worker_feedback(peers, peer_id, worker_outcome)?;
-                    if account_storages.is_empty() {
-                        failed_batches += 1;
-                        continue;
-                    }
-                    serving_peers.insert(peer_id);
-
-                    // Record ONLY unique proof-verified slots in unique_verified_slots &
-                    // storage_leaves_downloaded; track shared-storage-root reuse separately
-                    // in shared_root_dedup_slots so reported slots/sec is never inflated.
-                    let mut unique_slots = 0usize;
-                    for (i, s) in account_storages.iter().enumerate() {
-                        let owners = groups[start_index + i].owners.accounts().len();
-                        let u = s.len();
-                        unique_slots += u;
-                        SNAP_TELEMETRY.record_storage_batch_verified(u, owners, 0);
-                    }
-                    if unique_slots > 0 {
-                        consecutive_stale_responses = 0;
-                        last_slot_progress = Instant::now();
-                        stats.slots_downloaded += unique_slots as u64;
-                        METRICS
-                            .storage_leaves_downloaded
-                            .inc_by(unique_slots as u64);
-                    }
-
-                    for (i, storage) in account_storages.into_iter().enumerate() {
-                        let index = start_index + i;
-                        let accounts = groups[index].owners.accounts();
-                        // P1-2: A complete storage range (`hash_end.is_none()` and not truncated)
-                        // on a resumed/refreshed sync replaces any prior staged slots so deleted
-                        // keys from an earlier pivot or crash can never resurrect.
-                        let is_complete_range =
-                            task_start_hash.is_zero() && hash_end.is_none() && completed[index];
-                        if !is_complete_range
-                            && deferral_mode != StorageRangeDeferralMode::FreshRootsBoundedDeferral
-                        {
-                            stats.touched_accounts.extend(accounts.iter().copied());
-                        }
-                        if let Err(err) = writers
-                            .push_shared_with_replace(
-                                accounts,
-                                storage.slots,
-                                replace_existing_slots && is_complete_range,
-                            )
-                            .await
-                        {
-                            loop_err = Some(SyncError::Snap(err));
-                            break;
-                        }
-                    }
-                    if loop_err.is_some() {
-                        break;
                     }
                 }
             }
-        }
 
-        if block_is_stale(pivot_header) {
-            debug!(
-                pivot = pivot_header.number,
-                slots_downloaded = stats.slots_downloaded,
-                remaining_tasks = tasks_queue_not_started.len(),
-                "Pivot became stale during flat storage download; stopping round for immediate refresh"
-            );
-            stats.pivot_went_stale = true;
-            break;
-        }
-
-        if tasks_queue_not_started.is_empty() || outstanding >= MAX_STORAGE_RESPONSES {
-            continue;
-        }
-
-        let Some((peer_id, connection, permit, tuning, sched_guard)) = peers
-            .select_snap_peer(&SUPPORTED_SNAP_CAPABILITIES)
-            .await
-            .inspect_err(|err| warn!(%err, "Error requesting a peer for flat storage ranges"))
-            .unwrap_or(None)
-        else {
-            if !peers_busy {
-                trace!("Missing free peers in stream_storage_ranges_flat");
+            if block_is_stale(pivot_header) {
+                debug!(
+                    pivot = pivot_header.number,
+                    slots_downloaded = stats.slots_downloaded,
+                    remaining_tasks = tasks_queue_not_started.len(),
+                    active_window_accounts = slab.active_account_count(),
+                    "Pivot became stale during flat storage download; stopping round for immediate refresh"
+                );
+                stats.pivot_went_stale = true;
+                break;
             }
-            peers_busy = true;
-            continue;
-        };
-        peers_busy = false;
 
-        let Some(mut task) = tasks_queue_not_started.pop_front() else {
-            continue;
-        };
-        // P2-6: Lazy O(1) cancellation of queued tasks for already-deferred groups.
-        if task.start_index + 1 == task.end_index && deferred_stale[task.start_index] {
-            completed_tasks += 1;
-            continue;
-        }
+            if tasks_queue_not_started.is_empty()
+                || outstanding >= MAX_INFLIGHT_STORAGE_WORKERS
+                || budget_busy
+            {
+                continue;
+            }
 
-        // Slice bulk storage tasks to this peer's adaptive batch size so fast peers
-        // pull larger batches while slow peers stay compact.
-        if task.end_hash.is_none()
-            && task.end_index.saturating_sub(task.start_index) > tuning.storage_batch_size
-        {
-            let split_at = task.start_index + tuning.storage_batch_size;
-            let remainder = FlatStorageTask {
-                start_index: split_at,
-                end_index: task.end_index,
-                start_hash: H256::zero(),
-                end_hash: None,
+            let Some((peer_id, connection, permit, tuning, sched_guard)) = peers
+                .select_snap_peer(&SUPPORTED_SNAP_CAPABILITIES)
+                .await
+                .inspect_err(|err| warn!(%err, "Error requesting a peer for flat storage ranges"))
+                .unwrap_or(None)
+            else {
+                if !peers_busy {
+                    trace!("Missing free peers in stream_storage_ranges_flat");
+                }
+                peers_busy = true;
+                continue;
             };
-            task.end_index = split_at;
-            tasks_queue_not_started.push_front(remainder);
-            task_count += 1;
+            peers_busy = false;
+
+            // P1-1: Enforce the codec-bounded 768 MiB decoded primary + hedge response budget
+            // BEFORE spawning (9.50 MiB = 152 permits per hedged worker regardless of peer
+            // response size; `verify_range` scratch is independently capped by
+            // `SNAP_VERIFY_CONCURRENCY = 16` and `SNAP_VERIFY_MEM_BUDGET = 256 MiB`).
+            let Ok(budget_permit) = Arc::clone(&response_budget)
+                .try_acquire_many_owned(STORAGE_WORKER_WORST_CASE_PERMITS)
+            else {
+                budget_busy = true;
+                continue;
+            };
+
+            let Some(mut task) = tasks_queue_not_started.pop_front() else {
+                continue;
+            };
+            // P2-6: Lazy O(1) cancellation of queued tasks for already-deferred groups.
+            if task.slot_ids.len() == 1 && slab.is_deferred(task.slot_ids[0]) {
+                let id = task.slot_ids[0];
+                if let Some(slot) = slab.get_mut(id) {
+                    slot.active_tasks = slot.active_tasks.saturating_sub(1);
+                    if slot.active_tasks == 0 {
+                        slab.finalize_and_free(
+                            id,
+                            account_storage_roots,
+                            clean_empty_scope,
+                            &mut stats,
+                        );
+                    }
+                }
+                continue;
+            }
+
+            // Slice bulk storage tasks to this peer's adaptive batch size so fast peers
+            // pull larger batches while slow peers stay compact.
+            if task.end_hash.is_none() && task.slot_ids.len() > tuning.storage_batch_size {
+                let remainder_ids = task.slot_ids.split_off(tuning.storage_batch_size);
+                tasks_queue_not_started.push_front(FlatStorageTask {
+                    slot_ids: remainder_ids,
+                    start_hash: H256::zero(),
+                    end_hash: None,
+                    peer_failures: 0,
+                });
+            }
+
+            let rep_gen = if task.slot_ids.len() == 1 {
+                slab.get(task.slot_ids[0]).map_or(0, |s| s.rep_offset)
+            } else {
+                0
+            };
+            let mut chunk_account_hashes = Vec::with_capacity(task.slot_ids.len());
+            let mut chunk_storage_roots = Vec::with_capacity(task.slot_ids.len());
+            for &id in &task.slot_ids {
+                if let Some(slot) = slab.get(id) {
+                    let owners = slot.group.owners.accounts();
+                    let rep = slot.rep_offset % owners.len();
+                    chunk_account_hashes.push(owners[rep]);
+                    chunk_storage_roots.push(slot.group.root);
+                }
+            }
+            if chunk_account_hashes.is_empty() {
+                continue;
+            }
+
+            outstanding += 1;
+            let worker_peers = peers.clone();
+            let task_backup = task.clone();
+            let budget_hold = Arc::new(budget_permit);
+            let abort_handle = worker_set.spawn(request_flat_storage_worker(
+                worker_peers,
+                task,
+                rep_gen,
+                roots_may_be_stale,
+                peer_id,
+                connection,
+                permit,
+                sched_guard,
+                tuning,
+                pivot_header.state_root,
+                chunk_account_hashes,
+                chunk_storage_roots,
+                budget_hold,
+            ));
+            inflight_tasks.insert(abort_handle.id(), task_backup);
         }
-
-        let rep_gen = if task.start_index + 1 == task.end_index {
-            rep_offsets[task.start_index]
-        } else {
-            0
-        };
-        let (chunk_account_hashes, chunk_storage_roots): (Vec<_>, Vec<_>) = groups
-            [task.start_index..task.end_index]
-            .iter()
-            .enumerate()
-            .map(|(offset, group)| {
-                let owners = group.owners.accounts();
-                let rep = rep_offsets[task.start_index + offset] % owners.len();
-                (owners[rep], group.root)
-            })
-            .unzip();
-
-        outstanding += 1;
-        let tx = task_sender.clone();
-        let worker_peers = peers.clone();
-        tokio::spawn(request_flat_storage_worker(
-            worker_peers,
-            task,
-            rep_gen,
-            roots_may_be_stale,
-            peer_id,
-            connection,
-            permit,
-            sched_guard,
-            tuning,
-            pivot_header.state_root,
-            chunk_account_hashes,
-            chunk_storage_roots,
-            tx,
-        ));
-    }
-    Ok(())
+        Ok(())
     }
     .await;
 
+    // P2-9: Immediately abort & join any still-in-flight workers before draining writers so no
+    // stale worker retains network sockets or decoded response memory into the next round.
+    worker_set.abort_all();
+    while worker_set.join_next().await.is_some() {}
+    inflight_tasks.clear();
+
     // P1-6: Always drain all 16 parallel shard writers BEFORE returning on EVERY path!
     let finish_res = writers.finish().await;
+
+    // Reconcile any remaining active slab entries (`<= SLIDING_WINDOW_MAX_ACCOUNTS = 500k` max)
+    // before propagating errors or returning on staleness/mass-stale exit.
+    let is_initial_bulk = disk_cursor.is_some();
+    let slot_len = slab.slots.len();
+    for id in 0..slot_len {
+        let Some(entry) = slab.take_and_free(id) else {
+            continue;
+        };
+        if entry.completed && !entry.deferred_stale {
+            for &account in entry.group.owners.accounts() {
+                account_storage_roots
+                    .incomplete_bulk_accounts
+                    .remove(&account);
+                let was_preexisting = slab.preexisting_healed.remove(&account);
+                let had_prior_verified = account_storage_roots.is_persisted_storage(&account)
+                    || account_storage_roots
+                        .verified_storage_roots
+                        .contains_key(&account);
+                if entry.started_from_zero
+                    && clean_empty_scope.is_clean_empty(account)
+                    && !was_preexisting
+                    && !had_prior_verified
+                    && account_storage_roots.healed_accounts.remove(&account)
+                {
+                    stats.clean_multi_interval_verified =
+                        stats.clean_multi_interval_verified.saturating_add(1);
+                }
+                if !account_storage_roots.healed_accounts.contains(&account) {
+                    account_storage_roots.record_verified_storage_root(account, entry.group.root);
+                    stats.touched_accounts.remove(&account);
+                } else {
+                    // P1-5: Complete-on-disk multi-interval contract awaiting local verification /
+                    // delta healing; preserve delta-heal eligibility across subsequent pivots!
+                    account_storage_roots.mark_delta_heal_eligible(account);
+                    account_storage_roots.mark_persisted_storage(account);
+                    account_storage_roots.clear_cross_pivot_retry(&account);
+                }
+                stats.accounts_completed = stats.accounts_completed.saturating_add(1);
+            }
+        } else if entry.deferred_stale {
+            for &account in entry.group.owners.accounts() {
+                slab.preexisting_healed.remove(&account);
+            }
+        } else if mass_stale_triggered {
+            for &account in entry.group.owners.accounts() {
+                slab.preexisting_healed.remove(&account);
+            }
+            let deferred = defer_owners_to_healing(
+                account_storage_roots,
+                entry.group.owners.accounts(),
+                entry.group.root,
+                mark_deferred_post_heal,
+                false,
+                &mut stats,
+            );
+            stats.accounts_deferred_stale_root =
+                stats.accounts_deferred_stale_root.saturating_add(deferred);
+        } else {
+            // Normal pivot-stale (or error) exit: return uncompleted active-window contracts to
+            // `accounts_with_storage_root` (preserving partial intervals on the first owner).
+            // P1-3 + P1-4: Maintain per-account cross-pivot interruption accounting ONLY during
+            // initial bulk (`disk_cursor.is_some()`, BOTH before and after cursor exhaustion),
+            // leaving post-heal `FreshRootsBoundedDeferral` (`disk_cursor.is_none()`) untouched so
+            // its `interrupted_in_progress` / 8-attempt exhaustion mechanism works intact!
+            let mut intervals_opt = Some(entry.intervals);
+            for &account in entry.group.owners.accounts() {
+                slab.preexisting_healed.remove(&account);
+                let ivs = intervals_opt.take().unwrap_or_default();
+                let retries = if is_initial_bulk && loop_res.is_ok() && loop_err.is_none() {
+                    account_storage_roots.increment_cross_pivot_retry(account)
+                } else {
+                    0
+                };
+                if retries >= 3 {
+                    if account_storage_roots.post_heal_deferred_count
+                        < MAX_POST_HEAL_DEFERRED_ACCOUNTS
+                        && (account_storage_roots.healed_accounts.contains(&account)
+                            || account_storage_roots.healed_accounts.len() < MAX_BULK_HEALED_CAP)
+                    {
+                        account_storage_roots.insert_healed_account(account);
+                        account_storage_roots
+                            .incomplete_bulk_accounts
+                            .insert(account);
+                        account_storage_roots
+                            .accounts_with_storage_root
+                            .remove(&account);
+                        account_storage_roots.mark_post_heal_deferred(account);
+                    } else {
+                        // P1-4: Recovery or post-heal-deferred capacity is saturated so the
+                        // 3-retry contract cannot transfer yet; request an immediate bounded
+                        // mid-bulk healing drain to free capacity instead of looping forever!
+                        stats.needs_healing_flush = true;
+                        account_storage_roots
+                            .accounts_with_storage_root
+                            .insert(account, (Some(entry.group.root), ivs));
+                    }
+                } else {
+                    account_storage_roots
+                        .accounts_with_storage_root
+                        .insert(account, (Some(entry.group.root), ivs));
+                }
+            }
+        }
+    }
+
+    // P1-6: Promote any remaining unverified partial-write touched accounts into
+    // `FLAG_PERSISTED_STORAGE` (retired automatically once verified!) so callers never need to
+    // accumulate a cumulative 30M-entry `storage_touched_accounts` HashSet across rounds.
+    for &acct in &stats.touched_accounts {
+        account_storage_roots.mark_persisted_storage(acct);
+    }
+
+    if mass_stale_triggered {
+        stats.pivot_went_stale = true;
+    }
+
+    account_storage_roots
+        .check_healthy()
+        .map_err(|e| SyncError::FileSystem(format!("storage roots spill I/O error: {e}")))?;
 
     loop_res?;
     if let Some(err) = loop_err {
@@ -2101,44 +3120,8 @@ async fn stream_storage_ranges_flat_wave(
     }
     let (disk_write_ms, _written_slots) = finish_res?;
     stats.disk_write_ms = disk_write_ms;
-
-    // Record every completed account's verified storage root (P1) and remove from pending.
-    for (idx, (group, &done)) in groups.iter().zip(completed.iter()).enumerate() {
-        if done && !deferred_stale[idx] {
-            for &account in group.owners.accounts() {
-                account_storage_roots
-                    .accounts_with_storage_root
-                    .remove(&account);
-                // All intervals for this account completed in this bulk pass, so it is no longer
-                // an incomplete bulk download (even if a multi-interval contract remains queued
-                // in `healed_accounts` for a quick local-root / stale-slot verification).
-                account_storage_roots
-                    .incomplete_bulk_accounts
-                    .remove(&account);
-                // Sound multi-interval fast-path: if this account was proven to have ZERO prior
-                // staged slots before this round, started from empty intervals, was not already
-                // queued in `healed_accounts`, and completed every contiguous Merkle-verified
-                // sub-range covering `[0x00..=0xff]` against `group.root`, its staged storage is
-                // mathematically guaranteed to hash to `group.root` — skip redundant re-scanning!
-                if started_from_zero[idx]
-                    && clean_empty_scope.is_clean_empty(account)
-                    && !preexisting_healed.contains(&account)
-                    && account_storage_roots.healed_accounts.remove(&account)
-                {
-                    stats.clean_multi_interval_verified += 1;
-                }
-                if !account_storage_roots.healed_accounts.contains(&account) {
-                    account_storage_roots
-                        .verified_storage_roots
-                        .insert(account, group.root);
-                }
-                stats.accounts_completed += 1;
-            }
-        }
-    }
-
     stats.elapsed_ms = round_start.elapsed().as_millis() as u64;
-    Ok((stats, mass_stale_triggered))
+    Ok(stats)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2155,10 +3138,9 @@ async fn request_flat_storage_worker(
     state_root: H256,
     chunk_account_hashes: Vec<H256>,
     chunk_storage_roots: Vec<H256>,
-    tx: mpsc::Sender<FlatStorageTaskResult>,
-) {
-    let start = task.start_index;
-    let end = task.end_index;
+    budget_permit: Arc<OwnedSemaphorePermit>,
+) -> (FlatStorageTaskResult, Arc<OwnedSemaphorePermit>) {
+    let slot_count = task.slot_ids.len();
     let start_hash = task.start_hash;
     let limit_hash = task.end_hash.unwrap_or(HASH_MAX);
     let proof_err = || {
@@ -2178,6 +3160,7 @@ async fn request_flat_storage_worker(
         permit,
         sched_guard,
         tuning,
+        Some(Arc::clone(&budget_permit)),
         |request_id, response_bytes| {
             RLPxMessage::GetStorageRanges(GetStorageRanges {
                 id: request_id,
@@ -2185,7 +3168,8 @@ async fn request_flat_storage_worker(
                 account_hashes: chunk_account_hashes.clone(),
                 starting_hash: start_hash,
                 limit_hash,
-                response_bytes,
+                response_bytes: response_bytes
+                    .min(crate::snap::client::MAX_STORAGE_RANGE_REQUEST_BYTES),
             })
         },
         |msg| {
@@ -2197,9 +3181,6 @@ async fn request_flat_storage_worker(
             else {
                 return Err(VerifyFailure::TimeoutOrEmpty);
             };
-            // P1-5: For a split big-account interval (`end_hash.is_some()`), a server can
-            // legitimately return an empty slot list with a Merkle absence proof when no slots
-            // exist at or after `start_hash`. Verify the proof and mark the interval complete!
             let is_empty_response =
                 slots.is_empty() || (slots.len() == 1 && slots.first().is_some_and(Vec::is_empty));
             if is_empty_response
@@ -2226,8 +3207,7 @@ async fn request_flat_storage_worker(
                     Ok((
                         (
                             FlatStorageOutcome::EmptyIntervalVerified,
-                            end,
-                            end,
+                            slot_count,
                             (H256::zero(), task.end_hash),
                         ),
                         wire_bytes,
@@ -2291,7 +3271,6 @@ async fn request_flat_storage_worker(
                     &[]
                 };
 
-                // Zero TrieNode allocation: verify_range checks proof & root hash directly.
                 let Ok(more) = verify_range(
                     storage_root,
                     &start_hash,
@@ -2315,7 +3294,6 @@ async fn request_flat_storage_worker(
                     hashed_keys.last().copied()
                 };
 
-                // Filter out any boundary overrun past inclusive `limit_hash` on interval requests.
                 let flat_slots: Arc<[(H256, U256)]> = if task.end_hash.is_some() {
                     next_account_slots
                         .into_iter()
@@ -2343,26 +3321,21 @@ async fn request_flat_storage_worker(
             );
             SNAP_TELEMETRY.record_verify_cpu(elapsed);
 
-            let (remaining_start, remaining_end, remaining_start_hash) = if should_continue {
+            let (remaining_offset, remaining_start_hash) = if should_continue {
                 let Some(last_hash) = verified.last().and_then(|s| s.range_end) else {
                     return Err(VerifyFailure::TimeoutOrEmpty);
                 };
                 let next_hash_u256 = U256::from_big_endian(&last_hash.0).saturating_add(1.into());
                 let next_hash = H256::from_uint(&next_hash_u256);
-                (
-                    start.saturating_add(verified.len()).saturating_sub(1),
-                    end,
-                    next_hash,
-                )
+                (verified.len().saturating_sub(1), next_hash)
             } else {
-                (start.saturating_add(verified.len()), end, H256::zero())
+                (verified.len(), H256::zero())
             };
 
             Ok((
                 (
                     FlatStorageOutcome::Verified(verified),
-                    remaining_start,
-                    remaining_end,
+                    remaining_offset,
                     (remaining_start_hash, task.end_hash),
                 ),
                 wire_bytes,
@@ -2374,70 +3347,64 @@ async fn request_flat_storage_worker(
     let final_peer_id = hedged.peer_id;
     let wait_peer_ms = u64::try_from(hedged.rtt.as_millis()).unwrap_or(u64::MAX);
     let verify_cpu_ms = verify_cpu_us.load(Ordering::Relaxed) / 1_000;
-    let (outcome, worker_outcome, remaining_start, remaining_end, remaining_hash_range) =
-        match hedged.result {
-            Ok((outcome, remaining_start, remaining_end, remaining_hash_range)) => (
-                outcome,
-                WorkerOutcome::Verified {
-                    verified_bytes: hedged.verified_bytes,
-                    rtt: hedged.rtt,
-                },
-                remaining_start,
-                remaining_end,
-                remaining_hash_range,
-            ),
-            Err(VerifyFailure::StaleRootMismatch) => (
-                FlatStorageOutcome::ProofMismatch,
-                WorkerOutcome::StaleRootMismatch,
-                start,
-                end,
-                (start_hash, task.end_hash),
-            ),
-            Err(VerifyFailure::InvalidProof) => (
-                FlatStorageOutcome::ProofMismatch,
-                WorkerOutcome::InvalidProof,
-                start,
-                end,
-                (start_hash, task.end_hash),
-            ),
-            Err(VerifyFailure::StaleEmptyResponse) => (
-                FlatStorageOutcome::EmptyResponse,
-                WorkerOutcome::StaleRootMismatch,
-                start,
-                end,
-                (start_hash, task.end_hash),
-            ),
-            Err(VerifyFailure::EmptyResponse) => (
-                FlatStorageOutcome::EmptyResponse,
-                WorkerOutcome::TimeoutOrEmpty { rtt: hedged.rtt },
-                start,
-                end,
-                (start_hash, task.end_hash),
-            ),
-            Err(VerifyFailure::TimeoutOrEmpty) => (
-                FlatStorageOutcome::PeerFailure,
-                WorkerOutcome::TimeoutOrEmpty { rtt: hedged.rtt },
-                start,
-                end,
-                (start_hash, task.end_hash),
-            ),
-        };
+    let (outcome, worker_outcome, remaining_offset, remaining_hash_range) = match hedged.result {
+        Ok((outcome, remaining_offset, remaining_hash_range)) => (
+            outcome,
+            WorkerOutcome::Verified {
+                verified_bytes: hedged.verified_bytes,
+                rtt: hedged.rtt,
+            },
+            remaining_offset,
+            remaining_hash_range,
+        ),
+        Err(VerifyFailure::StaleRootMismatch) => (
+            FlatStorageOutcome::ProofMismatch,
+            WorkerOutcome::StaleRootMismatch,
+            0,
+            (start_hash, task.end_hash),
+        ),
+        Err(VerifyFailure::InvalidProof) => (
+            FlatStorageOutcome::ProofMismatch,
+            WorkerOutcome::InvalidProof,
+            0,
+            (start_hash, task.end_hash),
+        ),
+        Err(VerifyFailure::StaleEmptyResponse) => (
+            FlatStorageOutcome::EmptyResponse,
+            WorkerOutcome::StaleRootMismatch,
+            0,
+            (start_hash, task.end_hash),
+        ),
+        Err(VerifyFailure::EmptyResponse) => (
+            FlatStorageOutcome::EmptyResponse,
+            WorkerOutcome::TimeoutOrEmpty { rtt: hedged.rtt },
+            0,
+            (start_hash, task.end_hash),
+        ),
+        Err(VerifyFailure::TimeoutOrEmpty) => (
+            FlatStorageOutcome::PeerFailure,
+            WorkerOutcome::TimeoutOrEmpty { rtt: hedged.rtt },
+            0,
+            (start_hash, task.end_hash),
+        ),
+    };
 
-    let _ = tx
-        .send(FlatStorageTaskResult {
-            start_index: start,
+    (
+        FlatStorageTaskResult {
+            slot_ids: task.slot_ids,
+            remaining_offset,
             outcome,
             worker_outcome,
             peer_id: final_peer_id,
-            remaining_start,
-            remaining_end,
             remaining_hash_range,
             task_start_hash: start_hash,
+            task_peer_failures: task.peer_failures,
             rep_gen,
             wait_peer_ms,
             verify_cpu_ms,
-        })
-        .await;
+        },
+        budget_permit,
+    )
 }
 
 // =============================================================================
@@ -2449,7 +3416,9 @@ async fn request_flat_storage_worker(
 /// while spare peers saturate storage downloads once `>= 16` peers connect.
 #[inline]
 pub(crate) fn early_storage_inflight_cap(snap_peers: usize) -> usize {
-    const MAX_EARLY_INFLIGHT: usize = 96;
+    // Cap early unhedged workers at 24 (`24 × 4.75 MiB = 114 MiB` against the shared 768 MiB
+    // response budget, P1-2).
+    const MAX_EARLY_INFLIGHT: usize = 24;
     if snap_peers == 0 {
         0
     } else if snap_peers < 4 {
@@ -2484,12 +3453,21 @@ impl Drop for EarlyFlatStoragePipeline {
 
 #[derive(Debug, Default)]
 pub struct EarlyStorageResult {
-    /// Accounts whose full storage was downloaded and cryptographically verified during account download.
-    pub verified_roots: HashMap<H256, H256>,
-    /// Every account for which ANY storage slot was written to flat staging during early overlap
-    /// (always a superset of `verified_roots.keys()`).
-    pub touched_accounts: HashSet<H256>,
+    /// Accounts whose full storage was downloaded and cryptographically verified during account
+    /// download (bounded-RAM 16-shard disk-spillable map). Because early overlap only writes
+    /// complete single-response accounts, `verified_roots.contains_key(acct)` is the exact set of
+    /// accounts touched during early overlap without duplicating a 6M-entry `HashSet`.
+    pub verified_roots: VerifiedStorageRoots,
     pub stats: StorageIngestStats,
+}
+
+impl EarlyStorageResult {
+    /// Returns `true` if early Account->Storage overlap persisted verified slots for `acct`.
+    #[cfg(all(test, feature = "ethrexdb"))]
+    #[inline]
+    pub fn was_touched(&self, acct: &H256) -> bool {
+        self.verified_roots.contains_key(acct)
+    }
 }
 
 impl EarlyFlatStoragePipeline {
@@ -2497,7 +3475,9 @@ impl EarlyFlatStoragePipeline {
         peers: PeerHandler,
         pivot_header: BlockHeader,
         staging: Arc<SnapFlatStaging>,
+        response_budget: Arc<tokio::sync::Semaphore>,
     ) -> Self {
+        let spill_dir = staging.verified_roots_spill_dir();
         let writers = ParallelFlatStorageWriters::spawn(staging).await;
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_worker = cancelled.clone();
@@ -2505,7 +3485,10 @@ impl EarlyFlatStoragePipeline {
         let (pivot_tx, mut pivot_rx) = watch::channel((0u64, pivot_header.clone()));
         let (tx, mut rx) = mpsc::channel::<(u64, Vec<(H256, H256)>)>(256);
         let handle = tokio::spawn(async move {
-            let mut result = EarlyStorageResult::default();
+            let mut result = EarlyStorageResult {
+                verified_roots: VerifiedStorageRoots::with_spill_dir(spill_dir),
+                stats: StorageIngestStats::default(),
+            };
             // Bounded VecDeque (~8 MiB RAM) holds incoming contracts while grouping duplicate
             // storage roots into shared fetches without back-pressuring account downloads.
             const MAX_EARLY_PENDING: usize = 32_768;
@@ -2525,6 +3508,11 @@ impl EarlyFlatStoragePipeline {
             let mut current_epoch: u64 = 0;
             let mut worker_set: tokio::task::JoinSet<EarlyStorageBatchMsg> =
                 tokio::task::JoinSet::new();
+            // Charge unhedged early storage requests (`4.75 MiB` = 76 permits) against the SAME
+            // shared per-datadir `768 MiB` storage response semaphore used by bulk & recovery
+            // rounds (while keeping the separate 24-worker concurrency limit), guaranteeing early
+            // late-draining mailbox frames count against bulk's budget across handoff!
+            let early_response_budget = response_budget;
             let mut cached_snap_peers = peers
                 .peer_table
                 .peer_count_by_capabilities(SUPPORTED_SNAP_CAPABILITIES.to_vec())
@@ -2588,7 +3576,7 @@ impl EarlyFlatStoragePipeline {
                                 latest_desired.insert(acct, (batch_epoch, root));
                             }
                         }
-                        if result.verified_roots.get(&acct) == Some(&root) {
+                        if result.verified_roots.get(&acct) == Some(root) {
                             continue;
                         }
                         if avail == 0 {
@@ -2696,6 +3684,7 @@ impl EarlyFlatStoragePipeline {
                                     worker_outcome,
                                     wms,
                                     vms,
+                                    response_budget_hold,
                                 ),
                             )) => {
                                 let tracked =
@@ -2713,6 +3702,7 @@ impl EarlyFlatStoragePipeline {
                                     vms,
                                 )
                                 .await;
+                                drop(response_budget_hold);
                                 release_inflight_accounts(
                                     tracked,
                                     &mut inflight_account_counts,
@@ -2768,6 +3758,8 @@ impl EarlyFlatStoragePipeline {
                                 .is_some_and(|t| t.elapsed() >= Duration::from_millis(50));
                         if worker_set.len() < inflight_cap
                             && ready_to_dispatch
+                            && let Ok(early_budget_permit) = Arc::clone(&early_response_budget)
+                                .try_acquire_many_owned(EARLY_STORAGE_WORKER_WORST_CASE_PERMITS)
                             && let Ok(Some((peer_id, connection, permit, tuning, sched_guard))) =
                                 peers.select_snap_peer(&SUPPORTED_SNAP_CAPABILITIES).await
                         {
@@ -2790,6 +3782,7 @@ impl EarlyFlatStoragePipeline {
                                 }
                                 let state_root = current_pivot.state_root;
                                 let dispatch_epoch = current_epoch;
+                                let early_budget_hold = Arc::new(early_budget_permit);
                                 let abort_handle = worker_set.spawn(async move {
                                     run_early_storage_batch(
                                         peer_id,
@@ -2800,6 +3793,7 @@ impl EarlyFlatStoragePipeline {
                                         state_root,
                                         dispatch_epoch,
                                         batch,
+                                        early_budget_hold,
                                     )
                                     .await
                                 });
@@ -2870,6 +3864,7 @@ impl EarlyFlatStoragePipeline {
                                             worker_outcome,
                                             wms,
                                             vms,
+                                            response_budget_hold,
                                         ),
                                     )) => {
                                         let tracked = inflight_by_task
@@ -2888,6 +3883,7 @@ impl EarlyFlatStoragePipeline {
                                             vms,
                                         )
                                         .await;
+                                        drop(response_budget_hold);
                                         release_inflight_accounts(
                                             tracked,
                                             &mut inflight_account_counts,
@@ -3033,6 +4029,7 @@ type EarlyStorageBatchMsg = (
     WorkerOutcome,
     u64,
     u64,
+    Arc<OwnedSemaphorePermit>,
 );
 
 #[allow(clippy::too_many_arguments)]
@@ -3063,13 +4060,14 @@ async fn apply_early_worker_result(
                 {
                     continue;
                 }
-                if result.verified_roots.get(&acct) == Some(&root) {
-                    continue;
-                }
-                if result.touched_accounts.contains(&acct) {
-                    replace_owners.push(acct);
-                } else {
-                    fresh_owners.push(acct);
+                match result
+                    .verified_roots
+                    .try_get(&acct)
+                    .map_err(|e| SyncError::FileSystem(format!("early verified roots read: {e}")))?
+                {
+                    Some(existing) if existing == root => continue,
+                    Some(_) => replace_owners.push(acct),
+                    None => fresh_owners.push(acct),
                 }
             }
             let total_owners = fresh_owners.len().saturating_add(replace_owners.len());
@@ -3079,25 +4077,23 @@ async fn apply_early_worker_result(
             let n = slots.len();
             SNAP_TELEMETRY.record_storage_batch_verified(n, total_owners, 0);
             if !fresh_owners.is_empty() {
-                for &acct in &fresh_owners {
-                    result.touched_accounts.insert(acct);
-                }
                 writers
                     .push_shared_with_replace(&fresh_owners, Arc::clone(&slots), false)
                     .await?;
                 for acct in fresh_owners {
-                    result.verified_roots.insert(acct, root);
+                    result.verified_roots.try_insert(acct, root).map_err(|e| {
+                        SyncError::FileSystem(format!("early verified roots spill: {e}"))
+                    })?;
                 }
             }
             if !replace_owners.is_empty() {
-                for &acct in &replace_owners {
-                    result.touched_accounts.insert(acct);
-                }
                 writers
                     .push_shared_with_replace(&replace_owners, slots, true)
                     .await?;
                 for acct in replace_owners {
-                    result.verified_roots.insert(acct, root);
+                    result.verified_roots.try_insert(acct, root).map_err(|e| {
+                        SyncError::FileSystem(format!("early verified roots spill: {e}"))
+                    })?;
                 }
             }
             let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
@@ -3121,6 +4117,7 @@ async fn run_early_storage_batch(
     state_root: H256,
     pivot_epoch: u64,
     batch: Vec<(H256, Vec<H256>)>,
+    response_budget: Arc<OwnedSemaphorePermit>,
 ) -> EarlyStorageBatchMsg {
     let dispatched_accts: Vec<H256> = batch
         .iter()
@@ -3136,78 +4133,95 @@ async fn run_early_storage_batch(
         account_hashes,
         starting_hash: H256::zero(),
         limit_hash: HASH_MAX,
-        response_bytes: tuning.response_bytes,
+        response_bytes: tuning
+            .response_bytes
+            .min(crate::snap::client::MAX_STORAGE_RANGE_REQUEST_BYTES),
     });
 
     let peer_t0 = Instant::now();
-    let response = connection.outgoing_request(request, tuning.timeout).await;
+    let response = connection
+        .outgoing_request_with_budget(request, tuning.timeout, Some(Arc::clone(&response_budget)))
+        .await;
     drop(permit);
     drop(sched_guard);
     let rtt = peer_t0.elapsed();
     let wait_ms = u64::try_from(rtt.as_millis()).unwrap_or(u64::MAX);
 
     let verify_t0 = Instant::now();
-    let (outcome, wire_bytes) = 'check: {
-        let Ok(RLPxMessage::StorageRanges(StorageRanges { slots, proof, .. })) = response else {
-            break 'check (Err(()), 0u64);
-        };
-        if slots.is_empty() || slots.len() > batch.len() {
-            break 'check (Err(()), 0u64);
-        }
-        let wire_bytes =
-            u64::try_from(slots.length().saturating_add(proof.length())).unwrap_or(u64::MAX);
-        let proof_vecs = encodable_to_proof(&proof);
-        let last_idx = slots.len().saturating_sub(1);
-        let mut out = Vec::with_capacity(slots.len());
-        for (i, acct_slots) in slots.into_iter().enumerate() {
-            if acct_slots.is_empty() {
-                break 'check (Err(()), 0u64);
-            }
-            let Some((root, owners)) = batch.get(i) else {
-                break 'check (Err(()), 0u64);
-            };
-            let edge = if i == last_idx {
-                proof_vecs.as_slice()
-            } else {
-                &[]
-            };
-            let mut keys = Vec::with_capacity(acct_slots.len());
-            let mut vals = Vec::with_capacity(acct_slots.len());
-            for s in &acct_slots {
-                keys.push(s.hash);
-                let mut rlp = Vec::with_capacity(33);
-                s.data.encode(&mut rlp);
-                vals.push(rlp);
-            }
-            match verify_range(*root, &H256::zero(), &keys, &vals, edge) {
-                Ok(false) => {
-                    // Complete verified storage for this contract (and any shared-root clones)!
-                    let flat: Arc<[(H256, U256)]> = acct_slots
-                        .into_iter()
-                        .map(|s| (s.hash, s.data))
-                        .collect::<Vec<_>>()
-                        .into();
-                    out.push((owners.clone(), *root, flat));
+    // P1-1 + P1-2: Route early-storage verification through the exact same process-wide
+    // `SNAP_VERIFY_CONCURRENCY` + `SNAP_VERIFY_MEM_BUDGET` + decoded acceptance cap as account and
+    // bulk-storage workers so overlapping early storage cannot spike verification RSS.
+    let (outcome, worker_outcome) = match response {
+        Ok(msg) => {
+            let verify_res = crate::snap::client::run_bounded_verify(msg, &|msg| {
+                let RLPxMessage::StorageRanges(StorageRanges { slots, proof, .. }) = msg else {
+                    return Err(VerifyFailure::TimeoutOrEmpty);
+                };
+                if slots.is_empty() || slots.len() > batch.len() {
+                    return Err(VerifyFailure::TimeoutOrEmpty);
                 }
-                Ok(true) => {
-                    // Partial large contract: leave for main storage downloader to split cleanly.
-                    break;
+                let wire_bytes = u64::try_from(slots.length().saturating_add(proof.length()))
+                    .unwrap_or(u64::MAX);
+                let proof_vecs = encodable_to_proof(&proof);
+                let last_idx = slots.len().saturating_sub(1);
+                let mut out = Vec::with_capacity(slots.len());
+                for (i, acct_slots) in slots.into_iter().enumerate() {
+                    if acct_slots.is_empty() {
+                        return Err(VerifyFailure::TimeoutOrEmpty);
+                    }
+                    let Some((root, owners)) = batch.get(i) else {
+                        return Err(VerifyFailure::TimeoutOrEmpty);
+                    };
+                    let edge = if i == last_idx {
+                        proof_vecs.as_slice()
+                    } else {
+                        &[]
+                    };
+                    let mut keys = Vec::with_capacity(acct_slots.len());
+                    let mut vals = Vec::with_capacity(acct_slots.len());
+                    for s in &acct_slots {
+                        keys.push(s.hash);
+                        let mut rlp = Vec::with_capacity(33);
+                        s.data.encode(&mut rlp);
+                        vals.push(rlp);
+                    }
+                    match verify_range(*root, &H256::zero(), &keys, &vals, edge) {
+                        Ok(false) => {
+                            // Complete verified storage for this contract (and any shared-root clones)!
+                            let flat: Arc<[(H256, U256)]> = acct_slots
+                                .into_iter()
+                                .map(|s| (s.hash, s.data))
+                                .collect::<Vec<_>>()
+                                .into();
+                            out.push((owners.clone(), *root, flat));
+                        }
+                        Ok(true) => {
+                            // Partial large contract: leave for main storage downloader to split cleanly.
+                            break;
+                        }
+                        Err(_) => return Err(VerifyFailure::StaleRootMismatch),
+                    }
                 }
-                Err(_) => break 'check (Err(()), 0u64),
+                Ok((out, wire_bytes))
+            })
+            .await;
+            match verify_res {
+                Ok((out, wire_bytes)) => (
+                    Ok(out),
+                    WorkerOutcome::Verified {
+                        verified_bytes: wire_bytes,
+                        rtt,
+                    },
+                ),
+                Err(VerifyFailure::InvalidProof) => (Err(()), WorkerOutcome::InvalidProof),
+                Err(_) => (Err(()), WorkerOutcome::TimeoutOrEmpty { rtt }),
             }
         }
-        (Ok(out), wire_bytes)
+        Err(_) => (Err(()), WorkerOutcome::TimeoutOrEmpty { rtt }),
     };
     let verify_elapsed = verify_t0.elapsed();
     SNAP_TELEMETRY.record_verify_cpu(verify_elapsed);
     let verify_ms = u64::try_from(verify_elapsed.as_millis()).unwrap_or(u64::MAX);
-    let worker_outcome = match &outcome {
-        Ok(_) => WorkerOutcome::Verified {
-            verified_bytes: wire_bytes,
-            rtt,
-        },
-        Err(()) => WorkerOutcome::TimeoutOrEmpty { rtt },
-    };
     (
         peer_id,
         pivot_epoch,
@@ -3216,6 +4230,7 @@ async fn run_early_storage_batch(
         worker_outcome,
         wait_ms,
         verify_ms,
+        response_budget,
     )
 }
 
@@ -3316,8 +4331,8 @@ mod tests {
         assert_eq!(early_storage_inflight_cap(3), 1);
         assert_eq!(early_storage_inflight_cap(7), 7);
         assert_eq!(early_storage_inflight_cap(10), 10);
-        assert_eq!(early_storage_inflight_cap(16), 48);
-        assert_eq!(early_storage_inflight_cap(64), 96);
+        assert_eq!(early_storage_inflight_cap(16), 24);
+        assert_eq!(early_storage_inflight_cap(64), 24);
 
         let root_a = keccak(b"root-a");
         let root_b = keccak(b"root-b");
@@ -3342,5 +4357,356 @@ mod tests {
         assert!(!queued.contains(&a1));
         assert!(!queued.contains(&a2));
         assert!(!queued.contains(&b1));
+    }
+
+    #[test]
+    fn staging_cursor_has_passed_and_shared_root_cache_enforce_exact_bounds() {
+        let mut cursor = StagingPendingStorageCursor::new();
+        assert!(!cursor.is_exhausted());
+
+        let s0_lo = H256::from_slice(&[0x00; 32]);
+        let s0_mid = {
+            let mut b = [0x00u8; 32];
+            b[0] = 0x05;
+            H256::from_slice(&b)
+        };
+        let s0_hi = {
+            let mut b = [0xffu8; 32];
+            b[0] = 0x0f;
+            H256::from_slice(&b)
+        };
+        let s1_lo = {
+            let mut b = [0x00u8; 32];
+            b[0] = 0x10;
+            H256::from_slice(&b)
+        };
+
+        // At fresh start (shard 0, key 0x00..00), nothing has been passed yet.
+        assert!(!cursor.has_passed(s0_lo));
+        assert!(!cursor.has_passed(s0_mid));
+        assert!(!cursor.has_passed(s1_lo));
+
+        // Advance cursor right past `s0_mid`.
+        cursor.next_key = next_h256_key(s0_mid);
+        assert!(cursor.has_passed(s0_lo));
+        assert!(cursor.has_passed(s0_mid));
+        assert!(!cursor.has_passed(s0_hi));
+        assert!(!cursor.has_passed(s1_lo));
+
+        // Advance cursor past shard 0 boundary (`s0_hi` -> `0x1000..00`).
+        cursor.next_key = next_h256_key(s0_hi);
+        assert!(cursor.has_passed(s0_hi));
+        assert!(!cursor.has_passed(s1_lo));
+
+        // Advance cursor to shard 1, key 0x00..00.
+        cursor.current_shard = 1;
+        cursor.next_key = Some(H256::zero());
+        assert!(cursor.has_passed(s0_hi));
+        assert!(!cursor.has_passed(s1_lo));
+
+        // Exhausted cursor has passed every key.
+        cursor.current_shard = SHARD_COUNT;
+        assert!(cursor.is_exhausted());
+        assert!(cursor.has_passed(H256::repeat_byte(0xff)));
+
+        // SharedRootCache: rejects empty and >16-slot entries, caches small proxies, and enforces byte cap.
+        let mut cache = SharedRootCache::default();
+        let empty_slots: Arc<[(H256, U256)]> = Arc::from(Vec::new());
+        cache.insert_if_eligible(keccak(b"empty"), &empty_slots);
+        assert!(cache.get(&keccak(b"empty")).is_none());
+
+        let big_slots: Arc<[(H256, U256)]> = Arc::from(
+            (0..(SHARED_ROOT_CACHE_MAX_SLOTS + 1))
+                .map(|i| (keccak(i.to_be_bytes()), U256::from(i + 1)))
+                .collect::<Vec<_>>(),
+        );
+        cache.insert_if_eligible(keccak(b"too-big"), &big_slots);
+        assert!(cache.get(&keccak(b"too-big")).is_none());
+
+        let small_slots: Arc<[(H256, U256)]> = Arc::from(vec![
+            (keccak(b"k1"), U256::from(42)),
+            (keccak(b"k2"), U256::from(99)),
+        ]);
+        let proxy_root = keccak(b"proxy-root");
+        cache.insert_if_eligible(proxy_root, &small_slots);
+        assert_eq!(cache.get(&proxy_root).as_deref(), Some(&small_slots[..]));
+        assert!(cache.payload_bytes <= SHARED_ROOT_CACHE_MAX_PAYLOAD_BYTES);
+
+        // Saturation test: inserting 20,000 distinct 16-slot roots must enforce BOTH entry cap
+        // and strict 14 MiB payload ceiling (keeping total table + payloads strictly < 16 MiB).
+        let max_slots: Arc<[(H256, U256)]> = Arc::from(
+            (0..SHARED_ROOT_CACHE_MAX_SLOTS)
+                .map(|i| (keccak(i.to_be_bytes()), U256::from(i + 1)))
+                .collect::<Vec<_>>(),
+        );
+        for i in 0u32..20_000 {
+            cache.insert_if_eligible(keccak(i.to_be_bytes()), &max_slots);
+        }
+        assert!(cache.entries.len() <= SHARED_ROOT_CACHE_MAX_ENTRIES);
+        assert!(cache.payload_bytes <= SHARED_ROOT_CACHE_MAX_PAYLOAD_BYTES);
+    }
+
+    #[test]
+    fn estimate_snap_verify_permits_enforces_decoded_caps_and_scales_with_actual_size() {
+        use crate::rlpx::snap::{AccountRange, StorageSlot};
+        use crate::snap::client::{
+            MAX_ACCEPTED_ACCOUNT_PROOF_BYTES, MAX_ACCEPTED_ACCOUNTS_PER_RESP,
+            MAX_ACCEPTED_PROOF_ELEMENTS, MAX_ACCEPTED_STORAGE_LISTS_PER_RESP,
+            MAX_ACCEPTED_STORAGE_PROOF_BYTES, MAX_ACCEPTED_STORAGE_PROOF_ELEMENTS,
+            MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP, estimate_snap_verify_permits,
+        };
+        use bytes::Bytes;
+
+        // 1. Normal 8,191-slot response scales proportionally (8191*2048 + 64 -> 256 units = 16 MiB).
+        let normal_slots = vec![
+            (0..8_191u32)
+                .map(|i| StorageSlot {
+                    hash: H256::from_low_u64_be(u64::from(i)),
+                    data: U256::from(i),
+                })
+                .collect(),
+        ];
+        let normal_msg = RLPxMessage::StorageRanges(StorageRanges {
+            id: 1,
+            slots: normal_slots,
+            proof: Vec::new(),
+        });
+        let normal_permits = estimate_snap_verify_permits(&normal_msg).expect("normal fits");
+        assert_eq!(normal_permits, 256);
+
+        // 2. Maximum codec-accepted StorageRanges payload (`18,432` slots + `256 KiB` proof) fits
+        //    cleanly inside the 128 MiB per-call verify ceiling (zero false peer rejections for
+        //    honest 512 KiB + 10% Geth-slack responses!).
+        let max_slots = vec![
+            (0..MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP)
+                .map(|i| StorageSlot {
+                    hash: H256::from_low_u64_be(u64::try_from(i).unwrap_or(0)),
+                    data: U256::from(i),
+                })
+                .collect(),
+        ];
+        let max_valid_storage = RLPxMessage::StorageRanges(StorageRanges {
+            id: 2,
+            slots: max_slots,
+            proof: vec![Bytes::from(vec![0u8; MAX_ACCEPTED_STORAGE_PROOF_BYTES])],
+        });
+        let max_valid_permits =
+            estimate_snap_verify_permits(&max_valid_storage).expect("max valid storage fits");
+        assert!(max_valid_permits > normal_permits && max_valid_permits <= 2_048);
+
+        // 2b. Honest Geth worst-case response for a 512 KiB request with full 10% finish-account
+        //     slack (17,477 1-byte slots) round-trips cleanly through the Snappy/RLP wire codec!
+        let geth_max_slots: Vec<StorageSlot> = (1usize..=17_477)
+            .map(|i| StorageSlot {
+                hash: H256::from_low_u64_be(u64::try_from(i).unwrap_or(0)),
+                data: U256::from(1u64),
+            })
+            .collect();
+        let geth_resp = StorageRanges {
+            id: 22,
+            slots: vec![geth_max_slots],
+            proof: Vec::new(),
+        };
+        let mut geth_wire = Vec::new();
+        crate::rlpx::message::RLPxMessage::encode(&geth_resp, &mut geth_wire)
+            .expect("encode geth response");
+        let geth_decoded: StorageRanges = crate::rlpx::message::RLPxMessage::decode(&geth_wire)
+            .expect("honest Geth 10%-slack response must decode cleanly");
+        assert_eq!(geth_decoded.slots[0].len(), 17_477);
+        assert!(estimate_snap_verify_permits(&RLPxMessage::StorageRanges(geth_decoded)).is_ok());
+
+        // 3. Oversized slot count (> 18,432) is rejected cleanly as TimeoutOrEmpty (no false peer ban).
+        let oversized_slots = vec![
+            (0..=MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP)
+                .map(|i| StorageSlot {
+                    hash: H256::from_low_u64_be(u64::try_from(i).unwrap_or(0)),
+                    data: U256::from(1),
+                })
+                .collect(),
+        ];
+        let oversized_msg = RLPxMessage::StorageRanges(StorageRanges {
+            id: 3,
+            slots: oversized_slots,
+            proof: Vec::new(),
+        });
+        assert!(matches!(
+            estimate_snap_verify_permits(&oversized_msg),
+            Err(VerifyFailure::TimeoutOrEmpty)
+        ));
+
+        // 4. Oversized outer storage lists (> 1,024) & storage proof elements (2,048 ok / 2,049
+        //    rejected) & account proof elements (4,096 ok / 4,097 rejected) are enforced cleanly.
+        let too_many_lists = RLPxMessage::StorageRanges(StorageRanges {
+            id: 4,
+            slots: vec![Vec::new(); MAX_ACCEPTED_STORAGE_LISTS_PER_RESP.saturating_add(1)],
+            proof: Vec::new(),
+        });
+        assert!(matches!(
+            estimate_snap_verify_permits(&too_many_lists),
+            Err(VerifyFailure::TimeoutOrEmpty)
+        ));
+        let exact_storage_proof_elems = RLPxMessage::StorageRanges(StorageRanges {
+            id: 50,
+            slots: Vec::new(),
+            proof: vec![Bytes::new(); MAX_ACCEPTED_STORAGE_PROOF_ELEMENTS],
+        });
+        assert!(estimate_snap_verify_permits(&exact_storage_proof_elems).is_ok());
+        let too_many_storage_proof_elems = RLPxMessage::StorageRanges(StorageRanges {
+            id: 5,
+            slots: Vec::new(),
+            proof: vec![Bytes::new(); MAX_ACCEPTED_STORAGE_PROOF_ELEMENTS.saturating_add(1)],
+        });
+        assert!(matches!(
+            estimate_snap_verify_permits(&too_many_storage_proof_elems),
+            Err(VerifyFailure::TimeoutOrEmpty)
+        ));
+        let exact_acct_proof_elems = RLPxMessage::AccountRange(AccountRange {
+            id: 51,
+            accounts: Vec::new(),
+            proof: vec![Bytes::new(); MAX_ACCEPTED_PROOF_ELEMENTS],
+        });
+        assert!(estimate_snap_verify_permits(&exact_acct_proof_elems).is_ok());
+        let too_many_acct_proof_elems = RLPxMessage::AccountRange(AccountRange {
+            id: 52,
+            accounts: Vec::new(),
+            proof: vec![Bytes::new(); MAX_ACCEPTED_PROOF_ELEMENTS.saturating_add(1)],
+        });
+        assert!(matches!(
+            estimate_snap_verify_permits(&too_many_acct_proof_elems),
+            Err(VerifyFailure::TimeoutOrEmpty)
+        ));
+
+        // 5. Oversized storage proof (> 2 MiB) & oversized AccountRange proof (> 2 MiB) are rejected.
+        let oversized_proof_msg = RLPxMessage::StorageRanges(StorageRanges {
+            id: 6,
+            slots: Vec::new(),
+            proof: vec![Bytes::from(vec![
+                0u8;
+                MAX_ACCEPTED_STORAGE_PROOF_BYTES
+                    .saturating_add(1)
+            ])],
+        });
+        assert!(matches!(
+            estimate_snap_verify_permits(&oversized_proof_msg),
+            Err(VerifyFailure::TimeoutOrEmpty)
+        ));
+        let oversized_acct_proof = RLPxMessage::AccountRange(AccountRange {
+            id: 7,
+            accounts: Vec::new(),
+            proof: vec![Bytes::from(vec![
+                0u8;
+                MAX_ACCEPTED_ACCOUNT_PROOF_BYTES
+                    .saturating_add(1)
+            ])],
+        });
+        assert!(matches!(
+            estimate_snap_verify_permits(&oversized_acct_proof),
+            Err(VerifyFailure::TimeoutOrEmpty)
+        ));
+        let empty_acct_ok = RLPxMessage::AccountRange(AccountRange {
+            id: 8,
+            accounts: Vec::new(),
+            proof: Vec::new(),
+        });
+        assert_eq!(
+            estimate_snap_verify_permits(&empty_acct_ok).expect("empty fits"),
+            1
+        );
+        let _ = MAX_ACCEPTED_ACCOUNTS_PER_RESP;
+    }
+
+    #[test]
+    fn healed_accounts_cursor_bound_skips_ahead_and_retires_cleared_flags() {
+        let mut roots = AccountStorageRoots::default();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        roots.set_spill_dir(tmp.path().to_path_buf());
+
+        // Cursor at shard 1, key 0x00..00 -> shard 0 is BEHIND, shard 2 is AHEAD.
+        roots.initial_bulk_cursor = Some((1, Some(H256::zero()), true));
+
+        let mut b_behind = [0u8; 32];
+        b_behind[0] = 0x05; // shard 0 (behind)
+        let acct_behind = H256::from(b_behind);
+
+        let mut b_ahead = [0u8; 32];
+        b_ahead[0] = 0x25; // shard 2 (ahead)
+        let acct_ahead = H256::from(b_ahead);
+
+        let mut b_ahead_verified = [0u8; 32];
+        b_ahead_verified[0] = 0x35; // shard 3 (ahead, but previously verified)
+        let acct_ahead_verified = H256::from(b_ahead_verified);
+
+        let root_a = keccak(b"root_a");
+        let root_b = keccak(b"root_b");
+
+        // Untouched ahead-of-cursor account is NOT inserted into `healed_accounts`.
+        roots.mark_account_storage_changed(acct_ahead, root_a);
+        assert!(!roots.healed_accounts.contains(&acct_ahead));
+
+        // Behind-cursor account IS inserted into `healed_accounts`.
+        roots.mark_account_storage_changed(acct_behind, root_a);
+        assert!(roots.healed_accounts.contains(&acct_behind));
+
+        // Previously verified ahead-of-cursor account IS inserted (and marked delta_heal_eligible).
+        roots.record_verified_storage_root(acct_ahead_verified, root_a);
+        roots.mark_account_storage_changed(acct_ahead_verified, root_b);
+        assert!(roots.healed_accounts.contains(&acct_ahead_verified));
+        assert!(roots.is_delta_heal_eligible(&acct_ahead_verified));
+        assert!(roots.is_persisted_storage(&acct_ahead_verified));
+
+        // P2-1: Confirmed deletion/emptying retires `FLAG_PERSISTED_STORAGE` so `account_flags`
+        // does not retain dead deleted/emptied accounts.
+        roots.remove_deleted_account_with_cleared(acct_ahead_verified, true);
+        assert!(!roots.is_persisted_storage(&acct_ahead_verified));
+        assert_eq!(roots.persisted_storage_count, 0);
+        assert!(roots.account_flags.is_empty());
+
+        // Confirmed empty ahead-of-cursor account skips `healed_accounts` and leaves flags clean.
+        roots.record_verified_storage_root(acct_ahead, root_a);
+        roots.mark_empty_storage_with_cleared(acct_ahead, true);
+        assert!(!roots.is_persisted_storage(&acct_ahead));
+        assert!(!roots.healed_accounts.contains(&acct_ahead));
+        assert_eq!(roots.persisted_storage_count, 0);
+        assert!(roots.account_flags.is_empty());
+        roots.check_healthy().expect("healthy");
+    }
+
+    #[test]
+    fn shared_storage_response_budget_persists_across_rounds_and_cycles() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sem_round1 = crate::sync::snap_storage_response_budget(tmp.path());
+        let mut roots_round1 = AccountStorageRoots::default();
+        roots_round1.set_storage_response_budget(Arc::clone(&sem_round1));
+
+        // Simulate a late decoded response still sitting in a peer connection mailbox from round 1
+        // holding one full worker reservation (`STORAGE_WORKER_WORST_CASE_PERMITS` = 9.50 MiB).
+        let retained_mailbox_permit = Arc::clone(&roots_round1.storage_response_budget.0)
+            .try_acquire_many_owned(STORAGE_WORKER_WORST_CASE_PERMITS)
+            .expect("acquire round 1 permit");
+        let expected_remaining = STORAGE_RESPONSE_BUDGET_PERMITS
+            - usize::try_from(STORAGE_WORKER_WORST_CASE_PERMITS).unwrap_or(0);
+        assert_eq!(
+            roots_round1.storage_response_budget.0.available_permits(),
+            expected_remaining
+        );
+
+        // Start a subsequent round / cycle retry on the same datadir while the round-1 mailbox
+        // permit is STILL live: the new round MUST share the exact same semaphore and observe the
+        // reduced budget (P1-3)!
+        let sem_round2 = crate::sync::snap_storage_response_budget(tmp.path());
+        let mut roots_round2 = AccountStorageRoots::default();
+        roots_round2.set_storage_response_budget(sem_round2);
+        assert_eq!(
+            roots_round2.storage_response_budget.0.available_permits(),
+            expected_remaining,
+            "round 2 must share round 1's response budget while late mailbox frames remain live"
+        );
+
+        // Once the late mailbox frame is dropped, round 2 immediately recovers the permits.
+        drop(retained_mailbox_permit);
+        assert_eq!(
+            roots_round2.storage_response_budget.0.available_permits(),
+            STORAGE_RESPONSE_BUDGET_PERMITS
+        );
     }
 }
