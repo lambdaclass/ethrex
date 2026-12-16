@@ -12,6 +12,7 @@ use serde_json::{Value, value::RawValue};
 use tracing::debug;
 
 use crate::{
+    eth::client::{SYNCED_HEAD_TOLERANCE, SyncStatus, sync_status},
     rpc::{RpcApiContext, RpcHandler},
     utils::{RpcErr, RpcRequest},
 };
@@ -750,17 +751,28 @@ impl RpcHandler for BlobsV4Request {
         // getBlobsV4 §6, its contract is to return `null` (not a bespoke -38005)
         // while syncing or otherwise unable to serve. That is the `null` literal for the
         // whole response: an array of nulls would claim that each blob was looked up and is
-        // missing (§3). Before our canonical tip is at Amsterdam, including while the local
-        // head is still pre-fork during sync, the node does not serve the method.
-        let head_ts = context
-            .storage
-            .get_block_header(context.storage.get_latest_block_number()?)?
-            .map(|h| h.timestamp)
-            .unwrap_or(0);
-        if !context
-            .storage
+        // missing (§3). The node does not serve the method without a canonical head, whose
+        // time is what tells whether Amsterdam is active; while it is syncing, as `eth_syncing`
+        // would report it; or before its head is at Amsterdam.
+        let storage = &context.storage;
+        let head = match storage.durable_canonical_head_hash().await? {
+            Some(head_hash) => storage.get_block_header_by_hash(head_hash)?,
+            None => None,
+        };
+        let Some(head) = head else {
+            debug!("getBlobsV4 without a canonical head, returning null");
+            return Ok(Value::Null);
+        };
+        if let Some(syncer) = &context.syncer
+            && let SyncStatus::Syncing(_) =
+                sync_status(storage, &context.blockchain, syncer, SYNCED_HEAD_TOLERANCE).await?
+        {
+            debug!("getBlobsV4 while syncing, returning null");
+            return Ok(Value::Null);
+        }
+        if !storage
             .get_chain_config()
-            .is_amsterdam_activated(head_ts)
+            .is_amsterdam_activated(head.timestamp)
         {
             return Ok(Value::Null);
         }
@@ -795,12 +807,12 @@ pub(crate) fn parse_indices_bitarray(value: &RawValue) -> Result<u128, RpcErr> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::{TestContext, default_context_with_storage};
+    use crate::test_utils::{TestContext, context_without_p2p, default_context_with_storage};
     use ethrex_common::{
         Address, H256,
         types::{
-            BYTES_PER_BLOB, BlobsBundle, CELLS_PER_EXT_BLOB, ChainConfig, Commitment, Proof,
-            kzg_commitment_to_versioned_hash,
+            BYTES_PER_BLOB, BlobsBundle, CELLS_PER_EXT_BLOB, ChainConfig, Commitment, Genesis,
+            Proof, kzg_commitment_to_versioned_hash,
         },
     };
     use ethrex_storage::{EngineType, Store};
@@ -869,13 +881,25 @@ mod tests {
         }
     }
 
+    /// A synced node whose canonical head is the genesis block of `chain_config(osaka_active)`.
     async fn context_with_chain_config(osaka_active: bool) -> TestContext {
+        let context = context_at_genesis(osaka_active).await;
+        context.blockchain.set_synced();
+        context
+    }
+
+    /// A node whose canonical head is the genesis block of `chain_config(osaka_active)`, and
+    /// which reports itself as syncing until its blockchain is marked synced.
+    async fn context_at_genesis(osaka_active: bool) -> TestContext {
         let mut storage =
             Store::new("test-blobs", EngineType::InMemory).expect("Failed to create test store");
         storage
-            .set_chain_config(&chain_config(osaka_active))
+            .add_initial_state(Genesis {
+                config: chain_config(osaka_active),
+                ..Default::default()
+            })
             .await
-            .expect("Failed to set chain config");
+            .expect("Failed to store the genesis block");
         default_context_with_storage(storage).await
     }
 
@@ -1939,6 +1963,64 @@ mod tests {
         let distant = Instant::now() + Duration::from_secs(3600);
         let result = request.respond_by(mempool, distant).unwrap();
         assert!(v4_entry(&result, 0).is_some());
+    }
+
+    /// A blob held by an Amsterdam node.
+    fn hold_a_blob(context: &TestContext) -> Vec<H256> {
+        let tx_hash = H256::from_low_u64_be(1);
+        let hashes = add_elided_bundle(context, tx_hash, 1);
+        seed_cells(context, tx_hash, 1, &[5]);
+        hashes
+    }
+
+    /// A syncing node answers `null`, even for a blob it holds, until it is synced.
+    #[tokio::test]
+    async fn blobs_v4_returns_null_while_syncing() {
+        let context = context_at_genesis(true).await;
+        let hashes = hold_a_blob(&context);
+        assert_eq!(
+            blobs_v4(&context, &hashes, mask_of(&[5])).await,
+            Value::Null
+        );
+
+        context.blockchain.set_synced();
+        let result = blobs_v4(&context, &hashes, mask_of(&[5])).await;
+        assert!(v4_entry(&result, 0).is_some());
+    }
+
+    /// The size of the request is checked before whether the node can serve it, syncing or not.
+    #[tokio::test]
+    async fn blobs_v4_size_limit_applies_while_syncing() {
+        let context = context_at_genesis(true).await;
+        hold_a_blob(&context);
+        let error = BlobsV4Request {
+            versioned_blob_hashes: vec![H256::zero(); GET_BLOBS_V1_REQUEST_MAX_SIZE + 1],
+            indices_bitarray: 1,
+        }
+        .handle(context.clone())
+        .await
+        .unwrap_err();
+        assert_eq!(crate::utils::RpcErrorMetadata::from(error).code, -38004);
+    }
+
+    /// Without a canonical head there is no time to tell whether Amsterdam is active, even on a
+    /// chain where it is from genesis. The node has no syncer, so syncing plays no part.
+    #[tokio::test]
+    async fn blobs_v4_returns_null_without_a_canonical_head() {
+        let mut storage =
+            Store::new("test-blobs", EngineType::InMemory).expect("Failed to create test store");
+        storage
+            .set_chain_config(&chain_config(true))
+            .await
+            .expect("Failed to set chain config");
+        let context = context_without_p2p(storage);
+        context.blockchain.set_synced();
+        let hashes = hold_a_blob(&context);
+
+        assert_eq!(
+            blobs_v4(&context, &hashes, mask_of(&[5])).await,
+            Value::Null
+        );
     }
 
     #[tokio::test]

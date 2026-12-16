@@ -1,7 +1,7 @@
 use ethrex_common::{
     Address, H256,
     types::{
-        BYTES_PER_BLOB, BYTES_PER_CELL, BlobsBundle, CELLS_PER_EXT_BLOB, ChainConfig,
+        BYTES_PER_BLOB, BYTES_PER_CELL, BlobsBundle, CELLS_PER_EXT_BLOB, ChainConfig, Genesis,
         kzg_commitment_to_versioned_hash,
     },
 };
@@ -39,19 +39,7 @@ async fn fresh_context() -> TestContext {
 // getBlobsV4 (EIP-8070) is an Amsterdam Engine API method, so the serving-path
 // tests activate Amsterdam (which implies Osaka, where cell proofs first exist).
 async fn amsterdam_context() -> TestContext {
-    let mut store = Store::new("test-amsterdam", EngineType::InMemory).expect("store");
-    let config = ChainConfig {
-        chain_id: 1,
-        shanghai_time: Some(0),
-        cancun_time: Some(0),
-        prague_time: Some(0),
-        osaka_time: Some(0),
-        amsterdam_time: Some(0),
-        deposit_contract_address: Address::zero(),
-        ..Default::default()
-    };
-    store.set_chain_config(&config).await.expect("set config");
-    default_context_with_storage(store).await
+    context_with_chain_config(true).await
 }
 
 // ── engine_getBlobsV4 ─────────────────────────────────────────────────────────
@@ -61,7 +49,7 @@ async fn blobs_v4_pre_amsterdam_returns_null() {
     // amsterdam.md getBlobsV4 §6: while unable to serve (here pre-Amsterdam /
     // syncing) the method MUST return the `null` literal, neither an array of nulls nor a
     // bespoke -38005.
-    let ctx = fresh_context().await; // no fork times configured
+    let ctx = context_with_chain_config(false).await; // synced, with its head before Amsterdam
     let req = BlobsV4Request::parse(&raw_params(&Some(vec![
         json!([H256::zero()]),
         json!(hex_mask(1u128)),
@@ -356,14 +344,20 @@ fn chain_config(active: bool) -> ChainConfig {
     }
 }
 
+/// A synced node whose canonical head is the genesis block of `chain_config(osaka_active)`.
 async fn context_with_chain_config(osaka_active: bool) -> TestContext {
     let mut storage =
         Store::new("test-blobs", EngineType::InMemory).expect("Failed to create test store");
     storage
-        .set_chain_config(&chain_config(osaka_active))
+        .add_initial_state(Genesis {
+            config: chain_config(osaka_active),
+            ..Default::default()
+        })
         .await
-        .expect("Failed to set chain config");
-    default_context_with_storage(storage).await
+        .expect("Failed to store the genesis block");
+    let context = default_context_with_storage(storage).await;
+    context.blockchain.set_synced();
+    context
 }
 
 #[tokio::test]
