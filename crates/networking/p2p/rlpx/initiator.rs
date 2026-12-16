@@ -138,15 +138,20 @@ impl DialRamp {
         }
     }
 
-    /// Returns false if `node_id` was dialed within [`ENDPOINT_DIAL_DEDUP_WINDOW`].
-    fn mark_dial_attempt(&mut self, node_id: H256, now: Instant) -> bool {
+    /// Returns true if `node_id` was dialed within [`ENDPOINT_DIAL_DEDUP_WINDOW`].
+    fn is_recently_dialed(&mut self, node_id: H256, now: Instant) -> bool {
         if self.recent_dials.len() >= 1_024 {
             self.recent_dials
                 .retain(|_, ts| now.saturating_duration_since(*ts) < ENDPOINT_DIAL_DEDUP_WINDOW);
         }
-        if let Some(&last) = self.recent_dials.get(&node_id)
-            && now.saturating_duration_since(last) < ENDPOINT_DIAL_DEDUP_WINDOW
-        {
+        self.recent_dials
+            .get(&node_id)
+            .is_some_and(|&last| now.saturating_duration_since(last) < ENDPOINT_DIAL_DEDUP_WINDOW)
+    }
+
+    /// Record a dial attempt (returning false if already dialed within [`ENDPOINT_DIAL_DEDUP_WINDOW`]).
+    fn mark_dial_attempt(&mut self, node_id: H256, now: Instant) -> bool {
+        if self.is_recently_dialed(node_id, now) {
             return false;
         }
         self.recent_dials.insert(node_id, now);
@@ -286,7 +291,7 @@ impl RLPxInitiator {
                 break;
             };
             if let Some(ramp) = &mut self.ramp
-                && !ramp.mark_dial_attempt(contact.node.node_id(), now)
+                && ramp.is_recently_dialed(contact.node.node_id(), now)
             {
                 continue;
             }
@@ -303,6 +308,9 @@ impl RLPxInitiator {
             } else {
                 None
             };
+            if let Some(ramp) = &mut self.ramp {
+                let _ = ramp.mark_dial_attempt(contact.node.node_id(), now);
+            }
             PeerConnection::spawn_outbound(self.context.clone(), &contact.node, permit);
             METRICS.record_new_rlpx_conn_attempt().await;
             initiated = initiated.saturating_add(1);

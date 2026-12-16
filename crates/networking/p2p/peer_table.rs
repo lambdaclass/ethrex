@@ -2052,14 +2052,20 @@ impl PeerTableServer {
                 let enr_seq = node_record.seq;
                 let has_snap = node_record.pairs().snap.is_some();
 
-                // Reject stale ENRs strictly older than the highest sequence already accepted for
-                // this node_id so K-bucket eviction can never allow an older ENR to regress either
-                // the retained `Contact` or the pooled dial endpoint.
-                if self
+                // Reject stale ENRs strictly older than the highest sequence already retained in
+                // EITHER `connection_pool_seqs` OR the K-bucket `Contact` so neither pool eviction
+                // nor K-bucket eviction can ever allow an older ENR to regress the dial endpoint.
+                let known_max_seq = self
                     .connection_pool_seqs
                     .get(&node_id)
-                    .is_some_and(|&prev_seq| enr_seq < prev_seq)
-                {
+                    .copied()
+                    .into_iter()
+                    .chain(
+                        self.get_contact_or_replacement(&node_id)
+                            .and_then(|c| c.record.as_ref().map(|r| r.seq)),
+                    )
+                    .max();
+                if known_max_seq.is_some_and(|prev_seq| enr_seq < prev_seq) {
                     continue;
                 }
 

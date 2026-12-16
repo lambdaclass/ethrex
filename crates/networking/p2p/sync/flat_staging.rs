@@ -765,8 +765,13 @@ pub(crate) fn try_acquire_fd_guarded_ramp_dial_permit(
     let _global_guard = GLOBAL_FD_ADMISSION_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let (soft_limit, open_fds) = probe_fd_limits_atomic();
     if FD_PROBE_SUPPORTED {
+        // Sample process-wide pending commitments BEFORE probing `/proc/self/fd` so a staging
+        // reservation converting into open FDs between the two observations is counted at worst
+        // conservatively twice, never zero times.
+        let staging_reserved = ACTIVE_STAGING_RESERVED_FDS.load(Ordering::Acquire);
+        let pending_dials = active_pending_ramp_dials();
+        let (soft_limit, open_fds) = probe_fd_limits_atomic();
         let (soft, open) = match (soft_limit, open_fds) {
             (Some(s), Some(o)) => (s, o),
             _ => return None,
@@ -774,8 +779,6 @@ pub(crate) fn try_acquire_fd_guarded_ramp_dial_permit(
         if soft != u64::MAX {
             let soft_usize = usize::try_from(soft).unwrap_or(usize::MAX);
             let open_usize = usize::try_from(open).unwrap_or(usize::MAX);
-            let staging_reserved = ACTIVE_STAGING_RESERVED_FDS.load(Ordering::Acquire);
-            let pending_dials = active_pending_ramp_dials();
             let free = soft_usize
                 .saturating_sub(open_usize)
                 .saturating_sub(staging_reserved)
@@ -2036,13 +2039,18 @@ impl SnapFlatStaging {
                 .state
                 .lock()
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
-            let (soft_limit, open_fds) = probe_fd_limits_atomic();
+            // Sample process-wide staging reservations and pending ramp dials BEFORE probing
+            // `/proc/self/fd` so descriptors opened mid-probe can never escape both counts.
+            let process_reserved = ACTIVE_STAGING_RESERVED_FDS
+                .load(Ordering::Acquire)
+                .max(state.reserved_fds);
             let pending_dials = active_pending_ramp_dials();
+            let (soft_limit, open_fds) = probe_fd_limits_atomic();
             let raw_effective_avail = compute_effective_fd_headroom(
                 soft_limit,
                 open_fds,
                 FD_PROBE_SUPPORTED,
-                state.reserved_fds.saturating_add(pending_dials),
+                process_reserved.saturating_add(pending_dials),
                 state.retained_writer_fds,
                 state.total_open_reader_fds(),
             );
@@ -4344,6 +4352,7 @@ impl SnapFlatStaging {
         }
 
         let mut idx = FlatStorageHashIndex::empty(depth);
+        idx.nodes.reserve(all_buckets.len().saturating_mul(2));
         let mut buf = Vec::with_capacity(512);
         let mut active_parents: HashSet<Nibbles> = HashSet::new();
         for (bucket_path, summary) in all_buckets {

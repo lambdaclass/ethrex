@@ -1734,7 +1734,7 @@ impl<'a> BuildBytesReservation<'a> {
                     .then_some(cur.saturating_add(reserve))
             })
             .is_ok();
-        acquired.then_some(Self {
+        acquired.then(|| Self {
             ready_bytes,
             reserved: reserve,
         })
@@ -1852,9 +1852,13 @@ fn storage_prep_wave_plan(
         let nibble_budget = cpus.min(avail_cache_slots).clamp(1, 16);
         (1, nibble_budget)
     } else {
+        // Reserve one full slot of slack (`saturating_sub(1)`) when > 1 slot fits so tiny
+        // retained contracts from active workers don't collide against zero-slack pre-build
+        // reservations and prematurely abort the wave.
         let budget_width = remaining_budget_bytes
             .checked_div(WORST_CASE_SINGLE_STORAGE_INDEX_BYTES)
             .unwrap_or(1)
+            .saturating_sub(1)
             .max(1);
         (wave_width.min(budget_width).max(1), 1)
     }
@@ -2080,6 +2084,7 @@ fn run_storage_prep_batch_blocking(
                             }
                             StorageIndexBuildOutcome::Ready(local_root, idx) => {
                                 if local_root == storage_root {
+                                    drop(idx);
                                     drop(build_guard);
                                     actions.push(StoragePrepAction::VerifiedComputed(
                                         account_hash,
@@ -2093,6 +2098,7 @@ fn run_storage_prep_batch_blocking(
                                     })
                                     .is_ok();
                                 if !reserved {
+                                    drop(idx);
                                     drop(build_guard);
                                     unprocessed.push((account_hash, storage_root));
                                     unprocessed.extend(idx_iter);
@@ -2291,6 +2297,9 @@ pub async fn heal_flat_storage(
 
         // First consume any next-wave batch pre-built concurrently during the previous wave!
         if let Some(prep_out) = prefetched_next_wave.take() {
+            if let Some(slot) = prep_out.rejected_slot {
+                wave_rotation = slot;
+            }
             let (stale, _budget_hit) = apply_storage_prep_output(
                 prep_out,
                 &mut resolved_group,
@@ -4230,11 +4239,12 @@ mod tests {
             storage_prep_wave_plan(true, true, 1, 16, 0, MAX_STORAGE_HEAL_FG_INDEX_BYTES),
             (1, 1)
         );
-        // Regular (non-heavy) prep caps outer concurrency by remaining byte budget / 32 MiB so
-        // concurrent dense-index builds cannot overshoot the aggregate memory ceiling.
+        // Regular (non-heavy) prep caps outer concurrency by `(remaining_budget / 32 MiB) - 1`
+        // (min 1) so concurrent dense-index builds cannot overshoot the aggregate ceiling while
+        // leaving 32 MiB slack for tiny retained contracts.
         assert_eq!(
             storage_prep_wave_plan(false, false, 16, 16, 17, MAX_STORAGE_HEAL_FG_INDEX_BYTES),
-            (5, 1)
+            (4, 1)
         );
         assert_eq!(
             storage_prep_wave_plan(
@@ -4245,7 +4255,7 @@ mod tests {
                 17,
                 MAX_STORAGE_HEAL_PREFETCH_INDEX_BYTES
             ),
-            (2, 1)
+            (1, 1)
         );
         assert_eq!(
             storage_prep_wave_plan(false, false, 8, 16, 8, 10 * 1024 * 1024),
