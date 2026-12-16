@@ -4,9 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bytes::Bytes;
 use ethrex_rlp::error::RLPDecodeError;
 use ethrex_trie::{NodeHash, OrderedTrie};
-use rayon::iter::{
-    IndexedParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator, ParallelIterator,
-};
+use rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSlice, ParallelSliceMut};
 use serde::{Deserialize, Serialize};
 
 use ethrex_common::{
@@ -158,66 +156,60 @@ pub(crate) fn payload_pool() -> Option<&'static rayon::ThreadPool> {
     .as_ref()
 }
 
-fn hash_decoded_transaction_leaf(
-    index: usize,
-    raw: &[u8],
-    tx: &Transaction,
-    trie: &OrderedTrie,
-    leaf_buf: &mut Vec<u8>,
-    crypto: &ethrex_crypto::NativeCrypto,
-) -> NodeHash {
-    // Standard L1 transaction decoders strictly reject non-canonical RLP, so `raw` is already
-    // byte-identical to `tx.encode_canonical_to_vec()`. Avoid re-encoding every transaction on
-    // the `engine_newPayload` hot path, while keeping `with_canonical_bytes` for newer/L2 types.
-    let use_raw_canonical = matches!(
-        tx,
-        Transaction::LegacyTransaction(_)
-            | Transaction::EIP2930Transaction(_)
-            | Transaction::EIP1559Transaction(_)
-            | Transaction::EIP4844Transaction(_)
-            | Transaction::EIP7702Transaction(_)
-    );
-    if use_raw_canonical {
-        debug_assert_eq!(tx.encode_canonical_to_vec().as_slice(), raw);
-        trie.leaf_hash_into(index, raw, leaf_buf, crypto)
-    } else {
-        tx.with_canonical_bytes(|canonical| trie.leaf_hash_into(index, canonical, leaf_buf, crypto))
-    }
-}
+/// Chunk size for SIMD-batched transaction decoding and ordered-trie leaf hashing on
+/// [`payload_pool`]. 16 transactions produce up to 32 combined Keccak inputs (16 tx hashes +
+/// 16 ordered-trie leaf hashes) in shared Keccak-block-aligned buckets, saturating 8-way
+/// AVX-512 / 4-way AVX2 lanes while keeping 50–100 tx blocks spread across workers.
+const TX_DECODE_BATCH_CHUNK: usize = 16;
 
 /// Maximum retained byte capacity for each per-worker scratch buffer after decoding a
-/// transaction, so a single large-calldata outlier never permanently pins megabytes on
+/// transaction chunk, so a single large-calldata outlier never permanently pins megabytes on
 /// every `engine-payload-*` thread.
-const TX_DECODE_SCRATCH_MAX_RETAINED: usize = 64 * 1024;
-const TX_DECODE_SCRATCH_INIT_CAPACITY: usize = 2048;
+const TX_DECODE_SCRATCH_MAX_RETAINED: usize = 128 * 1024;
+const TX_DECODE_SCRATCH_INIT_CAPACITY: usize = 8192;
+const TX_DECODE_VEC_MAX_RETAINED: usize = TX_DECODE_BATCH_CHUNK * 2;
 
-/// Per-worker scratch buffers `(hex_buf, leaf_buf)` checked out once per Rayon chunk via
-/// `map_init` and recycled back into thread-local storage on drop (including during panic
-/// unwinding), with retained capacity capped at [`TX_DECODE_SCRATCH_MAX_RETAINED`].
+/// Per-worker scratch buffers checked out once per Rayon chunk via `for_each_init` and
+/// recycled back into thread-local storage on drop (including during panic unwinding), with
+/// retained capacities capped at [`TX_DECODE_SCRATCH_MAX_RETAINED`] / [`TX_DECODE_VEC_MAX_RETAINED`].
 struct TxDecodeScratch {
     hex_buf: Vec<u8>,
     leaf_buf: Vec<u8>,
+    tx_scratch: Vec<Result<Transaction, RLPDecodeError>>,
+    decoded_scratch: Vec<Result<ethrex_common::DecodedTransactionRlp, RLPDecodeError>>,
+}
+
+struct TxDecodeScratchSlot {
+    hex_buf: Vec<u8>,
+    leaf_buf: Vec<u8>,
+    tx_scratch: Vec<Result<Transaction, RLPDecodeError>>,
+    decoded_scratch: Vec<Result<ethrex_common::DecodedTransactionRlp, RLPDecodeError>>,
 }
 
 std::thread_local! {
-    static TX_DECODE_SCRATCH: std::cell::RefCell<Option<(Vec<u8>, Vec<u8>)>> =
+    static TX_DECODE_SCRATCH: std::cell::RefCell<Option<TxDecodeScratchSlot>> =
         const { std::cell::RefCell::new(None) };
 }
 
 impl TxDecodeScratch {
     #[inline]
     fn take() -> Self {
-        let (hex_buf, leaf_buf) = TX_DECODE_SCRATCH
+        let slot = TX_DECODE_SCRATCH
             .try_with(|cell| cell.borrow_mut().take())
             .ok()
             .flatten()
-            .unwrap_or_else(|| {
-                (
-                    Vec::with_capacity(TX_DECODE_SCRATCH_INIT_CAPACITY),
-                    Vec::with_capacity(TX_DECODE_SCRATCH_INIT_CAPACITY),
-                )
+            .unwrap_or_else(|| TxDecodeScratchSlot {
+                hex_buf: Vec::with_capacity(TX_DECODE_SCRATCH_INIT_CAPACITY),
+                leaf_buf: Vec::with_capacity(TX_DECODE_SCRATCH_INIT_CAPACITY),
+                tx_scratch: Vec::with_capacity(TX_DECODE_BATCH_CHUNK),
+                decoded_scratch: Vec::with_capacity(TX_DECODE_BATCH_CHUNK),
             });
-        Self { hex_buf, leaf_buf }
+        Self {
+            hex_buf: slot.hex_buf,
+            leaf_buf: slot.leaf_buf,
+            tx_scratch: slot.tx_scratch,
+            decoded_scratch: slot.decoded_scratch,
+        }
     }
 }
 
@@ -225,16 +217,26 @@ impl Drop for TxDecodeScratch {
     fn drop(&mut self) {
         self.hex_buf.clear();
         self.leaf_buf.clear();
+        self.tx_scratch.clear();
+        self.decoded_scratch.clear();
         if self.hex_buf.capacity() > TX_DECODE_SCRATCH_MAX_RETAINED {
             self.hex_buf = Vec::with_capacity(TX_DECODE_SCRATCH_INIT_CAPACITY);
         }
         if self.leaf_buf.capacity() > TX_DECODE_SCRATCH_MAX_RETAINED {
             self.leaf_buf = Vec::with_capacity(TX_DECODE_SCRATCH_INIT_CAPACITY);
         }
-        let recycled = (
-            std::mem::take(&mut self.hex_buf),
-            std::mem::take(&mut self.leaf_buf),
-        );
+        if self.tx_scratch.capacity() > TX_DECODE_VEC_MAX_RETAINED {
+            self.tx_scratch = Vec::with_capacity(TX_DECODE_BATCH_CHUNK);
+        }
+        if self.decoded_scratch.capacity() > TX_DECODE_VEC_MAX_RETAINED {
+            self.decoded_scratch = Vec::with_capacity(TX_DECODE_BATCH_CHUNK);
+        }
+        let recycled = TxDecodeScratchSlot {
+            hex_buf: std::mem::take(&mut self.hex_buf),
+            leaf_buf: std::mem::take(&mut self.leaf_buf),
+            tx_scratch: std::mem::take(&mut self.tx_scratch),
+            decoded_scratch: std::mem::take(&mut self.decoded_scratch),
+        };
         let _ = TX_DECODE_SCRATCH.try_with(|cell| {
             let mut slot = cell.borrow_mut();
             if slot.is_none() {
@@ -244,8 +246,119 @@ impl Drop for TxDecodeScratch {
     }
 }
 
-/// Decoded payload transaction list, transactions root, optional withdrawals root, and exact
-/// summed transaction RLP payload byte length (when it does not overflow `usize`).
+#[allow(clippy::too_many_arguments)]
+fn decode_encoded_tx_chunk(
+    base_index: usize,
+    encoded_chunk: &[EncodedTransaction],
+    leaf_chunk: &mut [NodeHash],
+    decoded_chunk: &mut [Option<Result<ethrex_common::DecodedTransactionRlp, RLPDecodeError>>],
+    trie: &OrderedTrie,
+    scratch: &mut TxDecodeScratch,
+    has_err: &AtomicBool,
+    crypto: &ethrex_crypto::NativeCrypto,
+) {
+    use ethrex_common::DecodedTransactionRlp;
+
+    let chunk_len = encoded_chunk.len();
+    let mut trie_indices = [0usize; TX_DECODE_BATCH_CHUNK];
+    let mut raws: [&[u8]; TX_DECODE_BATCH_CHUNK] = [&[]; TX_DECODE_BATCH_CHUNK];
+    for (j, enc) in encoded_chunk.iter().enumerate() {
+        trie_indices[j] = base_index + j;
+        raws[j] = enc.0.as_ref();
+    }
+    DecodedTransactionRlp::decode_canonical_chunk_with_ordered_leaves(
+        &trie_indices[..chunk_len],
+        &raws[..chunk_len],
+        trie,
+        crypto,
+        &mut scratch.leaf_buf,
+        &mut scratch.tx_scratch,
+        &mut scratch.decoded_scratch,
+        &mut leaf_chunk[..chunk_len],
+    );
+
+    for (j, res) in scratch.decoded_scratch.drain(..).enumerate() {
+        if res.is_err() {
+            has_err.store(true, Ordering::Relaxed);
+        }
+        decoded_chunk[j] = Some(res);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_hex_tx_chunk(
+    base_index: usize,
+    hex_chunk: &[Cow<'_, str>],
+    leaf_chunk: &mut [NodeHash],
+    decoded_chunk: &mut [Option<Result<ethrex_common::DecodedTransactionRlp, TxDecodeError>>],
+    trie: &OrderedTrie,
+    scratch: &mut TxDecodeScratch,
+    has_bad_hex: &AtomicBool,
+    has_err: &AtomicBool,
+    crypto: &ethrex_crypto::NativeCrypto,
+) {
+    use ethrex_common::DecodedTransactionRlp;
+
+    if has_bad_hex.load(Ordering::Relaxed) {
+        return;
+    }
+
+    scratch.hex_buf.clear();
+    let mut valid_slots = [(0usize, 0usize, 0usize); TX_DECODE_BATCH_CHUNK];
+    let mut valid_count = 0usize;
+
+    for (j, tx_hex) in hex_chunk.iter().enumerate() {
+        match serde_utils::decode_hex_append(tx_hex.as_ref(), &mut scratch.hex_buf) {
+            Ok(range) => {
+                valid_slots[valid_count] = (j, range.start, range.end);
+                valid_count += 1;
+            }
+            Err(_) => {
+                has_bad_hex.store(true, Ordering::Relaxed);
+                has_err.store(true, Ordering::Relaxed);
+                decoded_chunk[j] = Some(Err(TxDecodeError::BadHex));
+            }
+        }
+    }
+
+    if valid_count == 0 || has_bad_hex.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let mut trie_indices = [0usize; TX_DECODE_BATCH_CHUNK];
+    let mut raws: [&[u8]; TX_DECODE_BATCH_CHUNK] = [&[]; TX_DECODE_BATCH_CHUNK];
+    for k in 0..valid_count {
+        let (j, start, end) = valid_slots[k];
+        trie_indices[k] = base_index + j;
+        raws[k] = &scratch.hex_buf[start..end];
+    }
+    let mut local_leaves = [NodeHash::default(); TX_DECODE_BATCH_CHUNK];
+    DecodedTransactionRlp::decode_canonical_chunk_with_ordered_leaves(
+        &trie_indices[..valid_count],
+        &raws[..valid_count],
+        trie,
+        crypto,
+        &mut scratch.leaf_buf,
+        &mut scratch.tx_scratch,
+        &mut scratch.decoded_scratch,
+        &mut local_leaves[..valid_count],
+    );
+
+    for (k, res) in scratch.decoded_scratch.drain(..).enumerate() {
+        let (j, _, _) = valid_slots[k];
+        match res {
+            Ok(decoded_tx) => {
+                leaf_chunk[j] = local_leaves[k];
+                decoded_chunk[j] = Some(Ok(decoded_tx));
+            }
+            Err(err) => {
+                has_err.store(true, Ordering::Relaxed);
+                decoded_chunk[j] = Some(Err(TxDecodeError::BadRlp(err)));
+            }
+        }
+    }
+}
+
 /// Decoded payload transaction list (with structurally verified RLP length), transactions root,
 /// and optional withdrawals root.
 pub(crate) type DecodedPayloadBody = (ethrex_common::VerifiedTxRlpVec, H256, Option<H256>);
@@ -269,22 +382,37 @@ fn decode_transactions_and_withdrawals_root(
         Some(pool) if encoded_transactions.len() >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL => pool,
         _ => {
             let trie = OrderedTrie::new(encoded_transactions.len());
-            let mut transactions = VerifiedTxRlpVec::with_capacity(encoded_transactions.len());
-            let mut leaf_hashes = Vec::with_capacity(encoded_transactions.len());
+            let mut leaf_hashes = vec![NodeHash::default(); encoded_transactions.len()];
+            let mut decoded: Vec<Option<Result<DecodedTransactionRlp, RLPDecodeError>>> =
+                (0..encoded_transactions.len()).map(|_| None).collect();
+            let has_err = AtomicBool::new(false);
             let mut scratch = TxDecodeScratch::take();
-            for (index, encoded_tx) in encoded_transactions.iter().enumerate() {
-                let raw = encoded_tx.0.as_ref();
-                let decoded_tx = DecodedTransactionRlp::decode_canonical_seeded(raw, crypto)?;
-                let leaf_hash = hash_decoded_transaction_leaf(
-                    index,
-                    raw,
-                    decoded_tx.tx(),
+            for (chunk_idx, ((enc_chunk, leaf_chunk), dec_chunk)) in encoded_transactions
+                .chunks(TX_DECODE_BATCH_CHUNK)
+                .zip(leaf_hashes.chunks_mut(TX_DECODE_BATCH_CHUNK))
+                .zip(decoded.chunks_mut(TX_DECODE_BATCH_CHUNK))
+                .enumerate()
+            {
+                decode_encoded_tx_chunk(
+                    chunk_idx * TX_DECODE_BATCH_CHUNK,
+                    enc_chunk,
+                    leaf_chunk,
+                    dec_chunk,
                     &trie,
-                    &mut scratch.leaf_buf,
+                    &mut scratch,
+                    &has_err,
                     crypto,
                 );
-                leaf_hashes.push(leaf_hash);
-                transactions.push(decoded_tx);
+                if has_err.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            let mut transactions = VerifiedTxRlpVec::with_capacity(encoded_transactions.len());
+            for slot in decoded {
+                let Some(decoded_tx) = slot else {
+                    unreachable!("every slot prior to first error was populated");
+                };
+                transactions.push(decoded_tx?);
             }
             let transactions_root = trie.root(&leaf_hashes, crypto);
             let withdrawals_root = withdrawals.map(|w| compute_withdrawals_root(w, crypto));
@@ -293,36 +421,33 @@ fn decode_transactions_and_withdrawals_root(
     };
     let trie = OrderedTrie::new(encoded_transactions.len());
     let has_err = AtomicBool::new(false);
-    let decode_par = || -> (Vec<Result<DecodedTransactionRlp, RLPDecodeError>>, Option<H256>) {
+    let decode_par = || -> (
+        Vec<Option<Result<DecodedTransactionRlp, RLPDecodeError>>>,
+        Option<H256>,
+    ) {
         let mut leaf_hashes = vec![NodeHash::default(); encoded_transactions.len()];
-        let decoded: Vec<Result<DecodedTransactionRlp, RLPDecodeError>> = encoded_transactions
-            .par_iter()
-            .zip(leaf_hashes.par_iter_mut())
+        let mut decoded: Vec<Option<Result<DecodedTransactionRlp, RLPDecodeError>>> =
+            (0..encoded_transactions.len()).map(|_| None).collect();
+        encoded_transactions
+            .par_chunks(TX_DECODE_BATCH_CHUNK)
+            .zip(leaf_hashes.par_chunks_mut(TX_DECODE_BATCH_CHUNK))
+            .zip(decoded.par_chunks_mut(TX_DECODE_BATCH_CHUNK))
             .enumerate()
-            .map_init(
+            .for_each_init(
                 TxDecodeScratch::take,
-                |scratch, (index, (encoded_tx, leaf_slot))| {
-                    let raw = encoded_tx.0.as_ref();
-                    let decoded_tx =
-                        match DecodedTransactionRlp::decode_canonical_seeded(raw, crypto) {
-                            Ok(tx) => tx,
-                            Err(err) => {
-                                has_err.store(true, Ordering::Relaxed);
-                                return Err(err);
-                            }
-                        };
-                    *leaf_slot = hash_decoded_transaction_leaf(
-                        index,
-                        raw,
-                        decoded_tx.tx(),
+                |scratch, (chunk_idx, ((enc_chunk, leaf_chunk), dec_chunk))| {
+                    decode_encoded_tx_chunk(
+                        chunk_idx * TX_DECODE_BATCH_CHUNK,
+                        enc_chunk,
+                        leaf_chunk,
+                        dec_chunk,
                         &trie,
-                        &mut scratch.leaf_buf,
+                        scratch,
+                        &has_err,
                         crypto,
                     );
-                    Ok(decoded_tx)
                 },
-            )
-            .collect();
+            );
         let tx_root = (!has_err.load(Ordering::Relaxed)).then(|| trie.root(&leaf_hashes, crypto));
         (decoded, tx_root)
     };
@@ -336,7 +461,10 @@ fn decode_transactions_and_withdrawals_root(
             (decoded_res, root)
         };
     let mut transactions = VerifiedTxRlpVec::with_capacity(decoded.len());
-    for decoded_tx in decoded {
+    for slot in decoded {
+        let Some(decoded_tx) = slot else {
+            unreachable!("every transaction slot is populated by decode_par");
+        };
         transactions.push(decoded_tx?);
     }
     let Some(transactions_root) = transactions_root else {
@@ -424,7 +552,7 @@ where
         where
             A: serde::de::SeqAccess<'de>,
         {
-            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(128));
             while let Some(BorrowedCowStr(s)) = seq.next_element()? {
                 out.push(s);
             }
@@ -582,42 +710,51 @@ pub(crate) fn decode_hex_transactions_and_withdrawals_root(
         Some(pool) if hex_transactions.len() >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL => pool,
         _ => {
             let trie = OrderedTrie::new(hex_transactions.len());
-            let mut transactions = VerifiedTxRlpVec::with_capacity(hex_transactions.len());
-            let mut leaf_hashes = Vec::with_capacity(hex_transactions.len());
-            let mut first_rlp_err: Option<RLPDecodeError> = None;
+            let mut leaf_hashes = vec![NodeHash::default(); hex_transactions.len()];
+            let mut decoded: Vec<Option<Result<DecodedTransactionRlp, TxDecodeError>>> =
+                (0..hex_transactions.len()).map(|_| None).collect();
+            let has_bad_hex = AtomicBool::new(false);
+            let has_err = AtomicBool::new(false);
             let mut scratch = TxDecodeScratch::take();
-            for (index, tx_hex) in hex_transactions.iter().enumerate() {
-                if serde_utils::decode_hex_into(tx_hex.as_ref(), &mut scratch.hex_buf).is_err() {
-                    return Err(TxDecodeError::BadHex);
-                }
-                if first_rlp_err.is_some() {
-                    // Keep validating remaining hex strings so any BadHex error still
-                    // takes precedence over BadRlp (matching serde-before-RLP order).
+            for (chunk_idx, ((hex_chunk, leaf_chunk), dec_chunk)) in hex_transactions
+                .chunks(TX_DECODE_BATCH_CHUNK)
+                .zip(leaf_hashes.chunks_mut(TX_DECODE_BATCH_CHUNK))
+                .zip(decoded.chunks_mut(TX_DECODE_BATCH_CHUNK))
+                .enumerate()
+            {
+                if has_err.load(Ordering::Relaxed) {
+                    // Keep validating remaining hex strings so any BadHex error still takes
+                    // precedence over BadRlp (matching serde-before-RLP order).
+                    for tx_hex in hex_chunk {
+                        if serde_utils::decode_hex_into(tx_hex.as_ref(), &mut scratch.hex_buf)
+                            .is_err()
+                        {
+                            return Err(TxDecodeError::BadHex);
+                        }
+                    }
                     continue;
                 }
-                match DecodedTransactionRlp::decode_canonical_seeded(
-                    scratch.hex_buf.as_slice(),
+                decode_hex_tx_chunk(
+                    chunk_idx * TX_DECODE_BATCH_CHUNK,
+                    hex_chunk,
+                    leaf_chunk,
+                    dec_chunk,
+                    &trie,
+                    &mut scratch,
+                    &has_bad_hex,
+                    &has_err,
                     crypto,
-                ) {
-                    Ok(decoded_tx) => {
-                        let leaf_hash = hash_decoded_transaction_leaf(
-                            index,
-                            scratch.hex_buf.as_slice(),
-                            decoded_tx.tx(),
-                            &trie,
-                            &mut scratch.leaf_buf,
-                            crypto,
-                        );
-                        leaf_hashes.push(leaf_hash);
-                        transactions.push(decoded_tx);
-                    }
-                    Err(err) => {
-                        first_rlp_err = Some(err);
-                    }
+                );
+                if has_bad_hex.load(Ordering::Relaxed) {
+                    return Err(TxDecodeError::BadHex);
                 }
             }
-            if let Some(err) = first_rlp_err {
-                return Err(TxDecodeError::BadRlp(err));
+            let mut transactions = VerifiedTxRlpVec::with_capacity(hex_transactions.len());
+            for slot in decoded {
+                let Some(decoded_tx) = slot else {
+                    unreachable!("every slot prior to first error was populated");
+                };
+                transactions.push(decoded_tx?);
             }
             let withdrawals_root = withdrawals.map(|w| compute_withdrawals_root(w, crypto));
             return Ok((
@@ -631,43 +768,34 @@ pub(crate) fn decode_hex_transactions_and_withdrawals_root(
     let trie = OrderedTrie::new(hex_transactions.len());
     let has_bad_hex = AtomicBool::new(false);
     let has_err = AtomicBool::new(false);
-    let decode_par = || -> (Vec<Result<DecodedTransactionRlp, TxDecodeError>>, Option<H256>) {
+    let decode_par = || -> (
+        Vec<Option<Result<DecodedTransactionRlp, TxDecodeError>>>,
+        Option<H256>,
+    ) {
         let mut leaf_hashes = vec![NodeHash::default(); hex_transactions.len()];
-        let decoded: Vec<Result<DecodedTransactionRlp, TxDecodeError>> = hex_transactions
-            .par_iter()
-            .zip(leaf_hashes.par_iter_mut())
+        let mut decoded: Vec<Option<Result<DecodedTransactionRlp, TxDecodeError>>> =
+            (0..hex_transactions.len()).map(|_| None).collect();
+        hex_transactions
+            .par_chunks(TX_DECODE_BATCH_CHUNK)
+            .zip(leaf_hashes.par_chunks_mut(TX_DECODE_BATCH_CHUNK))
+            .zip(decoded.par_chunks_mut(TX_DECODE_BATCH_CHUNK))
             .enumerate()
-            .map_init(
+            .for_each_init(
                 TxDecodeScratch::take,
-                |scratch, (index, (tx_hex, leaf_slot))| {
-                    if serde_utils::decode_hex_into(tx_hex.as_ref(), &mut scratch.hex_buf).is_err()
-                    {
-                        has_bad_hex.store(true, Ordering::Relaxed);
-                        has_err.store(true, Ordering::Relaxed);
-                        return Err(TxDecodeError::BadHex);
-                    }
-                    let decoded_tx = match DecodedTransactionRlp::decode_canonical_seeded(
-                        scratch.hex_buf.as_slice(),
-                        crypto,
-                    ) {
-                        Ok(tx) => tx,
-                        Err(err) => {
-                            has_err.store(true, Ordering::Relaxed);
-                            return Err(TxDecodeError::BadRlp(err));
-                        }
-                    };
-                    *leaf_slot = hash_decoded_transaction_leaf(
-                        index,
-                        scratch.hex_buf.as_slice(),
-                        decoded_tx.tx(),
+                |scratch, (chunk_idx, ((hex_chunk, leaf_chunk), dec_chunk))| {
+                    decode_hex_tx_chunk(
+                        chunk_idx * TX_DECODE_BATCH_CHUNK,
+                        hex_chunk,
+                        leaf_chunk,
+                        dec_chunk,
                         &trie,
-                        &mut scratch.leaf_buf,
+                        scratch,
+                        &has_bad_hex,
+                        &has_err,
                         crypto,
                     );
-                    Ok(decoded_tx)
                 },
-            )
-            .collect();
+            );
         let tx_root = (!has_err.load(Ordering::Relaxed)).then(|| trie.root(&leaf_hashes, crypto));
         (decoded, tx_root)
     };
@@ -689,7 +817,10 @@ pub(crate) fn decode_hex_transactions_and_withdrawals_root(
     }
 
     let mut transactions = VerifiedTxRlpVec::with_capacity(decoded.len());
-    for decoded_tx in decoded {
+    for slot in decoded {
+        let Some(decoded_tx) = slot else {
+            unreachable!("every transaction slot is populated by decode_par");
+        };
         transactions.push(decoded_tx?);
     }
     let Some(transactions_root) = transactions_root else {
@@ -1544,13 +1675,13 @@ mod test {
         );
         TX_DECODE_SCRATCH.with(|cell| {
             let slot = cell.borrow();
-            let (hex_buf, leaf_buf) = slot.as_ref().expect("scratch recycled into TLS slot");
+            let s = slot.as_ref().expect("scratch recycled into TLS slot");
             assert!(
-                hex_buf.capacity() <= TX_DECODE_SCRATCH_MAX_RETAINED,
+                s.hex_buf.capacity() <= TX_DECODE_SCRATCH_MAX_RETAINED,
                 "hex_buf capacity should be capped after oversized tx"
             );
             assert!(
-                leaf_buf.capacity() <= TX_DECODE_SCRATCH_MAX_RETAINED,
+                s.leaf_buf.capacity() <= TX_DECODE_SCRATCH_MAX_RETAINED,
                 "leaf_buf capacity should be capped after oversized tx"
             );
         });
@@ -1564,24 +1695,230 @@ mod test {
             scratch
                 .leaf_buf
                 .resize(TX_DECODE_SCRATCH_MAX_RETAINED + 8192, 0xbb);
+            scratch.tx_scratch.reserve(TX_DECODE_VEC_MAX_RETAINED + 16);
+            scratch.tx_scratch.push(Err(RLPDecodeError::InvalidLength));
+            scratch
+                .decoded_scratch
+                .reserve(TX_DECODE_VEC_MAX_RETAINED + 16);
+            scratch
+                .decoded_scratch
+                .push(Err(RLPDecodeError::InvalidLength));
             panic!("simulated unwind");
         });
         assert!(unwound.is_err());
         TX_DECODE_SCRATCH.with(|cell| {
             let slot = cell.borrow();
-            let (hex_buf, leaf_buf) = slot
+            let s = slot
                 .as_ref()
                 .expect("scratch recycled into TLS slot on unwind");
-            assert!(hex_buf.is_empty());
-            assert!(leaf_buf.is_empty());
+            assert!(s.hex_buf.is_empty());
+            assert!(s.leaf_buf.is_empty());
+            assert!(s.tx_scratch.is_empty());
+            assert!(s.decoded_scratch.is_empty());
             assert!(
-                hex_buf.capacity() <= TX_DECODE_SCRATCH_MAX_RETAINED,
+                s.hex_buf.capacity() <= TX_DECODE_SCRATCH_MAX_RETAINED,
                 "hex_buf capacity must be capped even after panic unwind"
             );
             assert!(
-                leaf_buf.capacity() <= TX_DECODE_SCRATCH_MAX_RETAINED,
+                s.leaf_buf.capacity() <= TX_DECODE_SCRATCH_MAX_RETAINED,
                 "leaf_buf capacity must be capped even after panic unwind"
             );
+            assert!(
+                s.tx_scratch.capacity() <= TX_DECODE_VEC_MAX_RETAINED,
+                "tx_scratch capacity must be capped even after panic unwind"
+            );
+            assert!(
+                s.decoded_scratch.capacity() <= TX_DECODE_VEC_MAX_RETAINED,
+                "decoded_scratch capacity must be capped even after panic unwind"
+            );
         });
+    }
+
+    #[test]
+    fn batched_decode_matches_scalar_across_tx_types_and_preserves_error_precedence() {
+        let crypto = &ethrex_crypto::NativeCrypto;
+        let to = ethrex_common::types::TxKind::Call(Address::repeat_byte(0x42));
+        let sample_txs = [
+            Transaction::LegacyTransaction(ethrex_common::types::LegacyTransaction {
+                nonce: 1,
+                gas_price: 20_000_000_000u64.into(),
+                gas: 21_000,
+                to: to.clone(),
+                value: U256::from(100),
+                data: Bytes::from(vec![0x11; 4]),
+                v: U256::from(27),
+                r: U256::from(1),
+                s: U256::from(2),
+                ..Default::default()
+            }),
+            Transaction::EIP2930Transaction(ethrex_common::types::EIP2930Transaction {
+                chain_id: 1,
+                nonce: 2,
+                gas_price: 20_000_000_000u64.into(),
+                gas_limit: 50_000,
+                to: to.clone(),
+                value: U256::from(200),
+                data: Bytes::from(vec![0x22; 140]),
+                signature_r: U256::from(3),
+                signature_s: U256::from(4),
+                ..Default::default()
+            }),
+            Transaction::EIP1559Transaction(ethrex_common::types::EIP1559Transaction {
+                chain_id: 1,
+                nonce: 3,
+                max_priority_fee_per_gas: 1_000_000_000,
+                max_fee_per_gas: 30_000_000_000,
+                gas_limit: 120_000,
+                to: to.clone(),
+                value: U256::from(300),
+                data: Bytes::from(vec![0x33; 320]),
+                signature_r: U256::from(5),
+                signature_s: U256::from(6),
+                ..Default::default()
+            }),
+            Transaction::EIP4844Transaction(ethrex_common::types::EIP4844Transaction {
+                chain_id: 1,
+                nonce: 4,
+                max_priority_fee_per_gas: 1_000_000_000,
+                max_fee_per_gas: 30_000_000_000,
+                gas: 150_000,
+                to: Address::repeat_byte(0x42),
+                value: U256::from(400),
+                data: Bytes::from(vec![0x44; 80]),
+                max_fee_per_blob_gas: U256::from(1000),
+                blob_versioned_hashes: vec![H256::repeat_byte(0x01)],
+                signature_r: U256::from(7),
+                signature_s: U256::from(8),
+                ..Default::default()
+            }),
+            Transaction::EIP7702Transaction(ethrex_common::types::EIP7702Transaction {
+                chain_id: 1,
+                nonce: 5,
+                max_priority_fee_per_gas: 1_000_000_000,
+                max_fee_per_gas: 30_000_000_000,
+                gas_limit: 200_000,
+                to: Address::repeat_byte(0x42),
+                value: U256::from(500),
+                data: Bytes::from(vec![0x55; 1400]), // > 1024-byte scalar outlier
+                signature_r: U256::from(9),
+                signature_s: U256::from(10),
+                ..Default::default()
+            }),
+            Transaction::FeeTokenTransaction(ethrex_common::types::FeeTokenTransaction {
+                chain_id: 1,
+                nonce: 6,
+                max_priority_fee_per_gas: 1_000_000_000,
+                max_fee_per_gas: 30_000_000_000,
+                gas_limit: 100_000,
+                to: to.clone(),
+                value: U256::from(600),
+                data: Bytes::from(vec![0x66; 60]),
+                fee_token: Address::repeat_byte(0x99),
+                signature_r: U256::from(11),
+                signature_s: U256::from(12),
+                ..Default::default()
+            }),
+            Transaction::PrivilegedL2Transaction(ethrex_common::types::PrivilegedL2Transaction {
+                chain_id: 1,
+                nonce: 7,
+                max_priority_fee_per_gas: 1_000_000_000,
+                max_fee_per_gas: 30_000_000_000,
+                gas_limit: 100_000,
+                to,
+                value: U256::from(700),
+                data: Bytes::from(vec![0x77; 60]),
+                from: Address::repeat_byte(0xaa),
+                ..Default::default()
+            }),
+        ];
+
+        // Cover serial single-chunk (7), serial multi-chunk (17, 31), and parallel (32, 33, 49).
+        for count in [7usize, 17, 31, 32, 33, 49] {
+            let expected_txs: Vec<Transaction> = (0..count)
+                .map(|i| sample_txs[i % sample_txs.len()].clone())
+                .collect();
+            let raw_vecs: Vec<Vec<u8>> = expected_txs
+                .iter()
+                .map(|tx| tx.encode_canonical_to_vec())
+                .collect();
+            let hex_strings: Vec<String> = raw_vecs
+                .iter()
+                .map(|raw| format!("0x{}", hex::encode(raw)))
+                .collect();
+            let borrowed_hex: Vec<Cow<'_, str>> = hex_strings
+                .iter()
+                .map(|s| Cow::Borrowed(s.as_str()))
+                .collect();
+
+            let (decoded, tx_root, _) =
+                decode_hex_transactions_and_withdrawals_root(&borrowed_hex, None).unwrap();
+            let decoded_txs = decoded.into_transactions();
+            assert_eq!(decoded_txs.len(), count);
+            for (i, (got, raw)) in decoded_txs.iter().zip(raw_vecs.iter()).enumerate() {
+                let scalar_tx = Transaction::decode_canonical_seeded(raw, crypto).unwrap();
+                assert_eq!(got, &scalar_tx, "tx mismatch count={count} i={i}");
+                // Directly assert inner_hash was eagerly seeded (not lazily computed) on every
+                // cached transaction variant.
+                let seeded_hash = match got {
+                    Transaction::LegacyTransaction(t) => t.inner_hash.get().copied(),
+                    Transaction::EIP2930Transaction(t) => t.inner_hash.get().copied(),
+                    Transaction::EIP1559Transaction(t) => t.inner_hash.get().copied(),
+                    Transaction::EIP4844Transaction(t) => t.inner_hash.get().copied(),
+                    Transaction::EIP7702Transaction(t) => t.inner_hash.get().copied(),
+                    Transaction::FeeTokenTransaction(t) => t.inner_hash.get().copied(),
+                    Transaction::FrameTransaction(t) => t.inner_hash.get().copied(),
+                    Transaction::PrivilegedL2Transaction(_) => None,
+                };
+                if !matches!(got, Transaction::PrivilegedL2Transaction(_)) {
+                    assert_eq!(
+                        seeded_hash,
+                        Some(scalar_tx.hash(crypto)),
+                        "inner_hash must be eagerly seeded with exact digest for count={count} i={i}"
+                    );
+                }
+            }
+            assert_eq!(
+                tx_root,
+                ethrex_common::types::compute_transactions_root(&expected_txs, crypto),
+                "transactions_root mismatch count={count}"
+            );
+        }
+
+        // Verify BadHex-before-BadRlp AND exact first-BadRlp precedence across chunk boundaries
+        // (16) and parallel threshold (32).
+        let valid_hex = format!("0x{}", hex::encode(sample_txs[0].encode_canonical_to_vec()));
+        let bad_rlp_a = "0x00"; // Invalid transaction type 0
+        let bad_rlp_b = "0x02c0"; // Truncated/invalid EIP-1559 RLP
+        let expected_err_a = Transaction::decode_canonical(&[0x00]).unwrap_err();
+        let expected_err_b = Transaction::decode_canonical(&[0x02, 0xc0]).unwrap_err();
+        assert_ne!(
+            format!("{expected_err_a:?}"),
+            format!("{expected_err_b:?}"),
+            "distinct RLP errors required to verify first-error ordering"
+        );
+
+        for total in [17usize, 31, 32, 33, 49] {
+            let mut mixed: Vec<Cow<'_, str>> = vec![Cow::Borrowed(valid_hex.as_str()); total];
+            mixed[1] = Cow::Borrowed(bad_rlp_a);
+            mixed[total - 2] = Cow::Borrowed(bad_rlp_b);
+            mixed[total - 1] = Cow::Borrowed("0xzz"); // invalid hex in final chunk
+            let err = decode_hex_transactions_and_withdrawals_root(&mixed, None).unwrap_err();
+            assert!(
+                matches!(err, TxDecodeError::BadHex),
+                "expected BadHex precedence over earlier BadRlp for total={total}, got {err:?}"
+            );
+
+            // Remove BadHex: must report the exact FIRST BadRlp (bad_rlp_a at idx 1, not bad_rlp_b).
+            mixed[total - 1] = Cow::Borrowed(valid_hex.as_str());
+            let err = decode_hex_transactions_and_withdrawals_root(&mixed, None).unwrap_err();
+            match err {
+                TxDecodeError::BadRlp(got_err) => assert_eq!(
+                    format!("{got_err:?}"),
+                    format!("{expected_err_a:?}"),
+                    "expected earliest BadRlp error for total={total}"
+                ),
+                other => panic!("expected BadRlp for total={total}, got {other:?}"),
+            }
+        }
     }
 }

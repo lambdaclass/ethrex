@@ -690,13 +690,30 @@ pub fn push_hex_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
 /// Decodes a hex string (stripping any leading `"0x"` prefixes, matching
 /// [`vec_u8::deserialize`]) into `out` using SIMD, reusing `out`'s allocation.
 pub fn decode_hex_into(hex_str: &str, out: &mut Vec<u8>) -> Result<(), hex_simd::Error> {
-    let stripped = hex_str.trim_start_matches("0x").as_bytes();
     out.clear();
+    decode_hex_append(hex_str, out).map(|_| ())
+}
+
+/// Appends the SIMD-decoded bytes of `hex_str` (stripping any leading `"0x"` prefixes)
+/// onto `out`, returning the appended byte range `start..end`. Leaves `out` truncated back
+/// to its original length on error.
+pub fn decode_hex_append(
+    hex_str: &str,
+    out: &mut Vec<u8>,
+) -> Result<core::ops::Range<usize>, hex_simd::Error> {
+    let stripped = hex_str.trim_start_matches("0x").as_bytes();
+    let start = out.len();
     if stripped.len() & 1 != 0 {
-        return hex_simd::decode_to_vec(stripped).map(|_| ());
+        return hex_simd::decode_to_vec(stripped).map(|_| start..start);
     }
-    out.resize(stripped.len() / 2, 0);
-    hex_simd::decode(stripped, hex_simd::Out::from_slice(out.as_mut_slice())).map(|_| ())
+    let decoded_len = stripped.len() / 2;
+    let end = start + decoded_len;
+    out.resize(end, 0);
+    if let Err(err) = hex_simd::decode(stripped, hex_simd::Out::from_slice(&mut out[start..end])) {
+        out.truncate(start);
+        return Err(err);
+    }
+    Ok(start..end)
 }
 
 /// Encodes `bytes` into a `"0x"`-prefixed lowercase hex `String` in a single allocation using SIMD.

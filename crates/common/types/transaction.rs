@@ -2638,6 +2638,258 @@ impl Transaction {
         Ok(tx)
     }
 
+    /// Seeds `inner_hash` and probes `GLOBAL_SIGNER_CACHE` / seeds `verified_digest` from a
+    /// precomputed hash computed directly over this transaction's canonical `raw` bytes inside
+    /// [`Self::decode_canonical_chunk_with_ordered_leaves`].
+    #[inline]
+    fn seed_standard_l1_from_hash(&self, tx_hash: H256, crypto: &dyn Crypto) {
+        let seeded = match self {
+            Transaction::LegacyTransaction(inner) => {
+                let _ = inner.inner_hash.get_or_init(|| tx_hash);
+                true
+            }
+            Transaction::EIP2930Transaction(inner) => {
+                let _ = inner.inner_hash.get_or_init(|| tx_hash);
+                true
+            }
+            Transaction::EIP1559Transaction(inner) => {
+                let _ = inner.inner_hash.get_or_init(|| tx_hash);
+                true
+            }
+            Transaction::EIP4844Transaction(inner) => {
+                let _ = inner.inner_hash.get_or_init(|| tx_hash);
+                true
+            }
+            Transaction::EIP7702Transaction(inner) => {
+                let _ = inner.inner_hash.get_or_init(|| tx_hash);
+                true
+            }
+            _ => false,
+        };
+        if seeded
+            && crypto.uses_global_recovery_cache()
+            && !self.seed_sender_from_global_cache_inner(tx_hash)
+        {
+            self.seed_verified_digest(tx_hash);
+        }
+    }
+
+    /// Batch variant of [`Self::decode_canonical_seeded`] that decodes every raw canonical
+    /// transaction slice in `raws`, packs their ordered-trie leaves into `leaf_buf`, and
+    /// hashes BOTH the standard L1 transaction hashes AND the ordered-trie leaf hashes in a
+    /// single Keccak-block-bucketed SIMD pass (`crypto.keccak256_batch`).
+    ///
+    /// Keeping decode and hash seeding together inside `ethrex-common` preserves the
+    /// cryptographic binding between each transaction's cached hash / signer-cache lookup and
+    /// its decoded canonical bytes. For every `Ok(_)` entry pushed to `out`, the corresponding
+    /// `leaf_out` slot is populated with its ordered-trie leaf hash; slots for `Err(_)` entries
+    /// are left untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_canonical_chunk_with_ordered_leaves(
+        trie_indices: &[usize],
+        raws: &[&[u8]],
+        trie: &ethrex_trie::OrderedTrie,
+        crypto: &dyn Crypto,
+        leaf_buf: &mut Vec<u8>,
+        out: &mut Vec<Result<Self, ethrex_rlp::error::RLPDecodeError>>,
+        leaf_out: &mut [ethrex_trie::NodeHash],
+    ) {
+        assert_eq!(trie_indices.len(), raws.len());
+        assert_eq!(trie_indices.len(), leaf_out.len());
+        out.clear();
+        out.reserve(raws.len());
+
+        let allow_tx_cache = Self::crypto_allows_tx_cache(crypto);
+        if !crypto.supports_keccak256_batch() || raws.is_empty() {
+            for ((&trie_idx, &raw), leaf_slot) in trie_indices
+                .iter()
+                .zip(raws.iter())
+                .zip(leaf_out.iter_mut())
+            {
+                match Self::decode_canonical_seeded(raw, crypto) {
+                    Ok(tx) => {
+                        let use_raw = matches!(
+                            tx,
+                            Transaction::LegacyTransaction(_)
+                                | Transaction::EIP2930Transaction(_)
+                                | Transaction::EIP1559Transaction(_)
+                                | Transaction::EIP4844Transaction(_)
+                                | Transaction::EIP7702Transaction(_)
+                        );
+                        *leaf_slot = if use_raw {
+                            trie.leaf_hash_into(trie_idx, raw, leaf_buf, crypto)
+                        } else {
+                            tx.with_canonical_bytes(|canonical| {
+                                trie.leaf_hash_into(trie_idx, canonical, leaf_buf, crypto)
+                            })
+                        };
+                        out.push(Ok(tx));
+                    }
+                    Err(err) => out.push(Err(err)),
+                }
+            }
+            return;
+        }
+
+        // Up to 16 transactions per chunk => at most 32 hashes (16 tx hashes + 16 leaf hashes)
+        // combined into shared Keccak-block-aligned buckets so every tx's `raw` and `leaf_rlp`
+        // (nearly identical lengths) saturate full 8-way AVX-512 / 4-way AVX2 SIMD lanes.
+        const MAX_TXS_PER_PASS: usize = 16;
+        const MAX_HASHES_PER_PASS: usize = MAX_TXS_PER_PASS * 2;
+
+        #[derive(Clone, Copy)]
+        enum HashTarget {
+            Tx(usize),
+            Leaf(usize, usize, usize),
+        }
+
+        let mut offset = 0usize;
+        while offset < raws.len() {
+            let chunk_len = (raws.len() - offset).min(MAX_TXS_PER_PASS);
+            let chunk_raws = &raws[offset..offset + chunk_len];
+            let chunk_indices = &trie_indices[offset..offset + chunk_len];
+            let chunk_leaves = &mut leaf_out[offset..offset + chunk_len];
+            let base_out = out.len();
+
+            leaf_buf.clear();
+            let mut targets = [HashTarget::Tx(0); MAX_HASHES_PER_PASS];
+            let mut target_count = 0usize;
+
+            let mut b1 = [0usize; MAX_HASHES_PER_PASS];
+            let mut b1_len = 0usize;
+            let mut b2 = [0usize; MAX_HASHES_PER_PASS];
+            let mut b2_len = 0usize;
+            let mut b3 = [0usize; MAX_HASHES_PER_PASS];
+            let mut b3_len = 0usize;
+
+            let mut push_bucket = |slot: usize, len: usize| {
+                if len <= 135 {
+                    b1[b1_len] = slot;
+                    b1_len += 1;
+                } else if len <= 271 {
+                    b2[b2_len] = slot;
+                    b2_len += 1;
+                } else {
+                    b3[b3_len] = slot;
+                    b3_len += 1;
+                }
+            };
+
+            for (i, (&trie_idx, &raw)) in chunk_indices.iter().zip(chunk_raws.iter()).enumerate() {
+                match Self::decode_canonical(raw) {
+                    Ok(tx) => {
+                        let is_standard_l1 = matches!(
+                            tx,
+                            Transaction::LegacyTransaction(_)
+                                | Transaction::EIP2930Transaction(_)
+                                | Transaction::EIP1559Transaction(_)
+                                | Transaction::EIP4844Transaction(_)
+                                | Transaction::EIP7702Transaction(_)
+                        );
+                        let leaf_start = leaf_buf.len();
+                        if is_standard_l1 {
+                            debug_assert_eq!(tx.encode_canonical_to_vec().as_slice(), raw);
+                            trie.append_leaf_into(trie_idx, raw, leaf_buf);
+                            if allow_tx_cache {
+                                if raw.len() <= 1024 {
+                                    let slot = target_count;
+                                    targets[slot] = HashTarget::Tx(i);
+                                    target_count += 1;
+                                    push_bucket(slot, raw.len());
+                                } else {
+                                    let tx_hash = H256(crypto.keccak256(raw));
+                                    tx.seed_standard_l1_from_hash(tx_hash, crypto);
+                                }
+                            }
+                        } else {
+                            tx.with_canonical_bytes(|canonical| {
+                                trie.append_leaf_into(trie_idx, canonical, leaf_buf);
+                            });
+                            if allow_tx_cache {
+                                match &tx {
+                                    Transaction::FeeTokenTransaction(inner) => {
+                                        let tx_hash = *inner
+                                            .inner_hash
+                                            .get_or_init(|| tx.compute_verified_hash(crypto));
+                                        if crypto.uses_global_recovery_cache()
+                                            && !tx.seed_sender_from_global_cache_inner(tx_hash)
+                                        {
+                                            tx.seed_verified_digest(tx_hash);
+                                        }
+                                    }
+                                    Transaction::FrameTransaction(inner) => {
+                                        let _ = inner
+                                            .inner_hash
+                                            .get_or_init(|| tx.compute_verified_hash(crypto));
+                                    }
+                                    Transaction::PrivilegedL2Transaction(_) => {}
+                                    _ => {}
+                                }
+                            }
+                        }
+                        let leaf_end = leaf_buf.len();
+                        let leaf_len = leaf_end - leaf_start;
+                        if leaf_len < 32 {
+                            chunk_leaves[i] = ethrex_trie::NodeHash::from_encoded(
+                                &leaf_buf[leaf_start..leaf_end],
+                                crypto,
+                            );
+                            leaf_buf.truncate(leaf_start);
+                        } else if leaf_len <= 1024 {
+                            let slot = target_count;
+                            targets[slot] = HashTarget::Leaf(i, leaf_start, leaf_end);
+                            target_count += 1;
+                            push_bucket(slot, leaf_len);
+                        } else {
+                            chunk_leaves[i] = ethrex_trie::NodeHash::Hashed(H256(
+                                crypto.keccak256(&leaf_buf[leaf_start..leaf_end]),
+                            ));
+                            // Reclaim outlier space immediately so > 1 KiB leaves do not
+                            // accumulate across a 16-tx chunk in `leaf_buf`.
+                            leaf_buf.truncate(leaf_start);
+                        }
+                        out.push(Ok(tx));
+                    }
+                    Err(err) => out.push(Err(err)),
+                }
+            }
+
+            let mut slices: [&[u8]; MAX_HASHES_PER_PASS] = [&[]; MAX_HASHES_PER_PASS];
+            let mut digests = [[0u8; 32]; MAX_HASHES_PER_PASS];
+            for (bucket, blen) in [(&b1, b1_len), (&b2, b2_len), (&b3, b3_len)] {
+                if blen == 0 {
+                    continue;
+                }
+                for (j, &slot) in bucket[..blen].iter().enumerate() {
+                    slices[j] = match targets[slot] {
+                        HashTarget::Tx(idx) => chunk_raws[idx],
+                        HashTarget::Leaf(_, start, end) => &leaf_buf[start..end],
+                    };
+                }
+                if blen == 1 {
+                    digests[0] = crypto.keccak256(slices[0]);
+                } else {
+                    crypto.keccak256_batch(&slices[..blen], &mut digests[..blen]);
+                }
+                for (j, &slot) in bucket[..blen].iter().enumerate() {
+                    let digest = H256(digests[j]);
+                    match targets[slot] {
+                        HashTarget::Tx(idx) => {
+                            if let Some(Ok(tx)) = out.get(base_out + idx) {
+                                tx.seed_standard_l1_from_hash(digest, crypto);
+                            }
+                        }
+                        HashTarget::Leaf(idx, _, _) => {
+                            chunk_leaves[idx] = ethrex_trie::NodeHash::Hashed(digest);
+                        }
+                    }
+                }
+            }
+
+            offset += chunk_len;
+        }
+    }
+
     /// Private helper: probes `GLOBAL_SIGNER_CACHE` for a verified `tx_hash` already bound to
     /// `self` and, on a hit, populates `sender_cache` without performing ECDSA recovery. Returns
     /// `true` iff `sender_cache` is populated on return.
