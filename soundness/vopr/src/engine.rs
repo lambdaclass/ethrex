@@ -57,7 +57,9 @@ use crate::rng::{SwarmConfig, VoprRng};
 pub const VOPR_COMMIT_THRESHOLD: usize = 4;
 
 /// The 5 realistic planted bugs used by the automated mutation gate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum PlantedBug {
     /// Publishes the reorged canonical head cleanly while leaving a stale losing-branch
     /// storage slot resident in `FlatStateCache`.
@@ -106,7 +108,7 @@ impl PlantedBug {
 }
 
 /// Byzantine peer attack flavor selected on a VOPR tick.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ByzantineAttackKind {
     StalePivot,
     TruncatedHeaderChain,
@@ -114,7 +116,8 @@ pub enum ByzantineAttackKind {
 }
 
 /// Deterministic replayable event in a VOPR action tape (enables fixed-point shrinking!).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum VoprAction {
     ExtendCanonical {
         count: usize,
@@ -152,6 +155,23 @@ pub enum VoprAction {
         builder_node: usize,
     },
     L2ChaosStep,
+}
+
+impl VoprAction {
+    /// Returns `true` when this action injects an adversarial fault, partition, reorg,
+    /// crash/reboot, or L2 chaos transition (as opposed to normal chain extension,
+    /// storage flushing, partition healing, or normal payload building).
+    pub fn is_fault_injection(&self) -> bool {
+        matches!(
+            self,
+            Self::Reorg { .. }
+                | Self::DeliverInvalidBlock { .. }
+                | Self::ByzantineAttack { .. }
+                | Self::PartitionNode { .. }
+                | Self::PowerCutReboot { .. }
+                | Self::L2ChaosStep
+        )
+    }
 }
 
 /// 4-stage FoundationDB/Antithesis-style `sometimes!()` reachability counters for a named
@@ -572,6 +592,59 @@ pub struct VoprStats {
     pub coverage: SometimesCoverageRegistry,
 }
 
+impl VoprStats {
+    /// Deterministically accumulates `other` into `self`.
+    pub fn merge(&mut self, other: &Self) {
+        self.steps_executed += other.steps_executed;
+        self.valid_blocks_built += other.valid_blocks_built;
+        self.shallow_reorgs += other.shallow_reorgs;
+        self.deep_reorgs += other.deep_reorgs;
+        self.stashed_branch_reorgs += other.stashed_branch_reorgs;
+        self.journal_overlay_reorgs += other.journal_overlay_reorgs;
+        self.max_reorg_depth_observed = self
+            .max_reorg_depth_observed
+            .max(other.max_reorg_depth_observed);
+        self.missed_slots += other.missed_slots;
+        self.invalid_node_checks += other.invalid_node_checks;
+        self.invalid_node_rejections += other.invalid_node_rejections;
+        self.byzantine_attacks_delivered += other.byzantine_attacks_delivered;
+        self.byzantine_attacks_rejected += other.byzantine_attacks_rejected;
+        self.peer_sync_batches_delivered += other.peer_sync_batches_delivered;
+        self.power_cut_reboots += other.power_cut_reboots;
+        self.volatile_batches_dropped += other.volatile_batches_dropped;
+        self.durable_batches_kept_total += other.durable_batches_kept_total;
+        self.integrity_checks_passed += other.integrity_checks_passed;
+        self.bitflip_probes_caught += other.bitflip_probes_caught;
+        self.flat_cache_checks_passed += other.flat_cache_checks_passed;
+        self.flat_cache_unpopulated += other.flat_cache_unpopulated;
+        self.mpt_reconstructions_verified += other.mpt_reconstructions_verified;
+        self.competing_payloads_built += other.competing_payloads_built;
+        self.stateless_witnesses_verified += other.stateless_witnesses_verified;
+        self.post_reorg_witnesses_verified += other.post_reorg_witnesses_verified;
+        self.partitions_triggered += other.partitions_triggered;
+        self.partitions_healed += other.partitions_healed;
+        self.coverage.merge(&other.coverage);
+        self.l2_report.steps_run += other.l2_report.steps_run;
+        self.l2_report.confirmed_deposits_consumed += other.l2_report.confirmed_deposits_consumed;
+        self.l2_report.canonical_batches_committed += other.l2_report.canonical_batches_committed;
+        self.l2_report.l1_reorgs += other.l2_report.l1_reorgs;
+        self.l2_report.l1_gas_spikes += other.l2_report.l1_gas_spikes;
+        self.l2_report.l1_dropped_txs += other.l2_report.l1_dropped_txs;
+        self.l2_report.l1_stale_rpc_reads += other.l2_report.l1_stale_rpc_reads;
+        self.l2_report.watchdog_checks_passed += other.l2_report.watchdog_checks_passed;
+        self.l2_report.linearizability_ops_checked += other.l2_report.linearizability_ops_checked;
+        self.l2_report.overlapping_ledger_pairs += other.l2_report.overlapping_ledger_pairs;
+        self.l2_report.overlapping_write_pairs += other.l2_report.overlapping_write_pairs;
+        self.l2_report
+            .observer_heights
+            .extend_from_slice(&other.l2_report.observer_heights);
+        let mut digest_buf = [0u8; 64];
+        digest_buf[..32].copy_from_slice(self.l2_report.state_digest.as_bytes());
+        digest_buf[32..].copy_from_slice(other.l2_report.state_digest.as_bytes());
+        self.l2_report.state_digest = ethrex_common::utils::keccak(digest_buf);
+    }
+}
+
 /// Successful VOPR execution report with canonical determinism digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoprReport {
@@ -584,11 +657,16 @@ pub struct VoprReport {
     pub stats: VoprStats,
 }
 
-/// Output of the deterministic fixed-point shrinking failure minimizer.
+/// Output of the deterministic multi-pass delta-minimization failure shrinker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MinimizedFailure {
     pub seed: u64,
+    pub config: SwarmConfig,
+    pub original_steps: usize,
     pub original_action_count: usize,
+    pub original_fault_count: usize,
+    pub minimized_fault_count: usize,
+    pub shrink_evaluations: usize,
     pub minimized_actions: Vec<VoprAction>,
     pub violation: InvariantViolation,
 }
@@ -3134,73 +3212,18 @@ fn check_cluster_invariants(
     Ok(())
 }
 
-/// Deterministic fixed-point shrinking failure minimizer!
+/// Deterministic multi-pass delta-minimization failure shrinker.
 ///
-/// Preserves the exact structured [`ViolationSignature`] (`kind_tag`, `node_id`, `mutation`)
-/// while:
-/// 1. Searching for a shorter failing prefix,
-/// 2. Iterating single-step elimination passes to a fixed point (1-minimal!).
+/// Delegates to [`crate::shrink::delta_minimize_failure`], preserving the exact
+/// structured [`ViolationSignature`] (`kind_tag`, `reason`, `node_id`, `mutation`)
+/// across prefix binary search, `ddmin` chunk elimination, fixed-point 1-minimal
+/// single-action deletion, and fault-parameter simplification.
 pub async fn minimize_failure(
     seed: u64,
     steps: usize,
     planted_bug: Option<PlantedBug>,
 ) -> Result<MinimizedFailure, String> {
-    let (config, actions) = generate_action_tape(seed, steps);
-    let initial_err = match execute_action_tape(seed, &config, &actions, planted_bug).await {
-        Ok(_) => return Err("seed did not fail; nothing to minimize".to_string()),
-        Err(e) => e,
-    };
-    let target_sig = initial_err.signature();
-    let original_len = actions.len();
-
-    // Phase 1: Binary search over prefix length `1..=actions.len()` (best-effort shrink).
-    let mut lo = 1usize;
-    let mut hi = actions.len();
-    let mut best_violation = initial_err;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        match execute_action_tape(seed, &config, &actions[..mid], planted_bug).await {
-            Err(v) if v.signature() == target_sig => {
-                best_violation = v;
-                hi = mid;
-            }
-            _ => {
-                lo = mid + 1;
-            }
-        }
-    }
-    let mut current = actions[..hi].to_vec();
-
-    // Phase 2: Fixed-point single-step elimination (guarantees 1-minimality!).
-    loop {
-        let mut removed_any = false;
-        let mut idx = 0usize;
-        while idx < current.len() && current.len() > 1 {
-            let mut candidate = Vec::with_capacity(current.len() - 1);
-            candidate.extend_from_slice(&current[..idx]);
-            candidate.extend_from_slice(&current[idx + 1..]);
-            match execute_action_tape(seed, &config, &candidate, planted_bug).await {
-                Err(v) if v.signature() == target_sig => {
-                    current = candidate;
-                    best_violation = v;
-                    removed_any = true;
-                }
-                _ => {
-                    idx += 1;
-                }
-            }
-        }
-        if !removed_any {
-            break;
-        }
-    }
-
-    Ok(MinimizedFailure {
-        seed,
-        original_action_count: original_len,
-        minimized_actions: current,
-        violation: best_violation,
-    })
+    crate::shrink::delta_minimize_failure(seed, steps, planted_bug).await
 }
 
 /// Runs the full 5-mutant planted-bug gate + clean control and returns `(bug, caught_tag)` pairs.

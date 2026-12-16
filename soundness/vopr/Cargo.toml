@@ -22,10 +22,15 @@ ethrex-storage = { path = "../../crates/storage", features = ["rocksdb", "testin
 ethrex-trie.workspace = true
 ethrex-vm.workspace = true
 secp256k1.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 spawned-concurrency.workspace = true
 spawned-rt.workspace = true
 spawned-test.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
