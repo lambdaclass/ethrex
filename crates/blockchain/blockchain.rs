@@ -3743,25 +3743,6 @@ impl VmDatabase for PrewarmPlaceholderVmDb {
     }
 }
 
-fn v2_overlap_enabled() -> bool {
-    static V2_OVERLAP_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V2_OVERLAP_ENABLED.get_or_init(|| {
-        std::env::var("ETHREXDB_V2_OVERLAP")
-            .ok()
-            .is_none_or(|v| !matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"))
-    })
-}
-
-#[cfg(feature = "rayon")]
-fn v2_wave1_premerkle_enabled() -> bool {
-    static V2_WAVE1_PREMERKLE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V2_WAVE1_PREMERKLE_ENABLED.get_or_init(|| {
-        std::env::var("ETHREXDB_WAVE1_PREMERKLE")
-            .ok()
-            .is_none_or(|v| !matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"))
-    })
-}
-
 #[cfg(feature = "rayon")]
 const MAX_V2_WAVE1_SLOTS: usize = 4096;
 #[cfg(feature = "rayon")]
@@ -5771,10 +5752,8 @@ impl Blockchain {
             #[cfg(feature = "rayon")]
             let v2_prefetch_bridge = (self.storage.is_inline_merkle_v2()
                 && !collect_witness
-                && !merkleizes_synthesized_updates
-                && v2_overlap_enabled()
-                && v2_wave1_premerkle_enabled())
-            .then(|| Arc::new(V2Wave1PrefetchBridge::new()));
+                && !merkleizes_synthesized_updates)
+                .then(|| Arc::new(V2Wave1PrefetchBridge::new()));
             #[cfg(feature = "rayon")]
             let mut warm_handle = (!collect_witness)
                 .then(
@@ -8787,9 +8766,9 @@ impl Blockchain {
 
     /// Format v2 Unified Inline-Merkle block handler: skips `MerkleScheduler`, `ACCOUNT_TRIE_NODES`,
     /// and `STORAGE_TRIE_NODES` completely, draining streamed `AccountUpdate` batches from LEVM
-    /// and committing them directly via `Store::begin_inline_merkle_v2_session` /
-    /// `Store::commit_flat_v2_block` (which computes exact Yellow Paper `storage_roots` &
-    /// `state_root` directly from co-located 4 KiB pages + compact anchors).
+    /// and committing them directly via `Store::begin_inline_merkle_v2_session` (or previewing
+    /// competing branches via `Store::preview_flat_v2_state_root`), computing exact Yellow Paper
+    /// `storage_roots` & `state_root` directly from co-located 4 KiB pages + compact anchors.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn run_merkleization_v2(
         storage: &Store,
@@ -8836,9 +8815,7 @@ impl Blockchain {
                             && hash == H256::zero()
                             && root == parent_state_root)
                 });
-        let overlap_enabled = v2_overlap_enabled() && head_matches_parent;
-
-        let mut v2_session = if overlap_enabled {
+        let mut v2_session = if head_matches_parent {
             let session = storage.begin_inline_merkle_v2_session(
                 parent_block_number,
                 parent_block_hash,
@@ -8859,7 +8836,7 @@ impl Blockchain {
         };
 
         let mut latest_code_by_account: SeededHashMap<Address, (H256, Code)> = Default::default();
-        let mut all_updates: Vec<AccountUpdate> = if overlap_enabled {
+        let mut all_updates: Vec<AccountUpdate> = if head_matches_parent {
             Vec::new()
         } else {
             Vec::with_capacity(256)
@@ -8955,16 +8932,6 @@ impl Blockchain {
 
         let (state_trie_hash, storage_roots, _dirty_buckets) = if let Some(session) = v2_session {
             session.finish()?
-        } else if head_matches_parent {
-            storage.commit_flat_v2_block(
-                parent_block_number,
-                parent_block_hash,
-                parent_state_root,
-                block_number,
-                block_hash,
-                v2_expected_generation,
-                &all_updates,
-            )?
         } else {
             // Competing sibling extending a non-head ancestor in the rollback window: compute the
             // exact Yellow Paper state root via non-publishing `begin_branch` so the currently

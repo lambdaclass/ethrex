@@ -130,8 +130,7 @@ fn is_snap_sync_ramp_active(context: &P2PContext) -> bool {
 #[actor(protocol = RlpxInitiatorProtocol)]
 impl RLPxInitiator {
     pub fn new(context: P2PContext) -> Self {
-        let ramp_disabled = std::env::var("ETHREXDB_SNAP_RAMP").is_ok_and(|v| v == "0");
-        let ramp = (!ramp_disabled && is_snap_sync_ramp_active(&context)).then(DialRamp::new);
+        let ramp = is_snap_sync_ramp_active(&context).then(DialRamp::new);
         Self { context, ramp }
     }
 

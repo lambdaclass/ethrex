@@ -1256,13 +1256,11 @@ pub(crate) async fn sync_cycle_snap_with_target(
         blockchain.set_state_sync_needs_trie_nodes(desired_needs_trie_nodes);
     }
 
-    // Default-enable concurrent anchored header + flat account download on cold EthrexDB snap
-    // sync (opt out via `ETHREXDB_SNAP_OVERLAP=0`). Never overlaps if a persisted header
-    // checkpoint, flat staging manifest, or state recovery already exists so resumes and
-    // recoveries always use sequential resume with full preflight checks.
-    let overlap_enabled = !std::env::var("ETHREXDB_SNAP_OVERLAP").is_ok_and(|v| v == "0");
+    // Enable concurrent anchored header + flat account download on cold EthrexDB snap sync.
+    // Never overlaps if a persisted header checkpoint, flat staging manifest, or state recovery
+    // already exists so resumes and recoveries always use sequential resume with full preflight
+    // checks.
     if store.is_inline_merkle_v2()
-        && overlap_enabled
         && !uncommitted_escalation
         && !snap_recovery_in_progress.load(Ordering::Acquire)
         && !store.is_snap_recovery_in_progress()?

@@ -1858,15 +1858,6 @@ fn warm_dirty_trie_nodes_chunked(
         return (0, true);
     }
     if storage.is_inline_merkle_v2() {
-        static V2_IDLE_PREMERKLE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = *V2_IDLE_PREMERKLE_ENABLED.get_or_init(|| {
-            std::env::var("ETHREXDB_IDLE_PREMERKLE")
-                .ok()
-                .is_none_or(|v| !matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"))
-        });
-        if !enabled {
-            return (0, true);
-        }
         let acct_chunk = _acct_chunk_size.max(64);
         let slot_chunk = _slot_chunk_size.max(256);
         let mut total_warmed: u64 = 0;
