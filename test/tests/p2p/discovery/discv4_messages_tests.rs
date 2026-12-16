@@ -241,7 +241,8 @@ fn test_encode_enr_response() {
         signature,
         seq,
         NodeRecordPairs::try_from_raw_pairs(pairs).unwrap(),
-    );
+    )
+    .unwrap();
     let msg = Message::ENRResponse(ENRResponseMessage {
         request_hash,
         node_record,
@@ -362,7 +363,8 @@ fn test_decode_enr_response() {
         signature,
         seq,
         NodeRecordPairs::try_from_raw_pairs(pairs).unwrap(),
-    );
+    )
+    .unwrap();
     let expected = Message::ENRResponse(ENRResponseMessage {
         request_hash,
         node_record,

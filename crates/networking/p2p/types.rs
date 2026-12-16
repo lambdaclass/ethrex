@@ -621,7 +621,21 @@ pub struct NodeRecord {
 }
 
 impl NodeRecord {
-    pub fn new(signature: H512, seq: u64, pairs: NodeRecordPairs) -> Self {
+    /// A record of the given parts, which must pass [`Self::check_encoding`]. The signature is
+    /// taken as it is: whether it verifies is for [`Self::verify_signature`] to tell.
+    pub fn new(signature: H512, seq: u64, pairs: NodeRecordPairs) -> Result<Self, NodeError> {
+        let record = Self {
+            signature,
+            seq,
+            pairs,
+        };
+        record.check_encoding()?;
+        Ok(record)
+    }
+
+    /// [`Self::new`] without its checks, for tests that need records no node may build.
+    #[cfg(test)]
+    pub(crate) fn new_unchecked(signature: H512, seq: u64, pairs: NodeRecordPairs) -> Self {
         Self {
             signature,
             seq,
@@ -629,7 +643,45 @@ impl NodeRecord {
         }
     }
 
+    /// Fails unless the record can be signed and published: its keys are unique, every value
+    /// frames exactly one RLP item, and its whole encoding takes at most the 300 bytes EIP-778
+    /// allows. A value that frames no item or more than one would shift every key and value
+    /// after it.
+    ///
+    /// The framing is read from each value's header, canonical or not: whether the items are
+    /// canonical RLP is checked where records are read, not where they are built.
+    fn check_encoding(&self) -> Result<(), NodeError> {
+        let pairs = self.pairs.encode_pairs();
+        // Sorted, so a repeated key is next to itself.
+        if let Some(((key, _), _)) = pairs
+            .iter()
+            .zip(pairs.iter().skip(1))
+            .find(|((key, _), (next, _))| key == next)
+        {
+            return Err(NodeError::InvalidFormat(format!(
+                "record repeats the key {key:?}"
+            )));
+        }
+        if let Some((key, _)) = pairs
+            .iter()
+            .find(|(_, value)| declared_item_len(value) != Some(value.len()))
+        {
+            return Err(NodeError::InvalidFormat(format!(
+                "the value of {key:?} is not one RLP item"
+            )));
+        }
+        let encoded_len = self.encode_to_vec().len();
+        if encoded_len > MAX_NODE_RECORD_ENCODED_SIZE {
+            return Err(NodeError::InvalidFormat(format!(
+                "record takes {encoded_len} bytes, over the limit of {MAX_NODE_RECORD_ENCODED_SIZE}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The record's text form, unless it fails [`Self::check_encoding`]: no peer would accept it.
     pub fn enr_url(&self) -> Result<String, NodeError> {
+        self.check_encoding()?;
         let rlp_encoded = self.encode_to_vec();
         let base64_encoded = ethrex_common::base64::encode(&rlp_encoded);
         let mut result: String = "enr:".into();
@@ -666,7 +718,8 @@ impl NodeRecord {
     /// entry is taken verbatim, so a node with no TCP listener simply leaves
     /// `tcp_port` unset rather than encoding that intent as a port of 0.
     ///
-    /// Fails if the record does not fit in the 300 bytes EIP-778 allows.
+    /// Fails if the record does not pass [`Self::check_encoding`], e.g. when it does not fit in
+    /// the 300 bytes EIP-778 allows.
     pub fn from_pairs(
         seq: u64,
         signer: &SecretKey,
@@ -685,15 +738,10 @@ impl NodeRecord {
         .into_signed(signer)
     }
 
-    /// Signs the record, unless its encoding is over the size limit: no peer would accept it.
+    /// Signs the record, unless it fails [`Self::check_encoding`]: no peer would accept it.
     fn into_signed(mut self, signer: &SecretKey) -> Result<Self, NodeError> {
+        self.check_encoding()?;
         self.signature = self.sign_record(signer)?;
-        let encoded_len = self.encode_to_vec().len();
-        if encoded_len > MAX_NODE_RECORD_ENCODED_SIZE {
-            return Err(NodeError::InvalidFormat(format!(
-                "record takes {encoded_len} bytes, over the limit of {MAX_NODE_RECORD_ENCODED_SIZE}"
-            )));
-        }
         Ok(self)
     }
 
@@ -874,6 +922,29 @@ fn validate_rlp_items(mut items: &[u8]) -> Result<(), RLPDecodeError> {
 fn first_fork_id(entry: &[u8]) -> Option<ForkId> {
     let (fork_id, _) = Decoder::new(entry).ok()?.decode_field("forkId").ok()?;
     Some(fork_id)
+}
+
+/// The length, header included, that the header at the start of `value` declares for its RLP
+/// item, or `None` when the header is cut short. Only the framing is read: whether the header is
+/// in its canonical form is not checked.
+#[allow(clippy::arithmetic_side_effects)]
+fn declared_item_len(value: &[u8]) -> Option<usize> {
+    let (&prefix, rest) = value.split_first()?;
+    let (length_of_length, short_length) = match prefix {
+        0x00..=0x7f => return Some(1),
+        0x80..=0xb7 => (0, prefix - 0x80),
+        0xb8..=0xbf => (prefix - 0xb7, 0),
+        RLP_EMPTY_LIST..=0xf7 => (0, prefix - RLP_EMPTY_LIST),
+        0xf8..=0xff => (prefix - 0xf7, 0),
+    };
+    let length_of_length = usize::from(length_of_length);
+    let payload_len = rest
+        .get(..length_of_length)?
+        .iter()
+        .try_fold(usize::from(short_length), |length, &byte| {
+            length.checked_mul(256)?.checked_add(usize::from(byte))
+        })?;
+    payload_len.checked_add(1 + length_of_length)
 }
 
 impl RLPEncode for NodeRecord {
@@ -1065,7 +1136,7 @@ mod tests {
             secp256k1: Some(H264::from_slice(&public_key.serialize())),
             ..pairs
         };
-        let mut record = NodeRecord::new(H512::zero(), 1, pairs);
+        let mut record = NodeRecord::new_unchecked(H512::zero(), 1, pairs);
         record.signature = record.sign_record(&signer).unwrap();
         record
     }
@@ -1098,6 +1169,11 @@ mod tests {
         format!("enr:{}", text.trim_end_matches('='))
     }
 
+    /// The `enr:` text of `record`, made without the checks of [`NodeRecord::enr_url`].
+    fn text_of(record: &NodeRecord) -> String {
+        text_of_bytes(&record.encode_to_vec())
+    }
+
     #[test]
     fn node_record_size_limit_covers_the_whole_encoding() {
         for encoded_len in [299, 300] {
@@ -1125,7 +1201,8 @@ mod tests {
                 NodeRecord::decode_unfinished(&encoded),
                 Err(RLPDecodeError::InvalidLength)
             );
-            assert!(Node::from_enr_url(&record.enr_url().unwrap()).is_err());
+            assert!(matches!(record.enr_url(), Err(NodeError::InvalidFormat(_))));
+            assert!(Node::from_enr_url(&text_of(&record)).is_err());
         }
     }
 
@@ -1288,15 +1365,16 @@ mod tests {
             node
         );
 
-        let unsigned = NodeRecord::new(H512::zero(), signed.seq, signed.pairs().clone());
-        let tampered = NodeRecord::new(signed.signature, signed.seq + 1, signed.pairs().clone());
+        let unsigned = NodeRecord::new(H512::zero(), signed.seq, signed.pairs().clone()).unwrap();
+        let tampered =
+            NodeRecord::new(signed.signature, signed.seq + 1, signed.pairs().clone()).unwrap();
         let other_key = NodeRecordPairs {
             secp256k1: sign_unchecked(Some("v4"), endpoint_pairs())
                 .pairs()
                 .secp256k1,
             ..signed.pairs().clone()
         };
-        let signed_by_another = NodeRecord::new(signed.signature, signed.seq, other_key);
+        let signed_by_another = NodeRecord::new(signed.signature, signed.seq, other_key).unwrap();
         let other_scheme = sign_unchecked(Some("v5"), endpoint_pairs());
         for record in [unsigned, tampered, signed_by_another, other_scheme] {
             // Decoding stays structural: it does not look at the signature.
@@ -1406,7 +1484,7 @@ mod tests {
             // Longer than any record.
             format!("enr:{}", "A".repeat(401)),
             format!("enr:{}", "A".repeat(100_000)),
-            signed_record_of_len(301).enr_url().unwrap(),
+            text_of(&signed_record_of_len(301)),
         ];
         for enr in cases {
             let result = Node::from_enr_url(&enr);
@@ -1580,5 +1658,80 @@ mod tests {
                 "{value:02x?}"
             );
         }
+    }
+
+    /// No record is built, signed or published with a repeated key, a value that is not one
+    /// RLP item, or more than 300 bytes.
+    #[test]
+    fn records_that_no_peer_accepts_are_neither_built_nor_published() {
+        let signer = test_signer();
+        let record = NodeRecord::from_pairs(1, &signer, endpoint_pairs()).unwrap();
+        let with_extra = |key: &'static [u8], value: &[u8]| {
+            let mut pairs = endpoint_pairs();
+            pairs
+                .extra_fields
+                .push((Bytes::from_static(key), Bytes::copy_from_slice(value)));
+            pairs
+        };
+        let mut repeated = with_extra(b"zz", &[0x01]);
+        repeated
+            .extra_fields
+            .push((Bytes::from_static(b"zz"), Bytes::from_static(&[0x02])));
+        let oversized = signed_record_of_len(301).pairs().clone();
+        let mut refused = vec![repeated, oversized];
+        for value in [
+            [].as_slice(),
+            &[0x01, 0x02],
+            &[0x82, 0x01],
+            &[0xb8],
+            &[0xb8, 0x02, 0xaa],
+            &[0xc2, 0x01],
+            &[0xc1, 0x01, 0x02],
+        ] {
+            refused.push(with_extra(b"zz", value));
+        }
+        for pairs in refused {
+            let invalid = |result: Result<NodeRecord, NodeError>| {
+                matches!(result, Err(NodeError::InvalidFormat(_)))
+            };
+            assert!(
+                invalid(NodeRecord::new(record.signature, 1, pairs.clone())),
+                "{pairs:?}"
+            );
+            assert!(
+                invalid(NodeRecord::from_pairs(1, &signer, pairs.clone())),
+                "{pairs:?}"
+            );
+            let mut edited = record.clone();
+            let edit = edited.edit(&signer, |current| *current = pairs.clone());
+            assert!(
+                matches!(edit, Err(NodeError::InvalidFormat(_))),
+                "{pairs:?}"
+            );
+            assert_eq!(edited, record);
+            let unchecked = NodeRecord::new_unchecked(record.signature, 1, pairs.clone());
+            assert!(
+                matches!(unchecked.enr_url(), Err(NodeError::InvalidFormat(_))),
+                "{pairs:?}"
+            );
+        }
+
+        // Framing is all that is read: values whose header is not canonical, which only a
+        // decoder refuses, still frame one item each.
+        for value in [
+            [0x81, 0x0a].as_slice(),
+            &[0xb8, 0x01, 0xaa],
+            &[0xf8, 0x01, 0x01],
+        ] {
+            let built = NodeRecord::from_pairs(1, &signer, with_extra(b"zz", value)).unwrap();
+            assert!(built.enr_url().is_ok(), "{value:02x?}");
+        }
+
+        // A record over the limit once its `seq` is set by hand is not published.
+        let mut full = signed_record_of_len(300);
+        assert!(full.enr_url().is_ok());
+        full.seq = u64::MAX;
+        assert!(full.encode_to_vec().len() > 300);
+        assert!(matches!(full.enr_url(), Err(NodeError::InvalidFormat(_))));
     }
 }
