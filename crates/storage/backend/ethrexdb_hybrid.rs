@@ -3080,6 +3080,8 @@ pub struct EthrexDbHybridBackend {
     ira_pins: Arc<IraPinMetrics>,
     ira_cold_recommended: Arc<std::sync::atomic::AtomicBool>,
     ira_prev_cache_misses: Arc<AtomicU64>,
+    ira_buffered_slow_point_reads: Arc<AtomicU64>,
+    ira_buffered_prep_us: Arc<AtomicU64>,
     /// Test-only runtime overrides (0 = default, 1 = force off, 2 = force on).
     ira_enabled_override: std::sync::atomic::AtomicU8,
     ira_recommended_override: std::sync::atomic::AtomicU8,
@@ -3132,6 +3134,70 @@ const DEFAULT_CODE_SLAB_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_V2_MAX_SPEC_SUBMITS: u32 = 4;
 /// Default speculative per-account state-trie submissions per block in v2 sessions.
 const DEFAULT_V2_MAX_ACCT_SUBMITS: u32 = 8;
+/// Maximum fast-CPU count for which buffered `io_uring` (`AutoUringBuffered` /
+/// `UringBufferedExplicit`) enables adaptive `ira_cold_recommended` admission. On constrained
+/// hosts (e.g. 6-core SIGMA), Wave-1 has too few Rayon workers to saturate NVMe queue depth
+/// without `ira-feeder`; on wider hosts (`> 8` CPUs, e.g. 16-core UTILITY), Wave-1 already
+/// saturates buffered `io_uring` and `ira-feeder` adds lock/wave overhead. `Posix` has no
+/// `io_uring` batching so it stays disabled.
+const BUFFERED_URING_IRA_MAX_FAST_CPUS: usize = 8;
+/// Minimum per-block EthrexDB `S3FifoPageCache` misses required for IRA cold admission.
+const IRA_COLD_MIN_CACHE_MISSES: u64 = 128;
+/// Thread-local 1-in-8 point-read sampling mask for constrained-CPU buffered `io_uring` views
+/// (zero cross-core atomics on warm OS-page-cached blocks).
+const BUFFERED_POINT_SAMPLE_MASK: u32 = 7;
+const BUFFERED_POINT_SAMPLE_WEIGHT: u64 = (BUFFERED_POINT_SAMPLE_MASK as u64) + 1;
+/// Single-key backing-store latency threshold (60 us) distinguishing physical NVMe reads
+/// (60-250 us for 1-hop `.lidx` 4 KiB pages) from warm Linux OS page-cache hits (1-20 us).
+const BUFFERED_NVME_POINT_READ_NANOS: u128 = 60_000;
+/// Weighted slow point reads (`>= 60 us`) required to ENTER `ira_cold_recommended` under
+/// buffered `io_uring` (8 sampled slow reads = ~64 cold NVMe point reads in one block).
+const IRA_BUFFERED_ENTER_SLOW_POINT_READS: u64 = 64;
+/// Hysteresis thresholds to STAY in `ira_cold_recommended` once active under buffered `io_uring`:
+/// either `>= 32` weighted slow point reads OR `>= 8 ms` of cumulative IRA batch prep I/O time
+/// (warm OS-cached blocks stay `< 4.5 ms`; cold NVMe blocks average `~19.6 ms`).
+const IRA_BUFFERED_STAY_SLOW_POINT_READS: u64 = 32;
+const IRA_BUFFERED_STAY_PREP_US: u64 = 8_000;
+
+thread_local! {
+    static BUFFERED_POINT_SAMPLE_CTR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn ira_cold_admission_eligible_for(io_mode: EthrexDbIoMode, fast_cpus: usize) -> bool {
+    match io_mode {
+        EthrexDbIoMode::UringDirect => true,
+        EthrexDbIoMode::AutoUringBuffered | EthrexDbIoMode::UringBufferedExplicit => {
+            fast_cpus <= BUFFERED_URING_IRA_MAX_FAST_CPUS
+        }
+        EthrexDbIoMode::Posix => false,
+    }
+}
+
+#[inline]
+fn next_ira_cold_recommended(
+    io_mode: EthrexDbIoMode,
+    fast_cpus: usize,
+    currently_recommended: bool,
+    delta_misses: u64,
+    buffered_slow_point_reads: u64,
+    buffered_prep_us: u64,
+) -> bool {
+    if !ira_cold_admission_eligible_for(io_mode, fast_cpus)
+        || delta_misses < IRA_COLD_MIN_CACHE_MISSES
+    {
+        return false;
+    }
+    if matches!(io_mode, EthrexDbIoMode::UringDirect) {
+        return true;
+    }
+    if currently_recommended {
+        buffered_slow_point_reads >= IRA_BUFFERED_STAY_SLOW_POINT_READS
+            || buffered_prep_us >= IRA_BUFFERED_STAY_PREP_US
+    } else {
+        buffered_slow_point_reads >= IRA_BUFFERED_ENTER_SLOW_POINT_READS
+    }
+}
 
 impl EthrexDbHybridBackend {
     #[inline]
@@ -3473,6 +3539,8 @@ impl EthrexDbHybridBackend {
                 EthrexDbIoMode::UringDirect
             ))),
             ira_prev_cache_misses: Arc::new(AtomicU64::new(0)),
+            ira_buffered_slow_point_reads: Arc::new(AtomicU64::new(0)),
+            ira_buffered_prep_us: Arc::new(AtomicU64::new(0)),
             ira_enabled_override: std::sync::atomic::AtomicU8::new(0),
             ira_recommended_override: std::sync::atomic::AtomicU8::new(0),
             auto_sflt,
@@ -4437,6 +4505,9 @@ struct EthrexDbHybridReadView {
     code_slab: Option<Arc<CodeSlab>>,
     ira_enabled: bool,
     ira_recommended: bool,
+    track_buffered_cold_reads: bool,
+    ira_buffered_slow_point_reads: Arc<AtomicU64>,
+    ira_buffered_prep_us: Arc<AtomicU64>,
     ira_pins: Arc<IraPinMetrics>,
     arena_active: std::sync::atomic::AtomicBool,
     view_cancelled: std::sync::atomic::AtomicBool,
@@ -4445,6 +4516,43 @@ struct EthrexDbHybridReadView {
 }
 
 impl EthrexDbHybridReadView {
+    #[inline]
+    fn begin_buffered_point_probe(&self) -> Option<std::time::Instant> {
+        if !self.track_buffered_cold_reads {
+            return None;
+        }
+        let sample = BUFFERED_POINT_SAMPLE_CTR.with(|c| {
+            let n = c.get();
+            c.set(n.wrapping_add(1));
+            (n & BUFFERED_POINT_SAMPLE_MASK) == 0
+        });
+        sample.then(std::time::Instant::now)
+    }
+
+    #[inline]
+    fn finish_buffered_point_probe(&self, probe: Option<std::time::Instant>) {
+        if let Some(t0) = probe
+            && t0.elapsed().as_nanos() >= BUFFERED_NVME_POINT_READ_NANOS
+        {
+            self.ira_buffered_slow_point_reads
+                .fetch_add(BUFFERED_POINT_SAMPLE_WEIGHT, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn begin_buffered_prep_probe(&self) -> Option<std::time::Instant> {
+        self.track_buffered_cold_reads.then(std::time::Instant::now)
+    }
+
+    #[inline]
+    fn finish_buffered_prep_probe(&self, probe: Option<std::time::Instant>) {
+        if let Some(t0) = probe {
+            let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+            if us > 0 {
+                self.ira_buffered_prep_us.fetch_add(us, Ordering::Relaxed);
+            }
+        }
+    }
     #[inline]
     fn active_arena(&self) -> Option<&Arc<IraReadArena>> {
         if self.arena_active.load(Ordering::Acquire) {
@@ -4596,15 +4704,17 @@ impl StorageReadView for EthrexDbHybridReadView {
         &self,
         hashed_address: &[u8; 32],
     ) -> Option<Result<Option<ethrex_common::types::AccountState>, StoreError>> {
-        if let Some(arena) = self.active_arena() {
-            return Some(arena.get_account(hashed_address));
-        }
-        Some(
+        let probe = self.begin_buffered_point_probe();
+        let res = if let Some(arena) = self.active_arena() {
+            arena.get_account(hashed_address)
+        } else {
             self.state_snap
                 .get_account_direct(AccountHash(H256(*hashed_address)))
                 .map(|opt| opt.map(convert_account_state))
-                .map_err(map_db_err),
-        )
+                .map_err(map_db_err)
+        };
+        self.finish_buffered_point_probe(probe);
+        Some(res)
     }
 
     #[inline]
@@ -4613,18 +4723,20 @@ impl StorageReadView for EthrexDbHybridReadView {
         hashed_address: &[u8; 32],
         hashed_slot: &[u8; 32],
     ) -> Option<Result<Option<ethrex_common::U256>, StoreError>> {
-        if let Some(arena) = self.active_arena() {
-            return Some(arena.get_storage(hashed_address, hashed_slot));
-        }
-        Some(
+        let probe = self.begin_buffered_point_probe();
+        let res = if let Some(arena) = self.active_arena() {
+            arena.get_storage(hashed_address, hashed_slot)
+        } else {
             self.state_snap
                 .get_storage_direct(
                     AccountHash(H256(*hashed_address)),
                     SlotHash(H256(*hashed_slot)),
                 )
                 .map(|opt| opt.map(|be| ethrex_common::U256::from_big_endian(&be)))
-                .map_err(map_db_err),
-        )
+                .map_err(map_db_err)
+        };
+        self.finish_buffered_point_probe(probe);
+        Some(res)
     }
 
     fn multi_get_flat_accounts_typed(
@@ -4810,7 +4922,12 @@ impl StorageReadView for EthrexDbHybridReadView {
         let Some(arena) = self.get_or_init_arena() else {
             return Ok(false);
         };
-        arena.prepare_primary(hashed_accounts, hashed_slots, &[], cancel)
+        let probe = self.begin_buffered_prep_probe();
+        let res = arena.prepare_primary(hashed_accounts, hashed_slots, &[], cancel);
+        if matches!(res, Ok(true)) {
+            self.finish_buffered_prep_probe(probe);
+        }
+        res
     }
 
     fn prepare_ira_from_bal(
@@ -4821,7 +4938,12 @@ impl StorageReadView for EthrexDbHybridReadView {
         let Some(arena) = self.get_or_init_arena() else {
             return Ok(false);
         };
-        arena.prepare_from_bal(bal, cancel)
+        let probe = self.begin_buffered_prep_probe();
+        let res = arena.prepare_from_bal(bal, cancel);
+        if matches!(res, Ok(true)) {
+            self.finish_buffered_prep_probe(probe);
+        }
+        res
     }
 
     #[allow(clippy::type_complexity)]
@@ -4840,8 +4962,12 @@ impl StorageReadView for EthrexDbHybridReadView {
         >,
     > {
         let arena = self.get_or_init_arena()?;
+        let probe = self.begin_buffered_prep_probe();
         match arena.prepare_mixed_batch(hashed_addresses, storage_pairs, cancel) {
-            Ok(Some(res)) => Some(Ok(res)),
+            Ok(Some(res)) => {
+                self.finish_buffered_prep_probe(probe);
+                Some(Ok(res))
+            }
             Ok(None) => None,
             Err(e) => Some(Err(e)),
         }
@@ -5478,6 +5604,9 @@ impl StorageBackend for EthrexDbHybridBackend {
             code_slab: store.code_slab(),
             ira_enabled: false,
             ira_recommended: false,
+            track_buffered_cold_reads: false,
+            ira_buffered_slow_point_reads: Arc::clone(&self.ira_buffered_slow_point_reads),
+            ira_buffered_prep_us: Arc::clone(&self.ira_buffered_prep_us),
             ira_pins: Arc::clone(&self.ira_pins),
             arena_active: std::sync::atomic::AtomicBool::new(false),
             view_cancelled: std::sync::atomic::AtomicBool::new(false),
@@ -6430,9 +6559,11 @@ impl StorageBackend for EthrexDbHybridBackend {
             batch_acct_deltas: Vec::with_capacity(64),
             batch_spec_jobs: Vec::with_capacity(16),
             prepared_update: None,
-            io_is_direct: matches!(self.io_mode, EthrexDbIoMode::UringDirect),
+            io_mode: self.io_mode,
             ira_cold_recommended: Arc::clone(&self.ira_cold_recommended),
             ira_prev_cache_misses: Arc::clone(&self.ira_prev_cache_misses),
+            ira_buffered_slow_point_reads: Arc::clone(&self.ira_buffered_slow_point_reads),
+            ira_buffered_prep_us: Arc::clone(&self.ira_buffered_prep_us),
             auto_sflt: Arc::clone(&self.auto_sflt),
         }))
     }
@@ -6510,6 +6641,9 @@ impl StorageBackend for EthrexDbHybridBackend {
             code_slab: store.code_slab(),
             ira_enabled: false,
             ira_recommended: false,
+            track_buffered_cold_reads: false,
+            ira_buffered_slow_point_reads: Arc::clone(&self.ira_buffered_slow_point_reads),
+            ira_buffered_prep_us: Arc::clone(&self.ira_buffered_prep_us),
             ira_pins: Arc::clone(&self.ira_pins),
             arena_active: std::sync::atomic::AtomicBool::new(false),
             view_cancelled: std::sync::atomic::AtomicBool::new(false),
@@ -6541,12 +6675,21 @@ impl StorageBackend for EthrexDbHybridBackend {
                 2 => true,
                 _ => self.ira_cold_recommended.load(Ordering::Relaxed),
             };
+        let track_buffered_cold_reads = ira_enabled
+            && !matches!(self.io_mode, EthrexDbIoMode::UringDirect)
+            && ira_cold_admission_eligible_for(
+                self.io_mode,
+                ethrex_common::utils::effective_fast_cpus(),
+            );
         Ok(Arc::new(EthrexDbHybridReadView {
             rocks_view,
             state_snap,
             code_slab,
             ira_enabled,
             ira_recommended,
+            track_buffered_cold_reads,
+            ira_buffered_slow_point_reads: Arc::clone(&self.ira_buffered_slow_point_reads),
+            ira_buffered_prep_us: Arc::clone(&self.ira_buffered_prep_us),
             ira_pins: Arc::clone(&self.ira_pins),
             arena_active: std::sync::atomic::AtomicBool::new(false),
             view_cancelled: std::sync::atomic::AtomicBool::new(false),
@@ -6794,9 +6937,11 @@ struct EthrexDbV2Session<'a> {
     /// Pre-materialized [`FlatBlockUpdate`] built in pure memory by [`Self::prepare_finish`]
     /// while overlapping with Core-0 post-execution validation before `v2_commit_gate`.
     prepared_update: Option<FlatBlockUpdate>,
-    io_is_direct: bool,
+    io_mode: EthrexDbIoMode,
     ira_cold_recommended: Arc<std::sync::atomic::AtomicBool>,
     ira_prev_cache_misses: Arc<AtomicU64>,
+    ira_buffered_slow_point_reads: Arc<AtomicU64>,
+    ira_buffered_prep_us: Arc<AtomicU64>,
     auto_sflt: Arc<AutoSfltCoordinator>,
 }
 
@@ -7159,14 +7304,27 @@ impl InlineMerkleV2Session for EthrexDbV2Session<'_> {
             .take()
             .unwrap_or_else(|| self.build_flat_block_update());
 
-        if self.io_is_direct {
+        let fast_cpus = ethrex_common::utils::effective_fast_cpus();
+        let slow_points = self
+            .ira_buffered_slow_point_reads
+            .swap(0, Ordering::Relaxed);
+        let prep_us = self.ira_buffered_prep_us.swap(0, Ordering::Relaxed);
+        if ira_cold_admission_eligible_for(self.io_mode, fast_cpus) {
             let cur_misses = self.state_store.database().cache_stats().misses;
             let prev = self
                 .ira_prev_cache_misses
                 .swap(cur_misses, Ordering::Relaxed);
             let delta = cur_misses.saturating_sub(prev);
-            self.ira_cold_recommended
-                .store(delta >= 128, Ordering::Relaxed);
+            let prev_rec = self.ira_cold_recommended.load(Ordering::Relaxed);
+            let next_rec = next_ira_cold_recommended(
+                self.io_mode,
+                fast_cpus,
+                prev_rec,
+                delta,
+                slow_points,
+                prep_us,
+            );
+            self.ira_cold_recommended.store(next_rec, Ordering::Relaxed);
         }
         let receipt = self.session.finish(update).map_err(map_db_err)?;
 
@@ -9057,5 +9215,101 @@ mod tests {
         assert!(!st.completed);
         assert!(!st.triggered);
         assert_eq!(st.cancellations, 0);
+    }
+
+    #[test]
+    fn ira_cold_admission_policy_matches_io_mode_and_cpu_tier() {
+        // Direct io_uring always tracks cold cache misses regardless of CPU count.
+        assert!(ira_cold_admission_eligible_for(
+            EthrexDbIoMode::UringDirect,
+            6
+        ));
+        assert!(ira_cold_admission_eligible_for(
+            EthrexDbIoMode::UringDirect,
+            16
+        ));
+        // Buffered io_uring enables adaptive cold admission on constrained-CPU nodes (<= 8 fast
+        // CPUs, e.g. 6c SIGMA) and keeps it off on wide nodes (> 8 fast CPUs, e.g. 16c UTILITY).
+        assert!(ira_cold_admission_eligible_for(
+            EthrexDbIoMode::AutoUringBuffered,
+            6
+        ));
+        assert!(ira_cold_admission_eligible_for(
+            EthrexDbIoMode::UringBufferedExplicit,
+            8
+        ));
+        assert!(!ira_cold_admission_eligible_for(
+            EthrexDbIoMode::AutoUringBuffered,
+            16
+        ));
+        assert!(!ira_cold_admission_eligible_for(
+            EthrexDbIoMode::UringBufferedExplicit,
+            12
+        ));
+        // POSIX lacks io_uring batching and never activates IRA cold admission.
+        assert!(!ira_cold_admission_eligible_for(EthrexDbIoMode::Posix, 6));
+        assert!(!ira_cold_admission_eligible_for(EthrexDbIoMode::Posix, 16));
+
+        // Direct io_uring relies solely on S3-FIFO misses >= 128.
+        assert!(!next_ira_cold_recommended(
+            EthrexDbIoMode::UringDirect,
+            16,
+            false,
+            127,
+            0,
+            0
+        ));
+        assert!(next_ira_cold_recommended(
+            EthrexDbIoMode::UringDirect,
+            16,
+            false,
+            128,
+            0,
+            0
+        ));
+
+        // Constrained-CPU buffered io_uring (SIGMA 6c): warm OS page cache never enters;
+        // cold NVMe enters on >= 64 weighted slow point reads and stays on via hysteresis
+        // (>= 32 slow point reads or >= 8 ms IRA prep I/O), turning back off when warm.
+        assert!(!next_ira_cold_recommended(
+            EthrexDbIoMode::AutoUringBuffered,
+            6,
+            false,
+            2000,
+            0,
+            0
+        ));
+        assert!(!next_ira_cold_recommended(
+            EthrexDbIoMode::AutoUringBuffered,
+            6,
+            false,
+            2000,
+            56,
+            0
+        ));
+        assert!(next_ira_cold_recommended(
+            EthrexDbIoMode::AutoUringBuffered,
+            6,
+            false,
+            200,
+            64,
+            0
+        ));
+        assert!(next_ira_cold_recommended(
+            EthrexDbIoMode::AutoUringBuffered,
+            6,
+            true,
+            200,
+            0,
+            10_000
+        ));
+        assert!(!next_ira_cold_recommended(
+            EthrexDbIoMode::AutoUringBuffered,
+            6,
+            true,
+            200,
+            16,
+            4_400
+        ));
     }
 }
