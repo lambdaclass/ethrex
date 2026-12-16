@@ -57,9 +57,9 @@ use crate::sync::snap2::{
     generate::{reconstruct_and_stage_ethrexdb_pivot, reconstruct_and_verify_staged_pivot},
 };
 use crate::sync::storage_ingest::{
-    CleanEmptyScope, EarlyFlatStoragePipeline, ParallelFlatAccountWriters,
+    CleanEmptyScope, EarlyFlatStoragePipeline, ParallelFlatAccountWriters, PendingHistoryBridge,
     StagingPendingStorageCursor, StorageRangeDeferralMode, stream_storage_ranges_flat,
-    stream_storage_ranges_flat_with_cursor,
+    stream_storage_ranges_flat_with_cursor_and_history,
 };
 use crate::utils::{
     current_unix_time, get_account_state_snapshots_dir, get_account_storages_snapshots_dir,
@@ -175,6 +175,35 @@ impl SnapBlockSyncState {
 
     pub(crate) fn set_verified_canonical_anchor(&mut self, anchor: Option<(u64, H256)>) {
         self.verified_canonical_anchor = anchor;
+    }
+
+    /// Installs the complete verified header chain and contiguity metadata produced by
+    /// `anchored_history` atomically so subsequent pivot refreshes never fall back to allocating
+    /// a multi-hundred-MiB `HashMap<H256, usize>` over 25M+ headers (P1-2).
+    pub(crate) fn install_anchored_history(&mut self, history: AnchoredHistoryResult) {
+        self.block_hashes = history.block_hashes;
+        self.verified_base_parent = history.verified_base_parent;
+        self.verified_tip = history.verified_tip;
+        self.verified_canonical_anchor = history.verified_canonical_anchor;
+        self.verified_contiguous = history.verified_contiguous;
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn contiguity_metadata(
+        &self,
+    ) -> (
+        Option<(u64, H256)>,
+        Option<(u64, H256)>,
+        Option<(u64, H256)>,
+        bool,
+    ) {
+        (
+            self.verified_base_parent,
+            self.verified_tip,
+            self.verified_canonical_anchor,
+            self.verified_contiguous,
+        )
     }
 
     /// Seeds a single verified pivot header when recovery targets the current head or retained
@@ -353,17 +382,34 @@ impl SnapBlockSyncState {
         &self,
         headers: &[BlockHeader],
     ) -> (Vec<H256>, Option<(u64, H256)>, Option<(u64, H256)>, bool) {
+        Self::plan_header_contiguity_from(
+            headers,
+            self.verified_contiguous,
+            self.verified_tip,
+            self.verified_base_parent,
+            self.block_hashes.is_empty(),
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn plan_header_contiguity_from(
+        headers: &[BlockHeader],
+        initial_contiguous: bool,
+        initial_tip: Option<(u64, H256)>,
+        initial_base_parent: Option<(u64, H256)>,
+        base_is_empty: bool,
+    ) -> (Vec<H256>, Option<(u64, H256)>, Option<(u64, H256)>, bool) {
         let mut block_hashes = Vec::with_capacity(headers.len());
-        let mut batch_contiguous = self.verified_contiguous;
-        let mut prev_tip = self.verified_tip;
-        let mut first_base_parent = self.verified_base_parent;
+        let mut batch_contiguous = initial_contiguous;
+        let mut prev_tip = initial_tip;
+        let mut first_base_parent = initial_base_parent;
         for header in headers {
             let hash = header.hash();
             if let Some((prev_num, prev_hash)) = prev_tip {
                 if header.number != prev_num.saturating_add(1) || header.parent_hash != prev_hash {
                     batch_contiguous = false;
                 }
-            } else if self.block_hashes.is_empty() {
+            } else if base_is_empty {
                 first_base_parent = header
                     .number
                     .checked_sub(1)
@@ -390,15 +436,19 @@ impl SnapBlockSyncState {
         self.verified_contiguous = batch_contiguous;
     }
 
-    async fn process_incoming_headers_for_rev(
-        &mut self,
-        block_headers: impl Iterator<Item = BlockHeader>,
+    /// Persist `block_headers_vec` and (when `self.persist_checkpoint` is enabled) commit
+    /// `checkpoint` strictly under `fcu_lock` after revalidating `expected_rev`.
+    ///
+    /// Leaves all in-memory fields (`block_hashes`, `verified_*`, `staged_tip_header`) untouched
+    /// when authorization fails so callers (such as `validate_and_append_pivot_headers`) can
+    /// safely treat a benign same-epoch target revision tick as retryable without corrupting
+    /// local contiguity state or advancing `HeaderDownloadCheckpoint`.
+    async fn persist_headers_and_checkpoint_for_rev(
+        &self,
+        block_headers_vec: Vec<BlockHeader>,
+        checkpoint: H256,
         expected_rev: Option<u64>,
-    ) -> Result<(), SyncError> {
-        let block_headers_vec: Vec<BlockHeader> = block_headers.collect();
-        let (block_hashes, first_base_parent, prev_tip, batch_contiguous) =
-            self.plan_header_contiguity(&block_headers_vec);
-        let checkpoint = *block_hashes.last().ok_or(SyncError::InvalidRangeReceived)?;
+    ) -> Result<PersistHeadersOutcome, SyncError> {
         if self.persist_checkpoint {
             // Store the headers before the checkpoint that references them: a
             // crash after the headers commit only re-downloads a suffix, while a
@@ -417,25 +467,66 @@ impl SnapBlockSyncState {
                         None => self.store.fcu_epoch() == target.target_fcu_epoch,
                     };
                 if !authorized {
-                    return Err(SyncError::TargetSuperseded);
+                    let same_epoch_rev_advance = !target.is_cancelled()
+                        && self.store.is_snap_sync_active()
+                        && expected_rev.is_some_and(|rev| {
+                            target.is_same_epoch_rev_advance_under_fcu_lock(
+                                &self.store,
+                                &fcu_guard,
+                                rev,
+                            )
+                        });
+                    return Ok(if same_epoch_rev_advance {
+                        PersistHeadersOutcome::SameEpochRevChanged
+                    } else {
+                        PersistHeadersOutcome::HardSuperseded
+                    });
                 }
             }
             self.store
                 .set_header_download_checkpoint_locked(fcu_guard, checkpoint)
                 .await?;
+            Ok(PersistHeadersOutcome::Persisted(None))
         } else {
             // Uncommitted Full->Snap escalation preflight: stage forward headers in
             // `FULLSYNC_HEADERS` (never read by Engine API FCU) rather than `HEADERS`,
             // preserving bounded RAM and cross-retry progress while leaving Full mode untouched
             // if preflight aborts before invalidation commits.
-            self.staged_tip_header = block_headers_vec.last().cloned();
+            let staged_tip = block_headers_vec.last().cloned().map(Box::new);
             self.store.add_fullsync_batch(block_headers_vec).await?;
+            Ok(PersistHeadersOutcome::Persisted(staged_tip))
         }
-        self.block_hashes.extend_from_slice(&block_hashes);
-        self.verified_base_parent = first_base_parent;
-        self.verified_tip = prev_tip;
-        self.verified_contiguous = batch_contiguous;
-        Ok(())
+    }
+
+    async fn process_incoming_headers_for_rev(
+        &mut self,
+        block_headers: impl Iterator<Item = BlockHeader>,
+        expected_rev: Option<u64>,
+    ) -> Result<(), SyncError> {
+        let block_headers_vec: Vec<BlockHeader> = block_headers.collect();
+        let (block_hashes, first_base_parent, prev_tip, batch_contiguous) =
+            self.plan_header_contiguity(&block_headers_vec);
+        let checkpoint = *block_hashes.last().ok_or(SyncError::InvalidRangeReceived)?;
+        match self
+            .persist_headers_and_checkpoint_for_rev(block_headers_vec, checkpoint, expected_rev)
+            .await?
+        {
+            PersistHeadersOutcome::Persisted(staged_tip) => {
+                if !self.persist_checkpoint {
+                    self.staged_tip_header = staged_tip.map(|h| *h);
+                }
+                self.apply_header_contiguity(
+                    &block_hashes,
+                    first_base_parent,
+                    prev_tip,
+                    batch_contiguous,
+                );
+                Ok(())
+            }
+            PersistHeadersOutcome::SameEpochRevChanged | PersistHeadersOutcome::HardSuperseded => {
+                Err(SyncError::TargetSuperseded)
+            }
+        }
     }
 
     /// Validates that `block_headers` is strictly ascending in height, parent-hash linked,
@@ -547,9 +638,42 @@ impl SnapBlockSyncState {
                 .unwrap_or(false),
         };
         if connects_to_prefix {
-            self.process_incoming_headers_for_rev(block_headers.into_iter(), approved_rev)
-                .await?;
-            return Ok(PivotAppendOutcome::Accepted);
+            let (block_hashes, first_base_parent, prev_tip, batch_contiguous) =
+                self.plan_header_contiguity(&block_headers);
+            let checkpoint = *block_hashes.last().ok_or(SyncError::InvalidRangeReceived)?;
+            return match self
+                .persist_headers_and_checkpoint_for_rev(block_headers, checkpoint, approved_rev)
+                .await?
+            {
+                PersistHeadersOutcome::Persisted(staged_tip) => {
+                    if !self.persist_checkpoint {
+                        self.staged_tip_header = staged_tip.map(|h| *h);
+                    }
+                    self.apply_header_contiguity(
+                        &block_hashes,
+                        first_base_parent,
+                        prev_tip,
+                        batch_contiguous,
+                    );
+                    Ok(PivotAppendOutcome::Accepted)
+                }
+                PersistHeadersOutcome::SameEpochRevChanged => {
+                    warn!(
+                        pivot_number = pivot.number,
+                        pivot_hash = %format!("{:#x}", pivot.hash()),
+                        "Deferring Snap pivot refresh: target revision advanced while committing pivot headers at same epoch"
+                    );
+                    Ok(PivotAppendOutcome::InconclusiveAncestry)
+                }
+                PersistHeadersOutcome::HardSuperseded => {
+                    warn!(
+                        pivot_number = pivot.number,
+                        pivot_hash = %format!("{:#x}", pivot.hash()),
+                        "Aborting Snap pivot refresh: target superseded while committing pivot headers"
+                    );
+                    Ok(PivotAppendOutcome::PolicyOrTargetRejected)
+                }
+            };
         }
 
         // Replacement target forked below the previous pivot: walk backwards from
@@ -796,26 +920,82 @@ impl SnapBlockSyncState {
 
         bridge_desc.reverse();
         bridge_desc.extend(block_headers);
-        self.block_hashes.truncate(keep_len);
-        if keep_len == 0 {
-            self.verified_base_parent = None;
-            self.verified_tip = None;
-            self.verified_canonical_anchor = Some((rejoin_height, rejoin_hash));
-            self.verified_contiguous = true;
-        } else if let Some(&retained_tip_hash) = self.block_hashes.last()
+        // Compute post-splice contiguity and persist headers + checkpoint BEFORE mutating `self`,
+        // so a same-epoch target rev tick during `add_block_headers` leaves `self.block_hashes`
+        // and `self.verified_*` completely intact for a clean `update_pivot` retry.
+        let (post_base_parent, post_tip, post_canonical_anchor, post_contiguous) = if keep_len == 0
+        {
+            (None, None, Some((rejoin_height, rejoin_hash)), true)
+        } else if let Some(&retained_tip_hash) = self.block_hashes.get(keep_len - 1)
             && let Some(first_new) = bridge_desc.first()
             && first_new.parent_hash == retained_tip_hash
             && let Some(retained_num) = first_new.number.checked_sub(1)
         {
-            self.verified_tip = Some((retained_num, retained_tip_hash));
+            (
+                self.verified_base_parent,
+                Some((retained_num, retained_tip_hash)),
+                self.verified_canonical_anchor,
+                self.verified_contiguous,
+            )
         } else {
-            self.verified_tip = None;
-            self.verified_contiguous = false;
+            (
+                self.verified_base_parent,
+                None,
+                self.verified_canonical_anchor,
+                false,
+            )
+        };
+        let (new_hashes, next_base_parent, next_tip, next_contiguous) =
+            Self::plan_header_contiguity_from(
+                &bridge_desc,
+                post_contiguous,
+                post_tip,
+                post_base_parent,
+                keep_len == 0,
+            );
+        let checkpoint = *new_hashes.last().ok_or(SyncError::InvalidRangeReceived)?;
+        match self
+            .persist_headers_and_checkpoint_for_rev(bridge_desc, checkpoint, approved_rev)
+            .await?
+        {
+            PersistHeadersOutcome::Persisted(staged_tip) => {
+                self.block_hashes.truncate(keep_len);
+                self.verified_canonical_anchor = post_canonical_anchor;
+                if !self.persist_checkpoint {
+                    self.staged_tip_header = staged_tip.map(|h| *h);
+                }
+                self.apply_header_contiguity(
+                    &new_hashes,
+                    next_base_parent,
+                    next_tip,
+                    next_contiguous,
+                );
+                Ok(PivotAppendOutcome::Accepted)
+            }
+            PersistHeadersOutcome::SameEpochRevChanged => {
+                warn!(
+                    pivot_number = pivot.number,
+                    pivot_hash = %format!("{:#x}", pivot.hash()),
+                    "Deferring Snap pivot refresh: target revision advanced while committing divergent pivot splice at same epoch"
+                );
+                Ok(PivotAppendOutcome::InconclusiveAncestry)
+            }
+            PersistHeadersOutcome::HardSuperseded => {
+                warn!(
+                    pivot_number = pivot.number,
+                    pivot_hash = %format!("{:#x}", pivot.hash()),
+                    "Aborting Snap pivot refresh: target superseded while committing divergent pivot splice"
+                );
+                Ok(PivotAppendOutcome::PolicyOrTargetRejected)
+            }
         }
-        self.process_incoming_headers_for_rev(bridge_desc.into_iter(), approved_rev)
-            .await?;
-        Ok(PivotAppendOutcome::Accepted)
     }
+}
+
+enum PersistHeadersOutcome {
+    Persisted(Option<Box<BlockHeader>>),
+    SameEpochRevChanged,
+    HardSuperseded,
 }
 
 /// Decides whether an in-progress Snap header loop should switch down to FullSync.
@@ -836,12 +1016,23 @@ fn should_fallback_to_full_sync(
     Ok(head_found || head_close_to_0)
 }
 
+/// Complete verified header chain plus incremental contiguity metadata transferred from
+/// [`anchored_history`] to the active [`SnapBlockSyncState`] on handoff (P1-2).
+#[derive(Debug, Clone)]
+pub(crate) struct AnchoredHistoryResult {
+    pub(crate) block_hashes: Vec<H256>,
+    pub(crate) verified_base_parent: Option<(u64, H256)>,
+    pub(crate) verified_tip: Option<(u64, H256)>,
+    pub(crate) verified_canonical_anchor: Option<(u64, H256)>,
+    pub(crate) verified_contiguous: bool,
+}
+
 /// Account proofs can be fetched before historical headers arrive. No
 /// header checkpoint can be advanced by a pivot change until the original
 /// chain has reached the exact hash supplied by the consensus client.
 struct PendingHistory {
     head: BlockHeader,
-    hashes: tokio::sync::oneshot::Receiver<Vec<H256>>,
+    hashes: tokio::sync::oneshot::Receiver<AnchoredHistoryResult>,
 }
 
 async fn anchored_history(
@@ -850,7 +1041,8 @@ async fn anchored_history(
     head: &BlockHeader,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
     sync_target: &super::full::SyncTargetGuard,
-) -> Result<Vec<H256>, SyncError> {
+    mut tx: tokio::sync::oneshot::Sender<AnchoredHistoryResult>,
+) -> Result<(), SyncError> {
     /// Maximum duration `request_headers_at_height` may make zero header progress before we cancel
     /// the stalled fetch and retry (prevents unbounded livelock while completed flat accounts wait
     /// on the oneshot barrier, without falsely aborting slow-but-making-progress 500k batches).
@@ -867,7 +1059,90 @@ async fn anchored_history(
     let target = head.hash();
     let mut attempts = 0u64;
     let mut invalid_batches = 0u64;
+    struct PendingHeaderWrite {
+        retained: Vec<BlockHeader>,
+        batch_hashes: Vec<H256>,
+        next_base_parent: Option<(u64, H256)>,
+        next_tip: Option<(u64, H256)>,
+        next_contiguous: bool,
+        checkpoint_authorized: bool,
+        approved_rev: u64,
+        next_after: u64,
+    }
+
+    async fn flush_pending_header_write(
+        pw: PendingHeaderWrite,
+        state: &mut SnapBlockSyncState,
+        store: &Store,
+        diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+        sync_target: &super::full::SyncTargetGuard,
+    ) -> Result<(), SyncError> {
+        let store_bg = store.clone();
+        let retained = pw.retained;
+        // Offload the synchronous RLP-encoding + RocksDB WriteBatch commit to the blocking pool
+        // so concurrent header network fetches and account downloads never stall on Tokio workers.
+        tokio::task::spawn_blocking(move || store_bg.add_block_headers_sync(retained))
+            .await
+            .map_err(|e| {
+                SyncError::Store(StoreError::Custom(format!("header write join: {e}")))
+            })??;
+
+        let hard_superseded = || {
+            sync_target.is_cancelled()
+                || store.fcu_epoch() != sync_target.target_fcu_epoch
+                || !store.is_snap_sync_active()
+                || sync_target.current_rev_and_head().1.is_zero()
+        };
+
+        if pw.checkpoint_authorized {
+            let checkpoint = *pw
+                .batch_hashes
+                .last()
+                .ok_or(SyncError::InvalidRangeReceived)?;
+            let fcu_guard = store.lock_fcu().await;
+            let authorized = !sync_target.is_cancelled()
+                && store.is_snap_sync_active()
+                && sync_target.is_explicit_fcu_under_fcu_lock(&fcu_guard)
+                && sync_target.revalidate_under_fcu_lock(store, &fcu_guard, pw.approved_rev);
+            if authorized {
+                store
+                    .set_header_download_checkpoint_locked(fcu_guard, checkpoint)
+                    .await?;
+            } else {
+                drop(fcu_guard);
+                if hard_superseded() {
+                    return Err(SyncError::TargetSuperseded);
+                }
+            }
+        } else if hard_superseded() {
+            return Err(SyncError::TargetSuperseded);
+        }
+
+        state.apply_header_contiguity(
+            &pw.batch_hashes,
+            pw.next_base_parent,
+            pw.next_tip,
+            pw.next_contiguous,
+        );
+        diagnostics
+            .write()
+            .await
+            .phase_progress
+            .insert("headers_downloaded".into(), pw.next_after.saturating_sub(1));
+        Ok(())
+    }
+
+    enum FetchOutcome {
+        Batch(Option<Vec<BlockHeader>>),
+        Cancelled,
+    }
+
+    let mut pending_write: Option<PendingHeaderWrite> = None;
+
     while next <= head.number {
+        if tx.is_closed() {
+            return Ok(());
+        }
         if sync_target.is_cancelled()
             || store.fcu_epoch() != sync_target.target_fcu_epoch
             || !store.is_snap_sync_active()
@@ -875,7 +1150,12 @@ async fn anchored_history(
             return Err(SyncError::TargetSuperseded);
         }
         let _ = peers.peer_table.prune_table();
-        let batch_opt = {
+        let write_in_flight = pending_write.take();
+        // Overlap persisting the validated prior 500k-header batch into RocksDB concurrently
+        // with fetching the next 500k-header batch from peers (bounded to 1 in-flight batch via
+        // cooperative `tx.closed()` + `tokio::join!`: zero detached blocking writes even when
+        // account download fails mid-write, strict sequential checkpoints!).
+        let fetch_fut = async {
             let mut req_fut = Box::pin(peers.request_headers_at_height(
                 next,
                 target,
@@ -886,7 +1166,8 @@ async fn anchored_history(
             let mut last_progress = Instant::now();
             loop {
                 tokio::select! {
-                    res = &mut req_fut => break res?,
+                    _ = tx.closed() => break Ok(FetchOutcome::Cancelled),
+                    res = &mut req_fut => break res.map(FetchOutcome::Batch).map_err(SyncError::from),
                     _ = tokio::time::sleep(ANCHORED_HEADER_POLL_INTERVAL) => {
                         if sync_target.is_cancelled()
                             || store.fcu_epoch() != sync_target.target_fcu_epoch
@@ -905,11 +1186,25 @@ async fn anchored_history(
                                 stalled_secs = last_progress.elapsed().as_secs(),
                                 "Anchored header download made zero progress; cancelling stalled fetch"
                             );
-                            break None;
+                            break Ok(FetchOutcome::Batch(None));
                         }
                     }
                 }
             }
+        };
+        let persist_fut = async {
+            if let Some(pw) = write_in_flight {
+                flush_pending_header_write(pw, &mut state, store, diagnostics, sync_target).await?;
+            }
+            Ok::<_, SyncError>(())
+        };
+        // Wait for BOTH branches via `tokio::join!` so neither a fetch error nor consumer
+        // cancellation (`tx.closed()`) can drop or detach an already-started blocking header write.
+        let (fetch_res, persist_res) = tokio::join!(fetch_fut, persist_fut);
+        persist_res?;
+        let batch_opt = match fetch_res? {
+            FetchOutcome::Cancelled => return Ok(()),
+            FetchOutcome::Batch(b) => b,
         };
         let Some(batch) = batch_opt else {
             attempts = attempts.saturating_add(1);
@@ -928,7 +1223,10 @@ async fn anchored_history(
                 max_attempts = MAX_HEADER_FETCH_ATTEMPTS,
                 "Anchored header batch returned empty; retrying"
             );
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::select! {
+                _ = tx.closed() => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
             continue;
         };
         let Some((retained, new_parent, new_next, reached)) =
@@ -950,7 +1248,10 @@ async fn anchored_history(
                 invalid_batches,
                 "Anchored header batch failed contiguous parent-hash validation; retrying"
             );
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::select! {
+                _ = tx.closed() => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
             continue;
         };
         attempts = 0;
@@ -998,50 +1299,25 @@ async fn anchored_history(
                 }
             }
         }
-        if checkpoint_authorized {
-            // Save the same durable checkpoints as a sequential sync, bound to `approved_rev`.
-            match state
-                .process_incoming_headers_for_rev(retained.into_iter(), Some(approved_rev))
-                .await
-            {
-                Ok(()) => {}
-                Err(SyncError::TargetSuperseded) => {
-                    if sync_target.is_cancelled()
-                        || store.fcu_epoch() != sync_target.target_fcu_epoch
-                        || !store.is_snap_sync_active()
-                        || sync_target.current_rev_and_head().1.is_zero()
-                    {
-                        return Err(SyncError::TargetSuperseded);
-                    }
-                    // Target rev ticked during `add_block_headers` at the same `fcu_epoch`:
-                    // headers are already persisted in `HEADERS`; retain hashes & contiguity
-                    // in memory without advancing `HeaderDownloadCheckpoint`.
-                    state.apply_header_contiguity(
-                        &batch_hashes,
-                        next_base_parent,
-                        next_tip,
-                        next_contiguous,
-                    );
-                }
-                Err(err) => return Err(err),
-            }
-        } else {
-            store.add_block_headers(retained).await?;
-            state.apply_header_contiguity(
-                &batch_hashes,
-                next_base_parent,
-                next_tip,
-                next_contiguous,
-            );
-        }
-        diagnostics
-            .write()
-            .await
-            .phase_progress
-            .insert("headers_downloaded".into(), next.saturating_sub(1));
+        pending_write = Some(PendingHeaderWrite {
+            retained,
+            batch_hashes,
+            next_base_parent,
+            next_tip,
+            next_contiguous,
+            checkpoint_authorized,
+            approved_rev,
+            next_after: next,
+        });
         if reached {
             break;
         }
+    }
+    if tx.is_closed() {
+        return Ok(());
+    }
+    if let Some(pw) = pending_write.take() {
+        flush_pending_header_write(pw, &mut state, store, diagnostics, sync_target).await?;
     }
     if parent != target || next != head.number.saturating_add(1) {
         return Err(SyncError::InvalidRangeReceived);
@@ -1050,7 +1326,65 @@ async fn anchored_history(
         height = head.number,
         "Historical headers reached the snap pivot"
     );
-    Ok(state.block_hashes)
+    let _ = tx.send(AnchoredHistoryResult {
+        block_hashes: state.block_hashes,
+        verified_base_parent: state.verified_base_parent,
+        verified_tip: state.verified_tip,
+        verified_canonical_anchor: state.verified_canonical_anchor,
+        verified_contiguous: state.verified_contiguous,
+    });
+    Ok(())
+}
+
+/// Preferred maximum pivot header age (in seconds) when entering cold overlapped EthrexDB
+/// snap sync. Consensus clients performing checkpoint sync commonly emit their initial
+/// `forkchoiceUpdated` at a finalized checkpoint block that is already 10–20 minutes old
+/// (still inside the 1536s Mainnet staleness window) while catching up the final ~64–128
+/// beacon slots over the next 5–15 seconds. Waiting briefly within our bounded 20s cold
+/// overlap probe window for a fresher live head avoids adopting an already-aging checkpoint
+/// that would expire mid-accounts and stall waiting on `anchored_history`.
+const COLD_OVERLAP_PREFERRED_FRESH_AGE_SECS: u64 = 180;
+
+fn header_is_fresh_for_cold_overlap(header: &BlockHeader, now_unix: u64) -> bool {
+    let max_preferred_age = COLD_OVERLAP_PREFERRED_FRESH_AGE_SECS.min(staleness_window() / 2);
+    now_unix.saturating_sub(header.timestamp) <= max_preferred_age
+}
+
+fn should_wait_for_fresher_cold_overlap_head(header: &BlockHeader, now_unix: u64) -> bool {
+    header.number >= *MIN_FULL_BLOCKS
+        && header.block_access_list_hash.is_none()
+        && !header_is_fresh_for_cold_overlap(header, now_unix)
+}
+
+async fn fetch_cold_overlap_header(
+    store: &Store,
+    peers: &mut PeerHandler,
+    head_hash: H256,
+    attempts: &mut usize,
+) -> Result<Option<BlockHeader>, SyncError> {
+    let store_for_read = store.clone();
+    let local_hdr =
+        tokio::task::spawn_blocking(move || store_for_read.get_block_header_by_hash(head_hash))
+            .await??;
+    if let Some(hdr) = local_hdr
+        && hdr.hash() == head_hash
+    {
+        return Ok(Some(hdr));
+    }
+    if let Some(pending) = store.get_pending_block(head_hash).await?
+        && pending.header.hash() == head_hash
+    {
+        return Ok(Some(pending.header));
+    }
+    *attempts = attempts.saturating_add(1);
+    if let Ok(HeaderFetchOutcome::Headers(headers)) = peers
+        .request_block_headers_from_hash(head_hash, BlockRequestOrder::NewToOld)
+        .await
+        && let Some(hdr) = headers.into_iter().find(|h| h.hash() == head_hash)
+    {
+        return Ok(Some(hdr));
+    }
+    Ok(None)
 }
 
 fn eligible_probe(header: &BlockHeader, target: H256) -> bool {
@@ -1123,17 +1457,7 @@ async fn run_overlapped_snap_cycle_with_target(
         height = head.number,
         "Downloading snap/1 accounts alongside historical headers"
     );
-    let history = async {
-        // Stop the history walk if a local failure ends account download.
-        let mut tx = tx;
-        tokio::select! {
-            _ = tx.closed() => {},
-            result = anchored_history(&mut history_peers, store, &head, diagnostics, target) => {
-                let _ = tx.send(result?);
-            }
-        }
-        Ok::<_, SyncError>(())
-    };
+    let history = anchored_history(&mut history_peers, store, &head, diagnostics, target, tx);
     // History errors close the sender. Drain account file writers before
     // returning, so a new cycle cannot race the previous cycle's writes.
     let (history, accounts) = tokio::join!(
@@ -1278,20 +1602,30 @@ pub(crate) async fn sync_cycle_snap_with_target(
             .try_exists()
             .map_err(|e| SyncError::FileSystem(format!("check flat staging manifest: {e}")))?;
         if !manifest_exists {
-            if probe.as_ref().is_none_or(|h| h.hash() != sync_head) {
-                // Re-probe when `probe` was cleared by an advancing FCU revision at startup or
-                // missed while cold peers were still connecting, adopting normal same-epoch
-                // Lighthouse 12s slot ticks along the way so cold EthrexDB snap sync reliably
-                // enters overlapped Header + Account download instead of falling back to 15-minute
-                // sequential headers! The deadline is established BEFORE the very first DB/FCU
-                // lookup and the ENTIRE probe loop runs inside ONE `sleep_until(probe_deadline)`
-                // raced against `cancel_token` (returning immediately on cancellation, P1-2).
+            let can_receive_fresher_fcu = target.has_shared_target();
+            let needs_overlap_probe = probe.as_ref().is_none_or(|h| {
+                h.hash() != sync_head
+                    || (can_receive_fresher_fcu
+                        && should_wait_for_fresher_cold_overlap_head(h, current_unix_time()))
+            });
+            if needs_overlap_probe {
+                // Re-probe when `probe` was cleared by an advancing FCU revision at startup,
+                // missed while cold peers were still connecting, or holds an already-aging
+                // checkpoint block (e.g. a consensus client's initial finalized checkpoint FCU
+                // ~10–20m old before catching up to the live tip). Adopting normal same-epoch
+                // advancing FCUs along the way lets cold EthrexDB snap sync start on a fresh
+                // live pivot instead of expiring mid-accounts or falling back to sequential snap.
+                // The deadline is established BEFORE the very first DB/FCU lookup and the ENTIRE
+                // probe loop runs inside ONE `sleep_until(probe_deadline)` raced against
+                // `cancel_token` (returning immediately on cancellation, P1-2).
                 const OVERLAP_REPROBE_MAX_WALL_TIME: Duration = Duration::from_secs(20);
                 const OVERLAP_REPROBE_RETRY_INTERVAL: Duration = Duration::from_millis(500);
-                let probe_deadline = tokio::time::Instant::now()
+                let probe_start = tokio::time::Instant::now();
+                let probe_deadline = probe_start
                     .checked_add(OVERLAP_REPROBE_MAX_WALL_TIME)
-                    .unwrap_or_else(tokio::time::Instant::now);
+                    .unwrap_or(probe_start);
                 let mut attempts = 0usize;
+                let mut logged_waiting_for_fresh = false;
                 let probe_loop = async {
                     loop {
                         if cancel_token.is_cancelled()
@@ -1300,44 +1634,102 @@ pub(crate) async fn sync_cycle_snap_with_target(
                         {
                             break;
                         }
-                        {
+                        let latest_rev_head = {
                             let auth_guard = store.lock_fcu().await;
                             if store.fcu_epoch() == target.target_fcu_epoch
+                                && store.is_snap_sync_active()
                                 && target.is_explicit_fcu_under_fcu_lock(&auth_guard)
                             {
                                 let (cur_rev, cur_head) = target.current_rev_and_head();
                                 if cur_rev != target.target_rev && !cur_head.is_zero() {
-                                    target.rebind_target(cur_rev, cur_head);
-                                    sync_head = cur_head;
+                                    Some((cur_rev, cur_head))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+
+                        let have_matching_probe =
+                            probe.as_ref().is_some_and(|h| h.hash() == sync_head);
+                        if !have_matching_probe {
+                            if let Some((cur_rev, cur_head)) = latest_rev_head {
+                                target.rebind_target(cur_rev, cur_head);
+                                sync_head = cur_head;
+                            }
+                            if let Some(hdr) =
+                                fetch_cold_overlap_header(&store, peers, sync_head, &mut attempts)
+                                    .await?
+                            {
+                                let wait_for_fresh = can_receive_fresher_fcu
+                                    && should_wait_for_fresher_cold_overlap_head(
+                                        &hdr,
+                                        current_unix_time(),
+                                    );
+                                probe = Some(hdr);
+                                if !wait_for_fresh {
+                                    break;
+                                }
+                                if !logged_waiting_for_fresh && let Some(ref aging) = probe {
+                                    logged_waiting_for_fresh = true;
+                                    info!(
+                                        pivot_number = aging.number,
+                                        pivot_age_s =
+                                            current_unix_time().saturating_sub(aging.timestamp),
+                                        max_wait_secs = OVERLAP_REPROBE_MAX_WALL_TIME.as_secs(),
+                                        "Cold EthrexDB overlap probe received aging head; waiting briefly for live head"
+                                    );
                                 }
                             }
-                        }
-                        let store_for_read = store.clone();
-                        let head_for_read = sync_head;
-                        let local_hdr = tokio::task::spawn_blocking(move || {
-                            store_for_read.get_block_header_by_hash(head_for_read)
-                        })
-                        .await??;
-                        if let Some(hdr) = local_hdr
-                            && hdr.hash() == sync_head
-                        {
-                            probe = Some(hdr);
-                            break;
-                        }
-                        if let Some(pending) = store.get_pending_block(sync_head).await?
-                            && pending.header.hash() == sync_head
-                        {
-                            probe = Some(pending.header);
-                            break;
-                        }
-                        attempts = attempts.saturating_add(1);
-                        if let Ok(HeaderFetchOutcome::Headers(headers)) = peers
-                            .request_block_headers_from_hash(sync_head, BlockRequestOrder::NewToOld)
-                            .await
-                            && let Some(hdr) = headers.into_iter().find(|h| h.hash() == sync_head)
-                        {
-                            probe = Some(hdr);
-                            break;
+                        } else {
+                            if !logged_waiting_for_fresh && let Some(ref aging) = probe {
+                                logged_waiting_for_fresh = true;
+                                info!(
+                                    pivot_number = aging.number,
+                                    pivot_age_s =
+                                        current_unix_time().saturating_sub(aging.timestamp),
+                                    max_wait_secs = OVERLAP_REPROBE_MAX_WALL_TIME.as_secs(),
+                                    "Cold EthrexDB overlap probe received aging head; waiting briefly for live head"
+                                );
+                            }
+                            if let Some((cur_rev, cur_head)) = latest_rev_head {
+                                if cur_head == sync_head {
+                                    target.rebind_target(cur_rev, cur_head);
+                                } else if let Some(hdr) = fetch_cold_overlap_header(
+                                    &store,
+                                    peers,
+                                    cur_head,
+                                    &mut attempts,
+                                )
+                                .await?
+                                {
+                                    let wait_for_fresh = can_receive_fresher_fcu
+                                        && should_wait_for_fresher_cold_overlap_head(
+                                            &hdr,
+                                            current_unix_time(),
+                                        );
+                                    let hdr_number = hdr.number;
+                                    let hdr_age_s =
+                                        current_unix_time().saturating_sub(hdr.timestamp);
+                                    // Atomically advance `(target, sync_head, probe)` only after
+                                    // `cur_head`'s header is in hand so hitting `probe_deadline`
+                                    // mid-fetch can never leave `probe` mismatched with `sync_head`.
+                                    target.rebind_target(cur_rev, cur_head);
+                                    sync_head = cur_head;
+                                    probe = Some(hdr);
+                                    if !wait_for_fresh {
+                                        info!(
+                                            pivot_number = hdr_number,
+                                            pivot_age_s = hdr_age_s,
+                                            waited_ms = probe_start.elapsed().as_millis(),
+                                            "Cold EthrexDB overlap probe adopted fresh live head"
+                                        );
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
                         }
                         tokio::time::sleep(OVERLAP_REPROBE_RETRY_INTERVAL).await;
                     }
@@ -1357,17 +1749,32 @@ pub(crate) async fn sync_cycle_snap_with_target(
                         }
                     }
                 }
-                if cancelled_during_probe || cancel_token.is_cancelled() {
+                if cancelled_during_probe
+                    || cancel_token.is_cancelled()
+                    || store.fcu_epoch() != target.target_fcu_epoch
+                    || !store.is_snap_sync_active()
+                    || target.current_rev_and_head().1.is_zero()
+                {
                     return Ok(());
                 }
                 if let Some(err) = probe_err {
                     return Err(err);
                 }
-                if probe.is_none() {
+                if probe.as_ref().is_none_or(|h| h.hash() != sync_head) {
                     info!(
                         %sync_head,
                         attempts,
                         "Cold EthrexDB overlap probe did not obtain head header within 20s; falling back to sequential snap"
+                    );
+                } else if let Some(ref hdr) = probe
+                    && can_receive_fresher_fcu
+                    && should_wait_for_fresher_cold_overlap_head(hdr, current_unix_time())
+                {
+                    info!(
+                        pivot_number = hdr.number,
+                        pivot_age_s = current_unix_time().saturating_sub(hdr.timestamp),
+                        attempts,
+                        "Cold EthrexDB overlap probe did not receive a fresher head within 20s; proceeding with available probe header"
                     );
                 }
             }
@@ -2657,15 +3064,14 @@ async fn snap_sync_with_history(
             .ok_or(SyncError::CorruptDB)?
     };
 
-    if block_is_stale(&pivot_header)
-        && let Some(history) = pending.take()
-    {
-        block_sync_state.block_hashes = history
-            .hashes
-            .await
-            .map_err(|_| SyncError::NoBlockHeaders)?;
-    }
     while block_is_stale(&pivot_header) {
+        if let Some(history) = pending.take() {
+            let hist = history
+                .hashes
+                .await
+                .map_err(|_| SyncError::NoBlockHeaders)?;
+            block_sync_state.install_anchored_history(hist);
+        }
         pivot_header = update_pivot(
             pivot_header.number,
             pivot_header.timestamp,
@@ -3060,24 +3466,27 @@ async fn snap1_ethrexdb_direct_sync(
     })
     .await??;
 
-    let mut storage_accounts = AccountStorageRoots::default();
-    storage_accounts.set_spill_dir(staging.verified_roots_spill_dir());
-    storage_accounts.set_storage_response_budget(snap_storage_response_budget(datadir));
-    storage_accounts
-        .verified_storage_roots
-        .attach_staging(&staging);
-    let mut history = pending.map(|h| h.hashes);
-    let mut account_download_ms = 0u64;
-    let mut storage_download_ms = 0u64;
-    let mut wait_peer_ms = 0u64;
-    let mut verify_cpu_ms = 0u64;
-    let mut disk_write_ms = 0u64;
-    let mut single_pivot = true;
-
     let has_resumed_manifest = resumed_progress.is_some();
-    let resumed_accounts = resumed_progress
-        .as_ref()
-        .is_some_and(|p| p.accounts_complete);
+    let mut manifest_saved = has_resumed_manifest;
+    let mut destroy_staging_on_exit = false;
+    let body_res: Result<bool, SyncError> = async {
+        let mut storage_accounts = AccountStorageRoots::default();
+        storage_accounts.set_spill_dir(staging.verified_roots_spill_dir());
+        storage_accounts.set_storage_response_budget(snap_storage_response_budget(datadir));
+        storage_accounts
+            .verified_storage_roots
+            .attach_staging(&staging);
+        let mut history = pending.map(|h| h.hashes);
+        let mut account_download_ms = 0u64;
+        let mut storage_download_ms = 0u64;
+        let mut wait_peer_ms = 0u64;
+        let mut verify_cpu_ms = 0u64;
+        let mut disk_write_ms = 0u64;
+        let mut single_pivot = true;
+
+        let resumed_accounts = resumed_progress
+            .as_ref()
+            .is_some_and(|p| p.accounts_complete);
 
     if resumed_accounts {
         // Phase 2.5: Move `verified_storage_roots` directly into the streaming scan (zero clone)
@@ -3308,9 +3717,6 @@ async fn snap1_ethrexdb_direct_sync(
         single_pivot = match dl_res {
             Ok(sp) => sp,
             Err(err) => {
-                if has_pending_history && let Ok(st) = Arc::try_unwrap(staging) {
-                    let _ = st.destroy().await;
-                }
                 return Err(match err {
                     crate::snap::SnapError::TargetSuperseded => SyncError::TargetSuperseded,
                     crate::snap::SnapError::PivotUpdate(sync_err) => *sync_err,
@@ -3318,27 +3724,32 @@ async fn snap1_ethrexdb_direct_sync(
                 });
             }
         };
-        disk_write_ms = disk_write_ms.saturating_add(match writers_res {
-            Ok(ms) => ms,
-            Err(err) => {
-                if has_pending_history && let Ok(st) = Arc::try_unwrap(staging) {
-                    let _ = st.destroy().await;
-                }
-                return Err(err);
-            }
-        });
+        disk_write_ms = disk_write_ms.saturating_add(writers_res?);
 
         if let Some(early_out) = early_res {
             let early_out = early_out?;
             wait_peer_ms = wait_peer_ms.saturating_add(early_out.stats.wait_peer_ms);
             verify_cpu_ms = verify_cpu_ms.saturating_add(early_out.stats.verify_cpu_ms);
             disk_write_ms = disk_write_ms.saturating_add(early_out.stats.disk_write_ms);
-            let early_verified_accounts = early_out.verified_roots.len();
+            let early_verified_accounts = early_out.stats.accounts_completed;
             let early_slots = early_out.stats.slots_downloaded;
             storage_accounts
                 .verified_storage_roots
                 .extend_from(early_out.verified_roots)
                 .map_err(|e| SyncError::FileSystem(format!("merge early verified roots: {e}")))?;
+            if !early_out.incomplete_accounts.is_empty() {
+                let incomplete_vec: Vec<H256> = early_out.incomplete_accounts.into_iter().collect();
+                let incomplete_count = incomplete_vec.len();
+                let mut clear_timings = FlatHealingTimings::default();
+                clear_escalated_storage_accounts(&staging, incomplete_vec, &mut clear_timings)
+                    .await?;
+                disk_write_ms = disk_write_ms.saturating_add(clear_timings.disk_write_ms);
+                info!(
+                    incomplete_count,
+                    clear_ms = clear_timings.disk_write_ms,
+                    "Cleared incomplete overlapped early multi-interval contracts before bulk storage"
+                );
+            }
             if early_verified_accounts > 0 || early_slots > 0 {
                 info!(
                     early_verified_accounts,
@@ -3348,38 +3759,81 @@ async fn snap1_ethrexdb_direct_sync(
             }
         }
 
-        // Wait for history anchor before writing anything into the target `store`.
-        if let Some(rx) = history {
-            diagnostics.write().await.current_phase = "headers".into();
-            match rx.await {
-                Ok(hashes) => block_sync_state.block_hashes = hashes,
-                Err(_) => {
-                    if let Ok(st) = Arc::try_unwrap(staging) {
-                        let _ = st.destroy().await;
-                    }
+        // Do NOT block Bulk Storage waiting for `anchored_history` (`0..pivot` historical headers):
+        // Bulk Storage writes strictly to isolated `snap1_flat_staging` (leaving incremental
+        // header persistence to `anchored_history` while keeping speculative bytecodes and state
+        // publication strictly gated until headers reach the anchor). We poll `history`
+        // non-blockingly during storage/healing and unconditionally `await` `history` before any
+        // `update_pivot`, first durable manifest on late completion, bytecode reconciliation,
+        // pivot body fetch, or pivot activation.
+        if let Some(rx) = history.as_mut() {
+            match rx.try_recv() {
+                Ok(hist) => {
+                    block_sync_state.install_anchored_history(hist);
+                    history = None;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                     return Err(SyncError::NoBlockHeaders);
                 }
             }
         }
 
         account_download_ms = u64::try_from(acct_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-        save_flat_staging_progress(
-            &staging,
-            datadir,
-            genesis_hash,
-            pivot_header,
-            &mut storage_accounts,
-            true,
-        )
-        .await?;
+        if history.is_none() {
+            save_flat_staging_progress(
+                &staging,
+                datadir,
+                genesis_hash,
+                pivot_header,
+                &mut storage_accounts,
+                true,
+            )
+            .await?;
+            manifest_saved = true;
+        }
     }
 
     // Detached speculative background bytecode downloader: bounded, cancellable, and never
     // blocks pivot refreshes or final activation on obsolete/abandoned-fork code hashes (P0-2).
+    // When `anchored_history` is still running concurrently with Bulk Storage, gate `bg_codes`
+    // behind `history_gate_rx` so zero speculative bytecode reads/writes touch `store` until
+    // headers reach the anchor, waking once headers complete.
     *METRICS.bytecode_download_start_time.lock().await = Some(SystemTime::now());
+    let (mut history_gate_tx, history_gate_rx) = if history.is_some() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let bg_codes = code_hash_collector
-        .spawn_background_download(peers.clone(), store.clone(), true)
+        .spawn_background_download_gated(peers.clone(), store.clone(), true, history_gate_rx)
         .await?;
+
+    async fn await_pending_history_ready(
+        history: &mut Option<tokio::sync::oneshot::Receiver<AnchoredHistoryResult>>,
+        block_sync_state: &mut SnapBlockSyncState,
+        history_gate_tx: &mut Option<tokio::sync::oneshot::Sender<()>>,
+        diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+    ) -> Result<(), SyncError> {
+        let Some(rx) = history.take() else {
+            return Ok(());
+        };
+        diagnostics.write().await.current_phase = "headers".into();
+        match rx.await {
+            Ok(hist) => {
+                block_sync_state.install_anchored_history(hist);
+                if let Some(gate) = history_gate_tx.take() {
+                    let _ = gate.send(());
+                }
+                Ok(())
+            }
+            Err(_) => {
+                *history_gate_tx = None;
+                Err(SyncError::NoBlockHeaders)
+            }
+        }
+    }
 
     // P0 #1 + P0 #3 + P1: Pivot-decoupled parallel 16-shard flat storage download loop.
     let stor_t0 = Instant::now();
@@ -3413,9 +3867,40 @@ async fn snap1_ethrexdb_direct_sync(
     while !disk_cursor.is_exhausted() || !storage_accounts.accounts_with_storage_root.is_empty() {
         let is_stale = block_is_stale(pivot_header) || last_round_pivot_went_stale;
         let proactive_entry_refresh = !is_stale
+            && history.is_none()
             && storage_attempts == 0
             && pivot_needs_proactive_storage_refresh(pivot_header, current_unix_time());
         if is_stale {
+            if let Err(err) = await_pending_history_ready(
+                &mut history,
+                block_sync_state,
+                &mut history_gate_tx,
+                diagnostics,
+            )
+            .await
+            {
+                let _ = bg_codes.cancel_and_drain().await;
+                return Err(err);
+            }
+            // P1-1: Commit the first durable manifest at the earliest writer-drained boundary
+            // after `anchored_history` succeeds, BEFORE attempting a fallible `update_pivot`,
+            // so a pivot-refresh failure never discards all staged accounts and storage.
+            if !manifest_saved {
+                if let Err(err) = save_flat_staging_progress(
+                    &staging,
+                    datadir,
+                    genesis_hash,
+                    pivot_header,
+                    &mut storage_accounts,
+                    true,
+                )
+                .await
+                {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    return Err(err);
+                }
+                manifest_saved = true;
+            }
             let old_pivot = pivot_header.number;
             let pivot_age_s = current_unix_time().saturating_sub(pivot_header.timestamp);
             info!(
@@ -3528,9 +4013,8 @@ async fn snap1_ethrexdb_direct_sync(
                 // P1-3: Bind the active cursor position during mid-storage state heal so untouched
                 // ahead-of-cursor accounts are NOT inserted into `healed_accounts` only to be
                 // discarded during reconciliation.
-                let (c_shard, c_key) = disk_cursor.position();
                 storage_accounts.initial_bulk_cursor =
-                    Some((c_shard, c_key, !has_resumed_manifest));
+                    Some((disk_cursor.position(), !has_resumed_manifest));
                 let state_res = heal_flat_state_wrap(
                     pivot_header.state_root,
                     &staging,
@@ -3971,7 +4455,7 @@ async fn snap1_ethrexdb_direct_sync(
             CleanEmptyScope::None
         };
         let cursor_before = disk_cursor.position();
-        match stream_storage_ranges_flat_with_cursor(
+        match stream_storage_ranges_flat_with_cursor_and_history(
             peers,
             &mut storage_accounts,
             Some(&mut disk_cursor),
@@ -3980,10 +4464,19 @@ async fn snap1_ethrexdb_direct_sync(
             deferral_mode,
             replace_existing,
             initial_clean_empty,
+            Some(PendingHistoryBridge::new(
+                &mut history,
+                block_sync_state,
+                &mut history_gate_tx,
+            )),
         )
         .await
         {
             Ok(round_stats) => {
+                if round_stats.history_failed {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    return Err(SyncError::NoBlockHeaders);
+                }
                 wait_peer_ms = wait_peer_ms.saturating_add(round_stats.wait_peer_ms);
                 verify_cpu_ms = verify_cpu_ms.saturating_add(round_stats.verify_cpu_ms);
                 disk_write_ms = disk_write_ms.saturating_add(round_stats.disk_write_ms);
@@ -3991,18 +4484,21 @@ async fn snap1_ethrexdb_direct_sync(
                     downloaded_storage_accounts.saturating_add(round_stats.accounts_completed);
                 downloaded_storage_slots =
                     downloaded_storage_slots.saturating_add(round_stats.slots_downloaded);
-                if let Err(err) = save_flat_staging_progress(
-                    &staging,
-                    datadir,
-                    genesis_hash,
-                    pivot_header,
-                    &mut storage_accounts,
-                    true,
-                )
-                .await
-                {
-                    let _ = bg_codes.cancel_and_drain().await;
-                    return Err(err);
+                if history.is_none() {
+                    if let Err(err) = save_flat_staging_progress(
+                        &staging,
+                        datadir,
+                        genesis_hash,
+                        pivot_header,
+                        &mut storage_accounts,
+                        true,
+                    )
+                    .await
+                    {
+                        let _ = bg_codes.cancel_and_drain().await;
+                        return Err(err);
+                    }
+                    manifest_saved = true;
                 }
                 last_round_pivot_went_stale = round_stats.pivot_went_stale;
                 let mut flush_drained_healed = false;
@@ -4144,12 +4640,23 @@ async fn snap1_ethrexdb_direct_sync(
             let hash_t0 = Instant::now();
             let staging_for_idx = staging.clone();
             let idx_guard = snap_cycle_barrier(datadir).read_owned().await;
-            let pair = tokio::task::spawn_blocking(move || {
+            let pair = match tokio::task::spawn_blocking(move || {
                 let _guard = idx_guard;
                 staging_for_idx.flush_all_overlays()?;
                 staging_for_idx.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
             })
-            .await??;
+            .await
+            {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    return Err(err);
+                }
+                Err(join_err) => {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    return Err(SyncError::from(join_err));
+                }
+            };
             let hash_elapsed = hash_t0.elapsed();
             verify_cpu_ms = verify_cpu_ms
                 .saturating_add(u64::try_from(hash_elapsed.as_millis()).unwrap_or(u64::MAX));
@@ -4168,7 +4675,41 @@ async fn snap1_ethrexdb_direct_sync(
         let mut consecutive_zero_progress_bulk_rounds: u8 = 0;
         let mut heal_group_cursor: usize = 0;
         while !healing_done {
+            if !PendingHistoryBridge::new(&mut history, block_sync_state, &mut history_gate_tx)
+                .poll_nonblocking()
+            {
+                let _ = bg_codes.cancel_and_drain().await;
+                return Err(SyncError::NoBlockHeaders);
+            }
             if block_is_stale(pivot_header) {
+                if let Err(err) = await_pending_history_ready(
+                    &mut history,
+                    block_sync_state,
+                    &mut history_gate_tx,
+                    diagnostics,
+                )
+                .await
+                {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    return Err(err);
+                }
+                // P1-1: Persist the first durable manifest before a fallible healing pivot refresh.
+                if !manifest_saved {
+                    if let Err(err) = save_flat_staging_progress(
+                        &staging,
+                        datadir,
+                        genesis_hash,
+                        pivot_header,
+                        &mut storage_accounts,
+                        true,
+                    )
+                    .await
+                    {
+                        let _ = bg_codes.cancel_and_drain().await;
+                        return Err(err);
+                    }
+                    manifest_saved = true;
+                }
                 let old_pivot = pivot_header.number;
                 let pivot_age_s = current_unix_time().saturating_sub(pivot_header.timestamp);
                 info!(
@@ -4457,9 +4998,11 @@ async fn snap1_ethrexdb_direct_sync(
                     }
                 }
 
-                if (round_stats.accounts_completed >= 100
-                    || round_stats.slots_downloaded >= 100_000)
-                    && let Err(err) = save_flat_staging_progress(
+                if history.is_none()
+                    && (round_stats.accounts_completed >= 100
+                        || round_stats.slots_downloaded >= 100_000)
+                {
+                    if let Err(err) = save_flat_staging_progress(
                         &staging,
                         datadir,
                         genesis_hash,
@@ -4468,9 +5011,11 @@ async fn snap1_ethrexdb_direct_sync(
                         true,
                     )
                     .await
-                {
-                    let _ = bg_codes.cancel_and_drain().await;
-                    return Err(err);
+                    {
+                        let _ = bg_codes.cancel_and_drain().await;
+                        return Err(err);
+                    }
+                    manifest_saved = true;
                 }
 
                 let bulk_made_progress = round_stats.accounts_completed > 0
@@ -4678,9 +5223,42 @@ async fn snap1_ethrexdb_direct_sync(
             "verified storage roots I/O error during final healing: {err}"
         )));
     }
+    // Strictly await `anchored_history` BEFORE committing any late first durable manifest,
+    // reclaiming `verified_storage_roots`, bytecode reconciliation, pivot body fetch, EthrexDB v6
+    // bulk build, or canonical pivot activation (P1-1: guarantees a resumable `manifest.bin`
+    // exists even when history finishes after the final bulk storage round, while preserving
+    // clean unmanifested staging cleanup if header download fails).
+    if let Err(err) = await_pending_history_ready(
+        &mut history,
+        block_sync_state,
+        &mut history_gate_tx,
+        diagnostics,
+    )
+    .await
+    {
+        let _ = bg_codes.cancel_and_drain().await;
+        return Err(err);
+    }
+    if !manifest_saved {
+        if let Err(err) = save_flat_staging_progress(
+            &staging,
+            datadir,
+            genesis_hash,
+            pivot_header,
+            &mut storage_accounts,
+            true,
+        )
+        .await
+        {
+            let _ = bg_codes.cancel_and_drain().await;
+            return Err(err);
+        }
+        manifest_saved = true;
+    }
+
     // Reclaim the 16-shard `verified_storage_roots` map (both hot RAM & temporary spill files)
-    // and auxiliary healing sets now that healing is complete and before bytecode reconciliation
-    // + 256-bucket EthrexDB v6 bulk build begin.
+    // and auxiliary healing sets now that healing is complete and a durable manifest is committed,
+    // before bytecode reconciliation + 256-bucket EthrexDB v6 bulk build begin.
     storage_accounts.verified_storage_roots =
         crate::sync::verified_roots::VerifiedStorageRoots::new();
     storage_accounts.clear_auxiliary_flags();
@@ -4801,8 +5379,8 @@ async fn snap1_ethrexdb_direct_sync(
                 }
                 _ => false,
             };
-            if should_destroy && let Ok(st) = Arc::try_unwrap(staging) {
-                let _ = st.destroy().await;
+            if should_destroy {
+                destroy_staging_on_exit = true;
             }
             return Err(err);
         }
@@ -4827,25 +5405,37 @@ async fn snap1_ethrexdb_direct_sync(
         debug_assert!(validate_state_root(store.clone(), pivot_header.state_root).await);
         debug_assert!(validate_storage_root(store.clone(), pivot_header.state_root).await);
         debug!("Finished direct EthrexDB snap/1 healing, activation, and canonical publication");
+        destroy_staging_on_exit = true;
+    }
+    Ok(published)
+    }
+    .await;
+
+    // P2-3: Centralized staging lifecycle cleanup after all local writers, index builders, and
+    // `bg_codes` have drained — destroys staging on publication, corruption, OR ANY error exit
+    // before a resumable `manifest.bin` was committed, while preserving committed generations.
+    if destroy_staging_on_exit || (body_res.is_err() && !manifest_saved) {
         match Arc::try_unwrap(staging) {
             Ok(st) => {
                 if let Err(err) = st.destroy().await {
-                    warn!(error = %err, "Failed to delete snap1_flat_staging after pivot activation");
+                    warn!(error = %err, "Failed to delete snap1_flat_staging during cleanup");
                 }
             }
             Err(_) => {
                 warn!(
-                    "Could not unwrap SnapFlatStaging after activation; cleanup deferred to startup GC"
+                    "Could not unwrap SnapFlatStaging during cleanup; cleanup deferred to startup GC"
                 );
             }
         }
+    }
+    if matches!(body_res, Ok(true)) {
         log_snap_sync_complete_telemetry(
             "snap/1-ethrexdb-direct",
             &telemetry_start,
             total_t0.elapsed(),
         );
     }
-    Ok(published)
+    body_res
 }
 
 async fn save_flat_staging_progress(
@@ -5359,7 +5949,8 @@ async fn snap1_download_and_heal(
         // before the original history is anchored to the consensus head.
         if let Some(rx) = history {
             diagnostics.write().await.current_phase = "headers".into();
-            block_sync_state.block_hashes = rx.await.map_err(|_| SyncError::NoBlockHeaders)?;
+            let hist = rx.await.map_err(|_| SyncError::NoBlockHeaders)?;
+            block_sync_state.install_anchored_history(hist);
         }
         debug!("Finished downloading account ranges from peers");
 
@@ -7179,6 +7770,23 @@ pub async fn update_pivot(
     }
 }
 
+/// Resolves the authoritative latest FCU head for pivot selection, preferring
+/// `peers.shared_sync_target` (`SyncManager`'s live `ArcSwap`) and consulting the legacy
+/// `latest_fcu_head` mutex only when no shared target is attached.
+fn resolve_pivot_fcu_head(peers: &PeerHandler, fallback: H256) -> H256 {
+    peers
+        .shared_sync_target
+        .get()
+        .map(|shared| shared.load().head)
+        .unwrap_or_else(|| {
+            peers
+                .latest_fcu_head
+                .try_lock()
+                .map(|head| *head)
+                .unwrap_or(fallback)
+        })
+}
+
 /// Network-only candidate discovery + validated header range fetch for pivot rotation.
 /// Does NOT mutate `block_sync_state` or `store`, so callers may bound this step with an
 /// independent timeout (e.g., best-effort proactive pre-storage refresh) without risking
@@ -7218,17 +7826,7 @@ async fn fetch_pivot_update_candidate(
     // shortened window (devnet runs that force pivot moves) from rejecting every
     // refresh; at the default `SNAP_LIMIT` the distance stays `PIVOT_DISTANCE`.
     let pivot_distance = PIVOT_DISTANCE.min(u64::try_from(*SNAP_LIMIT).unwrap_or(u64::MAX) / 2);
-    let fcu_head = peers
-        .shared_sync_target
-        .get()
-        .map(|shared| shared.load().head)
-        .unwrap_or_else(|| {
-            peers
-                .latest_fcu_head
-                .try_lock()
-                .map(|head| *head)
-                .unwrap_or_default()
-        });
+    let fcu_head = resolve_pivot_fcu_head(peers, H256::zero());
     debug!(
         "Current pivot is stale (number: {}, timestamp: {}). New pivot: {}",
         block_number,
@@ -7302,17 +7900,7 @@ async fn fetch_pivot_update_candidate(
 
         // Re-resolve the latest compatible FCU head AFTER backoff so an advancing chain updates
         // pivot refresh targets dynamically without querying an obsolete head.
-        let fcu_head = peers
-            .shared_sync_target
-            .get()
-            .map(|shared| shared.load().head)
-            .unwrap_or_else(|| {
-                peers
-                    .latest_fcu_head
-                    .try_lock()
-                    .map(|head| *head)
-                    .unwrap_or(fcu_head)
-            });
+        let fcu_head = resolve_pivot_fcu_head(peers, fcu_head);
 
         // One permit per attempt: consumed by `get_block_header` below.
         let Some((peer_id, mut connection, permit)) = peers
@@ -7388,12 +7976,9 @@ async fn fetch_pivot_update_candidate(
         }
 
         // Re-sample latest forkchoice head each attempt so head advancement during backoff
-        // immediately becomes visible to candidate selection.
-        let fcu_head = peers
-            .latest_fcu_head
-            .try_lock()
-            .map(|head| *head)
-            .unwrap_or(fcu_head);
+        // immediately becomes visible to candidate selection (always preferring `shared_sync_target`
+        // so the zero legacy `latest_fcu_head` mutex never clobbers the live FCU head).
+        let fcu_head = resolve_pivot_fcu_head(peers, fcu_head);
 
         // One attempt per peer per rotation. A peer that fails is excluded for
         // this rotation and will be retried (with backoff) in the next one.
@@ -9027,6 +9612,397 @@ mod block_sync_state_tests {
         assert!(!ok_3);
         sync_state.apply_header_contiguity(&hashes_3, base_3, tip_3, ok_3);
         assert!(!sync_state.verified_contiguous);
+    }
+
+    #[test]
+    fn cold_overlap_fresh_head_predicate_scales_with_staleness_window() {
+        let now = 1_800_000_000u64;
+        let max_preferred_age = COLD_OVERLAP_PREFERRED_FRESH_AGE_SECS.min(staleness_window() / 2);
+
+        let fresh = BlockHeader {
+            number: (*MIN_FULL_BLOCKS).saturating_add(100),
+            timestamp: now - max_preferred_age.min(12),
+            ..Default::default()
+        };
+        assert!(header_is_fresh_for_cold_overlap(&fresh, now));
+        assert!(!should_wait_for_fresher_cold_overlap_head(&fresh, now));
+
+        let at_boundary = BlockHeader {
+            number: (*MIN_FULL_BLOCKS).saturating_add(100),
+            timestamp: now - max_preferred_age,
+            ..Default::default()
+        };
+        assert!(header_is_fresh_for_cold_overlap(&at_boundary, now));
+        assert!(!should_wait_for_fresher_cold_overlap_head(
+            &at_boundary,
+            now
+        ));
+
+        // Aging finalized checkpoint (~18.6m old on Mainnet) should trigger bounded wait.
+        let aging_ckpt = BlockHeader {
+            number: (*MIN_FULL_BLOCKS).saturating_add(100),
+            timestamp: now - max_preferred_age - 1,
+            ..Default::default()
+        };
+        assert!(!header_is_fresh_for_cold_overlap(&aging_ckpt, now));
+        assert!(should_wait_for_fresher_cold_overlap_head(&aging_ckpt, now));
+
+        // Already-stale checkpoint should also trigger bounded wait so a fresh live FCU can rescue.
+        let stale_ckpt = BlockHeader {
+            number: (*MIN_FULL_BLOCKS).saturating_add(100),
+            timestamp: now - staleness_window() - 60,
+            ..Default::default()
+        };
+        assert!(!header_is_fresh_for_cold_overlap(&stale_ckpt, now));
+        assert!(should_wait_for_fresher_cold_overlap_head(&stale_ckpt, now));
+
+        // Low-height or post-Amsterdam BAL headers can never enter cold overlap; never wait.
+        let low_height = BlockHeader {
+            number: (*MIN_FULL_BLOCKS).saturating_sub(1),
+            timestamp: now - max_preferred_age - 60,
+            ..Default::default()
+        };
+        assert!(!should_wait_for_fresher_cold_overlap_head(&low_height, now));
+
+        let post_amsterdam = BlockHeader {
+            number: (*MIN_FULL_BLOCKS).saturating_add(100),
+            timestamp: now - max_preferred_age - 60,
+            block_access_list_hash: Some(H256::from_low_u64_be(1)),
+            ..Default::default()
+        };
+        assert!(!should_wait_for_fresher_cold_overlap_head(
+            &post_amsterdam,
+            now
+        ));
+
+        // Future timestamp must saturate cleanly to age 0.
+        let future = BlockHeader {
+            number: (*MIN_FULL_BLOCKS).saturating_add(100),
+            timestamp: now + 60,
+            ..Default::default()
+        };
+        assert!(header_is_fresh_for_cold_overlap(&future, now));
+        assert!(!should_wait_for_fresher_cold_overlap_head(&future, now));
+    }
+
+    #[tokio::test]
+    async fn validate_and_append_pivot_headers_defers_on_same_epoch_rev_advance_without_mutating_state()
+     {
+        use crate::network::P2PContext;
+        use crate::peer_table::PeerTableServer;
+        use crate::rlpx::initiator::RLPxInitiator;
+        use crate::sync::full::SyncTargetGuard;
+        use crate::sync_manager::SyncTargetState;
+        use crate::types::{NetworkConfig, Node};
+        use crate::utils::public_key_from_signing_key;
+        use bytes::Bytes;
+        use ethrex_common::types::Genesis;
+        use std::net::Ipv4Addr;
+        use tokio_util::task::TaskTracker;
+
+        let mut store = Store::new("", EngineType::InMemory).expect("store");
+        store
+            .add_initial_state(Genesis::default())
+            .await
+            .expect("genesis");
+        let genesis = store.get_block_header(0).unwrap().unwrap();
+        let h1 = BlockHeader {
+            parent_hash: genesis.hash(),
+            number: 1,
+            state_root: genesis.state_root,
+            timestamp: genesis.timestamp + 12,
+            extra_data: Bytes::from(vec![0x01]),
+            ..Default::default()
+        };
+        let h2 = BlockHeader {
+            parent_hash: h1.hash(),
+            number: 2,
+            state_root: genesis.state_root,
+            timestamp: h1.timestamp + 12,
+            extra_data: Bytes::from(vec![0x02]),
+            ..Default::default()
+        };
+        let h3 = BlockHeader {
+            parent_hash: h2.hash(),
+            number: 3,
+            state_root: genesis.state_root,
+            timestamp: h2.timestamp + 12,
+            extra_data: Bytes::from(vec![0x03]),
+            ..Default::default()
+        };
+        // Divergent fork off h1 for testing divergent-splice rollback safety.
+        let h2_alt = BlockHeader {
+            parent_hash: h1.hash(),
+            number: 2,
+            state_root: genesis.state_root,
+            timestamp: h1.timestamp + 12,
+            extra_data: Bytes::from(vec![0x2a]),
+            ..Default::default()
+        };
+        let h3_alt = BlockHeader {
+            parent_hash: h2_alt.hash(),
+            number: 3,
+            state_root: genesis.state_root,
+            timestamp: h2_alt.timestamp + 12,
+            extra_data: Bytes::from(vec![0x3a]),
+            ..Default::default()
+        };
+        store
+            .add_block_headers(vec![h1.clone(), h2.clone(), h3.clone()])
+            .await
+            .expect("seed headers");
+        store
+            .set_header_download_checkpoint(h1.hash())
+            .await
+            .expect("seed checkpoint");
+        store.set_snap_sync_active(true);
+
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let node = Node::new(
+            Ipv4Addr::LOCALHOST.into(),
+            30303,
+            30303,
+            public_key_from_signing_key(&signer),
+        );
+        let table = PeerTableServer::spawn(node.node_id(), 10, store.clone());
+        let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
+        let ctx = P2PContext::new(
+            node.clone(),
+            NetworkConfig::from_node(&node),
+            TaskTracker::new(),
+            signer,
+            table.clone(),
+            store.clone(),
+            blockchain,
+            "ethrex/pivot-rev-test".into(),
+            None,
+            1000,
+            100.0,
+        )
+        .expect("ctx");
+        let initiator = RLPxInitiator::spawn(ctx);
+        let mut peers = PeerHandler::new(table, initiator);
+
+        let epoch = store.fcu_epoch();
+        let shared = Arc::new(arc_swap::ArcSwap::from_pointee(SyncTargetState {
+            rev: 1,
+            epoch,
+            head: h2.hash(),
+            is_explicit_fcu: true,
+        }));
+        let target = SyncTargetGuard::with_shared_target(epoch, 1, h2.hash(), true, shared.clone());
+        let mut sync_state = SnapBlockSyncState::new(store.clone()).with_target(target);
+        sync_state.block_hashes = vec![h1.hash()];
+        sync_state.verified_base_parent = Some((0, genesis.hash()));
+        sync_state.verified_tip = Some((1, h1.hash()));
+        sync_state.verified_contiguous = true;
+
+        // 1. Fast-path same-epoch rev tick while waiting on `fcu_lock` MUST defer as
+        // `InconclusiveAncestry` (not abort the cycle) and leave state & checkpoint unmutated.
+        let fcu_hold = store.lock_fcu().await;
+        let shared_bump = shared.clone();
+        let h3_hash = h3.hash();
+        let bump_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            shared_bump.store(Arc::new(SyncTargetState {
+                rev: 2,
+                epoch,
+                head: h3_hash,
+                is_explicit_fcu: true,
+            }));
+            drop(fcu_hold);
+        });
+        let outcome = sync_state
+            .validate_and_append_pivot_headers(&mut peers, &h2, vec![h2.clone()])
+            .await
+            .expect("same-epoch rev tick must not return Err(TargetSuperseded)");
+        bump_task.await.expect("bump task");
+        assert_eq!(outcome, PivotAppendOutcome::InconclusiveAncestry);
+        assert_eq!(sync_state.block_hashes, vec![h1.hash()]);
+        assert_eq!(sync_state.verified_tip, Some((1, h1.hash())));
+        assert_eq!(
+            store.get_header_download_checkpoint().await.unwrap(),
+            Some(h1.hash())
+        );
+
+        // Retry with no contention now commits cleanly against rev=2 (h3 extends h2).
+        let accepted = sync_state
+            .validate_and_append_pivot_headers(&mut peers, &h2, vec![h2.clone()])
+            .await
+            .expect("retry commit");
+        assert_eq!(accepted, PivotAppendOutcome::Accepted);
+        assert_eq!(sync_state.block_hashes, vec![h1.hash(), h2.hash()]);
+        assert_eq!(sync_state.verified_tip, Some((2, h2.hash())));
+        assert_eq!(
+            store.get_header_download_checkpoint().await.unwrap(),
+            Some(h2.hash())
+        );
+
+        // 2. Divergent-splice same-epoch rev tick MUST NOT truncate `block_hashes` or mutate checkpoint.
+        store
+            .add_block_headers(vec![h2_alt.clone(), h3_alt.clone()])
+            .await
+            .expect("alt headers");
+        shared.store(Arc::new(SyncTargetState {
+            rev: 3,
+            epoch,
+            head: h2_alt.hash(),
+            is_explicit_fcu: true,
+        }));
+        let fcu_hold_2 = store.lock_fcu().await;
+        let shared_bump_2 = shared.clone();
+        let h3_alt_hash = h3_alt.hash();
+        let bump_task_2 = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            shared_bump_2.store(Arc::new(SyncTargetState {
+                rev: 4,
+                epoch,
+                head: h3_alt_hash,
+                is_explicit_fcu: true,
+            }));
+            drop(fcu_hold_2);
+        });
+        let splice_outcome = sync_state
+            .validate_and_append_pivot_headers(&mut peers, &h2_alt, vec![h2_alt.clone()])
+            .await
+            .expect("divergent splice same-epoch rev tick");
+        bump_task_2.await.expect("bump task 2");
+        assert_eq!(splice_outcome, PivotAppendOutcome::InconclusiveAncestry);
+        assert_eq!(
+            sync_state.block_hashes,
+            vec![h1.hash(), h2.hash()],
+            "divergent splice must not truncate block_hashes on deferred rev tick"
+        );
+        assert_eq!(sync_state.verified_tip, Some((2, h2.hash())));
+        assert_eq!(
+            store.get_header_download_checkpoint().await.unwrap(),
+            Some(h2.hash())
+        );
+
+        // 3. Hard supersession (snap deactivated while waiting on `fcu_lock`) MUST reject cleanly.
+        let fcu_hold_3 = store.lock_fcu().await;
+        let store_deactivate = store.clone();
+        let deactivate_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            store_deactivate.set_snap_sync_active(false);
+            drop(fcu_hold_3);
+        });
+        let hard_outcome = sync_state
+            .validate_and_append_pivot_headers(&mut peers, &h2_alt, vec![h2_alt.clone()])
+            .await
+            .expect("hard supersession");
+        deactivate_task.await.expect("deactivate task");
+        assert_eq!(hard_outcome, PivotAppendOutcome::PolicyOrTargetRejected);
+        assert_eq!(sync_state.block_hashes, vec![h1.hash(), h2.hash()]);
+        assert_eq!(
+            store.get_header_download_checkpoint().await.unwrap(),
+            Some(h2.hash())
+        );
+
+        // 4. Successful divergent splice with `keep_len == 0` (forking back to canonical genesis)
+        // updates `block_hashes`, `verified_canonical_anchor`, `verified_tip`, and checkpoint.
+        store.set_snap_sync_active(true);
+        let h1_fork = BlockHeader {
+            parent_hash: genesis.hash(),
+            number: 1,
+            state_root: genesis.state_root,
+            timestamp: genesis.timestamp + 12,
+            extra_data: Bytes::from(vec![0xf1]),
+            ..Default::default()
+        };
+        let h2_fork = BlockHeader {
+            parent_hash: h1_fork.hash(),
+            number: 2,
+            state_root: genesis.state_root,
+            timestamp: h1_fork.timestamp + 12,
+            extra_data: Bytes::from(vec![0xf2]),
+            ..Default::default()
+        };
+        store
+            .add_block_headers(vec![h1_fork.clone(), h2_fork.clone()])
+            .await
+            .expect("fork headers");
+        shared.store(Arc::new(SyncTargetState {
+            rev: 5,
+            epoch,
+            head: h2_fork.hash(),
+            is_explicit_fcu: true,
+        }));
+        let full_splice = sync_state
+            .validate_and_append_pivot_headers(&mut peers, &h2_fork, vec![h2_fork.clone()])
+            .await
+            .expect("keep_len == 0 divergent splice");
+        assert_eq!(full_splice, PivotAppendOutcome::Accepted);
+        assert_eq!(
+            sync_state.block_hashes,
+            vec![h1_fork.hash(), h2_fork.hash()]
+        );
+        assert_eq!(
+            sync_state.verified_canonical_anchor,
+            Some((0, genesis.hash()))
+        );
+        assert_eq!(sync_state.verified_tip, Some((2, h2_fork.hash())));
+        assert!(sync_state.verified_contiguous);
+        assert_eq!(
+            store.get_header_download_checkpoint().await.unwrap(),
+            Some(h2_fork.hash())
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_pivot_fcu_head_prefers_shared_sync_target_over_zero_legacy_head() {
+        use crate::network::P2PContext;
+        use crate::peer_table::PeerTableServer;
+        use crate::rlpx::initiator::RLPxInitiator;
+        use crate::sync_manager::SyncTargetState;
+        use crate::types::{NetworkConfig, Node};
+        use crate::utils::public_key_from_signing_key;
+        use std::net::Ipv4Addr;
+        use tokio_util::task::TaskTracker;
+
+        let store = Store::new("", EngineType::InMemory).expect("store");
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let node = Node::new(
+            Ipv4Addr::LOCALHOST.into(),
+            30303,
+            30303,
+            public_key_from_signing_key(&signer),
+        );
+        let table = PeerTableServer::spawn(node.node_id(), 10, store.clone());
+        let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
+        let ctx = P2PContext::new(
+            node.clone(),
+            NetworkConfig::from_node(&node),
+            TaskTracker::new(),
+            signer,
+            table.clone(),
+            store.clone(),
+            blockchain,
+            "ethrex/pivot-fcu-head-test".into(),
+            None,
+            1000,
+            100.0,
+        )
+        .expect("ctx");
+        let initiator = RLPxInitiator::spawn(ctx);
+        let peers = PeerHandler::new(table, initiator);
+
+        // Legacy `latest_fcu_head` stays zero (as in production with SyncManager), while
+        // `shared_sync_target` holds the live authoritative FCU head.
+        let live_head = H256::from_low_u64_be(0xCAFE_BABE);
+        let shared = Arc::new(arc_swap::ArcSwap::from_pointee(SyncTargetState {
+            rev: 7,
+            epoch: store.fcu_epoch(),
+            head: live_head,
+            is_explicit_fcu: true,
+        }));
+        let _ = peers.shared_sync_target.set(shared);
+        assert_eq!(*peers.latest_fcu_head.lock().await, H256::zero());
+        assert_eq!(
+            resolve_pivot_fcu_head(&peers, H256::zero()),
+            live_head,
+            "shared_sync_target must never be clobbered by the zero legacy latest_fcu_head mutex"
+        );
     }
 }
 

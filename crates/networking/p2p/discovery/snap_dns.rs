@@ -13,26 +13,29 @@ use hickory_resolver::TokioResolver;
 use rand::seq::SliceRandom;
 use secp256k1::{Message, PublicKey, SECP256K1, ecdsa::Signature};
 use std::sync::Arc;
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
 use tracing::{debug, info};
 
 const DOMAIN: &str = "snap.mainnet.ethdisco.net.";
 // ethereum/discv4-dns-lists publisher key, also pinned by geth in params/bootnodes.go.
 const KEY: &str = "AKA3AM6LPBYEUDMVNU3BSVQJ5AD45Y7YPOHJLEF6W26QOE4VTUDPE";
-const MAX_QUERIES: usize = 1_024;
-const MAX_RECORDS: usize = 768;
-const TOPUP_MAX_QUERIES: usize = 512;
-const TOPUP_MAX_RECORDS: usize = 384;
-const DNS_CONCURRENCY: usize = 32;
-const TARGET_HEALTHY_SNAP_PEERS: usize = 128;
+const MAX_QUERIES: usize = 1_536;
+const MAX_RECORDS: usize = 1_536;
+const TOPUP_MAX_QUERIES: usize = 768;
+const TOPUP_MAX_RECORDS: usize = 768;
+const DNS_CONCURRENCY: usize = 64;
+const TARGET_HEALTHY_SNAP_PEERS: usize = 144;
 /// Fast-ramp healthy snap peer floor: while below this threshold with free slots, poll DNS
-/// much more frequently so a cold node reaches 96+ healthy snap peers quickly.
-const FAST_RAMP_HEALTHY_SNAP_PEERS: usize = 96;
-const FAST_TOPUP_INTERVAL: Duration = Duration::from_secs(10);
+/// aggressively so a cold node reaches 120+ healthy snap peers within 2–3 minutes.
+const FAST_RAMP_HEALTHY_SNAP_PEERS: usize = 120;
+const FAST_TOPUP_INTERVAL: Duration = Duration::from_secs(5);
 const TOPUP_INTERVAL: Duration = Duration::from_secs(20);
-/// Reset the dedup set once we have walked the full ~1,000-node Mainnet snap list (or
-/// whenever a walk yields zero new identities) so discovery never stalls at `submitted=0`.
-const SEEN_RESET_THRESHOLD: usize = 1_024;
+/// Reset the dedup set once we have walked the Mainnet snap list (or whenever a walk yields zero
+/// new identities) so discovery never stalls at `submitted=0`.
+const SEEN_RESET_THRESHOLD: usize = 1_536;
 
 fn should_reset_seen_identities(submitted: usize, total_seen: usize) -> bool {
     total_seen >= SEEN_RESET_THRESHOLD || (submitted == 0 && total_seen > 0)
@@ -50,7 +53,7 @@ fn valid_label(label: &str) -> bool {
     label.len() == 26 && BASE32_NOPAD.decode(label.as_bytes()).is_ok()
 }
 
-fn root_label<'a>(txt: &'a str, key: &str) -> Option<&'a str> {
+fn root_label<'a>(txt: &'a str, key: &str) -> Option<(&'a str, u64)> {
     let (body, sig) = txt.split_once(" sig=")?;
     let sig = BASE64URL_NOPAD.decode(sig.as_bytes()).ok()?;
     let (compact, rec_id) = match sig.split_last() {
@@ -65,8 +68,50 @@ fn root_label<'a>(txt: &'a str, key: &str) -> Option<&'a str> {
         .ok()?;
     let (enrs, tail) = body.strip_prefix("enrtree-root:v1 e=")?.split_once(" l=")?;
     let (links, seq) = tail.split_once(" seq=")?;
-    seq.parse::<u64>().ok()?;
-    (valid_label(enrs) && valid_label(links)).then_some(enrs)
+    let seq = seq.parse::<u64>().ok()?;
+    (valid_label(enrs) && valid_label(links)).then_some((enrs, seq))
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct WalkResult {
+    submitted: usize,
+    queries_used: usize,
+    stopped_by_caller: bool,
+}
+
+#[derive(Debug, Default)]
+struct DnsWalkState {
+    /// Highest accepted ENR sequence per verified secp256k1 identity so newer ENRs from a later
+    /// round (e.g. updated IP/port) always reach `PeerTable` rather than being masked by an older
+    /// record.
+    seen_identities: HashMap<ethrex_common::H256, u64>,
+    /// Highest authenticated EIP-1459 root sequence for `DOMAIN` (persisted across identity dedup
+    /// resets to enforce rollback protection).
+    highest_root_seq: u64,
+}
+
+impl DnsWalkState {
+    fn accept_root_seq(&mut self, seq: u64) -> bool {
+        if seq < self.highest_root_seq {
+            return false;
+        }
+        self.highest_root_seq = seq;
+        true
+    }
+
+    fn should_emit_record(&mut self, identity: ethrex_common::H256, seq: u64) -> bool {
+        match self.seen_identities.get_mut(&identity) {
+            Some(prev_seq) if seq <= *prev_seq => false,
+            Some(prev_seq) => {
+                *prev_seq = seq;
+                true
+            }
+            None => {
+                self.seen_identities.insert(identity, seq);
+                true
+            }
+        }
+    }
 }
 
 fn matches_label(label: &str, txt: &str) -> bool {
@@ -108,10 +153,15 @@ fn candidate(txt: &str) -> Option<NodeRecord> {
     Some(record)
 }
 
-async fn lookup(resolver: &TokioResolver, name: String) -> Vec<String> {
-    let Ok(Ok(records)) =
-        tokio::time::timeout(Duration::from_secs(2), resolver.txt_lookup(name)).await
-    else {
+async fn lookup_before(resolver: &TokioResolver, name: String, deadline: Instant) -> Vec<String> {
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return Vec::new();
+    };
+    let timeout = Duration::from_secs(2).min(remaining);
+    if timeout.is_zero() {
+        return Vec::new();
+    }
+    let Ok(Ok(records)) = tokio::time::timeout(timeout, resolver.txt_lookup(name)).await else {
         return Vec::new();
     };
     records
@@ -127,39 +177,67 @@ async fn lookup(resolver: &TokioResolver, name: String) -> Vec<String> {
 }
 
 async fn walk(mut emit: impl FnMut(NodeRecord) -> bool) -> usize {
-    walk_bounded(MAX_QUERIES, MAX_RECORDS, &mut HashSet::new(), &mut emit).await
+    let mut state = DnsWalkState::default();
+    let now = Instant::now();
+    let deadline = now.checked_add(Duration::from_secs(30)).unwrap_or(now);
+    walk_bounded(MAX_QUERIES, MAX_RECORDS, deadline, &mut state, &mut emit)
+        .await
+        .submitted
 }
 
 async fn walk_bounded(
     max_queries: usize,
     max_records: usize,
-    seen_identities: &mut HashSet<Option<ethrex_common::H256>>,
+    deadline: Instant,
+    state: &mut DnsWalkState,
     emit: &mut impl FnMut(NodeRecord) -> bool,
-) -> usize {
+) -> WalkResult {
+    // Root TXT lookup consumes 1 query from `max_queries` so total logical lookups never exceed
+    // the caller's exact budget.
+    if max_queries == 0 || max_records == 0 || Instant::now() >= deadline {
+        return WalkResult::default();
+    }
     let Ok(builder) = TokioResolver::builder_tokio() else {
-        return 0;
+        return WalkResult::default();
     };
     let Ok(resolver) = builder.build() else {
-        return 0;
+        return WalkResult::default();
     };
-    let roots = lookup(&resolver, DOMAIN.into()).await;
-    let Some(root) = roots.iter().find_map(|s| root_label(s, KEY)) else {
-        return 0;
+    let roots = lookup_before(&resolver, DOMAIN.into(), deadline).await;
+    let mut queries_used: usize = 1;
+    let mut budget = max_queries.saturating_sub(1);
+    let Some((root, root_seq)) = roots.iter().find_map(|s| root_label(s, KEY)) else {
+        return WalkResult {
+            submitted: 0,
+            queries_used,
+            stopped_by_caller: false,
+        };
     };
+    if !state.accept_root_seq(root_seq) {
+        debug!(
+            domain = DOMAIN,
+            root_seq, "Rejected rolled-back EIP-1459 DNS root"
+        );
+        return WalkResult {
+            submitted: 0,
+            queries_used,
+            stopped_by_caller: false,
+        };
+    }
     let mut pending = vec![root.to_owned()];
     let mut seen = HashSet::from([root.to_owned()]);
     let mut count: usize = 0;
-    let mut budget = max_queries;
-    while !pending.is_empty() && budget > 0 {
+    while !pending.is_empty() && budget > 0 && Instant::now() < deadline {
         // Depth-first sampling reaches leaves even in large trees.
         let take = pending.len().min(DNS_CONCURRENCY).min(budget);
         let batch = pending.split_off(pending.len().saturating_sub(take));
         budget = budget.saturating_sub(take);
+        queries_used = queries_used.saturating_add(take);
         let mut replies = stream::iter(batch)
             .map(|label| {
                 let resolver = &resolver;
                 async move {
-                    lookup(resolver, format!("{label}.{DOMAIN}"))
+                    lookup_before(resolver, format!("{label}.{DOMAIN}"), deadline)
                         .await
                         .into_iter()
                         .find(|txt| matches_label(&label, txt))
@@ -167,6 +245,9 @@ async fn walk_bounded(
             })
             .buffer_unordered(DNS_CONCURRENCY);
         while let Some(reply) = replies.next().await {
+            if Instant::now() >= deadline {
+                break;
+            }
             let Some(txt) = reply else { continue };
             if let Some(list) = txt.strip_prefix("enrtree-branch:") {
                 let mut children = list
@@ -177,20 +258,35 @@ async fn walk_bounded(
                 children.shuffle(&mut rand::thread_rng());
                 pending.extend(children);
             } else if let Some(record) = candidate(&txt) {
-                let identity = record
-                    .pairs()
-                    .secp256k1
-                    .map(|pk| ethrex_common::H256::from_slice(&keccak_hash(pk.as_bytes())));
-                if seen_identities.insert(identity) {
+                let Some(pk) = record.pairs().secp256k1 else {
+                    continue;
+                };
+                let identity = ethrex_common::H256::from_slice(&keccak_hash(pk.as_bytes()));
+                if state.should_emit_record(identity, record.seq) {
+                    if !emit(record) {
+                        return WalkResult {
+                            submitted: count,
+                            queries_used,
+                            stopped_by_caller: true,
+                        };
+                    }
                     count = count.saturating_add(1);
-                    if !emit(record) || count >= max_records {
-                        return count;
+                    if count >= max_records {
+                        return WalkResult {
+                            submitted: count,
+                            queries_used,
+                            stopped_by_caller: false,
+                        };
                     }
                 }
             }
         }
     }
-    count
+    WalkResult {
+        submitted: count,
+        queries_used,
+        stopped_by_caller: false,
+    }
 }
 
 #[allow(dead_code)]
@@ -217,7 +313,7 @@ pub(crate) async fn bootstrap(table: PeerTable) {
 /// snap-capable ENRs while active snap sync is underway, capacity remains available, and
 /// healthy eligible snap peers are below target.
 pub(crate) async fn bootstrap_and_maintain(table: PeerTable, blockchain: Arc<Blockchain>) {
-    let mut seen_identities = HashSet::new();
+    let mut walk_state = DnsWalkState::default();
     let mut round: u32 = 0;
 
     loop {
@@ -241,9 +337,14 @@ pub(crate) async fn bootstrap_and_maintain(table: PeerTable, blockchain: Arc<Blo
             } else {
                 (TOPUP_MAX_QUERIES, TOPUP_MAX_RECORDS, 20)
             };
+            // Single shared round deadline across the walk and any zero-result re-probe.
+            let now = Instant::now();
+            let round_deadline = now
+                .checked_add(Duration::from_secs(timeout_secs))
+                .unwrap_or(now);
 
             let mut submitted = 0usize;
-            {
+            let first_res = {
                 let mut emit = |record: NodeRecord| {
                     if table.new_contact_records(vec![record]).is_err() {
                         return false;
@@ -251,21 +352,28 @@ pub(crate) async fn bootstrap_and_maintain(table: PeerTable, blockchain: Arc<Blo
                     submitted = submitted.saturating_add(1);
                     true
                 };
-                let task = walk_bounded(max_queries, max_records, &mut seen_identities, &mut emit);
-                if tokio::time::timeout(Duration::from_secs(timeout_secs), task)
-                    .await
-                    .is_err()
-                {
-                    debug!(round, "Snap DNS bootstrap round reached its time budget");
-                }
-            }
+                walk_bounded(
+                    max_queries,
+                    max_records,
+                    round_deadline,
+                    &mut walk_state,
+                    &mut emit,
+                )
+                .await
+            };
 
-            // If the signed tree is fully exhausted (`submitted == 0` with previously seen
-            // identities), clear `seen_identities`, re-prioritize eligible snap contacts in the
-            // peer table, and run an immediate fresh walk so a starved node never stalls at
-            // `submitted=0` (e.g. Mainnet's ~1,000-node tree below any higher cap).
-            if submitted == 0 && !seen_identities.is_empty() {
-                seen_identities.clear();
+            // If the signed tree yielded zero new/newer records without caller cancellation,
+            // clear the identity dedup map (preserving the root sequence rollback guard!),
+            // re-prioritize eligible snap contacts, and re-probe strictly within the remaining
+            // round query budget and shared round deadline.
+            let remaining_round_queries = max_queries.saturating_sub(first_res.queries_used);
+            if !first_res.stopped_by_caller
+                && submitted == 0
+                && !walk_state.seen_identities.is_empty()
+                && remaining_round_queries > 0
+                && Instant::now() < round_deadline
+            {
+                walk_state.seen_identities.clear();
                 let _ = table.requeue_snap_candidates();
                 let mut emit = |record: NodeRecord| {
                     if table.new_contact_records(vec![record]).is_err() {
@@ -274,15 +382,18 @@ pub(crate) async fn bootstrap_and_maintain(table: PeerTable, blockchain: Arc<Blo
                     submitted = submitted.saturating_add(1);
                     true
                 };
-                let task = walk_bounded(max_queries, max_records, &mut seen_identities, &mut emit);
-                if tokio::time::timeout(Duration::from_secs(timeout_secs), task)
-                    .await
-                    .is_err()
-                {
-                    debug!(round, "Snap DNS re-probe round reached its time budget");
-                }
-            } else if should_reset_seen_identities(submitted, seen_identities.len()) {
-                seen_identities.clear();
+                let _ = walk_bounded(
+                    remaining_round_queries,
+                    max_records,
+                    round_deadline,
+                    &mut walk_state,
+                    &mut emit,
+                )
+                .await;
+            } else if !first_res.stopped_by_caller
+                && should_reset_seen_identities(submitted, walk_state.seen_identities.len())
+            {
+                walk_state.seen_identities.clear();
                 let _ = table.requeue_snap_candidates();
             }
 
@@ -292,7 +403,7 @@ pub(crate) async fn bootstrap_and_maintain(table: PeerTable, blockchain: Arc<Blo
                 healthy_snap_peers,
                 remaining_slots,
                 desired_healthy,
-                total_seen = seen_identities.len(),
+                total_seen = walk_state.seen_identities.len(),
                 "Snap DNS peer discovery round finished"
             );
             round = round.saturating_add(1);
@@ -320,24 +431,38 @@ mod tests {
         let mut sig = sig.to_vec();
         sig.push(i32::from(id) as u8);
         let txt = format!("{body} sig={}", BASE64URL_NOPAD.encode(&sig));
-        let label = root_label(&txt, &key).unwrap();
+        let (label, seq) = root_label(&txt, &key).unwrap();
+        assert_eq!(seq, 1);
         assert!(matches_label(label, branch));
         assert!(!matches_label(label, &branch[..branch.len() - 1]));
         assert!(root_label(&txt, KEY).is_none());
         assert!(root_label(&txt.replace("seq=1", "seq=2"), &key).is_none());
         assert!(root_label("", &key).is_none());
         assert!(candidate("enr:AAAA").is_none());
+
+        // EIP-1459 root sequence rollback protection + seq-aware dedup.
+        let mut st = DnsWalkState::default();
+        assert!(st.accept_root_seq(10));
+        assert!(st.accept_root_seq(10));
+        assert!(!st.accept_root_seq(9));
+        let id = ethrex_common::H256::from_low_u64_be(42);
+        assert!(st.should_emit_record(id, 1));
+        assert!(!st.should_emit_record(id, 1));
+        assert!(st.should_emit_record(id, 2));
+        // Clearing identity dedup preserves root sequence rollback guard.
+        st.seen_identities.clear();
+        assert!(!st.accept_root_seq(9));
     }
 
     #[test]
     fn seen_reset_and_fast_topup_cadence_prevent_peer_starvation() {
-        // Exhausting a ~1,000-node tree (`submitted=0, total_seen=1000`) MUST reset immediately.
+        // Exhausting the signed tree (`submitted=0, total_seen>0`) MUST reset immediately.
         assert!(should_reset_seen_identities(0, 1_000));
         assert!(should_reset_seen_identities(10, SEEN_RESET_THRESHOLD));
         assert!(!should_reset_seen_identities(10, 500));
         assert!(!should_reset_seen_identities(0, 0));
 
-        // While starved (< FAST_RAMP_HEALTHY_SNAP_PEERS with open slots), top up every 10s.
+        // While starved (< FAST_RAMP_HEALTHY_SNAP_PEERS with open slots), top up every 5s.
         assert_eq!(topup_interval_for(10, 90), FAST_TOPUP_INTERVAL);
         assert_eq!(
             topup_interval_for(FAST_RAMP_HEALTHY_SNAP_PEERS - 1, 10),

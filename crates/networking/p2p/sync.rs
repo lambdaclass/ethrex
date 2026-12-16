@@ -59,6 +59,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 // Re-export types used by submodules
+pub(crate) use snap_sync::AnchoredHistoryResult;
 pub use snap_sync::{
     SnapBlockSyncState, block_is_stale, calculate_staleness_timestamp, update_pivot,
     validate_bytecodes, validate_state_root, validate_storage_root,
@@ -756,7 +757,7 @@ static SNAP_STORAGE_RESPONSE_BUDGETS: LazyLock<
     std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Semaphore>>>,
 > = LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-/// Shared per-datadir storage response budget (`768 MiB` in 64 KiB permits) shared across initial
+/// Shared per-datadir storage response budget (`893 MiB` in 64 KiB permits) shared across initial
 /// bulk ingestion, pivot rotations, post-heal recovery rounds, and cycle retries so late decoded
 /// frames still draining from connection mailboxes count against the next round's budget (P1-3).
 pub(crate) fn snap_storage_response_budget(datadir: &Path) -> Arc<tokio::sync::Semaphore> {
@@ -1254,10 +1255,12 @@ pub struct AccountStorageRoots {
     /// to `healed_overflow`: guarantees `is_persisted_storage` / `has_any_persisted_storage` never
     /// produce a false negative while spilled persisted storage exists (P1-5).
     pub persisted_storage_overflowed: bool,
-    /// Optional active `StagingPendingStorageCursor` bound `(shard, next_key, allow_empty_ahead_skip)`
-    /// set during mid-storage state healing so untouched ahead-of-cursor accounts are NOT inserted
-    /// into `healed_accounts` only to be discarded during reconciliation (P1-3).
-    pub(crate) initial_bulk_cursor: Option<(usize, Option<H256>, bool)>,
+    /// Optional active `StagingPendingStorageCursor` per-shard bounds
+    /// `(shard_next_keys, allow_empty_ahead_skip)` set during mid-storage state healing so
+    /// untouched ahead-of-cursor accounts are NOT inserted into `healed_accounts` only to be
+    /// discarded during reconciliation (P1-3).
+    pub(crate) initial_bulk_cursor:
+        Option<([Option<H256>; crate::sync::flat_staging::SHARD_COUNT], bool)>,
     /// Disk-backed overflow spill if `healed_accounts` ever reaches `MAX_HEALED_ACCOUNTS_RAM`.
     healed_overflow: HealedAccountsOverflow,
     /// Shared storage response-memory semaphore persisted across bulk rounds, pivot rotations,
@@ -1477,7 +1480,7 @@ impl AccountStorageRoots {
         self.clear_cross_pivot_retry(&account_hash);
         self.clear_exhaustion_flags(&account_hash);
         self.verified_storage_roots
-            .insert(account_hash, storage_root);
+            .insert_no_prev(account_hash, storage_root);
     }
 
     /// Increment the counter of contracts reused across a pivot update.
@@ -1647,19 +1650,13 @@ impl AccountStorageRoots {
 
     #[inline]
     fn is_ahead_of_initial_bulk_cursor(&self, account_hash: H256) -> bool {
-        let Some((cur_shard, cur_key, _)) = self.initial_bulk_cursor else {
+        let Some((shard_keys, _)) = self.initial_bulk_cursor else {
             return false;
         };
         let s = crate::sync::flat_staging::shard_for_account(account_hash);
-        if s > cur_shard {
-            true
-        } else if s < cur_shard {
-            false
-        } else {
-            match cur_key {
-                None => false,
-                Some(lo) => account_hash >= lo,
-            }
+        match shard_keys.get(s).copied().flatten() {
+            None => false,
+            Some(lo) => account_hash >= lo,
         }
     }
 
@@ -1695,7 +1692,7 @@ impl AccountStorageRoots {
         }
         let allow_empty_ahead_skip = self
             .initial_bulk_cursor
-            .is_some_and(|(_, _, allow_empty)| allow_empty);
+            .is_some_and(|(_, allow_empty)| allow_empty);
         if slots_cleared
             && allow_empty_ahead_skip
             && !self.is_persisted_storage(&account_hash)

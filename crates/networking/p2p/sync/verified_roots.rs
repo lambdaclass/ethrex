@@ -39,8 +39,9 @@ const SPARSE_INDEX_STRIDE: usize = 256;
 /// Fixed on-disk record size: `32B account_hash || 32B storage_root`.
 const RECORD_BYTES: usize = 64;
 
-/// Bounded streaming I/O buffer for shard spills, sequential batch lookups, and checkpoint export.
-const IO_BUF_CAPACITY: usize = 64 * 1024;
+/// Bounded streaming I/O buffer for shard spills, sequential batch lookups, and checkpoint export
+/// (`256 KiB` -> `512 KiB` total during a single sequential spill merge).
+const IO_BUF_CAPACITY: usize = 256 * 1024;
 
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -207,6 +208,12 @@ struct VerifiedShard {
     hot_ops: usize,
     spilled: Option<SpilledShard>,
     next_gen: u64,
+    /// Exact live entry count in this shard whenever `!len_dirty`.
+    exact_len: usize,
+    /// Set to `true` when `try_insert_no_prev` inserts into an already-spilled shard without
+    /// paying a per-key on-disk `try_get` lookup; cleared automatically on the next `spill_shard`
+    /// merge (and resolved exactly on demand if `len()` is queried).
+    len_dirty: bool,
 }
 
 impl VerifiedShard {
@@ -214,6 +221,8 @@ impl VerifiedShard {
         self.hot = FxHashMap::default();
         self.hot_ops = 0;
         self.spilled = None;
+        self.exact_len = 0;
+        self.len_dirty = false;
     }
 }
 
@@ -221,7 +230,6 @@ impl VerifiedShard {
 #[derive(Debug)]
 pub struct VerifiedStorageRoots {
     shards: [VerifiedShard; VERIFIED_ROOT_SHARDS],
-    len: usize,
     spill_dir: Option<PathBuf>,
     instance_id: u64,
     max_hot_per_shard: usize,
@@ -247,7 +255,6 @@ impl VerifiedStorageRoots {
     pub fn new() -> Self {
         Self {
             shards: std::array::from_fn(|_| VerifiedShard::default()),
-            len: 0,
             spill_dir: None,
             instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             max_hot_per_shard: MAX_HOT_ENTRIES_PER_SHARD,
@@ -312,14 +319,196 @@ impl VerifiedStorageRoots {
         Ok(())
     }
 
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.len
+    /// Fallible exact live entry count across all 16 shards (reconciles any dirty spilled shard
+    /// via a single bounded disk pass).
+    pub fn try_len(&self) -> io::Result<usize> {
+        self.check_healthy()?;
+        let mut total = 0usize;
+        for shard_idx in 0..VERIFIED_ROOT_SHARDS {
+            total = total.saturating_add(self.shard_exact_len(shard_idx)?);
+        }
+        Ok(total)
     }
 
     #[inline]
+    pub fn len(&self) -> usize {
+        self.try_len().unwrap_or(0)
+    }
+
+    /// Fallible emptiness check that propagates spilled-shard reconciliation I/O errors instead
+    /// of masking them as empty (P0-2).
+    pub fn try_is_empty(&self) -> io::Result<bool> {
+        self.check_healthy()?;
+        let mut has_ambiguous_dirty = false;
+        for shard in &self.shards {
+            if !shard.len_dirty {
+                if shard.exact_len > 0 {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if shard.hot.values().any(Option::is_some) {
+                return Ok(false);
+            }
+            if shard
+                .spilled
+                .as_ref()
+                .is_some_and(|sp| sp.record_count > shard.hot.len())
+            {
+                return Ok(false);
+            }
+            if shard.spilled.is_some() {
+                has_ambiguous_dirty = true;
+            }
+        }
+        if has_ambiguous_dirty {
+            Ok(self.try_len()? == 0)
+        } else {
+            Ok(true)
+        }
+    }
+
+    /// Conservative infallible emptiness check: returns `false` if dirty-shard reconciliation
+    /// fails so an unreadable spill can never be treated as an empty map.
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.try_is_empty().unwrap_or(false)
+    }
+
+    fn shard_exact_len(&self, shard_idx: usize) -> io::Result<usize> {
+        let Some(shard) = self.shards.get(shard_idx) else {
+            return Ok(0);
+        };
+        if !shard.len_dirty {
+            return Ok(shard.exact_len);
+        }
+        let Some(ref spilled) = shard.spilled else {
+            return Ok(shard.hot.values().filter(|v| v.is_some()).count());
+        };
+        if shard.hot.is_empty() {
+            return Ok(spilled.record_count);
+        }
+        let mut hot_sorted: Vec<(H256, bool)> =
+            shard.hot.iter().map(|(&k, v)| (k, v.is_some())).collect();
+        hot_sorted.sort_unstable_by_key(|&(k, _)| k);
+        let in_spilled = self.spilled_presence_for_sorted_keys(shard_idx, spilled, &hot_sorted)?;
+        let mut live = spilled.record_count;
+        for ((_, is_live), on_disk) in hot_sorted.into_iter().zip(in_spilled) {
+            match (on_disk, is_live) {
+                (true, false) => live = live.saturating_sub(1),
+                (false, true) => live = live.saturating_add(1),
+                (true, true) | (false, false) => {}
+            }
+        }
+        Ok(live)
+    }
+
+    fn spilled_presence_for_sorted_keys(
+        &self,
+        shard_idx: usize,
+        spilled: &SpilledShard,
+        sorted_hot: &[(H256, bool)],
+    ) -> io::Result<Vec<bool>> {
+        let mut present = Vec::with_capacity(sorted_hot.len());
+        let mut in_range: usize = 0;
+        let mut first_in_range: Option<H256> = None;
+        let mut last_in_range = H256::zero();
+        for &(acct, _) in sorted_hot {
+            if acct > spilled.max_key {
+                break;
+            }
+            if first_in_range.is_none() {
+                first_in_range = Some(acct);
+            }
+            last_in_range = acct;
+            in_range = in_range.saturating_add(1);
+        }
+        let Some(first_disk_acct) = first_in_range else {
+            present.resize(sorted_hot.len(), false);
+            return Ok(present);
+        };
+        let _fd_guard = self.reserve_spill_fds(1).inspect_err(|err| {
+            self.latch_io_error("verified roots len fd reserve", err);
+        })?;
+        let (start_rec, seek_off) = spilled.seek_block_for(first_disk_acct);
+        let (end_rec, _) = spilled.seek_block_for(last_in_range);
+        let start_block = start_rec / SPARSE_INDEX_STRIDE;
+        let end_block = end_rec / SPARSE_INDEX_STRIDE;
+        let block_span = end_block.saturating_sub(start_block).saturating_add(1);
+        if in_range <= 64 || block_span > in_range.saturating_mul(4) {
+            let mut open_file: Option<File> = None;
+            for &(acct, _) in sorted_hot {
+                if acct > spilled.max_key {
+                    present.push(false);
+                    continue;
+                }
+                let file = match open_file.as_mut() {
+                    Some(f) => f,
+                    None => {
+                        let opened = File::open(&spilled.path).inspect_err(|err| {
+                            self.latch_io_error("verified roots len sparse open", err);
+                        })?;
+                        open_file.insert(opened)
+                    }
+                };
+                let found = spilled
+                    .get_with_file(file, &acct)
+                    .inspect_err(|err| {
+                        self.latch_io_error("verified roots len sparse lookup", err);
+                    })?
+                    .is_some();
+                present.push(found);
+            }
+            return Ok(present);
+        }
+        let mut file = File::open(&spilled.path).inspect_err(|err| {
+            self.latch_io_error("verified roots len open", err);
+        })?;
+        file.seek(SeekFrom::Start(seek_off)).inspect_err(|err| {
+            self.latch_io_error("verified roots len seek", err);
+        })?;
+        let expected_remaining = spilled.record_count.saturating_sub(start_rec);
+        let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
+        let mut records_read: usize = 0;
+        let mut read_one = |r: &mut BufReader<File>| -> io::Result<Option<(H256, H256)>> {
+            let rec = read_next_record(r).inspect_err(|err| {
+                self.latch_io_error("verified roots len read", err);
+            })?;
+            match rec {
+                Some(pair) => {
+                    records_read = records_read.saturating_add(1);
+                    Ok(Some(pair))
+                }
+                None => {
+                    if records_read != expected_remaining {
+                        let err = io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "verified roots shard {shard_idx} truncated during len scan: expected {expected_remaining}, read {records_read}"
+                            ),
+                        );
+                        self.latch_io_error("verified roots len eof check", &err);
+                        return Err(err);
+                    }
+                    Ok(None)
+                }
+            }
+        };
+        let mut disk_rec = read_one(&mut reader)?;
+        for &(acct, _) in sorted_hot {
+            if acct > spilled.max_key {
+                present.push(false);
+                continue;
+            }
+            while let Some((dk, _)) = disk_rec {
+                if dk < acct {
+                    disk_rec = read_one(&mut reader)?;
+                } else {
+                    break;
+                }
+            }
+            present.push(matches!(disk_rec, Some((dk, _)) if dk == acct));
+        }
+        Ok(present)
     }
 
     /// Returns `true` if any shard currently has an on-disk spill file (even if all spilled
@@ -479,8 +668,10 @@ impl VerifiedStorageRoots {
         if let Some(shard) = self.shards.get_mut(idx) {
             shard.hot.insert(acct, Some(root));
             shard.hot_ops = shard.hot_ops.saturating_add(1);
+            if !shard.len_dirty {
+                shard.exact_len = shard.exact_len.saturating_add(1);
+            }
         }
-        self.len = self.len.saturating_add(1);
         if let Err(err) = self.enforce_hot_limits(idx) {
             self.latch_io_error("verified roots auto-spill on sorted insert", &err);
             return Err(err);
@@ -488,18 +679,56 @@ impl VerifiedStorageRoots {
         Ok(())
     }
 
+    /// High-throughput O(1) RAM insertion for callers that do not need the previous value
+    /// (e.g., `record_verified_storage_root` across 30M+ Mainnet contracts). Completely avoids
+    /// per-insert spilled-shard `File::open()` + `/proc/self/fd` probes; exact shard cardinality
+    /// is reconciled automatically on the next `spill_shard` merge (or on demand by [`Self::len`]).
+    pub fn try_insert_no_prev(&mut self, acct: H256, root: H256) -> io::Result<()> {
+        self.check_healthy()?;
+        let idx = verified_shard_for_account(acct);
+        if let Some(shard) = self.shards.get_mut(idx) {
+            let prev_hot = shard.hot.insert(acct, Some(root));
+            shard.hot_ops = shard.hot_ops.saturating_add(1);
+            if shard.spilled.is_none() {
+                if prev_hot.flatten().is_none() {
+                    shard.exact_len = shard.exact_len.saturating_add(1);
+                }
+            } else if !matches!(prev_hot, Some(Some(_))) {
+                shard.len_dirty = true;
+            }
+        }
+        if let Err(err) = self.enforce_hot_limits(idx) {
+            self.latch_io_error("verified roots auto-spill on blind insert", &err);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Convenience wrapper over [`Self::try_insert_no_prev`] that latches any spill error for
+    /// [`Self::check_healthy`].
+    pub fn insert_no_prev(&mut self, acct: H256, root: H256) {
+        let _ = self.try_insert_no_prev(acct, root);
+    }
+
     /// Fallible insertion that enforces per-shard and global hot-memory bounds and preserves
     /// the hot overlay atomically if a spill fails.
     pub fn try_insert(&mut self, acct: H256, root: H256) -> io::Result<Option<H256>> {
         self.check_healthy()?;
         let idx = verified_shard_for_account(acct);
-        let prev = self.try_get(&acct)?;
+        let has_spilled = self.shards.get(idx).is_some_and(|s| s.spilled.is_some());
+        let prev = if !has_spilled {
+            self.shards
+                .get(idx)
+                .and_then(|s| s.hot.get(&acct).copied().flatten())
+        } else {
+            self.try_get(&acct)?
+        };
         if let Some(shard) = self.shards.get_mut(idx) {
             shard.hot.insert(acct, Some(root));
             shard.hot_ops = shard.hot_ops.saturating_add(1);
-        }
-        if prev.is_none() {
-            self.len = self.len.saturating_add(1);
+            if prev.is_none() && !shard.len_dirty {
+                shard.exact_len = shard.exact_len.saturating_add(1);
+            }
         }
         if let Err(err) = self.enforce_hot_limits(idx) {
             self.latch_io_error("verified roots auto-spill on insert", &err);
@@ -524,15 +753,17 @@ impl VerifiedStorageRoots {
                 let p = s.hot.remove(acct).flatten();
                 if p.is_some() {
                     s.hot_ops = s.hot_ops.saturating_add(1);
+                    if !s.len_dirty {
+                        s.exact_len = s.exact_len.saturating_sub(1);
+                    }
                 }
                 p
             });
-            if prev.is_some() {
-                self.len = self.len.saturating_sub(1);
-                if let Err(err) = self.enforce_hot_limits(idx) {
-                    self.latch_io_error("verified roots auto-spill on unspilled remove", &err);
-                    return Err(err);
-                }
+            if prev.is_some()
+                && let Err(err) = self.enforce_hot_limits(idx)
+            {
+                self.latch_io_error("verified roots auto-spill on unspilled remove", &err);
+                return Err(err);
             }
             return Ok(prev);
         }
@@ -543,8 +774,10 @@ impl VerifiedStorageRoots {
                 if let Some(shard) = self.shards.get_mut(idx) {
                     shard.hot.insert(*acct, None);
                     shard.hot_ops = shard.hot_ops.saturating_add(1);
+                    if !shard.len_dirty {
+                        shard.exact_len = shard.exact_len.saturating_sub(1);
+                    }
                 }
-                self.len = self.len.saturating_sub(1);
                 if let Err(err) = self.enforce_hot_limits(idx) {
                     self.latch_io_error("verified roots auto-spill on remove", &err);
                     return Err(err);
@@ -557,6 +790,7 @@ impl VerifiedStorageRoots {
                 // from ever reappearing once reads recover, and latch the error!
                 if let Some(shard) = self.shards.get_mut(idx) {
                     shard.hot.insert(*acct, None);
+                    shard.len_dirty = true;
                 }
                 self.latch_io_error("verified roots remove pre-read", &err);
                 Err(err)
@@ -572,21 +806,23 @@ impl VerifiedStorageRoots {
         for shard in &mut self.shards {
             shard.clear();
         }
-        self.len = 0;
         if let Ok(mut guard) = self.io_error.lock() {
             *guard = None;
         }
     }
 
     /// Merge another [`VerifiedStorageRoots`] into `self`. If `self` is empty, performs an `O(1)`
-    /// zero-copy move (preserving spill files and avoiding any map reallocation!).
+    /// zero-copy move (preserving spill files and avoiding any map reallocation!). When merging
+    /// into a non-empty destination, reads source spill shards in bounded FD-budgeted chunks
+    /// (closing each source descriptor before inserting into `self`) so source reads never nest
+    /// with destination auto-spills.
     pub fn extend_from(&mut self, other: VerifiedStorageRoots) -> io::Result<()> {
         self.check_healthy()?;
         other.check_healthy()?;
-        if other.is_empty() {
+        if other.try_is_empty()? {
             return Ok(());
         }
-        if self.is_empty() {
+        if self.try_is_empty()? {
             let preferred_spill = self.spill_dir.clone().or(other.spill_dir.clone());
             *self = other;
             if self.spill_dir.is_none() {
@@ -594,10 +830,83 @@ impl VerifiedStorageRoots {
             }
             return Ok(());
         }
-        other.try_for_each_entry(|acct, root| {
-            self.try_insert(acct, root)?;
-            Ok(())
-        })
+        const MERGE_CHUNK_RECORDS: usize = 16_384;
+        for (shard_idx, shard) in other.shards.iter().enumerate() {
+            if shard.hot.is_empty() && shard.spilled.is_none() {
+                continue;
+            }
+            if let Some(ref spilled) = shard.spilled {
+                let mut offset_recs: usize = 0;
+                while offset_recs < spilled.record_count {
+                    let take = spilled
+                        .record_count
+                        .saturating_sub(offset_recs)
+                        .min(MERGE_CHUNK_RECORDS);
+                    let mut chunk = Vec::with_capacity(take);
+                    {
+                        let _fd_guard = other.reserve_spill_fds(1).inspect_err(|err| {
+                            other.latch_io_error("verified roots extend_from fd reserve", err);
+                        })?;
+                        let mut file = File::open(&spilled.path).inspect_err(|err| {
+                            other.latch_io_error("verified roots extend_from open", err);
+                        })?;
+                        let byte_off = u64::try_from(offset_recs.saturating_mul(RECORD_BYTES))
+                            .map_err(|_| {
+                                io::Error::new(io::ErrorKind::InvalidData, "offset overflow")
+                            })?;
+                        file.seek(SeekFrom::Start(byte_off)).inspect_err(|err| {
+                            other.latch_io_error("verified roots extend_from seek", err);
+                        })?;
+                        let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
+                        for _ in 0..take {
+                            let Some((dk, dv)) =
+                                read_next_record(&mut reader).inspect_err(|err| {
+                                    other.latch_io_error("verified roots extend_from read", err);
+                                })?
+                            else {
+                                let err = io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    format!(
+                                        "verified root merge shard {shard_idx} truncated at record {offset_recs}"
+                                    ),
+                                );
+                                other.latch_io_error("verified roots extend_from eof", &err);
+                                return Err(err);
+                            };
+                            offset_recs = offset_recs.saturating_add(1);
+                            if !shard.hot.contains_key(&dk) {
+                                chunk.push((dk, dv));
+                            }
+                        }
+                        if offset_recs == spilled.record_count {
+                            let trailing = read_next_record(&mut reader).inspect_err(|err| {
+                                other.latch_io_error("verified roots extend_from eof verify", err);
+                            })?;
+                            if trailing.is_some() {
+                                let err = io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "verified root merge shard {shard_idx} has trailing records beyond {}",
+                                        spilled.record_count
+                                    ),
+                                );
+                                other.latch_io_error("verified roots extend_from trailing", &err);
+                                return Err(err);
+                            }
+                        }
+                    }
+                    for (acct, root) in chunk {
+                        self.try_insert_no_prev(acct, root)?;
+                    }
+                }
+            }
+            for (&acct, &root_opt) in &shard.hot {
+                if let Some(root) = root_opt {
+                    self.try_insert_no_prev(acct, root)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Atomically spill `shard_idx`'s hot overlay merged with any prior spilled run to a compact
@@ -733,6 +1042,8 @@ impl VerifiedStorageRoots {
             shard.spilled = None;
             shard.hot = FxHashMap::default();
             shard.hot_ops = 0;
+            shard.exact_len = 0;
+            shard.len_dirty = false;
         } else {
             // Commit point: every fallible step succeeded. Disarm guard and install new generation
             // (dropping any old `SpilledShard` automatically unlinks the superseded generation).
@@ -747,6 +1058,8 @@ impl VerifiedStorageRoots {
             });
             shard.hot = FxHashMap::default();
             shard.hot_ops = 0;
+            shard.exact_len = record_count;
+            shard.len_dirty = false;
         }
         Ok(())
     }
@@ -941,10 +1254,10 @@ impl VerifiedStorageRoots {
         mut f: impl FnMut(H256, H256) -> io::Result<()>,
     ) -> io::Result<()> {
         self.check_healthy()?;
-        if self.len == 0 {
-            return Ok(());
-        }
         for (shard_idx, shard) in self.shards.iter().enumerate() {
+            if shard.hot.is_empty() && shard.spilled.is_none() {
+                continue;
+            }
             let mut hot_entries: Vec<(H256, Option<H256>)> =
                 shard.hot.iter().map(|(&k, &v)| (k, v)).collect();
             hot_entries.sort_unstable_by_key(|(k, _)| *k);
@@ -1358,5 +1671,128 @@ mod tests {
             assert_eq!(res.last().copied(), Some(Some(above_max_hot_val)));
             assert_eq!(res.len(), mixed_keys.len());
         }
+    }
+
+    #[test]
+    fn blind_insert_across_spills_maintains_exact_len_and_values() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut map = VerifiedStorageRoots::with_spill_dir(dir.path().to_path_buf());
+        map.set_test_spill_limits(128, 256);
+
+        let mut expected = BTreeMap::new();
+        // Insert 300 keys into shard 0 (triggering multiple spills) via `try_insert_no_prev`.
+        for i in 1u32..=300 {
+            let k = make_key(0, i);
+            let r = make_root(i);
+            map.try_insert_no_prev(k, r).expect("blind insert");
+            expected.insert(k, r);
+        }
+        assert!(map.has_spilled_shard(0));
+        assert_eq!(map.len(), expected.len());
+        assert!(!map.is_empty());
+
+        // Overwrite existing spilled keys, add new keys, and remove some while shard 0 is spilled.
+        for i in (1u32..=100).step_by(2) {
+            let k = make_key(0, i);
+            let r = make_root(10_000 + i);
+            map.try_insert_no_prev(k, r).expect("blind overwrite");
+            expected.insert(k, r);
+        }
+        for i in 301u32..=350 {
+            let k = make_key(0, i);
+            let r = make_root(i);
+            map.try_insert_no_prev(k, r)
+                .expect("blind insert post-spill");
+            expected.insert(k, r);
+        }
+        for i in 10u32..30 {
+            let k = make_key(0, i);
+            let _ = map.try_remove(&k).expect("remove");
+            expected.remove(&k);
+        }
+        assert_eq!(map.len(), expected.len());
+        for (&k, &v) in &expected {
+            assert_eq!(map.get(&k), Some(v));
+        }
+
+        // Remove EVERY remaining key and confirm `is_empty()` and `len() == 0` reconcile exactly.
+        let all_keys: Vec<H256> = expected.keys().copied().collect();
+        for k in all_keys {
+            let _ = map.try_remove(&k).expect("remove all");
+        }
+        assert_eq!(map.len(), 0);
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn dense_reconciliation_unreadable_spill_and_nonempty_extend_from() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Dense sequential reconciliation (> 64 dirty hot keys across adjacent spilled blocks).
+        let mut dense = VerifiedStorageRoots::with_spill_dir(dir.path().join("dense"));
+        dense.set_test_spill_limits(512, 1024);
+        let mut expected = BTreeMap::new();
+        for i in 1u32..=600 {
+            let k = make_key(0, i);
+            let r = make_root(i);
+            dense.try_insert_no_prev(k, r).expect("seed");
+            expected.insert(k, r);
+        }
+        assert!(dense.has_spilled_shard(0));
+        // Overwrite 100 existing keys and insert 80 brand-new keys inside `[1..=600]` -> dense
+        // sequential scan branch in `spilled_presence_for_sorted_keys`.
+        for i in 1u32..=100 {
+            let k = make_key(0, i);
+            let r = make_root(20_000 + i);
+            dense.try_insert_no_prev(k, r).expect("overwrite");
+            expected.insert(k, r);
+        }
+        for i in 601u32..=680 {
+            let k = make_key(0, i);
+            let r = make_root(i);
+            dense.try_insert_no_prev(k, r).expect("new");
+            expected.insert(k, r);
+        }
+        assert_eq!(dense.try_len().expect("dense try_len"), expected.len());
+
+        // 2. Non-empty spilled `extend_from` merges source spill + hot without losing or duplicating keys.
+        let mut dst = VerifiedStorageRoots::with_spill_dir(dir.path().join("dst"));
+        dst.set_test_spill_limits(128, 256);
+        for i in 1u32..=200 {
+            let k = make_key(0, i);
+            let r = make_root(50_000 + i);
+            dst.try_insert_no_prev(k, r).expect("dst seed");
+        }
+        assert!(dst.has_spilled_shard(0));
+        dst.extend_from(dense).expect("non-empty extend_from");
+        assert_eq!(dst.try_len().expect("merged len"), expected.len());
+        for (&k, &v) in &expected {
+            assert_eq!(dst.get(&k), Some(v));
+        }
+
+        // 3. P0-2 regression: unreadable spill during ambiguous dirty-shard reconciliation MUST
+        //    return `Err` from `try_is_empty()` and conservative `false` from `is_empty()`!
+        let mut corrupt = VerifiedStorageRoots::with_spill_dir(dir.path().join("corrupt"));
+        corrupt.set_test_spill_limits(10, 20);
+        let ka = make_key(0, 1);
+        let kb = make_key(0, 2);
+        let kc = make_key(0, 3);
+        corrupt.try_insert_no_prev(ka, make_root(1)).expect("a");
+        corrupt.try_insert_no_prev(kc, make_root(3)).expect("c");
+        corrupt.spill_shard(0).expect("spill");
+        corrupt.try_insert_no_prev(kb, make_root(2)).expect("b");
+        let _ = corrupt.try_remove(&ka).expect("rm a");
+        let _ = corrupt.try_remove(&kb).expect("rm b");
+        // Now `kc` is still live on disk, while `hot` has 2 tombstones (== `spilled.record_count`),
+        // forcing reconciliation on `try_is_empty()`! Remove the spill file to simulate I/O error.
+        let spill_path = corrupt.shards[0]
+            .spilled
+            .as_ref()
+            .expect("spilled")
+            .path
+            .clone();
+        fs::remove_file(&spill_path).expect("unlink spill");
+        assert!(corrupt.try_is_empty().is_err());
+        assert!(!corrupt.is_empty());
     }
 }
