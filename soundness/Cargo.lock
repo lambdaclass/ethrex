@@ -1297,6 +1297,7 @@ dependencies = [
  "prometheus",
  "rand 0.8.8",
  "rayon",
+ "rocksdb",
  "rustc-hash",
  "secp256k1",
  "serde",
@@ -1375,6 +1376,7 @@ dependencies = [
  "ethrex-crypto",
  "ethrex-guest-program",
  "ethrex-levm",
+ "ethrex-p2p",
  "ethrex-rlp",
  "ethrex-soundness-parallel-equiv",
  "ethrex-storage",
@@ -1384,6 +1386,7 @@ dependencies = [
  "secp256k1",
  "tempfile",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
