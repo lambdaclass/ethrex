@@ -822,9 +822,13 @@ impl NodeRecord {
             return false;
         };
 
-        let Ok(signature) = Signature::from_compact(self.signature.as_bytes()) else {
+        let Ok(mut signature) = Signature::from_compact(self.signature.as_bytes()) else {
             return false;
         };
+        // The v4 scheme does not restrict `s` to the lower half of the curve order, and either
+        // value of `s` makes a valid signature, but libsecp256k1 verifies only the lower one.
+        // The copy verified is normalized; the record keeps the bytes it carries.
+        signature.normalize_s();
 
         secp256k1::SECP256K1
             .verify_ecdsa(&message, &signature, &pubkey)
@@ -1657,6 +1661,36 @@ mod tests {
                 ),
                 "{value:02x?}"
             );
+        }
+    }
+
+    /// `signature` with `s` replaced by the curve order minus `s`.
+    fn with_high_s(signature: H512) -> H512 {
+        let mut bytes = signature.0;
+        let s = SecretKey::from_slice(&bytes[32..]).unwrap().negate();
+        bytes[32..].copy_from_slice(&s.secret_bytes());
+        H512(bytes)
+    }
+
+    /// Either value of `s` makes a valid signature, and a record keeps the one it carries.
+    #[test]
+    fn a_signature_verifies_with_either_s_value() {
+        let low_s = NodeRecord::from_pairs(1, &test_signer(), endpoint_pairs()).unwrap();
+        let high_s = NodeRecord::new(
+            with_high_s(low_s.signature),
+            low_s.seq,
+            low_s.pairs().clone(),
+        )
+        .unwrap();
+        assert_ne!(high_s.signature, low_s.signature);
+        for record in [low_s, high_s] {
+            assert!(record.verify_signature());
+            let encoded = record.encode_to_vec();
+            let decoded = NodeRecord::decode(&encoded).unwrap();
+            assert_eq!(decoded.signature, record.signature);
+            assert_eq!(decoded.encode_to_vec(), encoded);
+            assert!(decoded.verify_signature());
+            assert!(Node::from_enr_url(&record.enr_url().unwrap()).is_ok());
         }
     }
 
