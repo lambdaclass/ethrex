@@ -16,7 +16,9 @@ use crate::{
         connection::server::{ConnectionId, PeerConnection},
         p2p::Capability,
     },
-    snap::peer_scheduler::{HedgeGuard, PeerRequestTuning, SnapInFlightGuard, SnapPeerScheduler},
+    snap::peer_scheduler::{
+        HedgeGuard, PeerRequestTuning, SnapInFlightGuard, SnapPeerScheduler, SnapSlotReservation,
+    },
     types::{Node, NodeRecord},
     utils::distance,
 };
@@ -591,13 +593,16 @@ pub trait PeerTableServerProtocol: Send + Sync {
         capabilities: Vec<Capability>,
         scheduler: Arc<SnapPeerScheduler>,
         excluded: Vec<H256>,
+        reservation: SnapSlotReservation,
     ) -> Response<Option<SnapPeerSelection>>;
-    /// Selects a strictly higher-ranked peer than `primary_peer` to hedge a lingering snap request.
+    /// Selects a strictly higher-ranked peer than `primary_peer` to hedge a lingering snap request
+    /// evaluated at `probe_bytes` (e.g. 1 MiB for AccountRange, 512 KiB for StorageRanges).
     fn get_snap_hedge_peer(
         &self,
         capabilities: Vec<Capability>,
         scheduler: Arc<SnapPeerScheduler>,
         primary_peer: H256,
+        probe_bytes: u64,
     ) -> Response<Option<SnapHedgeSelection>>;
     /// Read-only predicate: is there any eligible peer matching `capabilities`?
     /// Does not reserve a slot; use for capacity/rotation probes only.
@@ -1196,8 +1201,12 @@ impl PeerTableServer {
     ) -> Option<SnapPeerSelection> {
         #[cfg(all(test, feature = "rocksdb"))]
         SELECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let candidates = self.snap_candidate_ids(&msg.capabilities, &msg.excluded);
-        let (peer_id, tuning, guard) = msg.scheduler.select_peer(&candidates, Instant::now())?;
+        let candidates = self.snap_candidates_with_capacity(&msg.capabilities, &msg.excluded);
+        let (peer_id, tuning, guard) = msg.scheduler.select_peer_with_reservation_and_capacity(
+            &candidates,
+            msg.reservation,
+            Instant::now(),
+        )?;
         let peer_data = self.peers.get_mut(&peer_id)?;
         let conn = peer_data.connection.clone()?;
         let connection_id = peer_data.connection_id;
@@ -1217,10 +1226,14 @@ impl PeerTableServer {
         msg: peer_table_server_protocol::GetSnapHedgePeer,
         ctx: &Context<Self>,
     ) -> Option<SnapHedgeSelection> {
-        let candidates = self.snap_candidate_ids(&msg.capabilities, &[]);
+        let candidates = self.snap_candidates_with_capacity(&msg.capabilities, &[]);
         let (peer_id, tuning, guard, hedge_guard) =
-            msg.scheduler
-                .select_hedge_peer(&candidates, msg.primary_peer, Instant::now())?;
+            msg.scheduler.select_hedge_peer_for_bytes_with_capacity(
+                &candidates,
+                msg.primary_peer,
+                msg.probe_bytes,
+                Instant::now(),
+            )?;
         let peer_data = self.peers.get_mut(&peer_id)?;
         let conn = peer_data.connection.clone()?;
         let connection_id = peer_data.connection_id;
@@ -1541,14 +1554,23 @@ impl PeerTableServer {
         (*requests as f64) < max_requests
     }
 
-    fn snap_candidate_ids(&self, capabilities: &[Capability], excluded: &[H256]) -> Vec<H256> {
+    fn snap_candidates_with_capacity(
+        &self,
+        capabilities: &[Capability],
+        excluded: &[H256],
+    ) -> Vec<(H256, usize)> {
         // SnapPeerScheduler owns quarantine/ban expiration windows for snap selection,
-        // so we do not permanently filter peers here on MIN_SCORE_CRITICAL.
+        // so we do not permanently filter peers here on MIN_SCORE_CRITICAL. Keep peers with
+        // `remaining_permits == 0` in the snapshot so reservation accounting still sees their
+        // in-flight Snap slots without allowing them to be selected for new dispatches.
         self.peers
             .iter()
             .filter_map(|(id, peer_data)| {
+                let remaining_permits = usize::try_from(
+                    MAX_CONCURRENT_REQUESTS_PER_PEER.saturating_sub(peer_data.requests),
+                )
+                .unwrap_or(0);
                 if excluded.contains(id)
-                    || peer_data.requests >= MAX_CONCURRENT_REQUESTS_PER_PEER
                     || peer_data.connection.is_none()
                     || !capabilities
                         .iter()
@@ -1556,7 +1578,7 @@ impl PeerTableServer {
                 {
                     None
                 } else {
-                    Some(*id)
+                    Some((*id, remaining_permits))
                 }
             })
             .collect()
