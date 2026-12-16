@@ -2370,8 +2370,9 @@ impl fmt::Debug for EthrexDbHybridBackend {
 /// Cgroup-aware default `ETHREXDB_CACHE_BYTES` budget for `EthrexDbHybridBackend`:
 /// - `<= 32 GiB` (e.g. 32 GiB SIGMA): capped at `4 GiB` (or `mem / 4` on smaller hosts, min `128 MiB`)
 /// - `32 GiB < mem <= 64 GiB`: `6 GiB`
-/// - `64 GiB < mem < 128 GiB`: `8 GiB`
-/// - `>= 128 GiB` (e.g. UTILITY): `12 GiB`
+/// - `64 GiB < mem < 112 GiB` (e.g. 96 GiB hosts): `8 GiB`
+/// - `>= 112 GiB` (nominal 128 GiB UTILITY — accounts for Linux `MemTotal` ~117–126 GiB after
+///   BIOS/kernel reservations as well as explicit 128 GiB cgroup limits): `24 GiB`
 /// - Unknown (`None`, non-Linux): `4 GiB`
 pub fn default_ethrexdb_cache_bytes_for(memory_limit: Option<usize>) -> usize {
     const MIB: usize = 1024 * 1024;
@@ -2379,8 +2380,8 @@ pub fn default_ethrexdb_cache_bytes_for(memory_limit: Option<usize>) -> usize {
     match memory_limit {
         Some(mem) if mem <= 32 * GIB => (mem / 4).clamp(128 * MIB, 4 * GIB),
         Some(mem) if mem <= 64 * GIB => 6 * GIB,
-        Some(mem) if mem < 128 * GIB => 8 * GIB,
-        Some(_) => 12 * GIB,
+        Some(mem) if mem < 112 * GIB => 8 * GIB,
+        Some(_) => 24 * GIB,
         None => 4 * GIB,
     }
 }
@@ -6989,7 +6990,11 @@ mod tests {
         assert_eq!(default_ethrexdb_cache_bytes_for(Some(8 * GIB)), 2 * GIB);
         assert_eq!(default_ethrexdb_cache_bytes_for(Some(64 * GIB)), 6 * GIB);
         assert_eq!(default_ethrexdb_cache_bytes_for(Some(96 * GIB)), 8 * GIB);
-        assert_eq!(default_ethrexdb_cache_bytes_for(Some(128 * GIB)), 12 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(111 * GIB)), 8 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(112 * GIB)), 24 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(123 * GIB)), 24 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(128 * GIB)), 24 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(256 * GIB)), 24 * GIB);
         assert_eq!(default_ethrexdb_cache_bytes_for(None), 4 * GIB);
 
         let sigma_flat = crate::store::ethrexdb_flat_state_cache_budget_for(Some(32 * GIB));
