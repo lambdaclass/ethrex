@@ -7801,12 +7801,42 @@ mod tests {
         assert_eq!(default_ethrexdb_cache_bytes_for(Some(256 * GIB)), 24 * GIB);
         assert_eq!(default_ethrexdb_cache_bytes_for(None), 4 * GIB);
 
-        let sigma_flat = crate::store::ethrexdb_flat_state_cache_budget_for(Some(32 * GIB));
-        assert_eq!(sigma_flat.slot_bytes + sigma_flat.account_bytes, 512 * MIB);
-        let mid_flat = crate::store::ethrexdb_flat_state_cache_budget_for(Some(64 * GIB));
-        assert_eq!(mid_flat.slot_bytes + mid_flat.account_bytes, GIB);
-        let util_flat = crate::store::ethrexdb_flat_state_cache_budget_for(Some(128 * GIB));
-        assert_eq!(util_flat.slot_bytes + util_flat.account_bytes, 2 * GIB);
+        let small_16g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(16 * GIB));
+        assert_eq!(small_16g.slot_bytes, 384 * MIB);
+        assert_eq!(small_16g.account_bytes, 128 * MIB);
+        let below_28g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(28 * GIB - 1));
+        assert_eq!(below_28g.slot_bytes, 384 * MIB);
+        assert_eq!(below_28g.account_bytes, 128 * MIB);
+        let sigma_28g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(28 * GIB));
+        assert_eq!(sigma_28g.slot_bytes, 768 * MIB);
+        assert_eq!(sigma_28g.account_bytes, 256 * MIB);
+        let sigma_32g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(32 * GIB));
+        assert_eq!(sigma_32g.slot_bytes, 768 * MIB);
+        assert_eq!(sigma_32g.account_bytes, 256 * MIB);
+        let above_32g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(32 * GIB + 1));
+        assert_eq!(above_32g.slot_bytes, 1536 * MIB);
+        assert_eq!(above_32g.account_bytes, 512 * MIB);
+        let mid_64g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(64 * GIB));
+        assert_eq!(mid_64g.slot_bytes, 1536 * MIB);
+        assert_eq!(mid_64g.account_bytes, 512 * MIB);
+        let above_64g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(64 * GIB + 1));
+        assert_eq!(above_64g.slot_bytes, 2 * GIB);
+        assert_eq!(above_64g.account_bytes, 512 * MIB);
+        let mid_96g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(96 * GIB));
+        assert_eq!(mid_96g.slot_bytes, 2 * GIB);
+        assert_eq!(mid_96g.account_bytes, 512 * MIB);
+        let below_112g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(112 * GIB - 1));
+        assert_eq!(below_112g.slot_bytes, 2 * GIB);
+        assert_eq!(below_112g.account_bytes, 512 * MIB);
+        let util_112g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(112 * GIB));
+        assert_eq!(util_112g.slot_bytes, 3 * GIB);
+        assert_eq!(util_112g.account_bytes, GIB);
+        let util_128g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(128 * GIB));
+        assert_eq!(util_128g.slot_bytes, 3 * GIB);
+        assert_eq!(util_128g.account_bytes, GIB);
+        let unknown_flat = crate::store::ethrexdb_flat_state_cache_budget_for(None);
+        assert_eq!(unknown_flat.slot_bytes, 384 * MIB);
+        assert_eq!(unknown_flat.account_bytes, 128 * MIB);
     }
 
     #[test]

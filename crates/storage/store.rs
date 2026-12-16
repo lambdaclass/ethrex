@@ -2135,22 +2135,37 @@ pub enum V2StartupReconcileOutcome {
     },
 }
 
-/// Trimmed flat-state cache budget when running on EthrexDB Format v6 (which maintains its own
-/// S3-FIFO page cache and `.lidx` 1-hop index, avoiding double-buffering on 32 GiB SIGMA hosts).
+/// Flat-state cache budget when running on EthrexDB Format v6:
+/// - `< 28 GiB` ([`FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES`]) or unknown (`None`): conservative
+///   `384 MiB` slots + `128 MiB` accounts (`512 MiB` total).
+/// - `28 GiB..=32 GiB` (32 GiB SIGMA): `768 MiB` slots + `256 MiB` accounts (`1 GiB` total),
+///   paired with the 4 GiB EthrexDB page cache, 512 MiB bytecode cache, `.lidx`, and `.sflt`.
+/// - `32 GiB < mem <= 64 GiB`: `1.5 GiB` slots + `512 MiB` accounts (`2 GiB` total).
+/// - `64 GiB < mem < 112 GiB` (96 GiB tier): `2 GiB` slots + `512 MiB` accounts (`2.5 GiB` total).
+/// - `>= 112 GiB` (nominal 128 GiB UTILITY, matching `default_ethrexdb_cache_bytes_for`):
+///   `3 GiB` slots + `1 GiB` accounts (`4 GiB` total, matching RocksDB).
 pub fn ethrexdb_flat_state_cache_budget_for(memory_limit: Option<usize>) -> FlatStateCacheBudget {
     const MIB: usize = 1024 * 1024;
     match memory_limit {
-        Some(limit) if limit <= CONSTRAINED_MEMORY_MAX_BYTES => FlatStateCacheBudget {
+        Some(limit) if limit < FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES => FlatStateCacheBudget {
             slot_bytes: 384 * MIB,
             account_bytes: 128 * MIB,
         },
-        Some(limit) if limit <= 64 * GIB => FlatStateCacheBudget {
+        Some(limit) if limit <= CONSTRAINED_MEMORY_MAX_BYTES => FlatStateCacheBudget {
             slot_bytes: 768 * MIB,
             account_bytes: 256 * MIB,
         },
-        Some(_) => FlatStateCacheBudget {
+        Some(limit) if limit <= 64 * GIB => FlatStateCacheBudget {
             slot_bytes: 1536 * MIB,
             account_bytes: 512 * MIB,
+        },
+        Some(limit) if limit < 112 * GIB => FlatStateCacheBudget {
+            slot_bytes: 2 * GIB,
+            account_bytes: 512 * MIB,
+        },
+        Some(_) => FlatStateCacheBudget {
+            slot_bytes: 3 * GIB,
+            account_bytes: GIB,
         },
         None => FlatStateCacheBudget {
             slot_bytes: 384 * MIB,
