@@ -1226,21 +1226,28 @@ fn shard_queue() -> Option<&'static ShardQueue> {
     (SHARD_QUEUE.started_threads() > 0).then_some(&SHARD_QUEUE)
 }
 
-/// A shard-read thread. Production workers live as long as the process and register to run
-/// RocksDB batched reads themselves; isolated test workers pass `register_rocksdb = false` so
-/// short-lived test threads do not consume process-wide registration slots.
+/// A shard-read thread. Production workers live as long as the process and register lazily to
+/// run RocksDB batched reads themselves once a primary RocksDB backend is active (avoiding
+/// unused RocksDB `io_uring` rings on EthrexDB nodes while still supporting late RocksDB opens);
+/// isolated test workers pass `allow_rocksdb_registration = false` so short-lived test threads do
+/// not consume registration slots.
 fn serve_shard_reads(queue: &ShardQueue) {
     serve_shard_reads_inner(queue, true);
 }
 
-fn serve_shard_reads_inner(queue: &ShardQueue, register_rocksdb: bool) {
+fn serve_shard_reads_inner(queue: &ShardQueue, allow_rocksdb_registration: bool) {
     ON_SHARD_READ_THREAD.set(true);
     #[cfg(feature = "rocksdb")]
-    if register_rocksdb {
+    let mut rocksdb_registered = if allow_rocksdb_registration
+        && crate::backend::rocksdb::is_rocksdb_batched_reads_needed()
+    {
         crate::backend::rocksdb::read_batches_on_this_thread();
-    }
+        true
+    } else {
+        false
+    };
     #[cfg(not(feature = "rocksdb"))]
-    let _ = register_rocksdb;
+    let _ = allow_rocksdb_registration;
     struct SpeculativeRunGuard<'a>(&'a ShardQueue);
     impl Drop for SpeculativeRunGuard<'_> {
         fn drop(&mut self) {
@@ -1257,6 +1264,14 @@ fn serve_shard_reads_inner(queue: &ShardQueue, register_rocksdb: bool) {
             PoppedShard::Foreground(read) => {
                 drop(slots);
                 queue.foreground_room.notify_one();
+                #[cfg(feature = "rocksdb")]
+                if allow_rocksdb_registration
+                    && !rocksdb_registered
+                    && crate::backend::rocksdb::is_rocksdb_batched_reads_needed()
+                {
+                    crate::backend::rocksdb::read_batches_on_this_thread();
+                    rocksdb_registered = true;
+                }
                 if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
                     dispose_panic_payload(payload);
                 }
@@ -1265,6 +1280,14 @@ fn serve_shard_reads_inner(queue: &ShardQueue, register_rocksdb: bool) {
             PoppedShard::Speculative(read) => {
                 drop(slots);
                 queue.speculative_room.notify_one();
+                #[cfg(feature = "rocksdb")]
+                if allow_rocksdb_registration
+                    && !rocksdb_registered
+                    && crate::backend::rocksdb::is_rocksdb_batched_reads_needed()
+                {
+                    crate::backend::rocksdb::read_batches_on_this_thread();
+                    rocksdb_registered = true;
+                }
                 let _spec_guard = SpeculativeRunGuard(queue);
                 if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
                     dispose_panic_payload(payload);

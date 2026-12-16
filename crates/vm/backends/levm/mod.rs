@@ -5610,13 +5610,20 @@ pub fn set_persistent_worker_start_hook(_hook: fn()) -> bool {
 ///
 /// Idempotent and panic-free. Call after [`set_persistent_worker_start_hook`] has been installed.
 pub fn warm_up_execution_runtime() {
-    std::hint::black_box(ethrex_common::utils::effective_fast_cpus());
+    let fast_cpus = ethrex_common::utils::effective_fast_cpus();
+    std::hint::black_box(fast_cpus);
     std::hint::black_box(&*ethrex_levm::constants::SECP256K1_ORDER);
     std::hint::black_box(&*ethrex_levm::constants::SECP256K1_ORDER_OVER2);
     #[cfg(feature = "rayon")]
     {
         std::hint::black_box(read_ahead_pool());
-        std::hint::black_box(wave2_rewarm_pool());
+        // On `<= 7`-CPU hosts (`wave2_pool_threads <= 1`), warm blocks run Wave-2 inline on
+        // `warmer-coord` without needing `wave2_rewarm_pool`; keep it lazy there so low-core
+        // nodes avoid eagerly spawning an unused persistent Rayon thread (while remaining
+        // lazily available if a cold `rayon::join` or Rayon-worker caller falls back).
+        if wave2_pool_threads(fast_cpus) > 1 {
+            std::hint::black_box(wave2_rewarm_pool());
+        }
         std::hint::black_box(receipts_hasher_queue());
         std::hint::black_box(&*CALLABLE_STUB);
     }
@@ -11842,31 +11849,69 @@ fn receipts_hasher_queue() -> Option<&'static std::sync::mpsc::SyncSender<Receip
     .as_ref()
 }
 
-/// Dedicated 2-thread pool for parallelizing mega-log bursts (`>= 512` logs across `>= 2`
-/// receipts) inside [`StreamingReceiptsHasher`]. Lazily created ONLY on genuine mega-log bursts
-/// (so ordinary blocks incur zero persistent Rayon spin-wait threads), strictly independent from
-/// the global Rayon pool (zero circular deadlock even when a caller invokes VM execution from a
-/// global Rayon worker while `finish()` blocks on `recv()`), and never invokes
-/// `PERSISTENT_WORKER_START_HOOK` (consuming zero storage I/O registration slots).
+/// Single lazy plain OS thread paired with the calling thread (`receipts-hasher` or Core 0)
+/// for 2-way parallel hashing of mega-log bursts (`>= 512` logs across `>= 2` receipts) inside
+/// [`StreamingReceiptsHasher`].
+///
+/// Replacing the previous 2-thread `receipts-par-*` Rayon pool with 1 plain thread parked on
+/// `mpsc::recv` eliminates an entire persistent Rayon pool (zero idle spin-wait CPU burn, -1 OS
+/// thread) while preserving 2-core mega-log burst parallelism, strict independence from the
+/// global Rayon pool (zero circular deadlock under full global Rayon saturation), and zero
+/// storage I/O registration slot consumption.
 #[cfg(feature = "rayon")]
-fn receipts_parallel_pool() -> Option<&'static rayon::ThreadPool> {
-    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    if let Some(pool) = POOL.get() {
-        return pool.as_ref();
+type ReceiptsHelperJob = Box<dyn FnOnce(&mut Vec<u8>, &mut Vec<u8>) + Send + 'static>;
+
+#[cfg(feature = "rayon")]
+static RECEIPTS_HELPER_BUSY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "rayon")]
+struct ReceiptsHelperLease;
+
+#[cfg(feature = "rayon")]
+impl Drop for ReceiptsHelperLease {
+    fn drop(&mut self) {
+        RECEIPTS_HELPER_BUSY.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(feature = "rayon")]
+fn receipts_helper_queue() -> Option<&'static std::sync::mpsc::SyncSender<ReceiptsHelperJob>> {
+    static QUEUE: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<ReceiptsHelperJob>>> =
+        std::sync::OnceLock::new();
+    if let Some(queue) = QUEUE.get() {
+        return queue.as_ref();
     }
     ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
-        POOL.get_or_init(|| {
-            match rayon::ThreadPoolBuilder::new()
-                .num_threads(2)
-                .thread_name(|i| format!("receipts-par-{i}"))
-                .build()
-            {
-                Ok(pool) => Some(pool),
+        QUEUE.get_or_init(|| {
+            const MAX_RETAINED_SCRATCH: usize = 128 * 1024;
+            let (tx, rx) = std::sync::mpsc::sync_channel::<ReceiptsHelperJob>(1);
+            match std::thread::Builder::new()
+                .name("receipts-helper".to_string())
+                .spawn(move || {
+                    let mut rlp_buf = Vec::with_capacity(512);
+                    let mut leaf_buf = Vec::with_capacity(512);
+                    while let Ok(job) = rx.recv() {
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                job(&mut rlp_buf, &mut leaf_buf)
+                            }))
+                        {
+                            dispose_panic_payload(payload);
+                        }
+                        rlp_buf.clear();
+                        leaf_buf.clear();
+                        if rlp_buf.capacity() > MAX_RETAINED_SCRATCH {
+                            rlp_buf = Vec::with_capacity(512);
+                        }
+                        if leaf_buf.capacity() > MAX_RETAINED_SCRATCH {
+                            leaf_buf = Vec::with_capacity(512);
+                        }
+                    }
+                }) {
+                Ok(_) => Some(tx),
                 Err(err) => {
                     warn_contained(|| {
-                        ::tracing::warn!(
-                            "Failed to create streaming receipts parallel thread pool: {err}"
-                        );
+                        ::tracing::warn!("Failed to spawn streaming receipts helper thread: {err}");
                     });
                     None
                 }
@@ -11874,6 +11919,235 @@ fn receipts_parallel_pool() -> Option<&'static rayon::ThreadPool> {
         })
     })?
     .as_ref()
+}
+
+/// Picks a split index `mid` in `1..batch.len()` that best balances total log count across
+/// `batch[..mid]` and `batch[mid..]`.
+#[cfg(feature = "rayon")]
+fn split_receipt_batch_by_logs(batch: &[(usize, Receipt, Option<Bloom>)]) -> usize {
+    debug_assert!(batch.len() >= 2);
+    let total_logs: usize = batch.iter().map(|(_, r, _)| r.logs.len()).sum();
+    let target = total_logs / 2;
+    let mut best_mid = 1usize;
+    let mut best_diff = usize::MAX;
+    let mut prefix = 0usize;
+    for (idx, (_, r, _)) in batch.iter().enumerate().take(batch.len() - 1) {
+        prefix = prefix.saturating_add(r.logs.len());
+        let diff = prefix.abs_diff(target);
+        if diff < best_diff {
+            best_diff = diff;
+            best_mid = idx + 1;
+        }
+    }
+    best_mid
+}
+
+/// Attempts to hash `batch` 2-way in parallel by offloading its log-balanced second half to the
+/// single parked `receipts-helper` thread while hashing the first half on the calling thread.
+///
+/// Returns `None` if `receipts-helper` is unavailable or already busy (caller seamlessly falls
+/// back to sequential inline hashing with zero deadlock risk).
+#[cfg(feature = "rayon")]
+fn try_hash_batch_with_helper(
+    work_queue: &Arc<ReceiptsWorkQueue>,
+    batch: &SharedReceiptBatch,
+    check_aborted: bool,
+    rlp_buf: &mut Vec<u8>,
+    leaf_buf: &mut Vec<u8>,
+) -> Option<Option<HashedReceiptChunk>> {
+    if batch.len() < 2 {
+        return None;
+    }
+    if RECEIPTS_HELPER_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
+    }
+    let lease = ReceiptsHelperLease;
+    let Some(queue) = receipts_helper_queue() else {
+        drop(lease);
+        return None;
+    };
+    let mid = split_receipt_batch_by_logs(batch);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Option<HashedReceiptChunk>>(1);
+    let wq_h = Arc::clone(work_queue);
+    let batch_h = Arc::clone(batch);
+    let job: ReceiptsHelperJob = Box::new(move |h_rlp, h_leaf| {
+        let lease = lease;
+        let _core0_guard = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
+        let res = wq_h.layout.hash_batch_sequential(
+            &batch_h[mid..],
+            &NativeCrypto,
+            check_aborted.then_some(&wq_h.aborted),
+            h_rlp,
+            h_leaf,
+        );
+        // Release the helper lease BEFORE publishing completion so an immediate next burst
+        // observing `done_rx.recv()` never races against `RECEIPTS_HELPER_BUSY` still true.
+        drop(lease);
+        let _ = done_tx.send(res);
+    });
+    if queue.try_send(job).is_err() {
+        return None;
+    }
+    #[cfg(test)]
+    TEST_RECEIPTS_PARALLEL_BURSTS.fetch_add(1, Ordering::Relaxed);
+    let aborted_ref = check_aborted.then_some(&work_queue.aborted);
+    let left = work_queue.layout.hash_batch_sequential(
+        &batch[..mid],
+        &NativeCrypto,
+        aborted_ref,
+        rlp_buf,
+        leaf_buf,
+    );
+    let right = match done_rx.recv() {
+        Ok(res) => res,
+        Err(_) => work_queue.layout.hash_batch_sequential(
+            &batch[mid..],
+            &NativeCrypto,
+            aborted_ref,
+            rlp_buf,
+            leaf_buf,
+        ),
+    };
+    Some(match (left, right) {
+        (Some(l), Some(r)) => Some(l.merge(r)),
+        _ => None,
+    })
+}
+
+/// Attempts to hash multiple queued receipt chunks 2-way in parallel across the calling thread
+/// and `receipts-helper`, balancing chunks by total log count.
+#[cfg(feature = "rayon")]
+fn try_hash_items_with_helper(
+    work_queue: &Arc<ReceiptsWorkQueue>,
+    items: &[(usize, SharedReceiptBatch)],
+    rlp_buf: &mut Vec<u8>,
+    leaf_buf: &mut Vec<u8>,
+) -> Option<Option<Vec<(usize, HashedReceiptChunk)>>> {
+    if items.len() == 1 {
+        let (chunk_id, batch) = &items[0];
+        return try_hash_batch_with_helper(work_queue, batch, true, rlp_buf, leaf_buf)
+            .map(|res| res.map(|chunk| vec![(*chunk_id, chunk)]));
+    }
+    if RECEIPTS_HELPER_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
+    }
+    let lease = ReceiptsHelperLease;
+    let Some(queue) = receipts_helper_queue() else {
+        drop(lease);
+        return None;
+    };
+    let total_logs: usize = items
+        .iter()
+        .flat_map(|(_, b)| b.iter())
+        .map(|(_, r, _)| r.logs.len())
+        .sum();
+    let target = total_logs / 2;
+    let mut best_mid = 1usize;
+    let mut best_diff = usize::MAX;
+    let mut prefix = 0usize;
+    for (idx, (_, b)) in items.iter().enumerate().take(items.len() - 1) {
+        let chunk_logs: usize = b.iter().map(|(_, r, _)| r.logs.len()).sum();
+        prefix = prefix.saturating_add(chunk_logs);
+        let diff = prefix.abs_diff(target);
+        if diff < best_diff {
+            best_diff = diff;
+            best_mid = idx + 1;
+        }
+    }
+    let right_items: Vec<(usize, SharedReceiptBatch)> = items[best_mid..].to_vec();
+    let (done_tx, done_rx) =
+        std::sync::mpsc::sync_channel::<Option<Vec<(usize, HashedReceiptChunk)>>>(1);
+    let wq_h = Arc::clone(work_queue);
+    let job: ReceiptsHelperJob = Box::new(move |h_rlp, h_leaf| {
+        let lease = lease;
+        let _core0_guard = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
+        let mut out = Vec::with_capacity(right_items.len());
+        for (chunk_id, batch) in right_items {
+            if wq_h.aborted.load(Ordering::Acquire) {
+                drop(lease);
+                let _ = done_tx.send(None);
+                return;
+            }
+            let Some(chunk) = wq_h.layout.hash_batch_sequential(
+                &batch,
+                &NativeCrypto,
+                Some(&wq_h.aborted),
+                h_rlp,
+                h_leaf,
+            ) else {
+                drop(lease);
+                let _ = done_tx.send(None);
+                return;
+            };
+            out.push((chunk_id, chunk));
+        }
+        drop(lease);
+        let _ = done_tx.send(Some(out));
+    });
+    if queue.try_send(job).is_err() {
+        return None;
+    }
+    #[cfg(test)]
+    TEST_RECEIPTS_PARALLEL_BURSTS.fetch_add(1, Ordering::Relaxed);
+    let mut left_out = Some(Vec::with_capacity(best_mid));
+    for (chunk_id, batch) in &items[..best_mid] {
+        if work_queue.aborted.load(Ordering::Acquire) {
+            left_out = None;
+            break;
+        }
+        match work_queue.layout.hash_batch_sequential(
+            batch,
+            &NativeCrypto,
+            Some(&work_queue.aborted),
+            rlp_buf,
+            leaf_buf,
+        ) {
+            Some(chunk) => {
+                if let Some(ref mut v) = left_out {
+                    v.push((*chunk_id, chunk));
+                }
+            }
+            None => {
+                left_out = None;
+                break;
+            }
+        }
+    }
+    let right_out = match done_rx.recv() {
+        Ok(res) => res,
+        Err(_) => {
+            let mut fallback = Vec::with_capacity(items.len() - best_mid);
+            let mut ok = true;
+            for (chunk_id, batch) in &items[best_mid..] {
+                if let Some(chunk) = work_queue.layout.hash_batch_sequential(
+                    batch,
+                    &NativeCrypto,
+                    Some(&work_queue.aborted),
+                    rlp_buf,
+                    leaf_buf,
+                ) {
+                    fallback.push((*chunk_id, chunk));
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            ok.then_some(fallback)
+        }
+    };
+    Some(match (left_out, right_out) {
+        (Some(mut l), Some(r)) => {
+            l.extend(r);
+            Some(l)
+        }
+        _ => None,
+    })
 }
 
 #[cfg(all(test, feature = "rayon"))]
@@ -11942,7 +12216,7 @@ impl StreamingReceiptsHasher {
     /// hashing on the background worker without sitting buffered on Core 0.
     const HEAVY_RECEIPT_LOGS: usize = 96;
     /// Minimum total logs across `>= 2` receipts before dispatching onto
-    /// [`receipts_parallel_pool`], avoiding spin-wait worker overhead on ordinary blocks.
+    /// [`receipts_helper_queue`], avoiding idle Rayon worker overhead on ordinary blocks.
     const PARALLEL_BURST_MIN_LOGS: usize = 512;
 
     /// Claims the dedicated single-thread receipts hasher worker if idle; returns `None` when
@@ -12090,31 +12364,14 @@ impl StreamingReceiptsHasher {
                             .sum();
                         let parallel_burst =
                             total_receipts >= 2 && total_logs >= Self::PARALLEL_BURST_MIN_LOGS;
-                        if parallel_burst && let Some(pool) = receipts_parallel_pool() {
-                            #[cfg(test)]
-                            TEST_RECEIPTS_PARALLEL_BURSTS.fetch_add(1, Ordering::Relaxed);
-                            let hashed_chunks = if items.len() == 1 {
-                                let (chunk_id, batch) = &items[0];
-                                pool.install(|| {
-                                    worker_queue.layout.hash_batch_parallel(
-                                        batch,
-                                        &NativeCrypto,
-                                        Some(&worker_queue.aborted),
-                                    )
-                                })
-                                .map(|chunk| vec![(*chunk_id, chunk)])
-                            } else {
-                                let slices: Vec<&[(usize, Receipt, Option<Bloom>)]> =
-                                    items.iter().map(|(_, b)| b.as_slice()).collect();
-                                pool.install(|| {
-                                    worker_queue.layout.hash_batch_slices_parallel(
-                                        &slices,
-                                        &NativeCrypto,
-                                        Some(&worker_queue.aborted),
-                                    )
-                                })
-                                .map(|chunks| items.iter().map(|(id, _)| *id).zip(chunks).collect())
-                            };
+                        if parallel_burst
+                            && let Some(hashed_chunks) = try_hash_items_with_helper(
+                                &worker_queue,
+                                &items,
+                                &mut rlp_buf,
+                                &mut leaf_buf,
+                            )
+                        {
                             drop(items);
                             if let Some(hashed_chunks) = hashed_chunks {
                                 let mut state = worker_queue
@@ -12219,30 +12476,25 @@ impl StreamingReceiptsHasher {
     }
 
     fn hash_chunk_on_core0(
-        layout: &ReceiptsOrderedLayout,
-        batch: &[(usize, Receipt, Option<Bloom>)],
+        work_queue: &Arc<ReceiptsWorkQueue>,
+        batch: &SharedReceiptBatch,
         rlp_buf: &mut Vec<u8>,
         leaf_buf: &mut Vec<u8>,
     ) -> Arc<HashedReceiptChunk> {
         let parallel_burst = batch.len() >= 2
             && batch.iter().map(|(_, r, _)| r.logs.len()).sum::<usize>()
                 >= Self::PARALLEL_BURST_MIN_LOGS;
-        // Never call `receipts_parallel_pool().install(...)` when already executing inside a
-        // Rayon worker: Rayon may execute unrelated work from the caller's pool while waiting,
-        // which could re-enter and deadlock if the outer call holds a backend lock.
         if parallel_burst
-            && rayon::current_thread_index().is_none()
-            && let Some(pool) = receipts_parallel_pool()
+            && let Some(res) =
+                try_hash_batch_with_helper(work_queue, batch, false, rlp_buf, leaf_buf)
         {
-            #[cfg(test)]
-            TEST_RECEIPTS_PARALLEL_BURSTS.fetch_add(1, Ordering::Relaxed);
             return Arc::new(
-                pool.install(|| layout.hash_batch_parallel(batch, &NativeCrypto, None))
-                    .expect("unaborted parallel receipt chunk hashing always returns Some"),
+                res.expect("unaborted parallel receipt chunk hashing always returns Some"),
             );
         }
         Arc::new(
-            layout
+            work_queue
+                .layout
                 .hash_batch_sequential(batch, &NativeCrypto, None, rlp_buf, leaf_buf)
                 .expect("unaborted sequential receipt chunk hashing always returns Some"),
         )
@@ -12289,7 +12541,7 @@ impl StreamingReceiptsHasher {
                     leaf_buf.reserve(512);
                     for (chunk_id, batch) in stolen.drain(..) {
                         completed[chunk_id] = Some(Self::hash_chunk_on_core0(
-                            &self.queue.layout,
+                            &self.queue,
                             &batch,
                             &mut rlp_buf,
                             &mut leaf_buf,
@@ -12323,7 +12575,7 @@ impl StreamingReceiptsHasher {
                         for (chunk_id, slot) in completed.iter_mut().enumerate() {
                             if slot.is_none() {
                                 *slot = Some(Self::hash_chunk_on_core0(
-                                    &self.queue.layout,
+                                    &self.queue,
                                     &self.chunks[chunk_id],
                                     &mut rlp_buf,
                                     &mut leaf_buf,
@@ -12354,7 +12606,7 @@ impl StreamingReceiptsHasher {
 
     /// Waits up to `timeout` for the background worker to finish finalizing `(root, bloom)`,
     /// returning `None` if the deadline expires (used by concurrency tests exercising dedicated
-    /// background `receipts_parallel_pool` dispatch under a saturated global Rayon pool).
+    /// background `receipts_helper_queue` dispatch under a saturated global Rayon pool).
     #[cfg(test)]
     fn finish_timeout(
         mut self,
@@ -19949,6 +20201,7 @@ impl LEVM {
                                     budget: &auth_budget,
                                     prelaunch_remaining: Some(&prelaunch_remaining),
                                 }),
+                                in_place,
                             )
                             .inspect_err(|_| head_abort.store(true, Ordering::Release))
                         })
@@ -20278,6 +20531,7 @@ impl LEVM {
                                 wave1_done,
                                 Some(&cold_wave1_done),
                                 None,
+                                false,
                             )
                         })) {
                             Ok(res) => res,
@@ -20296,6 +20550,7 @@ impl LEVM {
                 // coordinator onto global Rayon; `run_wave1` spawns a single cancellable
                 // spare-worker EIP-7702 helper only when a large Type-4 list is present and a
                 // spare worker exists beyond Wave-1's active worker budget.
+                let caller_off_global_rayon = rayon::current_thread_index().is_none();
                 Self::warm_units_discovering(
                     || units,
                     &txs_with_sender,
@@ -20319,6 +20574,7 @@ impl LEVM {
                         budget: &auth_budget,
                         prelaunch_remaining: None,
                     }),
+                    caller_off_global_rayon,
                 )
             }
         };
@@ -20658,6 +20914,7 @@ impl LEVM {
         wave1_done: Option<&dyn Wave1DoneSignal>,
         wave1_boundary_done: Option<&AtomicBool>,
         eip7702_helper: Option<Eip7702WarmHelper<'_>>,
+        caller_off_global_rayon: bool,
     ) -> Result<(), EvmError> {
         if let Some(results) = results {
             results.set_parent_store(&store);
@@ -20878,6 +21135,7 @@ impl LEVM {
                 evm_config,
                 chain_id,
                 base_blob_fee_per_gas,
+                caller_off_global_rayon,
             );
         };
         // Full sender recovery is needed for chained discovery. Start the server before
@@ -20926,6 +21184,7 @@ impl LEVM {
         evm_config: EVMConfig,
         chain_id: u64,
         base_blob_fee_per_gas: U256,
+        caller_off_global_rayon: bool,
     ) {
         let stopped = || {
             local_abort.load(Ordering::Acquire)
@@ -22227,9 +22486,7 @@ impl LEVM {
                     } else {
                         run_wave1();
                     }
-                } else if wave2_pool_threads(fast_cpus) <= 1
-                    && rayon::current_thread_index().is_none()
-                {
+                } else if wave2_pool_threads(fast_cpus) <= 1 && caller_off_global_rayon {
                     drop(wave2_lease);
                     // Low-core hosts (`<= 7` fast CPUs) run the single Wave-2 lane inline on
                     // `block_executor_warmer` (zero extra OS threads, never parking a global
@@ -27753,6 +28010,9 @@ mod reuse_tests {
     #[cfg(feature = "rayon")]
     #[test]
     fn streaming_receipts_hasher_core0_fallback_avoids_rayon_reentrancy_deadlock() {
+        let _guard = STREAMING_RECEIPTS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         use ethrex_common::types::compute_receipts_root_and_logs_bloom;
 
         // Build an 8-receipt, 512-log batch (`>= PARALLEL_BURST_MIN_LOGS`) and run
@@ -27780,7 +28040,23 @@ mod reuse_tests {
             .enumerate()
             .map(|(i, r)| (i, r, None))
             .collect();
-        let layout = ReceiptsOrderedLayout::new(receipts.len());
+        let wq = Arc::new(ReceiptsWorkQueue {
+            layout: ReceiptsOrderedLayout::new(receipts.len()),
+            state: Mutex::new(ReceiptsWorkState {
+                pending: std::collections::VecDeque::new(),
+                results: Vec::new(),
+                closed: false,
+                worker_waiting: false,
+                finish_started: false,
+                final_result: None,
+                test_done_waiter: false,
+            }),
+            cvar: Condvar::new(),
+            aborted: AtomicBool::new(false),
+            test_pause: None,
+            test_stolen_chunks: AtomicUsize::new(0),
+        });
+        let batch = Arc::new(batch);
 
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
@@ -27802,13 +28078,13 @@ mod reuse_tests {
             let mut rlp_buf = Vec::new();
             let mut leaf_buf = Vec::new();
             let chunk = StreamingReceiptsHasher::hash_chunk_on_core0(
-                &layout,
+                &wq,
                 &batch,
                 &mut rlp_buf,
                 &mut leaf_buf,
             );
             assert_eq!(
-                layout.finish_chunks([chunk.as_ref()], &NativeCrypto),
+                wq.layout.finish_chunks([chunk.as_ref()], &NativeCrypto),
                 expected
             );
         });
@@ -40445,7 +40721,76 @@ mod cross_sender_speculative_forwarding_tests {
             .expect("global Rayon saturation worker panicked");
         assert!(
             parallel_bursts >= 1,
-            "expected deterministic parallel_burst execution on receipts_parallel_pool"
+            "expected deterministic parallel_burst execution on receipts_helper"
+        );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn receipts_helper_log_split_and_busy_fallback_match_canonical() {
+        let _guard = STREAMING_RECEIPTS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        use ethrex_common::types::{Log, Receipt, TxType, compute_receipts_root_and_logs_bloom};
+
+        // Skewed log distribution: receipt 0 has 300 logs, receipts 1..8 have 32 each.
+        let receipts: Vec<Receipt> = (0..8usize)
+            .map(|i| {
+                let n_logs = if i == 0 { 300u64 } else { 32u64 };
+                let logs = (0..n_logs)
+                    .map(|j| Log {
+                        address: Address::from_low_u64_be(0x2000 + i as u64),
+                        topics: vec![H256::from_low_u64_be((i as u64) * 1000 + j)],
+                        data: Bytes::from(vec![(j & 0xff) as u8; 16]),
+                    })
+                    .collect();
+                Receipt::new(TxType::EIP1559, true, (i as u64 + 1) * 100_000, logs)
+            })
+            .collect();
+        let expected = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+        let batch: SharedReceiptBatch = Arc::new(
+            receipts
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (i, r.clone(), None))
+                .collect(),
+        );
+        // Log-balanced split isolates the 300-log receipt from the 7x32=224-log tail.
+        assert_eq!(split_receipt_batch_by_logs(&batch), 1);
+
+        let wq = Arc::new(ReceiptsWorkQueue {
+            layout: ReceiptsOrderedLayout::new(receipts.len()),
+            state: Mutex::new(ReceiptsWorkState {
+                pending: std::collections::VecDeque::new(),
+                results: Vec::new(),
+                closed: false,
+                finish_started: false,
+                final_result: None,
+                worker_waiting: false,
+                test_done_waiter: false,
+            }),
+            cvar: Condvar::new(),
+            aborted: AtomicBool::new(false),
+            test_pause: None,
+            test_stolen_chunks: AtomicUsize::new(0),
+        });
+        let mut rlp_buf = Vec::new();
+        let mut leaf_buf = Vec::new();
+        let chunk = try_hash_batch_with_helper(&wq, &batch, false, &mut rlp_buf, &mut leaf_buf)
+            .expect("helper must accept burst when idle")
+            .expect("unaborted burst returns Some");
+        assert_eq!(wq.layout.finish_chunks([&chunk], &NativeCrypto), expected);
+
+        // When helper is already busy, try_hash_batch_with_helper must return None immediately
+        // without blocking (allowing deadlock-free inline fallback).
+        assert!(
+            RECEIPTS_HELPER_BUSY
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        );
+        let _busy_guard = ReceiptsHelperLease;
+        assert!(
+            try_hash_batch_with_helper(&wq, &batch, false, &mut rlp_buf, &mut leaf_buf).is_none()
         );
     }
 

@@ -35,7 +35,7 @@ use std::{
     hash::{BuildHasher, Hash, RandomState},
     ops::Range,
     sync::{
-        Arc, LazyLock, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -587,15 +587,21 @@ impl std::io::Write for ByteCount {
 /// stays free for block execution and the async workers. `None` when it cannot be built;
 /// callers then run on their own thread.
 fn build_pool() -> Option<&'static rayon::ThreadPool> {
-    static BUILD_POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
-        let cores = std::thread::available_parallelism().map_or(4, |cores| cores.get());
-        rayon::ThreadPoolBuilder::new()
-            .num_threads((cores / 2).clamp(2, 6))
-            .thread_name(|index| format!("rpc-build-{index}"))
-            .build()
-            .ok()
-    });
-    BUILD_POOL.as_ref()
+    static BUILD_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    if let Some(pool) = BUILD_POOL.get() {
+        return pool.as_ref();
+    }
+    ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
+        BUILD_POOL.get_or_init(|| {
+            let cores = ethrex_common::utils::effective_fast_cpus();
+            rayon::ThreadPoolBuilder::new()
+                .num_threads((cores / 2).clamp(2, 6))
+                .thread_name(|index| format!("rpc-build-{index}"))
+                .build()
+                .ok()
+        })
+    })?
+    .as_ref()
 }
 
 /// Runs `f` over `items` in order. Large batches run on a small pool of their own rather

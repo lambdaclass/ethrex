@@ -444,6 +444,16 @@ fn run_speculative_batched_read<R>(
     SpeculativeReadOutcome::Completed(batched())
 }
 
+/// Set once any primary `RocksDBBackend` opens (`batched_async_io = true`), so persistent
+/// `shard-read-*` workers skip opening unused RocksDB `io_uring` rings on EthrexDB nodes
+/// (which only open RocksDB as an archival `PointReads` sidecar or read-only metadata probe).
+static ROCKSDB_BATCHED_READS_NEEDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn is_rocksdb_batched_reads_needed() -> bool {
+    ROCKSDB_BATCHED_READS_NEEDED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Lets the calling thread run RocksDB batched reads itself instead of handing them to the
 /// batched-read threads. Only a thread that lives as long as the process may ask, since each
 /// one may keep an `io_uring` ring. At most `REGISTERED_THREADS` threads get the permission;
@@ -3504,6 +3514,9 @@ impl RocksDBBackend {
         }
 
         let batched_async_io = !archival_sidecar;
+        if batched_async_io {
+            ROCKSDB_BATCHED_READS_NEEDED.store(true, std::sync::atomic::Ordering::Release);
+        }
         let db = Arc::new(RocksDBHandle::new(db));
         let read_view: Arc<dyn StorageReadView> = Arc::new(RocksDBReadTx {
             db: Arc::clone(&db),

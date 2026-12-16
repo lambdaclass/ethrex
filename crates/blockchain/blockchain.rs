@@ -4768,13 +4768,12 @@ impl Blockchain {
         const MAX_REGISTERED_MERKLE_POOLS: usize = 2;
         static REGISTERED_MERKLE_POOLS: AtomicUsize = AtomicUsize::new(0);
 
-        if self.merkle_pool.get().is_some() {
+        if self.merkle_pool.get().is_some() || self.storage.is_inline_merkle_v2() {
             return;
         }
-        let register_rocksdb_batched_reads = !self.storage.is_inline_merkle_v2();
         ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
             let _ = self.merkle_pool.get_or_init(|| {
-                let register = if register_rocksdb_batched_reads {
+                let register = {
                     let mut taken = REGISTERED_MERKLE_POOLS.load(Ordering::Acquire);
                     loop {
                         if taken >= MAX_REGISTERED_MERKLE_POOLS {
@@ -4790,8 +4789,6 @@ impl Blockchain {
                             Err(actual) => taken = actual,
                         }
                     }
-                } else {
-                    false
                 };
                 Self::build_merkle_pool_inner(Self::host_merkle_pool_threads(), register)
             });
@@ -4818,13 +4815,19 @@ impl Blockchain {
     /// restoration fails rather than mid-`newPayload`). Not called from [`Self::new`] so
     /// lightweight in-memory unit tests remain fast.
     pub fn warm_up_for_execution(&self) {
-        if !self.storage.is_inline_merkle_v2() {
+        let inline_merkle_v2 = self.storage.is_inline_merkle_v2();
+        if !inline_merkle_v2 {
             Self::ensure_vm_persistent_worker_hook();
         }
         ethrex_crypto::warm_up_runtime();
         ethrex_common::types::warm_up_signer_cache();
         ethrex_vm::warm_up_execution_runtime();
-        self.preinitialize_merkle_pool();
+        // EthrexDB inline-Merkle v2 runs all trie work on its own `ethrexdb-v2-*` workers and
+        // never uses `self.merkle_pool`; skip eagerly spawning 6–16 idle `merkle-worker-*` Rayon
+        // threads on EthrexDB while keeping `resolve_merkle_pool` lazy for any unexpected fallback.
+        if !inline_merkle_v2 {
+            self.preinitialize_merkle_pool();
+        }
         let _ = PersistentCoordinator::get_or_spawn(
             &self.merkle_coord,
             "merkle-coord",
@@ -31188,5 +31191,31 @@ mod fcu_pool_maintenance_tests {
         blockchain.warm_up_for_execution();
         assert!(blockchain.merkle_pool_initialized());
         assert!(blockchain.merkle_coord.get().is_some());
+    }
+
+    #[cfg(feature = "ethrexdb")]
+    #[test]
+    fn inline_merkle_v2_skips_preinitializing_unused_merkle_pool() {
+        let dir = tempfile::tempdir().expect("tempdir for ethrexdb store");
+        let store =
+            Store::new(dir.path(), EngineType::EthrexDbHybrid).expect("open ethrexdb store");
+        assert!(store.is_inline_merkle_v2());
+        let blockchain = Blockchain::new(store, BlockchainOptions::default());
+        assert!(!blockchain.merkle_pool_initialized());
+
+        blockchain.preinitialize_merkle_pool();
+        assert!(
+            !blockchain.merkle_pool_initialized(),
+            "inline-Merkle v2 must not spawn unused merkle-worker-* Rayon threads"
+        );
+
+        blockchain.warm_up_for_execution();
+        assert!(
+            !blockchain.merkle_pool_initialized(),
+            "warm_up_for_execution must keep merkle_pool uninitialized on inline-Merkle v2"
+        );
+        assert!(blockchain.merkle_coord.get().is_some());
+        #[cfg(feature = "rayon")]
+        assert!(blockchain.warmer_coord.get().is_some());
     }
 }
