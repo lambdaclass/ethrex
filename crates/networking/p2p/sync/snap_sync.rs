@@ -3049,12 +3049,14 @@ async fn sequential_snap(
             blockchain_for_inv.clear_flat_state_cache();
         }
     });
-    store
-        .invalidate_flatkeyvalue_for_snap_recovery_locked_with_callback(
-            invalidation_guard,
-            Some(on_invalidated),
-        )
-        .await?;
+    enter_snap_recovery(
+        &store,
+        invalidation_guard,
+        snap_version,
+        &fresh_viability_header,
+        on_invalidated,
+    )
+    .await?;
     // Synced EthrexDB nodes withhold snap capabilities during normal operation; rotate existing
     // non-snap peers once snap-recovery escalation commits so slots open immediately for fresh
     // snap-negotiated connections even if the peer table is full.
@@ -8822,11 +8824,10 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    let has_access_lists = pivot_header.block_access_list_hash.is_some();
     match snap_version {
         SnapVersion::V1 => Ok(false),
         SnapVersion::Auto => {
-            if !has_access_lists {
+            if !carries_access_lists(pivot_header) {
                 return Ok(false);
             }
             if wait_for_peer().await {
@@ -8839,12 +8840,7 @@ where
             Ok(false)
         }
         SnapVersion::V2 => {
-            if !has_access_lists {
-                return Err(SyncError::Snap2Unavailable(format!(
-                    "pivot block {} predates Amsterdam and carries no block access lists",
-                    pivot_header.number
-                )));
-            }
+            ensure_snap2_can_sync(snap_version, pivot_header)?;
             if !wait_for_peer().await {
                 return Err(SyncError::Snap2Unavailable(format!(
                     "no snap/2 peer connected within {}s",
@@ -8854,6 +8850,50 @@ where
             Ok(true)
         }
     }
+}
+
+/// Whether `pivot_header` commits to a block access list, which a snap/2 sync
+/// needs to roll its flat state forward. Blocks before Amsterdam do not.
+fn carries_access_lists(pivot_header: &BlockHeader) -> bool {
+    pivot_header.block_access_list_hash.is_some()
+}
+
+/// Fail a sync pinned to snap/2 when snap/2 cannot sync `pivot_header`.
+fn ensure_snap2_can_sync(
+    snap_version: SnapVersion,
+    pivot_header: &BlockHeader,
+) -> Result<(), SyncError> {
+    if snap_version == SnapVersion::V2 && !carries_access_lists(pivot_header) {
+        return Err(SyncError::Snap2Unavailable(format!(
+            "pivot block {} predates Amsterdam and carries no block access lists",
+            pivot_header.number
+        )));
+    }
+    Ok(())
+}
+
+/// Commit the cycle to a snap state sync: persist the snap recovery marker and drop
+/// the flat-KV and journal metadata the sync is about to make stale.
+///
+/// `pivot_header` is the pivot the cycle is going to sync. A sync pinned to snap/2
+/// is checked against it first, and if snap/2 cannot sync it the cycle fails before
+/// anything is dropped: a node escalating from full sync keeps the journal and state
+/// it can still follow the chain with.
+async fn enter_snap_recovery(
+    store: &Store,
+    fcu_guard: tokio::sync::OwnedMutexGuard<()>,
+    snap_version: SnapVersion,
+    pivot_header: &BlockHeader,
+    on_invalidated: Box<dyn FnOnce(bool) + Send + 'static>,
+) -> Result<(), SyncError> {
+    ensure_snap2_can_sync(snap_version, pivot_header)?;
+    store
+        .invalidate_flatkeyvalue_for_snap_recovery_locked_with_callback(
+            fcu_guard,
+            Some(on_invalidated),
+        )
+        .await?;
+    Ok(())
 }
 
 /// Whether any connected peer negotiated snap/2 and can serve block access lists.
@@ -10787,6 +10827,78 @@ mod snap_version_tests {
         let err = pre_fork.expect_err("a pre-Amsterdam pivot must fail the cycle");
         assert!(matches!(err, SyncError::Snap2Unavailable(_)), "{err:?}");
         assert!(err.is_recoverable());
+    }
+
+    /// Entering snap recovery pinned to snap/2 with a pivot from before
+    /// Amsterdam SHALL fail before anything is dropped: the journal stays and
+    /// no recovery marker is written. Any pivot snap/2 can sync, or a version
+    /// that does not need it, enters recovery as before.
+    #[tokio::test]
+    async fn a_snap2_pin_fails_before_dropping_the_journal() {
+        use ethrex_common::types::Genesis;
+        use ethrex_storage::EngineType;
+
+        for (snap_version, post_amsterdam, enters) in [
+            (SnapVersion::V2, false, false),
+            (SnapVersion::V2, true, true),
+            (SnapVersion::Auto, false, true),
+            (SnapVersion::V1, false, true),
+        ] {
+            let mut store = Store::new("", EngineType::InMemory).expect("in-memory store");
+            store
+                .add_initial_state(Genesis::default())
+                .await
+                .expect("genesis");
+            store
+                .put_state_history_entry_for_test(5, b"journal entry")
+                .expect("seed journal");
+            let committed = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&committed);
+
+            let entered = enter_snap_recovery(
+                &store,
+                store.lock_fcu().await,
+                snap_version,
+                &pivot(post_amsterdam),
+                Box::new(move |done| {
+                    if done {
+                        seen.fetch_add(1, Ordering::Relaxed);
+                    }
+                }),
+            )
+            .await;
+
+            let case = format!("{snap_version}, post-Amsterdam: {post_amsterdam}");
+            if enters {
+                entered.unwrap_or_else(|err| panic!("{case}: {err}"));
+                assert!(
+                    store.is_snap_recovery_in_progress().expect("marker"),
+                    "{case}"
+                );
+                assert_eq!(
+                    store.highest_state_history_block_number().expect("journal"),
+                    None,
+                    "{case}"
+                );
+                assert_eq!(committed.load(Ordering::Relaxed), 1, "{case}");
+            } else {
+                let err = entered.expect_err(&case);
+                assert!(
+                    matches!(err, SyncError::Snap2Unavailable(_)),
+                    "{case}: {err:?}"
+                );
+                assert!(
+                    !store.is_snap_recovery_in_progress().expect("marker"),
+                    "{case}"
+                );
+                assert_eq!(
+                    store.highest_state_history_block_number().expect("journal"),
+                    Some(5),
+                    "{case}: the journal was dropped"
+                );
+                assert_eq!(committed.load(Ordering::Relaxed), 0, "{case}");
+            }
+        }
     }
 
     /// The parser accepts exactly the values `--snap-version` documents, and
