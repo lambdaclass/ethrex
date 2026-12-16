@@ -41,6 +41,7 @@ tokio = { workspace = true, features = ["full"] }
 ethrex-levm.workspace = true
 tempfile.workspace = true
 serde_json.workspace = true
+secp256k1.workspace = true
 
 [lib]
 path = "./blockchain.rs"
