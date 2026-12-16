@@ -2795,7 +2795,7 @@ async fn sequential_snap(
     // independent of whether `--max-reorg-depth` is configured. Also cache the verified
     // canonical anchor on `block_sync_state` so subsequent pivot refreshes on resumed checkpoints
     // retain the exact common ancestor.
-    let (mut approved_rev, verified_chain_for_promotion, fresh_viability_header, pivot_header) = {
+    let (mut approved_rev, verified_chain_for_promotion, mut fresh_viability_header, pivot_header) = {
         let Some(&pivot_hash) = block_sync_state.block_hashes.last() else {
             return Ok(());
         };
@@ -2913,61 +2913,30 @@ async fn sequential_snap(
         // `update_pivot` will select (`cur_head - pivot_distance`, strictly above `pivot_header`)
         // is verified fresh — so we never commit destructive invalidation when no usable fresh
         // pivot exists.
-        let mut viability_header = pivot_header.clone();
-        if uncommitted_escalation && block_is_stale(&pivot_header) {
-            let pivot_distance =
-                PIVOT_DISTANCE.min(u64::try_from(*SNAP_LIMIT).unwrap_or(u64::MAX) / 2);
-            let cur_head = target.current_head();
-            let prospective_pivot = if cur_head != pivot_header.hash() && !cur_head.is_zero() {
-                // Require a live peer response serving `cur_head` and its `pivot_distance`
-                // ancestors (never local-only headers/pending blocks that peers do not have),
-                // proving `update_pivot` can actually fetch the fresh prospective pivot over P2P.
-                let peer_batch: std::collections::HashMap<H256, BlockHeader> = match peers
-                    .request_block_headers_from_hash(cur_head, BlockRequestOrder::NewToOld)
-                    .await
-                {
-                    Ok(HeaderFetchOutcome::Headers(headers)) => {
-                        headers.into_iter().map(|h| (h.hash(), h)).collect()
-                    }
-                    _ => std::collections::HashMap::new(),
-                };
-                let mut cursor = cur_head;
-                let mut steps = 0u64;
-                let mut resolved: Option<BlockHeader> = None;
-                while let Some(hdr) = peer_batch.get(&cursor) {
-                    if steps == pivot_distance {
-                        resolved = Some(hdr.clone());
-                        break;
-                    }
-                    if hdr.number == 0 {
-                        break;
-                    }
-                    cursor = hdr.parent_hash;
-                    steps = steps.saturating_add(1);
-                }
-                resolved.filter(|hdr| hdr.number > pivot_header.number && !block_is_stale(hdr))
-            } else {
-                None
-            };
-            let Some(prospective_hdr) = prospective_pivot else {
-                warn!(
-                    pivot_number = pivot_header.number,
-                    pivot_timestamp = pivot_header.timestamp,
-                    %sync_head,
-                    "Deferring destructive Full->Snap escalation: target pivot header is stale \
-                     and prospective updated pivot (cur_head - pivot_distance) is not fresh"
-                );
-                if uncommitted_escalation
-                    && (cancel_token.is_cancelled()
-                        || store.fcu_epoch() != target.target_fcu_epoch
-                        || target.current_head().is_zero())
-                {
-                    let _ = store.clear_fullsync_headers().await;
-                }
-                return Ok(());
-            };
-            viability_header = prospective_hdr;
-        }
+        let Some(viability_header) = resolve_escalation_viability_header(
+            uncommitted_escalation,
+            &pivot_header,
+            target.current_head(),
+            |head| request_headers_below(peers.clone(), head),
+        )
+        .await
+        else {
+            warn!(
+                pivot_number = pivot_header.number,
+                pivot_timestamp = pivot_header.timestamp,
+                %sync_head,
+                "Deferring destructive Full->Snap escalation: target pivot header is stale \
+                 and prospective updated pivot (cur_head - pivot_distance) is not fresh"
+            );
+            if uncommitted_escalation
+                && (cancel_token.is_cancelled()
+                    || store.fcu_epoch() != target.target_fcu_epoch
+                    || target.current_head().is_zero())
+            {
+                let _ = store.clear_fullsync_headers().await;
+            }
+            return Ok(());
+        };
         if let Some(max_reorg_depth) = blockchain.options.max_reorg_depth
             && exceeds_max_reorg_depth(
                 &store,
@@ -3047,43 +3016,75 @@ async fn sequential_snap(
             }
         };
         // The wait outlives slots, and each slot moves the sync target to a new revision in the
-        // same epoch. Prove the pivot is an ancestor of the newest target before the revalidation
-        // under `Store::lock_fcu` below compares against that revision. Only the target moved
-        // above the pivot, so `verified_chain` from `anchor_height` to the pivot, and with it the
-        // `max_reorg_depth` check above, still hold; the pivot's staleness is rechecked under the
-        // lock.
-        if target.current_rev() != approved_rev {
-            match reprove_pivot_ancestry(&store, peers, &target, &pivot_header).await? {
-                super::full::TargetAncestryOutcome::Approved(rev) => approved_rev = rev,
-                super::full::TargetAncestryOutcome::CompetingBranch(_) => {
-                    warn!(
-                        pivot_number = pivot_header.number,
-                        "Aborting Snap reconstruction: the sync target moved to a competing branch while waiting for a snap/2 peer"
-                    );
-                    drop(offer);
-                    if uncommitted_escalation {
-                        let _ = store.clear_fullsync_headers().await;
-                    }
-                    return Ok(());
+        // same epoch. Prove the pivot is an ancestor of the newest target, and find the fresh
+        // pivot that target leaves the cycle, before the revalidation under `Store::lock_fcu`
+        // below compares against that revision. Only the target moved above the pivot, so
+        // `verified_chain` from `anchor_height` to the pivot, and with it the `max_reorg_depth`
+        // check above, still hold; the viability header's staleness is rechecked under the lock.
+        let viability_peers = peers.clone();
+        let reproof = reprove_after_snap2_wait(
+            &store,
+            peers,
+            &target,
+            &pivot_header,
+            uncommitted_escalation,
+            Snap2Approval {
+                approved_rev,
+                viability_header: fresh_viability_header,
+                offer,
+            },
+            move |head| request_headers_below(viability_peers.clone(), head),
+        )
+        .await?;
+        match reproof {
+            Snap2Reproof::Approved(approval) => {
+                let approval = *approval;
+                approved_rev = approval.approved_rev;
+                fresh_viability_header = approval.viability_header;
+                ensure_snap2_can_sync(snap_version, &fresh_viability_header)?;
+                (approval.offer, rotated_peers)
+            }
+            Snap2Reproof::CompetingBranch => {
+                warn!(
+                    pivot_number = pivot_header.number,
+                    "Aborting Snap reconstruction: the sync target moved to a competing branch while waiting for a snap/2 peer"
+                );
+                if uncommitted_escalation {
+                    let _ = store.clear_fullsync_headers().await;
                 }
-                super::full::TargetAncestryOutcome::Inconclusive => {
-                    warn!(
-                        pivot_number = pivot_header.number,
-                        "Aborting Snap reconstruction: pivot ancestry not verified against the sync target that arrived while waiting for a snap/2 peer"
-                    );
-                    drop(offer);
-                    if uncommitted_escalation
-                        && (cancel_token.is_cancelled()
-                            || store.fcu_epoch() != target.target_fcu_epoch
-                            || target.current_head().is_zero())
-                    {
-                        let _ = store.clear_fullsync_headers().await;
-                    }
-                    return Ok(());
+                return Ok(());
+            }
+            Snap2Reproof::Inconclusive => {
+                warn!(
+                    pivot_number = pivot_header.number,
+                    "Aborting Snap reconstruction: pivot ancestry not verified against the sync target that arrived while waiting for a snap/2 peer"
+                );
+                if uncommitted_escalation
+                    && (cancel_token.is_cancelled()
+                        || store.fcu_epoch() != target.target_fcu_epoch
+                        || target.current_head().is_zero())
+                {
+                    let _ = store.clear_fullsync_headers().await;
                 }
+                return Ok(());
+            }
+            Snap2Reproof::NoFreshPivot => {
+                warn!(
+                    pivot_number = pivot_header.number,
+                    pivot_timestamp = pivot_header.timestamp,
+                    %sync_head,
+                    "Aborting Snap reconstruction: the sync target that arrived while waiting for a snap/2 peer leaves no fresh pivot to replace the stale one"
+                );
+                if uncommitted_escalation
+                    && (cancel_token.is_cancelled()
+                        || store.fcu_epoch() != target.target_fcu_epoch
+                        || target.current_head().is_zero())
+                {
+                    let _ = store.clear_fullsync_headers().await;
+                }
+                return Ok(());
             }
         }
-        (offer, rotated_peers)
     } else {
         (None, false)
     };
@@ -9245,6 +9246,160 @@ async fn reprove_pivot_ancestry(
     Ok(TargetAncestryOutcome::Inconclusive)
 }
 
+/// How far below the sync target head `update_pivot` picks the pivot that replaces a stale one.
+///
+/// A pivot goes stale `SNAP_LIMIT` blocks after its own, so the replacement stays ahead of it only
+/// while it trails the head by less than that; halving `SNAP_LIMIT` leaves room for a refresh.
+fn replacement_pivot_distance() -> u64 {
+    PIVOT_DISTANCE.min(u64::try_from(*SNAP_LIMIT).unwrap_or(u64::MAX) / 2)
+}
+
+/// Asks a peer for `head` and the headers below it, newest first, or returns none when no peer
+/// serves them.
+async fn request_headers_below(mut peers: PeerHandler, head: H256) -> Vec<BlockHeader> {
+    match peers
+        .request_block_headers_from_hash(head, BlockRequestOrder::NewToOld)
+        .await
+    {
+        Ok(HeaderFetchOutcome::Headers(headers)) => headers,
+        _ => Vec::new(),
+    }
+}
+
+/// The header whose freshness decides whether a cycle escalating from full sync may drop the
+/// journal and state it follows the chain with, or `None` when the cycle has no usable fresh
+/// pivot.
+///
+/// That is `pivot_header` itself unless the cycle is an uncommitted escalation and
+/// `pivot_header` is stale. Such a cycle syncs the pivot `update_pivot` replaces it with,
+/// [`replacement_pivot_distance`] below `cur_head`, so that replacement has to be above
+/// `pivot_header` and fresh. It counts only if a peer serves `cur_head` and the headers down to
+/// it, as `fetch_headers` returns them, since `update_pivot` fetches it from peers too; headers
+/// only the local node holds do not count.
+async fn resolve_escalation_viability_header<F, Fut>(
+    uncommitted_escalation: bool,
+    pivot_header: &BlockHeader,
+    cur_head: H256,
+    fetch_headers: F,
+) -> Option<BlockHeader>
+where
+    F: FnOnce(H256) -> Fut,
+    Fut: std::future::Future<Output = Vec<BlockHeader>>,
+{
+    if !uncommitted_escalation || !block_is_stale(pivot_header) {
+        return Some(pivot_header.clone());
+    }
+    if cur_head == pivot_header.hash() || cur_head.is_zero() {
+        return None;
+    }
+    let pivot_distance = replacement_pivot_distance();
+    let peer_batch: HashMap<H256, BlockHeader> = fetch_headers(cur_head)
+        .await
+        .into_iter()
+        .map(|header| (header.hash(), header))
+        .collect();
+    let mut cursor = cur_head;
+    let mut steps = 0u64;
+    while let Some(header) = peer_batch.get(&cursor) {
+        if steps == pivot_distance {
+            let fresh_replacement = header.number > pivot_header.number && !block_is_stale(header);
+            return fresh_replacement.then(|| header.clone());
+        }
+        if header.number == 0 {
+            return None;
+        }
+        cursor = header.parent_hash;
+        steps = steps.saturating_add(1);
+    }
+    None
+}
+
+/// A cycle pinned to snap/2 cleared to enter snap recovery once its snap/2 peer wait is over.
+struct Snap2Approval {
+    /// The sync target revision the pivot is proved against.
+    approved_rev: u64,
+    /// The header that has to be fresh, as [`resolve_escalation_viability_header`] picks it for
+    /// the target at `approved_rev`.
+    viability_header: BlockHeader,
+    /// The snap offer raised for the wait, if any.
+    offer: Option<Snap2Offer>,
+}
+
+/// Whether a cycle pinned to snap/2 still goes ahead once its snap/2 peer wait is over.
+enum Snap2Reproof {
+    /// The pivot holds against the newest sync target.
+    Approved(Box<Snap2Approval>),
+    /// The newest sync target is on a branch that does not contain the pivot.
+    CompetingBranch,
+    /// The pivot could not be proved against a target that stayed put.
+    Inconclusive,
+    /// The pivot is stale and the newest sync target leaves no fresh pivot to replace it.
+    NoFreshPivot,
+}
+
+/// Checks a cycle pinned to snap/2 against the sync target it finds once its snap/2 peer wait
+/// is over, outside `Store::lock_fcu`.
+///
+/// A target still at `approval.approved_rev` leaves `approval` as it is. A newer target needs
+/// the pivot proved as its ancestor and the viability header picked again for it, both bound to
+/// one revision: the head comes from the revision the proof was decided at, and a target that
+/// moves before the lookup ends sends the cycle back to the proof, up to four attempts in all,
+/// while the cycle is live. Anything but [`Snap2Reproof::Approved`] drops the snap offer, which
+/// withdraws it.
+async fn reprove_after_snap2_wait<F, Fut>(
+    store: &Store,
+    peers: &mut PeerHandler,
+    target: &super::full::SyncTargetGuard,
+    pivot_header: &BlockHeader,
+    uncommitted_escalation: bool,
+    approval: Snap2Approval,
+    mut fetch_headers: F,
+) -> Result<Snap2Reproof, SyncError>
+where
+    F: FnMut(H256) -> Fut,
+    Fut: std::future::Future<Output = Vec<BlockHeader>>,
+{
+    use super::full::TargetAncestryOutcome;
+
+    const MAX_ATTEMPTS: usize = 4;
+    if target.current_rev() == approval.approved_rev {
+        return Ok(Snap2Reproof::Approved(Box::new(approval)));
+    }
+    for _ in 0..MAX_ATTEMPTS {
+        let rev = match reprove_pivot_ancestry(store, peers, target, pivot_header).await? {
+            TargetAncestryOutcome::Approved(rev) => rev,
+            TargetAncestryOutcome::CompetingBranch(_) => {
+                return Ok(Snap2Reproof::CompetingBranch);
+            }
+            TargetAncestryOutcome::Inconclusive => return Ok(Snap2Reproof::Inconclusive),
+        };
+        let (head_rev, head) = target.current_rev_and_head();
+        if head_rev == rev {
+            let viability_header = resolve_escalation_viability_header(
+                uncommitted_escalation,
+                pivot_header,
+                head,
+                &mut fetch_headers,
+            )
+            .await;
+            if target.current_rev() == rev {
+                let Some(viability_header) = viability_header else {
+                    return Ok(Snap2Reproof::NoFreshPivot);
+                };
+                return Ok(Snap2Reproof::Approved(Box::new(Snap2Approval {
+                    approved_rev: rev,
+                    viability_header,
+                    offer: approval.offer,
+                })));
+            }
+        }
+        if !target.may_retry_ancestry(store) {
+            break;
+        }
+    }
+    Ok(Snap2Reproof::Inconclusive)
+}
+
 /// Whether any connected peer negotiated snap/2 and can serve block access lists.
 async fn snap2_peer_available(peers: &PeerHandler) -> bool {
     peers
@@ -11807,6 +11962,194 @@ mod snap_version_tests {
                 .expect("walk from the fork"),
             TargetAncestryOutcome::CompetingBranch(3)
         );
+    }
+
+    /// Where the sync target moves while a cycle waits for a snap/2 peer.
+    #[derive(Debug, Clone, Copy)]
+    enum TargetMove {
+        /// Back to the stale pivot itself.
+        ToStalePivot,
+        /// To a newer descendant.
+        ToDescendant,
+        /// To a newer descendant, and once more while the replacement pivot is looked up.
+        AgainDuringLookup,
+    }
+
+    /// A cycle escalating from full sync whose pivot went stale drops the
+    /// journal only for a fresh pivot that replaces the stale one below the
+    /// sync target head. Once a snap/2 peer connects, that replacement SHALL be
+    /// looked up again for the target that arrived during the wait. A target
+    /// back at the stale pivot leaves none, so the cycle SHALL stop before snap
+    /// recovery: the journal stays, no recovery marker is written, and the snap
+    /// offer is withdrawn, even though the replacement found for the first
+    /// target is still fresh. A newer descendant SHALL move both the approved
+    /// revision and the replacement to it, and a target that moves during the
+    /// lookup SHALL bind both to where it moved.
+    #[tokio::test(start_paused = true)]
+    async fn the_replacement_pivot_is_looked_up_again_for_the_target_after_the_snap2_wait() {
+        use crate::sync_manager::SyncTargetState;
+
+        const NEW_SLOT_AFTER: Duration = Duration::from_secs(12);
+        const PEER_AFTER: Duration = Duration::from_secs(15);
+
+        let distance = usize::try_from(replacement_pivot_distance()).expect("distance");
+        for target_move in [
+            TargetMove::ToStalePivot,
+            TargetMove::ToDescendant,
+            TargetMove::AgainDuringLookup,
+        ] {
+            let case = format!("{target_move:?}");
+            let store = store_with_journal().await;
+            let genesis = store
+                .get_block_header(0)
+                .expect("read genesis")
+                .expect("genesis");
+            // The pivot dates from the genesis timestamp, so it is stale; every
+            // header above it is fresh.
+            let pivot = BlockHeader {
+                parent_hash: genesis.hash(),
+                number: genesis.number + 1,
+                timestamp: genesis.timestamp,
+                block_access_list_hash: Some(H256::zero()),
+                ..Default::default()
+            };
+            let now = crate::utils::current_unix_time();
+            let mut chain = vec![pivot.clone()];
+            for _ in 0..distance + 3 {
+                let parent = chain.last().expect("parent");
+                let header = BlockHeader {
+                    parent_hash: parent.hash(),
+                    number: parent.number + 1,
+                    timestamp: now,
+                    block_access_list_hash: Some(H256::zero()),
+                    ..Default::default()
+                };
+                chain.push(header);
+            }
+            for header in &chain {
+                store
+                    .add_block_header(header.hash(), header.clone())
+                    .await
+                    .expect("store header");
+            }
+            // Each head's replacement pivot is `distance` headers below it.
+            let first_head = chain[distance + 1].hash();
+            let descendant_head = chain[distance + 2].hash();
+            let last_head = chain[distance + 3].hash();
+            let served: Vec<BlockHeader> = chain.iter().rev().cloned().collect();
+
+            let epoch = store.fcu_epoch();
+            let latest = Arc::new(arc_swap::ArcSwap::from_pointee(SyncTargetState {
+                rev: 1,
+                epoch,
+                head: first_head,
+                is_explicit_fcu: true,
+            }));
+            let target = crate::sync::full::SyncTargetGuard::with_shared_target(
+                epoch,
+                1,
+                first_head,
+                true,
+                Arc::clone(&latest),
+            );
+            let move_target = |rev, head| {
+                latest.store(Arc::new(SyncTargetState {
+                    rev,
+                    epoch,
+                    head,
+                    is_explicit_fcu: true,
+                }));
+            };
+            // A peer serving the whole chain. Its second lookup is the one after
+            // the wait, during which the target moves again in that case.
+            let lookups = AtomicUsize::new(0);
+            let fetch_headers = |_head: H256| {
+                if lookups.fetch_add(1, Ordering::Relaxed) == 1
+                    && matches!(target_move, TargetMove::AgainDuringLookup)
+                {
+                    move_target(3, last_head);
+                }
+                std::future::ready(served.clone())
+            };
+
+            assert!(block_is_stale(&pivot), "{case}");
+            let viability_header =
+                resolve_escalation_viability_header(true, &pivot, first_head, &fetch_headers)
+                    .await
+                    .expect("the first target leaves a fresh replacement pivot");
+            assert_eq!(viability_header.hash(), chain[1].hash(), "{case}");
+
+            let blockchain = Arc::new(blockchain());
+            let peer_connected = AtomicBool::new(false);
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let head_during_wait = match target_move {
+                TargetMove::ToStalePivot => pivot.hash(),
+                TargetMove::ToDescendant | TargetMove::AgainDuringLookup => descendant_head,
+            };
+            let (preflight, ()) = tokio::join!(
+                preflight_snap2_recovery(
+                    &blockchain,
+                    true,
+                    || {},
+                    || std::future::ready(peer_connected.load(Ordering::Acquire)),
+                    &store,
+                    &target,
+                    &cancel,
+                ),
+                async {
+                    tokio::time::sleep(NEW_SLOT_AFTER).await;
+                    move_target(2, head_during_wait);
+                    tokio::time::sleep(PEER_AFTER - NEW_SLOT_AFTER).await;
+                    peer_connected.store(true, Ordering::Release);
+                }
+            );
+            let Ok(Snap2Preflight::Ready { offer, .. }) = preflight else {
+                panic!("{case}: a new target in the same epoch must not end the wait");
+            };
+            assert!(offer.is_some(), "{case}");
+            assert_eq!(target.current_rev(), 2, "{case}");
+
+            let mut peers = peerless_handler();
+            let reproof = reprove_after_snap2_wait(
+                &store,
+                &mut peers,
+                &target,
+                &pivot,
+                true,
+                Snap2Approval {
+                    approved_rev: 1,
+                    viability_header,
+                    offer,
+                },
+                &fetch_headers,
+            )
+            .await
+            .expect("re-proof");
+
+            match (target_move, reproof) {
+                (TargetMove::ToStalePivot, Snap2Reproof::NoFreshPivot) => {
+                    assert_eq!(state_sync_flags(&blockchain), (false, false), "{case}");
+                }
+                (TargetMove::ToDescendant, Snap2Reproof::Approved(approval)) => {
+                    assert_eq!(approval.approved_rev, 2, "{case}");
+                    assert_eq!(approval.viability_header.hash(), chain[2].hash(), "{case}");
+                    assert!(approval.offer.is_some(), "{case}");
+                    assert_eq!(state_sync_flags(&blockchain), (true, false), "{case}");
+                }
+                (TargetMove::AgainDuringLookup, Snap2Reproof::Approved(approval)) => {
+                    assert_eq!(approval.approved_rev, 3, "{case}");
+                    assert_eq!(approval.viability_header.hash(), chain[3].hash(), "{case}");
+                    assert!(approval.offer.is_some(), "{case}");
+                    assert_eq!(state_sync_flags(&blockchain), (true, false), "{case}");
+                }
+                (_, Snap2Reproof::Approved(_)) => panic!("{case}: approved"),
+                (_, Snap2Reproof::NoFreshPivot) => panic!("{case}: no fresh pivot"),
+                (_, Snap2Reproof::CompetingBranch) => panic!("{case}: competing branch"),
+                (_, Snap2Reproof::Inconclusive) => panic!("{case}: inconclusive"),
+            }
+            assert_eq!(state_sync_flags(&blockchain), (false, false), "{case}");
+            assert!(kept_its_journal(&store), "{case}");
+        }
     }
 
     /// Snap recovery's commit callback runs in a blocking task that outlives a
