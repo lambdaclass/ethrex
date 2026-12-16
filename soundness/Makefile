@@ -37,7 +37,7 @@ help:
 	@echo "  drift-guard       Run compile-time enum/constant locks, syn protocol-ordering anchors, TLA+ registry lock, and unsafe-inventory check"
 	@echo "  tla               Run Rust BFS & trace validation tests + real TLA+ TLC model checker (set REQUIRE_TLC=1 to fail closed)"
 	@echo "  parallel-equiv    Run Optimized (pipeline / FlatStateCache / BAL) == Naive Serial equivalence & live reorg suite (incl. RocksDB)"
-	@echo "  backend-equiv     Run 6-way Cross-Backend Metamorphic Equivalence (P0.G2) & 6-dimension Optimization-Independence Matrix (P0.G3)"
+	@echo "  backend-equiv     Run Cross-Backend Metamorphic Equivalence (P0.G2), Optimization-Independence Matrix (P0.G3), & Real OS SIGKILL Crash Suite (P0.G4)"
 	@echo "  vopr              Run TigerBeetle-style multi-node deterministic VOPR integration tests & 5/5 planted-bug gate"
 	@echo "  vopr-sim          Run spawned 0.9.2 --cfg spawned_sim deterministic L2<->L1 actor simulation tests"
 	@echo "  vopr-soak         Run 200-seed release ethrex-vopr soak + planted-bug + determinism verification"
@@ -103,7 +103,7 @@ backend-equiv:
 	@set -euo pipefail; $(TOOLCHAIN_ENV); \
 	log=$$(mktemp "$${TMPDIR:-/tmp}/ethrex-backend-equiv.XXXXXX"); \
 	trap 'rm -f "$$log"' EXIT; \
-	ETHREXDB_CODE_SLAB=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test backend_equiv -- --test-threads=1 | tee "$$log"; \
+	env -u ETHREXDB_CODE_SLAB_PATH -u ETHREXDB_SFLT_PATH -u ETHREXDB_LIDX_PATH ETHREXDB_CODE_SLAB=1 ETHREXDB_LIDX=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test backend_equiv -- --test-threads=1 | tee "$$log"; \
 	grep -Fq "test result: ok. 4 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: backend-equiv did not run all 4 expected tests!" >&2; exit 1; }; \
 	for t in \
 		six_way_cross_backend_metamorphic_equivalence_prague \
@@ -112,7 +112,7 @@ backend-equiv:
 		ethrexdb_rejects_corrupted_state_root_and_preserves_canonical_state; do \
 		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required backend-equiv test did not pass: $$t" >&2; exit 1; }; \
 	done; \
-	ETHREXDB_CODE_SLAB=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test optimization_independence -- --test-threads=1 | tee "$$log"; \
+	env -u ETHREXDB_CODE_SLAB_PATH -u ETHREXDB_SFLT_PATH -u ETHREXDB_LIDX_PATH ETHREXDB_CODE_SLAB=1 ETHREXDB_LIDX=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test optimization_independence -- --test-threads=1 | tee "$$log"; \
 	grep -Fq "test result: ok. 6 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: optimization_independence did not run all 6 expected tests!" >&2; exit 1; }; \
 	for t in \
 		opt_indep_missing_wrong_and_stale_predictions_produce_exact_canonical_state \
@@ -131,6 +131,15 @@ backend-equiv:
 		backends::levm::read_ahead_retry_tests::site_oracle_ignores_varying_linked_list_pointers \
 		backends::levm::read_ahead_retry_tests::site_observations_state_machine_and_self_pointer_guard; do \
 		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required site-oracle test did not pass: $$t" >&2; exit 1; }; \
+	done; \
+	env -u ETHREXDB_CODE_SLAB_PATH -u ETHREXDB_SFLT_PATH -u ETHREXDB_LIDX_PATH ETHREXDB_CODE_SLAB=1 ETHREXDB_LIDX=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test hybrid_sigkill_crash -- --test-threads=1 | tee "$$log"; \
+	grep -Fq "test result: ok. 4 passed; 0 failed; 1 ignored;" "$$log" || { echo "ERROR: hybrid_sigkill_crash did not run all 4 expected tests (plus 1 ignored child dispatcher)!" >&2; exit 1; }; \
+	for t in \
+		hybrid_sigkill_mid_commit_and_repeated_kill_restart_storm \
+		hybrid_sigkill_mid_reorg_prague_and_amsterdam_convergence \
+		hybrid_sigkill_auto_sflt_and_corrupt_sidecars_fail_closed_recovery \
+		full_block_invalid_rejection_parity_ethrexdb_vs_rocksdb; do \
+		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required hybrid_sigkill_crash test did not pass: $$t" >&2; exit 1; }; \
 	done
 
 # NOTE: Every new soundness integration test (including VOPR and future Block-STM
