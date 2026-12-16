@@ -78,44 +78,6 @@ fn read_soft_nofile_limit() -> Option<u64> {
     }
 }
 
-/// Live available outbound dial headroom above [`RAMP_DIAL_FD_HEADROOM_FLOOR`] on Linux,
-/// subtracting both currently open descriptors AND active `SnapFlatStaging` FD reservations.
-/// Fails closed (`Some(0)`) if `/proc/self/limits` or any `/proc/self/fd` entry cannot be read.
-fn live_ramp_dial_fd_headroom() -> Option<usize> {
-    #[cfg(target_os = "linux")]
-    {
-        let soft = match read_soft_nofile_limit() {
-            Some(s) => s,
-            None => return Some(0),
-        };
-        if soft == u64::MAX {
-            return Some(usize::MAX);
-        }
-        let open = match std::fs::read_dir("/proc/self/fd") {
-            Ok(mut iter) => {
-                match iter.try_fold(0usize, |acc, entry| entry.map(|_| acc.saturating_add(1))) {
-                    Ok(count) => count,
-                    Err(_) => return Some(0),
-                }
-            }
-            // Failing to open `/proc/self/fd` on Linux can itself indicate `EMFILE`: fail closed.
-            Err(_) => return Some(0),
-        };
-        let staging_reserved = crate::sync::flat_staging::active_staging_reserved_fds();
-        let soft_usize = usize::try_from(soft).unwrap_or(usize::MAX);
-        Some(
-            soft_usize
-                .saturating_sub(open)
-                .saturating_sub(staging_reserved)
-                .saturating_sub(RAMP_DIAL_FD_HEADROOM_FLOOR),
-        )
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
-
 #[inline]
 fn ramp_dial_limit_for_nofile(soft_nofile: Option<u64>) -> usize {
     match soft_nofile {
@@ -139,8 +101,11 @@ impl DialRamp {
     }
 
     fn with_permit_limit(limit: usize) -> Self {
+        let cap = limit.max(1);
+        let permits = Arc::new(Semaphore::new(cap));
+        crate::sync::flat_staging::register_dial_ramp_semaphore(&permits, cap);
         Self {
-            permits: Arc::new(Semaphore::new(limit.max(1))),
+            permits,
             recent_dials: FxHashMap::default(),
         }
     }
@@ -295,16 +260,10 @@ impl RLPxInitiator {
             self.ramp = None;
         }
         let budget = if let Some(ramp) = &self.ramp {
-            let raw = ramp.budget(
+            ramp.budget(
                 self.context.table.target_peers_completion().await?,
                 remaining_slots,
-            );
-            // Coordinate outbound dial admission with live process FD headroom so ramp dials
-            // pause cleanly rather than triggering `EMFILE` when staging readers hold FDs.
-            match live_ramp_dial_fd_headroom() {
-                Some(fd_cap) => raw.min(fd_cap),
-                None => raw,
-            }
+            )
         } else {
             1
         };
@@ -315,19 +274,14 @@ impl RLPxInitiator {
             if initiated >= budget {
                 break;
             }
-            if self.ramp.is_some()
-                && live_ramp_dial_fd_headroom().is_some_and(|headroom| headroom == 0)
+            // Fetch contact first, then atomically check FD headroom + acquire the ramp permit
+            // under the shared process FD coordinator right before `spawn_outbound` (zero `.await`
+            // between admission and spawning so staging reservations and pending dials cannot race).
+            if let Some(ramp) = &self.ramp
+                && ramp.permits.available_permits() == 0
             {
                 break;
             }
-            let permit = if let Some(ramp) = &self.ramp {
-                let Ok(permit) = ramp.permits.clone().try_acquire_owned() else {
-                    break;
-                };
-                Some(permit)
-            } else {
-                None
-            };
             let Some(contact) = self.context.table.get_contact_to_initiate().await? else {
                 break;
             };
@@ -336,6 +290,19 @@ impl RLPxInitiator {
             {
                 continue;
             }
+            let permit = if let Some(ramp) = &self.ramp {
+                let Some(permit) =
+                    crate::sync::flat_staging::try_acquire_fd_guarded_ramp_dial_permit(
+                        &ramp.permits,
+                        RAMP_DIAL_FD_HEADROOM_FLOOR,
+                    )
+                else {
+                    break;
+                };
+                Some(permit)
+            } else {
+                None
+            };
             PeerConnection::spawn_outbound(self.context.clone(), &contact.node, permit);
             METRICS.record_new_rlpx_conn_attempt().await;
             initiated = initiated.saturating_add(1);

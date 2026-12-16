@@ -2052,8 +2052,19 @@ impl PeerTableServer {
                 let enr_seq = node_record.seq;
                 let has_snap = node_record.pairs().snap.is_some();
 
-                // Always add to the connection pool (regardless of k-bucket capacity)
-                self.insert_to_connection_pool(node_id, node.clone());
+                // Reject stale ENRs strictly older than the highest sequence already accepted for
+                // this node_id so K-bucket eviction can never allow an older ENR to regress either
+                // the retained `Contact` or the pooled dial endpoint.
+                if self
+                    .connection_pool_seqs
+                    .get(&node_id)
+                    .is_some_and(|&prev_seq| enr_seq < prev_seq)
+                {
+                    continue;
+                }
+
+                // Sequence-aware upsert into `connection_pool` (updates endpoint only on newer seq).
+                self.upsert_connection_pool_enr(node_id, node.clone(), enr_seq);
 
                 if self.contact_exists(&node_id) {
                     // Check if we need to evaluate fork_id before taking
@@ -2068,7 +2079,6 @@ impl PeerTableServer {
                     // Filtered here, before the mutable borrow, and only when
                     // the record is newer than the one we already hold.
                     let passes_filter = should_update.then(|| self.filter.accepts(&node_record));
-                    let mut updated_node_for_pool = None;
                     if let Some(contact) = self.get_contact_or_replacement_mut(&node_id) {
                         contact.add_protocol(DiscoveryProtocol::Discv5);
                         if should_update {
@@ -2077,16 +2087,10 @@ impl PeerTableServer {
                                 contact.validation_timestamp = None;
                                 contact.ping_id = None;
                             }
-                            updated_node_for_pool = Some(node.clone());
                             contact.node = node;
                             contact.record = Some(node_record);
                             contact.passes_filter = passes_filter;
                         }
-                    }
-                    if let Some(updated_node) = updated_node_for_pool {
-                        // Refresh endpoint in `connection_pool` monotonically by ENR sequence so
-                        // evicted snap candidates never fall back to stale IP/port pairs.
-                        self.upsert_connection_pool_enr(node_id, updated_node, enr_seq);
                     }
                     let (retained_has_snap, effective_passes, is_unwanted) = self
                         .get_contact_or_replacement(&node_id)
@@ -2106,15 +2110,11 @@ impl PeerTableServer {
                     }
                 } else {
                     let passes_filter = self.filter.accepts(&node_record);
-                    let mut contact = Contact::new(node.clone(), DiscoveryProtocol::Discv5);
+                    let mut contact = Contact::new(node, DiscoveryProtocol::Discv5);
                     contact.passes_filter = Some(passes_filter);
                     contact.record = Some(node_record);
                     self.insert_contact(node_id, contact);
                     if has_snap && passes_filter {
-                        // Refresh endpoint in `connection_pool` monotonically by ENR sequence so
-                        // a previously K-bucket-evicted contact updates on newer ENRs without
-                        // ever regressing to an older sequence.
-                        self.upsert_connection_pool_enr(node_id, node, enr_seq);
                         self.record_known_snap_candidate(node_id);
                         self.enqueue_snap_priority(node_id);
                     }

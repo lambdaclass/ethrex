@@ -712,15 +712,80 @@ fn merge_storage_overlays(
 }
 
 /// Synchronized FD counters inside [`FdBudget`] (strict leaf lock: never acquires any other lock).
+/// Process-wide leaf mutex serializing FD-headroom probing and reservation admission across
+/// `SnapFlatStaging` and outbound RLPx `DialRamp` handshakes so staging reservations and pending
+/// outbound sockets can never race past `RLIMIT_NOFILE` (even under `ulimit -n 1024`).
+///
+/// Lock order: NEVER acquired while holding `fd_budget.state` (always `GLOBAL_FD_ADMISSION_LOCK`
+/// -> `fd_budget.state` if both are needed) and NEVER held across blocking I/O or `.await`.
+static GLOBAL_FD_ADMISSION_LOCK: Mutex<()> = Mutex::new(());
+
 /// Global count of FDs currently reserved across all active `SnapFlatStaging` instances.
-/// Exposed so outbound P2P ramp dialing coordinates with concurrent staging reservations
-/// without lock coupling.
 static ACTIVE_STAGING_RESERVED_FDS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-#[inline]
-pub(crate) fn active_staging_reserved_fds() -> usize {
-    ACTIVE_STAGING_RESERVED_FDS.load(Ordering::Acquire)
+/// Registered active outbound `DialRamp` semaphores `(weak_sem, capacity)` so staging FD
+/// admission sees the exact live count of in-flight outbound handshake sockets (`cap - avail`).
+static ACTIVE_DIAL_RAMPS: Mutex<Vec<(std::sync::Weak<tokio::sync::Semaphore>, usize)>> =
+    Mutex::new(Vec::new());
+
+/// Register an outbound `DialRamp` semaphore with the shared process FD coordinator.
+pub(crate) fn register_dial_ramp_semaphore(sem: &Arc<tokio::sync::Semaphore>, capacity: usize) {
+    if let Ok(mut list) = ACTIVE_DIAL_RAMPS.lock() {
+        list.retain(|(w, _)| w.strong_count() > 0);
+        list.push((Arc::downgrade(sem), capacity));
+    }
+}
+
+/// Exact live count of in-flight outbound ramp dials across all registered `DialRamp`s.
+fn active_pending_ramp_dials() -> usize {
+    let Ok(mut list) = ACTIVE_DIAL_RAMPS.lock() else {
+        return 0;
+    };
+    let mut total = 0usize;
+    list.retain(|(weak, cap)| {
+        let Some(sem) = weak.upgrade() else {
+            return false;
+        };
+        let in_flight = cap.saturating_sub(sem.available_permits());
+        total = total.saturating_add(in_flight);
+        true
+    });
+    total
+}
+
+/// Atomically check live process FD headroom (accounting for open FDs, active staging
+/// reservations, and in-flight ramp dials) and acquire one `DialRamp` semaphore permit under
+/// `GLOBAL_FD_ADMISSION_LOCK`. Fails closed (`None`) on Linux if `/proc/self/limits` or
+/// `/proc/self/fd` cannot be read or if remaining free FDs would dip below `headroom_floor`.
+pub(crate) fn try_acquire_fd_guarded_ramp_dial_permit(
+    sem: &Arc<tokio::sync::Semaphore>,
+    headroom_floor: usize,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let _global_guard = GLOBAL_FD_ADMISSION_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (soft_limit, open_fds) = probe_fd_limits_atomic();
+    if FD_PROBE_SUPPORTED {
+        let (soft, open) = match (soft_limit, open_fds) {
+            (Some(s), Some(o)) => (s, o),
+            _ => return None,
+        };
+        if soft != u64::MAX {
+            let soft_usize = usize::try_from(soft).unwrap_or(usize::MAX);
+            let open_usize = usize::try_from(open).unwrap_or(usize::MAX);
+            let staging_reserved = ACTIVE_STAGING_RESERVED_FDS.load(Ordering::Acquire);
+            let pending_dials = active_pending_ramp_dials();
+            let free = soft_usize
+                .saturating_sub(open_usize)
+                .saturating_sub(staging_reserved)
+                .saturating_sub(pending_dials);
+            if free <= headroom_floor {
+                return None;
+            }
+        }
+    }
+    sem.clone().try_acquire_owned().ok()
 }
 
 #[derive(Debug, Default)]
@@ -1963,17 +2028,21 @@ impl SnapFlatStaging {
         let mut last_drained_epoch: Option<u64> = None;
         let mut drained_once = false;
         loop {
+            let _global_guard = GLOBAL_FD_ADMISSION_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let mut state = self
                 .fd_budget
                 .state
                 .lock()
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
             let (soft_limit, open_fds) = probe_fd_limits_atomic();
+            let pending_dials = active_pending_ramp_dials();
             let raw_effective_avail = compute_effective_fd_headroom(
                 soft_limit,
                 open_fds,
                 FD_PROBE_SUPPORTED,
-                state.reserved_fds,
+                state.reserved_fds.saturating_add(pending_dials),
                 state.retained_writer_fds,
                 state.total_open_reader_fds(),
             );
@@ -2007,10 +2076,9 @@ impl SnapFlatStaging {
                 }));
             }
             if state.reserved_fds > 0 || state.open_streaming_reader_fds > 0 {
-                // Concurrent staging operations or finite streaming iterators (`LiveAccountIter`
-                // and transient replacement scans) are independently progressing and will release
-                // their descriptors on completion without acquiring any `io_lock` or re-entering
-                // `reserve_fds`; serialize cleanly.
+                // Release the process-wide admission lock BEFORE waiting on the condvar so
+                // concurrent releases and ramp dials never stall behind our wait.
+                drop(_global_guard);
                 let _waited = self
                     .fd_budget
                     .notify
@@ -2024,6 +2092,7 @@ impl SnapFlatStaging {
             if should_drain {
                 let epoch = state.writer_lease_epoch;
                 drop(state);
+                drop(_global_guard);
                 let _drain_guard = self
                     .fd_drain_lock
                     .lock()
@@ -2033,6 +2102,7 @@ impl SnapFlatStaging {
                 last_drained_epoch = Some(epoch);
                 continue;
             }
+            drop(_global_guard);
             let bounded_avail = effective_avail.unwrap_or(0);
             let raw_avail = raw_effective_avail.unwrap_or(0);
             let compact_target = if raw_avail >= 3 && bounded_avail >= 1 {
@@ -5252,7 +5322,8 @@ fn bitset_contains(words: &[u64], bit: usize) -> bool {
 #[inline]
 fn bitset_insert(words: &mut Vec<u64>, total_words: usize, bit: usize) {
     if words.is_empty() {
-        words.resize(total_words, 0);
+        // Exact-size allocation (never over-allocates 4 words for shallow depths 0..=1).
+        *words = vec![0u64; total_words];
     }
     if let Some(w) = words.get_mut(bit >> 6) {
         *w |= 1u64 << (bit & 63);

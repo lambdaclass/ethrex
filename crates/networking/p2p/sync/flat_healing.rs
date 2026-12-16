@@ -1706,6 +1706,63 @@ struct StoragePrepBatchOutput {
     stor_caches: Vec<StorageShardReaderCache>,
     stale: bool,
     prep_budget_hit: bool,
+    /// First shard slot rejected by byte-budget admission during this batch, prioritized on the
+    /// next wave so rejected mega-contracts never starve behind earlier shards.
+    rejected_slot: Option<usize>,
+}
+
+/// RAII guard for per-contract pre-build index memory reservation (`WORST_CASE_SINGLE_STORAGE_INDEX_BYTES`),
+/// guaranteeing concurrent in-flight index construction + retained indexes strictly obey the
+/// aggregate byte ceiling across all exit paths (errors, staleness, verified-skip, or retention).
+struct BuildBytesReservation<'a> {
+    ready_bytes: &'a AtomicUsize,
+    reserved: usize,
+}
+
+impl<'a> BuildBytesReservation<'a> {
+    fn try_acquire(
+        ready_bytes: &'a AtomicUsize,
+        has_ready: &AtomicBool,
+        remaining_index_bytes: usize,
+    ) -> Option<Self> {
+        let reserve = WORST_CASE_SINGLE_STORAGE_INDEX_BYTES;
+        let acquired = ready_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let allow_first =
+                    cur == 0 && !has_ready.load(Ordering::Acquire) && remaining_index_bytes > 0;
+                (allow_first || cur.saturating_add(reserve) <= remaining_index_bytes)
+                    .then_some(cur.saturating_add(reserve))
+            })
+            .is_ok();
+        acquired.then_some(Self {
+            ready_bytes,
+            reserved: reserve,
+        })
+    }
+
+    /// Convert the pre-build reservation into the exact retained `actual_bytes`, releasing any
+    /// unused slack (or atomically charging any excess if `actual_bytes > reserved`).
+    fn commit(mut self, actual_bytes: usize) {
+        if actual_bytes <= self.reserved {
+            let slack = self.reserved.saturating_sub(actual_bytes);
+            if slack > 0 {
+                self.ready_bytes.fetch_sub(slack, Ordering::AcqRel);
+            }
+        } else {
+            let extra = actual_bytes.saturating_sub(self.reserved);
+            self.ready_bytes.fetch_add(extra, Ordering::AcqRel);
+        }
+        self.reserved = 0;
+    }
+}
+
+impl Drop for BuildBytesReservation<'_> {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.ready_bytes.fetch_sub(self.reserved, Ordering::AcqRel);
+            self.reserved = 0;
+        }
+    }
 }
 
 struct GroupAccountResolveOutput {
@@ -1822,6 +1879,7 @@ fn run_storage_prep_batch_blocking(
     caches_in.resize_with(slot_count, StorageShardReaderCache::new);
     let ready_total = ready_counter.unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
     let ready_bytes = AtomicUsize::new(0);
+    let rejected_slot = AtomicUsize::new(usize::MAX);
     let stale_flag = AtomicBool::new(false);
     let budget_flag = AtomicBool::new(false);
 
@@ -1959,6 +2017,26 @@ fn run_storage_prep_batch_blocking(
                             break;
                         }
 
+                        // Atomically reserve worst-case construction bytes BEFORE building the
+                        // index so concurrent builders + retained indexes can NEVER exceed
+                        // `remaining_index_bytes` even if every worker builds a dense index.
+                        let Some(build_guard) = BuildBytesReservation::try_acquire(
+                            &ready_bytes,
+                            &has_ready,
+                            remaining_index_bytes,
+                        ) else {
+                            budget_flag.store(true, Ordering::Release);
+                            let _ = rejected_slot.compare_exchange(
+                                usize::MAX,
+                                slot,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
+                            unprocessed.push((account_hash, storage_root));
+                            unprocessed.extend(idx_iter);
+                            break;
+                        };
+
                         let build_outcome = if use_parallel_heavy && heavy_nibble_budget >= 2 {
                             stor_cache.clear();
                             st.build_storage_hash_index_parallel(
@@ -1987,12 +2065,14 @@ fn run_storage_prep_batch_blocking(
                         };
                         match build_outcome {
                             StorageIndexBuildOutcome::Stale => {
+                                drop(build_guard);
                                 stale_flag.store(true, Ordering::Release);
                                 unprocessed.push((account_hash, storage_root));
                                 unprocessed.extend(idx_iter);
                                 break;
                             }
                             StorageIndexBuildOutcome::PrepBudgetExceeded => {
+                                drop(build_guard);
                                 budget_flag.store(true, Ordering::Release);
                                 deferred_heavy.push((account_hash, storage_root));
                                 unprocessed.extend(idx_iter);
@@ -2000,29 +2080,12 @@ fn run_storage_prep_batch_blocking(
                             }
                             StorageIndexBuildOutcome::Ready(local_root, idx) => {
                                 if local_root == storage_root {
+                                    drop(build_guard);
                                     actions.push(StoragePrepAction::VerifiedComputed(
                                         account_hash,
                                         storage_root,
                                     ));
                                     continue;
-                                }
-                                let idx_bytes = idx.approx_memory_bytes();
-                                let reserved_bytes = ready_bytes
-                                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                                        let allow_first = cur == 0
-                                            && !has_ready.load(Ordering::Acquire)
-                                            && remaining_index_bytes > 0;
-                                        (allow_first
-                                            || cur.saturating_add(idx_bytes)
-                                                <= remaining_index_bytes)
-                                            .then_some(cur.saturating_add(idx_bytes))
-                                    })
-                                    .is_ok();
-                                if !reserved_bytes {
-                                    budget_flag.store(true, Ordering::Release);
-                                    unprocessed.push((account_hash, storage_root));
-                                    unprocessed.extend(idx_iter);
-                                    break;
                                 }
                                 let reserved = ready_total
                                     .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
@@ -2030,11 +2093,13 @@ fn run_storage_prep_batch_blocking(
                                     })
                                     .is_ok();
                                 if !reserved {
-                                    ready_bytes.fetch_sub(idx_bytes, Ordering::AcqRel);
+                                    drop(build_guard);
                                     unprocessed.push((account_hash, storage_root));
                                     unprocessed.extend(idx_iter);
                                     break;
                                 }
+                                let idx_bytes = idx.approx_memory_bytes();
+                                build_guard.commit(idx_bytes);
                                 has_ready.store(true, Ordering::Release);
                                 actions.push(StoragePrepAction::NeedsHeal {
                                     account_hash,
@@ -2074,6 +2139,7 @@ fn run_storage_prep_batch_blocking(
         }
     }
 
+    let first_rejected = rejected_slot.load(Ordering::Acquire);
     Ok(StoragePrepBatchOutput {
         actions: all_actions,
         unprocessed: all_unprocessed,
@@ -2081,6 +2147,7 @@ fn run_storage_prep_batch_blocking(
         stor_caches,
         stale: stale_flag.load(Ordering::Acquire),
         prep_budget_hit: budget_flag.load(Ordering::Acquire),
+        rejected_slot: (first_rejected != usize::MAX).then_some(first_rejected),
     })
 }
 
@@ -2609,6 +2676,9 @@ pub async fn heal_flat_storage(
                     })
                     .await?;
 
+                if let Some(slot) = prep_out.rejected_slot {
+                    wave_rotation = slot;
+                }
                 let (stale, budget_hit) = apply_storage_prep_output(
                     prep_out,
                     &mut resolved_group,
@@ -2694,8 +2764,15 @@ pub async fn heal_flat_storage(
             // Enforce `prefetch_slot_cap` strictly by returning any excess non-empty slots back
             // to `resolved_group` before spawning background prefetch.
             let mut kept_non_empty = 0usize;
-            for (slot, batch) in prefetch_batches.iter_mut().enumerate() {
-                if !batch.is_empty() {
+            let total_slots = prefetch_batches.len();
+            for offset in 0..total_slots {
+                let slot = wave_rotation
+                    .saturating_add(offset)
+                    .checked_rem(total_slots)
+                    .unwrap_or(0);
+                if let Some(batch) = prefetch_batches.get_mut(slot)
+                    && !batch.is_empty()
+                {
                     if kept_non_empty < prefetch_slot_cap {
                         kept_non_empty = kept_non_empty.saturating_add(1);
                     } else if let Some(dest) = resolved_group.get_mut(slot) {
@@ -4071,6 +4148,7 @@ mod tests {
             stor_caches: vec![StorageShardReaderCache::new()],
             stale: false,
             prep_budget_hit: true,
+            rejected_slot: None,
         };
 
         let mut resolved_group = vec![Vec::new()];
