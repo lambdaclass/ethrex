@@ -774,14 +774,18 @@ impl NodeRecord {
     /// carries the entries [`Self::from_node`] knows how to derive, so anything
     /// the caller added separately is silently lost, and stitching the lost
     /// entries back on afterwards bumps `seq` a second time.
-    #[allow(clippy::arithmetic_side_effects)]
+    ///
+    /// A record whose `seq` is already `u64::MAX` cannot change: no higher `seq` is left for
+    /// peers to prefer the edit by.
     pub fn edit<F>(&mut self, signer: &SecretKey, apply_edit: F) -> Result<(), NodeError>
     where
         F: FnOnce(&mut NodeRecordPairs),
     {
         let mut edited = self.clone();
         apply_edit(&mut edited.pairs);
-        edited.seq += 1;
+        edited.seq = edited.seq.checked_add(1).ok_or_else(|| {
+            NodeError::InvalidFormat("record seq is at its maximum, so it cannot change".into())
+        })?;
 
         *self = edited.into_signed(signer)?;
         Ok(())
@@ -1774,6 +1778,19 @@ mod tests {
         full.seq = u64::MAX;
         assert!(full.encode_to_vec().len() > 300);
         assert!(matches!(full.enr_url(), Err(NodeError::InvalidFormat(_))));
+    }
+
+    /// A record whose `seq` is `u64::MAX` cannot be edited, and stays as it was.
+    #[test]
+    fn an_edit_at_the_largest_seq_leaves_the_record_unchanged() {
+        let signer = test_signer();
+        let mut record = NodeRecord::from_pairs(u64::MAX, &signer, endpoint_pairs()).unwrap();
+        let original = record.clone();
+
+        let result = record.edit(&signer, |pairs| pairs.udp_port = Some(30304));
+        assert!(matches!(result, Err(NodeError::InvalidFormat(_))));
+        assert_eq!(record, original);
+        assert!(record.verify_signature());
     }
 
     /// An IPv6 endpoint takes `tcp6` and `udp6` where the record has them, and `tcp` and `udp`
