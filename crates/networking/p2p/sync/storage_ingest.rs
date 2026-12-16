@@ -466,8 +466,9 @@ struct FlatStorageWriteMsg {
     account: H256,
     slots: Arc<[(H256, U256)]>,
     /// Shared byte-budget permit charged once per unique `Arc<[(H256, U256)]>` payload in
-    /// `push_shared_with_replace` and released when the last owner's shard worker finishes
-    /// ingesting `slots` (bounds aggregate queued payload RAM across all 16 channels to <= 128 MiB).
+    /// `push_shared_with_per_account_replace` and released when the last owner's shard worker
+    /// finishes ingesting `slots` (bounds aggregate queued payload RAM across all 16 channels to
+    /// `<= MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB = 256 MiB`).
     _payload_permit: Arc<tokio::sync::OwnedSemaphorePermit>,
     /// When true, clear any previously staged slots for `account` before writing this complete
     /// storage range so stale slots from a prior pivot/crash can never survive (P1-2).
@@ -1356,9 +1357,8 @@ impl StagingPendingStorageCursor {
     /// Automatically spills each completed shard of `roots.verified_storage_roots` as each shard
     /// exhausts, reuses `cycle_guard` when supplied (avoiding nested `snap_cycle_barrier` read
     /// acquisition behind a queued barrier writer, P2-5), and commits cursor advancement ONLY on
-    /// `Ok` return (P2-5). Downstream `group_raw_storage_pairs` sorts by `(storage_root, account)`
-    /// across the 8 active wave shards, fanning every worker batch uniformly across all 8 active
-    /// shard writers without extra pre-grouping copies (P2-6).
+    /// `Ok` return (P2-5). Streaming 8 wave shards per refill spreads active work across up to 8
+    /// `ParallelFlatStorageWriters` shard tasks without extra pre-grouping copies (P2-6).
     async fn next_pending_batch(
         &mut self,
         staging: &Arc<SnapFlatStaging>,
@@ -6645,6 +6645,10 @@ mod tests {
             PendingHistoryBridge::new(&mut opt_rx, &mut state, &mut opt_gate).poll_nonblocking()
         );
         assert_eq!(state.block_hashes, vec![h1]);
+        assert_eq!(
+            state.contiguity_metadata(),
+            (Some((0, h0)), Some((1, h1)), Some((0, h0)), true)
+        );
         assert_eq!(gate_rx.try_recv(), Ok(()));
         assert!(
             PendingHistoryBridge::new(&mut opt_rx, &mut state, &mut opt_gate).poll_nonblocking()

@@ -188,6 +188,24 @@ impl SnapBlockSyncState {
         self.verified_contiguous = history.verified_contiguous;
     }
 
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn contiguity_metadata(
+        &self,
+    ) -> (
+        Option<(u64, H256)>,
+        Option<(u64, H256)>,
+        Option<(u64, H256)>,
+        bool,
+    ) {
+        (
+            self.verified_base_parent,
+            self.verified_tip,
+            self.verified_canonical_anchor,
+            self.verified_contiguous,
+        )
+    }
+
     /// Seeds a single verified pivot header when recovery targets the current head or retained
     /// checkpoint with no forward header suffix.
     pub(crate) fn seed_single_pivot(&mut self, header: &BlockHeader) {
@@ -3163,25 +3181,27 @@ async fn snap1_ethrexdb_direct_sync(
     })
     .await??;
 
-    let mut storage_accounts = AccountStorageRoots::default();
-    storage_accounts.set_spill_dir(staging.verified_roots_spill_dir());
-    storage_accounts.set_storage_response_budget(snap_storage_response_budget(datadir));
-    storage_accounts
-        .verified_storage_roots
-        .attach_staging(&staging);
-    let mut history = pending.map(|h| h.hashes);
-    let mut account_download_ms = 0u64;
-    let mut storage_download_ms = 0u64;
-    let mut wait_peer_ms = 0u64;
-    let mut verify_cpu_ms = 0u64;
-    let mut disk_write_ms = 0u64;
-    let mut single_pivot = true;
-
     let has_resumed_manifest = resumed_progress.is_some();
     let mut manifest_saved = has_resumed_manifest;
-    let resumed_accounts = resumed_progress
-        .as_ref()
-        .is_some_and(|p| p.accounts_complete);
+    let mut destroy_staging_on_exit = false;
+    let body_res: Result<bool, SyncError> = async {
+        let mut storage_accounts = AccountStorageRoots::default();
+        storage_accounts.set_spill_dir(staging.verified_roots_spill_dir());
+        storage_accounts.set_storage_response_budget(snap_storage_response_budget(datadir));
+        storage_accounts
+            .verified_storage_roots
+            .attach_staging(&staging);
+        let mut history = pending.map(|h| h.hashes);
+        let mut account_download_ms = 0u64;
+        let mut storage_download_ms = 0u64;
+        let mut wait_peer_ms = 0u64;
+        let mut verify_cpu_ms = 0u64;
+        let mut disk_write_ms = 0u64;
+        let mut single_pivot = true;
+
+        let resumed_accounts = resumed_progress
+            .as_ref()
+            .is_some_and(|p| p.accounts_complete);
 
     if resumed_accounts {
         // Phase 2.5: Move `verified_storage_roots` directly into the streaming scan (zero clone)
@@ -3412,9 +3432,6 @@ async fn snap1_ethrexdb_direct_sync(
         single_pivot = match dl_res {
             Ok(sp) => sp,
             Err(err) => {
-                if has_pending_history && let Ok(st) = Arc::try_unwrap(staging) {
-                    let _ = st.destroy().await;
-                }
                 return Err(match err {
                     crate::snap::SnapError::TargetSuperseded => SyncError::TargetSuperseded,
                     crate::snap::SnapError::PivotUpdate(sync_err) => *sync_err,
@@ -3422,64 +3439,25 @@ async fn snap1_ethrexdb_direct_sync(
                 });
             }
         };
-        disk_write_ms = disk_write_ms.saturating_add(match writers_res {
-            Ok(ms) => ms,
-            Err(err) => {
-                if has_pending_history && let Ok(st) = Arc::try_unwrap(staging) {
-                    let _ = st.destroy().await;
-                }
-                return Err(err);
-            }
-        });
+        disk_write_ms = disk_write_ms.saturating_add(writers_res?);
 
         if let Some(early_out) = early_res {
-            let early_out = match early_out {
-                Ok(out) => out,
-                Err(err) => {
-                    if has_pending_history
-                        && !manifest_saved
-                        && let Ok(st) = Arc::try_unwrap(staging)
-                    {
-                        let _ = st.destroy().await;
-                    }
-                    return Err(err);
-                }
-            };
+            let early_out = early_out?;
             wait_peer_ms = wait_peer_ms.saturating_add(early_out.stats.wait_peer_ms);
             verify_cpu_ms = verify_cpu_ms.saturating_add(early_out.stats.verify_cpu_ms);
             disk_write_ms = disk_write_ms.saturating_add(early_out.stats.disk_write_ms);
             let early_verified_accounts = early_out.stats.accounts_completed;
             let early_slots = early_out.stats.slots_downloaded;
-            if let Err(e) = storage_accounts
+            storage_accounts
                 .verified_storage_roots
                 .extend_from(early_out.verified_roots)
-            {
-                if has_pending_history
-                    && !manifest_saved
-                    && let Ok(st) = Arc::try_unwrap(staging)
-                {
-                    let _ = st.destroy().await;
-                }
-                return Err(SyncError::FileSystem(format!(
-                    "merge early verified roots: {e}"
-                )));
-            }
+                .map_err(|e| SyncError::FileSystem(format!("merge early verified roots: {e}")))?;
             if !early_out.incomplete_accounts.is_empty() {
                 let incomplete_vec: Vec<H256> = early_out.incomplete_accounts.into_iter().collect();
                 let incomplete_count = incomplete_vec.len();
                 let mut clear_timings = FlatHealingTimings::default();
-                if let Err(err) =
-                    clear_escalated_storage_accounts(&staging, incomplete_vec, &mut clear_timings)
-                        .await
-                {
-                    if has_pending_history
-                        && !manifest_saved
-                        && let Ok(st) = Arc::try_unwrap(staging)
-                    {
-                        let _ = st.destroy().await;
-                    }
-                    return Err(err);
-                }
+                clear_escalated_storage_accounts(&staging, incomplete_vec, &mut clear_timings)
+                    .await?;
                 disk_write_ms = disk_write_ms.saturating_add(clear_timings.disk_write_ms);
                 info!(
                     incomplete_count,
@@ -3511,9 +3489,6 @@ async fn snap1_ethrexdb_direct_sync(
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                    if let Ok(st) = Arc::try_unwrap(staging) {
-                        let _ = st.destroy().await;
-                    }
                     return Err(SyncError::NoBlockHeaders);
                 }
             }
@@ -3546,21 +3521,9 @@ async fn snap1_ethrexdb_direct_sync(
     } else {
         (None, None)
     };
-    let bg_codes = match code_hash_collector
+    let bg_codes = code_hash_collector
         .spawn_background_download_gated(peers.clone(), store.clone(), true, history_gate_rx)
-        .await
-    {
-        Ok(bg) => bg,
-        Err(err) => {
-            if has_pending_history
-                && !manifest_saved
-                && let Ok(st) = Arc::try_unwrap(staging)
-            {
-                let _ = st.destroy().await;
-            }
-            return Err(err);
-        }
-    };
+        .await?;
 
     async fn await_pending_history_ready(
         history: &mut Option<tokio::sync::oneshot::Receiver<AnchoredHistoryResult>>,
@@ -3632,13 +3595,26 @@ async fn snap1_ethrexdb_direct_sync(
             .await
             {
                 let _ = bg_codes.cancel_and_drain().await;
-                if has_pending_history
-                    && !manifest_saved
-                    && let Ok(st) = Arc::try_unwrap(staging)
-                {
-                    let _ = st.destroy().await;
-                }
                 return Err(err);
+            }
+            // P1-1: Commit the first durable manifest at the earliest writer-drained boundary
+            // after `anchored_history` succeeds, BEFORE attempting a fallible `update_pivot`,
+            // so a pivot-refresh failure never discards all staged accounts and storage.
+            if !manifest_saved {
+                if let Err(err) = save_flat_staging_progress(
+                    &staging,
+                    datadir,
+                    genesis_hash,
+                    pivot_header,
+                    &mut storage_accounts,
+                    true,
+                )
+                .await
+                {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    return Err(err);
+                }
+                manifest_saved = true;
             }
             let old_pivot = pivot_header.number;
             let pivot_age_s = current_unix_time().saturating_sub(pivot_header.timestamp);
@@ -4214,12 +4190,6 @@ async fn snap1_ethrexdb_direct_sync(
             Ok(round_stats) => {
                 if round_stats.history_failed {
                     let _ = bg_codes.cancel_and_drain().await;
-                    if has_pending_history
-                        && !manifest_saved
-                        && let Ok(st) = Arc::try_unwrap(staging)
-                    {
-                        let _ = st.destroy().await;
-                    }
                     return Err(SyncError::NoBlockHeaders);
                 }
                 wait_peer_ms = wait_peer_ms.saturating_add(round_stats.wait_peer_ms);
@@ -4366,12 +4336,6 @@ async fn snap1_ethrexdb_direct_sync(
             }
             Err(err) => {
                 let _ = bg_codes.cancel_and_drain().await;
-                if has_pending_history
-                    && !manifest_saved
-                    && let Ok(st) = Arc::try_unwrap(staging)
-                {
-                    let _ = st.destroy().await;
-                }
                 return Err(err);
             }
         }
@@ -4401,22 +4365,10 @@ async fn snap1_ethrexdb_direct_sync(
                 Ok(Ok(pair)) => pair,
                 Ok(Err(err)) => {
                     let _ = bg_codes.cancel_and_drain().await;
-                    if has_pending_history
-                        && !manifest_saved
-                        && let Ok(st) = Arc::try_unwrap(staging)
-                    {
-                        let _ = st.destroy().await;
-                    }
                     return Err(err);
                 }
                 Err(join_err) => {
                     let _ = bg_codes.cancel_and_drain().await;
-                    if has_pending_history
-                        && !manifest_saved
-                        && let Ok(st) = Arc::try_unwrap(staging)
-                    {
-                        let _ = st.destroy().await;
-                    }
                     return Err(SyncError::from(join_err));
                 }
             };
@@ -4442,12 +4394,6 @@ async fn snap1_ethrexdb_direct_sync(
                 .poll_nonblocking()
             {
                 let _ = bg_codes.cancel_and_drain().await;
-                if has_pending_history
-                    && !manifest_saved
-                    && let Ok(st) = Arc::try_unwrap(staging)
-                {
-                    let _ = st.destroy().await;
-                }
                 return Err(SyncError::NoBlockHeaders);
             }
             if block_is_stale(pivot_header) {
@@ -4460,13 +4406,24 @@ async fn snap1_ethrexdb_direct_sync(
                 .await
                 {
                     let _ = bg_codes.cancel_and_drain().await;
-                    if has_pending_history
-                        && !manifest_saved
-                        && let Ok(st) = Arc::try_unwrap(staging)
-                    {
-                        let _ = st.destroy().await;
-                    }
                     return Err(err);
+                }
+                // P1-1: Persist the first durable manifest before a fallible healing pivot refresh.
+                if !manifest_saved {
+                    if let Err(err) = save_flat_staging_progress(
+                        &staging,
+                        datadir,
+                        genesis_hash,
+                        pivot_header,
+                        &mut storage_accounts,
+                        true,
+                    )
+                    .await
+                    {
+                        let _ = bg_codes.cancel_and_drain().await;
+                        return Err(err);
+                    }
+                    manifest_saved = true;
                 }
                 let old_pivot = pivot_header.number;
                 let pivot_age_s = current_unix_time().saturating_sub(pivot_header.timestamp);
@@ -4995,16 +4952,10 @@ async fn snap1_ethrexdb_direct_sync(
     .await
     {
         let _ = bg_codes.cancel_and_drain().await;
-        if has_pending_history
-            && !manifest_saved
-            && let Ok(st) = Arc::try_unwrap(staging)
-        {
-            let _ = st.destroy().await;
-        }
         return Err(err);
     }
-    if !manifest_saved
-        && let Err(err) = save_flat_staging_progress(
+    if !manifest_saved {
+        if let Err(err) = save_flat_staging_progress(
             &staging,
             datadir,
             genesis_hash,
@@ -5013,9 +4964,11 @@ async fn snap1_ethrexdb_direct_sync(
             true,
         )
         .await
-    {
-        let _ = bg_codes.cancel_and_drain().await;
-        return Err(err);
+        {
+            let _ = bg_codes.cancel_and_drain().await;
+            return Err(err);
+        }
+        manifest_saved = true;
     }
 
     // Reclaim the 16-shard `verified_storage_roots` map (both hot RAM & temporary spill files)
@@ -5141,8 +5094,8 @@ async fn snap1_ethrexdb_direct_sync(
                 }
                 _ => false,
             };
-            if should_destroy && let Ok(st) = Arc::try_unwrap(staging) {
-                let _ = st.destroy().await;
+            if should_destroy {
+                destroy_staging_on_exit = true;
             }
             return Err(err);
         }
@@ -5167,25 +5120,37 @@ async fn snap1_ethrexdb_direct_sync(
         debug_assert!(validate_state_root(store.clone(), pivot_header.state_root).await);
         debug_assert!(validate_storage_root(store.clone(), pivot_header.state_root).await);
         debug!("Finished direct EthrexDB snap/1 healing, activation, and canonical publication");
+        destroy_staging_on_exit = true;
+    }
+    Ok(published)
+    }
+    .await;
+
+    // P2-3: Centralized staging lifecycle cleanup after all local writers, index builders, and
+    // `bg_codes` have drained — destroys staging on publication, corruption, OR ANY error exit
+    // before a resumable `manifest.bin` was committed, while preserving committed generations.
+    if destroy_staging_on_exit || (body_res.is_err() && !manifest_saved) {
         match Arc::try_unwrap(staging) {
             Ok(st) => {
                 if let Err(err) = st.destroy().await {
-                    warn!(error = %err, "Failed to delete snap1_flat_staging after pivot activation");
+                    warn!(error = %err, "Failed to delete snap1_flat_staging during cleanup");
                 }
             }
             Err(_) => {
                 warn!(
-                    "Could not unwrap SnapFlatStaging after activation; cleanup deferred to startup GC"
+                    "Could not unwrap SnapFlatStaging during cleanup; cleanup deferred to startup GC"
                 );
             }
         }
+    }
+    if matches!(body_res, Ok(true)) {
         log_snap_sync_complete_telemetry(
             "snap/1-ethrexdb-direct",
             &telemetry_start,
             total_t0.elapsed(),
         );
     }
-    Ok(published)
+    body_res
 }
 
 async fn save_flat_staging_progress(
