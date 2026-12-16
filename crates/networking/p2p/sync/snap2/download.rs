@@ -95,6 +95,11 @@ const LARGE_CONTRACT_STORAGE_PARTITIONS: usize = 16;
 /// below this; it only guards against one that never resolves.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long the tasks still out at [`DRAIN_TIMEOUT`] get to stop once aborted.
+/// A task stops at its next await, and one busy verifying a large response may
+/// not reach it soon; past this the drain stops waiting for it.
+const ABORT_GRACE: Duration = Duration::from_secs(5);
+
 /// With this many ranges or fewer left, the download reports where it stands
 /// every [`HEARTBEAT_INTERVAL`]. The last ranges are the ones that can hold a
 /// download open for a long time, and the ones whose state is worth seeing.
@@ -163,6 +168,11 @@ struct RangeTask {
     pending_accounts: Vec<(H256, AccountState)>,
     awaiting_storage: BTreeMap<StorageKey, StorageWork>,
     storage_inflight: usize,
+    /// The furthest any verified account response for this range has reached.
+    /// A batch abandoned at a pivot move is served again from `next`, which
+    /// repeats work already counted, so only a response reaching past this is
+    /// progress. Kept across abandoned batches.
+    high_water: Option<H256>,
 }
 
 impl RangeTask {
@@ -176,6 +186,7 @@ impl RangeTask {
             pending_accounts: Vec::new(),
             awaiting_storage: BTreeMap::new(),
             storage_inflight: 0,
+            high_water: None,
         }
     }
 
@@ -288,8 +299,31 @@ impl Workers {
         }
     }
 
-    fn abort_all(&mut self) {
+    /// Abort every task still out and answer for all of them, waiting at most
+    /// `grace` for them to stop.
+    ///
+    /// An aborted task answers once it stops, as a terminated worker. One that
+    /// has not stopped by then is dropped from the set and answered for the
+    /// same way, so the work it held is owed again; its result, if it ever
+    /// finishes, is discarded.
+    async fn abandon(&mut self, grace: Duration) -> Vec<Response> {
         self.tasks.abort_all();
+        let deadline = Instant::now()
+            .checked_add(grace)
+            .unwrap_or_else(Instant::now);
+        let mut responses = Vec::new();
+        while let Ok(Some(response)) = tokio::time::timeout_at(deadline, self.next()).await {
+            responses.push(response);
+        }
+        // Dropping the set detaches the tasks it still holds. They are aborted
+        // already and stop at their next await.
+        self.tasks = JoinSet::new();
+        responses.extend(
+            self.owners
+                .drain()
+                .map(|(_, dispatched)| terminated(dispatched)),
+        );
+        responses
     }
 
     fn resolve(&mut self, joined: Result<(TaskId, WorkerOutput), JoinError>) -> Option<Response> {
@@ -304,44 +338,56 @@ impl Workers {
                 (err.id(), None)
             }
         };
-        let Dispatched {
-            range,
-            peer_id,
-            work,
-        } = self.owners.remove(&id)?;
-        Some(match (work, output) {
+        let dispatched = self.owners.remove(&id)?;
+        Some(match (dispatched.work, output) {
             (DispatchedWork::Accounts, Some(WorkerOutput::Accounts(outcome))) => {
-                Response::Accounts { range, outcome }
+                Response::Accounts {
+                    range: dispatched.range,
+                    outcome,
+                }
             }
             (DispatchedWork::Storage(requested), Some(WorkerOutput::Storage(outcome))) => {
                 Response::Storage {
-                    range,
+                    range: dispatched.range,
                     requested,
                     outcome,
                 }
             }
-            (DispatchedWork::Accounts, _) => Response::Accounts {
+            (work, _) => terminated(Dispatched { work, ..dispatched }),
+        })
+    }
+}
+
+/// The answer for a request whose worker died or was dropped before it
+/// answered: the work it held is owed again.
+fn terminated(dispatched: Dispatched) -> Response {
+    let Dispatched {
+        range,
+        peer_id,
+        work,
+    } = dispatched;
+    match work {
+        DispatchedWork::Accounts => Response::Accounts {
+            range,
+            outcome: AccountRangeOutcome::failed(
+                peer_id,
+                RangeFailure::WorkerTerminated,
+                Duration::ZERO,
+            ),
+        },
+        DispatchedWork::Storage(requested) => {
+            let accounts = requested.iter().map(|((account, _), _)| *account).collect();
+            Response::Storage {
                 range,
-                outcome: AccountRangeOutcome::failed(
+                requested,
+                outcome: StorageRangeOutcome::failed(
                     peer_id,
+                    accounts,
                     RangeFailure::WorkerTerminated,
                     Duration::ZERO,
                 ),
-            },
-            (DispatchedWork::Storage(requested), _) => {
-                let accounts = requested.iter().map(|((account, _), _)| *account).collect();
-                Response::Storage {
-                    range,
-                    requested,
-                    outcome: StorageRangeOutcome::failed(
-                        peer_id,
-                        accounts,
-                        RangeFailure::WorkerTerminated,
-                        Duration::ZERO,
-                    ),
-                }
             }
-        })
+        }
     }
 }
 
@@ -723,6 +769,7 @@ async fn download_state_via<N: SnapNetwork>(
     let storages_dir = get_account_storages_snapshots_dir(datadir);
     let mut writer = ChunkWriter::new(accounts_dir.clone(), storages_dir.clone()).await?;
     let mut workers = Workers::default();
+    let mut turn: RangeId = 0;
     let mut tasks: BTreeMap<RangeId, RangeTask> = cursor
         .pending_account_ranges()
         .iter()
@@ -866,7 +913,7 @@ async fn download_state_via<N: SnapNetwork>(
             progress.last_heartbeat = Instant::now();
         }
 
-        let scheduled = schedule(network, &mut tasks, &pivot, &mut workers).await?;
+        let scheduled = schedule(network, &mut tasks, &pivot, &mut workers, &mut turn).await?;
         if !scheduled && !progressed {
             // Everything is out with a peer, or no peer is free.
             let wait_start = std::time::Instant::now();
@@ -1005,16 +1052,29 @@ async fn commit_ready_batches(
 
 /// Hand out as much work as there are free peers for, returning whether
 /// anything was scheduled.
+///
+/// Ranges take turns, starting after the last one handed work in the previous
+/// pass. Starting from the first range every time would hand a slow range
+/// every peer that frees up, pass after pass, while the ranges after it wait.
 #[allow(clippy::arithmetic_side_effects)]
 async fn schedule<N: SnapNetwork>(
     network: &mut N,
     tasks: &mut BTreeMap<RangeId, RangeTask>,
     pivot: &BlockHeader,
     workers: &mut Workers,
+    turn: &mut RangeId,
 ) -> Result<bool, SyncError> {
     let mut scheduled = false;
+    let order: Vec<RangeId> = tasks
+        .range(*turn..)
+        .chain(tasks.range(..*turn))
+        .map(|(&index, _)| index)
+        .collect();
 
-    for (&index, task) in tasks.iter_mut() {
+    for index in order {
+        let Some(task) = tasks.get_mut(&index) else {
+            continue;
+        };
         // Storage first: it is what holds a range back from advancing.
         while !task.awaiting_storage.is_empty() {
             let Some(peer) = network.select_peer().await? else {
@@ -1026,6 +1086,7 @@ async fn schedule<N: SnapNetwork>(
 
             task.storage_inflight += 1;
             scheduled = true;
+            *turn = index.saturating_add(1);
 
             let peer_id = N::peer_id(&peer);
             let accounts: Vec<H256> = batch.iter().map(|((account, _), _)| *account).collect();
@@ -1063,6 +1124,7 @@ async fn schedule<N: SnapNetwork>(
         };
         task.accounts_inflight = true;
         scheduled = true;
+        *turn = index.saturating_add(1);
 
         let peer_id = N::peer_id(&peer);
         let state_root = pivot.state_root;
@@ -1253,18 +1315,24 @@ async fn handle_response<N: SnapNetwork>(
             // The frontier moves to here once this batch's storage is in. A
             // response that ends the range still has to wait for that, so the
             // range is only marked done after the commit.
-            task.served_through = Some(if outcome.remaining.is_some() {
+            let through = if outcome.remaining.is_some() {
                 served_through
             } else {
                 task.last
-            });
+            };
+            task.served_through = Some(through);
             debug_assert!(
-                task.served_through
-                    .is_some_and(|through| through >= task.next)
-                    || task.next > task.last,
+                through >= task.next || task.next > task.last,
                 "frontier must not move backwards"
             );
-            Ok(true)
+            // A batch served again after a pivot move reaches no further than
+            // before; counting it would let a range whose storage never comes
+            // in look busy at every move. Its commit, if it gets there, counts.
+            let reached_further = task.high_water.is_none_or(|reached| through > reached);
+            if reached_further {
+                task.high_water = Some(through);
+            }
+            Ok(reached_further)
         }
         Response::Storage {
             range,
@@ -1335,10 +1403,12 @@ async fn handle_response<N: SnapNetwork>(
                     // Part of the interval came in.
                     Some(next) if next > work.next => {
                         advanced = true;
-                        let unsplit = work.last == HASH_MAX
-                            && cursor
-                                .storage_ranges(account_hash)
-                                .is_none_or(|ranges| ranges.len() <= 1);
+                        // Only a contract the cursor holds no slot ranges for
+                        // is split. Once split it stays in its intervals: the
+                        // last one left, however much it holds, pages in on
+                        // its own rather than splitting again.
+                        let unsplit =
+                            work.last == HASH_MAX && cursor.storage_ranges(account_hash).is_none();
                         if unsplit {
                             // The rest of the contract is too large for one
                             // response: split it so its intervals go to
@@ -1394,9 +1464,10 @@ async fn handle_response<N: SnapNetwork>(
 /// Collect every outstanding answer before the pivot changes under them.
 ///
 /// Requests time out on their own, so this normally ends within one request
-/// timeout. Anything still out after [`DRAIN_TIMEOUT`] is aborted; its task
-/// then answers with a [`RangeFailure::WorkerTerminated`], so the drain ends
-/// with every range's in-flight count back at zero either way.
+/// timeout. Anything still out after [`DRAIN_TIMEOUT`] is abandoned and
+/// answered with a [`RangeFailure::WorkerTerminated`], within
+/// [`ABORT_GRACE`] more, so the drain ends with every range's in-flight count
+/// back at zero either way.
 #[allow(clippy::too_many_arguments)]
 async fn drain_workers<N: SnapNetwork>(
     network: &N,
@@ -1411,26 +1482,26 @@ async fn drain_workers<N: SnapNetwork>(
     let deadline = Instant::now()
         .checked_add(DRAIN_TIMEOUT)
         .unwrap_or_else(Instant::now);
-    let mut aborted = false;
+    let mut abandoned: Option<std::vec::IntoIter<Response>> = None;
     loop {
-        let next = if aborted {
-            workers.next().await
+        let response = if let Some(rest) = abandoned.as_mut() {
+            match rest.next() {
+                Some(response) => response,
+                None => break,
+            }
         } else {
             match tokio::time::timeout_at(deadline, workers.next()).await {
-                Ok(next) => next,
+                Ok(Some(response)) => response,
+                Ok(None) => break,
                 Err(_elapsed) => {
                     warn!(
                         outstanding = workers.len(),
                         "snap/2 requests outlived the pivot drain; abandoning them"
                     );
-                    workers.abort_all();
-                    aborted = true;
+                    abandoned = Some(workers.abandon(ABORT_GRACE).await.into_iter());
                     continue;
                 }
             }
-        };
-        let Some(response) = next else {
-            break;
         };
         if handle_response(
             network,
@@ -1586,6 +1657,8 @@ mod tests {
     #[derive(Default)]
     struct Log {
         account_requests: Vec<(u64, H256)>,
+        /// For each account request, how many storage requests came before it.
+        storage_requests_before: Vec<usize>,
         storage_requests: Vec<StorageRequest>,
         /// Bounded single-contract requests out right now.
         open_intervals: BTreeSet<(H256, H256)>,
@@ -1722,6 +1795,8 @@ mod tests {
                 let mut log = world.log.lock().expect("log");
                 let nth = log.account_requests.len();
                 log.account_requests.push((pivot.number, start));
+                let before = log.storage_requests.len();
+                log.storage_requests_before.push(before);
                 (world.script)(&Call {
                     peer: peer.index,
                     pivot: pivot.number,
@@ -2461,5 +2536,191 @@ mod tests {
                 assert!(network.started.elapsed() >= DRAIN_TIMEOUT);
             }
         }
+    }
+
+    /// A worker that does not stop when aborted, such as one busy verifying a
+    /// response, SHALL not hold up the drain: past the grace it is dropped and
+    /// answered for, so the work it held is owed again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_worker_that_ignores_the_abort_is_answered_for_after_the_grace() {
+        let mut workers = Workers::default();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        workers.spawn(
+            Dispatched {
+                range: 0,
+                peer_id: H256::repeat_byte(1),
+                work: DispatchedWork::Accounts,
+            },
+            async move {
+                let _ = started_tx.send(());
+                // Holds its thread, so the abort cannot stop it.
+                std::thread::sleep(2 * SECOND);
+                WorkerOutput::Accounts(AccountRangeOutcome::failed(
+                    H256::repeat_byte(1),
+                    RangeFailure::Timeout,
+                    Duration::ZERO,
+                ))
+            },
+        );
+        workers.spawn(
+            Dispatched {
+                range: 1,
+                peer_id: H256::repeat_byte(2),
+                work: DispatchedWork::Accounts,
+            },
+            std::future::pending::<WorkerOutput>(),
+        );
+        started_rx
+            .recv_timeout(5 * SECOND)
+            .expect("the blocking worker started");
+
+        let started = std::time::Instant::now();
+        let responses = workers.abandon(Duration::from_millis(200)).await;
+        let took = started.elapsed();
+
+        assert!(took < SECOND, "abandoning the workers took {took:?}");
+        assert_eq!(workers.len(), 0, "a worker is still owned");
+        let mut ranges: Vec<RangeId> = responses
+            .iter()
+            .map(|response| match response {
+                Response::Accounts { range, outcome } => {
+                    assert_eq!(outcome.failure, Some(RangeFailure::WorkerTerminated));
+                    *range
+                }
+                Response::Storage { range, .. } => panic!("no storage was out: {range}"),
+            })
+            .collect();
+        ranges.sort_unstable();
+        assert_eq!(ranges, vec![0, 1], "every worker was answered for");
+    }
+
+    /// An account batch served again at every pivot move SHALL not count as
+    /// progress when its storage never comes in: the download stalls instead
+    /// of moving pivots for as long as the chain lasts.
+    #[tokio::test(start_paused = true)]
+    async fn an_account_batch_served_again_at_every_move_still_stalls() {
+        let state = State::default()
+            .with_account(account(0x10), 1)
+            .with_contract(account(0x40), spread_slots(8));
+        let pivots = 40;
+        let mut network = FakeNetwork::new(vec![state; pivots], peers(1, 64), |call| Step {
+            act: if call.storage {
+                Act::Fail(RangeFailure::Timeout)
+            } else {
+                Act::Serve
+            },
+            delay: SECOND,
+        });
+        // A new pivot every 20 seconds, for longer than the stall timeout.
+        network.stale_after = (1..=pivots as u32).map(|n| 20 * n * SECOND).collect();
+        let mut harness = Harness::new();
+
+        let result = harness.run(&mut network).await;
+
+        assert!(
+            matches!(result, Err(SyncError::Snap2DownloadStalled(..))),
+            "{result:?}"
+        );
+        let log = network.log();
+        let moves = log
+            .account_requests
+            .iter()
+            .filter(|(pivot, _)| *pivot > 0)
+            .count();
+        assert!(moves >= 10, "the batch was served again {moves} times");
+        let elapsed = network.started.elapsed();
+        assert!(
+            elapsed < STALL_TIMEOUT + 60 * SECOND,
+            "stalled after {elapsed:?}"
+        );
+    }
+
+    /// A split contract SHALL stay in its intervals: once the others are done,
+    /// a partial answer for the last one pages it in rather than splitting it
+    /// again.
+    #[tokio::test(start_paused = true)]
+    async fn the_last_interval_of_a_split_contract_is_not_split_again() {
+        let contract = account(0x80);
+        let budget = 4u64;
+        // One page of slots at the bottom of the space splits the rest; three
+        // pages spread through the last interval of that split.
+        let intervals = partition_slot_space(
+            H256::from_low_u64_be(budget + 1),
+            LARGE_CONTRACT_STORAGE_PARTITIONS,
+        );
+        let last = intervals.last().expect("intervals").next.into_uint();
+        let step = (U256::MAX - last) / U256::from(3 * budget + 1);
+        let mut slots: Vec<(H256, U256)> = (1..=budget)
+            .map(|n| (H256::from_low_u64_be(n), U256::from(n)))
+            .collect();
+        slots.extend((1..=3 * budget).map(|n| {
+            (
+                H256::from_uint(&(last + step * U256::from(n))),
+                U256::from(100 + n),
+            )
+        }));
+        let state = State::default()
+            .with_account(account(0x10), 1)
+            .with_contract(contract, slots);
+        let mut network = FakeNetwork::new(vec![state.clone()], peers(1, budget as usize), |_| {
+            serve(SECOND)
+        });
+        let mut harness = Harness::new();
+
+        harness.run(&mut network).await.expect("download completes");
+
+        assert_flat_matches(&harness.flat, &state);
+        assert!(harness.cursor.is_complete());
+        let log = network.log();
+        let limits: BTreeSet<H256> = log
+            .storage_requests
+            .iter()
+            .filter(|request| request.accounts == [contract])
+            .map(|request| request.limit)
+            .collect();
+        let split: BTreeSet<H256> = intervals.iter().map(|interval| interval.last).collect();
+        assert!(
+            limits.is_subset(&split),
+            "requests past the first split: {:?}",
+            limits.difference(&split).collect::<Vec<_>>()
+        );
+        let tail_pages = log
+            .storage_requests
+            .iter()
+            .filter(|request| request.accounts == [contract] && request.limit == HASH_MAX)
+            .count();
+        assert!(
+            tail_pages >= 3,
+            "the last interval paged in {tail_pages} times"
+        );
+    }
+
+    /// With one peer, a range whose large contract always has storage owed
+    /// SHALL not keep the peer from the next range: ranges take turns.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_range_does_not_starve_the_next_one() {
+        let state = State::default()
+            .with_contract(account(0x10), spread_slots(64))
+            .with_account(account(0xf0), 2);
+        let mut network = FakeNetwork::new(vec![state.clone()], peers(1, 4), |_| serve(SECOND));
+        let mut harness = Harness::new();
+        harness.cursor = DownloadCursor::new(2);
+        let second_range = harness.cursor.pending_account_ranges()[1].next;
+
+        harness.run(&mut network).await.expect("download completes");
+
+        assert_flat_matches(&harness.flat, &state);
+        let log = network.log();
+        let first_request = log
+            .account_requests
+            .iter()
+            .position(|(_, start)| *start == second_range)
+            .expect("the second range was requested");
+        let storage_before = log.storage_requests_before[first_request];
+        let storage_total = log.storage_requests.len();
+        assert!(
+            storage_before <= 1,
+            "the second range waited for {storage_before} of {storage_total} storage requests"
+        );
     }
 }
