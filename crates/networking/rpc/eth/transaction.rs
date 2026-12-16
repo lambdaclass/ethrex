@@ -23,8 +23,8 @@ use ethrex_common::{
     Address, H256, U256,
     constants::{EMPTY_KECCAK_HASH, GAS_PER_BLOB},
     types::{
-        AccessListEntry, BlockHash, BlockHeader, BlockNumber, ChainConfig, Fork,
-        GenericTransaction, Transaction, TxKind,
+        AccessListEntry, BlockHash, BlockHeader, BlockNumber, ChainConfig, EIP1559Transaction,
+        Fork, GenericTransaction, Transaction, TxKind,
     },
 };
 
@@ -35,6 +35,7 @@ use ethrex_storage::Store;
 use ethrex_vm::{
     ExecutionResult, VmDatabase,
     backends::{ExecutionGasCap, levm::get_max_allowed_gas_limit},
+    intrinsic_gas_dimensions, is_precompile,
 };
 use serde::Serialize;
 
@@ -49,7 +50,6 @@ use tracing::debug;
 pub const ESTIMATE_ERROR_RATIO: f64 = 0.015;
 
 pub const CALL_STIPEND: u64 = 2_300; // Free gas given at beginning of call.
-pub const TRANSACTION_GAS: u64 = 21_000; // Per transaction not creating a contract. NOTE: Not payable on data of calls between transactions.
 
 #[derive(Default)]
 pub struct CallRequest {
@@ -1071,33 +1071,6 @@ impl GasEstimate {
             transaction.nonce = account(transaction.from)?.map(|state| state.nonce);
         }
 
-        // A plain value transfer, a call with no calldata to a recipient with no code,
-        // costs exactly the intrinsic transfer gas. Both halves matter: calldata to a
-        // code-less account still pays per byte, and an empty call to a contract runs its
-        // fallback. Overrides suppress the shortcut: the "no code" half is read from real
-        // state, and a `code` override can put code where there is none. An account absent
-        // from state has no code either.
-        if !has_overrides
-            && let TxKind::Call(address) = transaction.to
-            && transaction.input.is_empty()
-            && account(address)?.is_none_or(|state| state.code_hash == *EMPTY_KECCAK_HASH)
-        {
-            let requested_gas = transaction.gas.replace(TRANSACTION_GAS);
-            let plain = simulate_tx_with_db(
-                &transaction,
-                &block_header,
-                None,
-                db.clone(),
-                blockchain,
-                None,
-                ExecutionGasCap::Enforced,
-            );
-            if let Ok(ExecutionResult::Success { .. }) = plain {
-                return Ok(TRANSACTION_GAS);
-            }
-            transaction.gas = requested_gas;
-        }
-
         // The search's ceiling: the fork's per-transaction allowance for the block,
         // lowered to the request's `gas` when given, never above the node's RPC gas cap.
         let allowance = get_max_allowed_gas_limit(env_header.gas_limit, current_fork);
@@ -1126,6 +1099,50 @@ impl GasEstimate {
             state_overrides.as_ref(),
         )?;
 
+        // A plain value transfer, a call with no calldata, access list or authorization to a
+        // recipient with no code that is no precompile, costs exactly its intrinsic gas,
+        // which the fork prices (EIP-2780 takes it below 21000 from Amsterdam on). Each part
+        // matters: calldata and list entries are paid for, an empty call to a contract runs
+        // its fallback and one to a precompile runs it. Overrides suppress the shortcut: the
+        // "no code" half is read from real state, and a `code` override can put code where
+        // there is none. An account absent from state has no code either. The transfer must
+        // succeed with that gas within the ceiling, or the search below answers: one that
+        // must create its recipient pays more, and a caller's `gas` below it fails.
+        if !has_overrides
+            && let TxKind::Call(address) = transaction.to
+            && transaction.input.is_empty()
+            && transaction.access_list.is_empty()
+            && transaction
+                .authorization_list
+                .as_ref()
+                .is_none_or(|list| list.is_empty())
+            && !is_precompile(&address, current_fork, blockchain.vm_type()?)
+            && account(address)?.is_none_or(|state| state.code_hash == *EMPTY_KECCAK_HASH)
+        {
+            let transfer_gas = plain_transfer_gas(
+                transaction.from,
+                address,
+                transaction.value,
+                current_fork,
+                env_header.gas_limit,
+            )?;
+            if transfer_gas <= highest_gas_limit {
+                transaction.gas = Some(transfer_gas);
+                let plain = simulate_tx_with_db(
+                    &transaction,
+                    &block_header,
+                    None,
+                    db.clone(),
+                    blockchain,
+                    None,
+                    ExecutionGasCap::Enforced,
+                );
+                if let Ok(ExecutionResult::Success { .. }) = plain {
+                    return Ok(transfer_gas);
+                }
+            }
+        }
+
         // Check whether the execution is possible at all.
         transaction.gas = Some(highest_gas_limit);
         let result = simulate(&transaction)?;
@@ -1143,10 +1160,25 @@ impl GasEstimate {
             return Ok(gas_used);
         }
 
-        // An optimistic start limit, from the gas used, the refund and the stipend.
-        let optimistic_limit = (gas_used + gas_refunded + CALL_STIPEND) * 64 / 63;
         let mut lowest_gas_limit = gas_used.saturating_sub(1);
-        let mut middle_gas_limit = (optimistic_limit + lowest_gas_limit) / 2;
+
+        // An optimistic limit, from the gas used, the refund and the stipend, tried first
+        // when it is below the ceiling. Every limit tried lies strictly between the bounds,
+        // so the ceiling only ever comes down and the answer never exceeds the caller's
+        // `gas`, the block's allowance or what the balance pays for.
+        let optimistic_limit = gas_used
+            .saturating_add(gas_refunded)
+            .saturating_add(CALL_STIPEND)
+            .saturating_mul(64)
+            / 63;
+        if lowest_gas_limit < optimistic_limit && optimistic_limit < highest_gas_limit {
+            transaction.gas = Some(optimistic_limit);
+            if let Ok(ExecutionResult::Success { .. }) = simulate(&transaction) {
+                highest_gas_limit = optimistic_limit;
+            } else {
+                lowest_gas_limit = optimistic_limit;
+            }
+        }
 
         // Bisect, stopping within `ESTIMATE_ERROR_RATIO` of the upper bound rather than
         // converging exactly: the transactions that reach this point do not want their
@@ -1157,20 +1189,42 @@ impl GasEstimate {
             {
                 break;
             };
-            if middle_gas_limit > lowest_gas_limit * 2 {
-                // Favor the low side: most transactions need little more than they used.
-                middle_gas_limit = lowest_gas_limit * 2;
-            }
+            // Favor the low side, as most transactions need little more than they used, while
+            // staying strictly between the bounds so each step narrows them.
+            let middle_gas_limit = (lowest_gas_limit + (highest_gas_limit - lowest_gas_limit) / 2)
+                .min(lowest_gas_limit.saturating_mul(2))
+                .max(lowest_gas_limit + 1);
             transaction.gas = Some(middle_gas_limit);
             if let Ok(ExecutionResult::Success { .. }) = simulate(&transaction) {
                 highest_gas_limit = middle_gas_limit;
             } else {
                 lowest_gas_limit = middle_gas_limit;
             };
-            middle_gas_limit = (highest_gas_limit + lowest_gas_limit) / 2;
         }
         Ok(highest_gas_limit)
     }
+}
+
+/// The intrinsic gas of a plain transfer of `value` from `from` to `to`, as `fork` prices it:
+/// 21000 before Amsterdam; from Amsterdam (EIP-2780), the sender's base plus the
+/// recipient's access and value charges, none for a transfer to oneself.
+fn plain_transfer_gas(
+    from: Address,
+    to: Address,
+    value: U256,
+    fork: Fork,
+    block_gas_limit: u64,
+) -> Result<u64, RpcErr> {
+    let transfer = Transaction::EIP1559Transaction(EIP1559Transaction {
+        to: TxKind::Call(to),
+        value,
+        ..Default::default()
+    });
+    let (regular, state) = intrinsic_gas_dimensions(&transfer, from, fork, block_gas_limit)
+        .map_err(|error| RpcErr::Internal(error.to_string()))?;
+    regular
+        .checked_add(state)
+        .ok_or_else(|| RpcErr::Internal("Plain transfer intrinsic gas overflows".to_string()))
 }
 
 /// The most a call object's blobs can cost, mirroring levm's `get_max_blob_gas_price`:
@@ -1641,9 +1695,9 @@ mod estimate_gas_fee_cap_tests {
     const ONE_GWEI: &str = "0x3b9aca00";
     /// Eight bytes of calldata, carried by every test that asserts on the recap.
     ///
-    /// Without it the request is a plain transfer, which the short circuit above the recap
-    /// answers with `TRANSACTION_GAS` before the cap is ever computed — so the test would
-    /// pass whatever the recap does, which is the opposite of what it is for.
+    /// Without it the request is a plain transfer, which the short circuit answers with its
+    /// intrinsic gas whenever that fits under the cap — so the test would pass whatever the
+    /// recap does, which is the opposite of what it is for.
     const CALLDATA: &str = "0x0102030405060708";
     /// 21000 + eight non-zero bytes at the EIP-7623 floor.
     const WITH_CALLDATA: &str = "0x5348";
@@ -1684,9 +1738,9 @@ mod estimate_gas_fee_cap_tests {
     /// block's worth of gas at its own fee cap.
     #[tokio::test]
     async fn estimate_gas_recaps_a_1559_request_by_its_max_fee_per_gas() {
-        // Calldata so the plain-transfer short circuit above the recap cannot answer this
-        // request: it returns TRANSACTION_GAS without ever reaching the cap, which would
-        // make the test pass for a reason unrelated to what it is asserting.
+        // Calldata so the plain-transfer short circuit cannot answer this request: it
+        // returns the intrinsic gas whatever the recap gives above it, which would make the
+        // test pass for a reason unrelated to what it is asserting.
         let result = run_estimate_gas(json!({
             "from": SENDER,
             "to": SENDER,
@@ -1895,6 +1949,147 @@ mod plain_transfer_short_circuit_tests {
             .await
             .is_err(),
             "an empty call to the deposit contract must not be priced as a transfer"
+        );
+    }
+}
+
+#[cfg(test)]
+mod estimate_gas_bounds_tests {
+    use std::str::FromStr;
+
+    use crate::rpc::map_http_requests;
+    use crate::test_utils::default_context_with_storage;
+    use crate::utils::{RpcErr, RpcRequest};
+    use bytes::Bytes;
+    use ethrex_common::Address;
+    use ethrex_common::types::{Genesis, GenesisAccount};
+    use ethrex_storage::{EngineType, Store};
+    use serde_json::{Value, json};
+
+    /// Funded EOA from fixtures/genesis/l1.json and l1-bal.json.
+    const SENDER: &str = "0x00000a8d3f37af8def18832962ee008d8dca4f7b";
+    /// Another funded genesis EOA, with no code.
+    const CODE_LESS_ACCOUNT: &str = "0x00002132ce94eefb06eb15898c1aabd94feb0ac2";
+    /// The Identity precompile, which has no code yet runs.
+    const IDENTITY: &str = "0x0000000000000000000000000000000000000004";
+    /// `GAS; PUSH2 600; LT; PUSH1 0x0c; JUMPI; PUSH1 0; DUP1; REVERT; JUMPDEST; STOP`:
+    /// succeeds only while more than 600 gas is left after `GAS`, so a run at the gas an
+    /// unconstrained run used fails and the estimate takes the search.
+    const GAS_OBSERVER_CODE: [u8; 14] = [
+        0x5a, 0x61, 0x02, 0x58, 0x10, 0x60, 0x0c, 0x57, 0x60, 0x00, 0x80, 0xfd, 0x5b, 0x00,
+    ];
+    const OBSERVER: &str = "0x0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b";
+
+    async fn store_from(genesis: &str) -> Store {
+        let mut genesis: Genesis =
+            serde_json::from_str(genesis).expect("Fatal: test config is invalid");
+        genesis.alloc.insert(
+            Address::from_str(OBSERVER).unwrap(),
+            GenesisAccount {
+                code: Bytes::from_static(&GAS_OBSERVER_CODE),
+                storage: Default::default(),
+                balance: Default::default(),
+                nonce: 0,
+            },
+        );
+        let mut store =
+            Store::new("test-store", EngineType::InMemory).expect("Fail to create in-memory db");
+        store.add_initial_state(genesis).await.unwrap();
+        store
+    }
+
+    /// Osaka from genesis.
+    async fn osaka_store() -> Store {
+        store_from(include_str!("../../../../fixtures/genesis/l1.json")).await
+    }
+
+    /// Amsterdam from genesis.
+    async fn amsterdam_store() -> Store {
+        store_from(include_str!("../../../../fixtures/genesis/l1-bal.json")).await
+    }
+
+    async fn request(store: Store, method: &str, call_object: Value) -> Result<Value, RpcErr> {
+        let context = default_context_with_storage(store).await;
+        let request: RpcRequest = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": [call_object, "latest"],
+        }))
+        .unwrap();
+        map_http_requests(&request, context.clone()).await
+    }
+
+    async fn estimate(store: Store, call_object: Value) -> Result<u64, RpcErr> {
+        let result = request(store, "eth_estimateGas", call_object).await?;
+        let hex = result.as_str().expect("the estimate is a quantity");
+        Ok(u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap())
+    }
+
+    /// On Amsterdam (EIP-2780) a plain transfer SHALL be estimated at the gas the fork
+    /// charges it, not the older flat 21000: 12000 to oneself, 15000 without value to an
+    /// existing account, 21000 with value; an empty call to a precompile runs it, so it
+    /// SHALL cost its intrinsic 15000 and the 15 the Identity precompile charges.
+    #[tokio::test]
+    async fn amsterdam_transfers_are_estimated_at_their_intrinsic_gas() {
+        for (to, value, expected) in [
+            (SENDER, "0x1", 12_000),
+            (CODE_LESS_ACCOUNT, "0x0", 15_000),
+            (CODE_LESS_ACCOUNT, "0x1", 21_000),
+            (IDENTITY, "0x0", 15_015),
+        ] {
+            let estimate = estimate(
+                amsterdam_store().await,
+                json!({"from": SENDER, "to": to, "value": value}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(estimate, expected, "to {to} value {value}");
+        }
+    }
+
+    /// A caller's `gas` below what a plain transfer costs SHALL fail the estimate, as the
+    /// transfer cannot run with it, rather than answer 21000 above that cap. At exactly the
+    /// cost it is answered.
+    #[tokio::test]
+    async fn a_plain_transfer_above_the_callers_gas_fails() {
+        for gas in ["0x100", "0x5207"] {
+            assert!(
+                estimate(
+                    osaka_store().await,
+                    json!({"from": SENDER, "to": CODE_LESS_ACCOUNT, "value": "0x1", "gas": gas}),
+                )
+                .await
+                .is_err(),
+                "gas {gas}"
+            );
+        }
+        assert_eq!(
+            estimate(
+                osaka_store().await,
+                json!({"from": SENDER, "to": CODE_LESS_ACCOUNT, "value": "0x1", "gas": "0x5208"}),
+            )
+            .await
+            .unwrap(),
+            21_000
+        );
+    }
+
+    /// When the optimistic limit lies above the caller's `gas`, the search SHALL stay below
+    /// that cap: the estimate never exceeds the ceiling it started from, and still runs.
+    #[tokio::test]
+    async fn the_search_never_exceeds_the_callers_gas() {
+        // The observer succeeds from 21603 gas; its optimistic limit is about 23700.
+        const CAP: u64 = 21_640;
+        let call = json!({"from": SENDER, "to": OBSERVER, "gas": format!("{CAP:#x}")});
+        let estimate = estimate(osaka_store().await, call).await.unwrap();
+        assert!(estimate <= CAP, "estimate {estimate} above the cap {CAP}");
+        let at_estimate = json!({"from": SENDER, "to": OBSERVER, "gas": format!("{estimate:#x}")});
+        assert!(
+            request(osaka_store().await, "eth_call", at_estimate)
+                .await
+                .is_ok(),
+            "the estimate {estimate} must be executable"
         );
     }
 }
