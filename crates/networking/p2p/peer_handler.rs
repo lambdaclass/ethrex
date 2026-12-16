@@ -47,7 +47,7 @@ pub use crate::snap::constants::{
 };
 
 // Re-export snap client types for backward compatibility
-use crate::snap::peer_scheduler::SnapPeerScheduler;
+use crate::snap::peer_scheduler::{SnapPeerScheduler, SnapSlotReservation};
 use crate::snap::telemetry::SNAP_TELEMETRY;
 pub use crate::snap::{DumpError, RequestMetadata, RequestStorageTrieNodesError, SnapError};
 use ethrex_rlp::encode::RLPEncode as _;
@@ -237,12 +237,24 @@ impl PeerHandler {
         &self,
         capabilities: &[Capability],
     ) -> Result<Option<SnapPeerSelection>, PeerHandlerError> {
+        self.select_snap_peer_with_reservation(capabilities, SnapSlotReservation::None)
+            .await
+    }
+
+    /// Select the highest-ranked eligible snap peer using [`SnapPeerScheduler`] while honoring
+    /// `reservation` over actual non-banned, non-cooling-down eligible request slots.
+    pub async fn select_snap_peer_with_reservation(
+        &self,
+        capabilities: &[Capability],
+        reservation: SnapSlotReservation,
+    ) -> Result<Option<SnapPeerSelection>, PeerHandlerError> {
         Ok(self
             .peer_table
             .get_snap_peer(
                 capabilities.to_vec(),
                 Arc::clone(&self.snap_scheduler),
                 Vec::new(),
+                reservation,
             )
             .await?)
     }

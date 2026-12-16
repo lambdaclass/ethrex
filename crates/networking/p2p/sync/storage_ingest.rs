@@ -43,7 +43,7 @@ use crate::snap::client::{
 };
 use crate::snap::constants::{ACCOUNT_RANGE_CHUNK_COUNT, HASH_MAX, STORAGE_BATCH_SIZE};
 use crate::snap::peer_scheduler::{
-    MAX_ADAPTIVE_STORAGE_BATCH, PeerRequestTuning, SnapInFlightGuard,
+    MAX_ADAPTIVE_STORAGE_BATCH, PeerRequestTuning, SnapInFlightGuard, SnapSlotReservation,
 };
 use crate::snap::telemetry::SNAP_TELEMETRY;
 use crate::snap::{SnapError, encodable_to_proof};
@@ -74,29 +74,35 @@ const ACCOUNT_SHARD_FLUSH_ENTRIES: usize = 65_536;
 
 /// Number of flat storage slots buffered per shard before flushing a sorted segment (`9.0 MiB`
 /// exact capacity via `reserve_exact` + chunked ingestion — never doubles; `16 * 9 = 144 MiB`).
-/// 3× larger than the 32K setting, cutting segment flush count and size-tiered compaction write
-/// amplification by ~3× while keeping total writer RAM well within the 5.5 GiB SIGMA envelope.
+/// 3× larger than the previous 32,768-slot segment size, reducing bulk segment flush count and
+/// tiered compaction pressure (overall compaction write amplification also depends on
+/// replacement-triggered flushes and tiered merge geometry).
 const STORAGE_SHARD_FLUSH_SLOTS: usize = 98_304;
 
 /// Maximum queued replacement-account tombstones per shard before triggering a flush
-/// (`16 * (65,536 + 8,192) * 33 B <= 38 MiB` worst-case HashSet tables across all 16 shards,
-/// freed via `HashSet::new()` / `std::mem::take` on every flush).
+/// (`16 * (131,072 buf_accounts + 8,192 pending_replaces) * 33 B ≈ 70 MiB` logical HashSet table
+/// capacity across all 16 shards, freed via `HashSet::new()` / `std::mem::take` on every flush).
 const MAX_STORAGE_SHARD_PENDING_REPLACES: usize = 4_096;
 
-/// Aggregate RAM ceiling (in KiB) for unique queued `Arc<[(H256, U256)]>` payloads across all 16
-/// shard writer channels (`96 MiB`). Charged once per shared-root `Arc` (preserving deduplication)
-/// so 80 concurrent network workers never stall waiting on channel payload permits.
+/// Aggregate logical RAM ceiling (in KiB) for unique queued `Arc<[(H256, U256)]>` payloads across
+/// all 16 shard writer channels (`96 MiB`). Charged once per shared-root `Arc` (preserving
+/// deduplication) to reduce writer-queue backpressure across 80 concurrent network workers while
+/// keeping queued payload memory strictly bounded.
 const MAX_STORAGE_WRITER_QUEUE_PAYLOAD_KIB: usize = 96 * 1024;
 
-/// Aggregate RAM ceiling (in KiB) across all concurrent in-flight storage shard flush vectors,
-/// `sort_by` stable-sort scratch (`2x` vector capacity), 256 KiB write buffers, and replacement
-/// scratch (`192 MiB`, allowing 10 concurrent 9 MiB shard flushes across 16 shards simultaneously).
-/// Logical payload/capacity budget across `ParallelFlatStorageWriters` + 4 concurrent replace
-/// overlays (excluding persistent per-shard sparse indexes, jemalloc size-class rounding, and
-/// concurrent compaction reader buffers): `96 MiB` queued `Arc`s + `144 MiB` active `buf`s +
-/// `~70–103 MiB` active HashSets + `192 MiB` in-flight flushes/sorts + `~19 MiB` replacement
-/// overlays/flush snapshots = `~521–554 MiB` logical transient budget.
+/// Aggregate logical RAM ceiling (in KiB) across all concurrent in-flight storage shard flush
+/// vectors, `sort_by` stable-sort scratch (`2x` vector capacity), 256 KiB write buffers, and
+/// replacement scratch (`192 MiB`, allowing up to 10 concurrent 9 MiB shard flushes across 16
+/// shards). Logical payload/capacity budget (distinct from measured process RSS, which also
+/// includes persistent per-shard sparse indexes, jemalloc size-class rounding, and concurrent
+/// compaction reader buffers): `96 MiB` queued `Arc`s + `144 MiB` active `buf`s + `~70–105 MiB`
+/// active HashSets + `192 MiB` in-flight flushes/sorts + `~19 MiB` replacement overlays/flush
+/// snapshots = `~521–556 MiB` logical transient budget.
 const MAX_STORAGE_WRITER_INFLIGHT_FLUSH_KIB: usize = 192 * 1024;
+
+/// Minimum actual eligible snap peer request slots reserved for concurrent `GetAccountRange`
+/// traffic when speculative `EarlyFlatStoragePipeline` dispatches background storage batches.
+const EARLY_STORAGE_ACCOUNT_RESERVED_SLOTS: usize = 8;
 
 /// Number of trie nodes buffered per shard before issuing a RocksDB/Store write batch.
 const TRIE_SHARD_FLUSH_NODES: usize = 20_000;
@@ -3519,7 +3525,8 @@ impl EarlyFlatStoragePipeline {
                 tokio::task::JoinSet::new();
             // Charge unhedged early storage requests (`4.75 MiB` = 76 permits) against the SAME
             // shared per-datadir `768 MiB` storage response semaphore used by bulk & recovery
-            // rounds (while keeping the separate 24-worker concurrency limit), guaranteeing early
+            // rounds (while keeping the separate up-to-48 worker cap and scheduler-level
+            // `EARLY_STORAGE_ACCOUNT_RESERVED_SLOTS` account slot reservation), guaranteeing early
             // late-draining mailbox frames count against bulk's budget across handoff!
             let early_response_budget = response_budget;
             let mut cached_snap_peers = peers
@@ -3770,7 +3777,14 @@ impl EarlyFlatStoragePipeline {
                             && let Ok(early_budget_permit) = Arc::clone(&early_response_budget)
                                 .try_acquire_many_owned(EARLY_STORAGE_WORKER_WORST_CASE_PERMITS)
                             && let Ok(Some((peer_id, connection, permit, tuning, sched_guard))) =
-                                peers.select_snap_peer(&SUPPORTED_SNAP_CAPABILITIES).await
+                                peers
+                                    .select_snap_peer_with_reservation(
+                                        &SUPPORTED_SNAP_CAPABILITIES,
+                                        SnapSlotReservation::ReserveAtLeast(
+                                            EARLY_STORAGE_ACCOUNT_RESERVED_SLOTS,
+                                        ),
+                                    )
+                                    .await
                         {
                             let batch = take_deduped_early_batch(
                                 &mut pending,
@@ -3801,6 +3815,7 @@ impl EarlyFlatStoragePipeline {
                                         tuning,
                                         state_root,
                                         dispatch_epoch,
+                                        false,
                                         batch,
                                         early_budget_hold,
                                     )
@@ -4029,7 +4044,8 @@ fn take_deduped_early_batch(
     grouped.into_iter().collect()
 }
 
-type EarlyStorageBatchOutcome = Result<Vec<(Vec<H256>, H256, Arc<[(H256, U256)]>)>, ()>;
+type EarlyStorageVerifiedBatch = Vec<(Vec<H256>, H256, Arc<[(H256, U256)]>)>;
+type EarlyStorageBatchOutcome = Result<EarlyStorageVerifiedBatch, ()>;
 type EarlyStorageBatchMsg = (
     H256,
     u64,
@@ -4116,6 +4132,34 @@ async fn apply_early_worker_result(
     Ok(())
 }
 
+#[inline]
+fn classify_early_verify_error(roots_may_be_stale: bool) -> VerifyFailure {
+    if roots_may_be_stale {
+        VerifyFailure::StaleRootMismatch
+    } else {
+        VerifyFailure::InvalidProof
+    }
+}
+
+#[inline]
+fn map_early_verify_result(
+    verify_res: Result<(EarlyStorageVerifiedBatch, u64), VerifyFailure>,
+    rtt: Duration,
+) -> (EarlyStorageBatchOutcome, WorkerOutcome) {
+    match verify_res {
+        Ok((out, wire_bytes)) => (
+            Ok(out),
+            WorkerOutcome::Verified {
+                verified_bytes: wire_bytes,
+                rtt,
+            },
+        ),
+        Err(VerifyFailure::InvalidProof) => (Err(()), WorkerOutcome::InvalidProof),
+        Err(VerifyFailure::StaleRootMismatch) => (Err(()), WorkerOutcome::StaleRootMismatch),
+        Err(_) => (Err(()), WorkerOutcome::TimeoutOrEmpty { rtt }),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_early_storage_batch(
     peer_id: H256,
@@ -4125,6 +4169,7 @@ async fn run_early_storage_batch(
     tuning: PeerRequestTuning,
     state_root: H256,
     pivot_epoch: u64,
+    roots_may_be_stale: bool,
     batch: Vec<(H256, Vec<H256>)>,
     response_budget: Arc<OwnedSemaphorePermit>,
 ) -> EarlyStorageBatchMsg {
@@ -4208,23 +4253,13 @@ async fn run_early_storage_batch(
                             // Partial large contract: leave for main storage downloader to split cleanly.
                             break;
                         }
-                        Err(_) => return Err(VerifyFailure::StaleRootMismatch),
+                        Err(_) => return Err(classify_early_verify_error(roots_may_be_stale)),
                     }
                 }
                 Ok((out, wire_bytes))
             })
             .await;
-            match verify_res {
-                Ok((out, wire_bytes)) => (
-                    Ok(out),
-                    WorkerOutcome::Verified {
-                        verified_bytes: wire_bytes,
-                        rtt,
-                    },
-                ),
-                Err(VerifyFailure::InvalidProof) => (Err(()), WorkerOutcome::InvalidProof),
-                Err(_) => (Err(()), WorkerOutcome::TimeoutOrEmpty { rtt }),
-            }
+            map_early_verify_result(verify_res, rtt)
         }
         Err(_) => (Err(()), WorkerOutcome::TimeoutOrEmpty { rtt }),
     };
@@ -4363,6 +4398,22 @@ mod tests {
         assert_eq!(batch.len(), 2);
         assert_eq!(batch[0], (root_a, vec![a1, a2]));
         assert_eq!(batch[1], (root_b, vec![b1]));
+
+        // Early storage verification failure classification must preserve InvalidProof quarantine
+        // for fresh epoch-matched roots and neutral StaleRootMismatch feedback for stale roots.
+        let rtt = Duration::from_millis(25);
+        assert!(matches!(
+            map_early_verify_result(Err(classify_early_verify_error(false)), rtt),
+            (Err(()), WorkerOutcome::InvalidProof)
+        ));
+        assert!(matches!(
+            map_early_verify_result(Err(classify_early_verify_error(true)), rtt),
+            (Err(()), WorkerOutcome::StaleRootMismatch)
+        ));
+        assert!(matches!(
+            map_early_verify_result(Err(VerifyFailure::TimeoutOrEmpty), rtt),
+            (Err(()), WorkerOutcome::TimeoutOrEmpty { .. })
+        ));
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0], (c1, root_c));
         assert!(queued.contains(&c1));

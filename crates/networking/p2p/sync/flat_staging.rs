@@ -29,7 +29,7 @@ use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Wr
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Instant;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -172,6 +172,8 @@ pub const STORAGE_HASH_CACHE_DEPTH: usize = 4;
 const ACCOUNT_SEG_MAGIC: &[u8; 8] = b"EXFLATAC";
 const STORAGE_SEG_MAGIC: &[u8; 8] = b"EXFLATST";
 const MANIFEST_MAGIC: &[u8; 8] = b"EXFLATM2";
+const MANIFEST_VERSION_V2: u32 = 2;
+const MANIFEST_VERSION: u32 = 3;
 const SEG_END_MAGIC: &[u8; 8] = b"EXFLATND";
 const SEG_VERSION: u32 = 2;
 const STORAGE_SEG_VERSION_V2: u32 = 2;
@@ -302,7 +304,11 @@ fn process_open_fd_count() -> Option<u64> {
 ///   (128 FDs), compacts down to `1` run per shard (`<= 32` simultaneous staging reader FDs).
 /// - When `available < MIN_INGEST_FD_HEADROOM`, returns `None` so the caller fails explicitly
 ///   instead of hitting `EMFILE` mid-ingestion.
-fn compute_ingest_run_limit(soft_limit: u64, open_fds: Option<u64>) -> Option<usize> {
+fn compute_ingest_run_limit(
+    soft_limit: u64,
+    open_fds: Option<u64>,
+    fd_probe_supported: bool,
+) -> Option<usize> {
     const FD_SAFETY_RESERVE: u64 = 4_096 + 256;
     const MAX_WORST_CASE_READERS_PER_RUN_SLOT: u64 = 32; // 16 workers * (account + storage)
     const MIN_INGEST_FD_HEADROOM: u64 = 128; // >= 32 staging readers (1 run/shard) + runtime slack
@@ -319,6 +325,11 @@ fn compute_ingest_run_limit(soft_limit: u64, open_fds: Option<u64>) -> Option<us
             Some(max_runs.clamp(1, MAX_HEALING_RUNS_PER_SHARD))
         }
         None => {
+            if fd_probe_supported {
+                // On Linux, failing to open `/proc/self/fd` can itself signal `EMFILE`; refuse
+                // to fall back to `soft_limit` alone so ingestion fails explicitly instead.
+                return None;
+            }
             if soft_limit < MIN_INGEST_FD_HEADROOM {
                 return None;
             }
@@ -379,10 +390,17 @@ pub struct StagingProgress {
     pub verified_storage_roots: VerifiedStorageRoots,
 }
 
+#[derive(Clone, Copy)]
+struct ManifestRunRef {
+    file_id: u64,
+    seq: u64,
+    content_sha256: [u8; 32],
+}
+
 struct LoadedManifest {
     progress: StagingProgress,
-    account_runs: [Vec<(u64, u64)>; SHARD_COUNT],
-    storage_runs: [Vec<(u64, u64)>; SHARD_COUNT],
+    account_runs: [Vec<ManifestRunRef>; SHARD_COUNT],
+    storage_runs: [Vec<ManifestRunRef>; SHARD_COUNT],
 }
 
 enum ManifestLoadOutcome {
@@ -578,6 +596,38 @@ fn merge_storage_overlays(
     merged
 }
 
+/// Cross-shard transient file descriptor admission budget so concurrent flushes, compactions,
+/// and reader opens cannot collectively oversubscribe `RLIMIT_NOFILE` into `EMFILE`.
+#[derive(Default)]
+struct FdBudget {
+    reserved: Mutex<usize>,
+    notify: Condvar,
+}
+
+struct FdReservationGuard<'a> {
+    budget: &'a FdBudget,
+    count: usize,
+}
+
+impl FdReservationGuard<'_> {
+    #[inline]
+    fn count(&self) -> usize {
+        self.count
+    }
+}
+
+impl Drop for FdReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        if let Ok(mut reserved) = self.budget.reserved.lock() {
+            *reserved = reserved.saturating_sub(self.count);
+        }
+        self.budget.notify.notify_all();
+    }
+}
+
 /// Thread-safe, 16-shard sorted flat-state staging store for EthrexDB Snap/1 sync.
 pub struct SnapFlatStaging {
     root_dir: PathBuf,
@@ -591,6 +641,9 @@ pub struct SnapFlatStaging {
     /// issue redundant `sync_data()` calls on the same descriptors. Always ordered AFTER
     /// per-shard `io_locks` and BEFORE leaf `account_shards`/`storage_shards` locks.
     fd_drain_lock: Mutex<()>,
+    /// Cross-shard transient FD reservation coordinator (ordered AFTER `io_locks` and NEVER held
+    /// across shard `RwLock` waits or network I/O).
+    fd_budget: FdBudget,
     /// Paths of compacted segments that belonged to the previous committed manifest generation.
     /// Retained on disk until the replacement `manifest.bin` is durably fsynced & renamed (P1-1).
     retired_committed_files: Mutex<Vec<PathBuf>>,
@@ -734,6 +787,7 @@ impl SnapFlatStaging {
             storage_io_locks: std::array::from_fn(|_| Mutex::new(())),
             manifest_lock: Mutex::new(()),
             fd_drain_lock: Mutex::new(()),
+            fd_budget: FdBudget::default(),
             retired_committed_files: Mutex::new(Vec::new()),
         })
     }
@@ -767,20 +821,30 @@ impl SnapFlatStaging {
 
                 let mut acct_shard = AccountShard::default();
                 let mut active_acct_files = HashSet::new();
-                for &(file_id, seq) in manifest
+                for run_ref in manifest
                     .account_runs
                     .get(shard)
                     .map(Vec::as_slice)
                     .unwrap_or_default()
                 {
-                    let path = seg_path(&acct_dir, file_id);
-                    match index_account_run_file(&path, file_id, seq)? {
-                        Some(meta) => {
-                            active_acct_files.insert(file_id);
-                            acct_shard.next_file_id =
-                                acct_shard.next_file_id.max(file_id.saturating_add(1));
-                            acct_shard.next_seq = acct_shard.next_seq.max(seq.saturating_add(1));
+                    let path = seg_path(&acct_dir, run_ref.file_id);
+                    match index_account_run_file(&path, run_ref.file_id, run_ref.seq)? {
+                        Some(meta) if meta.content_sha256 == run_ref.content_sha256 => {
+                            active_acct_files.insert(run_ref.file_id);
+                            acct_shard.next_file_id = acct_shard
+                                .next_file_id
+                                .max(run_ref.file_id.saturating_add(1));
+                            acct_shard.next_seq =
+                                acct_shard.next_seq.max(run_ref.seq.saturating_add(1));
                             acct_shard.runs.push(meta);
+                        }
+                        Some(_) => {
+                            warn!(
+                                shard,
+                                file_id = run_ref.file_id,
+                                "Committed account staging segment failed persisted SHA-256 verification on resume; rejecting checkpoint"
+                            );
+                            return Ok(None);
                         }
                         None => return Ok(None),
                     }
@@ -790,20 +854,30 @@ impl SnapFlatStaging {
 
                 let mut stor_shard = StorageShard::default();
                 let mut active_stor_files = HashSet::new();
-                for &(file_id, seq) in manifest
+                for run_ref in manifest
                     .storage_runs
                     .get(shard)
                     .map(Vec::as_slice)
                     .unwrap_or_default()
                 {
-                    let path = seg_path(&stor_dir, file_id);
-                    match index_storage_run_file(&path, file_id, seq)? {
-                        Some(meta) => {
-                            active_stor_files.insert(file_id);
-                            stor_shard.next_file_id =
-                                stor_shard.next_file_id.max(file_id.saturating_add(1));
-                            stor_shard.next_seq = stor_shard.next_seq.max(seq.saturating_add(1));
+                    let path = seg_path(&stor_dir, run_ref.file_id);
+                    match index_storage_run_file(&path, run_ref.file_id, run_ref.seq)? {
+                        Some(meta) if meta.content_sha256 == run_ref.content_sha256 => {
+                            active_stor_files.insert(run_ref.file_id);
+                            stor_shard.next_file_id = stor_shard
+                                .next_file_id
+                                .max(run_ref.file_id.saturating_add(1));
+                            stor_shard.next_seq =
+                                stor_shard.next_seq.max(run_ref.seq.saturating_add(1));
                             stor_shard.runs.push(meta);
+                        }
+                        Some(_) => {
+                            warn!(
+                                shard,
+                                file_id = run_ref.file_id,
+                                "Committed storage staging segment failed persisted SHA-256 verification on resume; rejecting checkpoint"
+                            );
+                            return Ok(None);
                         }
                         None => return Ok(None),
                     }
@@ -859,6 +933,7 @@ impl SnapFlatStaging {
             storage_io_locks: std::array::from_fn(|_| Mutex::new(())),
             manifest_lock: Mutex::new(()),
             fd_drain_lock: Mutex::new(()),
+            fd_budget: FdBudget::default(),
             retired_committed_files: Mutex::new(Vec::new()),
         }))
     }
@@ -981,8 +1056,8 @@ impl SnapFlatStaging {
             stor_io_guards.push(lock.lock().map_err(|_| SyncError::FlatStatePoisoned)?);
         }
 
-        let mut acct_refs: [Vec<(u64, u64)>; SHARD_COUNT] = Default::default();
-        let mut stor_refs: [Vec<(u64, u64)>; SHARD_COUNT] = Default::default();
+        let mut acct_refs: [Vec<ManifestRunRef>; SHARD_COUNT] = Default::default();
+        let mut stor_refs: [Vec<ManifestRunRef>; SHARD_COUNT] = Default::default();
         let mut unsynced_acct: [Vec<(u64, Arc<File>)>; SHARD_COUNT] = Default::default();
         let mut unsynced_stor: [Vec<(u64, Arc<File>)>; SHARD_COUNT] = Default::default();
         let mut active_paths: HashSet<PathBuf> = HashSet::new();
@@ -996,7 +1071,15 @@ impl SnapFlatStaging {
         {
             {
                 let guard = acct_lock.read().map_err(|_| SyncError::FlatStatePoisoned)?;
-                *acct_ref = guard.runs.iter().map(|r| (r.file_id, r.seq)).collect();
+                *acct_ref = guard
+                    .runs
+                    .iter()
+                    .map(|r| ManifestRunRef {
+                        file_id: r.file_id,
+                        seq: r.seq,
+                        content_sha256: r.content_sha256,
+                    })
+                    .collect();
                 for run in &guard.runs {
                     active_paths.insert(run.path.clone());
                     if let Some(ref f) = run.pending_sync_file {
@@ -1006,7 +1089,15 @@ impl SnapFlatStaging {
             }
             {
                 let guard = stor_lock.read().map_err(|_| SyncError::FlatStatePoisoned)?;
-                *stor_ref = guard.runs.iter().map(|r| (r.file_id, r.seq)).collect();
+                *stor_ref = guard
+                    .runs
+                    .iter()
+                    .map(|r| ManifestRunRef {
+                        file_id: r.file_id,
+                        seq: r.seq,
+                        content_sha256: r.content_sha256,
+                    })
+                    .collect();
                 for run in &guard.runs {
                     active_paths.insert(run.path.clone());
                     if let Some(ref f) = run.pending_sync_file {
@@ -1086,7 +1177,7 @@ impl SnapFlatStaging {
 
         w.write_all(MANIFEST_MAGIC)
             .map_err(|e| io_err(format!("write manifest magic: {e}")))?;
-        w.write_all(&SEG_VERSION.to_le_bytes())
+        w.write_all(&MANIFEST_VERSION.to_le_bytes())
             .map_err(|e| io_err(format!("write manifest ver: {e}")))?;
         w.write_all(&genesis_hash.0)
             .map_err(|e| io_err(format!("write manifest genesis: {e}")))?;
@@ -1104,11 +1195,13 @@ impl SnapFlatStaging {
                 .map_err(|_| io_err("manifest acct run count overflow"))?;
             w.write_all(&run_count.to_le_bytes())
                 .map_err(|e| io_err(format!("write manifest acct run count: {e}")))?;
-            for &(file_id, seq) in runs {
-                w.write_all(&file_id.to_le_bytes())
+            for run in runs {
+                w.write_all(&run.file_id.to_le_bytes())
                     .map_err(|e| io_err(format!("write manifest acct file_id: {e}")))?;
-                w.write_all(&seq.to_le_bytes())
+                w.write_all(&run.seq.to_le_bytes())
                     .map_err(|e| io_err(format!("write manifest acct seq: {e}")))?;
+                w.write_all(&run.content_sha256)
+                    .map_err(|e| io_err(format!("write manifest acct sha256: {e}")))?;
             }
         }
         for runs in &stor_refs {
@@ -1116,11 +1209,13 @@ impl SnapFlatStaging {
                 .map_err(|_| io_err("manifest stor run count overflow"))?;
             w.write_all(&run_count.to_le_bytes())
                 .map_err(|e| io_err(format!("write manifest stor run count: {e}")))?;
-            for &(file_id, seq) in runs {
-                w.write_all(&file_id.to_le_bytes())
+            for run in runs {
+                w.write_all(&run.file_id.to_le_bytes())
                     .map_err(|e| io_err(format!("write manifest stor file_id: {e}")))?;
-                w.write_all(&seq.to_le_bytes())
+                w.write_all(&run.seq.to_le_bytes())
                     .map_err(|e| io_err(format!("write manifest stor seq: {e}")))?;
+                w.write_all(&run.content_sha256)
+                    .map_err(|e| io_err(format!("write manifest stor sha256: {e}")))?;
             }
         }
 
@@ -1166,13 +1261,13 @@ impl SnapFlatStaging {
                 let mut guard = acct_lock
                     .write()
                     .map_err(|_| SyncError::FlatStatePoisoned)?;
-                guard.committed_file_ids = acct_ref.iter().map(|(id, _)| *id).collect();
+                guard.committed_file_ids = acct_ref.iter().map(|r| r.file_id).collect();
             }
             {
                 let mut guard = stor_lock
                     .write()
                     .map_err(|_| SyncError::FlatStatePoisoned)?;
-                guard.committed_file_ids = stor_ref.iter().map(|(id, _)| *id).collect();
+                guard.committed_file_ids = stor_ref.iter().map(|r| r.file_id).collect();
             }
         }
         let to_gc: Vec<PathBuf> = {
@@ -1363,6 +1458,85 @@ impl SnapFlatStaging {
         self.ensure_unsynced_fd_headroom(true, shard)
     }
 
+    /// Reserve between `min_fds` and `desired_fds` transient file descriptors across concurrent
+    /// staging operations (flushes, compactions, and reader opens) before opening files.
+    ///
+    /// Drains retained unsynced FDs across all 32 shards when headroom tightens, reprobes live
+    /// `/proc/self/fd` usage, accounts for FDs already reserved by concurrent operations (waiting
+    /// on [`FdBudget::notify`] to serialize when tight), and fails explicitly if headroom remains
+    /// insufficient after draining all unsynced FDs with zero concurrent reservations.
+    fn reserve_fds(
+        &self,
+        is_storage: bool,
+        active_shard: usize,
+        min_fds: usize,
+        desired_fds: usize,
+    ) -> Result<FdReservationGuard<'_>, SyncError> {
+        if min_fds == 0 && desired_fds == 0 {
+            return Ok(FdReservationGuard {
+                budget: &self.fd_budget,
+                count: 0,
+            });
+        }
+        let desired = desired_fds.max(min_fds);
+        self.ensure_unsynced_fd_headroom(is_storage, active_shard)?;
+        let mut drained_to_zero = false;
+        loop {
+            let mut reserved = self
+                .fd_budget
+                .reserved
+                .lock()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            let soft_limit = process_nofile_soft_limit();
+            let open_fds = process_open_fd_count();
+            let available_opt = match open_fds {
+                Some(open) => Some(soft_limit.saturating_sub(open)),
+                None if FD_PROBE_SUPPORTED => None,
+                None => Some(soft_limit),
+            };
+            let slack = if soft_limit >= 512 { 16u64 } else { 4u64 };
+            let effective_avail = available_opt.map(|avail| {
+                usize::try_from(avail.saturating_sub(slack))
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(*reserved)
+            });
+            if let Some(eff) = effective_avail
+                && eff >= min_fds
+            {
+                let grant = eff.min(desired);
+                *reserved = reserved.saturating_add(grant);
+                return Ok(FdReservationGuard {
+                    budget: &self.fd_budget,
+                    count: grant,
+                });
+            }
+            if *reserved > 0 {
+                // Concurrent staging operations are actively using transient FDs and will
+                // release them on completion without acquiring any `io_lock`; serialize cleanly.
+                let _waited = self
+                    .fd_budget
+                    .notify
+                    .wait(reserved)
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                continue;
+            }
+            if !drained_to_zero {
+                drop(reserved);
+                let _drain_guard = self
+                    .fd_drain_lock
+                    .lock()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                self.drain_all_shards_unsynced_fds_to_cap(0)?;
+                drained_to_zero = true;
+                continue;
+            }
+            return Err(io_err(format!(
+                "insufficient file descriptor headroom for staging operation \
+                 (soft_limit={soft_limit}, open_fds={open_fds:?}, need>={min_fds})"
+            )));
+        }
+    }
+
     /// Write a batch of verified accounts belonging to `shard` as one sorted segment.
     pub fn write_account_batch(
         &self,
@@ -1394,7 +1568,7 @@ impl SnapFlatStaging {
             (file_id, seq)
         };
 
-        self.ensure_unsynced_fd_headroom(false, shard)?;
+        let _fd_guard = self.reserve_fds(false, shard, 1, 1)?;
         let dir = account_shard_dir(&self.root_dir, shard);
         let meta = write_account_run_file(
             &dir,
@@ -1402,6 +1576,7 @@ impl SnapFlatStaging {
             seq,
             entries.into_iter().map(|(k, v)| (k, Some(v))),
         )?;
+        drop(_fd_guard);
 
         let should_compact = {
             let mut guard = self
@@ -1452,7 +1627,7 @@ impl SnapFlatStaging {
             (file_id, seq)
         };
 
-        self.ensure_unsynced_fd_headroom(true, shard)?;
+        let _fd_guard = self.reserve_fds(true, shard, 1, 1)?;
         let dir = storage_shard_dir(&self.root_dir, shard);
         let meta = write_storage_run_file(
             &dir,
@@ -1460,6 +1635,7 @@ impl SnapFlatStaging {
             seq,
             entries.into_iter().map(|(a, s, v)| (a, s, Some(v))),
         )?;
+        drop(_fd_guard);
 
         let should_compact = {
             let mut guard = self
@@ -1750,6 +1926,8 @@ impl SnapFlatStaging {
                 self.tombstone_storage_chunk(shard, acct, chunk)?;
             }
         }
+        // Release all cached reader FDs BEFORE flushing the overlay (which may trigger compaction).
+        drop(cache);
         if needs_overlay_flush {
             self.flush_storage_overlay(shard)?;
         }
@@ -1815,9 +1993,9 @@ impl SnapFlatStaging {
                 return Ok(());
             }
         }
-        // Check FD headroom BEFORE extracting `guard.overlay` so an unrelated shard's sync error
-        // can never discard accepted overlay mutations.
-        self.ensure_unsynced_fd_headroom(false, shard)?;
+        // Reserve FD headroom BEFORE extracting `guard.overlay` so an unrelated shard's sync error
+        // or FD exhaustion can never discard accepted overlay mutations.
+        let _fd_guard = self.reserve_fds(false, shard, 1, 1)?;
         let (overlay, file_id, seq) = {
             let mut guard = self
                 .account_shard(shard)?
@@ -1849,6 +2027,7 @@ impl SnapFlatStaging {
                     return Err(err);
                 }
             };
+        drop(_fd_guard);
         let should_compact = {
             let mut guard = self
                 .account_shard(shard)?
@@ -1886,7 +2065,7 @@ impl SnapFlatStaging {
                 return Ok(());
             }
         }
-        self.ensure_unsynced_fd_headroom(true, shard)?;
+        let _fd_guard = self.reserve_fds(true, shard, 1, 1)?;
         let (flushing, file_id, seq) = {
             let mut guard = self
                 .storage_shard(shard)?
@@ -1925,6 +2104,7 @@ impl SnapFlatStaging {
                 return Err(err);
             }
         };
+        drop(_fd_guard);
         let should_compact = {
             let mut guard = self
                 .storage_shard(shard)?
@@ -1964,6 +2144,34 @@ impl SnapFlatStaging {
         max_runs: usize,
     ) -> Result<(), SyncError> {
         loop {
+            {
+                let guard = self
+                    .account_shard(shard)?
+                    .read()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                if guard.runs.len() <= max_runs {
+                    return Ok(());
+                }
+                if healing_defer_heavy && guard.runs.len() <= MAX_HEALING_RUNS_PER_SHARD {
+                    let sizes: Vec<u64> = guard.runs.iter().map(|r| r.size_bytes).collect();
+                    if pick_small_healing_compaction_window_with_fan_in(&sizes, MAX_COMPACT_FAN_IN)
+                        .is_none()
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+
+            // Reserve `3..=MAX_COMPACT_FAN_IN + 1` transient FDs BEFORE selecting fan-in and
+            // opening compaction inputs + output so concurrent shard compactions serialize cleanly
+            // or narrow fan-in under tight `RLIMIT_NOFILE` instead of hitting `EMFILE`.
+            let fd_guard =
+                self.reserve_fds(false, shard, 3, MAX_COMPACT_FAN_IN.saturating_add(1))?;
+            let max_fan_in = fd_guard
+                .count()
+                .saturating_sub(1)
+                .clamp(2, MAX_COMPACT_FAN_IN);
+
             let (window, start_idx, new_file_id) = {
                 let mut guard = self
                     .account_shard(shard)?
@@ -1975,20 +2183,21 @@ impl SnapFlatStaging {
                 let sizes: Vec<u64> = guard.runs.iter().map(|r| r.size_bytes).collect();
                 let (s, e) =
                     if healing_defer_heavy && guard.runs.len() <= MAX_HEALING_RUNS_PER_SHARD {
-                        let Some(win) = pick_small_healing_compaction_window(&sizes) else {
+                        let Some(win) =
+                            pick_small_healing_compaction_window_with_fan_in(&sizes, max_fan_in)
+                        else {
                             return Ok(());
                         };
                         win
                     } else {
-                        pick_tiered_compaction_window(&sizes)
+                        pick_tiered_compaction_window_with_fan_in(&sizes, max_fan_in)
                     };
                 let mut slice = guard
                     .runs
                     .get(s..=e)
                     .ok_or(SyncError::FlatStatePoisoned)?
                     .to_vec();
-                // Drop cloned `pending_sync_file` handles from the compaction snapshot immediately
-                // so `ensure_unsynced_fd_headroom()` can close those OS FDs before opening inputs.
+                // Drop cloned `pending_sync_file` handles from the compaction snapshot immediately.
                 for r in &mut slice {
                     r.pending_sync_file = None;
                 }
@@ -1999,9 +2208,6 @@ impl SnapFlatStaging {
 
             let keep_tombstones = start_idx > 0;
             let logical_seq = window.last().map_or(0, |r| r.seq);
-            // Release excess unsynced FDs across all shards BEFORE opening compaction inputs
-            // and creating the replacement segment so tight `RLIMIT_NOFILE` cannot hit `EMFILE`.
-            self.ensure_unsynced_fd_headroom(false, shard)?;
             // Compaction reads every byte of each input run (header + records + footer + EOF)
             // through a streaming SHA-256 verifier checked against `run.content_sha256` before
             // replacing `guard.runs` or unlinking any input. This detects silent page-cache
@@ -2022,6 +2228,8 @@ impl SnapFlatStaging {
                 }
                 return Err(e);
             }
+            drop(merged);
+            drop(fd_guard);
 
             let mut defer_unlink = Vec::new();
             let mut immediate_unlink = Vec::new();
@@ -2072,6 +2280,34 @@ impl SnapFlatStaging {
         max_runs: usize,
     ) -> Result<(), SyncError> {
         loop {
+            {
+                let guard = self
+                    .storage_shard(shard)?
+                    .read()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                if guard.runs.len() <= max_runs {
+                    return Ok(());
+                }
+                if healing_defer_heavy && guard.runs.len() <= MAX_HEALING_RUNS_PER_SHARD {
+                    let sizes: Vec<u64> = guard.runs.iter().map(|r| r.size_bytes).collect();
+                    if pick_small_healing_compaction_window_with_fan_in(&sizes, MAX_COMPACT_FAN_IN)
+                        .is_none()
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+
+            // Reserve `3..=MAX_COMPACT_FAN_IN + 1` transient FDs BEFORE selecting fan-in and
+            // opening compaction inputs + output so concurrent shard compactions serialize cleanly
+            // or narrow fan-in under tight `RLIMIT_NOFILE` instead of hitting `EMFILE`.
+            let fd_guard =
+                self.reserve_fds(true, shard, 3, MAX_COMPACT_FAN_IN.saturating_add(1))?;
+            let max_fan_in = fd_guard
+                .count()
+                .saturating_sub(1)
+                .clamp(2, MAX_COMPACT_FAN_IN);
+
             let (window, start_idx, new_file_id) = {
                 let mut guard = self
                     .storage_shard(shard)?
@@ -2083,20 +2319,21 @@ impl SnapFlatStaging {
                 let sizes: Vec<u64> = guard.runs.iter().map(|r| r.size_bytes).collect();
                 let (s, e) =
                     if healing_defer_heavy && guard.runs.len() <= MAX_HEALING_RUNS_PER_SHARD {
-                        let Some(win) = pick_small_healing_compaction_window(&sizes) else {
+                        let Some(win) =
+                            pick_small_healing_compaction_window_with_fan_in(&sizes, max_fan_in)
+                        else {
                             return Ok(());
                         };
                         win
                     } else {
-                        pick_tiered_compaction_window(&sizes)
+                        pick_tiered_compaction_window_with_fan_in(&sizes, max_fan_in)
                     };
                 let mut slice = guard
                     .runs
                     .get(s..=e)
                     .ok_or(SyncError::FlatStatePoisoned)?
                     .to_vec();
-                // Drop cloned `pending_sync_file` handles from the compaction snapshot immediately
-                // so `ensure_unsynced_fd_headroom()` can close those OS FDs before opening inputs.
+                // Drop cloned `pending_sync_file` handles from the compaction snapshot immediately.
                 for r in &mut slice {
                     r.pending_sync_file = None;
                 }
@@ -2107,9 +2344,6 @@ impl SnapFlatStaging {
 
             let keep_tombstones = start_idx > 0;
             let logical_seq = window.last().map_or(0, |r| r.seq);
-            // Release excess unsynced FDs across all shards BEFORE opening compaction inputs
-            // and creating the replacement segment so tight `RLIMIT_NOFILE` cannot hit `EMFILE`.
-            self.ensure_unsynced_fd_headroom(true, shard)?;
             // Compaction reads every byte of each input run (header + records + footer + EOF)
             // through a streaming SHA-256 verifier checked against `run.content_sha256` before
             // replacing `guard.runs` or unlinking any input. This detects silent page-cache
@@ -2130,6 +2364,8 @@ impl SnapFlatStaging {
                 }
                 return Err(e);
             }
+            drop(merged);
+            drop(fd_guard);
 
             let mut defer_unlink = Vec::new();
             let mut immediate_unlink = Vec::new();
@@ -3014,14 +3250,24 @@ impl SnapFlatStaging {
         pre_verified_codes: Option<Arc<VerifiedCodeSet>>,
     ) -> Result<Box<dyn ethrex_storage::api::StagedInlineMerkleV2Pivot>, SyncError> {
         self.flush_all_overlays()?;
+        {
+            // Drain all retained unsynced writing FDs across all 32 shards BEFORE measuring live
+            // `/proc/self/fd` headroom for EthrexDB v6 bulk ingestion.
+            let _drain_guard = self
+                .fd_drain_lock
+                .lock()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            self.drain_all_shards_unsynced_fds_to_cap(0)?;
+        }
         let soft_limit = process_nofile_soft_limit();
         let open_fds = process_open_fd_count();
-        let ingest_run_limit = compute_ingest_run_limit(soft_limit, open_fds).ok_or_else(|| {
-            SyncError::Store(StoreError::Custom(format!(
-                "insufficient file descriptor headroom for ethrexdb v6 bulk ingestion \
-                 (soft_limit={soft_limit}, open_fds={open_fds:?}); raise `ulimit -n` (recommended >= 65536)"
-            )))
-        })?;
+        let ingest_run_limit =
+            compute_ingest_run_limit(soft_limit, open_fds, FD_PROBE_SUPPORTED).ok_or_else(|| {
+                SyncError::Store(StoreError::Custom(format!(
+                    "insufficient file descriptor headroom for ethrexdb v6 bulk ingestion \
+                     (soft_limit={soft_limit}, open_fds={open_fds:?}); raise `ulimit -n` (recommended >= 65536)"
+                )))
+            })?;
         let compact_shard = |shard: usize| -> Result<(), SyncError> {
             {
                 let _io = self
@@ -4052,37 +4298,61 @@ impl AccountShardReaderCache {
         lo: H256,
         hi: H256,
     ) -> Result<PreparedAccountShard<'_>, SyncError> {
-        let (runs_epoch, overlay_slice, metas_opt) = {
+        loop {
+            let needed = {
+                let guard = staging
+                    .account_shard(shard)?
+                    .read()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                let cache_hit = self
+                    .active
+                    .as_ref()
+                    .is_some_and(|(s, ep, _)| *s == shard && *ep == guard.runs_epoch);
+                if cache_hit {
+                    let overlay_slice: Vec<(H256, Option<AccountState>)> = guard
+                        .overlay
+                        .range(lo..=hi)
+                        .map(|(k, v)| (*k, *v))
+                        .collect();
+                    drop(guard);
+                    let (_, _, runs) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
+                    return Ok((runs.as_mut_slice(), overlay_slice));
+                }
+                guard.runs.len()
+            };
+            // Drop any previously cached reader FDs BEFORE reserving new FDs.
+            self.active = None;
+            let fd_guard = if needed > 0 {
+                Some(staging.reserve_fds(false, shard, needed, needed)?)
+            } else {
+                None
+            };
             let guard = staging
                 .account_shard(shard)?
                 .read()
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
+            if guard.runs.len() > needed {
+                drop(guard);
+                drop(fd_guard);
+                continue;
+            }
             let overlay_slice: Vec<(H256, Option<AccountState>)> = guard
                 .overlay
                 .range(lo..=hi)
                 .map(|(k, v)| (*k, *v))
                 .collect();
-            let cache_hit = self
-                .active
-                .as_ref()
-                .is_some_and(|(s, ep, _)| *s == shard && *ep == guard.runs_epoch);
-            let metas = if cache_hit {
-                None
-            } else {
-                Some(guard.runs.clone())
-            };
-            (guard.runs_epoch, overlay_slice, metas)
-        };
-        if let Some(metas) = metas_opt {
-            self.active = None;
-            let mut opened = Vec::with_capacity(metas.len());
-            for meta in &metas {
+            let mut opened = Vec::with_capacity(guard.runs.len());
+            for meta in &guard.runs {
                 opened.push(CachedAccountRun::open(meta)?);
             }
-            self.active = Some((shard, runs_epoch, opened));
+            self.active = Some((shard, guard.runs_epoch, opened));
+            drop(guard);
+            // All reader FDs are now open and accounted for in `/proc/self/fd`; release the
+            // transient pre-open reservation so cached readers never block concurrent compactions.
+            drop(fd_guard);
+            let (_, _, runs) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
+            return Ok((runs.as_mut_slice(), overlay_slice));
         }
-        let (_, _, runs) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
-        Ok((runs.as_mut_slice(), overlay_slice))
     }
 }
 
@@ -4382,31 +4652,56 @@ impl StorageShardReaderCache {
         lo: (H256, H256),
         hi: (H256, H256),
     ) -> Result<PreparedStorageShard<'_>, SyncError> {
-        let overlay_slice = {
+        loop {
+            let needed = {
+                let guard = staging
+                    .storage_shard(shard)?
+                    .read()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                let cache_hit = self
+                    .active
+                    .as_ref()
+                    .is_some_and(|(s, ep, _)| *s == shard && *ep == guard.runs_epoch);
+                if cache_hit {
+                    let overlay_slice = merge_storage_overlays(&guard, lo, hi);
+                    drop(guard);
+                    let (_, _, runs) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
+                    return Ok((runs.as_mut_slice(), overlay_slice));
+                }
+                guard.runs.len()
+            };
+            // Drop any previously cached reader FDs BEFORE reserving new FDs.
+            self.active = None;
+            let fd_guard = if needed > 0 {
+                Some(staging.reserve_fds(true, shard, needed, needed)?)
+            } else {
+                None
+            };
+            // Open replacement run descriptors WHILE holding `storage_shards[shard].read()`
+            // so concurrent compaction on this shard cannot unlink any segment path before
+            // `File::open` succeeds.
             let guard = staging
                 .storage_shard(shard)?
                 .read()
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
-            let overlay_slice = merge_storage_overlays(&guard, lo, hi);
-            let cache_hit = self
-                .active
-                .as_ref()
-                .is_some_and(|(s, ep, _)| *s == shard && *ep == guard.runs_epoch);
-            if !cache_hit {
-                // Open replacement run descriptors WHILE holding `storage_shards[shard].read()`
-                // so concurrent compaction on this shard cannot unlink any segment path before
-                // `File::open` succeeds.
-                self.active = None;
-                let mut opened = Vec::with_capacity(guard.runs.len());
-                for meta in &guard.runs {
-                    opened.push(CachedStorageRun::open(meta)?);
-                }
-                self.active = Some((shard, guard.runs_epoch, opened));
+            if guard.runs.len() > needed {
+                drop(guard);
+                drop(fd_guard);
+                continue;
             }
-            overlay_slice
-        };
-        let (_, _, runs) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
-        Ok((runs.as_mut_slice(), overlay_slice))
+            let overlay_slice = merge_storage_overlays(&guard, lo, hi);
+            let mut opened = Vec::with_capacity(guard.runs.len());
+            for meta in &guard.runs {
+                opened.push(CachedStorageRun::open(meta)?);
+            }
+            self.active = Some((shard, guard.runs_epoch, opened));
+            drop(guard);
+            // All reader FDs are now open and accounted for in `/proc/self/fd`; release the
+            // transient pre-open reservation so cached readers never block concurrent compactions.
+            drop(fd_guard);
+            let (_, _, runs) = self.active.as_mut().ok_or(SyncError::FlatStatePoisoned)?;
+            return Ok((runs.as_mut_slice(), overlay_slice));
+        }
     }
 }
 
@@ -5310,12 +5605,19 @@ fn size_tier(size_bytes: u64) -> u8 {
 ///   exists, picks the contiguous window of `2..=8` runs that maximizes `other_bytes / total_bytes`
 ///   where `other_bytes = total_bytes - max_run_bytes` (so `[8G, 8G]` at ratio `0.50` is always
 ///   chosen over `[16G, 2M, 2M, 2M]` at ratio `0.00037`, eliminating quadratic tail rewrites!).
-#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // sliding-window compaction math bounded by sizes.len()
+#[cfg(test)]
 fn pick_tiered_compaction_window(sizes: &[u64]) -> (usize, usize) {
+    pick_tiered_compaction_window_with_fan_in(sizes, MAX_COMPACT_FAN_IN)
+}
+
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // sliding-window compaction math bounded by sizes.len()
+fn pick_tiered_compaction_window_with_fan_in(sizes: &[u64], max_fan_in: usize) -> (usize, usize) {
     let n = sizes.len();
     if n <= 2 {
         return (0, n.saturating_sub(1));
     }
+    let fan_in = max_fan_in.clamp(2, MAX_COMPACT_FAN_IN);
+    let min_tier_runs = TIER_COMPACT_MIN_RUNS.min(fan_in);
     let max_tier = sizes.iter().map(|&s| size_tier(s)).max().unwrap_or(0);
     // Pass 1 (strict same-tier collapse, `==`).
     let mut best_same_tier: Option<(usize, u8, u128, usize, usize)> = None;
@@ -5328,8 +5630,8 @@ fn pick_tiered_compaction_window(sizes: &[u64]) -> (usize, usize) {
                     i += 1;
                 }
                 let span_len = i - start;
-                if span_len >= TIER_COMPACT_MIN_RUNS {
-                    let win_len = span_len.min(MAX_COMPACT_FAN_IN);
+                if span_len >= min_tier_runs {
+                    let win_len = span_len.min(fan_in);
                     let mut sum: u128 = sizes[start..start + win_len]
                         .iter()
                         .map(|&v| u128::from(v))
@@ -5366,14 +5668,14 @@ fn pick_tiered_compaction_window(sizes: &[u64]) -> (usize, usize) {
         return (s, e);
     }
 
-    // Pass 2 (Universal Compaction minimum amplification ratio over contiguous windows of len 2..=8):
+    // Pass 2 (Universal Compaction minimum amplification ratio over contiguous windows of len 2..=fan_in):
     // Maximize `other / wsum` (where `other = wsum - wmax`), tie-breaking by smaller `wsum`.
     // Scale down by `>> 3` only if `wsum >= 2^63` so cross-multiplication in `u128` never overflows.
     let mut best: Option<(u128, u128, usize, usize)> = None;
     for s in 0..n {
         let mut wsum = u128::from(sizes[s]);
         let mut wmax = u128::from(sizes[s]);
-        let max_e = (s + MAX_COMPACT_FAN_IN).min(n);
+        let max_e = (s + fan_in).min(n);
         for (e, &sz_u64) in sizes.iter().enumerate().take(max_e).skip(s + 1) {
             let sz = u128::from(sz_u64);
             wsum += sz;
@@ -5399,11 +5701,21 @@ fn pick_tiered_compaction_window(sizes: &[u64]) -> (usize, usize) {
     best.map_or((0, n.saturating_sub(1)), |(_, _, s, e)| (s, e))
 }
 
+#[cfg(test)]
+fn pick_small_healing_compaction_window(sizes: &[u64]) -> Option<(usize, usize)> {
+    pick_small_healing_compaction_window_with_fan_in(sizes, MAX_COMPACT_FAN_IN)
+}
+
 /// During healing overlay flushes, only compact contiguous small delta runs (`<= HEALING_SMALL_RUN_MAX_BYTES`)
 /// so tiny healing appends never trigger multi-GiB shard rewrites.
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // sliding-window compaction math bounded by sizes.len()
-fn pick_small_healing_compaction_window(sizes: &[u64]) -> Option<(usize, usize)> {
+fn pick_small_healing_compaction_window_with_fan_in(
+    sizes: &[u64],
+    max_fan_in: usize,
+) -> Option<(usize, usize)> {
     let n = sizes.len();
+    let fan_in = max_fan_in.clamp(2, MAX_COMPACT_FAN_IN);
+    let min_runs = TIER_COMPACT_MIN_RUNS.min(fan_in);
     let mut best_win: Option<(usize, usize, u64)> = None;
     let mut i = 0;
     while i < n {
@@ -5413,8 +5725,8 @@ fn pick_small_healing_compaction_window(sizes: &[u64]) -> Option<(usize, usize)>
                 i += 1;
             }
             let span_len = i - start;
-            if span_len >= TIER_COMPACT_MIN_RUNS {
-                let win_len = span_len.min(MAX_COMPACT_FAN_IN);
+            if span_len >= min_runs {
+                let win_len = span_len.min(fan_in);
                 let mut sum: u64 = sizes[start..start + win_len].iter().sum();
                 if best_win.is_none_or(|(_, _, bsum)| sum < bsum) {
                     best_win = Some((start, start + win_len - 1, sum));
@@ -5762,7 +6074,12 @@ fn load_manifest(root: &Path) -> Result<ManifestLoadOutcome, SyncError> {
         return Ok(ManifestLoadOutcome::Corrupt("magic mismatch".into()));
     }
     let ver = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-    if ver != SEG_VERSION {
+    if ver == MANIFEST_VERSION_V2 {
+        return Ok(ManifestLoadOutcome::Corrupt(
+            "legacy manifest version 2 lacks persisted segment SHA-256 digests; discarding checkpoint for fresh verified staging".into(),
+        ));
+    }
+    if ver != MANIFEST_VERSION {
         return Ok(ManifestLoadOutcome::Corrupt(format!(
             "unsupported manifest version {ver}"
         )));
@@ -5775,10 +6092,10 @@ fn load_manifest(root: &Path) -> Result<ManifestLoadOutcome, SyncError> {
     let pivot_hash = H256::from_slice(&hdr[53..85]);
     let pivot_state_root = H256::from_slice(&hdr[85..117]);
 
-    let mut account_runs: [Vec<(u64, u64)>; SHARD_COUNT] = Default::default();
-    let mut storage_runs: [Vec<(u64, u64)>; SHARD_COUNT] = Default::default();
+    let mut account_runs: [Vec<ManifestRunRef>; SHARD_COUNT] = Default::default();
+    let mut storage_runs: [Vec<ManifestRunRef>; SHARD_COUNT] = Default::default();
     let mut u32_buf = [0u8; 4];
-    let mut pair16 = [0u8; 16];
+    let mut entry48 = [0u8; 48];
 
     for runs in &mut account_runs {
         if read_bytes(&mut u32_buf)?.is_none() {
@@ -5792,12 +6109,17 @@ fn load_manifest(root: &Path) -> Result<ManifestLoadOutcome, SyncError> {
         }
         runs.reserve(n);
         for _ in 0..n {
-            if read_bytes(&mut pair16)?.is_none() {
+            if read_bytes(&mut entry48)?.is_none() {
                 return Ok(ManifestLoadOutcome::Corrupt("truncated acct entry".into()));
             }
-            let fid = u64::from_le_bytes(pair16[0..8].try_into().unwrap_or([0; 8]));
-            let seq = u64::from_le_bytes(pair16[8..16].try_into().unwrap_or([0; 8]));
-            runs.push((fid, seq));
+            let file_id = u64::from_le_bytes(entry48[0..8].try_into().unwrap_or([0; 8]));
+            let seq = u64::from_le_bytes(entry48[8..16].try_into().unwrap_or([0; 8]));
+            let content_sha256: [u8; 32] = entry48[16..48].try_into().unwrap_or([0; 32]);
+            runs.push(ManifestRunRef {
+                file_id,
+                seq,
+                content_sha256,
+            });
         }
     }
     for runs in &mut storage_runs {
@@ -5812,12 +6134,17 @@ fn load_manifest(root: &Path) -> Result<ManifestLoadOutcome, SyncError> {
         }
         runs.reserve(n);
         for _ in 0..n {
-            if read_bytes(&mut pair16)?.is_none() {
+            if read_bytes(&mut entry48)?.is_none() {
                 return Ok(ManifestLoadOutcome::Corrupt("truncated stor entry".into()));
             }
-            let fid = u64::from_le_bytes(pair16[0..8].try_into().unwrap_or([0; 8]));
-            let seq = u64::from_le_bytes(pair16[8..16].try_into().unwrap_or([0; 8]));
-            runs.push((fid, seq));
+            let file_id = u64::from_le_bytes(entry48[0..8].try_into().unwrap_or([0; 8]));
+            let seq = u64::from_le_bytes(entry48[8..16].try_into().unwrap_or([0; 8]));
+            let content_sha256: [u8; 32] = entry48[16..48].try_into().unwrap_or([0; 32]);
+            runs.push(ManifestRunRef {
+                file_id,
+                seq,
+                content_sha256,
+            });
         }
     }
 
@@ -5867,6 +6194,23 @@ fn load_manifest(root: &Path) -> Result<ManifestLoadOutcome, SyncError> {
     let mut end = [0u8; 8];
     if read_bytes(&mut end)?.is_none() || &end != SEG_END_MAGIC {
         return Ok(ManifestLoadOutcome::Corrupt("footer magic mismatch".into()));
+    }
+    let mut trailing = [0u8; 1];
+    match r.read(&mut trailing) {
+        Ok(0) => {}
+        Ok(_) => {
+            return Ok(ManifestLoadOutcome::Corrupt(
+                "unexpected trailing bytes past manifest footer".into(),
+            ));
+        }
+        Err(e) if is_operational_io_error(&e) => {
+            return Err(io_err(format!("check flat staging manifest EOF: {e}")));
+        }
+        Err(_) => {
+            return Ok(ManifestLoadOutcome::Corrupt(
+                "failed reading manifest EOF".into(),
+            ));
+        }
     }
 
     Ok(ManifestLoadOutcome::Loaded(Box::new(LoadedManifest {
@@ -8628,19 +8972,22 @@ mod tests {
         // tight headroom compacts down to 1 run/shard (<=32 readers), and exhausted headroom fails
         // explicitly (`None`).
         assert_eq!(
-            compute_ingest_run_limit(65_536, Some(2_000)),
+            compute_ingest_run_limit(65_536, Some(2_000), true),
             Some(MAX_HEALING_RUNS_PER_SHARD)
         );
-        assert_eq!(compute_ingest_run_limit(8_192, Some(3_712)), Some(4));
-        assert_eq!(compute_ingest_run_limit(8_192, Some(7_800)), Some(1));
-        assert_eq!(compute_ingest_run_limit(8_192, Some(8_100)), None);
-        assert_eq!(compute_ingest_run_limit(1_024, Some(200)), Some(1));
+        assert_eq!(compute_ingest_run_limit(8_192, Some(3_712), true), Some(4));
+        assert_eq!(compute_ingest_run_limit(8_192, Some(7_800), true), Some(1));
+        assert_eq!(compute_ingest_run_limit(8_192, Some(8_100), true), None);
+        assert_eq!(compute_ingest_run_limit(1_024, Some(200), true), Some(1));
+        // On Linux (`fd_probe_supported = true`), failing to enumerate `/proc/self/fd` MUST return
+        // `None` (never fall back to `soft_limit` alone, since probe failure can mean `EMFILE`).
+        assert_eq!(compute_ingest_run_limit(65_536, None, true), None);
         assert_eq!(
-            compute_ingest_run_limit(65_536, None),
+            compute_ingest_run_limit(65_536, None, false),
             Some(MAX_INGEST_RUNS_PER_SHARD)
         );
-        assert_eq!(compute_ingest_run_limit(1_024, None), Some(1));
-        assert_eq!(compute_ingest_run_limit(64, None), None);
+        assert_eq!(compute_ingest_run_limit(1_024, None, false), Some(1));
+        assert_eq!(compute_ingest_run_limit(64, None, false), None);
         // Verify live FD-headroom budgeting for retained unsynced segment FDs.
         assert_eq!(
             unsynced_fd_cap_for_headroom(65_536, Some(2_000), true),
@@ -8796,5 +9143,166 @@ mod tests {
             let guard = staging.storage_shard(0).unwrap().read().unwrap();
             assert_eq!(guard.runs.len(), 5);
         }
+    }
+
+    #[test]
+    fn resume_rejects_corrupted_committed_account_and_storage_segments() {
+        use std::io::Write as _;
+
+        // 1. Corrupt a committed STORAGE segment after manifest commit, reopen across restart,
+        //    and verify the persisted SHA-256 rejects resuming the corrupted checkpoint.
+        for corrupt_storage in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let genesis_hash = H256::repeat_byte(0x55);
+            let (staging, _) =
+                SnapFlatStaging::open_or_resume(tmp.path().to_path_buf(), genesis_hash).unwrap();
+
+            for run_idx in 0u64..3 {
+                let mut acct = keccak((0xC3u64 << 48 | run_idx).to_be_bytes());
+                acct.0[0] &= 0x0f;
+                let state = AccountState {
+                    nonce: run_idx.saturating_add(1),
+                    balance: U256::from(2_000_000u64.saturating_add(run_idx)),
+                    storage_root: *EMPTY_TRIE_HASH,
+                    code_hash: *EMPTY_KECCAK_HASH,
+                };
+                staging.write_account_batch(0, vec![(acct, state)]).unwrap();
+                let slot = keccak((0xD4u64 << 48 | run_idx).to_be_bytes());
+                staging
+                    .write_storage_batch(
+                        0,
+                        vec![(acct, slot, U256::from(0x5678_1234u64 + run_idx))],
+                    )
+                    .unwrap();
+            }
+
+            let verified = VerifiedStorageRoots::default();
+            staging
+                .commit_manifest(
+                    genesis_hash,
+                    true,
+                    123,
+                    H256::repeat_byte(0x11),
+                    H256::repeat_byte(0x22),
+                    &verified,
+                )
+                .unwrap();
+
+            let target_path = if corrupt_storage {
+                staging.storage_shard(0).unwrap().read().unwrap().runs[1]
+                    .path
+                    .clone()
+            } else {
+                staging.account_shard(0).unwrap().read().unwrap().runs[1]
+                    .path
+                    .clone()
+            };
+            drop(staging);
+
+            // Flip 1 interior payload byte while preserving framing, count, ordering, and EOF.
+            {
+                let mut f = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&target_path)
+                    .unwrap();
+                let offset = if corrupt_storage { 80 } else { 84 };
+                f.seek(SeekFrom::Start(offset)).unwrap();
+                let mut b = [0u8; 1];
+                f.read_exact(&mut b).unwrap();
+                b[0] ^= 0x01;
+                f.seek(SeekFrom::Start(offset)).unwrap();
+                f.write_all(&b).unwrap();
+                f.sync_data().unwrap();
+            }
+
+            let (_reopened, progress) =
+                SnapFlatStaging::open_or_resume(tmp.path().to_path_buf(), genesis_hash).unwrap();
+            assert!(
+                progress.is_none(),
+                "reopening MUST reject committed {} segment whose interior byte was corrupted",
+                if corrupt_storage {
+                    "storage"
+                } else {
+                    "account"
+                }
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn low_nofile_concurrent_flushes_and_compactions_avoid_emfile() {
+        // Subprocess mode: run under tight `RLIMIT_NOFILE=128` with 80 independently occupied FDs
+        // (leaving ~40 FDs before slack), then hammer 6 shards concurrently with flushes and
+        // compactions. `FdBudget` must drain, narrow fan-in / serialize, and complete with zero EMFILE.
+        const CHILD_ENV: &str = "ETHREX_TEST_LOW_NOFILE_COMPACTION_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let tmp = tempfile::tempdir().unwrap();
+            let genesis_hash = H256::repeat_byte(0x77);
+            let (staging, _) =
+                SnapFlatStaging::open_or_resume(tmp.path().to_path_buf(), genesis_hash).unwrap();
+            let staging = Arc::new(staging);
+
+            // Independently occupy FDs so only ~16 free descriptors remain under `ulimit -n 128`
+            // (12 effective FDs after the 4-FD kernel slack: 6 concurrent 8-way compactions would
+            // demand 54 FDs and hit `EMFILE` without cross-shard `FdBudget` reservation/serialization).
+            let mut occupied = Vec::new();
+            let soft = process_nofile_soft_limit();
+            let current = process_open_fd_count().unwrap_or(16);
+            let to_occupy = soft.saturating_sub(current).saturating_sub(16);
+            for _ in 0..to_occupy {
+                occupied.push(File::open("/dev/null").unwrap());
+            }
+
+            let handles: Vec<_> = (0usize..6)
+                .map(|shard| {
+                    let st = Arc::clone(&staging);
+                    std::thread::spawn(move || {
+                        let shard_u64 = u64::try_from(shard).unwrap();
+                        let shard_u8 = u8::try_from(shard).unwrap();
+                        for run_idx in 0u64..10 {
+                            let mut acct = keccak((shard_u64 << 32 | run_idx).to_be_bytes());
+                            acct.0[0] = (acct.0[0] & 0x0f) | (shard_u8 << 4);
+                            let slot = keccak((0xE5u64 << 48 | run_idx).to_be_bytes());
+                            st.write_storage_batch(
+                                shard,
+                                vec![(acct, slot, U256::from(100u64 + run_idx))],
+                            )
+                            .unwrap();
+                        }
+                        let _io = st.storage_io_lock(shard).unwrap().lock().unwrap();
+                        st.compact_storage_shard_to_limit_locked(shard, false, 1)
+                            .unwrap();
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join()
+                    .expect("low-NOFILE shard compaction thread panicked");
+            }
+            drop(occupied);
+            for shard in 0..6 {
+                let guard = staging.storage_shard(shard).unwrap().read().unwrap();
+                assert_eq!(guard.runs.len(), 1);
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("ulimit -n 128 && exec \"$1\" --exact \"sync::flat_staging::tests::low_nofile_concurrent_flushes_and_compactions_avoid_emfile\" --nocapture")
+            .arg("sh")
+            .arg(&exe)
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("spawn low-NOFILE child test");
+        assert!(
+            output.status.success(),
+            "low-NOFILE child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

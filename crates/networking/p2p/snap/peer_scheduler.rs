@@ -383,6 +383,42 @@ impl Default for SnapPeerScheduler {
     }
 }
 
+/// Scheduler-level slot reservation policy protecting higher-priority callers (e.g.
+/// `GetAccountRange`) from starvation by speculative background consumers (e.g.
+/// `EarlyFlatStoragePipeline`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SnapSlotReservation {
+    /// No reservation (primary account, bulk storage, healing, and bytecode traffic).
+    #[default]
+    None,
+    /// Reserve real eligible request slots across currently non-banned, non-cooling-down peers:
+    /// - When `total_eligible_slots >= 2 * target`: keeps strictly `>= target` eligible slots free
+    ///   after this dispatch.
+    /// - When `2 <= total_eligible_slots < 2 * target`: keeps strictly `>= total_eligible_slots.div_ceil(2)`
+    ///   eligible slots free after this dispatch.
+    /// - When `total_eligible_slots == 1`: allows a single dispatch (single-peer/loopback setups).
+    ReserveAtLeast(usize),
+}
+
+impl SnapSlotReservation {
+    #[inline]
+    fn required_free_slots_after_dispatch(self, total_eligible_slots: usize) -> usize {
+        match self {
+            Self::None => 0,
+            Self::ReserveAtLeast(0) => 0,
+            Self::ReserveAtLeast(target) => {
+                if total_eligible_slots <= 1 {
+                    0
+                } else if total_eligible_slots < target.saturating_mul(2) {
+                    total_eligible_slots.div_ceil(2)
+                } else {
+                    target
+                }
+            }
+        }
+    }
+}
+
 impl SnapPeerScheduler {
     pub fn new() -> Self {
         Self {
@@ -398,7 +434,30 @@ impl SnapPeerScheduler {
         candidates: &[H256],
         now: Instant,
     ) -> Option<(H256, PeerRequestTuning, SnapInFlightGuard)> {
-        self.select_peer_internal(candidates, None, DEFAULT_ADAPTIVE_RESPONSE_BYTES, now)
+        self.select_peer_internal(
+            candidates,
+            None,
+            DEFAULT_ADAPTIVE_RESPONSE_BYTES,
+            SnapSlotReservation::None,
+            now,
+        )
+    }
+
+    /// Select the highest-ranked eligible snap peer from `candidates` while atomically honoring
+    /// `reservation` over actual non-banned, non-cooling-down eligible request slots.
+    pub fn select_peer_with_reservation(
+        self: &Arc<Self>,
+        candidates: &[H256],
+        reservation: SnapSlotReservation,
+        now: Instant,
+    ) -> Option<(H256, PeerRequestTuning, SnapInFlightGuard)> {
+        self.select_peer_internal(
+            candidates,
+            None,
+            DEFAULT_ADAPTIVE_RESPONSE_BYTES,
+            reservation,
+            now,
+        )
     }
 
     /// Select a strictly higher-ranked peer than `primary_peer` to hedge a lingering straggler
@@ -448,8 +507,13 @@ impl SnapPeerScheduler {
             active_hedges: Arc::clone(&self.active_hedges),
         };
 
-        let (peer_id, tuning, in_flight_guard) =
-            self.select_peer_internal(candidates, Some(primary_peer), probe_bytes, now)?;
+        let (peer_id, tuning, in_flight_guard) = self.select_peer_internal(
+            candidates,
+            Some(primary_peer),
+            probe_bytes,
+            SnapSlotReservation::None,
+            now,
+        )?;
         Some((peer_id, tuning, in_flight_guard, hedge_guard))
     }
 
@@ -458,6 +522,7 @@ impl SnapPeerScheduler {
         candidates: &[H256],
         hedge_against: Option<H256>,
         probe_bytes: u64,
+        reservation: SnapSlotReservation,
         now: Instant,
     ) -> Option<(H256, PeerRequestTuning, SnapInFlightGuard)> {
         if candidates.is_empty() {
@@ -494,17 +559,13 @@ impl SnapPeerScheduler {
         }
 
         // For straggler hedging, compute the primary peer's current score/expected completion
-        // so we only hedge onto a peer that is meaningfully better.
+        // at the same `probe_bytes` for both proven and unproven primaries so hedging is always
+        // evaluated consistently against the candidate's `rank_score_for_bytes(probe_bytes)`.
         let primary_score = hedge_against.and_then(|primary_id| {
-            inner.peers.get(&primary_id).map(|s| {
-                if s.success_count == 0 {
-                    // Primary is unproven and already lingering past hedge_after; any fast
-                    // proven peer (or healthier peer) beats it.
-                    UNPROVEN_DEFAULT_BPS * 0.5
-                } else {
-                    s.rank_score_for_bytes(probe_bytes)
-                }
-            })
+            inner
+                .peers
+                .get(&primary_id)
+                .map(|s| s.rank_score_for_bytes(probe_bytes))
         });
 
         let proven_count = candidates
@@ -515,6 +576,31 @@ impl SnapPeerScheduler {
                 })
             })
             .count();
+
+        if reservation != SnapSlotReservation::None {
+            let mut total_eligible_slots = 0usize;
+            let mut remaining_eligible_slots = 0usize;
+            for &id in candidates {
+                if Some(id) == hedge_against {
+                    continue;
+                }
+                let Some(s) = inner.peers.get(&id) else {
+                    continue;
+                };
+                if s.is_banned(now) || s.is_in_cooldown(now) {
+                    continue;
+                }
+                let cap = s.max_concurrency_for_pool(proven_count, now);
+                total_eligible_slots = total_eligible_slots.saturating_add(cap);
+                remaining_eligible_slots = remaining_eligible_slots
+                    .saturating_add(cap.saturating_sub(s.in_flight_requests));
+            }
+            let min_free_after =
+                reservation.required_free_slots_after_dispatch(total_eligible_slots);
+            if remaining_eligible_slots <= min_free_after {
+                return None;
+            }
+        }
 
         let is_explore_turn = hedge_against.is_none()
             && (proven_count < MIN_PROVEN_PEERS_BEFORE_THROTTLE
@@ -1472,6 +1558,105 @@ mod tests {
             hedge.map(|(id, _, _, _)| id),
             Some(high_bw_backup),
             "1 MiB AccountRange hedge should select higher-bandwidth peer over lower-RTT narrow primary"
+        );
+    }
+
+    #[test]
+    fn early_storage_reservation_preserves_real_eligible_slots_for_accounts() {
+        let sched = Arc::new(SnapPeerScheduler::new());
+        let now = Instant::now();
+
+        // Mixed degraded pool of 56 snap-capable peers:
+        // - 12 banned (invalid proof)
+        // - 12 cooling down (consecutive timeouts)
+        // - 32 usable single-slot unproven peers
+        let mut candidates = Vec::with_capacity(56);
+        for i in 1u64..=56 {
+            let id = peer(i);
+            candidates.push(id);
+            if i <= 12 {
+                sched.record_invalid_proof(id, now);
+            } else if i <= 24 {
+                sched.record_timeout_or_empty(id, Duration::from_secs(5), now);
+                sched.record_timeout_or_empty(id, Duration::from_secs(5), now);
+            }
+        }
+
+        // Speculative early storage with `ReserveAtLeast(8)` MUST stop at 24 slots,
+        // leaving 8 real eligible slots free for AccountRange even though 56 peers are listed!
+        let mut early_guards = Vec::new();
+        for _ in 0..48 {
+            match sched.select_peer_with_reservation(
+                &candidates,
+                SnapSlotReservation::ReserveAtLeast(8),
+                now,
+            ) {
+                Some((_, _, g)) => early_guards.push(g),
+                None => break,
+            }
+        }
+        assert_eq!(
+            early_guards.len(),
+            24,
+            "early storage must leave 8 of the 32 real eligible slots free for accounts"
+        );
+
+        // AccountRange (no reservation) MUST immediately acquire all 8 reserved slots!
+        let mut account_guards = Vec::new();
+        for _ in 0..8 {
+            let (_, _, g) = sched
+                .select_peer(&candidates, now)
+                .expect("all 8 reserved slots must remain immediately available to accounts");
+            account_guards.push(g);
+        }
+        assert!(
+            sched.select_peer(&candidates, now).is_none(),
+            "all 32 usable slots are now accounted for (24 early + 8 account)"
+        );
+
+        drop(account_guards);
+        drop(early_guards);
+
+        // Single-peer loopback pool must still allow 1 dispatch.
+        let single = vec![peer(56)];
+        let single_pick = sched.select_peer_with_reservation(
+            &single,
+            SnapSlotReservation::ReserveAtLeast(8),
+            now,
+        );
+        assert!(single_pick.is_some());
+    }
+
+    #[test]
+    fn unproven_primary_uses_size_aware_hedge_ranking() {
+        let sched = Arc::new(SnapPeerScheduler::new());
+        let now = Instant::now();
+        let unproven_primary = peer(1);
+        let proven_backup = peer(2);
+
+        // Proven backup with 512 KiB/s throughput and 1,100 ms RTT:
+        // At 512 KiB: completion = 1.1 + 1.0 = 2.1s -> score = 243.8 KiB/s.
+        // Unproven primary (512 KiB/s, 300 ms RTT, 1 in flight):
+        // At 512 KiB: completion = 0.3 + 2 * 1.0 = 2.3s -> score = 222.6 KiB/s.
+        // Under consistent `rank_score_for_bytes(512 KiB)`, proven_backup beats unproven_primary.
+        for _ in 0..16 {
+            sched.record_success(proven_backup, 576_716, Duration::from_millis(1_100), now);
+        }
+        let (picked, _, _primary_guard) = sched
+            .select_peer(&[unproven_primary], now)
+            .expect("select unproven primary");
+        assert_eq!(picked, unproven_primary);
+
+        let hedge = sched.select_hedge_peer_for_bytes(
+            &[unproven_primary, proven_backup],
+            unproven_primary,
+            DEFAULT_ADAPTIVE_RESPONSE_BYTES,
+            now,
+        );
+        assert_eq!(
+            hedge.map(|(id, _, _, _)| id),
+            Some(proven_backup),
+            "unproven primary must be ranked via rank_score_for_bytes(probe_bytes) consistently"
         );
     }
 }

@@ -16,7 +16,9 @@ use crate::{
         connection::server::{ConnectionId, PeerConnection},
         p2p::Capability,
     },
-    snap::peer_scheduler::{HedgeGuard, PeerRequestTuning, SnapInFlightGuard, SnapPeerScheduler},
+    snap::peer_scheduler::{
+        HedgeGuard, PeerRequestTuning, SnapInFlightGuard, SnapPeerScheduler, SnapSlotReservation,
+    },
     types::{Node, NodeRecord},
     utils::distance,
 };
@@ -591,6 +593,7 @@ pub trait PeerTableServerProtocol: Send + Sync {
         capabilities: Vec<Capability>,
         scheduler: Arc<SnapPeerScheduler>,
         excluded: Vec<H256>,
+        reservation: SnapSlotReservation,
     ) -> Response<Option<SnapPeerSelection>>;
     /// Selects a strictly higher-ranked peer than `primary_peer` to hedge a lingering snap request
     /// evaluated at `probe_bytes` (e.g. 1 MiB for AccountRange, 512 KiB for StorageRanges).
@@ -1199,7 +1202,11 @@ impl PeerTableServer {
         #[cfg(all(test, feature = "rocksdb"))]
         SELECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let candidates = self.snap_candidate_ids(&msg.capabilities, &msg.excluded);
-        let (peer_id, tuning, guard) = msg.scheduler.select_peer(&candidates, Instant::now())?;
+        let (peer_id, tuning, guard) = msg.scheduler.select_peer_with_reservation(
+            &candidates,
+            msg.reservation,
+            Instant::now(),
+        )?;
         let peer_data = self.peers.get_mut(&peer_id)?;
         let conn = peer_data.connection.clone()?;
         let connection_id = peer_data.connection_id;
