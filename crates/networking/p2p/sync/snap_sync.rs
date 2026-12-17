@@ -48,8 +48,8 @@ use crate::sync::flat_healing::{
     partition_healed_storage_for_bulk_redownload,
 };
 use crate::sync::flat_staging::{
-    ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, SHARD_COUNT, SnapFlatStaging, VerifiedCodeSet,
-    log_staging_summary,
+    ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, ReconciledFlatBytecodes, SHARD_COUNT,
+    SnapFlatStaging, StreamingV6BulkCoordinator, VerifiedCodeSet, log_staging_summary,
 };
 use crate::sync::healing::{heal_state_trie_wrap_with_barrier, heal_storage_trie_with_barrier};
 use crate::sync::snap2::{
@@ -1733,11 +1733,18 @@ async fn run_overlapped_snap_cycle_with_target(
             Some(pending),
         )
     );
+    // P1-2: Prioritize authoritative non-recoverable state-sync errors (such as flat-staging
+    // corruption or durability failures) over concurrent history supersession or recoverable
+    // history errors.
+    let accounts_result = match accounts {
+        Err(err) if !err.is_recoverable() => return Err(err),
+        other => other,
+    };
     if matches!(history, Err(SyncError::TargetSuperseded)) {
         return Ok(false);
     }
     history?;
-    match accounts {
+    match accounts_result {
         Ok(published) => Ok(published),
         Err(SyncError::TargetSuperseded) => Ok(false),
         Err(err) => Err(err),
@@ -4107,6 +4114,7 @@ async fn snap1_ethrexdb_direct_sync(
     let mut pivot_refreshed = !single_pivot;
     let mut roots_fresh_for_current_pivot = single_pivot;
     let mut last_round_pivot_went_stale = false;
+    let mut v6_stream: Option<Box<StreamingV6BulkCoordinator>> = None;
     while !disk_cursor.is_exhausted() || !storage_accounts.accounts_with_storage_root.is_empty() {
         let is_stale = block_is_stale(pivot_header) || last_round_pivot_went_stale;
         let proactive_entry_refresh = !is_stale
@@ -4167,6 +4175,9 @@ async fn snap1_ethrexdb_direct_sync(
                 Ok(new_pivot) => {
                     if new_pivot.state_root != pivot_header.state_root {
                         escalated_on_current_pivot.clear();
+                        if let Some(old_stream) = v6_stream.take() {
+                            (*old_stream).abort_async().await;
+                        }
                     }
                     *pivot_header = new_pivot;
                     pivot_refreshed = true;
@@ -4194,6 +4205,9 @@ async fn snap1_ethrexdb_direct_sync(
             {
                 Ok(true) => {
                     escalated_on_current_pivot.clear();
+                    if let Some(old_stream) = v6_stream.take() {
+                        (*old_stream).abort_async().await;
+                    }
                     pivot_refreshed = true;
                     roots_fresh_for_current_pivot = false;
                 }
@@ -4697,6 +4711,56 @@ async fn snap1_ethrexdb_direct_sync(
         } else {
             CleanEmptyScope::None
         };
+        if roots_fresh_for_current_pivot && !block_is_stale(pivot_header) {
+            if v6_stream
+                .as_ref()
+                .is_some_and(|s| s.pivot_state_root() != pivot_header.state_root)
+                && let Some(old_stream) = v6_stream.take()
+            {
+                (*old_stream).abort_async().await;
+            }
+            if let Some(stream) = v6_stream.as_mut() {
+                if !stream.is_background_active() {
+                    let resume_guard = Arc::new(snap_cycle_barrier(datadir).read_owned().await);
+                    if let Err(err) = stream.resume_bg_workers_async(resume_guard).await {
+                        let _ = bg_codes.cancel_and_drain().await;
+                        return Err(err);
+                    }
+                }
+            } else {
+                let open_store = store.clone();
+                let open_staging = staging.clone();
+                let open_root = pivot_header.state_root;
+                let open_guard = Arc::new(snap_cycle_barrier(datadir).read_owned().await);
+                match tokio::task::spawn_blocking(move || {
+                    StreamingV6BulkCoordinator::try_open(
+                        open_store,
+                        open_staging,
+                        open_root,
+                        open_guard,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(Some(coord))) => {
+                        v6_stream = Some(Box::new(coord));
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(err)) => {
+                        warn!(
+                            error = %err,
+                            "Failed to open overlapped EthrexDB v6 bulk session; will use final parallel burst"
+                        );
+                    }
+                    Err(join_err) => {
+                        warn!(
+                            error = %join_err,
+                            "Overlapped EthrexDB v6 bulk session open task failed; will use final parallel burst"
+                        );
+                    }
+                }
+            }
+        }
         let cursor_before = disk_cursor.position();
         match stream_storage_ranges_flat_with_cursor_and_history(
             peers,
@@ -4712,6 +4776,7 @@ async fn snap1_ethrexdb_direct_sync(
                 block_sync_state,
                 &mut history_gate_tx,
             )),
+            v6_stream.as_deref_mut(),
         )
         .await
         {
@@ -4974,6 +5039,9 @@ async fn snap1_ethrexdb_direct_sync(
                     Ok(new_pivot) => {
                         if new_pivot.state_root != pivot_header.state_root {
                             escalated_on_current_pivot.clear();
+                            if let Some(old_stream) = v6_stream.take() {
+                                (*old_stream).abort_async().await;
+                            }
                             // Clear per-pivot bulk exhaustion on pivot advance while retaining
                             // globally exhausted (`total_tries >= 8`) accounts so permanently
                             // unservable contracts do not loop forever across pivots.
@@ -5522,12 +5590,18 @@ async fn snap1_ethrexdb_direct_sync(
         warn!(error = %err, "Failed to clean up speculative code hash spill files (ignored; final reconciliation reads healed state)");
     }
 
-    let (reconciled, verified_codes) =
-        reconcile_required_flat_bytecodes(peers, store, &staging, diagnostics, bg_verified_codes)
-            .await?;
+    let reconciled_codes = Box::pin(reconcile_required_flat_bytecodes(
+        peers,
+        store,
+        &staging,
+        diagnostics,
+        bg_verified_codes,
+    ))
+    .await?;
     debug!(
         speculative = spec_codes,
-        reconciled, "Reconciled exact required bytecodes for final healed flat state"
+        reconciled = reconciled_codes.reconciled(),
+        "Reconciled exact required bytecodes for final healed flat state"
     );
     prepare_pivot_body_and_flush(peers, store, pivot_header, Some(target)).await?;
 
@@ -5565,6 +5639,9 @@ async fn snap1_ethrexdb_direct_sync(
     )
     .await?
     else {
+        if let Some(old_stream) = v6_stream.take() {
+            (*old_stream).abort_async().await;
+        }
         return Ok(false);
     };
 
@@ -5574,17 +5651,25 @@ async fn snap1_ethrexdb_direct_sync(
     let pivot_number = pivot_header.number;
     let pivot_hash = pivot_header.hash();
     let pivot_state_root = pivot_header.state_root;
+    let active_v6_stream = v6_stream.take();
     let ingest_guard = snap_cycle_barrier(datadir).read_owned().await;
     let stage_res = {
         let _rebuild_timer = SNAP_TELEMETRY.time_rebuild();
         tokio::task::spawn_blocking(move || {
             let _guard = ingest_guard;
-            staging_ingest.stage_into_ethrexdb_v6_with_verified_codes(
-                &target_store,
+            let coordinator = match active_v6_stream {
+                Some(stream) => *stream,
+                None => StreamingV6BulkCoordinator::open_burst_only(
+                    target_store,
+                    staging_ingest,
+                    pivot_state_root,
+                )?,
+            };
+            coordinator.finish(
                 pivot_number,
                 pivot_hash,
                 pivot_state_root,
-                Some(verified_codes),
+                Some(reconciled_codes),
             )
         })
         .await?
@@ -5742,10 +5827,13 @@ async fn reconcile_required_flat_bytecodes(
     staging: &Arc<SnapFlatStaging>,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
     verified_codes: Arc<VerifiedCodeSet>,
-) -> Result<(u64, Arc<VerifiedCodeSet>), SyncError> {
+) -> Result<ReconciledFlatBytecodes, SyncError> {
+    use sha2::{Digest, Sha256};
+
     const RECONCILE_SCAN_CHUNK: usize = 2_048;
     const LOCAL_PRESENT_CACHE_CAP: usize = 16_384;
     const MAX_CODE_SCAN_PARALLELISM: usize = 8;
+    let gens_before = staging.all_byte_shard_gens();
     let staging_codes = staging.clone();
     let store_codes = store.clone();
     let verified_codes_scan = Arc::clone(&verified_codes);
@@ -5762,79 +5850,115 @@ async fn reconcile_required_flat_bytecodes(
     let _cancel_scan_guard = CancelScanOnDrop(Arc::clone(&cancel_scan));
     let cancel_worker = Arc::clone(&cancel_scan);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<H256>>(16);
-    let scan_handle = tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
+    let scan_handle = tokio::task::spawn_blocking(move || -> Result<Box<[[u8; 32]]>, SyncError> {
         let _guard = scan_guard;
         staging_codes.flush_all_overlays()?;
-        // Cap parallel scanner shards at 4 so channel backpressure can never monopolize the
-        // global Rayon worker pool while still saturating NVMe reads.
+        type ShardCodeCommitments = [[u8; 32]; 16];
+        let mut commitments =
+            vec![[0u8; 32]; crate::sync::flat_staging::V6_SHARD_COUNT].into_boxed_slice();
         let shard_concurrency =
             compute_storage_prep_concurrency(&staging_codes).clamp(1, MAX_CODE_SCAN_PARALLELISM);
         let shards: Vec<usize> = (0..SHARD_COUNT).collect();
         for shard_chunk in shards.chunks(shard_concurrency) {
             if cancel_worker.load(Ordering::Acquire) {
-                return Ok(());
+                return Ok(commitments);
             }
-            let results: Vec<Result<(), SyncError>> = shard_chunk
+            let results: Vec<Result<(usize, ShardCodeCommitments), SyncError>> = shard_chunk
                 .into_par_iter()
-                .map(|&shard| -> Result<(), SyncError> {
-                    let mut batch = Vec::with_capacity(RECONCILE_SCAN_CHUNK);
-                    let mut batch_seen = rustc_hash::FxHashSet::with_capacity_and_hasher(
-                        RECONCILE_SCAN_CHUNK,
-                        Default::default(),
-                    );
-                    let mut local_present = rustc_hash::FxHashSet::default();
-                    for (scanned, entry) in staging_codes.iter_account_shard_all(shard)?.enumerate()
-                    {
-                        if scanned.is_multiple_of(4_096) && cancel_worker.load(Ordering::Acquire) {
-                            return Ok(());
-                        }
-                        let (_, acct) = entry?;
-                        if acct.code_hash == *EMPTY_KECCAK_HASH
-                            || local_present.contains(&acct.code_hash)
-                            || batch_seen.contains(&acct.code_hash)
+                .map(
+                    |&shard| -> Result<(usize, ShardCodeCommitments), SyncError> {
+                        let mut sub_hashers: [Sha256; 16] = std::array::from_fn(|_| Sha256::new());
+                        let mut batch = Vec::with_capacity(RECONCILE_SCAN_CHUNK);
+                        let mut batch_seen = rustc_hash::FxHashSet::with_capacity_and_hasher(
+                            RECONCILE_SCAN_CHUNK,
+                            Default::default(),
+                        );
+                        let mut local_present = rustc_hash::FxHashSet::default();
+                        for (scanned, entry) in
+                            staging_codes.iter_account_shard_all(shard)?.enumerate()
                         {
-                            continue;
-                        }
-                        if verified_codes_scan.contains(&acct.code_hash) {
-                            if local_present.len() < LOCAL_PRESENT_CACHE_CAP {
-                                local_present.insert(acct.code_hash);
+                            if scanned.is_multiple_of(4_096)
+                                && cancel_worker.load(Ordering::Acquire)
+                            {
+                                return Ok((shard, [[0u8; 32]; 16]));
                             }
-                            continue;
-                        }
-                        if store_codes.verify_account_code_integrity(acct.code_hash)? {
-                            verified_codes_scan.insert(acct.code_hash);
-                            if local_present.len() < LOCAL_PRESENT_CACHE_CAP {
-                                local_present.insert(acct.code_hash);
+                            let (acct_hash, acct) = entry?;
+                            if acct.code_hash == *EMPTY_KECCAK_HASH {
+                                continue;
                             }
-                            continue;
-                        }
-                        // P1-4: Only insert missing code hashes into `batch_seen` so its size is
-                        // strictly bounded by `RECONCILE_SCAN_CHUNK`.
-                        batch_seen.insert(acct.code_hash);
-                        batch.push(acct.code_hash);
-                        if batch.len() >= RECONCILE_SCAN_CHUNK {
-                            let to_send = std::mem::replace(
-                                &mut batch,
-                                Vec::with_capacity(RECONCILE_SCAN_CHUNK),
-                            );
-                            batch_seen.clear();
-                            if tx.blocking_send(to_send).is_err() {
-                                cancel_worker.store(true, Ordering::Release);
-                                return Ok(());
+                            // P1-5: Hash every non-empty `(acct_hash, code_hash)` pair in ascending
+                            // key order BEFORE duplicate-skip filtering so the per-byte-shard
+                            // commitment matches `SnapStagingShardedSource` bit-for-bit.
+                            let sub_idx = usize::from(acct_hash.0[0] & 0x0f);
+                            if let Some(hasher) = sub_hashers.get_mut(sub_idx) {
+                                crate::sync::flat_staging::update_shard_code_commitment(
+                                    hasher,
+                                    acct_hash,
+                                    acct.code_hash,
+                                );
+                            }
+                            if local_present.contains(&acct.code_hash)
+                                || batch_seen.contains(&acct.code_hash)
+                            {
+                                continue;
+                            }
+                            if verified_codes_scan.contains(&acct.code_hash) {
+                                if local_present.len() < LOCAL_PRESENT_CACHE_CAP {
+                                    local_present.insert(acct.code_hash);
+                                }
+                                continue;
+                            }
+                            if store_codes
+                                .verify_account_code_integrity(acct.code_hash)
+                                .map_err(|err| {
+                                    SyncError::FileSystem(format!(
+                                        "bytecode integrity read failed for {:x} during reconciliation: {err}",
+                                        acct.code_hash
+                                    ))
+                                })?
+                            {
+                                verified_codes_scan.insert(acct.code_hash);
+                                if local_present.len() < LOCAL_PRESENT_CACHE_CAP {
+                                    local_present.insert(acct.code_hash);
+                                }
+                                continue;
+                            }
+                            // P1-4: Only insert missing code hashes into `batch_seen` so its size is
+                            // strictly bounded by `RECONCILE_SCAN_CHUNK`.
+                            batch_seen.insert(acct.code_hash);
+                            batch.push(acct.code_hash);
+                            if batch.len() >= RECONCILE_SCAN_CHUNK {
+                                let to_send = std::mem::replace(
+                                    &mut batch,
+                                    Vec::with_capacity(RECONCILE_SCAN_CHUNK),
+                                );
+                                batch_seen.clear();
+                                if tx.blocking_send(to_send).is_err() {
+                                    cancel_worker.store(true, Ordering::Release);
+                                    return Ok((shard, [[0u8; 32]; 16]));
+                                }
                             }
                         }
-                    }
-                    if !batch.is_empty() && !cancel_worker.load(Ordering::Acquire) {
-                        let _ = tx.blocking_send(batch);
-                    }
-                    Ok(())
-                })
+                        if !batch.is_empty() && !cancel_worker.load(Ordering::Acquire) {
+                            let _ = tx.blocking_send(batch);
+                        }
+                        let digests: ShardCodeCommitments =
+                            sub_hashers.map(|hasher| hasher.finalize().into());
+                        Ok((shard, digests))
+                    },
+                )
                 .collect();
             for res in results {
-                res?;
+                let (shard, digests) = res?;
+                let base = shard.saturating_mul(16);
+                for (off, digest) in digests.into_iter().enumerate() {
+                    if let Some(slot) = commitments.get_mut(base.saturating_add(off)) {
+                        *slot = digest;
+                    }
+                }
             }
         }
-        Ok(())
+        Ok(commitments)
     });
 
     let first_batch = rx.recv().await;
@@ -5864,9 +5988,23 @@ async fn reconcile_required_flat_bytecodes(
     } else {
         0
     };
-    scan_handle.await??;
+    let code_commitments = scan_handle.await??;
+
+    // Note: The mandatory uncached on-disk `CodeSlab::scrub_all()` runs unconditionally inside
+    // `StreamingV6BulkCoordinator::finish` immediately after the final shard burst and right before
+    // `finish_inline_merkle_v2_sharded_bulk_session` (eliminating any temporal gap between token
+    // issuance and publication while avoiding a redundant second 10.9 GiB scan).
+    let gens_after = staging.all_byte_shard_gens();
+    let verified_gens = (gens_before == gens_after).then_some(gens_before);
     *METRICS.bytecode_download_end_time.lock().await = Some(SystemTime::now());
-    Ok((total_reconciled, verified_codes))
+    Ok(ReconciledFlatBytecodes::from_verified_reconciliation(
+        total_reconciled,
+        verified_codes,
+        staging.instance_id(),
+        store.backend_instance_token(),
+        code_commitments,
+        verified_gens,
+    ))
 }
 
 /// P0-3 + P1-7: Stream missing required bytecodes directly from the final healed trie in `store`

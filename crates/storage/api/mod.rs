@@ -114,6 +114,48 @@ pub trait StagedInlineMerkleV2Pivot: Send {
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send>;
 }
 
+/// Incremental, thread-safe (`Send + Sync`) Format v6 sharded bulk-load staging session.
+///
+/// Allows Snap Sync to stream completed byte-shards into the off-line staging `PageStore` and
+/// verify each shard immediately from hot OS page cache concurrently with Bulk Storage, rebuild
+/// only shards mutated by Healing, and finalize via
+/// [`StorageBackend::finish_inline_merkle_v2_sharded_bulk_session`] without re-reading the full
+/// database. Dropping without finalizing automatically deletes the temporary staging file.
+///
+/// **Verification & durability boundary:** Each shard's flat and Merkle pages are cryptographically
+/// verified from disk immediately after construction via [`Self::build_and_verify_shard`].
+/// Finalization stitches the 256 verified shard summaries, verifies the top-level fanout pages and
+/// exact expected state root fail-closed, and calls `sync_all()` before runtime open and atomic
+/// swap. Post-verification silent bitrot in previously verified leaf pages prior to activation is
+/// outside the bulk-load verification boundary and is caught on runtime page CRC32C reads.
+pub trait ShardedBulkLoadSession: Send + Sync {
+    /// Maximum recommended parallel burst worker count for finalizing remaining shards (`8` on
+    /// `<= 40 GiB` hosts, up to `32` on `> 40 GiB` hosts).
+    fn max_workers(&self) -> usize;
+
+    /// Number of shards currently built and verified on disk.
+    fn completed_shards(&self) -> usize;
+
+    /// Returns `true` if `shard_idx` currently has a completed on-disk-verified build.
+    fn is_shard_completed(&self, shard_idx: usize) -> bool;
+
+    /// Current physical byte size of the temporary staging file backing this session, or `None` if
+    /// metadata could not be queried (callers treat `None` conservatively as bloat-exceeded).
+    fn staging_file_bytes(&self) -> Option<u64>;
+
+    /// Build `shard_idx` directly into the staged `PageStore` and immediately verify all written
+    /// flat and Merkle pages from disk while hot in the OS page cache. Thread-safe across distinct
+    /// `shard_idx`; calling again for an already-completed shard atomically replaces it upon
+    /// verified success.
+    fn build_and_verify_shard(
+        &self,
+        shard_idx: usize,
+        source: &dyn ShardedFlatStateSource,
+    ) -> Result<(), StoreError>;
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send + Sync>;
+}
+
 /// Sharded bounded-memory flat-state provider for parallel Format v6 inline-Merkle bulk ingestion.
 ///
 /// Implementations must be `Sync` because
@@ -501,6 +543,31 @@ pub trait StorageBackend: Debug + Send + Sync {
         ))
     }
 
+    /// Open an incremental, thread-safe Format v6 sharded bulk-load session (`V6ShardedBulkSession`)
+    /// backed by a private temporary staging file.
+    fn open_inline_merkle_v2_sharded_bulk_session(
+        &self,
+        _shard_ranges: &[(u8, u8)],
+    ) -> Result<Box<dyn ShardedBulkLoadSession>, StoreError> {
+        Err(StoreError::Custom(
+            "open_inline_merkle_v2_sharded_bulk_session not supported by backend".to_string(),
+        ))
+    }
+
+    /// Finalize an incremental [`ShardedBulkLoadSession`] into an off-line verified
+    /// [`StagedInlineMerkleV2Pivot`] ready for [`Self::activate_staged_inline_merkle_v2_pivot`].
+    fn finish_inline_merkle_v2_sharded_bulk_session(
+        &self,
+        _session: Box<dyn ShardedBulkLoadSession>,
+        _block_number: u64,
+        _block_hash: ethrex_common::H256,
+        _expected_state_root: Option<ethrex_common::H256>,
+    ) -> Result<Box<dyn StagedInlineMerkleV2Pivot>, StoreError> {
+        Err(StoreError::Custom(
+            "finish_inline_merkle_v2_sharded_bulk_session not supported by backend".to_string(),
+        ))
+    }
+
     /// Atomically activate a previously staged inline-Merkle v2 pivot handle into the live
     /// database, recording the durable pivot-installation manifest and `.prev` backup when
     /// `keep_manifest` is `true`.
@@ -764,6 +831,19 @@ pub trait StorageBackend: Debug + Send + Sync {
         }
         let read_view = self.begin_read()?;
         Ok(read_view.warm_multi_get_until(table, keys, should_stop, None))
+    }
+
+    /// Opaque per-instance ownership token identifying this live backend instance (used to bind
+    /// snap-sync reconciliation tokens and staged pivot handles strictly to the originating store).
+    fn backend_instance_token(&self) -> Option<std::sync::Arc<()>> {
+        None
+    }
+
+    /// Deeply verify every persisted `CodeSlab` record directly from disk (bypassing the SIEVE RAM
+    /// cache: header CRC32C, record CRC32C, cryptographic `keccak256(payload) == code_hash`, and
+    /// 1-to-1 index alignment). No-op on backends without a `CodeSlab`.
+    fn scrub_code_slab_on_disk(&self) -> Result<(), StoreError> {
+        Ok(())
     }
 }
 
