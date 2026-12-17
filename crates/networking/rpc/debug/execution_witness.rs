@@ -319,11 +319,11 @@ async fn read_or_build_witness(
 
 /// Executes block `hash` with full validation, after its unrecorded ancestors (see
 /// [`execute_from_a_validated_ancestor`]). Executing stores the blocks' state, which must not
-/// race a deep-reorg apply pass: it swaps the layer cache, and a write landing across the swap
-/// would clobber the overlay. So the work holds deep reorgs off (a pass in flight or waiting
-/// makes this request fail, to be retried; a pass that starts meanwhile waits for it), and
-/// runs on a task of its own that keeps the hold, and the build permit, until the writes are
-/// done, even if this request is dropped. Returns the permit for the build.
+/// race applying a deep reorg: that swaps the layer cache, and a write landing across the swap
+/// would clobber the overlay. So the work holds deep reorgs off (one being applied or waiting
+/// makes this request fail, to be retried; one that starts meanwhile waits for it), and runs
+/// on a task of its own that keeps the hold, and the build permit, until the writes are done,
+/// even if this request is dropped. Returns the permit for the build.
 async fn execute_with_full_validation(
     context: &RpcApiContext,
     hash: BlockHash,
