@@ -5136,6 +5136,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             .auto_checkpoint(false);
 
         let expected_db_root = expected_state_root.map(|r| H256(r.0));
+        let build_t0 = std::time::Instant::now();
         let (staging_db, stats, computed_root) =
             build_db(staging_store, staging_cfg, expected_db_root)?;
         let computed_h256 = ethrex_common::H256::from(computed_root.0);
@@ -5151,6 +5152,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         }
         staging_db.shutdown().map_err(map_db_err)?;
         drop(staging_db);
+        let build_ms = build_t0.elapsed().as_secs_f64() * 1000.0;
 
         let expected_head = BlockId {
             number: block_number,
@@ -5158,7 +5160,15 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             state_root: computed_root,
         };
 
+        // Stage the `.lidx` guard BEFORE verification so we can overlap `.lidx` build + save
+        // concurrently with `verify_inline_merkle_v2()` on the same 16-worker buffered `verify_db`
+        // (and auto-clean both staging files on any verification or open error).
+        let staging_lidx_path = default_lidx_path(&staging_path);
+        let staging_lidx_guard = StagingFileGuard::new(staging_lidx_path.clone());
+
         let verify_t0 = std::time::Instant::now();
+        let mut lidx_ms = 0.0f64;
+        let mut parallel_verify_lidx = false;
         if verify_merkle_after_load {
             let (verify_store, _) = open_page_store_with_params(
                 &staging_path,
@@ -5176,9 +5186,64 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                     "staging head metadata mismatch: expected {expected_head:?}, got {actual:?}"
                 )));
             }
-            let verified_root = verify_db.verify_inline_merkle_v2().map_err(map_db_err)?;
-            verify_db.shutdown().map_err(map_db_err)?;
+            // Overlap read-only `verify_inline_merkle_v2()` and `.lidx` build+save on the same
+            // pre-activation `verify_db` (16 io_uring workers, buffered hot OS page cache) when
+            // `.lidx` is enabled: both take `&self` over the immutable on-disk snapshot with zero
+            // lock contention.
+            let (verify_res, built_lidx_ms, parallel_ok) = if self.lidx_enabled {
+                let lidx_enabled = self.lidx_enabled;
+                std::thread::scope(|s| {
+                    let lidx_spawn = std::thread::Builder::new()
+                        .name("ethrexdb-lidx-stage".to_string())
+                        .spawn_scoped(s, || {
+                            let lidx_t0 = std::time::Instant::now();
+                            attach_or_build_leaf_directory(
+                                &verify_db,
+                                &staging_lidx_path,
+                                false,
+                                true,
+                                lidx_enabled,
+                            );
+                            lidx_t0.elapsed().as_secs_f64() * 1000.0
+                        });
+                    match lidx_spawn {
+                        Ok(lidx_handle) => {
+                            let v_res = verify_db.verify_inline_merkle_v2().map_err(map_db_err);
+                            match lidx_handle.join() {
+                                Ok(l_ms) => (v_res, l_ms, true),
+                                Err(_) => {
+                                    warn!(
+                                        lidx_path = %staging_lidx_path.display(),
+                                        "parallel staged .lidx builder panicked; falling back to sequential build on runtime open"
+                                    );
+                                    let _ = std::fs::remove_file(&staging_lidx_path);
+                                    (v_res, 0.0, false)
+                                }
+                            }
+                        }
+                        Err(spawn_err) => {
+                            warn!(
+                                err = %spawn_err,
+                                "failed to spawn parallel staged .lidx builder thread; falling back to sequential build on runtime open"
+                            );
+                            let v_res = verify_db.verify_inline_merkle_v2().map_err(map_db_err);
+                            (v_res, 0.0, false)
+                        }
+                    }
+                })
+            } else {
+                (
+                    verify_db.verify_inline_merkle_v2().map_err(map_db_err),
+                    0.0,
+                    false,
+                )
+            };
+            parallel_verify_lidx = parallel_ok;
+            lidx_ms = built_lidx_ms;
+            let shutdown_res = verify_db.shutdown().map_err(map_db_err);
             drop(verify_db);
+            let verified_root = verify_res?;
+            shutdown_res?;
             if verified_root != computed_root {
                 return Err(StoreError::Custom(format!(
                     "ethrexdb verify_inline_merkle_v2 mismatch: expected {computed_root}, got {verified_root}"
@@ -5197,6 +5262,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         // Open and validate the staged database in its intended runtime configuration BEFORE
         // touching the live destination file so runtime open failures can NEVER split disk
         // state from live in-memory state (POSIX preserves open inodes across atomic rename).
+        let open_t0 = std::time::Instant::now();
         let existing_store = self.state_store();
         existing_store.flush_code_slab().map_err(map_db_err)?;
         let existing_code_slab = existing_store.code_slab();
@@ -5214,18 +5280,29 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 "runtime-opened staging head mismatch: expected {expected_head:?}, got {actual:?}"
             )));
         }
-        // Build, attach, and stage the 1-hop `.lidx` leaf directory on the private `new_db` BEFORE
-        // acquiring `excl_fence` so:
-        // (1) the very first post-snap read/commit gets full M58 1-hop speed with zero race window,
-        // (2) serialization & fsync happen strictly before publication, never holding
-        //     `checkpoint_lock` after live traffic resumes!
-        // `.sflt` is intentionally NOT built statically here (0-history static Ribbon covers only a
-        // few largest contracts); instead `AutoSfltCoordinator` builds a hot L3-resident Ribbon
-        // filter non-blockingly from a live snapshot once live blocks train `EmptySloadTracker`.
-        let staging_lidx_path = default_lidx_path(&staging_path);
-        let staging_lidx_guard = StagingFileGuard::new(staging_lidx_path.clone());
-        attach_or_build_leaf_directory(&new_db, &staging_lidx_path, false, true, self.lidx_enabled);
+        // Load the already-built `.lidx` sidecar (with full identity verification) when built
+        // concurrently during verification, or build & stage it now if verification was skipped
+        // or the sidecar was not created.
+        let lidx_attach_t0 = std::time::Instant::now();
+        attach_or_build_leaf_directory(&new_db, &staging_lidx_path, true, true, self.lidx_enabled);
+        let lidx_attach_ms = lidx_attach_t0.elapsed().as_secs_f64() * 1000.0;
+        if !parallel_verify_lidx {
+            lidx_ms = lidx_attach_ms;
+        }
         let staged_lidx_ready = staging_lidx_path.exists();
+        let open_ms = open_t0.elapsed().as_secs_f64() * 1000.0;
+        info!(
+            block_number,
+            build_ms = format_args!("{build_ms:.1}"),
+            verify_ms = format_args!("{verify_ms:.1}"),
+            lidx_ms = format_args!("{lidx_ms:.1}"),
+            lidx_attach_ms = format_args!("{lidx_attach_ms:.1}"),
+            fsync_ms = format_args!("{fsync_ms:.1}"),
+            open_ms = format_args!("{open_ms:.1}"),
+            parallel_verify_lidx,
+            staged_lidx_ready,
+            "EthrexDB v6 bulk-load staging sub-phase timings"
+        );
         let new_state_store = Arc::new(EthrexStateStore::with_shared_code_slab(
             new_db,
             existing_code_slab,

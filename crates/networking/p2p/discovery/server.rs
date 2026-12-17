@@ -55,14 +55,24 @@ const ITERATIVE_LOOKUP_INTERVAL_MS: f64 = 10_000.0; // ~6 lookups/min at steady-
 /// discovering fresh live peers quickly without extra FDs (reuses the single UDP discovery socket).
 const COLD_RAMP_LOOKUP_FAST_MS: u64 = 100;
 const COLD_RAMP_LOOKUP_MEDIUM_MS: u64 = 200;
+/// Cold-ramp completion threshold below which discovery runs parallel bonding, multi-lookup
+/// concurrency, and brisk lookup ticks before reverting smoothly to steady-state cadence.
+pub(crate) const COLD_RAMP_COMPLETION_THRESHOLD: f64 = 0.75;
+/// TTL for caching `peer_table.target_peers_completion()` inside `DiscoveryServer`, cutting
+/// redundant actor RPC round-trips from 30+/sec down to 1/sec.
+const PEER_COMPLETION_CACHE_TTL: Duration = Duration::from_secs(1);
 
-fn discovery_lookup_interval_for_completion(peer_completion: f64) -> Duration {
-    // Guard against NaN (e.g. target_peers == 0 -> 0/0) and out-of-range completion ratios.
-    let progress = if peer_completion.is_finite() {
+pub(crate) fn sanitize_peer_completion(peer_completion: f64) -> f64 {
+    if peer_completion.is_finite() {
         peer_completion.clamp(0.0, 1.0)
     } else {
         1.0
-    };
+    }
+}
+
+fn discovery_lookup_interval_for_completion(peer_completion: f64) -> Duration {
+    // Guard against NaN (e.g. target_peers == 0 -> 0/0) and out-of-range completion ratios.
+    let progress = sanitize_peer_completion(peer_completion);
     let normal = lookup_interval_function(
         progress,
         ITERATIVE_LOOKUP_INITIAL_MS,
@@ -70,7 +80,7 @@ fn discovery_lookup_interval_for_completion(peer_completion: f64) -> Duration {
     );
     if progress < 0.50 {
         normal.min(Duration::from_millis(COLD_RAMP_LOOKUP_FAST_MS))
-    } else if progress < 0.75 {
+    } else if progress < COLD_RAMP_COMPLETION_THRESHOLD {
         normal.min(Duration::from_millis(COLD_RAMP_LOOKUP_MEDIUM_MS))
     } else {
         normal
@@ -136,6 +146,9 @@ pub struct DiscoveryServer {
     /// the `eth` ENR entry goes stale the moment the chain crosses a fork, and geth's
     /// dial-candidate filter (`NewNodeFilter`) drops us outright.
     pub(crate) fork_id: watch::Receiver<Option<ForkId>>,
+    /// Cached `(fetched_at, completion)` for `peer_table.target_peers_completion()` so rapid
+    /// cold-ramp discovery ticks share 1 actor RPC/sec instead of 30+/sec.
+    pub(crate) cached_peer_completion: Option<(std::time::Instant, f64)>,
 }
 
 impl std::fmt::Debug for DiscoveryServer {
@@ -209,6 +222,7 @@ impl DiscoveryServer {
             discv5,
             shared_local_node,
             fork_id,
+            cached_peer_completion: None,
         };
 
         // Ping discv4 bootnodes
@@ -433,9 +447,8 @@ impl DiscoveryServer {
         self.peer_table.prune_table()?;
         if let Some(discv4) = &mut self.discv4 {
             let expiration = Duration::from_secs(crate::discv4::server::EXPIRATION_SECONDS);
-            discv4
-                .pending_find_node
-                .retain(|_, sent_at| sent_at.elapsed() < expiration);
+            let bond_ttl = Duration::from_secs(12 * 60 * 60);
+            discv4.prune_expired(expiration, crate::discv4::server::DISCV4_PING_TTL, bond_ttl);
         }
         if let Some(discv5) = &mut self.discv5 {
             discv5.cleanup_stale_entries();
@@ -493,12 +506,29 @@ impl DiscoveryServer {
         guard.record = self.local_node_record.clone();
     }
 
-    pub(crate) async fn get_lookup_interval(&self) -> Duration {
-        let peer_completion = self
-            .peer_table
-            .target_peers_completion()
-            .await
-            .unwrap_or_default();
+    pub(crate) async fn get_cached_peer_completion(&mut self) -> f64 {
+        let now = std::time::Instant::now();
+        if let Some((fetched_at, cached)) = self.cached_peer_completion
+            && now.saturating_duration_since(fetched_at) < PEER_COMPLETION_CACHE_TTL
+        {
+            return cached;
+        }
+        let fresh = sanitize_peer_completion(
+            self.peer_table
+                .target_peers_completion()
+                .await
+                .unwrap_or(1.0),
+        );
+        self.cached_peer_completion = Some((now, fresh));
+        fresh
+    }
+
+    pub(crate) async fn is_cold_ramp_active(&mut self) -> bool {
+        self.get_cached_peer_completion().await < COLD_RAMP_COMPLETION_THRESHOLD
+    }
+
+    pub(crate) async fn get_lookup_interval(&mut self) -> Duration {
+        let peer_completion = self.get_cached_peer_completion().await;
         discovery_lookup_interval_for_completion(peer_completion)
     }
     /// Republish the ENR when the network layer reports a new fork id.
@@ -586,6 +616,7 @@ impl DiscoveryServer {
             // Tests drive the ENR directly; there is no publisher to listen to. The
             // sender is dropped, so `has_changed` errs and the refresh is a no-op.
             fork_id: watch::channel(None).1,
+            cached_peer_completion: None,
         }
     }
 }
@@ -637,6 +668,7 @@ mod tests {
             // No publisher in these tests; the dropped sender makes refresh a no-op.
             fork_id: tokio::sync::watch::channel(None).1,
             shared_local_node,
+            cached_peer_completion: None,
         }
     }
 
