@@ -18910,7 +18910,7 @@ fn flush_block_data(
             tx.put(
                 RECEIPTS_V2,
                 &receipt_key(&hash, index as u64),
-                &receipt.encode_to_vec(),
+                &receipt.encode_storage(),
             )?;
         }
         max_number = max_number.max(b.number);
@@ -40390,5 +40390,192 @@ mod durable_head_tests {
             store.durable_canonical_head_hash().await.unwrap(),
             Some(new_head)
         );
+    }
+
+    /// Regression test: deferred `flush_block_data` must persist receipts into `RECEIPTS_V2`
+    /// using `Receipt::encode_storage()` (NOT `encode_to_vec()`), preserving EIP-8141 frame
+    /// receipt top-level `succeeded` and aggregated `logs` identically to synchronous writes
+    /// across `get_receipt`, `get_receipts_for_block`, and `scan_block_logs_sync`.
+    #[tokio::test]
+    async fn deferred_flush_block_data_uses_receipt_encode_storage_for_frame_receipts() {
+        use ethrex_common::types::{
+            FRAME_RECEIPT_STATUS_FAILURE, FRAME_RECEIPT_STATUS_SUCCESS, FrameReceipt, Log, Receipt,
+            TxType,
+        };
+
+        let log_a = Log {
+            address: Address::from_low_u64_be(0x11),
+            topics: vec![H256::repeat_byte(0xAA)],
+            data: Bytes::from_static(b"frame-log-a"),
+        };
+        let log_b = Log {
+            address: Address::from_low_u64_be(0x22),
+            topics: vec![H256::repeat_byte(0xBB), H256::repeat_byte(0xCC)],
+            data: Bytes::from_static(b"frame-log-b"),
+        };
+        let log_eip1559 = Log {
+            address: Address::from_low_u64_be(0x33),
+            topics: vec![H256::repeat_byte(0xDD)],
+            data: Bytes::from_static(b"eip1559-log"),
+        };
+
+        let frame_ok = Receipt {
+            tx_type: TxType::Frame,
+            succeeded: true,
+            cumulative_gas_used: 42_000,
+            logs: vec![log_a.clone(), log_b.clone()],
+            payer: Some(Address::from_low_u64_be(0x99)),
+            frame_receipts: Some(vec![
+                FrameReceipt {
+                    status: FRAME_RECEIPT_STATUS_SUCCESS,
+                    gas_used: 21_000,
+                    logs: vec![log_a.clone()],
+                },
+                FrameReceipt {
+                    status: FRAME_RECEIPT_STATUS_SUCCESS,
+                    gas_used: 21_000,
+                    logs: vec![log_b.clone()],
+                },
+            ]),
+        };
+        let frame_failed = Receipt {
+            tx_type: TxType::Frame,
+            succeeded: false,
+            cumulative_gas_used: 63_000,
+            logs: vec![log_a.clone()],
+            payer: Some(Address::from_low_u64_be(0x77)),
+            frame_receipts: Some(vec![
+                FrameReceipt {
+                    status: FRAME_RECEIPT_STATUS_SUCCESS,
+                    gas_used: 15_000,
+                    logs: vec![log_a],
+                },
+                FrameReceipt {
+                    status: FRAME_RECEIPT_STATUS_FAILURE,
+                    gas_used: 6_000,
+                    logs: vec![],
+                },
+            ]),
+        };
+        let eip1559 = Receipt::new(TxType::EIP1559, true, 84_000, vec![log_eip1559]);
+        let receipts = vec![frame_ok, frame_failed, eip1559];
+
+        // Sanity check: for EIP-8141 frame receipts, `encode_storage` strictly differs from
+        // `encode_to_vec` (which omits top-level `succeeded` and aggregated `logs`).
+        assert_ne!(receipts[0].encode_storage(), receipts[0].encode_to_vec());
+        assert_ne!(receipts[1].encode_storage(), receipts[1].encode_to_vec());
+
+        let header = BlockHeader {
+            number: 1,
+            parent_hash: H256::zero(),
+            state_root: H256::from_low_u64_be(1),
+            ..Default::default()
+        };
+        let block_hash = header.hash();
+        let block = Block::new(header, Default::default());
+
+        // Store A: persisted through deferred `flush_block_data`.
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let store_a = Store::from_backend_for_test(
+            Arc::new(InMemoryBackend::open().expect("open mem a")),
+            dir_a.path(),
+        )
+        .expect("store a");
+        store_a
+            .block_data_buffer
+            .write()
+            .expect("lock buffer")
+            .insert(block.clone(), receipts.clone(), vec![]);
+        store_a
+            .flush_block_data_for_test()
+            .expect("flush_block_data");
+        // Verify the block was evicted from the in-memory buffer so reads hit `RECEIPTS_V2`.
+        assert!(
+            store_a
+                .block_data_buffer
+                .read()
+                .expect("read buffer")
+                .get_receipts(&block_hash)
+                .is_none(),
+            "block must be evicted from block_data_buffer after flush_block_data"
+        );
+        store_a
+            .forkchoice_update(vec![(1, block_hash)], 1, block_hash, None, None)
+            .await
+            .expect("fcu a");
+
+        // Store B: persisted through synchronous `add_receipts`.
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+        let store_b = Store::from_backend_for_test(
+            Arc::new(InMemoryBackend::open().expect("open mem b")),
+            dir_b.path(),
+        )
+        .expect("store b");
+        store_b.add_block(block).await.expect("add_block b");
+        store_b
+            .add_receipts(block_hash, receipts.clone())
+            .await
+            .expect("add_receipts b");
+        store_b
+            .forkchoice_update(vec![(1, block_hash)], 1, block_hash, None, None)
+            .await
+            .expect("fcu b");
+
+        // 1. Raw `RECEIPTS_V2` bytes on disk must match `encode_storage()` bit-for-bit.
+        let view_a = store_a.backend.begin_read().expect("begin_read a");
+        let view_b = store_b.backend.begin_read().expect("begin_read b");
+        for (idx, expected_receipt) in receipts.iter().enumerate() {
+            let key = receipt_key(&block_hash, idx as u64);
+            let raw_a = view_a
+                .get(RECEIPTS_V2, &key)
+                .expect("get raw a")
+                .expect("receipt present in store a");
+            let raw_b = view_b
+                .get(RECEIPTS_V2, &key)
+                .expect("get raw b")
+                .expect("receipt present in store b");
+            assert_eq!(raw_a, expected_receipt.encode_storage());
+            assert_eq!(raw_a, raw_b);
+        }
+
+        // 2. `get_receipt` round-trips every receipt identically to synchronous writes.
+        for (idx, expected) in receipts.iter().enumerate() {
+            let got_a = store_a
+                .get_receipt(1, idx as u64)
+                .await
+                .expect("get_receipt a")
+                .expect("receipt a present");
+            let got_b = store_b
+                .get_receipt(1, idx as u64)
+                .await
+                .expect("get_receipt b")
+                .expect("receipt b present");
+            assert_eq!(&got_a, expected);
+            assert_eq!(got_a, got_b);
+        }
+
+        // 3. `get_receipts_for_block` and `scan_block_logs_sync` match bit-for-bit.
+        let all_a = store_a
+            .get_receipts_for_block(&block_hash)
+            .await
+            .expect("get_receipts_for_block a");
+        let all_b = store_b
+            .get_receipts_for_block(&block_hash)
+            .await
+            .expect("get_receipts_for_block b");
+        assert_eq!(all_a, receipts);
+        assert_eq!(all_a, all_b);
+
+        let logs_a = store_a
+            .scan_block_logs_sync(&block_hash, |_, _| true)
+            .expect("scan_block_logs_sync a");
+        let logs_b = store_b
+            .scan_block_logs_sync(&block_hash, |_, _| true)
+            .expect("scan_block_logs_sync b");
+        // `scan_storage_logs` omits logs of failed receipts (`frame_failed` has `succeeded == false`),
+        // so `frame_ok` (2 logs) + `eip1559` (1 log) = 3 matched logs.
+        assert_eq!(logs_a.0, receipts.len());
+        assert_eq!(logs_a.1.len(), 3);
+        assert_eq!(logs_a, logs_b);
     }
 }
