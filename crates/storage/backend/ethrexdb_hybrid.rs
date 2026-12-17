@@ -1,7 +1,11 @@
-//! Hybrid storage for EthrexDB live state and RocksDB archival data.
+//! Hybrid storage for EthrexDB live state and a pluggable
+//! [`crate::backend::chain_history::ChainHistoryStore`] archival sidecar.
 //!
 //! Snap sync builds a scratch trie and streams verified state into a staged
-//! Format v6 database. Headers, bodies, receipts and bytecode stay in RocksDB.
+//! Format v6 database. Headers, bodies, receipts, and metadata live behind the
+//! zero-overhead [`crate::backend::chain_history::ChainHistoryStore`] trait boundary
+//! (defaulting to [`crate::backend::chain_history::RocksDbChainHistory`] with static dispatch;
+//! see `docs/developers/storage/rocksdb_removal_plan.md` for Stage 2 pure-Rust replacement).
 //! Linux uses buffered io_uring by default. Set `ETHREXDB_IO_BACKEND` to
 //! `uring-direct` or `posix` to override it.
 
@@ -32,9 +36,11 @@ use crate::api::{
     SstFilterProbe, StagedInlineMerkleV2Pivot, StorageBackend, StorageLockedView, StorageReadView,
     StorageWriteBatch, V2CommitOutput,
 };
+use crate::backend::chain_history::{ChainHistoryStore, RocksDbChainHistory};
 use crate::backend::ira_arena::{
     IraArenaConfig, IraPinMetrics, IraReadArena, ira_arena_enabled, ira_telemetry_enabled,
 };
+#[cfg(test)]
 use crate::backend::rocksdb::RocksDBBackend;
 use crate::error::StoreError;
 use crate::store::{FLUSHED_UPTO_KEY, chain_data_key, decode_block_number};
@@ -276,10 +282,10 @@ fn remove_file_if_exists(path: &Path) -> Result<(), StoreError> {
     }
 }
 
-fn read_rocks_durable_canonical_head(
-    rocks: &RocksDBBackend,
+fn read_history_durable_canonical_head<H: ChainHistoryStore>(
+    history: &H,
 ) -> Result<Option<(u64, ethrex_common::H256)>, StoreError> {
-    let view = rocks.begin_read()?;
+    let view = history.begin_read()?;
     let Some(latest_bytes) = view.get(
         CHAIN_DATA,
         &chain_data_key(ChainDataIndex::LatestBlockNumber),
@@ -386,14 +392,14 @@ fn validate_ethrexdb_file_head(
     }
 }
 
-/// Returns `true` iff `(block_number, block_hash)` is currently canonical in RocksDB durable
-/// metadata (`<= LatestBlockNumber` and matching `CANONICAL_BLOCK_HASHES`).
-fn is_block_canonical_in_rocks(
-    rocks: &RocksDBBackend,
+/// Returns `true` iff `(block_number, block_hash)` is currently canonical in the sidecar's
+/// durable metadata (`<= LatestBlockNumber` and matching `CANONICAL_BLOCK_HASHES`).
+fn is_block_canonical_in_history<H: ChainHistoryStore>(
+    history: &H,
     block_number: u64,
     block_hash: ethrex_common::H256,
 ) -> Result<bool, StoreError> {
-    let Some((head_num, head_hash)) = read_rocks_durable_canonical_head(rocks)? else {
+    let Some((head_num, head_hash)) = read_history_durable_canonical_head(history)? else {
         return Ok(false);
     };
     if block_number > head_num {
@@ -402,7 +408,7 @@ fn is_block_canonical_in_rocks(
     if block_number == head_num {
         return Ok(head_hash == block_hash);
     }
-    let view = rocks.begin_read()?;
+    let view = history.begin_read()?;
     let canon = view
         .get(CANONICAL_BLOCK_HASHES, &block_number.to_le_bytes())?
         .and_then(|bytes| ethrex_common::H256::decode(&bytes).ok());
@@ -410,11 +416,11 @@ fn is_block_canonical_in_rocks(
 }
 
 /// Returns `true` iff the live in-memory `state_store` genuinely holds `manifest`'s target block
-/// or a canonical RocksDB descendant of it — preventing an abandoned competing pivot from ever
-/// masquerading as a committed installation when RocksDB already happens to hold the target block.
-fn live_state_matches_committed_manifest(
+/// or a canonical descendant of it — preventing an abandoned competing pivot from ever
+/// masquerading as a committed installation when the sidecar already holds the target block.
+fn live_state_matches_committed_manifest<H: ChainHistoryStore>(
     state_store: &EthrexStateStore,
-    rocks: &RocksDBBackend,
+    history: &H,
     manifest: &PivotInstallManifest,
 ) -> Result<bool, StoreError> {
     let db = state_store.database();
@@ -434,8 +440,8 @@ fn live_state_matches_committed_manifest(
         return Ok(true);
     }
     if live_durable.number > target.number {
-        return is_block_canonical_in_rocks(
-            rocks,
+        return is_block_canonical_in_history(
+            history,
             live_durable.number,
             ethrex_common::H256::from(live_durable.hash.0),
         );
@@ -444,16 +450,16 @@ fn live_state_matches_committed_manifest(
 }
 
 /// Returns `true` iff the pivot installation described by `manifest` has already been durably
-/// committed to RocksDB canonical metadata — either RocksDB's canonical head is still at the
+/// committed to canonical sidecar metadata — either the sidecar's canonical head is still at the
 /// pivot block itself, or FullSync has already advanced canonical metadata beyond the pivot while
 /// keeping the pivot block as a committed, non-stashed canonical ancestor.
-fn is_pivot_manifest_committed(
-    rocks: &RocksDBBackend,
+fn is_pivot_manifest_committed<H: ChainHistoryStore>(
+    history: &H,
     manifest: &PivotInstallManifest,
 ) -> Result<bool, StoreError> {
-    let view = rocks.begin_read()?;
+    let view = history.begin_read()?;
     // Snap canonical publication atomically deletes `SNAP_RECOVERY_IN_PROGRESS_KEY` in the same
-    // RocksDB write batch. While that marker is still present on disk, this pivot installation
+    // sidecar write batch. While that marker is still present on disk, this pivot installation
     // has NOT committed — even if `target_block_number` was already a canonical ancestor.
     if view
         .get(MISC_VALUES, crate::store::SNAP_RECOVERY_IN_PROGRESS_KEY)?
@@ -461,17 +467,17 @@ fn is_pivot_manifest_committed(
     {
         return Ok(false);
     }
-    let rocks_head = read_rocks_durable_canonical_head(rocks)?;
+    let history_head = read_history_durable_canonical_head(history)?;
     if let Some((pre_num, pre_hash)) = manifest.pre_install_rocks_head
         && pre_num > manifest.target_block_number
-        && rocks_head == Some((pre_num, ethrex_common::H256::from(pre_hash)))
+        && history_head == Some((pre_num, ethrex_common::H256::from(pre_hash)))
     {
-        // RocksDB is still at the exact higher canonical head from before this installation;
+        // Sidecar is still at the exact higher canonical head from before this installation;
         // a rewind to `target_block_number` never committed.
         return Ok(false);
     }
     let target_hash = ethrex_common::H256::from(manifest.target_block_hash);
-    match rocks_head {
+    match history_head {
         Some((head_num, head_hash)) if head_num == manifest.target_block_number => {
             Ok(head_hash == target_hash)
         }
@@ -504,9 +510,9 @@ fn path_try_exists(path: &Path, context: &str) -> Result<bool, StoreError> {
         .map_err(|e| StoreError::Custom(format!("{context} {}: {e}", path.display())))
 }
 
-fn try_reconcile_committed_pivot_manifest(
+fn try_reconcile_committed_pivot_manifest<H: ChainHistoryStore>(
     dir: &Path,
-    rocks: &RocksDBBackend,
+    history: &H,
     live_state: Option<&EthrexStateStore>,
 ) -> Result<bool, StoreError> {
     let manifest_path = pivot_manifest_path(dir);
@@ -525,19 +531,19 @@ fn try_reconcile_committed_pivot_manifest(
     };
     let manifest: PivotInstallManifest = serde_json::from_slice(&raw)
         .map_err(|e| StoreError::Custom(format!("parse pivot manifest: {e}")))?;
-    if !is_pivot_manifest_committed(rocks, &manifest)? {
+    if !is_pivot_manifest_committed(history, &manifest)? {
         return Ok(false);
     }
     if let Some(state_store) = live_state
-        && !live_state_matches_committed_manifest(state_store, rocks, &manifest)?
+        && !live_state_matches_committed_manifest(state_store, history, &manifest)?
     {
         return Ok(false);
     }
     let prev_path = prev_state_path(dir);
-    // Fsync RocksDB's WAL containing the canonical FCU and `flushed_upto` marker BEFORE removing
-    // either recovery file so power loss can never lose RocksDB's canonical commit while leaving
+    // Fsync the sidecar WAL containing the canonical FCU and `flushed_upto` marker BEFORE removing
+    // either recovery file so power loss can never lose canonical commit metadata while leaving
     // neither manifest nor `.prev` available.
-    rocks.sync_wal()?;
+    history.sync_wal()?;
     info!(
         target_block = manifest.target_block_number,
         target_hash = %ethrex_common::H256::from(manifest.target_block_hash),
@@ -549,9 +555,9 @@ fn try_reconcile_committed_pivot_manifest(
     Ok(true)
 }
 
-fn recover_incomplete_pivot_installation(
+fn recover_incomplete_pivot_installation<H: ChainHistoryStore>(
     dir: &Path,
-    rocks: &RocksDBBackend,
+    history: &H,
 ) -> Result<(), StoreError> {
     // Clean up any leftover temporary manifest or backup copy files from a crash mid-write using
     // the exact shared numeric predicate so unrelated operator files are NEVER deleted.
@@ -600,19 +606,19 @@ fn recover_incomplete_pivot_installation(
     let manifest: PivotInstallManifest = serde_json::from_slice(&raw)
         .map_err(|e| StoreError::Custom(format!("parse pivot manifest: {e}")))?;
 
-    let rocks_head = read_rocks_durable_canonical_head(rocks)?;
+    let history_head = read_history_durable_canonical_head(history)?;
     let target_hash = ethrex_common::H256::from(manifest.target_block_hash);
-    let rocks_reached_target = is_pivot_manifest_committed(rocks, &manifest)?;
+    let history_reached_target = is_pivot_manifest_committed(history, &manifest)?;
     let target_block = BlockId {
         number: manifest.target_block_number,
         hash: H256(manifest.target_block_hash),
         state_root: H256(manifest.target_state_root),
     };
-    // P0-1: Never accept a manifest as committed solely because RocksDB already names the target
-    // block (e.g., after an abandoned competing pivot A left a pending manifest and a retry staged
-    // already-canonical target B and crashed before rename). Positively verify that the live
+    // P0-1: Never accept a manifest as committed solely because the sidecar already names the
+    // target block (e.g., after an abandoned competing pivot A left a pending manifest and a retry
+    // staged already-canonical target B and crashed before rename). Positively verify that the live
     // `ethrexdb.dat` file itself actually holds `target_block`.
-    let live_matches_target = if rocks_reached_target
+    let live_matches_target = if history_reached_target
         && path_try_exists(
             &live_path,
             "stat live ethrexdb during completed pivot verification",
@@ -625,8 +631,8 @@ fn recover_incomplete_pivot_installation(
         false
     };
 
-    if rocks_reached_target && live_matches_target {
-        rocks.sync_wal()?;
+    if history_reached_target && live_matches_target {
+        history.sync_wal()?;
         info!(
             target_block = manifest.target_block_number,
             target_hash = %target_hash,
@@ -642,7 +648,7 @@ fn recover_incomplete_pivot_installation(
     warn!(
         target_block = manifest.target_block_number,
         target_hash = %target_hash,
-        rocks_head = ?rocks_head,
+        rocks_head = ?history_head,
         phase = %manifest.phase,
         "Recovering incomplete pivot installation: RocksDB did not reach target; restoring previous ethrexdb generation"
     );
@@ -2258,8 +2264,18 @@ fn ensure_code_slab_path_outside_datadir_conflicts(
     Ok(())
 }
 
+const CODE_SLAB_PATH_META_KEY: &[u8] = b"ethrexdb_code_slab_path_v1";
+const MANAGED_CODE_SLAB_SENTINEL: &str = "@datadir/code.slab";
+const CHECKPOINT_MANAGED_CODE_SLAB_SENTINEL: &str = "@checkpoint/code.slab";
+
 /// `--authrpc.jwtsecret`, `node.key`, or `--ipcpath` before any destructive transition.
 pub(crate) fn configured_external_code_slab_paths(
+    datadir: &Path,
+) -> Result<Vec<PathBuf>, StoreError> {
+    configured_external_code_slab_paths_for::<RocksDbChainHistory>(datadir)
+}
+
+pub(crate) fn configured_external_code_slab_paths_for<H: ChainHistoryStore>(
     datadir: &Path,
 ) -> Result<Vec<PathBuf>, StoreError> {
     let mut slab_bases: Vec<PathBuf> = Vec::new();
@@ -2287,58 +2303,25 @@ pub(crate) fn configured_external_code_slab_paths(
         slab_bases.push(normalized);
     }
 
-    // Also inspect any persisted external CodeSlab path in RocksDB metadata so restarts without
+    // Also inspect any persisted external CodeSlab path in sidecar metadata so restarts without
     // `ETHREXDB_CODE_SLAB_PATH` set still cross-check persisted external slab/index collisions.
-    // Propagate operational filesystem, RocksDB I/O, and UTF-8 decode errors (failing closed),
-    // tolerating only genuine structural RocksDB corruption/missing-manifest remnants (via the
-    // shared filename-aware classifier) so separately authorized corruption/interrupted-wipe
-    // recovery remains reachable.
-    let has_current = datadir.join("CURRENT").try_exists().map_err(|e| {
-        StoreError::Custom(format!(
-            "failed to stat {}/CURRENT while checking persisted CodeSlab path: {e}",
-            datadir.display()
-        ))
-    })?;
-    if has_current {
-        match RocksDBBackend::open_read_only(datadir) {
-            Ok(rocks) => {
-                let view = rocks.begin_snapshot_read()?;
-                match view.get(MISC_VALUES, b"ethrexdb_code_slab_path_v1") {
-                    Ok(Some(raw)) => {
-                        let s = String::from_utf8(raw).map_err(|err| {
-                            StoreError::Custom(format!(
-                                "invalid UTF-8 in persisted CodeSlab path: {err}"
-                            ))
-                        })?;
-                        if s != "@datadir/code.slab" && s != "@checkpoint/code.slab" {
-                            if s.trim().is_empty() {
-                                return Err(StoreError::Custom(
-                                    "persisted CodeSlab path metadata is empty or whitespace-only"
-                                        .to_string(),
-                                ));
-                            }
-                            let normalized = normalize(&s)?;
-                            ensure_code_slab_path_outside_datadir_conflicts(
-                                datadir,
-                                &s,
-                                &normalized,
-                            )?;
-                            slab_bases.push(normalized);
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        if !crate::is_rocksdb_structural_remnant_error(&e) {
-                            return Err(e);
-                        }
-                    }
-                }
+    // Operational filesystem/I/O and UTF-8 decode errors fail closed; structural remnant errors
+    // return `Ok(None)` so separately authorized corruption/interrupted-wipe recovery stays reachable.
+    if let Some(raw) =
+        H::read_metadata_value_readonly(datadir, MISC_VALUES, CODE_SLAB_PATH_META_KEY)?
+    {
+        let s = String::from_utf8(raw).map_err(|err| {
+            StoreError::Custom(format!("invalid UTF-8 in persisted CodeSlab path: {err}"))
+        })?;
+        if s != MANAGED_CODE_SLAB_SENTINEL && s != CHECKPOINT_MANAGED_CODE_SLAB_SENTINEL {
+            if s.trim().is_empty() {
+                return Err(StoreError::Custom(
+                    "persisted CodeSlab path metadata is empty or whitespace-only".to_string(),
+                ));
             }
-            Err(e) => {
-                if !crate::is_rocksdb_structural_remnant_error(&e) {
-                    return Err(e);
-                }
-            }
+            let normalized = normalize(&s)?;
+            ensure_code_slab_path_outside_datadir_conflicts(datadir, &s, &normalized)?;
+            slab_bases.push(normalized);
         }
     }
 
@@ -3038,9 +3021,9 @@ struct PendingPrevStore {
     sealed_rollback_floor: u64,
 }
 
-pub struct EthrexDbHybridBackend {
+pub struct EthrexDbHybridBackend<H: ChainHistoryStore = RocksDbChainHistory> {
     dir: PathBuf,
-    rocks: Arc<RocksDBBackend>,
+    history: Arc<H>,
     state_store: ArcSwap<EthrexStateStore>,
     /// Strict global lock hierarchy (never acquire out of order):
     /// `fcu_lock` (async) -> `fcu_commit_lock` (async) -> `swap_lock` -> `ckpt_lock` ->
@@ -3088,13 +3071,13 @@ pub struct EthrexDbHybridBackend {
     auto_sflt: Arc<AutoSfltCoordinator>,
 }
 
-impl Drop for EthrexDbHybridBackend {
+impl<H: ChainHistoryStore> Drop for EthrexDbHybridBackend<H> {
     fn drop(&mut self) {
         self.auto_sflt.join_after_shutdown();
     }
 }
 
-impl fmt::Debug for EthrexDbHybridBackend {
+impl<H: ChainHistoryStore> fmt::Debug for EthrexDbHybridBackend<H> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let store = self.state_store();
         f.debug_struct("EthrexDbHybridBackend")
@@ -3199,10 +3182,39 @@ fn next_ira_cold_recommended(
     }
 }
 
-impl EthrexDbHybridBackend {
+impl EthrexDbHybridBackend<RocksDbChainHistory> {
+    pub fn open(path: impl AsRef<Path>, block_cache_size: usize) -> Result<Self, StoreError> {
+        Self::open_with_history(path, block_cache_size)
+    }
+
+    #[cfg(test)]
+    fn open_with_code_slab_env(
+        path: &Path,
+        block_cache_size: usize,
+        code_slab_env: Option<String>,
+        env_code_slab_path_raw: Option<String>,
+    ) -> Result<Self, StoreError> {
+        Self::open_with_history_and_code_slab_env(
+            path,
+            block_cache_size,
+            code_slab_env,
+            env_code_slab_path_raw,
+        )
+    }
+}
+
+impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
     #[inline]
     fn state_store(&self) -> Arc<EthrexStateStore> {
         self.state_store.load_full()
+    }
+
+    /// Accesses the plugged-in [`ChainHistoryStore`] archival sidecar (test-only to preserve
+    /// hybrid routing encapsulation).
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn history_store(&self) -> &H {
+        &self.history
     }
 
     /// Snapshot of the currently attached 1-hop `.lidx` leaf directory (`None` if inactive).
@@ -3215,10 +3227,18 @@ impl EthrexDbHybridBackend {
         self.state_store().database().storage_filter_stats()
     }
 
-    pub fn open(path: impl AsRef<Path>, block_cache_size: usize) -> Result<Self, StoreError> {
+    /// Opens an `EthrexDbHybridBackend` paired with a [`ChainHistoryStore`] implementation
+    /// opened exclusively against `path` via [`ChainHistoryStore::open_archival_sidecar`].
+    ///
+    /// Exclusive datadir ownership is enforced before any pivot crash recovery or staging
+    /// cleanup runs on `path`.
+    pub fn open_with_history(
+        path: impl AsRef<Path>,
+        block_cache_size: usize,
+    ) -> Result<Self, StoreError> {
         let code_slab_env = std::env::var("ETHREXDB_CODE_SLAB").ok();
         let env_code_slab_path_raw = std::env::var("ETHREXDB_CODE_SLAB_PATH").ok();
-        Self::open_with_code_slab_env(
+        Self::open_with_history_and_code_slab_env(
             path.as_ref(),
             block_cache_size,
             code_slab_env,
@@ -3226,22 +3246,37 @@ impl EthrexDbHybridBackend {
         )
     }
 
-    fn open_with_code_slab_env(
+    fn open_with_history_and_code_slab_env(
         path: &Path,
         block_cache_size: usize,
         code_slab_env: Option<String>,
         env_code_slab_path_raw: Option<String>,
     ) -> Result<Self, StoreError> {
+        let history_cold_cache = (block_cache_size / 8).clamp(8 * 1024 * 1024, 64 * 1024 * 1024);
+        let history = Arc::new(H::open_archival_sidecar(path, history_cold_cache)?);
+        Self::open_with_owned_history_and_code_slab_env(
+            path,
+            history,
+            history_cold_cache,
+            code_slab_env,
+            env_code_slab_path_raw,
+        )
+    }
+
+    /// Internal constructor used once `history` already holds exclusive ownership of `path`
+    /// (and by unit tests injecting an isolated temporary-dir test `ChainHistoryStore`).
+    fn open_with_owned_history_and_code_slab_env(
+        path: &Path,
+        history: Arc<H>,
+        history_cold_cache: usize,
+        code_slab_env: Option<String>,
+        env_code_slab_path_raw: Option<String>,
+    ) -> Result<Self, StoreError> {
         let dir = path.to_path_buf();
-        let rocks_cold_cache = (block_cache_size / 8).clamp(8 * 1024 * 1024, 64 * 1024 * 1024);
-        let rocks = Arc::new(RocksDBBackend::open_archival_sidecar(
-            &dir,
-            rocks_cold_cache,
-        )?);
-        rocks.drop_obsolete_cfs(&dir);
+        history.drop_obsolete_cfs(&dir);
         // Safe to recover any incomplete pivot installation and remove leftover staging files
-        // once RocksDB holds the exclusive datadir LOCK.
-        recover_incomplete_pivot_installation(&dir, &rocks)?;
+        // once the archival sidecar holds any exclusive datadir lock.
+        recover_incomplete_pivot_installation(&dir, &*history)?;
         cleanup_stale_staging_files(&dir);
 
         // Cap default EthrexDB page cache from cgroup/host RAM so 32 GiB SIGMA nodes stay around
@@ -3290,9 +3325,8 @@ impl EthrexDbHybridBackend {
         let state_path = dir.join(ETHREXDB_STATE_FILENAME);
         let existed = state_path.exists();
         if !existed {
-            let has_legacy_rocks_state =
-                rocks.begin_read()?.get(ACCOUNT_TRIE_NODES, &[])?.is_some();
-            if has_legacy_rocks_state {
+            let has_legacy_state = history.has_legacy_state_trie()?;
+            if has_legacy_state {
                 return Err(StoreError::Custom(format!(
                     "refusing to open existing RocksDB state datadir {} with EthrexDB hybrid backend ({} is absent); start with a fresh datadir",
                     dir.display(),
@@ -3354,9 +3388,6 @@ impl EthrexDbHybridBackend {
             std::mem::forget(snap);
         }
 
-        const CODE_SLAB_PATH_META_KEY: &[u8] = b"ethrexdb_code_slab_path_v1";
-        const MANAGED_CODE_SLAB_SENTINEL: &str = "@datadir/code.slab";
-        const CHECKPOINT_MANAGED_CODE_SLAB_SENTINEL: &str = "@checkpoint/code.slab";
         let managed_code_path = dir.join(ETHREXDB_CODE_FILENAME);
         let normalize_slab_path = |p: PathBuf| -> Result<PathBuf, StoreError> {
             if p.is_absolute() {
@@ -3372,7 +3403,7 @@ impl EthrexDbHybridBackend {
                     })
             }
         };
-        let persisted_code_slab: Option<(PathBuf, bool)> = rocks
+        let persisted_code_slab: Option<(PathBuf, bool)> = history
             .begin_read()?
             .get(MISC_VALUES, CODE_SLAB_PATH_META_KEY)?
             .map(|raw| -> Result<(PathBuf, bool), StoreError> {
@@ -3471,7 +3502,7 @@ impl EthrexDbHybridBackend {
                         })?
                         .to_string()
                 };
-                let mut tx = rocks.begin_write()?;
+                let mut tx = history.begin_write()?;
                 tx.put(MISC_VALUES, CODE_SLAB_PATH_META_KEY, meta_value.as_bytes())?;
                 tx.commit()?;
             }
@@ -3493,7 +3524,7 @@ impl EthrexDbHybridBackend {
             eff_row_bytes,
             eff_og_bytes,
             storage_row_cache_bytes = ?storage_row_cache_bytes,
-            rocks_cold_cache_bytes = rocks_cold_cache,
+            rocks_cold_cache_bytes = history_cold_cache,
             async_ckpt,
             checkpoint_lag,
             pin_base_snapshot,
@@ -3516,7 +3547,7 @@ impl EthrexDbHybridBackend {
 
         Ok(Self {
             dir,
-            rocks,
+            history,
             state_store: ArcSwap::new(state_store),
             swap_lock: Mutex::new(()),
             pub_fence,
@@ -3606,10 +3637,11 @@ impl EthrexDbHybridBackend {
         store: &EthrexStateStore,
         explicit_target: Option<ethrex_common::H256>,
     ) -> Result<Option<(u64, ethrex_common::H256)>, StoreError> {
-        let Some((head_num, head_hash)) = read_rocks_durable_canonical_head(&self.rocks)? else {
+        let Some((head_num, head_hash)) = read_history_durable_canonical_head(&*self.history)?
+        else {
             return Ok(None);
         };
-        let view = self.rocks.begin_read()?;
+        let view = self.history.begin_read()?;
         let candidate = if let Some(thash) = explicit_target {
             let header_key = thash.encode_to_vec();
             let Some(header_bytes) = view.get(HEADERS, &header_key)? else {
@@ -3689,7 +3721,7 @@ impl EthrexDbHybridBackend {
                 .map_err(|_| StoreError::LockError)?;
             let store = self.state_store();
             let manifest_clear =
-                try_reconcile_committed_pivot_manifest(&self.dir, &self.rocks, Some(&store))?;
+                try_reconcile_committed_pivot_manifest(&self.dir, &*self.history, Some(&store))?;
             if manifest_clear && let Ok(mut prev_slot) = self.pending_prev_store.lock() {
                 *prev_slot = None;
             }
@@ -3717,13 +3749,13 @@ impl EthrexDbHybridBackend {
         let _fence = self.pub_fence.acquire_shared()?;
         if flush_rocks {
             store.flush_code_slab().map_err(map_db_err)?;
-            self.rocks.flush()?;
+            self.history.flush()?;
         } else if selected.is_some() {
-            // Ensure CodeSlab and RocksDB WAL (canonical metadata + ACCOUNT_CODES) are fsynced
+            // Ensure CodeSlab and sidecar WAL (canonical metadata + ACCOUNT_CODES) are fsynced
             // BEFORE advancing EthrexDB's durable base so a power loss can never leave EthrexDB
-            // ahead of RocksDB or referencing missing bytecode.
+            // ahead of canonical metadata or referencing missing bytecode.
             store.flush_code_slab().map_err(map_db_err)?;
-            self.rocks.sync_wal()?;
+            self.history.sync_wal()?;
         }
 
         if let Some((tnum, thash)) = selected {
@@ -4168,10 +4200,10 @@ impl EthrexDbHybridBackend {
             let existing: PivotInstallManifest = serde_json::from_slice(&raw)
                 .map_err(|e| StoreError::Custom(format!("parse pending pivot manifest: {e}")))?;
             let live_store = self.state_store();
-            let existing_committed = is_pivot_manifest_committed(&self.rocks, &existing)?
-                && live_state_matches_committed_manifest(&live_store, &self.rocks, &existing)?;
+            let existing_committed = is_pivot_manifest_committed(&*self.history, &existing)?
+                && live_state_matches_committed_manifest(&live_store, &*self.history, &existing)?;
             if existing_committed {
-                self.rocks.sync_wal()?;
+                self.history.sync_wal()?;
                 remove_file_if_exists(&manifest_path)?;
                 // Clear any retained handle immediately once the prior manifest is removed so a
                 // subsequent `.prev` unlink or `fsync_dir` failure can never strand a stale handle.
@@ -4222,7 +4254,7 @@ impl EthrexDbHybridBackend {
             // at `durable_head().block`.
             let prev_head = self.state_store().database().durable_head().block;
             let pre_install_rocks_head =
-                read_rocks_durable_canonical_head(&self.rocks)?.map(|(n, h)| (n, h.0));
+                read_history_durable_canonical_head(&*self.history)?.map(|(n, h)| (n, h.0));
             let has_prev =
                 path_try_exists(&live_path, "stat live ethrexdb file before pivot backup")?;
             if has_prev {
@@ -4424,7 +4456,7 @@ impl EthrexDbHybridBackend {
                 *prev_slot = None;
             }
             drop(old_store);
-            self.rocks.sync_wal()?;
+            self.history.sync_wal()?;
             remove_file_if_exists(&pivot_manifest_path(&self.dir))?;
             remove_file_if_exists(&prev_path)?;
             fsync_dir(&self.dir)?;
@@ -4500,7 +4532,7 @@ impl StagedInlineMerkleV2Pivot for StagedEthrexDbPivot {
 }
 
 struct EthrexDbHybridReadView {
-    rocks_view: Arc<dyn StorageReadView>,
+    history_view: Arc<dyn StorageReadView>,
     state_snap: ReadSnapshot,
     code_slab: Option<Arc<CodeSlab>>,
     ira_enabled: bool,
@@ -4646,7 +4678,7 @@ impl StorageReadView for EthrexDbHybridReadView {
         {
             return Ok(Some(encode_raw_code_for_legacy_read(h, &raw)));
         }
-        self.rocks_view.get(table, key)
+        self.history_view.get(table, key)
     }
 
     fn get_pinned_with(
@@ -4676,7 +4708,7 @@ impl StorageReadView for EthrexDbHybridReadView {
             f(&encoded);
             return Ok(true);
         }
-        self.rocks_view.get_pinned_with(table, key, f)
+        self.history_view.get_pinned_with(table, key, f)
     }
 
     fn get_pinned_no_cache_with(
@@ -4691,7 +4723,7 @@ impl StorageReadView for EthrexDbHybridReadView {
         if table == ACCOUNT_CODES && self.code_slab.is_some() {
             return self.get_pinned_with(table, key, f);
         }
-        self.rocks_view.get_pinned_no_cache_with(table, key, f)
+        self.history_view.get_pinned_no_cache_with(table, key, f)
     }
 
     #[inline]
@@ -4852,7 +4884,7 @@ impl StorageReadView for EthrexDbHybridReadView {
         };
         match slab_res {
             Ok(Some(raw)) => Some(Ok(Some(raw))),
-            Ok(None) => match self.rocks_view.get(ACCOUNT_CODES, code_hash) {
+            Ok(None) => match self.history_view.get(ACCOUNT_CODES, code_hash) {
                 Ok(Some(encoded)) => match ethrex_rlp::decode::decode_bytes(&encoded) {
                     Ok((raw, _)) => Some(Ok(Some(Bytes::copy_from_slice(raw)))),
                     Err(e) => Some(Err(StoreError::RLPDecode(e))),
@@ -4889,8 +4921,8 @@ impl StorageReadView for EthrexDbHybridReadView {
                 .iter()
                 .map(|&i| code_hashes[i].as_slice())
                 .collect();
-            let rocks_res = self.rocks_view.multi_get(ACCOUNT_CODES, &missing_keys);
-            for (idx, res) in missing_indices.into_iter().zip(rocks_res) {
+            let fallback_res = self.history_view.multi_get(ACCOUNT_CODES, &missing_keys);
+            for (idx, res) in missing_indices.into_iter().zip(fallback_res) {
                 results[idx] = match res {
                     Ok(Some(encoded)) => ethrex_rlp::decode::decode_bytes(&encoded)
                         .map(|(raw, _)| Some(Bytes::copy_from_slice(raw)))
@@ -5041,14 +5073,14 @@ impl StorageReadView for EthrexDbHybridReadView {
                 let missing_keys: Vec<&[u8]> = missing_indices.iter().map(|&i| keys[i]).collect();
                 for (idx, res) in missing_indices
                     .into_iter()
-                    .zip(self.rocks_view.multi_get(table, &missing_keys))
+                    .zip(self.history_view.multi_get(table, &missing_keys))
                 {
                     results[idx] = res;
                 }
             }
             return results;
         }
-        self.rocks_view.multi_get(table, keys)
+        self.history_view.multi_get(table, keys)
     }
 
     fn multi_get_pinned_with(
@@ -5168,14 +5200,17 @@ impl StorageReadView for EthrexDbHybridReadView {
             }
             if !missing_indices.is_empty() {
                 let missing_keys: Vec<&[u8]> = missing_indices.iter().map(|&i| keys[i]).collect();
-                self.rocks_view
-                    .multi_get_pinned_with(table, &missing_keys, &mut |sub_idx, res| {
+                self.history_view.multi_get_pinned_with(
+                    table,
+                    &missing_keys,
+                    &mut |sub_idx, res| {
                         f(missing_indices[sub_idx], res);
-                    });
+                    },
+                );
             }
             return;
         }
-        self.rocks_view.multi_get_pinned_with(table, keys, f)
+        self.history_view.multi_get_pinned_with(table, keys, f)
     }
 
     fn warm_multi_get_until(
@@ -5224,7 +5259,7 @@ impl StorageReadView for EthrexDbHybridReadView {
             }
             return (hits.min(attempted), attempted, all_ok && !should_stop());
         }
-        self.rocks_view
+        self.history_view
             .warm_multi_get_until(table, keys, should_stop, attempted_counter)
     }
 
@@ -5264,7 +5299,7 @@ impl StorageReadView for EthrexDbHybridReadView {
             }
             return SpeculativeBatchResult::Completed(out);
         }
-        self.rocks_view.speculative_multi_get_until(
+        self.history_view.speculative_multi_get_until(
             table,
             keys,
             fill_cache,
@@ -5283,21 +5318,21 @@ impl StorageReadView for EthrexDbHybridReadView {
                 "prefix_iterator not supported on ethrexdb state table {table}"
             )));
         }
-        self.rocks_view.prefix_iterator(table, prefix)
+        self.history_view.prefix_iterator(table, prefix)
     }
 
     fn first_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
         if is_ethrexdb_state_table(table) {
             return Ok(None);
         }
-        self.rocks_view.first_key(table)
+        self.history_view.first_key(table)
     }
 
     fn last_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
         if is_ethrexdb_state_table(table) {
             return Ok(None);
         }
-        self.rocks_view.last_key(table)
+        self.history_view.last_key(table)
     }
 }
 
@@ -5314,7 +5349,7 @@ impl StorageLockedView for EthrexDbLockedView {
 }
 
 struct EthrexDbHybridWriteBatch {
-    rocks_tx: Box<dyn StorageWriteBatch + 'static>,
+    history_tx: Box<dyn StorageWriteBatch + 'static>,
     state_store: Arc<EthrexStateStore>,
     code_slab: Option<Arc<CodeSlab>>,
     staged_codes: Vec<(H256, Vec<u8>)>,
@@ -5467,7 +5502,7 @@ impl StorageWriteBatch for EthrexDbHybridWriteBatch {
             self.staged_codes.push((H256(h), raw_code.to_vec()));
             return Ok(());
         }
-        self.rocks_tx.put(table, key, value)
+        self.history_tx.put(table, key, value)
     }
 
     fn put_batch(
@@ -5490,14 +5525,14 @@ impl StorageWriteBatch for EthrexDbHybridWriteBatch {
             }
             return Ok(());
         }
-        self.rocks_tx.put_batch(table, batch)
+        self.history_tx.put_batch(table, batch)
     }
 
     fn delete(&mut self, table: &'static str, key: &[u8]) -> Result<(), StoreError> {
         if is_ethrexdb_state_table(table) {
             return self.stage_state_kv(key, None);
         }
-        self.rocks_tx.delete(table, key)
+        self.history_tx.delete(table, key)
     }
 
     fn delete_range(
@@ -5524,11 +5559,11 @@ impl StorageWriteBatch for EthrexDbHybridWriteBatch {
             }
             return Ok(());
         }
-        self.rocks_tx.delete_range(table, start, end)
+        self.history_tx.delete_range(table, start, end)
     }
 
     fn merge(&mut self, table: &'static str, key: &[u8], operand: &[u8]) -> Result<(), StoreError> {
-        self.rocks_tx.merge(table, key, operand)
+        self.history_tx.merge(table, key, operand)
     }
 
     fn commit(&mut self) -> Result<(), StoreError> {
@@ -5543,7 +5578,7 @@ impl StorageWriteBatch for EthrexDbHybridWriteBatch {
             slab.put_batch(&items).map_err(map_db_err)?;
             self.staged_codes.clear();
         }
-        self.rocks_tx.commit()?;
+        self.history_tx.commit()?;
         if !self.has_state_writes || self.state_store.database().is_format_v2() {
             return Ok(());
         }
@@ -5586,20 +5621,20 @@ impl StorageWriteBatch for EthrexDbHybridWriteBatch {
     }
 }
 
-impl StorageBackend for EthrexDbHybridBackend {
+impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
     fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
         if is_ethrexdb_state_table(table) {
             return Ok(());
         }
-        self.rocks.clear_table(table)
+        self.history.clear_table(table)
     }
 
     fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
         let store = self.state_store();
-        let rocks_view = self.rocks.begin_read()?;
+        let history_view = self.history.begin_read()?;
         let state_snap = store.database().begin_read(At::Head).map_err(map_db_err)?;
         Ok(Arc::new(EthrexDbHybridReadView {
-            rocks_view,
+            history_view,
             state_snap,
             code_slab: store.code_slab(),
             ira_enabled: false,
@@ -5657,7 +5692,7 @@ impl StorageBackend for EthrexDbHybridBackend {
             f(&len.to_be_bytes());
             return Ok(true);
         }
-        self.rocks.get_pinned_with(table, key, f)
+        self.history.get_pinned_with(table, key, f)
     }
 
     fn get_pinned_no_cache_with(
@@ -5672,7 +5707,7 @@ impl StorageBackend for EthrexDbHybridBackend {
         if table == ACCOUNT_CODES && self.state_store().code_slab().is_some() {
             return self.get_pinned_with(table, key, f);
         }
-        self.rocks.get_pinned_no_cache_with(table, key, f)
+        self.history.get_pinned_no_cache_with(table, key, f)
     }
 
     #[inline]
@@ -5703,9 +5738,9 @@ impl StorageBackend for EthrexDbHybridBackend {
         match self.state_store().get_code(H256(*code_hash)) {
             Ok(Some(raw)) => Some(Ok(Some(raw))),
             Ok(None) => {
-                // Fall back to RocksDB `ACCOUNT_CODES` so enabling CodeSlab on an existing
+                // Fall back to sidecar `ACCOUNT_CODES` so enabling CodeSlab on an existing
                 // hybrid database never hides previously persisted bytecodes.
-                let view = match self.rocks.begin_read() {
+                let view = match self.history.begin_read() {
                     Ok(v) => v,
                     Err(e) => return Some(Err(e)),
                 };
@@ -5727,10 +5762,10 @@ impl StorageBackend for EthrexDbHybridBackend {
         if self.code_slab_enabled && self.state_store().contains_code(H256(*code_hash)) {
             return Some(true);
         }
-        // Zero-copy RocksDB existence check (no Vec<u8> allocation, no jumpdest scan, no
-        // bytecode LRU thrash). Return `None` on RocksDB read errors so the fallible general
+        // Zero-copy sidecar existence check (no Vec<u8> allocation, no jumpdest scan, no
+        // bytecode LRU thrash). Return `None` on sidecar read errors so the fallible general
         // lookup path propagates them.
-        self.rocks
+        self.history
             .get_pinned_with(ACCOUNT_CODES, code_hash, &mut |_| ())
             .ok()
     }
@@ -6300,18 +6335,18 @@ impl StorageBackend for EthrexDbHybridBackend {
             manifest.target_block_number == block_number
                 && manifest.target_block_hash == block_hash.0
                 && manifest.target_state_root == state_root.0
-                && is_pivot_manifest_committed(&self.rocks, &manifest)?
-                && live_state_matches_committed_manifest(&state_store, &self.rocks, &manifest)?
+                && is_pivot_manifest_committed(&*self.history, &manifest)?
+                && live_state_matches_committed_manifest(&state_store, &*self.history, &manifest)?
         };
         if !manifest_ok {
             return Err(StoreError::Custom(format!(
                 "complete_pivot_installation head mismatch: expected {expected:?}, got {head:?}"
             )));
         }
-        // Fsync RocksDB's WAL containing the canonical FCU and `flushed_upto` marker BEFORE
+        // Fsync the sidecar WAL containing the canonical FCU and `flushed_upto` marker BEFORE
         // unlinking either recovery file so power loss during this window can never lose the
-        // canonical RocksDB commit while removing the manifest and `.prev` backup.
-        self.rocks.sync_wal()?;
+        // canonical sidecar commit while removing the manifest and `.prev` backup.
+        self.history.sync_wal()?;
         remove_file_if_exists(&manifest_path)?;
         // Clear `pending_prev_store` immediately once the manifest is removed so a subsequent
         // `.prev` unlink or `fsync_dir` error can never strand a stale retained handle.
@@ -6633,10 +6668,10 @@ impl StorageBackend for EthrexDbHybridBackend {
 
     fn begin_snapshot_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
         let store = self.state_store();
-        let rocks_view = self.rocks.begin_snapshot_read()?;
+        let history_view = self.history.begin_snapshot_read()?;
         let state_snap = store.database().begin_read(At::Head).map_err(map_db_err)?;
         Ok(Arc::new(EthrexDbHybridReadView {
-            rocks_view,
+            history_view,
             state_snap,
             code_slab: store.code_slab(),
             ira_enabled: false,
@@ -6657,7 +6692,7 @@ impl StorageBackend for EthrexDbHybridBackend {
         state_root: ethrex_common::H256,
     ) -> Result<Arc<dyn StorageReadView>, StoreError> {
         let store = self.state_store();
-        let rocks_view = self.rocks.begin_snapshot_read()?;
+        let history_view = self.history.begin_snapshot_read()?;
         let state_snap = store
             .database()
             .begin_read(At::StateRoot(H256(state_root.0)))
@@ -6682,7 +6717,7 @@ impl StorageBackend for EthrexDbHybridBackend {
                 ethrex_common::utils::effective_fast_cpus(),
             );
         Ok(Arc::new(EthrexDbHybridReadView {
-            rocks_view,
+            history_view,
             state_snap,
             code_slab,
             ira_enabled,
@@ -6700,9 +6735,9 @@ impl StorageBackend for EthrexDbHybridBackend {
 
     fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, StoreError> {
         let store = self.state_store();
-        let rocks_tx = self.rocks.begin_write()?;
+        let history_tx = self.history.begin_write()?;
         Ok(Box::new(EthrexDbHybridWriteBatch {
-            rocks_tx,
+            history_tx,
             code_slab: store.code_slab(),
             state_store: store,
             staged_codes: Vec::new(),
@@ -6725,7 +6760,7 @@ impl StorageBackend for EthrexDbHybridBackend {
             let state_snap = store.database().begin_read(At::Head).map_err(map_db_err)?;
             return Ok(Box::new(EthrexDbLockedView { state_snap }));
         }
-        self.rocks.begin_locked(table_name)
+        self.history.begin_locked(table_name)
     }
 
     fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
@@ -6747,7 +6782,7 @@ impl StorageBackend for EthrexDbHybridBackend {
             .map_err(|_| StoreError::LockError)?;
         let _fence = self.pub_fence.acquire_exclusive()?;
         let store = self.state_store();
-        if !try_reconcile_committed_pivot_manifest(&self.dir, &self.rocks, Some(&store))? {
+        if !try_reconcile_committed_pivot_manifest(&self.dir, &*self.history, Some(&store))? {
             return Err(StoreError::Custom(
                 "cannot create checkpoint while a snap-sync pivot installation is in progress"
                     .to_string(),
@@ -6762,7 +6797,7 @@ impl StorageBackend for EthrexDbHybridBackend {
             None
         };
         store.flush_code_slab().map_err(map_db_err)?;
-        self.rocks.flush()?;
+        self.history.flush()?;
         if let Some((tnum, thash)) = selected {
             let target = H256(thash.0);
             if store.database().durable_head().block.hash != target
@@ -6777,7 +6812,7 @@ impl StorageBackend for EthrexDbHybridBackend {
                 return Err(map_db_err(err));
             }
         }
-        self.rocks.create_checkpoint(path)?;
+        self.history.create_checkpoint(path)?;
 
         // Copy EthrexDB state file and optional CodeSlab under the exclusive publication fence so
         // the checkpoint directory contains a generation-consistent snapshot of every store.
@@ -6805,18 +6840,15 @@ impl StorageBackend for EthrexDbHybridBackend {
                 ))
             })?;
             fsync_file_and_parent(&dst_code, path)?;
-            // Always bind the checkpoint's copied RocksDB metadata to `@checkpoint/code.slab` so
+            // Always bind the checkpoint's copied sidecar metadata to `@checkpoint/code.slab` so
             // reopening the self-contained checkpoint inside the same process honors the bundled
             // slab even when the live process has `ETHREXDB_CODE_SLAB_PATH` pointing elsewhere.
-            let ckpt_rocks = RocksDBBackend::open(path, 8 * 1024 * 1024)?;
-            let mut tx = ckpt_rocks.begin_write()?;
-            tx.put(
+            H::rebind_checkpoint_metadata(
+                path,
                 MISC_VALUES,
-                b"ethrexdb_code_slab_path_v1",
-                b"@checkpoint/code.slab",
+                CODE_SLAB_PATH_META_KEY,
+                CHECKPOINT_MANAGED_CODE_SLAB_SENTINEL.as_bytes(),
             )?;
-            tx.commit()?;
-            ckpt_rocks.flush()?;
         }
         Ok(())
     }
@@ -6863,15 +6895,15 @@ impl StorageBackend for EthrexDbHybridBackend {
 
     fn compact_all_cfs(&self) -> Result<(), StoreError> {
         self.flush()?;
-        self.rocks.compact_all_cfs()
+        self.history.compact_all_cfs()
     }
 
     fn db_stats(&self) -> Option<RocksDbStats> {
-        self.rocks.db_stats()
+        self.history.db_stats()
     }
 
     fn block_cache_usage_and_capacity(&self) -> Option<(u64, u64)> {
-        self.rocks.block_cache_usage_and_capacity()
+        self.history.block_cache_usage_and_capacity()
     }
 
     fn hot_sst_filter_probe_keys(
@@ -6888,7 +6920,7 @@ impl StorageBackend for EthrexDbHybridBackend {
         if cold_tables.is_empty() {
             return Ok(Vec::new());
         }
-        self.rocks
+        self.history
             .hot_sst_filter_probe_keys(&cold_tables, max_keys, should_stop)
     }
 }
@@ -8791,7 +8823,7 @@ mod tests {
             .commit_flat_v2_block(103, b103_hash, b103_root, 104, b104_hash, None, &[upd104])
             .expect("commit 104");
         {
-            let mut rtx = backend.rocks.begin_write().expect("rocks tx");
+            let mut rtx = backend.history.begin_write().expect("history tx");
             rtx.put(
                 CHAIN_DATA,
                 &chain_data_key(ChainDataIndex::LatestBlockNumber),
@@ -9023,7 +9055,7 @@ mod tests {
 
         // Record canonical tip 102 in RocksDB while durable head is still 100.
         {
-            let mut rtx = backend.rocks.begin_write().expect("rocks tx");
+            let mut rtx = backend.history.begin_write().expect("history tx");
             rtx.put(
                 CHAIN_DATA,
                 &chain_data_key(ChainDataIndex::LatestBlockNumber),
@@ -9366,5 +9398,337 @@ mod tests {
             16,
             4_400
         ));
+    }
+
+    /// Minimal pure-Rust non-RocksDB `ChainHistoryStore` wrapper around `InMemoryBackend`
+    /// that records lifecycle hook invocations (`sync_wal`, `drop_obsolete_cfs`, `flush`)
+    /// and supports injecting a `sync_wal` failure to verify barrier ordering.
+    #[derive(Debug)]
+    struct RecordingInMemoryChainHistory {
+        inner: crate::backend::in_memory::InMemoryBackend,
+        sync_wal_calls: AtomicU64,
+        fail_next_sync_wal: AtomicBool,
+        drop_obsolete_cfs_calls: AtomicU64,
+        flush_calls: AtomicU64,
+    }
+
+    impl RecordingInMemoryChainHistory {
+        fn new() -> Self {
+            Self {
+                inner: crate::backend::in_memory::InMemoryBackend::open()
+                    .expect("open in-memory backend"),
+                sync_wal_calls: AtomicU64::new(0),
+                fail_next_sync_wal: AtomicBool::new(false),
+                drop_obsolete_cfs_calls: AtomicU64::new(0),
+                flush_calls: AtomicU64::new(0),
+            }
+        }
+    }
+
+    impl StorageBackend for RecordingInMemoryChainHistory {
+        fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
+            self.inner.clear_table(table)
+        }
+
+        fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+            self.inner.begin_read()
+        }
+
+        fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, StoreError> {
+            self.inner.begin_write()
+        }
+
+        fn begin_locked(
+            &self,
+            table_name: &'static str,
+        ) -> Result<Box<dyn crate::api::StorageLockedView + 'static>, StoreError> {
+            self.inner.begin_locked(table_name)
+        }
+
+        fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
+            self.inner.create_checkpoint(path)
+        }
+
+        fn flush(&self) -> Result<(), StoreError> {
+            self.flush_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.flush()
+        }
+    }
+
+    impl ChainHistoryStore for RecordingInMemoryChainHistory {
+        fn open_archival_sidecar(
+            _dir: &Path,
+            _block_cache_size: usize,
+        ) -> Result<Self, StoreError> {
+            Ok(Self::new())
+        }
+
+        fn sync_wal(&self) -> Result<(), StoreError> {
+            self.sync_wal_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_next_sync_wal.swap(false, Ordering::SeqCst) {
+                return Err(StoreError::Custom("injected sync_wal failure".to_string()));
+            }
+            Ok(())
+        }
+
+        fn drop_obsolete_cfs(&self, _dir: &Path) {
+            self.drop_obsolete_cfs_calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn rebind_checkpoint_metadata(
+            _checkpoint_dir: &Path,
+            _table: &'static str,
+            _key: &[u8],
+            _value: &[u8],
+        ) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        fn read_metadata_value_readonly(
+            _datadir: &Path,
+            _table: &'static str,
+            _key: &[u8],
+        ) -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn ethrexdb_hybrid_runs_end_to_end_with_pure_rust_non_rocksdb_chain_history_store() {
+        use ethrex_common::types::{AccountInfo, AccountUpdate, BlockHeader};
+        use ethrex_common::{Address, Bytes, H256 as CommonH256, U256 as CommonU256};
+
+        // 1. Guard: if a sidecar contains legacy `ACCOUNT_TRIE_NODES` root data while
+        //    `ethrexdb.dat` is absent, `has_legacy_state_trie` must refuse hybrid open.
+        let legacy_dir = tempfile::tempdir().expect("legacy tempdir");
+        let legacy_history = Arc::new(RecordingInMemoryChainHistory::new());
+        {
+            let mut tx = legacy_history.begin_write().expect("legacy begin_write");
+            tx.put(ACCOUNT_TRIE_NODES, &[], b"legacy-root-node")
+                .expect("seed legacy trie root");
+            tx.commit().expect("commit legacy trie root");
+        }
+        let err = EthrexDbHybridBackend::open_with_owned_history_and_code_slab_env(
+            legacy_dir.path(),
+            Arc::clone(&legacy_history),
+            0,
+            Some("1".to_string()),
+            None,
+        )
+        .expect_err("unmigrated legacy state trie must fail closed on open");
+        assert!(
+            err.to_string()
+                .contains("refusing to open existing RocksDB state datadir"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Fresh pure-Rust non-RocksDB hybrid startup (zero RocksDB files in datadir!).
+        let dir = tempfile::tempdir().expect("pure-rust hybrid tempdir");
+        let history = Arc::new(RecordingInMemoryChainHistory::new());
+        let backend = EthrexDbHybridBackend::open_with_owned_history_and_code_slab_env(
+            dir.path(),
+            Arc::clone(&history),
+            0,
+            Some("1".to_string()),
+            None,
+        )
+        .expect("open pure-Rust hybrid backend");
+
+        assert!(
+            !dir.path().join("CURRENT").exists(),
+            "pure-Rust ChainHistoryStore must not create RocksDB files"
+        );
+        assert_eq!(
+            backend
+                .history_store()
+                .drop_obsolete_cfs_calls
+                .load(Ordering::SeqCst),
+            1,
+            "open_with_history must invoke drop_obsolete_cfs once"
+        );
+
+        // 3. Commit two live EthrexDB v6 blocks + sidecar canonical headers & CodeSlab bytecode.
+        let genesis_root = backend
+            .inline_merkle_v2_head_root()
+            .expect("genesis head root");
+        let addr_a = Address::from_low_u64_be(0xA1);
+        let slot_1 = CommonH256::from_low_u64_be(1);
+        let code = Bytes::from_static(b"\x60\x42\x60\x00\x52\x60\x20\x60\x00\xf3");
+        let code_hash = ethrex_common::utils::keccak(&code);
+
+        let mut storage_b1 = ethrex_common::seeded_hash::SeededHashMap::default();
+        storage_b1.insert(slot_1, CommonU256::from(77));
+        let upd_b1 = AccountUpdate {
+            address: addr_a,
+            removed: false,
+            info: Some(AccountInfo {
+                nonce: 1,
+                balance: CommonU256::from(1_000),
+                code_hash,
+            }),
+            code: None,
+            added_storage: storage_b1,
+            removed_storage: false,
+        };
+        let b1_hash = CommonH256::from([0x11; 32]);
+        let (b1_root, _, _) = backend
+            .commit_flat_v2_block(
+                0,
+                CommonH256::zero(),
+                genesis_root,
+                1,
+                b1_hash,
+                None,
+                &[upd_b1],
+            )
+            .expect("commit block 1");
+
+        // Persist canonical header + latest pointer in ChainHistoryStore AND bytecode in CodeSlab.
+        let hdr_b1 = BlockHeader {
+            number: 1,
+            state_root: b1_root,
+            ..Default::default()
+        };
+        {
+            let mut tx = backend.begin_write().expect("begin_write b1");
+            tx.put(HEADERS, &b1_hash.encode_to_vec(), &hdr_b1.encode_to_vec())
+                .expect("put header b1");
+            tx.put(
+                CANONICAL_BLOCK_HASHES,
+                &1u64.to_le_bytes(),
+                &b1_hash.encode_to_vec(),
+            )
+            .expect("put canonical b1");
+            tx.put(
+                CHAIN_DATA,
+                &crate::store::chain_data_key(crate::utils::ChainDataIndex::LatestBlockNumber),
+                &1u64.to_le_bytes(),
+            )
+            .expect("put latest b1");
+            tx.put(ACCOUNT_CODES, code_hash.as_bytes(), &code.encode_to_vec())
+                .expect("put bytecode into CodeSlab");
+            tx.commit().expect("commit b1 sidecar + code");
+        }
+
+        // Verify CodeSlab bytecode read AND sidecar header read round-trip cleanly.
+        let got_code = backend
+            .get_raw_code_typed(code_hash.as_fixed_bytes())
+            .expect("typed code read supported")
+            .expect("code read ok")
+            .expect("code present in CodeSlab");
+        assert_eq!(got_code, code);
+        let got_hdr = backend
+            .begin_read()
+            .expect("begin_read")
+            .get(HEADERS, &b1_hash.encode_to_vec())
+            .expect("get header")
+            .expect("header present in ChainHistoryStore");
+        assert_eq!(got_hdr, hdr_b1.encode_to_vec());
+
+        // 4. Commit block 2, then test reorg rollback back to block 1.
+        let mut storage_b2 = ethrex_common::seeded_hash::SeededHashMap::default();
+        storage_b2.insert(slot_1, CommonU256::from(99));
+        let upd_b2 = AccountUpdate {
+            address: addr_a,
+            removed: false,
+            info: Some(AccountInfo {
+                nonce: 2,
+                balance: CommonU256::from(2_000),
+                code_hash,
+            }),
+            code: None,
+            added_storage: storage_b2,
+            removed_storage: false,
+        };
+        let b2_hash = CommonH256::from([0x22; 32]);
+        let (b2_root, _, _) = backend
+            .commit_flat_v2_block(1, b1_hash, b1_root, 2, b2_hash, None, &[upd_b2])
+            .expect("commit block 2");
+        assert_ne!(b2_root, b1_root);
+        assert_eq!(
+            backend
+                .inline_merkle_v2_head_root()
+                .expect("head root at b2"),
+            b2_root
+        );
+
+        backend
+            .rollback_inline_merkle_v2_to_block(1, b1_hash, b1_root)
+            .expect("rollback to block 1");
+        assert_eq!(
+            backend
+                .inline_merkle_v2_head_root()
+                .expect("head root after rollback"),
+            b1_root
+        );
+
+        // 5a. Explicit inline-Merkle checkpoint must invoke `sync_wal` STRICTLY BEFORE
+        //     advancing EthrexDB's durable base: injecting a `sync_wal` failure must leave
+        //     `durable_head` unchanged at genesis (block 0).
+        let durable_before = backend.inline_merkle_v2_durable_head_block();
+        assert_eq!(durable_before.map(|(n, _, _)| n), Some(0));
+        history.fail_next_sync_wal.store(true, Ordering::SeqCst);
+        let err = backend
+            .checkpoint_inline_merkle_v2_through(b1_hash)
+            .expect_err("sync_wal failure must abort checkpoint before advancing durable base");
+        assert!(err.to_string().contains("injected sync_wal failure"));
+        assert_eq!(
+            backend.inline_merkle_v2_durable_head_block(),
+            durable_before,
+            "durable head must NOT advance when ChainHistoryStore::sync_wal fails"
+        );
+
+        // Retry with healthy `sync_wal`: must invoke `sync_wal` (not full `flush`) and
+        // advance `durable_head` to block 1.
+        let sync_before = history.sync_wal_calls.load(Ordering::SeqCst);
+        let flush_before_ckpt = history.flush_calls.load(Ordering::SeqCst);
+        backend
+            .checkpoint_inline_merkle_v2_through(b1_hash)
+            .expect("checkpoint_inline_merkle_v2_through b1");
+        assert!(
+            history.sync_wal_calls.load(Ordering::SeqCst) > sync_before,
+            "checkpoint_inline_merkle_v2_through must invoke ChainHistoryStore::sync_wal before advancing durable base"
+        );
+        assert_eq!(
+            history.flush_calls.load(Ordering::SeqCst),
+            flush_before_ckpt,
+            "checkpoint_inline_merkle_v2_through should use sync_wal barrier rather than full flush"
+        );
+        assert_eq!(
+            backend.inline_merkle_v2_durable_head_block(),
+            Some((1, b1_hash, b1_root)),
+            "explicit checkpoint must advance EthrexDB durable head to block 1"
+        );
+
+        // 5b. Graceful shutdown flush must invoke full `flush` on `ChainHistoryStore`.
+        let flush_before_shutdown = history.flush_calls.load(Ordering::SeqCst);
+        backend.flush_for_shutdown().expect("flush_for_shutdown");
+        assert!(
+            history.flush_calls.load(Ordering::SeqCst) > flush_before_shutdown,
+            "flush_for_shutdown must flush ChainHistoryStore"
+        );
+
+        // 6. Clean cold reopen reusing the same pure-Rust `ChainHistoryStore` instance.
+        drop(backend);
+        let reopened = EthrexDbHybridBackend::open_with_owned_history_and_code_slab_env(
+            dir.path(),
+            Arc::clone(&history),
+            0,
+            Some("1".to_string()),
+            None,
+        )
+        .expect("reopen pure-Rust hybrid backend");
+        assert_eq!(
+            reopened
+                .inline_merkle_v2_head_root()
+                .expect("reopened head root"),
+            b1_root
+        );
+        let reopened_code = reopened
+            .get_raw_code_typed(code_hash.as_fixed_bytes())
+            .expect("typed code read supported")
+            .expect("code read ok")
+            .expect("code persists in CodeSlab across reopen");
+        assert_eq!(reopened_code, code);
     }
 }
