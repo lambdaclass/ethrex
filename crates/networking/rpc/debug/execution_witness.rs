@@ -679,7 +679,18 @@ mod tests {
     /// its start.
     #[tokio::test]
     async fn a_one_block_request_resolves_its_tag_once() {
-        let (context, _blocks) = context_with_imported_blocks(2).await;
+        let (context, blocks) = context_with_imported_blocks(2).await;
+        // Both blocks' witnesses are kept, so the request builds none: builds are counted
+        // process-wide.
+        let kept = Bytes::from_static(b"{\"state\":[],\"keys\":[],\"codes\":[],\"headers\":[]}");
+        for block in &blocks {
+            context
+                .storage
+                .witness_cache()
+                .begin(block.hash())
+                .expect("nothing kept or in flight")
+                .publish(kept.clone());
+        }
         let request = ExecutionWitnessRequest {
             from: BlockIdentifier::Tag(crate::types::block_identifier::BlockTag::Pending),
             to: None,
@@ -699,8 +710,9 @@ mod tests {
             .update_pending_block_number(1)
             .await
             .expect("pending block number");
-        if let Err(error) = response.await {
-            panic!("expected one block's witness, got {error:?}");
+        match response.await {
+            Ok(output) => assert_eq!(raw(output), kept),
+            Err(error) => panic!("expected one block's witness, got {error:?}"),
         }
     }
 
