@@ -3090,11 +3090,16 @@ pub(crate) struct TrieCommits {
     /// `forkchoice_update_commit_owned` (read lock) so no forward FCU can overlap an ambiguous
     /// trie commit failure and publish a new canonical head after trie state turned indeterminate.
     commit_outcome_lock: RwLock<()>,
+    /// The canonical head, told to forget its state root found on disk and the synced answer
+    /// each time a writer ends: any write to the account trie on disk may replace the state
+    /// that root was found in. Held weakly, so the commits never keep the head, or the states
+    /// pinned for it, alive.
+    head: std::sync::Weak<LatestBlockHeader>,
 }
 
 impl Default for TrieCommits {
     fn default() -> Self {
-        Self::new(true)
+        Self::new(true, std::sync::Weak::new())
     }
 }
 
@@ -3116,8 +3121,8 @@ struct TrieCommitMarker {
 }
 
 /// A commit of trie layers (or direct `ACCOUNT_TRIE_NODES` write) in progress; ends when
-/// finished explicitly or dropped. Holds `writer_lock` through the backend write, cache swap,
-/// and marker publication.
+/// finished explicitly or dropped, either way making the head forget its state root found on
+/// disk. Holds `writer_lock` through the backend write, cache swap, and marker publication.
 pub(crate) struct TrieCommitInProgress<'a> {
     commits: &'a TrieCommits,
     _writer_guard: std::sync::MutexGuard<'a, ()>,
@@ -3125,7 +3130,7 @@ pub(crate) struct TrieCommitInProgress<'a> {
 }
 
 impl TrieCommits {
-    fn new(allow_disk_root_cache: bool) -> Self {
+    fn new(allow_disk_root_cache: bool, head: std::sync::Weak<LatestBlockHeader>) -> Self {
         Self {
             writer_lock: Mutex::new(()),
             inner: Mutex::new(TrieCommitMarker::default()),
@@ -3136,6 +3141,16 @@ impl TrieCommits {
             verified_flat_roots: VerifiedFlatRootsSeqlock::new(),
             commit_indeterminate: std::sync::atomic::AtomicBool::new(false),
             commit_outcome_lock: RwLock::new(()),
+            head,
+        }
+    }
+
+    /// Forgets the head's state root found on disk and the synced answer. Called once a
+    /// writer's write is visible and the marker lock is released, so a check that read the
+    /// disk before the write cannot be remembered after it.
+    fn forget_head_state_root(&self) {
+        if let Some(current) = self.head.upgrade() {
+            LatestBlockHeaderCache { current }.forget_state_root_on_disk();
         }
     }
 
@@ -3358,6 +3373,8 @@ impl TrieCommitInProgress<'_> {
             .generation
             .store(marker.generation, Ordering::SeqCst);
         self.commits.writer_done.notify_all();
+        drop(marker);
+        self.commits.forget_head_state_root();
     }
 }
 
@@ -3377,6 +3394,8 @@ impl Drop for TrieCommitInProgress<'_> {
             .generation
             .store(marker.generation, Ordering::SeqCst);
         self.commits.writer_done.notify_all();
+        drop(marker);
+        self.commits.forget_head_state_root();
     }
 }
 
@@ -10358,7 +10377,10 @@ impl Store {
             Arc::new(std::sync::atomic::AtomicBool::new(has_snap_recovery_marker));
         let fcu_state_indeterminate = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fcu_commit_gen = Arc::new(AtomicU64::new(0));
-        let trie_commits = Arc::new(TrieCommits::new(allow_disk_root_cache));
+        let trie_commits = Arc::new(TrieCommits::new(
+            allow_disk_root_cache,
+            Arc::downgrade(&latest_block_header.current),
+        ));
         let fkv_table_gen = Arc::new(AtomicU64::new(0));
         let v2_validated_blocks = Arc::new(RwLock::new(V2ValidatedBlocks::default()));
         let fcu_commit_ctx = Arc::new(FcuCommitContext {
@@ -31417,6 +31439,126 @@ mod trie_commit_tests {
         assert!(!store.can_extend_state_root(root_a).unwrap());
         assert!(store.can_extend_state_root(root_b).unwrap());
         assert_eq!(store.trie_commits.marker().disk_state_root, None);
+    }
+
+    /// An in-memory store whose head is block 1 with `state_root`, which the memoized check
+    /// found held, and whose last `eth_syncing` answer was synced.
+    fn store_remembering_the_heads_state_root(
+        prepare: impl FnOnce(&Store),
+        state_root: H256,
+    ) -> (Store, tempfile::TempDir) {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend,
+            dir.path().to_path_buf(),
+            4,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        prepare(&store);
+        store.latest_block_header.update(BlockHeader {
+            number: 1,
+            state_root,
+            ..Default::default()
+        });
+        assert!(store.has_state_root_memoized(state_root).unwrap());
+        assert!(store.latest_state_root_known_on_disk(state_root));
+        store.remember_synced(store.sync_inputs_epoch());
+        assert!(store.is_known_synced());
+        (store, dir)
+    }
+
+    /// A direct write that replaces the state trie's root on disk, through a direct state trie
+    /// as snap healing writes or through `Store::write_batch` as BAL healing writes, SHALL
+    /// forget the head's state root found on disk and the synced answer while the head stays
+    /// the same: the memoized check then reads the head's state as not held, as the disk does.
+    #[tokio::test]
+    async fn direct_account_trie_writes_forget_the_heads_state_root_and_synced_answer() {
+        for writer in ["direct_state_trie", "write_batch"] {
+            let (root, root_node) = state_root_node(0x71);
+            let (replacement, replacement_node) = state_root_node(0x72);
+            let (store, _dir) = store_remembering_the_heads_state_root(
+                |store| {
+                    store
+                        .write_batch(ACCOUNT_TRIE_NODES, vec![(Vec::new(), root_node)])
+                        .unwrap()
+                },
+                root,
+            );
+
+            if writer == "direct_state_trie" {
+                store
+                    .open_direct_state_trie(root)
+                    .unwrap()
+                    .db()
+                    .put_batch(vec![(Nibbles::default(), replacement_node)])
+                    .unwrap();
+            } else {
+                store
+                    .write_batch(ACCOUNT_TRIE_NODES, vec![(Vec::new(), replacement_node)])
+                    .unwrap();
+            }
+
+            assert_eq!(store.get_latest_block_header().state_root, root, "{writer}");
+            assert!(!store.is_known_synced(), "{writer}");
+            assert!(!store.latest_state_root_known_on_disk(root), "{writer}");
+            assert!(!store.has_state_root(root).unwrap(), "{writer}");
+            assert!(!store.has_state_root_memoized(root).unwrap(), "{writer}");
+            assert!(store.has_state_root(replacement).unwrap(), "{writer}");
+        }
+    }
+
+    /// A commit to disk by depth that keeps no reorg overlay, as the persist worker makes, SHALL
+    /// forget the head's state root found on disk and the synced answer while the head stays the
+    /// same: committing past the head takes the head's state out of the layers and off the disk.
+    #[tokio::test]
+    async fn a_commit_by_depth_past_the_head_forgets_its_state_root_and_synced_answer() {
+        let (head_root, head_node) = state_root_node(0x73);
+        let (child_root, child_node) = state_root_node(0x74);
+        let (store, _dir) = store_remembering_the_heads_state_root(
+            |store| {
+                let mut guard = store.trie_cache.write().unwrap();
+                let mut layers = (**guard).clone();
+                layers.put_batch(
+                    EMPTY_TRIE_HASH,
+                    head_root,
+                    1,
+                    H256::repeat_byte(0x01),
+                    vec![(Nibbles::default(), head_node)],
+                );
+                layers.put_batch(
+                    head_root,
+                    child_root,
+                    2,
+                    H256::repeat_byte(0x02),
+                    vec![(Nibbles::default(), child_node)],
+                );
+                *guard = Arc::new(layers);
+            },
+            head_root,
+        );
+
+        let (fkv_tx, _fkv_rx) = sync_channel(4);
+        commit_trie_if_due(
+            store.backend.as_ref(),
+            &store.trie_cache,
+            &store.trie_commits,
+            &fkv_tx,
+            None,
+            child_root,
+            Some(1),
+            false,
+        )
+        .unwrap();
+
+        assert!(store.trie_cache.read().unwrap().overlay().is_none());
+        assert_eq!(store.get_latest_block_header().state_root, head_root);
+        assert!(!store.is_known_synced());
+        assert!(!store.latest_state_root_known_on_disk(head_root));
+        assert!(!store.has_state_root(head_root).unwrap());
+        assert!(!store.has_state_root_memoized(head_root).unwrap());
+        assert!(store.has_state_root(child_root).unwrap());
     }
 }
 

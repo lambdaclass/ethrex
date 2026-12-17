@@ -114,19 +114,29 @@ impl RawRpcHandler for GetBlockByNumberRequest {
     /// A block named by number or as the latest, canonical and kept serialized, is answered
     /// from memory, without yielding when its canonical hash is cached (a hash that is not
     /// is read on a blocking thread); any other is resolved, read and built in a boxed
-    /// future, so a kept block is answered without allocating that future.
+    /// future, so a kept block is answered without allocating that future. A canonical hash
+    /// found for a block that is not kept is not read again.
     async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
         debug!("Requested block with number: {}", self.block);
-        if let Some(number) = self.block.number_in_memory(&context.storage)
-            && let Some(hash) = context.storage.get_canonical_block_hash(number).await?
+        let in_memory_hash = match self.block.number_in_memory(&context.storage) {
+            Some(number) => context.storage.get_canonical_block_hash(number).await?,
+            None => None,
+        };
+        if let Some(hash) = in_memory_hash
             && let Some(block) = context.result_cache.cached_block(&hash, self.hydrated)
         {
             return Ok(RpcOutput::Raw(block));
         }
         Box::pin(async move {
-            let number = self.block.resolve_block_number(&context.storage).await?;
-            let Some(hash) = canonical_hash_at(&context.storage, number).await? else {
-                return Ok(null_output());
+            let hash = match in_memory_hash {
+                Some(hash) => hash,
+                None => {
+                    let number = self.block.resolve_block_number(&context.storage).await?;
+                    let Some(hash) = canonical_hash_at(&context.storage, number).await? else {
+                        return Ok(null_output());
+                    };
+                    hash
+                }
             };
             serialized_block(&context, hash, self.hydrated).await
         })
@@ -384,14 +394,16 @@ impl TypedRpcHandler for GetBlockReceiptsRequest {
 
 impl RawRpcHandler for GetBlockReceiptsRequest {
     /// The receipts of a block named by hash, by number or as the latest, kept serialized,
-    /// are answered from memory before any await; any others are resolved, read and built
-    /// in a boxed future, so kept receipts are answered without allocating that future.
+    /// are answered from memory, without yielding when the block's canonical hash is cached
+    /// (a hash that is not is read on a blocking thread); any others are resolved, read and
+    /// built in a boxed future, so kept receipts are answered without allocating that
+    /// future. A block hash found for receipts that are not kept is not read again.
     async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
         debug!("Requested receipts for block: {}", self.block);
         let kept_hash = match &self.block {
             BlockIdentifierOrHash::Hash(hash) => Some(*hash),
             BlockIdentifierOrHash::Identifier(id) => match id.number_in_memory(&context.storage) {
-                Some(number) => context.storage.get_canonical_block_hash_sync(number)?,
+                Some(number) => context.storage.get_canonical_block_hash(number).await?,
                 None => None,
             },
         };
@@ -402,7 +414,11 @@ impl RawRpcHandler for GetBlockReceiptsRequest {
         }
         Box::pin(async move {
             let storage = &context.storage;
-            let Some(hash) = block_hash_of(storage, &self.block).await? else {
+            let hash = match kept_hash {
+                Some(hash) => Some(hash),
+                None => block_hash_of(storage, &self.block).await?,
+            };
+            let Some(hash) = hash else {
                 return Ok(null_output());
             };
             let receipts = context
@@ -641,7 +657,7 @@ async fn canonical_hash_at(
     let Some(number) = number else {
         return Ok(None);
     };
-    if let Some(hash) = storage.get_canonical_block_hash_sync(number)? {
+    if let Some(hash) = storage.get_canonical_block_hash(number).await? {
         return Ok(Some(hash));
     }
     ensure_history_retained(storage, number).await?;
