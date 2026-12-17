@@ -1500,6 +1500,9 @@ impl<'a> VM<'a> {
             }
             return Err(err.into());
         }
+        // A precompile or the coinbase is warm without entering the accessed set; an access
+        // list built from this execution still records the access.
+        self.substate.note_access_warm_from_start(address);
         Ok((new_memory_size_u64, address_was_cold, static_cost))
     }
 
