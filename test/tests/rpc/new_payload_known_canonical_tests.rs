@@ -1191,24 +1191,34 @@ async fn a_direct_branch_replay_defers_for_a_witness_request_without_waiting() {
 }
 
 /// The block-range execution-witness RPC executes blocks and writes their state too: it
-/// must refuse while a deep-reorg pass excludes holds, and work once the pass is over.
+/// must refuse while a deep-reorg pass excludes holds, and work once the pass is over. The
+/// range spans two blocks, as a one-block request builds its witness without writing state.
 #[tokio::test]
 async fn execution_witness_for_a_range_refuses_during_a_deep_reorg() {
-    let (built_1, _, _) = blocks_1_and_2().await;
+    let (built_1, block_2, _) = blocks_1_and_2().await;
     let block_1 = built_1.payload.clone();
     let store = setup_store().await;
     let blockchain = Blockchain::new(store.clone(), BlockchainOptions::default());
     blockchain
         .add_block(block_1.clone())
         .expect("execute block 1");
+    blockchain
+        .add_block(block_2.clone())
+        .expect("execute block 2");
     store
-        .forkchoice_update(vec![(1, block_1.hash())], 1, block_1.hash(), None, None)
+        .forkchoice_update(
+            vec![(1, block_1.hash()), (2, block_2.hash())],
+            2,
+            block_2.hash(),
+            None,
+            None,
+        )
         .await
-        .expect("block 1 becomes the head");
+        .expect("block 2 becomes the head");
     let ctx = default_context_with_storage(store.clone()).await;
     let request = ethrex_rpc::debug::execution_witness::ExecutionWitnessRequest {
         from: ethrex_rpc::types::block_identifier::BlockIdentifier::Number(1),
-        to: None,
+        to: Some(ethrex_rpc::types::block_identifier::BlockIdentifier::Number(2)),
     };
 
     let exclusive = ctx.blockchain.exclude_deep_reorg_holds().await;

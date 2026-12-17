@@ -42,10 +42,37 @@ static WITNESS_BUILDS_WAITING: AtomicUsize = AtomicUsize::new(0);
 /// and keeps the state it reads in memory until its witness is out.
 const MAX_WITNESS_BLOCK_RANGE: u64 = 32;
 
-/// Witness builds started, so tests can count them.
+/// Witness builds started, by store (its witness cache's address) and block, so a test counts
+/// only its own builds while other tests build witnesses, even of the same block, in parallel.
 #[cfg(test)]
-pub(crate) static WITNESS_BUILDS_STARTED: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static WITNESS_BUILDS_STARTED: LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(usize, BlockHash), usize>>,
+> = LazyLock::new(Default::default);
+
+#[cfg(test)]
+fn witness_build_key(storage: &Store, hash: BlockHash) -> (usize, BlockHash) {
+    (Arc::as_ptr(storage.witness_cache()) as usize, hash)
+}
+
+#[cfg(test)]
+fn count_witness_build_started(key: (usize, BlockHash)) {
+    *WITNESS_BUILDS_STARTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(key)
+        .or_default() += 1;
+}
+
+/// Witness builds of block `hash` started on `storage`'s witness cache.
+#[cfg(test)]
+pub(crate) fn witness_builds_started(storage: &Store, hash: BlockHash) -> usize {
+    WITNESS_BUILDS_STARTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&witness_build_key(storage, hash))
+        .copied()
+        .unwrap_or(0)
+}
 
 pub struct ExecutionWitnessRequest {
     pub from: BlockIdentifier,
@@ -304,12 +331,14 @@ async fn read_or_build_witness(
         permit = execute_with_full_validation(context, hash, permit).await?;
     }
     let blockchain = context.blockchain.clone();
+    #[cfg(test)]
+    let build_key = witness_build_key(&context.storage, hash);
     // The build owns the publisher, so it publishes for the requests waiting on it even if
     // this one goes away.
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         #[cfg(test)]
-        WITNESS_BUILDS_STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        count_witness_build_started(build_key);
         let json = blockchain
             .build_block_witness_json(hash)
             .map_err(|e| RpcErr::Internal(format!("Failed to build execution witness {e}")))?;
@@ -550,14 +579,14 @@ mod tests {
     /// Requests for a witness wait for the build in flight, whoever started it, instead of
     /// building it again; concurrent requests for one block, by number and by hash, share a
     /// single build; and the witness they get is the re-execution reference's, raw or as a
-    /// JSON tree. One test, as builds are counted process-wide.
+    /// JSON tree.
     #[tokio::test]
     async fn witness_requests_share_one_build_and_wait_for_the_build_in_flight() {
         let (context, blocks) = context_with_imported_blocks(2).await;
-        let builds = || WITNESS_BUILDS_STARTED.load(Ordering::SeqCst);
+        let builds = |block: &Block| witness_builds_started(&context.storage, block.hash());
 
         // Block 1's witness is being built elsewhere, as a block import builds it.
-        let builds_before = builds();
+        let builds_before = builds(&blocks[0]);
         let publisher = context
             .storage
             .witness_cache()
@@ -585,10 +614,14 @@ mod tests {
             raw(waiting.await.expect("join").expect("witness")),
             published
         );
-        assert_eq!(builds(), builds_before, "the request built nothing itself");
+        assert_eq!(
+            builds(&blocks[0]),
+            builds_before,
+            "the request built nothing itself"
+        );
 
         // Block 2's witness is neither kept nor in flight: one request builds it, the rest wait.
-        let builds_before = builds();
+        let builds_before = builds(&blocks[1]);
         let block_hash = blocks[1].hash();
         let requests: Vec<_> = (0..8)
             .map(|index| {
@@ -614,7 +647,7 @@ mod tests {
             answers.push(raw(request.await.expect("join").expect("witness")));
         }
         assert_eq!(
-            builds() - builds_before,
+            builds(&blocks[1]) - builds_before,
             1,
             "one build serves every request"
         );
@@ -641,7 +674,7 @@ mod tests {
         .expect("witness");
         let expected: Value = serde_json::from_slice(&reference).expect("reference json");
         assert_eq!(value, expected);
-        assert_eq!(builds() - builds_before, 1);
+        assert_eq!(builds(&blocks[1]) - builds_before, 1);
     }
 
     /// A range spanning more than [`MAX_WITNESS_BLOCK_RANGE`] blocks SHALL be rejected
@@ -680,8 +713,7 @@ mod tests {
     #[tokio::test]
     async fn a_one_block_request_resolves_its_tag_once() {
         let (context, blocks) = context_with_imported_blocks(2).await;
-        // Both blocks' witnesses are kept, so the request builds none: builds are counted
-        // process-wide.
+        // Both blocks' witnesses are kept, so the request builds none.
         let kept = Bytes::from_static(b"{\"state\":[],\"keys\":[],\"codes\":[],\"headers\":[]}");
         for block in &blocks {
             context
