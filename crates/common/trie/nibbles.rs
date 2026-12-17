@@ -1212,6 +1212,22 @@ impl Nibbles {
         Self::from_hex(data)
     }
 
+    /// Decodes the hex-prefix path of a trie node, accepting only what
+    /// [`encode_compact`](Self::encode_compact) produces: a first nibble of at most 3, the leaf
+    /// and parity flags, and a second nibble of 0 when the path is even.
+    ///
+    /// [`decode_compact`](Self::decode_compact) accepts any bytes, and reads no bytes as the
+    /// empty path, which is how a request names the root.
+    #[inline]
+    pub fn try_decode_compact(compact: &[u8]) -> Result<Self, RLPDecodeError> {
+        let first = *compact.first().ok_or(RLPDecodeError::MalformedData)?;
+        let is_odd = first & 0x10 != 0;
+        if first > 0x3F || (!is_odd && first & 0x0F != 0) {
+            return Err(RLPDecodeError::MalformedData);
+        }
+        Ok(Self::decode_compact(compact))
+    }
+
     /// Returns true if the nibbles contain the leaf flag (16) at the end
     #[inline]
     pub fn is_leaf(&self) -> bool {
@@ -1386,6 +1402,31 @@ fn keybytes_to_hex(keybytes: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The strict decoder accepts exactly what `encode_compact` produces, for every first
+    /// byte, and gives back the same path.
+    #[test]
+    fn try_decode_compact_accepts_only_canonical_hex_prefixes() {
+        assert!(Nibbles::try_decode_compact(&[]).is_err());
+        let canonical = |first: u8| match first {
+            // Even paths, whose second nibble is padding.
+            0x00 | 0x20 => true,
+            // Odd paths, whose second nibble is the first of the path.
+            0x10..=0x1f | 0x30..=0x3f => true,
+            _ => false,
+        };
+        for first in 0..=u8::MAX {
+            for tail in [&[][..], &[0x00], &[0xab, 0xcd], &[0x5a; 32]] {
+                let compact = [&[first][..], tail].concat();
+                let decoded = Nibbles::try_decode_compact(&compact);
+                assert_eq!(decoded.is_ok(), canonical(first), "{compact:02x?}");
+                if let Ok(path) = decoded {
+                    assert_eq!(path.is_leaf(), first & 0x20 != 0, "{compact:02x?}");
+                    assert_eq!(path.encode_compact(), compact, "{compact:02x?}");
+                }
+            }
+        }
+    }
 
     /// Scalar reference for expand_bytes_to_nibbles (no SIMD).
     fn expand_bytes_scalar_ref(bytes: &[u8]) -> Vec<u8> {

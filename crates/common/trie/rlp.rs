@@ -286,7 +286,7 @@ impl RLPDecode for Node {
         // 2-item list: Leaf or Extension node.
         if rest.is_empty() {
             let (path, _) = decode_bytes(item0)?;
-            let path = Nibbles::decode_compact(path);
+            let path = Nibbles::try_decode_compact(path)?;
             let node = if path.is_leaf() {
                 let (value, _) = decode_bytes(item1)?;
                 LeafNode {
@@ -295,6 +295,12 @@ impl RLPDecode for Node {
                 }
                 .into()
             } else {
+                // An extension exists to consume at least one nibble.
+                if path.is_empty() {
+                    return Err(RLPDecodeError::Custom(
+                        "Extension node with an empty path".to_string(),
+                    ));
+                }
                 ExtensionNode {
                     prefix: path,
                     child: decode_child_fast(item1)?.into(),
@@ -422,6 +428,52 @@ mod tests {
 
     fn leaf(value_len: usize) -> Vec<u8> {
         LeafNode::new(Nibbles::from_hex(vec![1, 16]), vec![0xab; value_len]).encode_to_vec()
+    }
+
+    /// A two-item node with the raw hex-prefix path `path`, and a 32-byte string that reads
+    /// as a leaf value or as the hash of an extension's child.
+    fn path_node(path: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        Encoder::new(&mut buf)
+            .encode_bytes(path)
+            .encode_bytes(&[0xab; 32])
+            .finish();
+        buf
+    }
+
+    #[test]
+    fn rejects_a_path_that_is_not_a_hex_prefix_encoding() {
+        for path in [
+            // No path at all.
+            &[][..],
+            // A first nibble above 3.
+            &[0x40],
+            &[0x41, 0x23],
+            &[0xf0, 0x12],
+            // An even path whose padding nibble is not 0.
+            &[0x01],
+            &[0x21, 0x23],
+            &[0x2f, 0x23],
+        ] {
+            assert!(Node::decode(&path_node(path)).is_err(), "{path:02x?}");
+        }
+        for path in [
+            &[0x1f][..],
+            &[0x3f],
+            &[0x00, 0x23],
+            &[0x20, 0x23],
+            // A leaf whose key ends at its parent.
+            &[0x20],
+        ] {
+            let encoded = path_node(path);
+            let node = Node::decode(&encoded).expect("canonical path");
+            assert_eq!(node.encode_to_vec(), encoded, "{path:02x?}");
+        }
+    }
+
+    #[test]
+    fn rejects_an_extension_with_an_empty_path() {
+        assert!(Node::decode(&path_node(&[0x00])).is_err());
     }
 
     #[test]

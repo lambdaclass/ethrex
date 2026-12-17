@@ -1052,8 +1052,14 @@ impl Trie {
 
             let mut node_path: FxHashSet<_> = Default::default();
             for path in paths {
-                let mut nodes = self.get_proof(path)?;
-                nodes.swap_remove(0);
+                let mut nodes = self.get_proof(path)?.into_iter();
+                // The root comes first, unless it left the database since it was read above:
+                // a proof without it would be incomplete.
+                if nodes.next().is_none() {
+                    return Err(TrieError::InconsistentTree(Box::new(
+                        InconsistentTreeError::RootNotFoundNoHash,
+                    )));
+                }
                 node_path.extend(nodes);
             }
 
@@ -2082,6 +2088,85 @@ impl From<Trie> for ProofTrie {
 mod tests {
     use super::*;
     use ethrex_crypto::keccak::keccak_hash;
+
+    /// A 32-byte key starting with `prefix`.
+    fn key(prefix: [u8; 2]) -> H256 {
+        let mut key = [0; 32];
+        key[..2].copy_from_slice(&prefix);
+        H256(key)
+    }
+
+    /// The answer of a hostile peer to a range from 0x50.. in a trie with the keys 0x12..,
+    /// 0x19.., 0x60.. and 0x70..: `keys`, with a proof that names the subtrie of 0x12.. by its
+    /// hash. The root of the trie is a branch, and so is the node under nibble 1.
+    fn verify_range_with_keys_before_the_start(keys: &[H256]) -> Result<bool, TrieError> {
+        let start = key([0x50, 0]);
+        let mut trie = Trie::empty_in_memory();
+        for key in [[0x12, 0], [0x19, 0], [0x60, 0], [0x70, 0]].map(key) {
+            trie.insert(key.0.to_vec(), vec![0xab; 40]).expect("insert");
+        }
+        let root = trie.hash_no_commit(&NativeCrypto);
+        let mut proof = trie.get_proof(&start.0).expect("proof");
+        proof.extend(trie.get_proof(&key([0x70, 0]).0).expect("proof"));
+        // The branch under nibble 1, the second node of the proof of 0x19...
+        proof.push(trie.get_proof(&key([0x19, 0]).0).expect("proof")[1].clone());
+        let values = vec![vec![0xab; 40]; keys.len()];
+        verify_range(root, &start, keys, &values, &proof)
+    }
+
+    /// The hash named by the proof lands inside the leaf of the key before the start.
+    #[test]
+    fn range_with_a_key_below_an_external_hash_is_rejected() {
+        let keys = [key([0x12, 0x34]), key([0x70, 0])];
+        assert!(matches!(
+            verify_range_with_keys_before_the_start(&keys),
+            Err(TrieError::Verify(_))
+        ));
+    }
+
+    /// The hash named by the proof lands on the extension shared by the keys before the start.
+    #[test]
+    fn range_with_two_keys_below_an_external_hash_is_rejected() {
+        let keys = [key([0x12, 0x34]), key([0x12, 0x35]), key([0x70, 0])];
+        assert!(matches!(
+            verify_range_with_keys_before_the_start(&keys),
+            Err(TrieError::Verify(_))
+        ));
+    }
+
+    /// A root that leaves the database between two reads, as when it is pruned, leaves a
+    /// proof that cannot be complete.
+    #[test]
+    fn get_proofs_of_a_root_that_vanishes_is_an_error() {
+        struct RootOnce {
+            root: Vec<u8>,
+            read: core::sync::atomic::AtomicBool,
+        }
+        impl TrieDB for RootOnce {
+            fn get(&self, _key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
+                let read = self.read.swap(true, core::sync::atomic::Ordering::Relaxed);
+                Ok((!read).then(|| self.root.clone()))
+            }
+            fn put_batch(&self, _key_values: Vec<TrieNode>) -> Result<(), TrieError> {
+                Ok(())
+            }
+        }
+        let mut trie = Trie::empty_in_memory();
+        trie.insert(vec![0x11; 32], vec![0xab; 40]).expect("insert");
+        let root_hash = trie.hash_no_commit(&NativeCrypto);
+        let db = RootOnce {
+            root: trie
+                .get_root_node(Nibbles::default())
+                .expect("root")
+                .encode_to_vec(),
+            read: Default::default(),
+        };
+        let trie = Trie::open(Box::new(db), root_hash);
+        assert!(matches!(
+            trie.get_proofs(&[vec![0x11; 32]]),
+            Err(TrieError::InconsistentTree(_))
+        ));
+    }
 
     // Pins the hardcoded `EMPTY_TRIE_HASH` to `keccak256(RLP_NULL)` so a typo in the
     // byte literal can't silently diverge from the computed value.

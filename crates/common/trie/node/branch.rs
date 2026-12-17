@@ -161,7 +161,9 @@ impl BranchNode {
         } else if let ValueOrHash::Value(value) = value {
             self.update(value);
         } else {
-            todo!("handle override case (error?)")
+            return Err(TrieError::Verify(
+                "attempt to override proof node with external hash".to_string(),
+            ));
         }
         Ok(())
     }
@@ -259,8 +261,11 @@ impl BranchNode {
             // Insert into self
             self.update(value);
         } else {
-            // Value in branches don't happen in our use-case.
-            todo!("handle override case (error?)")
+            // The hash names this branch, or the value it keeps: a hostile range proof can do
+            // that, by sending keys below a node it left out of the proof.
+            return Err(TrieError::Verify(
+                "attempt to override proof node with external hash".to_string(),
+            ));
         }
 
         Ok(())
@@ -470,6 +475,33 @@ mod test {
     use super::*;
 
     use crate::{Trie, pmt_node};
+
+    /// A hostile range proof can name a node by its hash where it also sent keys below it, so
+    /// the path runs out at a branch those keys built.
+    #[test]
+    fn insert_hash_at_a_path_ending_at_the_branch_is_an_error() {
+        let trie = Trie::new_temp();
+        let branch = BranchNode::new({
+            let mut choices = BranchNode::EMPTY_CHOICES;
+            choices[2] = NodeHash::Hashed(H256([2; 32])).into();
+            choices[5] = NodeHash::Hashed(H256([5; 32])).into();
+            choices
+        });
+        let hash = || ValueOrHash::Hash(NodeHash::Hashed(H256([0xcd; 32])));
+        for path in [&[][..], &[16]] {
+            let mut node = branch.clone();
+            assert!(matches!(
+                node.insert(trie.db.as_ref(), Nibbles::from_slice(path), hash()),
+                Err(TrieError::Verify(_))
+            ));
+            assert_eq!(node, branch, "path {path:?}");
+            assert!(matches!(
+                node.insert_slice(trie.db.as_ref(), path, 0, hash()),
+                Err(TrieError::Verify(_))
+            ));
+            assert_eq!(node, branch, "path {path:?}");
+        }
+    }
 
     #[test]
     fn new() {
