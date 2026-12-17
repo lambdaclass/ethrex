@@ -23,7 +23,7 @@ use ethrex_common::types::{Block, DEFAULT_BUILDER_GAS_CEIL, Genesis, validate_bl
 use ethrex_p2p::{
     discovery::INITIAL_LOOKUP_INTERVAL_MS,
     peer_table::TARGET_PEERS,
-    sync::{HistoryChain, SyncMode},
+    sync::{HistoryChain, SnapVersion, SyncMode},
     tx_broadcaster::BROADCAST_INTERVAL_MS,
     types::Node,
 };
@@ -461,6 +461,21 @@ pub struct Options {
     pub code_cache_size: Option<u64>,
     #[arg(long = "syncmode", default_value = "snap", value_name = "SYNC_MODE", value_parser = utils::parse_sync_mode, help = "The way in which the node will sync its state.", long_help = "Can be either \"full\" or \"snap\" with \"snap\" as default value.", help_heading = "P2P options", env = "ETHREX_SYNCMODE")]
     pub syncmode: SyncMode,
+    #[arg(
+        long = "snap-version",
+        default_value = "auto",
+        value_name = "SNAP_VERSION",
+        value_parser = utils::parse_snap_version,
+        help = "The snap protocol version a snap sync uses for state.",
+        long_help = "One of \"auto\" (default), \"1\" or \"2\". \"auto\" uses snap/2 once Amsterdam is \
+                     active and a snap/2 peer connects, and snap/1 otherwise. \"1\" always uses snap/1 \
+                     with trie healing, even after Amsterdam. \"2\" always uses snap/2 and fails the \
+                     sync cycle, to be retried, instead of falling back to snap/1. Only applies with \
+                     --syncmode snap.",
+        help_heading = "P2P options",
+        env = "ETHREX_SNAP_VERSION"
+    )]
+    pub snap_version: SnapVersion,
     #[arg(
         long = "history.chain",
         default_value = "off",
@@ -1059,6 +1074,7 @@ impl Default for Options {
             rocksdb_block_cache_size: None,
             code_cache_size: None,
             syncmode: Default::default(),
+            snap_version: Default::default(),
             history_chain: Default::default(),
             history_transactions: Default::default(),
             metrics_addr: "0.0.0.0".to_owned(),
@@ -3452,6 +3468,28 @@ mod tests {
         let just_under = (ethrex_rpc::AUTHRPC_MAX_BODY_SIZE - 1).to_string();
         for arg in ["0", "1048576", &just_under, "-1", "bogus"] {
             let result = CLI::try_parse_from(["ethrex", "--authrpc.max-inflight-body-size", arg]);
+            assert!(result.is_err(), "{arg:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn snap_version_defaults_to_auto() {
+        let cli = CLI::parse_from(["ethrex"]);
+        assert_eq!(cli.opts.snap_version, SnapVersion::Auto);
+    }
+
+    #[test]
+    fn snap_version_parses_its_values_and_rejects_others() {
+        for (arg, expected) in [
+            ("auto", SnapVersion::Auto),
+            ("1", SnapVersion::V1),
+            ("2", SnapVersion::V2),
+        ] {
+            let cli = CLI::parse_from(["ethrex", "--snap-version", arg]);
+            assert_eq!(cli.opts.snap_version, expected, "for --snap-version {arg}");
+        }
+        for arg in ["0", "3", "snap2", ""] {
+            let result = CLI::try_parse_from(["ethrex", "--snap-version", arg]);
             assert!(result.is_err(), "{arg:?} must be rejected");
         }
     }

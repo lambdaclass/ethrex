@@ -1229,3 +1229,161 @@ async fn acquire_fcu_for_snap_pivot_retries_transient_inconclusive_and_honors_ca
         t_epoch.elapsed()
     );
 }
+
+fn shared_snap_target(epoch: u64, rev: u64, head: H256) -> crate::sync_manager::SharedSyncTarget {
+    Arc::new(arc_swap::ArcSwap::from_pointee(
+        crate::sync_manager::SyncTargetState {
+            rev,
+            epoch,
+            head,
+            is_explicit_fcu: true,
+        },
+    ))
+}
+
+fn move_snap_target(
+    target: &crate::sync_manager::SharedSyncTarget,
+    epoch: u64,
+    rev: u64,
+    head: H256,
+) {
+    target.store(Arc::new(crate::sync_manager::SyncTargetState {
+        rev,
+        epoch,
+        head,
+        is_explicit_fcu: true,
+    }));
+}
+
+/// A newer target that ends the pivot's ancestry walk, while the walk waits to ask another peer
+/// for a head nobody serves, is walked right away, and the pivot is approved on it.
+#[tokio::test(start_paused = true)]
+async fn snap_pivot_ancestry_walks_again_from_a_target_that_moved_during_the_walk() {
+    let (store, genesis) = setup_store_with_genesis().await;
+    let pivot = store_header(&store, &genesis, 0x01).await;
+    let child = store_header(&store, &pivot, 0x02).await;
+    let epoch = store.fcu_epoch();
+    // The consensus client announced a head that neither the store nor any peer has.
+    let shared_target = shared_snap_target(epoch, 2, H256::repeat_byte(0xee));
+    let target =
+        SyncTargetGuard::with_shared_target(epoch, 1, pivot.hash(), true, shared_target.clone());
+    let mut peers = crate::sync::code_collector::tests::peerless_handler(&store);
+
+    let started = Instant::now();
+    let (outcome, ()) = tokio::join!(
+        target.acquire_fcu_for_snap_pivot(&store, Some(&mut peers), pivot.hash(), pivot.number),
+        async {
+            tokio::time::sleep(ANCESTRY_PEER_RETRY_DELAY / 2).await;
+            move_snap_target(&shared_target, epoch, 3, child.hash());
+        }
+    );
+
+    match outcome.expect("acquire the FCU lock for the pivot") {
+        SnapPivotLockOutcome::Approved(_fcu_guard, rev) => assert_eq!(rev, 3),
+        SnapPivotLockOutcome::CompetingBranch(_) => panic!("the newer target extends the pivot"),
+        SnapPivotLockOutcome::Inconclusive => panic!("the newer target must be walked again"),
+    }
+    // The first walk ends after one per-peer wait; a backoff before the second would add more.
+    assert!(
+        started.elapsed() < ANCESTRY_PEER_RETRY_DELAY * 2,
+        "the walk from the newer target must start without waiting"
+    );
+}
+
+/// A target proven to be on another branch is reported at once, without walking again.
+#[tokio::test(start_paused = true)]
+async fn snap_pivot_ancestry_reports_a_competing_branch_without_waiting() {
+    let (store, genesis) = setup_store_with_genesis().await;
+    let pivot = store_header(&store, &genesis, 0x01).await;
+    let fork = store_header(&store, &genesis, 0xf1).await;
+    let fork_head = store_header(&store, &fork, 0xf2).await;
+    let epoch = store.fcu_epoch();
+    let shared_target = shared_snap_target(epoch, 2, fork_head.hash());
+    let target = SyncTargetGuard::with_shared_target(epoch, 1, pivot.hash(), true, shared_target);
+
+    let started = Instant::now();
+    let outcome = target
+        .acquire_fcu_for_snap_pivot(&store, None, pivot.hash(), pivot.number)
+        .await
+        .expect("acquire the FCU lock for the pivot");
+
+    assert!(matches!(outcome, SnapPivotLockOutcome::CompetingBranch(_)));
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
+/// Cancellation, an authoritative FCU and a cleared target each end the pivot's ancestry check
+/// at once, even though the target's head is available nowhere.
+#[tokio::test(start_paused = true)]
+async fn snap_pivot_ancestry_gives_up_at_once_when_cancelled_superseded_or_cleared() {
+    let (store, genesis) = setup_store_with_genesis().await;
+    let pivot = store_header(&store, &genesis, 0x01).await;
+    let epoch = store.fcu_epoch();
+    let shared_target = shared_snap_target(epoch, 2, H256::repeat_byte(0xee));
+    let target =
+        SyncTargetGuard::with_shared_target(epoch, 1, pivot.hash(), true, shared_target.clone());
+    let started = Instant::now();
+
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let cancelled = target
+        .clone()
+        .with_cancel_token(cancel)
+        .acquire_fcu_for_snap_pivot(&store, None, pivot.hash(), pivot.number)
+        .await
+        .expect("cancelled check");
+    assert!(matches!(cancelled, SnapPivotLockOutcome::Inconclusive));
+
+    move_snap_target(&shared_target, epoch, 3, H256::zero());
+    let cleared = target
+        .acquire_fcu_for_snap_pivot(&store, None, pivot.hash(), pivot.number)
+        .await
+        .expect("cleared target check");
+    assert!(matches!(cleared, SnapPivotLockOutcome::Inconclusive));
+
+    move_snap_target(&shared_target, epoch, 4, H256::repeat_byte(0xee));
+    store.bump_fcu_epoch();
+    let superseded = target
+        .acquire_fcu_for_snap_pivot(&store, None, pivot.hash(), pivot.number)
+        .await
+        .expect("superseded check");
+    assert!(matches!(superseded, SnapPivotLockOutcome::Inconclusive));
+
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
+/// Recovery's ancestry check also walks again from a newer target that ended its walk, instead
+/// of reporting that the target does not extend the cycle's head.
+#[tokio::test(start_paused = true)]
+async fn recovery_ancestry_walks_again_from_a_target_that_moved_during_the_walk() {
+    let (store, genesis) = setup_store_with_genesis().await;
+    let cycle_head = store_header(&store, &genesis, 0x01).await;
+    let child = store_header(&store, &cycle_head, 0x02).await;
+    let epoch = store.fcu_epoch();
+    let shared_target = shared_snap_target(epoch, 2, H256::repeat_byte(0xee));
+    let target = SyncTargetGuard::with_shared_target(
+        epoch,
+        1,
+        cycle_head.hash(),
+        true,
+        shared_target.clone(),
+    );
+    let mut peers = crate::sync::code_collector::tests::peerless_handler(&store);
+
+    let (outcome, ()) = tokio::join!(
+        target.acquire_fcu_if_extending_with_rev(
+            &store,
+            Some(&mut peers),
+            cycle_head.hash(),
+            cycle_head.number
+        ),
+        async {
+            tokio::time::sleep(ANCESTRY_PEER_RETRY_DELAY / 2).await;
+            move_snap_target(&shared_target, epoch, 3, child.hash());
+        }
+    );
+
+    let (_fcu_guard, rev) = outcome
+        .expect("acquire the FCU lock for recovery")
+        .expect("the newer target extends the cycle's head");
+    assert_eq!(rev, 3);
+}

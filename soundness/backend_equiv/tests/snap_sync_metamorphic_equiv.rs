@@ -2256,6 +2256,7 @@ async fn run_real_loopback_snap_sync(
         peers,
         snap_enabled.clone(),
         true,
+        ethrex_p2p::sync::SnapVersion::Auto,
         cancel_token.clone(),
         client_ctx.blockchain.clone(),
         client_dir.to_path_buf(),

@@ -23,7 +23,7 @@ use crate::{
     peer_handler::{MAX_BLOCK_BODIES_TO_REQUEST, PeerHandler},
     peer_table::{PeerTableServerProtocol, SnapSlotReserveCheck},
     sync::{
-        BackfillConfig, HistoryChain, SyncDiagnostics, SyncMode, Syncer,
+        BackfillConfig, HistoryChain, SnapVersion, SyncDiagnostics, SyncMode, Syncer,
         reconcile_history_bounds_when_synced, run_history_backfill, sync_head_executed_verified,
     },
     utils::current_unix_time,
@@ -72,6 +72,8 @@ pub struct SyncManager {
     recovery_status_unknown: Arc<AtomicBool>,
     /// Configured operator Snap permission (`matches!(sync_mode, SyncMode::Snap)`).
     snap_permitted: bool,
+    /// Configured snap protocol version for state sync (`--snap-version`).
+    snap_version: SnapVersion,
     blockchain: Arc<Blockchain>,
     syncer: Arc<Mutex<Syncer>>,
     /// Active sync target, readable without a lock:
@@ -114,10 +116,40 @@ pub struct SyncManager {
 }
 
 impl SyncManager {
-    #[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)]
+    /// A sync manager whose snap syncs pick the snap protocol version on their own
+    /// ([`SnapVersion::Auto`]).
+    #[allow(clippy::too_many_arguments)]
     pub async fn new(
         peer_handler: PeerHandler,
         sync_mode: &SyncMode,
+        cancel_token: CancellationToken,
+        blockchain: Arc<Blockchain>,
+        store: Store,
+        datadir: PathBuf,
+        backfill_config: BackfillConfig,
+        tracker: TaskTracker,
+    ) -> Self {
+        Self::new_with_snap_version(
+            peer_handler,
+            sync_mode,
+            SnapVersion::Auto,
+            cancel_token,
+            blockchain,
+            store,
+            datadir,
+            backfill_config,
+            tracker,
+        )
+        .await
+    }
+
+    /// Like [`Self::new`], with the snap protocol version state syncs use fixed by the
+    /// operator.
+    #[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)]
+    pub async fn new_with_snap_version(
+        peer_handler: PeerHandler,
+        sync_mode: &SyncMode,
+        snap_version: SnapVersion,
         cancel_token: CancellationToken,
         blockchain: Arc<Blockchain>,
         store: Store,
@@ -167,6 +199,7 @@ impl SyncManager {
         let snap_active = snap_enabled.load(Ordering::Relaxed);
         let needs_trie_nodes = state_sync_needs_trie_nodes(
             snap_active,
+            snap_version,
             &store.get_chain_config(),
             current_unix_time(),
         );
@@ -283,6 +316,7 @@ impl SyncManager {
             peer_handler,
             snap_enabled.clone(),
             snap_permitted,
+            snap_version,
             cancel_token,
             blockchain,
             datadir,
@@ -316,6 +350,7 @@ impl SyncManager {
             ));
         }
         let sync_manager = Self {
+            snap_version,
             snap_enabled,
             recovery_status_unknown: Arc::new(AtomicBool::new(recovery_status_unknown)),
             snap_permitted,
@@ -568,6 +603,11 @@ impl SyncManager {
         }
     }
 
+    /// The snap protocol version state sync is configured to use.
+    pub fn snap_version(&self) -> SnapVersion {
+        self.snap_version
+    }
+
     /// Disables snapsync mode unless committed Snap state recovery is actively in progress
     /// (in which case Snap must remain enabled until pivot publication completes).
     pub fn disable_snap(&self) {
@@ -808,6 +848,7 @@ async fn resolve_unknown_recovery_status(
             blockchain.set_state_sync_active(use_snap);
             blockchain.set_state_sync_needs_trie_nodes(state_sync_needs_trie_nodes(
                 use_snap,
+                syncer.snap_version(),
                 &chain_config,
                 current_unix_time(),
             ));
@@ -1196,12 +1237,23 @@ async fn wait_for_newpayload_heal(store: &Store, fcu_head: &ArcSwap<SyncTargetSt
 /// snap/2 path permanently: withholding snap/2 means never negotiating it, which means never
 /// finding a snap/2 peer, which means always falling back to snap/1 and never clearing the
 /// flag.
+///
+/// An operator pin overrides the fork check: [`SnapVersion::V1`] always syncs with snap/1,
+/// so it needs trie nodes after the fork too, and [`SnapVersion::V2`] never does.
 pub(crate) fn state_sync_needs_trie_nodes(
     snap_enabled: bool,
+    snap_version: SnapVersion,
     chain_config: &ChainConfig,
     now: u64,
 ) -> bool {
-    snap_enabled && !chain_config.is_amsterdam_activated(now)
+    if !snap_enabled {
+        return false;
+    }
+    match snap_version {
+        SnapVersion::Auto => !chain_config.is_amsterdam_activated(now),
+        SnapVersion::V1 => true,
+        SnapVersion::V2 => false,
+    }
 }
 
 /// Fetches the bodies of `hashes` from peers, each checked against its stored header,
@@ -1256,6 +1308,7 @@ mod trie_node_dependency_tests {
         for amsterdam_time in [None, Some(2_000)] {
             assert!(state_sync_needs_trie_nodes(
                 true,
+                SnapVersion::Auto,
                 &config_with_amsterdam_at(amsterdam_time),
                 1_000
             ));
@@ -1266,9 +1319,40 @@ mod trie_node_dependency_tests {
     fn a_snap_sync_after_the_fork_does_not_need_trie_nodes() {
         assert!(!state_sync_needs_trie_nodes(
             true,
+            SnapVersion::Auto,
             &config_with_amsterdam_at(Some(1_000)),
             1_000
         ));
+    }
+
+    /// Pinning the snap version decides the answer on both sides of the fork, and a
+    /// node that is not snap syncing never needs trie nodes, whatever the pin.
+    #[test]
+    fn the_snap_version_pin_overrides_the_fork_check() {
+        let before_fork = config_with_amsterdam_at(Some(2_000));
+        let after_fork = config_with_amsterdam_at(Some(1_000));
+        for (snap_version, before, after) in [
+            (SnapVersion::Auto, true, false),
+            (SnapVersion::V1, true, true),
+            (SnapVersion::V2, false, false),
+        ] {
+            assert_eq!(
+                state_sync_needs_trie_nodes(true, snap_version, &before_fork, 1_000),
+                before,
+                "{snap_version} before the fork"
+            );
+            assert_eq!(
+                state_sync_needs_trie_nodes(true, snap_version, &after_fork, 1_000),
+                after,
+                "{snap_version} after the fork"
+            );
+            for config in [&before_fork, &after_fork] {
+                assert!(
+                    !state_sync_needs_trie_nodes(false, snap_version, config, 1_000),
+                    "{snap_version} without snap sync"
+                );
+            }
+        }
     }
 }
 

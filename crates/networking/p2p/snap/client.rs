@@ -2389,7 +2389,7 @@ pub(crate) async fn request_bytecodes_streaming(
     .await
 }
 
-async fn request_bytecodes_streaming_with_limits(
+pub(crate) async fn request_bytecodes_streaming_with_limits(
     peers: &mut PeerHandler,
     store: &Store,
     first_batch: Vec<H256>,
