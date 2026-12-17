@@ -1,9 +1,13 @@
-use ethrex_common::types::block_execution_witness::RpcExecutionWitness;
 use ethrex_common::types::{Block, BlockHash, BlockHeader};
 use serde_json::{Value, value::RawValue};
 use tracing::debug;
 
-use crate::{RpcApiContext, RpcErr, RpcHandler};
+use crate::{
+    RpcApiContext, RpcErr, RpcHandler,
+    debug::execution_witness::{block_witness_json, output_into_value},
+    response::RpcOutput,
+    rpc::RawRpcHandler,
+};
 
 pub struct ExecutionWitnessByBlockHashRequest {
     pub block_hash: BlockHash,
@@ -28,67 +32,28 @@ impl RpcHandler for ExecutionWitnessByBlockHashRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        debug!(
-            "Requested execution witness for block hash: {:?}",
-            self.block_hash
-        );
+        output_into_value(self.handle_raw(context).await?)
+    }
+}
 
-        let block = context
-            .storage
-            .get_block_by_hash(self.block_hash)
-            .await?
-            .ok_or(RpcErr::Internal("Block not found".to_string()))?;
-
-        // Only serve a cached witness for blocks this node has validated.
-        if is_validated(&context, &block.header).await?
-            && let Some(json_bytes) = context
-                .storage
-                .get_witness_json_bytes(block.header.number, block.hash())?
-        {
-            return serde_json::from_slice(&json_bytes)
-                .map_err(|e| RpcErr::Internal(format!("Failed to parse cached witness: {e}")));
+impl RawRpcHandler for ExecutionWitnessByBlockHashRequest {
+    /// A witness kept in memory is answered before any await; any other is read, waited for
+    /// or built in a boxed future, which reads the block's header only to find the witness in
+    /// the database.
+    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        if let Some(json) = context.storage.witness_cache().get(&self.block_hash) {
+            return Ok(RpcOutput::Raw(json));
         }
-
-        // Witness generation re-executes the block on its parent's state and stores the
-        // result. It checks the computed state root against the header, but none of the
-        // rest of block validation, and it trusts the parent's state. So a block this node
-        // has no record of executing (a stored-but-unexecuted `ACCEPTED` stash, or an
-        // executed side block whose in-memory validation record a restart dropped) is
-        // first executed with full validation, as `newPayload` would, together with any
-        // unrecorded ancestors back to one that is canonical or executed here. An invalid
-        // block is refused, and nothing of it is persisted.
-        //
-        // Both store the block's state, which must not race a deep-reorg apply pass: it
-        // swaps the layer cache, and a write landing across the swap would clobber the
-        // overlay. So the work holds deep reorgs off (a pass in flight or waiting makes
-        // this request fail, to be retried; a pass that starts meanwhile waits for it),
-        // and runs on a task of its own that keeps the hold until the writes are done,
-        // even if this request is dropped. The hold is not the reorg slot, so the Engine
-        // API keeps validating and canonicalizing blocks while it lives.
-        let task_context = context.clone();
-        let execution_witness = tokio::spawn(async move {
-            let blockchain = task_context.blockchain.clone();
-            let Some(_deep_reorgs_held_off) = blockchain.try_hold_off_deep_reorgs() else {
-                return Err(RpcErr::Internal(
-                    "A reorg is being applied; retry the request".to_string(),
-                ));
-            };
-            if !is_validated(&task_context, &block.header).await? {
-                execute_from_a_validated_ancestor(&task_context, &block).await?;
-            }
-            blockchain
-                .generate_witness_for_blocks(&[block])
+        Box::pin(async move {
+            debug!(
+                "Requested execution witness for block hash: {:?}",
+                self.block_hash
+            );
+            block_witness_json(&context, None, self.block_hash)
                 .await
-                .map_err(|e| RpcErr::Internal(format!("Failed to build execution witness {e}")))
+                .map(RpcOutput::Raw)
         })
         .await
-        .map_err(|e| RpcErr::Internal(format!("Witness task failed: {e}")))??;
-
-        let rpc_execution_witness = RpcExecutionWitness::try_from(execution_witness)
-            .map_err(|e| RpcErr::Internal(format!("Failed to create rpc execution witness {e}")))?;
-
-        serde_json::to_value(rpc_execution_witness)
-            .map_err(|error| RpcErr::Internal(error.to_string()))
     }
 }
 
@@ -107,7 +72,7 @@ async fn is_validated(context: &RpcApiContext, header: &BlockHeader) -> Result<b
 /// body against the header's commitments), after its unrecorded ancestors, oldest first,
 /// starting on the nearest ancestor that is canonical or executed here. Blocks are loaded
 /// one at a time.
-async fn execute_from_a_validated_ancestor(
+pub(crate) async fn execute_from_a_validated_ancestor(
     context: &RpcApiContext,
     block: &Block,
 ) -> Result<(), RpcErr> {
@@ -162,7 +127,10 @@ mod tests {
     };
     use ethrex_common::{
         H256,
-        types::{Block, DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, Genesis},
+        types::{
+            Block, DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, Genesis,
+            block_execution_witness::RpcExecutionWitness,
+        },
     };
     use ethrex_storage::{EngineType, Store};
     use std::path::Path;

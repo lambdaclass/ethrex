@@ -82,6 +82,7 @@ pub mod store;
 pub mod trie;
 pub mod trie_handoff;
 pub mod utils;
+pub mod witness_cache;
 
 pub use api::{CfStats, RocksDbStats, SpeculativeBatchResult, SstFilterProbe};
 pub use layering::apply_prefix;
@@ -109,6 +110,7 @@ pub use store::{
     verify_ethrexdb_head_ancestry_read_only, verify_pgo_seed_db_read_only,
 };
 pub use trie_handoff::{HandoffInsertOutcome, PrewarmedTrieHandoff, TrieHandoffOutcome};
+pub use witness_cache::{WitnessCache, WitnessPublisher, WitnessSlot, WitnessWaiter};
 
 /// Canonical filename for the primary EthrexDB Format v6 state file inside a datadir.
 pub const ETHREXDB_STATE_FILENAME: &str = "ethrexdb.dat";
