@@ -39,8 +39,7 @@ const MAX: &str = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
 #[test]
 fn base_fee_matches_the_spec() {
     let u = U256::from_u64;
-    let two_64 = hex_u256("10000000000000000");
-    let cases: [(u64, U256, U256, U256, &str); 8] = [
+    let cases: [(u64, U256, U256, U256, &str); 6] = [
         (30_000_000, u(30_000_000), u(15_000_000), u(7), "7"),
         (
             30_000_000,
@@ -58,21 +57,6 @@ fn base_fee_matches_the_spec() {
         ),
         // Below target: max(delta, 1) lifts a zero base fee to 1.
         (30_000_000, u(30_000_000), u(20_000_000), u(0), "1"),
-        (
-            u64::MAX,
-            two_64,
-            two_64,
-            hex_u256(TWO_255),
-            "9000000000000000000000000000000000000000000000000000000000000000",
-        ),
-        // Past 2^256: no payload base fee can equal it.
-        (
-            u64::MAX,
-            two_64,
-            two_64,
-            hex_u256(MAX),
-            "11ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe",
-        ),
         (
             30_000_000,
             u(30_000_000),
@@ -105,6 +89,15 @@ fn base_fee_matches_the_spec() {
         calculate_base_fee_per_gas(30_029_296, u(30_000_000), u(0), u(7)),
         None
     );
+    // The spec gives these the base fees 0x9 * 2^252 and 0x11ff..fe (past 2^256), but their
+    // gas limit is past 2^63 - 1, which `check_gas_limit` refuses, as the node does.
+    let two_64 = hex_u256("10000000000000000");
+    for parent_base_fee in [hex_u256(TWO_255), hex_u256(MAX)] {
+        assert_eq!(
+            calculate_base_fee_per_gas(u64::MAX, two_64, two_64, parent_base_fee),
+            None
+        );
+    }
 }
 
 #[test]
