@@ -327,6 +327,8 @@ pub async fn periodically_show_peer_stats_during_syncing(
     let start = std::time::Instant::now();
     let mut phases = PhaseTracker::new(start);
     let mut sync_started_logged = false;
+    #[cfg(feature = "metrics")]
+    let mut snap2_download_timestamp_recorded = false;
 
     // Track metrics from previous interval for rate calculations, and when they were taken
     let mut prev_interval = PhaseCounters::default();
@@ -479,12 +481,29 @@ pub async fn periodically_show_peer_stats_during_syncing(
         }
         if !matches!(transition, PhaseTransition::Same) {
             // Record phase start timestamp for Grafana elapsed panels. A snap/2
-            // download resuming after a catch-up keeps the one it started with.
+            // download resuming after a catch-up keeps the timestamp it started with,
+            // unless catch-up was sampled first and no download timestamp has been
+            // recorded yet for this attempt.
             #[cfg(feature = "metrics")]
             {
                 if matches!(transition, PhaseTransition::Began { .. })
-                    || current_step != CurrentStepValue::Snap2DownloadingState
+                    && !is_snap2_download(current_step)
                 {
+                    snap2_download_timestamp_recorded = false;
+                }
+                let should_record = if current_step == CurrentStepValue::Snap2DownloadingState {
+                    if matches!(transition, PhaseTransition::Began { .. })
+                        || !snap2_download_timestamp_recorded
+                    {
+                        snap2_download_timestamp_recorded = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                };
+                if should_record {
                     let (_, phase_name) = phase_info(current_step);
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)

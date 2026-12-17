@@ -17,7 +17,7 @@ use crate::{
         },
     },
     snap::{async_fs, constants::*, encodable_to_proof, error::SnapError},
-    sync::{AccountStorageRoots, SnapBlockSyncState, block_is_stale, update_pivot},
+    sync::{AccountStorageRoots, SnapBlockSyncState, SyncError, block_is_stale, update_pivot},
     utils::{
         AccountsWithStorage, dump_accounts_to_file, dump_storages_to_file,
         get_account_state_snapshot_file, get_account_storages_snapshot_file,
@@ -160,7 +160,7 @@ pub async fn request_account_range(
     pivot_header: &mut BlockHeader,
     block_sync_state: &mut SnapBlockSyncState,
     diagnostics: &std::sync::Arc<tokio::sync::RwLock<crate::sync::SyncDiagnostics>>,
-) -> Result<(), SnapError> {
+) -> Result<(), SyncError> {
     METRICS
         .current_step
         .set(CurrentStepValue::RequestingAccountRanges);
@@ -313,8 +313,7 @@ pub async fn request_account_range(
                 block_sync_state,
                 diagnostics,
             )
-            .await
-            .expect("Should be able to update pivot")
+            .await?;
         }
 
         tokio::spawn(request_account_range_worker(
@@ -439,6 +438,7 @@ pub(crate) async fn request_bytecodes_with_limits(
         .fetch_add(all_bytecode_hashes.len() as u64, Ordering::Relaxed);
 
     let mut completed_tasks = 0;
+    let mut inflight_tasks: usize = 0;
     let mut no_progress_results: u32 = 0;
     let mut last_progress = tokio::time::Instant::now();
 
@@ -446,6 +446,7 @@ pub(crate) async fn request_bytecodes_with_limits(
 
     loop {
         while let Ok(result) = task_receiver.try_recv() {
+            inflight_tasks = inflight_tasks.saturating_sub(1);
             let TaskResult {
                 start_index,
                 bytecodes,
@@ -485,17 +486,42 @@ pub(crate) async fn request_bytecodes_with_limits(
             break;
         }
 
-        if no_progress_results >= max_no_progress_results
-            || last_progress.elapsed() >= no_progress_timeout
-        {
-            warn!(
-                downloaded_count,
-                requested = all_bytecode_hashes.len(),
-                no_progress_results,
-                stalled_secs = last_progress.elapsed().as_secs(),
-                "Bytecode download stalled with no peer serving the remaining code hashes"
-            );
-            return Ok(None);
+        match classify_bytecode_stall(
+            last_progress.elapsed(),
+            no_progress_timeout,
+            no_progress_results,
+            max_no_progress_results,
+            inflight_tasks,
+        ) {
+            BytecodeStallAction::AbortTimeout => {
+                warn!(
+                    downloaded_count,
+                    requested = all_bytecode_hashes.len(),
+                    no_progress_results,
+                    inflight_tasks,
+                    stalled_secs = last_progress.elapsed().as_secs(),
+                    "Bytecode download timed out with no progress"
+                );
+                return Ok(None);
+            }
+            BytecodeStallAction::AbortStalled => {
+                warn!(
+                    downloaded_count,
+                    requested = all_bytecode_hashes.len(),
+                    no_progress_results,
+                    stalled_secs = last_progress.elapsed().as_secs(),
+                    "Bytecode download stalled with no peer serving the remaining code hashes"
+                );
+                return Ok(None);
+            }
+            // Once the consecutive empty-reply cap is reached, stop spawning new requests and
+            // let any slower in-flight serving requests finish before declaring a stall. A single
+            // valid reply resets `no_progress_results` and resumes spawning.
+            BytecodeStallAction::WaitInflight => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            BytecodeStallAction::Continue => {}
         }
 
         let Some((chunk_start, chunk_end)) = tasks_queue_not_started.pop_front() else {
@@ -523,6 +549,7 @@ pub(crate) async fn request_bytecodes_with_limits(
         };
 
         let tx = task_sender.clone();
+        inflight_tasks = inflight_tasks.saturating_add(1);
 
         let hashes_to_request: Vec<_> = all_bytecode_hashes
             .iter()
@@ -1517,12 +1544,64 @@ async fn request_storage_ranges_worker(
     Ok::<(), SnapError>(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BytecodeStallAction {
+    Continue,
+    WaitInflight,
+    AbortTimeout,
+    AbortStalled,
+}
+
+fn classify_bytecode_stall(
+    elapsed_since_progress: Duration,
+    no_progress_timeout: Duration,
+    no_progress_results: u32,
+    max_no_progress_results: u32,
+    inflight_tasks: usize,
+) -> BytecodeStallAction {
+    if elapsed_since_progress >= no_progress_timeout {
+        return BytecodeStallAction::AbortTimeout;
+    }
+    if no_progress_results >= max_no_progress_results {
+        if inflight_tasks == 0 {
+            return BytecodeStallAction::AbortStalled;
+        }
+        return BytecodeStallAction::WaitInflight;
+    }
+    BytecodeStallAction::Continue
+}
+
 #[cfg(test)]
 mod bytecode_stall_tests {
     use super::*;
     use crate::peer_table::PeerTableServer;
     use ethrex_storage::EngineType;
     use std::sync::Arc;
+
+    #[test]
+    fn empty_reply_cap_drains_inflight_requests_before_aborting() {
+        let timeout = Duration::from_secs(60);
+        // Below cap: keep spawning.
+        assert_eq!(
+            classify_bytecode_stall(Duration::from_secs(1), timeout, 127, 128, 3),
+            BytecodeStallAction::Continue
+        );
+        // At cap with in-flight tasks still pending: stop spawning and let them finish.
+        assert_eq!(
+            classify_bytecode_stall(Duration::from_secs(1), timeout, 128, 128, 1),
+            BytecodeStallAction::WaitInflight
+        );
+        // At cap once all in-flight tasks have drained without progress: abort as stalled.
+        assert_eq!(
+            classify_bytecode_stall(Duration::from_secs(1), timeout, 128, 128, 0),
+            BytecodeStallAction::AbortStalled
+        );
+        // Timeout always wins even if slow tasks remain in flight.
+        assert_eq!(
+            classify_bytecode_stall(timeout, timeout, 128, 128, 4),
+            BytecodeStallAction::AbortTimeout
+        );
+    }
 
     #[tokio::test]
     async fn unavailable_code_ends_bytecode_download_instead_of_hanging_forever() {

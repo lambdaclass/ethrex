@@ -362,15 +362,12 @@ impl Syncer {
                     sync_head_number,
                     "Sync head below MIN_FULL_BLOCKS ({}), using full sync", *MIN_FULL_BLOCKS
                 );
+                // Clear any stale snap checkpoint before switching mode so a
+                // failed clear never disables snap sync while leaving a
+                // checkpoint that would keep the manager re-entering FullSync.
+                store.clear_snap_state().await?;
                 self.snap_enabled.store(false, Ordering::Relaxed);
                 self.blockchain.set_state_sync_needs_trie_nodes(false);
-                // Clear any stale snap checkpoint so the manager loop in
-                // `sync_manager.rs` doesn't keep re-entering this branch
-                // after the full sync completes. Mirrors the cleanup done
-                // when the manager auto-switches to full on startup.
-                if let Err(e) = store.clear_snap_state().await {
-                    warn!("Failed to clear stale snap state: {e}");
-                }
                 return full::sync_cycle_full(
                     &mut self.peers,
                     self.blockchain.clone(),

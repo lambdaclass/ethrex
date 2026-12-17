@@ -25,7 +25,7 @@ use rayon::iter::{ParallelBridge, ParallelIterator};
 use tracing::{debug, error, info, warn};
 
 use crate::metrics::{CurrentStepValue, METRICS};
-use crate::peer_handler::PeerHandler;
+use crate::peer_handler::{BlockHeaderRangeOutcome, PeerHandler};
 use crate::peer_table::PeerTableServerProtocol as _;
 use crate::rlpx::p2p::{Capability, SUPPORTED_ETH_CAPABILITIES};
 use crate::snap::{
@@ -98,6 +98,58 @@ impl SnapBlockSyncState {
             .ok_or(SyncError::NoLatestCanonical)
     }
 
+    /// Resume from a persisted header checkpoint while restoring every unpublished
+    /// header hash between the canonical anchor and the checkpoint into `block_hashes`.
+    ///
+    /// Without restoring that prefix, a resumed sync cycle would pass only the suffix
+    /// downloaded after the checkpoint to `forkchoice_update`, leaving canonical header
+    /// lookups below the checkpoint missing (or failing with `NoBlockHeaders` when the
+    /// sync head has not moved past the checkpoint).
+    pub async fn resume_from_checkpoint(&mut self) -> Result<H256, SyncError> {
+        self.block_hashes.clear();
+        if let Some(checkpoint) = self.store.get_header_download_checkpoint().await? {
+            let mut cursor = checkpoint;
+            let mut unpublished_desc = Vec::new();
+            let mut anchored = false;
+            let mut steps: usize = 0;
+
+            while let Some(header) = self.store.get_block_header_by_hash(cursor)? {
+                if self
+                    .store
+                    .get_canonical_block_hash_sync(header.number)?
+                    .is_some_and(|canonical| canonical == header.hash())
+                {
+                    anchored = true;
+                    break;
+                }
+                if header.number == 0 {
+                    break;
+                }
+                unpublished_desc.push(header.hash());
+                cursor = header.parent_hash;
+                steps = steps.saturating_add(1);
+                if steps & 4095 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+
+            if anchored {
+                unpublished_desc.reverse();
+                self.block_hashes = unpublished_desc;
+                return Ok(checkpoint);
+            }
+
+            warn!(
+                checkpoint = %checkpoint,
+                "Header download checkpoint does not connect to a canonical header; restarting header download from the canonical head"
+            );
+        }
+        self.store
+            .get_latest_canonical_block_hash()
+            .await?
+            .ok_or(SyncError::NoLatestCanonical)
+    }
+
     /// Stores incoming headers to the Store and saves their hashes
     pub async fn process_incoming_headers(
         &mut self,
@@ -151,7 +203,7 @@ pub async fn sync_cycle_snap(
     // Check if we have some blocks downloaded from a previous sync attempt
     // This applies only to snap sync—full sync always starts fetching headers
     // from the canonical block, which updates as new block headers are fetched.
-    let mut current_head = block_sync_state.get_current_head().await?;
+    let mut current_head = block_sync_state.resume_from_checkpoint().await?;
     let mut current_head_number = store
         .get_block_number(current_head)
         .await?
@@ -175,98 +227,17 @@ pub async fn sync_cycle_snap(
 
     let mut attempts = 0;
 
-    loop {
-        // Prune dead/unresponsive peers periodically to allow replacements to be promoted
-        let _ = peers.peer_table.prune_table();
-
-        debug!("Requesting Block Headers from {current_head}");
-
-        let Some(mut block_headers) = peers
-            .request_block_headers(current_head_number, sync_head)
-            .await?
-        else {
-            if attempts >= MAX_HEADER_FETCH_ATTEMPTS {
-                warn!(
-                    "Sync failed to find target block header after {attempts} attempts, aborting to wait for a newer sync head"
-                );
-                return Ok(());
-            }
-            attempts += 1;
-            debug!(
-                "Failed to fetch headers for sync head (attempt {attempts}/{MAX_HEADER_FETCH_ATTEMPTS}), retrying in 2s"
-            );
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            continue;
-        };
-        // Reset failure counter on success so it tracks consecutive failures
-        attempts = 0;
-
-        debug!("Sync Log 1: In snap sync");
-        debug!(
-            "Sync Log 2: State block hashes len {}",
-            block_sync_state.block_hashes.len()
-        );
-
-        let (first_block_hash, first_block_number, first_block_parent_hash) =
-            match block_headers.first() {
-                Some(header) => (header.hash(), header.number, header.parent_hash),
-                None => continue,
-            };
-        let (last_block_hash, last_block_number) = match block_headers.last() {
-            Some(header) => (header.hash(), header.number),
-            None => continue,
-        };
-        // TODO(#2126): This is just a temporary solution to avoid a bug where the sync would get stuck
-        // on a loop when the target head is not found, i.e. on a reorg with a side-chain.
-        if first_block_hash == last_block_hash
-            && first_block_hash == current_head
-            && current_head != sync_head
-        {
-            // There is no path to the sync head this goes back until it find a common ancerstor
-            warn!("Sync failed to find target block header, going back to the previous parent");
-            current_head = first_block_parent_hash;
-            continue;
-        }
-
-        debug!(
-            "Received {} block headers| First Number: {} Last Number: {}",
-            block_headers.len(),
-            first_block_number,
-            last_block_number
-        );
-
-        // If we have a pending block from new_payload request
-        // attach it to the end if it matches the parent_hash of the latest received header
-        if let Some(ref block) = pending_block
-            && block.header.parent_hash == last_block_hash
-        {
-            block_headers.push(block.header.clone());
-        }
-
-        // Filter out everything after the sync_head
-        let mut sync_head_found = false;
-        if let Some(index) = block_headers
-            .iter()
-            .position(|header| header.hash() == sync_head)
-        {
-            sync_head_found = true;
-            block_headers.drain(index + 1..);
-        }
-
-        // Update current fetch head
-        current_head = last_block_hash;
-        current_head_number = last_block_number;
-
-        // If the sync head is not 0 we search to fullsync
-        let head_found = sync_head_found && store.get_latest_block_number()? > 0;
-        // Or the head is very close to 0. A pre-check in `sync.rs::sync_cycle`
-        // also gates on `< MIN_FULL_BLOCKS`; keep both — this one stays as a
-        // safety net for callers that enter `sync_cycle_snap` directly.
-        let head_close_to_0 = last_block_number < *MIN_FULL_BLOCKS;
-
+    // When a resumed cycle already holds every header up to `sync_head`, skip the
+    // peer fetch loop (which would ask past `sync_head` and produce an empty suffix)
+    // while still honoring the short-chain FullSync switch.
+    let already_at_sync_head =
+        current_head == sync_head && !block_sync_state.block_hashes.is_empty();
+    if already_at_sync_head {
+        let head_found = store.get_latest_block_number()? > 0;
+        let head_close_to_0 = current_head_number < *MIN_FULL_BLOCKS;
         if head_found || head_close_to_0 {
-            // Too few blocks for a snap sync, switching to full sync
             info!("Sync head is found, switching to FullSync");
+            store.clear_snap_state().await?;
             snap_enabled.store(false, Ordering::Relaxed);
             blockchain.set_state_sync_needs_trie_nodes(false);
             return super::full::sync_cycle_full(
@@ -279,28 +250,179 @@ pub async fn sync_cycle_snap(
             )
             .await;
         }
+        // Populate head metrics so cold restarts resuming at the exact checkpoint
+        // still trigger the sync progress banner and phase timestamps.
+        METRICS
+            .sync_head_block
+            .store(current_head_number, Ordering::Relaxed);
+        *METRICS.sync_head_hash.lock().await = sync_head;
+    }
 
-        // Discard the first header as we already have it
-        if block_headers.len() > 1 {
-            let block_headers_iter = block_headers.into_iter().skip(1);
+    if !already_at_sync_head {
+        loop {
+            // Prune dead/unresponsive peers periodically to allow replacements to be promoted
+            let _ = peers.peer_table.prune_table();
 
-            block_sync_state
-                .process_incoming_headers(block_headers_iter)
-                .await?;
-        }
+            debug!("Requesting Block Headers from {current_head}");
 
-        // Update diagnostics with header progress
-        {
-            let mut diag = diagnostics.write().await;
-            diag.phase_progress.insert(
-                "headers_downloaded".to_string(),
-                block_sync_state.block_hashes.len() as u64,
+            let block_headers = match peers
+                .request_block_headers_with_options(current_head_number, sync_head, true)
+                .await?
+            {
+                BlockHeaderRangeOutcome::Headers(headers) => headers,
+                BlockHeaderRangeOutcome::StartPastTarget { sync_head_number } => {
+                    // The persisted checkpoint is ahead of the current forkchoice target
+                    // (e.g. a reorg onto a shorter chain). Rewind the local cursor and
+                    // trim `block_hashes` down to the verified target height before
+                    // requesting the overlap header.
+                    warn!(
+                        %current_head,
+                        current_head_number,
+                        sync_head_number,
+                        %sync_head,
+                        "Persisted checkpoint is ahead of sync head; rewinding local cursor to target height"
+                    );
+                    rewind_cursor_to_height(
+                        &store,
+                        &mut block_sync_state,
+                        &mut current_head,
+                        &mut current_head_number,
+                        sync_head_number,
+                    )?;
+                    attempts = 0;
+                    continue;
+                }
+                BlockHeaderRangeOutcome::Unavailable => {
+                    if attempts >= MAX_HEADER_FETCH_ATTEMPTS {
+                        warn!(
+                            "Sync failed to find target block header after {attempts} attempts, aborting to wait for a newer sync head"
+                        );
+                        return Ok(());
+                    }
+                    attempts += 1;
+                    debug!(
+                        "Failed to fetch headers for sync head (attempt {attempts}/{MAX_HEADER_FETCH_ATTEMPTS}), retrying in 2s"
+                    );
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+            };
+
+            debug!("Sync Log 1: In snap sync");
+            debug!(
+                "Sync Log 2: State block hashes len {}",
+                block_sync_state.block_hashes.len()
             );
-        }
 
-        if sync_head_found {
-            break;
-        };
+            let decision = classify_header_batch(
+                current_head,
+                current_head_number,
+                sync_head,
+                block_headers,
+                pending_block.as_ref().map(|b| &b.header),
+            );
+            let (sync_head_found, headers_to_store, new_head, new_head_number) = match decision {
+                HeaderBatchDecision::Empty => {
+                    if attempts >= MAX_HEADER_FETCH_ATTEMPTS {
+                        warn!(
+                            "Sync received unusable header batches for {attempts} attempts, aborting to wait for a newer sync head"
+                        );
+                        return Ok(());
+                    }
+                    attempts += 1;
+                    debug!(
+                        "Received empty or misaligned header batch (attempt {attempts}/{MAX_HEADER_FETCH_ATTEMPTS}), retrying in 2s"
+                    );
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+                HeaderBatchDecision::RewindToParent => {
+                    // `current_head` does not lie on the chain leading to `sync_head`;
+                    // rewind to its parent in the local store until we reach a common ancestor.
+                    let Some(current_header) = store.get_block_header_by_hash(current_head)? else {
+                        return Err(SyncError::NoBlockHeaders);
+                    };
+                    if current_header.number == 0 {
+                        return Err(SyncError::NoBlockHeaders);
+                    }
+                    warn!(
+                        %current_head,
+                        current_head_number,
+                        "Sync failed to connect header batch to current head, going back to the previous parent"
+                    );
+                    if block_sync_state.block_hashes.last() == Some(&current_head) {
+                        block_sync_state.block_hashes.pop();
+                    }
+                    current_head = current_header.parent_hash;
+                    current_head_number = current_header.number.saturating_sub(1);
+                    attempts = 0;
+                    continue;
+                }
+                HeaderBatchDecision::Accept {
+                    sync_head_found,
+                    headers_to_store,
+                    new_head,
+                    new_head_number,
+                } => {
+                    attempts = 0;
+                    (sync_head_found, headers_to_store, new_head, new_head_number)
+                }
+            };
+
+            debug!(
+                "Accepted {} new block headers ending at #{} ({:?})",
+                headers_to_store.len(),
+                new_head_number,
+                new_head
+            );
+
+            // Update current fetch head
+            current_head = new_head;
+            current_head_number = new_head_number;
+
+            // If the sync head is not 0 we search to fullsync
+            let head_found = sync_head_found && store.get_latest_block_number()? > 0;
+            // Or the head is very close to 0. A pre-check in `sync.rs::sync_cycle`
+            // also gates on `< MIN_FULL_BLOCKS`; keep both — this one stays as a
+            // safety net for callers that enter `sync_cycle_snap` directly.
+            let head_close_to_0 = new_head_number < *MIN_FULL_BLOCKS;
+
+            if head_found || head_close_to_0 {
+                // Too few blocks for a snap sync, switching to full sync
+                info!("Sync head is found, switching to FullSync");
+                store.clear_snap_state().await?;
+                snap_enabled.store(false, Ordering::Relaxed);
+                blockchain.set_state_sync_needs_trie_nodes(false);
+                return super::full::sync_cycle_full(
+                    peers,
+                    blockchain,
+                    tokio_util::sync::CancellationToken::new(),
+                    sync_head,
+                    store.clone(),
+                    diagnostics,
+                )
+                .await;
+            }
+
+            if !headers_to_store.is_empty() {
+                block_sync_state
+                    .process_incoming_headers(headers_to_store.into_iter())
+                    .await?;
+            }
+
+            // Update diagnostics with header progress
+            {
+                let mut diag = diagnostics.write().await;
+                diag.phase_progress.insert(
+                    "headers_downloaded".to_string(),
+                    block_sync_state.block_hashes.len() as u64,
+                );
+            }
+
+            if sync_head_found {
+                break;
+            };
+        }
     }
 
     snap_sync(
@@ -822,7 +944,7 @@ async fn populate_mandatory_flat_code_hashes(
         let account = AccountState::decode(&encoded)?;
         if account.code_hash != *EMPTY_KECCAK_HASH
             && seen.insert(account.code_hash)
-            && store.get_account_code(account.code_hash)?.is_none()
+            && !store.has_persisted_account_code(account.code_hash)?
         {
             code_hash_collector.add(account.code_hash);
             code_hash_collector.flush_if_needed().await?;
@@ -895,8 +1017,8 @@ async fn finish_snap_sync(
             .map_err(|_| SyncError::CodeHashesSnapshotDecodeError(file_path))?;
 
         for hash in code_hashes {
-            // If we haven't seen the code hash yet and it is not already stored, add it.
-            if seen_code_hashes.insert(hash) && store.get_account_code(hash)?.is_none() {
+            // If we haven't seen the code hash yet and it is not already durably stored, add it.
+            if seen_code_hashes.insert(hash) && !store.has_persisted_account_code(hash)? {
                 code_hashes_to_download.push(hash);
 
                 if code_hashes_to_download.len() >= BYTECODE_CHUNK_SIZE {
@@ -1019,6 +1141,236 @@ pub async fn store_block_bodies(
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum HeaderBatchDecision {
+    /// Batch was empty or started at an unexpected height; retry without rewinding.
+    Empty,
+    /// `current_head` does not connect to the returned batch (hash mismatch at
+    /// `current_head_number` after a reorg, or a single-header dead end before
+    /// `sync_head`). Caller must rewind `current_head` to its local parent.
+    RewindToParent,
+    /// Batch connects at `current_head` and yields the suffix strictly after it.
+    Accept {
+        sync_head_found: bool,
+        headers_to_store: Vec<BlockHeader>,
+        new_head: H256,
+        new_head_number: u64,
+    },
+}
+
+/// Validate a header batch requested from `current_head_number` toward `sync_head`
+/// before dropping the overlap header at index 0.
+fn classify_header_batch(
+    current_head: H256,
+    current_head_number: u64,
+    sync_head: H256,
+    mut block_headers: Vec<BlockHeader>,
+    pending_header: Option<&BlockHeader>,
+) -> HeaderBatchDecision {
+    let Some(first) = block_headers.first() else {
+        return HeaderBatchDecision::Empty;
+    };
+    if first.number != current_head_number {
+        return HeaderBatchDecision::Empty;
+    }
+    if first.hash() != current_head {
+        return HeaderBatchDecision::RewindToParent;
+    }
+
+    let last_hash = block_headers.last().expect("non-empty batch").hash();
+    if let Some(pending) = pending_header
+        && pending.parent_hash == last_hash
+    {
+        block_headers.push(pending.clone());
+    }
+
+    let mut sync_head_found = false;
+    if let Some(index) = block_headers
+        .iter()
+        .position(|header| header.hash() == sync_head)
+    {
+        sync_head_found = true;
+        block_headers.drain(index + 1..);
+    }
+
+    if block_headers.len() == 1 && !sync_head_found {
+        return HeaderBatchDecision::RewindToParent;
+    }
+
+    let last = block_headers.last().expect("batch retains overlap header");
+    let new_head = last.hash();
+    let new_head_number = last.number;
+    let headers_to_store = block_headers.into_iter().skip(1).collect();
+
+    HeaderBatchDecision::Accept {
+        sync_head_found,
+        headers_to_store,
+        new_head,
+        new_head_number,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PivotSpanProgress {
+    NeedMore { next_number: u64 },
+    Complete,
+}
+
+/// Validate and append one header batch fetched for a pivot transition
+/// `(old_number, old_hash) -> pivot`.
+fn append_pivot_header_batch(
+    all_headers: &mut Vec<BlockHeader>,
+    expected_parent: &mut Option<H256>,
+    expected_number: u64,
+    pivot: &BlockHeader,
+    mut batch: Vec<BlockHeader>,
+) -> Result<PivotSpanProgress, SyncError> {
+    let Some(first) = batch.first() else {
+        return Err(SyncError::NoBlockHeaders);
+    };
+    if first.number != expected_number {
+        return Err(SyncError::InvalidRangeReceived);
+    }
+    if let Some(parent) = *expected_parent
+        && first.parent_hash != parent
+    {
+        return Err(SyncError::ChainReorgDetected {
+            expected_parent: parent,
+            actual_parent: first.parent_hash,
+        });
+    }
+    for pair in batch.windows(2) {
+        if pair[1].number != pair[0].number + 1 || pair[1].parent_hash != pair[0].hash() {
+            return Err(SyncError::InvalidRangeReceived);
+        }
+    }
+
+    let pivot_hash = pivot.hash();
+    if let Some(index) = batch.iter().position(|h| h.hash() == pivot_hash) {
+        batch.drain(index + 1..);
+        let terminal = batch.last().expect("pivot present in batch");
+        if terminal.number != pivot.number {
+            return Err(SyncError::InvalidRangeReceived);
+        }
+        *expected_parent = Some(terminal.hash());
+        all_headers.extend(batch);
+        return Ok(PivotSpanProgress::Complete);
+    }
+
+    let last = batch.last().expect("non-empty batch");
+    if last.number >= pivot.number {
+        return Err(SyncError::ChainReorgDetected {
+            expected_parent: pivot_hash,
+            actual_parent: last.hash(),
+        });
+    }
+
+    *expected_parent = Some(last.hash());
+    let next_number = last.number + 1;
+    all_headers.extend(batch);
+    Ok(PivotSpanProgress::NeedMore { next_number })
+}
+
+/// Rewind `(current_head, current_head_number)` and trim `block_sync_state.block_hashes`
+/// down to at most `target_number` using the locally stored parent links.
+fn rewind_cursor_to_height(
+    store: &Store,
+    block_sync_state: &mut SnapBlockSyncState,
+    current_head: &mut H256,
+    current_head_number: &mut u64,
+    target_number: u64,
+) -> Result<(), SyncError> {
+    while *current_head_number > target_number {
+        let Some(header) = store.get_block_header_by_hash(*current_head)? else {
+            return Err(SyncError::NoBlockHeaders);
+        };
+        if header.number == 0 {
+            return Err(SyncError::NoBlockHeaders);
+        }
+        if block_sync_state.block_hashes.last() == Some(current_head) {
+            block_sync_state.block_hashes.pop();
+        }
+        *current_head = header.parent_hash;
+        *current_head_number = header.number.saturating_sub(1);
+    }
+    Ok(())
+}
+
+/// Fetch and verify every header from `old_number + 1` through `pivot` before
+/// checkpointing or accepting the pivot update.
+async fn fetch_pivot_header_span(
+    peers: &mut PeerHandler,
+    old_number: u64,
+    old_hash: Option<H256>,
+    pivot: &BlockHeader,
+) -> Result<Vec<BlockHeader>, SyncError> {
+    let pivot_hash = pivot.hash();
+    let mut all_headers = Vec::new();
+    let mut expected_parent = old_hash;
+    let mut next_number = old_number + 1;
+
+    while next_number <= pivot.number {
+        let batch = match peers
+            .request_block_headers_with_options(next_number, pivot_hash, false)
+            .await?
+        {
+            BlockHeaderRangeOutcome::Headers(headers) => headers,
+            BlockHeaderRangeOutcome::Unavailable
+            | BlockHeaderRangeOutcome::StartPastTarget { .. } => {
+                return Err(SyncError::NoBlockHeaders);
+            }
+        };
+        match append_pivot_header_batch(
+            &mut all_headers,
+            &mut expected_parent,
+            next_number,
+            pivot,
+            batch,
+        )? {
+            PivotSpanProgress::Complete => return Ok(all_headers),
+            PivotSpanProgress::NeedMore { next_number: next } => {
+                next_number = next;
+            }
+        }
+    }
+
+    Err(SyncError::NoBlockHeaders)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PivotCandidate {
+    Behind,
+    Unchanged,
+    Reorg {
+        expected_parent: H256,
+        actual_parent: H256,
+    },
+    Advanced,
+}
+
+/// Classify a candidate pivot returned during `update_pivot` relative to the
+/// active pivot `(old_number, old_hash)`.
+fn classify_pivot_candidate(
+    old_number: u64,
+    old_hash: Option<H256>,
+    candidate: &BlockHeader,
+) -> PivotCandidate {
+    if candidate.number < old_number {
+        return PivotCandidate::Behind;
+    }
+    if candidate.number == old_number {
+        let candidate_hash = candidate.hash();
+        return match old_hash {
+            Some(expected) if expected != candidate_hash => PivotCandidate::Reorg {
+                expected_parent: expected,
+                actual_parent: candidate_hash,
+            },
+            _ => PivotCandidate::Unchanged,
+        };
+    }
+    PivotCandidate::Advanced
+}
+
 pub async fn update_pivot(
     block_number: u64,
     block_timestamp: u64,
@@ -1050,19 +1402,16 @@ pub async fn update_pivot(
     // shortened window (devnet runs that force pivot moves) from rejecting every
     // refresh; at the default `SNAP_LIMIT` the distance stays `PIVOT_DISTANCE`.
     let pivot_distance = PIVOT_DISTANCE.min(*SNAP_LIMIT as u64 / 2);
-    let fcu_head = peers
-        .latest_fcu_head
-        .try_lock()
-        .map(|head| *head)
-        .unwrap_or_default();
+    let old_pivot_hash = block_sync_state.block_hashes.last().copied();
+    let initial_fcu_head = **peers.latest_fcu_head.load();
     debug!(
         "Current pivot is stale (number: {}, timestamp: {}). New pivot: {}",
         block_number,
         block_timestamp,
-        if fcu_head.is_zero() {
+        if initial_fcu_head.is_zero() {
             format!("number {new_pivot_block_number}")
         } else {
-            format!("{pivot_distance} blocks below forkchoice head {fcu_head:?}")
+            format!("{pivot_distance} blocks below forkchoice head {initial_fcu_head:?}")
         }
     );
 
@@ -1073,6 +1422,7 @@ pub async fn update_pivot(
     let mut excluded_peers: Vec<H256> = Vec::new();
 
     loop {
+        let fcu_head = **peers.latest_fcu_head.load();
         if rotation_count >= MAX_ROTATIONS {
             #[cfg(feature = "metrics")]
             ethrex_metrics::sync::METRICS_SYNC.inc_pivot_update("max_failures");
@@ -1172,48 +1522,78 @@ pub async fn update_pivot(
         };
 
         match outcome {
-            Ok(Some(pivot)) if pivot.number < block_number => {
-                // The new pivot is behind the current one (e.g. the CL is still
-                // catching up); keep looking rather than moving the pivot back.
-                debug!(
-                    "update_pivot: new pivot {} is behind the current pivot {block_number}",
-                    pivot.number
-                );
-                excluded_peers.push(peer_id);
-            }
-            Ok(Some(pivot)) => {
-                peers.peer_table.record_success(peer_id)?;
-                #[cfg(feature = "metrics")]
-                ethrex_metrics::sync::METRICS_SYNC.inc_pivot_update("success");
-                info!("Snap sync pivot updated to block {}", pivot.number);
-
-                {
-                    let mut diag = diagnostics.write().await;
-                    diag.push_pivot_change(super::PivotChangeEvent {
-                        timestamp: current_unix_time(),
-                        old_pivot_number: block_number,
-                        new_pivot_number: pivot.number,
-                        outcome: "success".to_string(),
-                        failure_reason: None,
-                    });
-                    diag.pivot_block_number = Some(pivot.number);
-                    diag.pivot_timestamp = Some(pivot.timestamp);
-                    let pivot_age = current_unix_time().saturating_sub(pivot.timestamp);
-                    diag.pivot_age_seconds = Some(pivot_age);
-                    METRICS
-                        .pivot_timestamp
-                        .store(pivot.timestamp, std::sync::atomic::Ordering::Relaxed);
+            Ok(Some(pivot)) => match classify_pivot_candidate(block_number, old_pivot_hash, &pivot)
+            {
+                PivotCandidate::Behind => {
+                    // The new pivot is behind the current one (e.g. the CL is still
+                    // catching up); keep looking rather than moving the pivot back.
+                    debug!(
+                        "update_pivot: new pivot {} is behind the current pivot {block_number}",
+                        pivot.number
+                    );
+                    excluded_peers.push(peer_id);
                 }
-                let block_headers = peers
-                    .request_block_headers(block_number + 1, pivot.hash())
-                    .await?
-                    .ok_or(SyncError::NoBlockHeaders)?;
-                block_sync_state
-                    .process_incoming_headers(block_headers.into_iter())
-                    .await?;
-                *METRICS.sync_head_hash.lock().await = pivot.hash();
-                return Ok(pivot);
-            }
+                PivotCandidate::Unchanged => {
+                    // The chain has not advanced past the current pivot yet; wait
+                    // within the bounded retry budget rather than requesting an empty
+                    // header span at `block_number + 1` and discarding downloaded state.
+                    debug!(
+                        "update_pivot: candidate pivot {} matches current pivot {block_number}; waiting for advancement",
+                        pivot.number
+                    );
+                    excluded_peers.push(peer_id);
+                }
+                PivotCandidate::Reorg {
+                    expected_parent,
+                    actual_parent,
+                } => {
+                    warn!(
+                        pivot_number = pivot.number,
+                        %expected_parent,
+                        %actual_parent,
+                        "update_pivot: candidate at current pivot height is a different block (reorg)"
+                    );
+                    return Err(SyncError::ChainReorgDetected {
+                        expected_parent,
+                        actual_parent,
+                    });
+                }
+                PivotCandidate::Advanced => {
+                    let block_headers =
+                        fetch_pivot_header_span(peers, block_number, old_pivot_hash, &pivot)
+                            .await?;
+                    block_sync_state
+                        .process_incoming_headers(block_headers.into_iter())
+                        .await?;
+                    peers.peer_table.record_success(peer_id)?;
+                    #[cfg(feature = "metrics")]
+                    ethrex_metrics::sync::METRICS_SYNC.inc_pivot_update("success");
+                    info!("Snap sync pivot updated to block {}", pivot.number);
+
+                    {
+                        let mut diag = diagnostics.write().await;
+                        diag.push_pivot_change(super::PivotChangeEvent {
+                            timestamp: current_unix_time(),
+                            old_pivot_number: block_number,
+                            new_pivot_number: pivot.number,
+                            outcome: "success".to_string(),
+                            failure_reason: None,
+                        });
+                        diag.pivot_block_number = Some(pivot.number);
+                        diag.pivot_timestamp = Some(pivot.timestamp);
+                        let pivot_age = current_unix_time().saturating_sub(pivot.timestamp);
+                        diag.pivot_age_seconds = Some(pivot_age);
+                        METRICS
+                            .pivot_timestamp
+                            .store(pivot.timestamp, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    METRICS
+                        .sync_head_block
+                        .store(pivot.number, Ordering::Relaxed);
+                    *METRICS.sync_head_hash.lock().await = pivot.hash();
+                    return Ok(pivot);
+                }
+            },
             Ok(None) => {
                 peers.peer_table.record_failure(peer_id)?;
                 let peer_score = peers.peer_table.get_score(peer_id).await?;
@@ -2174,6 +2554,452 @@ mod snap_version_tests {
             real_start.elapsed() < SNAP2_PEER_WAIT / 3,
             "the wait took {:?} of real time",
             real_start.elapsed()
+        );
+    }
+
+    fn make_chained_headers(parent: &BlockHeader, count: usize) -> Vec<BlockHeader> {
+        let mut out = Vec::with_capacity(count);
+        let mut prev = parent.clone();
+        for i in 0..count {
+            let header = BlockHeader {
+                parent_hash: prev.hash(),
+                number: prev.number + 1,
+                timestamp: prev.timestamp + 12,
+                extra_data: bytes::Bytes::from(vec![i as u8]),
+                ..Default::default()
+            };
+            prev = header.clone();
+            out.push(header);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn resume_from_checkpoint_restores_unpublished_headers_and_canonicalizes_full_range() {
+        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        let genesis = BlockHeader {
+            number: 0,
+            timestamp: 1_000,
+            ..Default::default()
+        };
+        let genesis_block = ethrex_common::types::Block::new(genesis.clone(), Default::default());
+        store.add_block(genesis_block).await.expect("add genesis");
+        store
+            .forkchoice_update(vec![(0, genesis.hash())], 0, genesis.hash(), None, None)
+            .await
+            .expect("canonical genesis");
+
+        // Initial cycle stores headers 1..=5 and checkpoints at 5 (without canonicalizing).
+        let headers = make_chained_headers(&genesis, 8);
+        let first_batch = headers[..5].to_vec();
+        let second_batch = headers[5..].to_vec();
+        let checkpoint_hash = first_batch.last().expect("non-empty").hash();
+
+        let mut initial = SnapBlockSyncState::new(store.clone());
+        initial
+            .process_incoming_headers(first_batch.iter().cloned())
+            .await
+            .expect("store first batch");
+
+        // Resumed cycle with unchanged sync_head == checkpoint must recover headers 1..=5.
+        let mut resumed_same_head = SnapBlockSyncState::new(store.clone());
+        let head = resumed_same_head
+            .resume_from_checkpoint()
+            .await
+            .expect("resume same head");
+        assert_eq!(head, checkpoint_hash);
+        assert_eq!(
+            resumed_same_head.block_hashes,
+            first_batch.iter().map(|h| h.hash()).collect::<Vec<_>>()
+        );
+
+        // Resumed cycle that downloads additional headers 6..=8 must canonicalize 1..=8 with no gap.
+        resumed_same_head
+            .process_incoming_headers(second_batch.iter().cloned())
+            .await
+            .expect("store second batch");
+        let tip = second_batch.last().expect("tip");
+        let numbers_and_hashes = resumed_same_head
+            .block_hashes
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(i, hash)| (tip.number - i as u64, *hash))
+            .collect::<Vec<_>>();
+        store
+            .forkchoice_update(numbers_and_hashes, tip.number, tip.hash(), None, None)
+            .await
+            .expect("fcu");
+
+        for expected in std::iter::once(&genesis).chain(headers.iter()) {
+            assert_eq!(
+                store
+                    .get_canonical_block_hash_sync(expected.number)
+                    .expect("canonical lookup"),
+                Some(expected.hash()),
+                "block {} must be canonical after resumed snap sync",
+                expected.number
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_from_checkpoint_falls_back_to_canonical_head_when_unanchored() {
+        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        let genesis = BlockHeader {
+            number: 0,
+            timestamp: 1_000,
+            ..Default::default()
+        };
+        let genesis_block = ethrex_common::types::Block::new(genesis.clone(), Default::default());
+        store.add_block(genesis_block).await.expect("add genesis");
+        store
+            .forkchoice_update(vec![(0, genesis.hash())], 0, genesis.hash(), None, None)
+            .await
+            .expect("canonical genesis");
+
+        // Store an orphan header whose parent is missing from the store and point the checkpoint to it.
+        let orphan = BlockHeader {
+            parent_hash: H256::repeat_byte(0xab),
+            number: 5,
+            timestamp: 1_060,
+            ..Default::default()
+        };
+        store
+            .add_block_headers(vec![orphan.clone()])
+            .await
+            .expect("add orphan");
+        store
+            .set_header_download_checkpoint(orphan.hash())
+            .await
+            .expect("set checkpoint");
+
+        let mut resumed = SnapBlockSyncState::new(store.clone());
+        let head = resumed
+            .resume_from_checkpoint()
+            .await
+            .expect("fallback to canonical head");
+        assert_eq!(head, genesis.hash());
+        assert!(resumed.block_hashes.is_empty());
+    }
+
+    #[test]
+    fn classify_pivot_candidate_handles_behind_unchanged_reorg_and_advanced() {
+        let old = BlockHeader {
+            number: 100,
+            timestamp: 2_000,
+            extra_data: bytes::Bytes::from_static(b"old"),
+            ..Default::default()
+        };
+        let old_hash = old.hash();
+
+        let behind = BlockHeader {
+            number: 99,
+            ..old.clone()
+        };
+        assert_eq!(
+            classify_pivot_candidate(old.number, Some(old_hash), &behind),
+            PivotCandidate::Behind
+        );
+
+        assert_eq!(
+            classify_pivot_candidate(old.number, Some(old_hash), &old),
+            PivotCandidate::Unchanged
+        );
+        assert_eq!(
+            classify_pivot_candidate(old.number, None, &old),
+            PivotCandidate::Unchanged
+        );
+
+        let reorg_sibling = BlockHeader {
+            number: 100,
+            timestamp: 2_000,
+            extra_data: bytes::Bytes::from_static(b"fork"),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_pivot_candidate(old.number, Some(old_hash), &reorg_sibling),
+            PivotCandidate::Reorg {
+                expected_parent: old_hash,
+                actual_parent: reorg_sibling.hash(),
+            }
+        );
+
+        let advanced = BlockHeader {
+            number: 101,
+            parent_hash: old_hash,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_pivot_candidate(old.number, Some(old_hash), &advanced),
+            PivotCandidate::Advanced
+        );
+    }
+
+    #[tokio::test]
+    async fn header_batch_validation_rewinds_on_reorg_and_same_height_sibling_without_joining_forks()
+     {
+        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        let genesis = BlockHeader {
+            number: 0,
+            timestamp: 1_000,
+            ..Default::default()
+        };
+        let genesis_block = ethrex_common::types::Block::new(genesis.clone(), Default::default());
+        store.add_block(genesis_block).await.expect("add genesis");
+        store
+            .forkchoice_update(vec![(0, genesis.hash())], 0, genesis.hash(), None, None)
+            .await
+            .expect("canonical genesis");
+
+        // Shared prefix 1..=3, then fork A (4a..=5a) checkpointed vs fork B (4b..=6b).
+        let shared = make_chained_headers(&genesis, 3);
+        let fork_a = make_chained_headers(shared.last().expect("shared tip"), 2);
+        let mut fork_b_first = BlockHeader {
+            parent_hash: shared.last().expect("shared tip").hash(),
+            number: 4,
+            timestamp: 1_048,
+            extra_data: bytes::Bytes::from_static(b"fork-b-4"),
+            ..Default::default()
+        };
+        let mut fork_b = vec![fork_b_first.clone()];
+        for extra in [b"fork-b-5".as_slice(), b"fork-b-6".as_slice()] {
+            fork_b_first = BlockHeader {
+                parent_hash: fork_b_first.hash(),
+                number: fork_b_first.number + 1,
+                timestamp: fork_b_first.timestamp + 12,
+                extra_data: bytes::Bytes::copy_from_slice(extra),
+                ..Default::default()
+            };
+            fork_b.push(fork_b_first.clone());
+        }
+
+        let mut initial = SnapBlockSyncState::new(store.clone());
+        initial
+            .process_incoming_headers(shared.iter().chain(fork_a.iter()).cloned())
+            .await
+            .expect("store fork A");
+
+        // Resume from checkpoint 5a while sync_head moved to 5b (same height sibling reorg).
+        let mut resumed = SnapBlockSyncState::new(store.clone());
+        let mut current_head = resumed.resume_from_checkpoint().await.expect("resume");
+        let mut current_head_number = store
+            .get_block_number(current_head)
+            .await
+            .expect("num")
+            .expect("present");
+        let sync_head = fork_b[1].hash(); // block 5b
+
+        // 1-header reply [5b] at height 5 must rewind instead of accepting stale pivot 5a.
+        assert_eq!(
+            classify_header_batch(
+                current_head,
+                current_head_number,
+                sync_head,
+                vec![fork_b[1].clone()],
+                None,
+            ),
+            HeaderBatchDecision::RewindToParent
+        );
+
+        // Multi-header reply [5b, 6b] at height 5 must also rewind instead of splicing forks.
+        assert_eq!(
+            classify_header_batch(
+                current_head,
+                current_head_number,
+                fork_b[2].hash(),
+                vec![fork_b[1].clone(), fork_b[2].clone()],
+                None,
+            ),
+            HeaderBatchDecision::RewindToParent
+        );
+
+        // Drive the rewind loop down to common ancestor #3 and reconnect onto fork B (through 6b).
+        let target_b = fork_b[2].hash();
+        let fork_b_chain: Vec<BlockHeader> = shared.iter().chain(fork_b.iter()).cloned().collect();
+        loop {
+            let start_idx = (current_head_number - 1) as usize;
+            let batch = fork_b_chain[start_idx..].to_vec();
+            match classify_header_batch(current_head, current_head_number, target_b, batch, None) {
+                HeaderBatchDecision::RewindToParent => {
+                    let cur = store
+                        .get_block_header_by_hash(current_head)
+                        .expect("header lookup")
+                        .expect("stored");
+                    if resumed.block_hashes.last() == Some(&current_head) {
+                        resumed.block_hashes.pop();
+                    }
+                    current_head = cur.parent_hash;
+                    current_head_number = cur.number - 1;
+                }
+                HeaderBatchDecision::Accept {
+                    sync_head_found,
+                    headers_to_store,
+                    new_head,
+                    new_head_number,
+                } => {
+                    assert!(sync_head_found);
+                    assert_eq!(new_head, target_b);
+                    assert_eq!(new_head_number, 6);
+                    resumed
+                        .process_incoming_headers(headers_to_store.into_iter())
+                        .await
+                        .expect("store fork B suffix");
+                    break;
+                }
+                HeaderBatchDecision::Empty => panic!("unexpected empty decision"),
+            }
+        }
+
+        let expected_hashes: Vec<H256> = fork_b_chain.iter().map(|h| h.hash()).collect();
+        assert_eq!(resumed.block_hashes, expected_hashes);
+
+        let tip = fork_b.last().expect("tip");
+        let numbers_and_hashes = resumed
+            .block_hashes
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(i, hash)| (tip.number - i as u64, *hash))
+            .collect::<Vec<_>>();
+        store
+            .forkchoice_update(numbers_and_hashes, tip.number, tip.hash(), None, None)
+            .await
+            .expect("fcu fork B");
+        for header in &fork_b_chain {
+            assert_eq!(
+                store
+                    .get_canonical_block_hash_sync(header.number)
+                    .expect("canonical"),
+                Some(header.hash())
+            );
+        }
+    }
+
+    #[test]
+    fn append_pivot_header_batch_requires_complete_verified_span_through_pivot() {
+        let old_pivot = BlockHeader {
+            number: 100,
+            timestamp: 2_000,
+            ..Default::default()
+        };
+        let span = make_chained_headers(&old_pivot, 5); // blocks 101..=105
+        let new_pivot = span.last().expect("pivot").clone();
+
+        // Multi-batch completion: prefix 101..=102 asks for more; suffix 103..=105 completes.
+        let mut all = Vec::new();
+        let mut expected_parent = Some(old_pivot.hash());
+        let first_step = append_pivot_header_batch(
+            &mut all,
+            &mut expected_parent,
+            101,
+            &new_pivot,
+            span[..2].to_vec(),
+        )
+        .expect("prefix accepted");
+        assert_eq!(first_step, PivotSpanProgress::NeedMore { next_number: 103 });
+        assert_eq!(all.len(), 2);
+
+        let second_step = append_pivot_header_batch(
+            &mut all,
+            &mut expected_parent,
+            103,
+            &new_pivot,
+            span[2..].to_vec(),
+        )
+        .expect("suffix completes span");
+        assert_eq!(second_step, PivotSpanProgress::Complete);
+        assert_eq!(all.len(), 5);
+        assert_eq!(all.last().expect("last").hash(), new_pivot.hash());
+
+        // Reorged first parent is rejected with ChainReorgDetected.
+        let mut reorg_all = Vec::new();
+        let mut wrong_parent = Some(H256::repeat_byte(0xee));
+        let err = append_pivot_header_batch(
+            &mut reorg_all,
+            &mut wrong_parent,
+            101,
+            &new_pivot,
+            span.clone(),
+        )
+        .expect_err("reorg must fail");
+        assert!(matches!(err, SyncError::ChainReorgDetected { .. }));
+
+        // Reaching pivot height with a different hash is rejected with ChainReorgDetected.
+        let mut sibling_span = span.clone();
+        sibling_span[4].extra_data = bytes::Bytes::from_static(b"wrong-tip");
+        let mut sibling_all = Vec::new();
+        let mut ok_parent = Some(old_pivot.hash());
+        let err = append_pivot_header_batch(
+            &mut sibling_all,
+            &mut ok_parent,
+            101,
+            &new_pivot,
+            sibling_span,
+        )
+        .expect_err("wrong terminal hash must fail");
+        assert!(matches!(err, SyncError::ChainReorgDetected { .. }));
+
+        // Height gap is rejected with InvalidRangeReceived.
+        let mut gap_all = Vec::new();
+        let mut ok_parent = Some(old_pivot.hash());
+        let err = append_pivot_header_batch(
+            &mut gap_all,
+            &mut ok_parent,
+            101,
+            &new_pivot,
+            span[1..].to_vec(),
+        )
+        .expect_err("gap must fail");
+        assert!(matches!(err, SyncError::InvalidRangeReceived));
+    }
+
+    #[tokio::test]
+    async fn rewind_cursor_to_height_trims_checkpoint_above_lower_target() {
+        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        let genesis = BlockHeader {
+            number: 0,
+            timestamp: 1_000,
+            ..Default::default()
+        };
+        let genesis_block = ethrex_common::types::Block::new(genesis.clone(), Default::default());
+        store.add_block(genesis_block).await.expect("add genesis");
+        store
+            .forkchoice_update(vec![(0, genesis.hash())], 0, genesis.hash(), None, None)
+            .await
+            .expect("canonical genesis");
+
+        // Checkpoint saved at height 8 while new forkchoice target is at height 5.
+        let headers = make_chained_headers(&genesis, 8);
+        let mut initial = SnapBlockSyncState::new(store.clone());
+        initial
+            .process_incoming_headers(headers.iter().cloned())
+            .await
+            .expect("store headers 1..=8");
+
+        let mut resumed = SnapBlockSyncState::new(store.clone());
+        let mut current_head = resumed.resume_from_checkpoint().await.expect("resume");
+        let mut current_head_number = store
+            .get_block_number(current_head)
+            .await
+            .expect("num")
+            .expect("present");
+        assert_eq!(current_head_number, 8);
+        assert_eq!(resumed.block_hashes.len(), 8);
+
+        rewind_cursor_to_height(
+            &store,
+            &mut resumed,
+            &mut current_head,
+            &mut current_head_number,
+            5,
+        )
+        .expect("rewind to 5");
+        assert_eq!(current_head_number, 5);
+        assert_eq!(current_head, headers[4].hash());
+        assert_eq!(
+            resumed.block_hashes,
+            headers[..5].iter().map(|h| h.hash()).collect::<Vec<_>>()
         );
     }
 }

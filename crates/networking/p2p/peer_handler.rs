@@ -21,6 +21,7 @@ use crate::{
         snap::{Snap2BlockAccessLists, Snap2GetBlockAccessLists},
     },
 };
+use arc_swap::ArcSwap;
 use ethrex_common::validate_supplied_block_access_list;
 use ethrex_common::{
     H256,
@@ -53,12 +54,24 @@ pub use crate::snap::{DumpError, RequestMetadata, RequestStorageTrieNodesError, 
 pub struct PeerHandler {
     pub peer_table: PeerTable,
     pub initiator: ActorRef<RLPxInitiator>,
-    /// Latest forkchoice head received from the consensus client, shared with the
-    /// `SyncManager` (which owns the writes) and every clone of this handler.
+    /// Latest forkchoice head received from the consensus client, shared lock-free
+    /// with the `SyncManager` (which owns the writes) and every clone of this handler.
     /// Snap sync uses it to pick pivots on the chain the CL actually follows, instead of
     /// guessing a block number that any peer — including one on a different chain with
     /// the same history (e.g. a shadowfork's parent network) — may answer.
-    pub latest_fcu_head: Arc<tokio::sync::Mutex<H256>>,
+    pub latest_fcu_head: Arc<ArcSwap<H256>>,
+}
+
+/// Outcome of [`PeerHandler::request_block_headers_with_options`].
+#[derive(Debug)]
+pub(crate) enum BlockHeaderRangeOutcome {
+    /// Peers could not resolve the target or failed to return a usable header chain.
+    Unavailable,
+    /// The target hash resolved to `sync_head_number`, which is strictly below the
+    /// requested `start` height (the caller's cursor is ahead of the target).
+    StartPastTarget { sync_head_number: u64 },
+    /// A single-chain batch of headers was downloaded.
+    Headers(Vec<BlockHeader>),
 }
 
 pub enum BlockRequestOrder {
@@ -106,6 +119,20 @@ fn negotiated_eth_version(capabilities: &[Capability]) -> Option<u8> {
         .max()
 }
 
+/// Verify that a single-header `GetBlockHeaders` reply contains exactly one
+/// header matching `expected_hash`, and return its block number.
+fn verified_head_number(
+    peer_id: H256,
+    block_headers: &[BlockHeader],
+    expected_hash: H256,
+) -> Result<u64, PeerHandlerError> {
+    match block_headers {
+        [] => Err(PeerHandlerError::EmptyResponseFromPeer(peer_id)),
+        [header] if header.hash() == expected_hash => Ok(header.number),
+        _ => Err(PeerHandlerError::InvalidHeaders),
+    }
+}
+
 /// Asks a single already-selected peer for the block number at `sync_head`.
 /// Consumes a `RequestPermit`; the permit drops on return, releasing the slot.
 async fn ask_peer_head_number(
@@ -136,18 +163,11 @@ async fn ask_peer_head_number(
             id: _,
             block_headers,
         })) => {
-            if !block_headers.is_empty() {
-                let sync_head_number = block_headers
-                    .last()
-                    .ok_or(PeerHandlerError::BlockHeaders)?
-                    .number;
-                trace!(
-                    "Sync Log 12: Received sync head block headers from peer {peer_id}, sync head number {sync_head_number}"
-                );
-                Ok(sync_head_number)
-            } else {
-                Err(PeerHandlerError::EmptyResponseFromPeer(peer_id))
-            }
+            let sync_head_number = verified_head_number(peer_id, &block_headers, sync_head)?;
+            trace!(
+                "Sync Log 12: Received sync head block headers from peer {peer_id}, sync head number {sync_head_number}"
+            );
+            Ok(sync_head_number)
         }
         Ok(_other_msgs) => Err(PeerHandlerError::UnexpectedResponseFromPeer(peer_id)),
         Err(PeerConnectionError::Timeout) => {
@@ -162,7 +182,7 @@ impl PeerHandler {
         Self {
             peer_table,
             initiator,
-            latest_fcu_head: Arc::new(tokio::sync::Mutex::new(H256::zero())),
+            latest_fcu_head: Arc::new(ArcSwap::from_pointee(H256::zero())),
         }
     }
 
@@ -202,6 +222,26 @@ impl PeerHandler {
         start: u64,
         sync_head: H256,
     ) -> Result<Option<Vec<BlockHeader>>, PeerHandlerError> {
+        match self
+            .request_block_headers_with_options(start, sync_head, true)
+            .await?
+        {
+            BlockHeaderRangeOutcome::Headers(headers) => Ok(Some(headers)),
+            BlockHeaderRangeOutcome::Unavailable
+            | BlockHeaderRangeOutcome::StartPastTarget { .. } => Ok(None),
+        }
+    }
+
+    /// Internal variant of [`Self::request_block_headers`] that preserves the
+    /// resolved target height when `start` lies past `sync_head`, and lets
+    /// speculative callers (such as pivot validation) defer publishing head
+    /// metrics until the span is accepted.
+    pub(crate) async fn request_block_headers_with_options(
+        &mut self,
+        start: u64,
+        sync_head: H256,
+        publish_metrics: bool,
+    ) -> Result<BlockHeaderRangeOutcome, PeerHandlerError> {
         let start_time = SystemTime::now();
 
         let mut ret = Vec::<BlockHeader>::new();
@@ -222,7 +262,7 @@ impl PeerHandler {
         while sync_head_number == 0 {
             if retries > MAX_RETRIES {
                 // sync_head is unknown to our peers
-                return Ok(None);
+                return Ok(BlockHeaderRangeOutcome::Unavailable);
             }
             let peers = self
                 .peer_table
@@ -261,9 +301,6 @@ impl PeerHandler {
 
             retries += 1;
         }
-        METRICS
-            .sync_head_block
-            .store(sync_head_number, Ordering::Relaxed);
         let resolved_sync_head_number = sync_head_number;
         sync_head_number = sync_head_number.min(start + MAX_HEADER_CHUNK);
 
@@ -273,25 +310,32 @@ impl PeerHandler {
 
         debug!("Sync head block number retrieved");
 
-        *METRICS.time_to_retrieve_sync_head_block.lock().await =
-            Some(sync_head_number_retrieval_elapsed);
-        *METRICS.sync_head_hash.lock().await = sync_head;
+        if publish_metrics {
+            METRICS
+                .sync_head_block
+                .store(resolved_sync_head_number, Ordering::Relaxed);
+            *METRICS.time_to_retrieve_sync_head_block.lock().await =
+                Some(sync_head_number_retrieval_elapsed);
+            *METRICS.sync_head_hash.lock().await = sync_head;
+        }
 
         // A start past the sync head means the headers we already stored are not on the
         // sync head's chain (e.g. a pivot was taken from a peer following another chain
-        // with the same history). Subtracting would wrap around and split ~2^64 blocks
-        // into chunks no peer can serve, spinning forever on empty responses.
+        // with the same history, or the target reorged to a shorter chain). Subtracting
+        // would wrap around and split ~2^64 blocks into chunks no peer can serve.
         let Some(block_count) = (sync_head_number + 1)
             .checked_sub(start)
             .filter(|count| *count > 0)
         else {
             warn!(
                 start,
-                sync_head_number,
+                sync_head_number = resolved_sync_head_number,
                 %sync_head,
-                "Header download start is past the sync head: stored headers are not on the sync head's chain"
+                "Header download start is past the sync head: stored headers are ahead of the sync head"
             );
-            return Ok(None);
+            return Ok(BlockHeaderRangeOutcome::StartPastTarget {
+                sync_head_number: resolved_sync_head_number,
+            });
         };
         let chunk_count = if block_count < 800_u64 { 1 } else { 800_u64 };
 
@@ -499,9 +543,9 @@ impl PeerHandler {
                 %sync_head,
                 "Downloaded headers reach the sync head's height on another chain, discarding them"
             );
-            return Ok(None);
+            return Ok(BlockHeaderRangeOutcome::Unavailable);
         }
-        Ok(Some(ret))
+        Ok(BlockHeaderRangeOutcome::Headers(ret))
     }
 
     /// Requests block headers from any suitable peer, starting from the `start` block hash towards either older or newer blocks depending on the order
@@ -1375,5 +1419,37 @@ mod tests {
             assert!(drop_mismatched_block_access_lists(&mut response, &headers));
             assert_eq!(response, vec![None]);
         }
+    }
+
+    #[test]
+    fn verified_head_number_requires_exact_single_matching_header() {
+        let peer_id = H256::repeat_byte(0x11);
+        let expected = BlockHeader {
+            number: 42,
+            ..Default::default()
+        };
+        let other = BlockHeader {
+            number: 7,
+            ..Default::default()
+        };
+        let expected_hash = expected.hash();
+
+        assert!(matches!(
+            verified_head_number(peer_id, &[], expected_hash),
+            Err(PeerHandlerError::EmptyResponseFromPeer(id)) if id == peer_id
+        ));
+        assert_eq!(
+            verified_head_number(peer_id, std::slice::from_ref(&expected), expected_hash)
+                .expect("exact match"),
+            42
+        );
+        assert!(matches!(
+            verified_head_number(peer_id, std::slice::from_ref(&other), expected_hash),
+            Err(PeerHandlerError::InvalidHeaders)
+        ));
+        assert!(matches!(
+            verified_head_number(peer_id, &[other, expected], expected_hash),
+            Err(PeerHandlerError::InvalidHeaders)
+        ));
     }
 }

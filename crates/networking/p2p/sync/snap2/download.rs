@@ -377,11 +377,7 @@ fn terminated(dispatched: Dispatched) -> Response {
     match work {
         DispatchedWork::Accounts => Response::Accounts {
             range,
-            outcome: AccountRangeOutcome::failed(
-                peer_id,
-                RangeFailure::WorkerTerminated,
-                Duration::ZERO,
-            ),
+            outcome: AccountRangeOutcome::failed(peer_id, RangeFailure::WorkerTerminated),
         },
         DispatchedWork::Storage(requested) => {
             let accounts = requested.iter().map(|((account, _), _)| *account).collect();
@@ -392,7 +388,6 @@ fn terminated(dispatched: Dispatched) -> Response {
                     peer_id,
                     accounts,
                     RangeFailure::WorkerTerminated,
-                    Duration::ZERO,
                 ),
             }
         }
@@ -2497,7 +2492,6 @@ mod tests {
                 WorkerOutput::Accounts(AccountRangeOutcome::failed(
                     H256::repeat_byte(1),
                     RangeFailure::Timeout,
-                    Duration::ZERO,
                 ))
             },
         );

@@ -83,20 +83,16 @@ pub struct AccountRangeOutcome {
     pub remaining: Option<H256>,
     /// Why nothing usable came back. When set, `accounts` is empty.
     pub failure: Option<RangeFailure>,
-    pub verified_bytes: u64,
-    pub rtt: Duration,
 }
 
 impl AccountRangeOutcome {
     /// An answer that produced nothing usable.
-    pub fn failed(peer_id: H256, failure: RangeFailure, rtt: Duration) -> Self {
+    pub fn failed(peer_id: H256, failure: RangeFailure) -> Self {
         Self {
             peer_id,
             accounts: Vec::new(),
             remaining: None,
             failure: Some(failure),
-            verified_bytes: 0,
-            rtt,
         }
     }
 
@@ -131,25 +127,16 @@ pub struct StorageRangeOutcome {
     /// Why nothing usable came back. When set, `served` is empty and every
     /// requested account is in `unserved`.
     pub failure: Option<RangeFailure>,
-    pub verified_bytes: u64,
-    pub rtt: Duration,
 }
 
 impl StorageRangeOutcome {
     /// An answer that produced nothing usable.
-    pub fn failed(
-        peer_id: H256,
-        accounts: Vec<H256>,
-        failure: RangeFailure,
-        rtt: Duration,
-    ) -> Self {
+    pub fn failed(peer_id: H256, accounts: Vec<H256>, failure: RangeFailure) -> Self {
         Self {
             peer_id,
             served: Vec::new(),
             unserved: accounts,
             failure: Some(failure),
-            verified_bytes: 0,
-            rtt,
         }
     }
 
@@ -237,7 +224,7 @@ pub fn verify_account_range(
     start: H256,
     end: H256,
     reply: AccountReply,
-    rtt: Duration,
+    _rtt: Duration,
 ) -> AccountRangeOutcome {
     let AccountRange {
         accounts, proof, ..
@@ -245,7 +232,7 @@ pub fn verify_account_range(
         Ok(range) => range,
         Err(failure) => {
             debug!(%peer_id, ?failure, "snap/2 account range request failed");
-            return AccountRangeOutcome::failed(peer_id, failure, rtt);
+            return AccountRangeOutcome::failed(peer_id, failure);
         }
     };
     // devp2p `caps/snap.md` has a peer answer with at least one account whenever
@@ -257,12 +244,9 @@ pub fn verify_account_range(
     // that proof of absence, and the range is then served in full.
     if accounts.is_empty() && proof.is_empty() {
         debug!(%peer_id, "snap/2 peer does not hold the requested state root");
-        return AccountRangeOutcome::failed(peer_id, RangeFailure::EmptyWithoutProof, rtt);
+        return AccountRangeOutcome::failed(peer_id, RangeFailure::EmptyWithoutProof);
     }
 
-    // Exact slim RLP wire payload length (zero extra allocation).
-    let wire_bytes =
-        u64::try_from(accounts.length().saturating_add(proof.length())).unwrap_or(u64::MAX);
     let hashes: Vec<H256> = accounts.iter().map(|unit| unit.hash).collect();
     let encoded: Vec<Vec<u8>> = accounts
         .iter()
@@ -276,7 +260,7 @@ pub fn verify_account_range(
         &encodable_to_proof(&proof),
     ) else {
         debug!(%peer_id, "snap/2 account range failed verification");
-        return AccountRangeOutcome::failed(peer_id, RangeFailure::InvalidProof, rtt);
+        return AccountRangeOutcome::failed(peer_id, RangeFailure::InvalidProof);
     };
 
     // The peer may overshoot the requested limit; anything past it belongs to
@@ -299,8 +283,6 @@ pub fn verify_account_range(
         accounts,
         remaining,
         failure: None,
-        verified_bytes: wire_bytes,
-        rtt,
     }
 }
 
@@ -319,18 +301,15 @@ pub fn verify_storage_ranges(
     start: H256,
     limit: H256,
     reply: StorageReply,
-    rtt: Duration,
+    _rtt: Duration,
 ) -> StorageRangeOutcome {
     let StorageRanges { slots, proof, .. } = match reply {
         Ok(ranges) => ranges,
         Err(failure) => {
             debug!(%peer_id, ?failure, "snap/2 storage range request failed");
-            return StorageRangeOutcome::failed(peer_id, accounts, failure, rtt);
+            return StorageRangeOutcome::failed(peer_id, accounts, failure);
         }
     };
-    // Exact RLP wire payload length (zero extra allocation).
-    let wire_bytes =
-        u64::try_from(slots.length().saturating_add(proof.length())).unwrap_or(u64::MAX);
 
     // Nothing at all, or a single account with nothing: the two shapes a
     // compliant server uses to say the requested account holds no slot at or
@@ -346,17 +325,12 @@ pub fn verify_storage_ranges(
     if is_empty_response {
         if proof.is_empty() {
             debug!(%peer_id, "snap/2 peer does not hold the requested storage");
-            return StorageRangeOutcome::failed(
-                peer_id,
-                accounts,
-                RangeFailure::EmptyWithoutProof,
-                rtt,
-            );
+            return StorageRangeOutcome::failed(peer_id, accounts, RangeFailure::EmptyWithoutProof);
         }
-        return verify_empty_suffix(peer_id, accounts, roots, start, &proof, wire_bytes, rtt);
+        return verify_empty_suffix(peer_id, accounts, roots, start, &proof);
     }
     if slots.len() > accounts.len() {
-        return StorageRangeOutcome::failed(peer_id, accounts, RangeFailure::InvalidProof, rtt);
+        return StorageRangeOutcome::failed(peer_id, accounts, RangeFailure::InvalidProof);
     }
 
     let proof = encodable_to_proof(&proof);
@@ -365,10 +339,10 @@ pub fn verify_storage_ranges(
 
     for (index, account_slots) in slots.into_iter().enumerate() {
         let (Some(account_hash), Some(root)) = (accounts.get(index), roots.get(index)) else {
-            return StorageRangeOutcome::failed(peer_id, accounts, RangeFailure::InvalidProof, rtt);
+            return StorageRangeOutcome::failed(peer_id, accounts, RangeFailure::InvalidProof);
         };
         if account_slots.is_empty() {
-            return StorageRangeOutcome::failed(peer_id, accounts, RangeFailure::InvalidProof, rtt);
+            return StorageRangeOutcome::failed(peer_id, accounts, RangeFailure::InvalidProof);
         }
 
         let hashes: Vec<H256> = account_slots.iter().map(|slot| slot.hash).collect();
@@ -388,19 +362,13 @@ pub fn verify_storage_ranges(
                         peer_id,
                         accounts,
                         RangeFailure::InvalidProof,
-                        rtt,
                     );
                 }
             }
         } else {
             if verify_range(*root, &start, &hashes, &encoded, &[]).is_err() {
                 debug!(%peer_id, "snap/2 storage range failed verification");
-                return StorageRangeOutcome::failed(
-                    peer_id,
-                    accounts,
-                    RangeFailure::InvalidProof,
-                    rtt,
-                );
+                return StorageRangeOutcome::failed(peer_id, accounts, RangeFailure::InvalidProof);
             }
             false
         };
@@ -434,8 +402,6 @@ pub fn verify_storage_ranges(
         served,
         unserved,
         failure: None,
-        verified_bytes: wire_bytes,
-        rtt,
     }
 }
 
@@ -448,23 +414,21 @@ fn verify_empty_suffix(
     roots: &[H256],
     start: H256,
     proof: &[bytes::Bytes],
-    wire_bytes: u64,
-    rtt: Duration,
 ) -> StorageRangeOutcome {
     let ([account_hash], [root]) = (accounts.as_slice(), roots) else {
         debug!(%peer_id, "snap/2 storage reply proved nothing for a batch of contracts");
-        return StorageRangeOutcome::failed(peer_id, accounts, RangeFailure::InvalidProof, rtt);
+        return StorageRangeOutcome::failed(peer_id, accounts, RangeFailure::InvalidProof);
     };
     if start.is_zero() {
         debug!(%peer_id, "snap/2 storage reply proved an empty contract with a non-empty root");
-        return StorageRangeOutcome::failed(peer_id, accounts, RangeFailure::InvalidProof, rtt);
+        return StorageRangeOutcome::failed(peer_id, accounts, RangeFailure::InvalidProof);
     }
     let verified = verify_range(*root, &start, &[], &[], &encodable_to_proof(proof));
     // `Ok(false)`: the proof shows nothing at or after `start`. Anything else
     // claims slots the reply should have carried, or fails outright.
     if !matches!(verified, Ok(false)) {
         debug!(%peer_id, "snap/2 storage absence proof failed verification");
-        return StorageRangeOutcome::failed(peer_id, accounts, RangeFailure::InvalidProof, rtt);
+        return StorageRangeOutcome::failed(peer_id, accounts, RangeFailure::InvalidProof);
     }
     StorageRangeOutcome {
         peer_id,
@@ -475,8 +439,6 @@ fn verify_empty_suffix(
         }],
         unserved: Vec::new(),
         failure: None,
-        verified_bytes: wire_bytes,
-        rtt,
     }
 }
 
