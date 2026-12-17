@@ -35,10 +35,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-3549eb1a.js";
+            window.path_to_searchindex_js = "searchindex-3a8ff0ae.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-a6a3d26a.js"></script>
+        <script src="toc-a46ef6d5.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -179,33 +179,54 @@
                     <main>
                         <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="ethrex"><a class="header" href="#ethrex">ethrex</a></h1>
-<p>ethrex is a minimalist, stable, modular, fast, and ZK native Ethereum client built from the ground up with zero-knowledge proving in mind. Whether you’re running an L1 node or building an L2, ethrex provides the foundation for verifiable Ethereum execution.</p>
-<h2 id="why-ethrex"><a class="header" href="#why-ethrex">Why ethrex?</a></h2>
+<p><strong>ethrex</strong> is a minimalist, high-performance, ZK-native Ethereum execution client written in Rust, backed by formal storage &amp; consensus-boundary verification. Designed from the ground up for predictable tail latency, tiny disk &amp; memory footprint, and real-time zero-knowledge proving, ethrex powers production Mainnet block validation, L1 full nodes, and L2 rollups from a single clean codebase.</p>
+<blockquote class="blockquote-tag blockquote-tag-tip">
+<p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18"><path d="M8 1.5c-2.363 0-4 1.69-4 3.75 0 .984.424 1.625.984 2.304l.214.253c.223.264.47.556.673.848.284.411.537.896.621 1.49a.75.75 0 0 1-1.484.211c-.04-.282-.163-.547-.37-.847a8.456 8.456 0 0 0-.542-.68c-.084-.1-.173-.205-.268-.32C3.201 7.75 2.5 6.766 2.5 5.25 2.5 2.31 4.863 0 8 0s5.5 2.31 5.5 5.25c0 1.516-.701 2.5-1.328 3.259-.095.115-.184.22-.268.319-.207.245-.383.453-.541.681-.208.3-.33.565-.37.847a.751.751 0 0 1-1.485-.212c.084-.593.337-1.078.621-1.489.203-.292.45-.584.673-.848.075-.088.147-.173.213-.253.561-.679.985-1.32.985-2.304 0-2.06-1.637-3.75-4-3.75ZM5.75 12h4.5a.75.75 0 0 1 0 1.5h-4.5a.75.75 0 0 1 0-1.5ZM6 15.25a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 0 1.5h-2.5a.75.75 0 0 1-.75-.75Z"></path></svg>Tip</p>
+<p>See real-time Mainnet <code>engine_newPayload</code> latency from Eth PandaOps Labs, MPBC builder telemetry, footprint charts, and formal-verification milestones on <strong><a href="#live-mainnet-metrics--benchmarks">Live Mainnet Metrics &amp; Benchmarks</a></strong>.</p>
+</blockquote>
+<hr>
+<h2 id="production-mainnet-impact--mpbc-block-validation"><a class="header" href="#production-mainnet-impact--mpbc-block-validation">Production Mainnet Impact — MPBC Block Validation</a></h2>
+<p>ethrex validates <strong>100% of MPBC blocks</strong> included in Ethereum Mainnet (<strong>~19.3%</strong> of Mainnet blocks over 24h / <strong>~17.0%</strong> over 30d), serving latency-critical block-building pipelines where millisecond tail latency and zero GC pauses directly decide slot inclusion.</p>
+<pre class="mermaid">flowchart LR
+    B["Builders &amp; Orderflow"] --&gt; V["MPBC Validation (100% ethrex)"]
+    V --&gt; R["Relays &amp; Ethereum Mainnet (~19.3% 24h / ~17.0% 30d)"]
+    V -. "Optional Stateless Witness" .-&gt; Z["ethrex-guest v2 (Real-Time ZK Proving)"]
+</pre>
+
+<ul>
+<li><a href="https://docs.blockspace.forum/mpbc/live-metrics#overview">MPBC Live Metrics</a> — Live Mainnet block share &amp; inclusion telemetry</li>
+<li><a href="https://docs.blockspace.forum/mpbc/mpbc-upgrade/#operator-requirements">MPBC Operator Requirements</a> — Production builder &amp; operator specifications</li>
+</ul>
+<hr>
+<h2 id="performance-footprint--soundness-at-a-glance"><a class="header" href="#performance-footprint--soundness-at-a-glance">Performance, Footprint &amp; Soundness at a Glance</a></h2>
 <div class="table-wrapper">
 <table>
 <thead>
-<tr><th>Feature</th><th>Description</th></tr>
+<tr><th>Dimension</th><th>ethrex Today</th><th>Notes</th></tr>
 </thead>
 <tbody>
-<tr><td><strong>Minimalist</strong></td><td>~100k lines of Rust vs 500k+ in mature clients. Less code means fewer bugs and faster iteration.</td></tr>
-<tr><td><strong>Multi-prover</strong></td><td>Support for SP1, RISC Zero, ZisK, OpenVM, and TEEs. Choose the proving backend that fits your needs.</td></tr>
-<tr><td><strong>Unified L1/L2</strong></td><td>Same execution client for mainnet nodes and L2 rollups. Consistent behavior across layers.</td></tr>
-<tr><td><strong>ZK-Optimized</strong></td><td>Data structures and algorithms designed to minimize proving overhead from day one.</td></tr>
+<tr><td><strong>Live Mainnet Execution Speed</strong></td><td><strong>#1 on <code>SIGMA</code></strong> (6c / 32 GiB), <strong>top-tier / tied #1 p50 on <code>UTILITY</code></strong> (16c / 64 GiB)</td><td><code>~2.8–3.1 Gigagas/s</code> pre-BAL today (targeting <code>5–10+ Gigagas/s</code> with EIP-7928 BAL). <a href="#live-mainnet-metrics--benchmarks">See live telemetry</a>.</td></tr>
+<tr><td><strong>Mainnet Disk &amp; RAM (<code>EthrexDB v6</code>)</strong></td><td><strong><code>171 GiB</code> full Mainnet disk</strong> (<code>6–8×</code> smaller), <strong><code>4–8 GiB</code> steady RAM</strong></td><td>Pure-Rust <code>io_uring</code> storage engine with zero GC pauses and 1-hop <code>.lidx</code> / L3-hot <code>.sflt</code> accelerators.</td></tr>
+<tr><td><strong>Cold Mainnet Snap Sync</strong></td><td><strong><code>49m 48s</code></strong> (<code>47m 25s</code> activated) at <strong><code>4.08 GiB</code> peak RAM</strong></td><td>Verified end-to-end Mainnet cold sync with bounded memory footprint.</td></tr>
+<tr><td><strong>Real-Time ZK Proving (<code>ethrex-guest v2</code>)</strong></td><td><strong>~90% of Mainnet blocks on 1× RTX 5090</strong>, <strong>100% on 2× RTX 5090s</strong></td><td>Fastest &amp; cheapest ZisK Ethereum guest program; supports multi-prover L1/L2 execution.</td></tr>
+<tr><td><strong>Fast RPC &amp; Typed Config</strong></td><td>Ground-up RPC rework + fail-closed <code>ethrex.toml</code> (<code>--config</code>)</td><td>Parallel response builders, bounded query budgets, and strict TOML validation (<code>v33</code>→<code>v34</code> rollout).</td></tr>
+<tr><td><strong>Formal Verification &amp; Soundness</strong></td><td><strong>Lean 4 + TLA+ (<code>52.2M</code> states) + VOPR + 6-way <code>revm</code> diff</strong></td><td>Machine-checked CoW crash-recovery proofs, 5-phase auto-shrinking VOPR corpus, real OS <code>SIGKILL</code> recovery, and 6-peer Snap Sync metamorphic equivalence.</td></tr>
 </tbody>
 </table>
 </div>
+<hr>
 <h2 id="zkvm-integrations"><a class="header" href="#zkvm-integrations">zkVM Integrations</a></h2>
-<p>ethrex integrates with multiple zero-knowledge virtual machines, giving you flexibility in how you prove Ethereum execution.</p>
+<p>ethrex integrates natively with multiple zero-knowledge virtual machines and TEEs, giving operators and rollups multi-prover redundancy from the same execution engine:</p>
 <div class="table-wrapper">
 <table>
 <thead>
-<tr><th>zkVM</th><th>Organization</th><th>L1 Support</th><th>L2 Support</th><th>Status</th></tr>
+<tr><th>zkVM</th><th>Organization</th><th>L1 Proving</th><th>L2 Prover</th><th>Status</th></tr>
 </thead>
 <tbody>
+<tr><td><strong>ZisK (<code>ethrex-guest v2</code>)</strong></td><td>Polygon</td><td>✓</td><td>Planned</td><td><strong>Real-Time Mainnet L1</strong> (~90% on 1× RTX 5090, 100% on 2× RTX 5090s)</td></tr>
 <tr><td><strong>SP1</strong></td><td>Succinct</td><td>✓</td><td>✓</td><td>Production</td></tr>
 <tr><td><strong>RISC Zero</strong></td><td>RISC Zero</td><td>✓</td><td>✓</td><td>Production</td></tr>
-<tr><td><strong>ZisK</strong></td><td>Polygon</td><td>✓</td><td>Planned</td><td>Experimental</td></tr>
-<tr><td><strong>OpenVM</strong></td><td>Axiom</td><td>✓</td><td>Planned</td><td>Experimental</td></tr>
+<tr><td><strong>OpenVM</strong></td><td>Axiom</td><td>✓</td><td>Planned</td><td>Active L1</td></tr>
 <tr><td><strong>TEE (TDX)</strong></td><td>Intel</td><td>—</td><td>✓</td><td>Production</td></tr>
 </tbody>
 </table>
@@ -214,38 +235,965 @@
 <p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18"><path d="M8 1.5c-2.363 0-4 1.69-4 3.75 0 .984.424 1.625.984 2.304l.214.253c.223.264.47.556.673.848.284.411.537.896.621 1.49a.75.75 0 0 1-1.484.211c-.04-.282-.163-.547-.37-.847a8.456 8.456 0 0 0-.542-.68c-.084-.1-.173-.205-.268-.32C3.201 7.75 2.5 6.766 2.5 5.25 2.5 2.31 4.863 0 8 0s5.5 2.31 5.5 5.25c0 1.516-.701 2.5-1.328 3.259-.095.115-.184.22-.268.319-.207.245-.383.453-.541.681-.208.3-.33.565-.37.847a.751.751 0 0 1-1.485-.212c.084-.593.337-1.078.621-1.489.203-.292.45-.584.673-.848.075-.088.147-.173.213-.253.561-.679.985-1.32.985-2.304 0-2.06-1.637-3.75-4-3.75ZM5.75 12h4.5a.75.75 0 0 1 0 1.5h-4.5a.75.75 0 0 1 0-1.5ZM6 15.25a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 0 1.5h-2.5a.75.75 0 0 1-.75-.75Z"></path></svg>Tip</p>
 <p>For L2 deployments, you can run multiple provers simultaneously for redundancy. See <a href="#run-multiple-provers">multi-prover deployment</a>.</p>
 </blockquote>
+<hr>
 <h2 id="quick-start"><a class="header" href="#quick-start">Quick Start</a></h2>
-<p><strong>Run an L1 node:</strong></p>
+<p><strong>Run an L1 Mainnet node (CLI):</strong></p>
 <pre><code class="language-bash"># Install ethrex
 cargo install ethrex
 
-# Start syncing mainnet
+# Sync Ethereum Mainnet (snap sync by default)
 ethrex --network mainnet
 </code></pre>
-<p><strong>Deploy an L2:</strong></p>
-<pre><code class="language-bash"># See the full deployment guide
-# https://docs.ethrex.xyz/l2/deployment/overview.html
+<p><strong>Run with a typed, fail-closed <code>ethrex.toml</code> (<code>--config</code>):</strong></p>
+<pre><code class="language-bash"># Start with validated TOML configuration (see docs/l1/running/configuration.md)
+ethrex --config /etc/ethrex/ethrex.toml
 </code></pre>
+<p>See <a href="#connecting-to-a-consensus-client">Connecting to a Consensus Client</a> (required to sync Mainnet via Engine API), <a href="#configuration">Node Configuration</a> for the full <code>ethrex.toml</code> schema and precedence rules, or <a href="#deploying-an-ethrex-l2">Deploy an L2</a> to launch an ethrex rollup.</p>
+<hr>
 <h2 id="architecture-highlights"><a class="header" href="#architecture-highlights">Architecture Highlights</a></h2>
-<p>ethrex’s architecture is optimized for both traditional execution and ZK proving:</p>
 <ul>
-<li><strong>Stateless execution</strong> - Block execution can run with only the necessary witness data, enabling efficient proving</li>
-<li><strong>Modular VM (LEVM)</strong> - Our EVM implementation is designed for clarity and easy auditing</li>
-<li><strong>Optimized tries</strong> - Merkle Patricia Trie operations are tuned to reduce zkVM cycle counts</li>
-<li><strong>Precompile patches</strong> - Cryptographic operations use zkVM-accelerated implementations when available</li>
+<li><strong>Minimalist, auditable Rust</strong> — Clean modular architecture across L1 execution, networking, storage, and L2 rollups.</li>
+<li><strong><code>EthrexDB v6</code> live state engine</strong> — Inline-Merkle CoW page store over <code>io_uring</code>, <code>CodeSlab</code> bytecode storage, <code>.lidx</code> 1-hop leaf directory, and <code>.sflt</code> storage slot filters.</li>
+<li><strong>Modular VM (<code>LEVM</code>)</strong> — Fast synchronous EVM with compiled basic-block IR, Block-STM parallel execution, and zkVM-friendly precompile patches.</li>
+<li><strong>Stateless execution (<code>ethrex-guest v2</code>)</strong> — Compact <code>ExecutionWitness</code> verification designed from day one for minimal zkVM cycle counts.</li>
 </ul>
+<hr>
 <h2 id="learn-more"><a class="header" href="#learn-more">Learn More</a></h2>
 <ul>
-<li><a href="#zkvm-integrations-1">zkVM Integrations</a> - Detailed guide to supported proving backends</li>
-<li><a href="#zkvm-comparison">Benchmark Comparisons</a> - Performance data vs other implementations</li>
-<li><a href="#case-studies">Case Studies</a> - How teams are using ethrex</li>
-<li><a href="#system-overview">Architecture Overview</a> - Deep dive into ethrex internals</li>
+<li><strong><a href="#live-mainnet-metrics--benchmarks">Live Mainnet Metrics &amp; Benchmarks</a></strong> — Live Eth PandaOps Labs <code>SIGMA</code> &amp; <code>UTILITY</code> latency, MPBC telemetry, footprint &amp; soundness matrix</li>
+<li><a href="#configuration">Node Configuration (<code>ethrex.toml</code>)</a> — Typed configuration file, flags, and defaults</li>
+<li><a href="#zkvm-integrations-1">zkVM Integrations</a> — Detailed guide to supported proving backends</li>
+<li><a href="#zkvm-comparison">Benchmark Comparisons</a> — Performance comparisons across proving backends</li>
+<li><a href="#case-studies">Case Studies</a> — How teams run ethrex in production</li>
+<li><a href="#system-overview">Architecture Overview</a> — Deep dive into ethrex internals</li>
+<li><a href="https://github.com/lambdaclass/ethrex/blob/main/soundness/ROADMAP.md">Soundness Roadmap</a> &amp; <a href="https://github.com/lambdaclass/ethrex/blob/main/soundness/CHANGELOG.md">Soundness Changelog</a> — Formal verification, VOPR, and differential testing records</li>
 </ul>
 <h2 id="get-involved"><a class="header" href="#get-involved">Get Involved</a></h2>
 <ul>
-<li><a href="https://github.com/lambdaclass/ethrex">GitHub</a> - Star us, open issues, contribute</li>
-<li><a href="https://t.me/ethrex_client">Telegram</a> - Join the community chat</li>
-<li><a href="https://blog.lambdaclass.com/">Blog</a> - Technical deep dives and updates</li>
+<li><a href="https://github.com/lambdaclass/ethrex">GitHub</a> — Star the repo, open issues, and contribute</li>
+<li><a href="https://t.me/ethrex_client">Telegram</a> — Join the community chat</li>
+<li><a href="https://blog.lambdaclass.com/">Blog</a> — Technical deep dives and release engineering notes</li>
+</ul>
+<div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
+<h1 id="live-mainnet-metrics--benchmarks"><a class="header" href="#live-mainnet-metrics--benchmarks">Live Mainnet Metrics &amp; Benchmarks</a></h1>
+<p>Real-time Ethereum Mainnet execution telemetry from <a href="https://lab.ethpandaops.io/">Eth PandaOps Labs</a> alongside production MPBC validation share, storage &amp; Snap Sync footprint, real-time ZK proving performance, and formal verification coverage.</p>
+<hr>
+<h2 id="1-live-eth-pandaops-labs-engine_newpayload-telemetry"><a class="header" href="#1-live-eth-pandaops-labs-engine_newpayload-telemetry">1. Live Eth PandaOps Labs <code>engine_newPayload</code> Telemetry</a></h2>
+<p>Directly queries the public Eth PandaOps Labs Mainnet API (<code>eip7870-block-builder</code> cohort, last ~40 minutes of <code>VALID</code> Mainnet blocks) from your browser. If the API is unreachable or offline, the dashboard falls back to a clearly labeled reference snapshot.</p>
+<style>
+.ethrex-dash {
+  --em-card-bg: var(--quote-bg, rgba(127, 127, 127, 0.08));
+  --em-border: var(--table-border-color, rgba(127, 127, 127, 0.28));
+  --em-accent: #047857;
+  --em-accent-bar: #10b981;
+  --em-accent-soft: rgba(4, 120, 87, 0.14);
+  --em-peer: #64748b;
+  --em-peer-fast: #2563eb;
+  --em-warn: #92400e;
+  --em-warn-soft: rgba(146, 64, 14, 0.12);
+  font-family: inherit;
+  font-size: 1em;
+  margin: 1.4rem 0 2.2rem 0;
+}
+html.coal .ethrex-dash,
+html.navy .ethrex-dash,
+html.ayu .ethrex-dash {
+  --em-accent: #34d399;
+  --em-accent-bar: #10b981;
+  --em-accent-soft: rgba(52, 211, 153, 0.16);
+  --em-peer-fast: #60a5fa;
+  --em-warn: #fbbf24;
+  --em-warn-soft: rgba(251, 191, 36, 0.14);
+}
+.ethrex-dash-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75em;
+  margin-bottom: 1em;
+  padding: 0.75em 1em;
+  border: 1px solid var(--em-border);
+  border-radius: 10px;
+  background: var(--em-card-bg);
+}
+.ethrex-dash-status-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6em;
+  font-size: 0.92em;
+}
+.ethrex-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35em;
+  padding: 0.22em 0.65em;
+  border-radius: 999px;
+  font-size: 0.84em;
+  font-weight: 700;
+  border: 1px solid var(--em-border);
+}
+.ethrex-badge-live {
+  background: var(--em-accent-soft);
+  border-color: var(--em-accent);
+  color: var(--em-accent);
+}
+.ethrex-badge-fallback {
+  background: var(--em-warn-soft);
+  border-color: var(--em-warn);
+  color: var(--em-warn);
+}
+.ethrex-btn {
+  appearance: none;
+  border: 1px solid var(--em-accent);
+  background: var(--em-accent-soft);
+  color: var(--em-accent);
+  font: inherit;
+  font-size: 0.88em;
+  font-weight: 700;
+  padding: 0.42em 0.9em;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.ethrex-btn:hover:not(:disabled) {
+  background: #047857;
+  border-color: #047857;
+  color: #ffffff;
+}
+.ethrex-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+.ethrex-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  gap: 1.1em;
+}
+.ethrex-card {
+  border: 1px solid var(--em-border);
+  border-radius: 12px;
+  padding: 1em 1.1em;
+  background: var(--em-card-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 0.85em;
+  min-width: 0;
+}
+.ethrex-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.4em;
+  border-bottom: 1px solid var(--em-border);
+  padding-bottom: 0.55em;
+}
+.ethrex-card-title {
+  font-size: 1.12em;
+  font-weight: 700;
+  margin: 0;
+}
+.ethrex-card-sub {
+  font-size: 0.84em;
+  opacity: 0.88;
+}
+.ethrex-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(105px, 1fr));
+  gap: 0.55em;
+}
+.ethrex-kpi {
+  border: 1px solid var(--em-border);
+  border-radius: 8px;
+  padding: 0.5em 0.65em;
+  background: var(--bg, transparent);
+}
+.ethrex-kpi-label {
+  font-size: 0.76em;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  opacity: 0.85;
+}
+.ethrex-kpi-val {
+  font-size: 1.06em;
+  font-weight: 700;
+  margin-top: 0.14em;
+}
+.ethrex-kpi-accent {
+  color: var(--em-accent);
+}
+.ethrex-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45em;
+}
+.ethrex-bar-row {
+  display: grid;
+  grid-template-columns: 92px 1fr 74px;
+  align-items: center;
+  gap: 0.5em;
+  font-size: 0.88em;
+}
+.ethrex-bar-label {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ethrex-bar-track {
+  height: 14px;
+  border-radius: 7px;
+  background: rgba(127, 127, 127, 0.18);
+  overflow: hidden;
+}
+.ethrex-bar-fill {
+  height: 100%;
+  border-radius: 7px;
+  background: var(--em-peer);
+}
+.ethrex-bar-fill-ethrex {
+  background: var(--em-accent-bar);
+}
+.ethrex-bar-val {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-size: 0.86em;
+}
+.ethrex-spark-box {
+  border: 1px solid var(--em-border);
+  border-radius: 8px;
+  padding: 0.55em 0.65em;
+  background: var(--bg, transparent);
+}
+.ethrex-spark-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.4em;
+  font-size: 0.82em;
+  margin-bottom: 0.35em;
+}
+.ethrex-legend {
+  display: inline-flex;
+  gap: 0.75em;
+  align-items: center;
+}
+.ethrex-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3em;
+}
+.ethrex-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 3px;
+  border-radius: 2px;
+}
+.ethrex-table-wrap {
+  overflow-x: auto;
+}
+.ethrex-mini-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.84em;
+  font-variant-numeric: tabular-nums;
+}
+.ethrex-mini-table th,
+.ethrex-mini-table td {
+  padding: 0.35em 0.45em;
+  border-bottom: 1px solid var(--em-border);
+  text-align: right;
+  white-space: nowrap;
+}
+.ethrex-mini-table th:first-child,
+.ethrex-mini-table td:first-child,
+.ethrex-mini-table th:last-child,
+.ethrex-mini-table td:last-child {
+  text-align: left;
+}
+.ethrex-row-hl {
+  background: var(--em-accent-soft);
+  font-weight: 600;
+}
+.ethrex-ver-cell {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: monospace;
+  font-size: 0.82em;
+}
+.ethrex-static-bars {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
+  gap: 1em;
+  margin: 1.2rem 0 1.8rem 0;
+  font-size: 1em;
+}
+.ethrex-static-card {
+  border: 1px solid var(--table-border-color, rgba(127, 127, 127, 0.28));
+  border-radius: 10px;
+  padding: 0.9em 1em;
+  background: var(--quote-bg, rgba(127, 127, 127, 0.08));
+}
+.ethrex-static-title {
+  font-weight: 700;
+  font-size: 0.98em;
+  margin-bottom: 0.65em;
+}
+.ethrex-static-row {
+  margin-bottom: 0.55em;
+}
+.ethrex-static-row:last-child {
+  margin-bottom: 0;
+}
+.ethrex-static-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.86em;
+  margin-bottom: 0.24em;
+  gap: 0.5em;
+}
+.ethrex-static-track {
+  height: 12px;
+  border-radius: 6px;
+  background: rgba(127, 127, 127, 0.18);
+  overflow: hidden;
+}
+.ethrex-static-fill {
+  height: 100%;
+  border-radius: 6px;
+}
+</style>
+<div id="ethrex-labs-dashboard" class="ethrex-dash">
+  
+<div class="ethrex-dash-toolbar">
+    
+<div class="ethrex-dash-status-wrap">
+      <span id="ethrex-labs-badge" class="ethrex-badge">Loading live telemetry...</span>
+      <span id="ethrex-labs-meta">Querying Eth PandaOps Labs (eip7870-block-builder)...</span>
+    </div>
+
+    <button id="ethrex-labs-refresh" class="ethrex-btn" type="button">Refresh Live Data</button>
+  </div>
+
+  
+<div id="ethrex-labs-grid" class="ethrex-grid">
+    
+<div class="ethrex-card">
+      
+<div class="ethrex-card-head">
+        
+<div class="ethrex-card-title">SIGMA (6c / 32 GiB)</div>
+
+        
+<div class="ethrex-card-sub">Loading Mainnet slots...</div>
+
+      </div>
+
+    </div>
+
+    
+<div class="ethrex-card">
+      
+<div class="ethrex-card-head">
+        
+<div class="ethrex-card-title">UTILITY (16c / 64 GiB)</div>
+
+        
+<div class="ethrex-card-sub">Loading Mainnet slots...</div>
+
+      </div>
+
+    </div>
+
+  </div>
+
+</div>
+
+<noscript>
+<p><em>JavaScript is disabled. View live Mainnet <code>engine_newPayload</code> metrics directly on <a href="https://lab.ethpandaops.io/">Eth PandaOps Labs</a>. Reference snapshot (195 matched Mainnet slots, eip7870-block-builder): SIGMA (6c / 32 GiB) ethrex 21.0 ms mean (18 ms p50, 48.7% win/tie) #1 vs Reth 23.3 ms, Nethermind 24.4 ms, Geth 49.8 ms, Besu 55.3 ms; UTILITY (16c / 64 GiB) ethrex 14 ms p50 (tied #1, 40.5% win/tie, 36 ms p95) alongside Nethermind 14 ms p50 and Reth 16 ms p50.</em></p>
+
+</noscript>
+<script>
+(function () {
+  "use strict";
+  var LAB_ORIGIN = "https://lab.ethpandaops.io";
+  var API_PATH = "/api/v1/mainnet/int_engine_new_payload";
+  var WINDOW_SECONDS = 2400;
+  var PAGE_SIZE = 2500;
+  var MAX_PAGES = 2;
+  var FETCH_TIMEOUT_MS = 12000;
+  var CLUSTERS = [
+    { key: "sigma", prefix: "sigma-mainnet-", title: "SIGMA", spec: "6 cores / 32 GiB RAM (EIP-7870)" },
+    { key: "utility", prefix: "utility-mainnet-", title: "UTILITY", spec: "16 cores / 64 GiB RAM (EIP-7870)" }
+  ];
+  var FALLBACK_SNAPSHOT = {
+    sourceLabel: "Reference snapshot (API unreachable)",
+    updatedText: "Measured from Eth PandaOps Labs eip7870-block-builder cohort (195 matched Mainnet slots)",
+    clusters: {
+      sigma: {
+        matchedSlots: 195,
+        ethrexWinTiePct: 48.7,
+        clients: [
+          { name: "ethrex", n: 195, mean: 21.0, p50: 18, p95: 46, version: "33.0.0-0e0580fa" },
+          { name: "Reth", n: 195, mean: 23.3, p50: 21, p95: 46, version: "2.12.1-20549598" },
+          { name: "Nethermind", n: 195, mean: 24.4, p50: 20, p95: 55, version: "2.4.0-preview+bf66b9b0" },
+          { name: "Geth", n: 195, mean: 49.8, p50: 44, p95: 94, version: "1.17.12-unstable" },
+          { name: "Besu", n: 195, mean: 55.3, p50: 46, p95: 110, version: "26.12-develop" }
+        ],
+        series: []
+      },
+      utility: {
+        matchedSlots: 195,
+        ethrexWinTiePct: 40.5,
+        clients: [
+          { name: "Reth", n: 195, mean: 18.3, p50: 16, p95: 35, version: "2.12.1-20549598" },
+          { name: "ethrex", n: 195, mean: 32.1, p50: 14, p95: 36, version: "33.0.0-0e0580fa" },
+          { name: "Nethermind", n: 195, mean: 32.3, p50: 14, p95: 36, version: "2.4.0-preview+bf66b9b0" },
+          { name: "Erigon", n: 195, mean: 33.3, p50: 31, p95: 61, version: "3.10.0-dev" },
+          { name: "Besu", n: 195, mean: 34.9, p50: 31, p95: 74, version: "26.12-develop" },
+          { name: "Geth", n: 195, mean: 41.2, p50: 38, p95: 77, version: "1.17.12-unstable" }
+        ],
+        series: []
+      }
+    }
+  };
+  var inFlight = false;
+  function normalizeClientName(raw) {
+    var s = String(raw || "").trim();
+    var low = s.toLowerCase();
+    if (low === "go-ethereum" || low === "geth") return "Geth";
+    if (low === "ethrex") return "ethrex";
+    if (low === "nethermind") return "Nethermind";
+    if (low === "reth") return "Reth";
+    if (low === "besu") return "Besu";
+    if (low === "erigon") return "Erigon";
+    return s || "Unknown";
+  }
+  function percentile(sorted, p) {
+    if (!sorted.length) return 0;
+    var idx = Math.min(sorted.length - 1, Math.floor(sorted.length * p));
+    return sorted[idx];
+  }
+  function median(nums) {
+    if (!nums.length) return 0;
+    var copy = nums.slice().sort(function (a, b) { return a - b; });
+    var mid = Math.floor(copy.length / 2);
+    return copy.length % 2 ? copy[mid] : (copy[mid - 1] + copy[mid]) / 2;
+  }
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+  function svgEl(tag, attrs) {
+    var node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (k) {
+        node.setAttribute(k, String(attrs[k]));
+      });
+    }
+    return node;
+  }
+  function aggregateCluster(rows, prefix) {
+    var slotClientMap = Object.create(null);
+    var latestVersion = Object.create(null);
+    var validObservations = 0;
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      if (!r || typeof r !== "object" || r.status !== "VALID") continue;
+      var cname = typeof r.meta_client_name === "string" ? r.meta_client_name : "";
+      if (cname.indexOf(prefix) === -1) continue;
+      if (typeof r.duration_ms !== "number" || !Number.isFinite(r.duration_ms) || r.duration_ms < 0) continue;
+      if (typeof r.slot !== "number" || !Number.isFinite(r.slot) || r.slot < 0) continue;
+      if (typeof r.meta_execution_implementation !== "string" || !r.meta_execution_implementation.trim()) continue;
+      var dur = r.duration_ms;
+      var slot = r.slot;
+      var slotTs = (typeof r.slot_start_date_time === "number" && Number.isFinite(r.slot_start_date_time)) ? r.slot_start_date_time : 0;
+      var evTs = (typeof r.event_date_time === "number" && Number.isFinite(r.event_date_time)) ? r.event_date_time : slotTs;
+      var client = normalizeClientName(r.meta_execution_implementation);
+      var ver = typeof r.meta_execution_version === "string" ? r.meta_execution_version : "";
+      validObservations++;
+      if (!latestVersion[client] || slotTs >= latestVersion[client].ts) {
+        latestVersion[client] = { ts: slotTs, ver: ver };
+      }
+      if (!slotClientMap[slot]) {
+        slotClientMap[slot] = { slot: slot, ts: slotTs, byClient: Object.create(null) };
+      }
+      var prev = slotClientMap[slot].byClient[client];
+      if (!prev || evTs >= prev.evTs) {
+        slotClientMap[slot].byClient[client] = { dur: dur, evTs: evTs };
+      }
+    }
+    var slots = Object.keys(slotClientMap).map(function (k) { return slotClientMap[k]; });
+    slots.sort(function (a, b) { return a.slot - b.slot; });
+    var matchedList = [];
+    for (var m = 0; m < slots.length; m++) {
+      var sEntry = slots[m];
+      if (sEntry.byClient.ethrex && Object.keys(sEntry.byClient).length >= 2) {
+        matchedList.push(sEntry);
+      }
+    }
+    // Use matched slots (where ethrex and >=1 peer both reported VALID) for apples-to-apples
+    // rankings whenever available; fall back to all valid slots only if no matched slots exist.
+    var rankingSlots = matchedList.length > 0 ? matchedList : slots;
+    var byClient = Object.create(null);
+    for (var rs = 0; rs < rankingSlots.length; rs++) {
+      var rEntry = rankingSlots[rs];
+      var rClients = Object.keys(rEntry.byClient);
+      for (var c = 0; c < rClients.length; c++) {
+        var name = rClients[c];
+        if (!byClient[name]) byClient[name] = [];
+        byClient[name].push(rEntry.byClient[name].dur);
+      }
+    }
+    var matchedSlots = matchedList.length;
+    var ethrexWinsOrTies = 0;
+    var series = [];
+    for (var s = 0; s < matchedList.length; s++) {
+      var entry = matchedList[s];
+      var clientsInSlot = Object.keys(entry.byClient);
+      var eDur = entry.byClient.ethrex.dur;
+      var peerDurs = [];
+      for (var p = 0; p < clientsInSlot.length; p++) {
+        var pn = clientsInSlot[p];
+        if (pn !== "ethrex") peerDurs.push(entry.byClient[pn].dur);
+      }
+      var fastestPeer = Math.min.apply(null, peerDurs);
+      if (eDur <= fastestPeer) ethrexWinsOrTies++;
+      series.push({
+        slot: entry.slot,
+        ethrex: eDur,
+        fastestPeer: fastestPeer,
+        cohortMedian: median(peerDurs.concat([eDur]))
+      });
+    }
+    var clientStats = Object.keys(byClient).map(function (name) {
+      var arr = byClient[name].slice().sort(function (a, b) { return a - b; });
+      var sum = 0;
+      for (var j = 0; j < arr.length; j++) sum += arr[j];
+      return {
+        name: name,
+        n: arr.length,
+        mean: sum / arr.length,
+        p50: percentile(arr, 0.50),
+        p95: percentile(arr, 0.95),
+        version: latestVersion[name] ? latestVersion[name].ver : ""
+      };
+    });
+    clientStats.sort(function (a, b) { return a.mean - b.mean; });
+    var recentSeries = series.length > 60 ? series.slice(series.length - 60) : series;
+    return {
+      validObservations: validObservations,
+      matchedSlots: matchedSlots,
+      ethrexWinTiePct: matchedSlots > 0 ? (100 * ethrexWinsOrTies) / matchedSlots : null,
+      clients: clientStats,
+      series: recentSeries
+    };
+  }
+  function buildSparkline(series) {
+    var box = el("div", "ethrex-spark-box");
+    var head = el("div", "ethrex-spark-head");
+    head.appendChild(el("span", null, "Last " + series.length + " matched Mainnet slots (ms)"));
+    var legend = el("span", "ethrex-legend");
+    var items = [
+      { label: "ethrex", color: "#10b981" },
+      { label: "Fastest peer", color: "#3b82f6" },
+      { label: "Cohort median", color: "#94a3b8" }
+    ];
+    items.forEach(function (it) {
+      var li = el("span", "ethrex-legend-item");
+      var sw = el("span", "ethrex-swatch");
+      sw.style.background = it.color;
+      li.appendChild(sw);
+      li.appendChild(document.createTextNode(it.label));
+      legend.appendChild(li);
+    });
+    head.appendChild(legend);
+    box.appendChild(head);
+    var W = 420, H = 96, padL = 28, padR = 8, padT = 8, padB = 16;
+    var vals = [];
+    series.forEach(function (pt) { vals.push(pt.ethrex, pt.fastestPeer, pt.cohortMedian); });
+    vals.sort(function (a, b) { return a - b; });
+    var yMax = Math.max(20, Math.ceil(percentile(vals, 0.96) / 10) * 10);
+    var svg = svgEl("svg", {
+      viewBox: "0 0 " + W + " " + H,
+      width: "100%",
+      height: H,
+      role: "img",
+      "aria-label": "Recent Mainnet newPayload latency chart"
+    });
+    [0, Math.round(yMax / 2), yMax].forEach(function (tick) {
+      var y = padT + (H - padT - padB) * (1 - tick / yMax);
+      svg.appendChild(svgEl("line", {
+        x1: padL, y1: y.toFixed(1), x2: W - padR, y2: y.toFixed(1),
+        stroke: "currentColor", "stroke-opacity": "0.14", "stroke-width": "1"
+      }));
+      var txt = svgEl("text", {
+        x: padL - 4, y: (y + 3).toFixed(1), "text-anchor": "end",
+        fill: "currentColor", "fill-opacity": "0.85", "font-size": "10"
+      });
+      txt.textContent = String(tick);
+      svg.appendChild(txt);
+    });
+    function makePath(getter, color, width, dash) {
+      var d = "";
+      var spanX = W - padL - padR;
+      var spanY = H - padT - padB;
+      for (var i = 0; i < series.length; i++) {
+        var x = series.length === 1 ? padL + spanX / 2 : padL + (spanX * i) / (series.length - 1);
+        var v = Math.min(yMax, getter(series[i]));
+        var y = padT + spanY * (1 - v / yMax);
+        d += (i === 0 ? "M" : "L") + x.toFixed(1) + " " + y.toFixed(1) + " ";
+      }
+      var attrs = { d: d.trim(), fill: "none", stroke: color, "stroke-width": width, "stroke-linejoin": "round" };
+      if (dash) attrs["stroke-dasharray"] = dash;
+      return svgEl("path", attrs);
+    }
+    svg.appendChild(makePath(function (p) { return p.cohortMedian; }, "#94a3b8", "1.4", "3 2"));
+    svg.appendChild(makePath(function (p) { return p.fastestPeer; }, "#3b82f6", "1.6", null));
+    svg.appendChild(makePath(function (p) { return p.ethrex; }, "#10b981", "2.2", null));
+    var firstSlot = svgEl("text", { x: padL, y: H - 2, fill: "currentColor", "fill-opacity": "0.85", "font-size": "10" });
+    firstSlot.textContent = "slot " + series[0].slot;
+    var lastSlot = svgEl("text", { x: W - padR, y: H - 2, "text-anchor": "end", fill: "currentColor", "fill-opacity": "0.85", "font-size": "10" });
+    lastSlot.textContent = "slot " + series[series.length - 1].slot;
+    svg.appendChild(firstSlot);
+    svg.appendChild(lastSlot);
+    box.appendChild(svg);
+    return box;
+  }
+  function renderClusterCard(meta, stats) {
+    var card = el("div", "ethrex-card");
+    var head = el("div", "ethrex-card-head");
+    head.appendChild(el("div", "ethrex-card-title", meta.title));
+    head.appendChild(el("div", "ethrex-card-sub", meta.spec));
+    card.appendChild(head);
+    var ethrexRow = null;
+    var ethrexRank = null;
+    for (var i = 0; i < stats.clients.length; i++) {
+      if (stats.clients[i].name === "ethrex") {
+        ethrexRow = stats.clients[i];
+        ethrexRank = i + 1;
+        break;
+      }
+    }
+    var kpis = el("div", "ethrex-kpis");
+    function addKpi(label, value, accent) {
+      var box = el("div", "ethrex-kpi");
+      box.appendChild(el("div", "ethrex-kpi-label", label));
+      box.appendChild(el("div", accent ? "ethrex-kpi-val ethrex-kpi-accent" : "ethrex-kpi-val", value));
+      kpis.appendChild(box);
+    }
+    addKpi("ethrex Rank", ethrexRank ? ("#" + ethrexRank + " of " + stats.clients.length) : "N/A", ethrexRank === 1);
+    addKpi("ethrex Mean", ethrexRow ? (ethrexRow.mean.toFixed(1) + " ms") : "N/A", true);
+    addKpi("ethrex p50 / p95", ethrexRow ? (Math.round(ethrexRow.p50) + " / " + Math.round(ethrexRow.p95) + " ms") : "N/A", false);
+    addKpi("Win / Tie %", stats.ethrexWinTiePct !== null ? (stats.ethrexWinTiePct.toFixed(1) + "%") : "N/A", false);
+    addKpi("Matched Slots", String(stats.matchedSlots), false);
+    card.appendChild(kpis);
+    var maxMean = 1;
+    stats.clients.forEach(function (c) { if (c.mean > maxMean) maxMean = c.mean; });
+    var bars = el("div", "ethrex-bars");
+    stats.clients.forEach(function (c) {
+      var row = el("div", "ethrex-bar-row");
+      var lbl = el("div", "ethrex-bar-label", c.name);
+      if (c.name === "ethrex") lbl.style.color = "var(--em-accent)";
+      var track = el("div", "ethrex-bar-track");
+      var fill = el("div", c.name === "ethrex" ? "ethrex-bar-fill ethrex-bar-fill-ethrex" : "ethrex-bar-fill");
+      fill.style.width = Math.max(4, Math.round((c.mean / maxMean) * 100)) + "%";
+      track.appendChild(fill);
+      var val = el("div", "ethrex-bar-val", c.mean.toFixed(1) + " ms");
+      row.appendChild(lbl);
+      row.appendChild(track);
+      row.appendChild(val);
+      bars.appendChild(row);
+    });
+    card.appendChild(bars);
+    if (stats.series && stats.series.length >= 2) {
+      card.appendChild(buildSparkline(stats.series));
+    }
+    var twrap = el("div", "ethrex-table-wrap");
+    var tbl = el("table", "ethrex-mini-table");
+    var thead = el("thead");
+    var hr = el("tr");
+    ["Client", "Mean", "p50", "p95", "n", "Build"].forEach(function (h) { hr.appendChild(el("th", null, h)); });
+    thead.appendChild(hr);
+    tbl.appendChild(thead);
+    var tbody = el("tbody");
+    stats.clients.forEach(function (c) {
+      var tr = el("tr", c.name === "ethrex" ? "ethrex-row-hl" : null);
+      tr.appendChild(el("td", null, c.name));
+      tr.appendChild(el("td", null, c.mean.toFixed(1) + " ms"));
+      tr.appendChild(el("td", null, Math.round(c.p50) + " ms"));
+      tr.appendChild(el("td", null, Math.round(c.p95) + " ms"));
+      tr.appendChild(el("td", null, String(c.n)));
+      var vc = el("td", "ethrex-ver-cell", c.version || "-");
+      vc.title = c.version || "";
+      tr.appendChild(vc);
+      tbody.appendChild(tr);
+    });
+    tbl.appendChild(tbody);
+    twrap.appendChild(tbl);
+    card.appendChild(twrap);
+    return card;
+  }
+  function renderState(isLive, badgeText, metaText, clusterData) {
+    var badge = document.getElementById("ethrex-labs-badge");
+    var meta = document.getElementById("ethrex-labs-meta");
+    var grid = document.getElementById("ethrex-labs-grid");
+    if (!badge || !meta || !grid) return;
+    badge.className = "ethrex-badge " + (isLive ? "ethrex-badge-live" : "ethrex-badge-fallback");
+    badge.textContent = badgeText;
+    meta.textContent = metaText;
+    var cards = CLUSTERS.map(function (c) { return renderClusterCard(c, clusterData[c.key]); });
+    grid.replaceChildren.apply(grid, cards);
+  }
+  async function fetchLiveRows() {
+    var since = Math.floor(Date.now() / 1000) - WINDOW_SECONDS;
+    var allRows = [];
+    var pageToken = null;
+    for (var page = 0; page < MAX_PAGES; page++) {
+      var url = new URL(API_PATH, LAB_ORIGIN);
+      url.searchParams.set("slot_start_date_time_gte", String(since));
+      url.searchParams.set("node_class_eq", "eip7870-block-builder");
+      url.searchParams.set("page_size", String(PAGE_SIZE));
+      if (pageToken) url.searchParams.set("page_token", pageToken);
+      var controller = new AbortController();
+      var timer = setTimeout(function () { controller.abort(); }, FETCH_TIMEOUT_MS);
+      var payload;
+      try {
+        var resp = await fetch(url.toString(), { signal: controller.signal, headers: { Accept: "application/json" } });
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        payload = await resp.json();
+      } finally {
+        clearTimeout(timer);
+      }
+      var batch = Array.isArray(payload.int_engine_new_payload) ? payload.int_engine_new_payload : [];
+      allRows = allRows.concat(batch);
+      if (!payload.next_page_token) break;
+      pageToken = String(payload.next_page_token);
+    }
+    return allRows;
+  }
+  async function loadDashboard() {
+    if (inFlight) return;
+    inFlight = true;
+    var btn = document.getElementById("ethrex-labs-refresh");
+    var badge = document.getElementById("ethrex-labs-badge");
+    if (btn) btn.disabled = true;
+    if (badge) {
+      badge.className = "ethrex-badge";
+      badge.textContent = "Fetching live data...";
+    }
+    try {
+      var rows = await fetchLiveRows();
+      var clusterData = {
+        sigma: aggregateCluster(rows, "sigma-mainnet-"),
+        utility: aggregateCluster(rows, "utility-mainnet-")
+      };
+      if (!clusterData.sigma.clients.length && !clusterData.utility.clients.length) {
+        throw new Error("Empty cohort response");
+      }
+      var validTotal = clusterData.sigma.validObservations + clusterData.utility.validObservations;
+      var updated = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      renderState(
+        true,
+        "Live from Eth PandaOps Labs",
+        "Last ~40 min VALID Mainnet blocks (" + validTotal + " cohort observations) · Updated " + updated,
+        clusterData
+      );
+    } catch (_err) {
+      renderState(
+        false,
+        FALLBACK_SNAPSHOT.sourceLabel,
+        FALLBACK_SNAPSHOT.updatedText,
+        FALLBACK_SNAPSHOT.clusters
+      );
+    } finally {
+      inFlight = false;
+      if (btn) btn.disabled = false;
+    }
+  }
+  var refreshBtn = document.getElementById("ethrex-labs-refresh");
+  if (refreshBtn) refreshBtn.addEventListener("click", loadDashboard);
+  loadDashboard();
+})();
+</script>
+<hr>
+<h2 id="2-production-mainnet-validation--mpbc-builder-pipeline"><a class="header" href="#2-production-mainnet-validation--mpbc-builder-pipeline">2. Production Mainnet Validation — MPBC Builder Pipeline</a></h2>
+<p><strong>ethrex validates 100% of MPBC blocks included in Ethereum Mainnet</strong> — representing <strong>~19.3%</strong> of Mainnet blocks over a 24-hour window and <strong>~17.0%</strong> over 30 days.</p>
+<pre class="mermaid">flowchart LR
+    O["Orderflow &amp; Searchers"] --&gt; B["MPBC Block Builders"]
+    B --&gt; V["MPBC Validation Cluster (100% ethrex)"]
+    V --&gt; R["MEV-Boost Relays &amp; Ethereum Mainnet (~19.3% 24h / ~17.0% 30d)"]
+    V -. "Stateless ExecutionWitness" .-&gt; Z["ethrex-guest v2 (Real-Time ZK Proving)"]
+</pre>
+
+<h3 id="why-block-builders-rely-on-ethrex"><a class="header" href="#why-block-builders-rely-on-ethrex">Why Block Builders Rely on ethrex</a></h3>
+<ul>
+<li><strong>Predictable millisecond tail latency (<code>p95</code>/<code>p99</code>):</strong> Pure-Rust synchronous execution (<code>LEVM</code> + Block-STM) with <strong>zero GC pauses</strong> and a wait-free <code>engine_newPayload</code> priority fence (<code>MC-1</code>/<code>R1</code>, bounded by a <code>200 ms</code> anti-starvation safety cap) that yields background KZG, <code>.sflt</code>, and metrics work during the <code>~15 ms</code> payload window.</li>
+<li><strong>Minimal memory &amp; NVMe footprint:</strong> <code>EthrexDB v6</code> runs steady-state in <code>4–8 GiB</code> RAM and <code>171 GiB</code> disk, leaving host RAM and L3 cache free for builder orderflow and payload assembly.</li>
+<li><strong>Shared witness &amp; proving stack:</strong> The same execution engine powers <code>ethrex-guest v2</code> stateless validation and real-time zkVM proving.</li>
+</ul>
+<p><strong>Live external dashboards &amp; operator docs:</strong></p>
+<ul>
+<li><a href="https://docs.blockspace.forum/mpbc/live-metrics#overview">MPBC Live Metrics Dashboard</a></li>
+<li><a href="https://docs.blockspace.forum/mpbc/mpbc-upgrade/#operator-requirements">MPBC Operator Requirements</a></li>
+</ul>
+<hr>
+<h2 id="3-footprint-cold-snap-sync-throughput--real-time-zk-proving"><a class="header" href="#3-footprint-cold-snap-sync-throughput--real-time-zk-proving">3. Footprint, Cold Snap Sync, Throughput &amp; Real-Time ZK Proving</a></h2>
+<div class="ethrex-static-bars">
+  
+<div class="ethrex-static-card">
+    
+<div class="ethrex-static-title">Full Mainnet Disk Footprint (Lower is Better)</div>
+
+    
+<div class="ethrex-static-row">
+      
+<div class="ethrex-static-meta"><span><strong>ethrex (EthrexDB v6)</strong></span><span><strong>171 GiB</strong> (6–8× smaller)</span></div>
+
+      
+<div class="ethrex-static-track">
+<div class="ethrex-static-fill" style="width:12%;background:#10b981;"></div>
+</div>
+
+    </div>
+
+    
+<div class="ethrex-static-row">
+      
+<div class="ethrex-static-meta"><span>Typical Mainnet Full Clients</span><span>1,000 – 1,400 GiB</span></div>
+
+      
+<div class="ethrex-static-track">
+<div class="ethrex-static-fill" style="width:100%;background:#64748b;"></div>
+</div>
+
+    </div>
+
+  </div>
+
+  
+<div class="ethrex-static-card">
+    
+<div class="ethrex-static-title">Cold Mainnet Snap Sync (EthrexDB v6)</div>
+
+    
+<div class="ethrex-static-row">
+      
+<div class="ethrex-static-meta"><span><strong>Total Cold Sync</strong></span><span><strong>49m 48s</strong> (47m 25s activated)</span></div>
+
+      
+<div class="ethrex-static-track">
+<div class="ethrex-static-fill" style="width:100%;background:#10b981;"></div>
+</div>
+
+    </div>
+
+    
+<div class="ethrex-static-row">
+      
+<div class="ethrex-static-meta"><span><strong>Peak Memory (VmHWM)</strong></span><span><strong>4.08 GiB</strong> (4–8 GiB steady RAM)</span></div>
+
+      
+<div class="ethrex-static-track">
+<div class="ethrex-static-fill" style="width:26%;background:#3b82f6;"></div>
+</div>
+
+    </div>
+
+  </div>
+
+  
+<div class="ethrex-static-card">
+    
+<div class="ethrex-static-title">Real-Time Mainnet ZK Proving (ethrex-guest v2 / ZisK)</div>
+
+    
+<div class="ethrex-static-row">
+      
+<div class="ethrex-static-meta"><span><strong>1× RTX 5090</strong></span><span><strong>~90%</strong> of Mainnet blocks real-time</span></div>
+
+      
+<div class="ethrex-static-track">
+<div class="ethrex-static-fill" style="width:90%;background:#10b981;"></div>
+</div>
+
+    </div>
+
+    
+<div class="ethrex-static-row">
+      
+<div class="ethrex-static-meta"><span><strong>2× RTX 5090s</strong></span><span><strong>100%</strong> of Mainnet blocks real-time</span></div>
+
+      
+<div class="ethrex-static-track">
+<div class="ethrex-static-fill" style="width:100%;background:#059669;"></div>
+</div>
+
+    </div>
+
+  </div>
+
+  
+<div class="ethrex-static-card">
+    
+<div class="ethrex-static-title">Execution Throughput Trajectory</div>
+
+    
+<div class="ethrex-static-row">
+      
+<div class="ethrex-static-meta"><span><strong>Today (Pre-BAL)</strong></span><span><strong>~2.8 – 3.1 Gigagas/s</strong></span></div>
+
+      
+<div class="ethrex-static-track">
+<div class="ethrex-static-fill" style="width:31%;background:#10b981;"></div>
+</div>
+
+    </div>
+
+    
+<div class="ethrex-static-row">
+      
+<div class="ethrex-static-meta"><span><strong>With EIP-7928 BAL</strong></span><span><strong>5 – 10+ Gigagas/s</strong> target</span></div>
+
+      
+<div class="ethrex-static-track">
+<div class="ethrex-static-fill" style="width:100%;background:#3b82f6;"></div>
+</div>
+
+    </div>
+
+  </div>
+
+</div>
+
+<hr>
+<h2 id="4-formal-verification--soundness-matrix"><a class="header" href="#4-formal-verification--soundness-matrix">4. Formal Verification &amp; Soundness Matrix</a></h2>
+<p>ethrex treats consensus and storage correctness as a first-class engineering discipline alongside speed:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Verification Layer</th><th>Coverage &amp; Guarantees</th><th>Status</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Lean 4 Machine-Checked Proofs</strong></td><td>Copy-on-Write (CoW) page-store crash-recovery &amp; durable root-page safety theorems</td><td>Shipped</td></tr>
+<tr><td><strong>TLA+ Model Checking (<code>52.2M</code> states)</strong></td><td>Storage persistence, reorg overlay lifecycle, deep-reorg recovery markers, and Two-DB commit ordering</td><td>Shipped</td></tr>
+<tr><td><strong>TigerBeetle-Style VOPR + Auto-Shrinker</strong></td><td>Multi-node deterministic simulation with 5-phase delta-shrinking regression corpus &amp; parallel seed sweep runner</td><td>Shipped</td></tr>
+<tr><td><strong>6-Way Multi-Tx &amp; Invalid-Block <code>revm</code> Diff (<code>P0.G6</code>)</strong></td><td>Bit-identical parity across Serial LEVM (RocksDB), Serial LEVM (EthrexDB v6), Block-STM, <code>build_payload</code>, <code>guest-program</code> stateless validation, and independent <code>revm</code> oracle</td><td>Shipped</td></tr>
+<tr><td><strong>Real OS <code>SIGKILL</code> Crash Recovery (<code>P0.G4</code>)</strong></td><td>Out-of-process <code>SIGKILL</code> injection across live commits, checkpoints, and Snap Sync pivot swaps</td><td>Shipped</td></tr>
+<tr><td><strong>6-Peer RLPx Snap Sync Metamorphic (<code>P0.G5</code>)</strong></td><td>Real Snap Sync vs Full Sync bit-identical state root, accounts, storage slots, <code>CodeSlab</code> bytecodes, post-snap live blocks, and deep reorgs</td><td>Shipped</td></tr>
+<tr><td><strong>Bounded Arithmetic &amp; BB-IR/TCO Translation Validation (<code>P1.G1</code>)</strong></td><td>Systematic boundary &amp; algebraic verification of <code>u256_div</code>, <code>mulmod</code>/<code>addmod</code>/<code>sdiv</code>/<code>smod</code>/<code>exp</code>/<code>clz</code>, and compiled Basic-Block IR peepholes vs un-fused EVM execution</td><td>Shipped</td></tr>
+</tbody>
+</table>
+</div>
+<p>Read the complete verification tracker and bug-finding log:</p>
+<ul>
+<li><a href="https://github.com/lambdaclass/ethrex/blob/main/soundness/ROADMAP.md">Soundness Roadmap (<code>soundness/ROADMAP.md</code>)</a></li>
+<li><a href="https://github.com/lambdaclass/ethrex/blob/main/soundness/CHANGELOG.md">Soundness Changelog (<code>soundness/CHANGELOG.md</code>)</a></li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="getting-started"><a class="header" href="#getting-started">Getting started</a></h1>
@@ -15434,26 +16382,25 @@ docker buildx imagetools create \
 <tr><th style="text-align: left">Track</th><th style="text-align: left">Current Focus &amp; Target</th><th style="text-align: left">Primary Tracker</th></tr>
 </thead>
 <tbody>
-<tr><td style="text-align: left"><strong>1. Storage &amp; EthrexDB v6 Rollout</strong></td><td style="text-align: left"><strong>LIVE on Eth PandaOps Labs</strong> (<code>SIGMA</code> 6c/32 GiB &amp; <code>UTILITY</code> 16c/64 GiB k3s pod running <code>ethrexdb v6 + .lidx + .sflt</code> at <strong><code>171–174 GiB</code></strong> total Mainnet datadir, <code>0</code> OOMs; <code>UTILITY</code> upgraded to <code>16 GiB</code> page cache + <code>4 GiB</code> <code>FlatStateCache</code> + <code>-40</code> RocksDB <code>io_uring</code> rings in <code>#7987</code>; <code>ethrexdb bc4ee89</code> warm anchor skips + 1 GiB bucket cache in <code>#7986</code>; <code>ethrexdb 4b852e2</code> <code>-25.5%</code> snapshot verify integrating now). <strong>Next:</strong> Close the remaining warm Merkle drain (<code>2.35 → &lt;1.5 ms</code> in <code>ethrexdb#7</code>: pre-finish index/drain + cross-owner SIMD) + <strong>Wave A complete RocksDB removal</strong> (<code>ChainHistoryStore</code> Stage 1 open in <code>#7998</code> → Stage 2 pure-Rust static files, <code>~130 GiB</code>, single-DB atomic <code>RootPage</code>).</td><td style="text-align: left"><code>lambdaclass/ethrexdb</code> <code>ROADMAP.md</code>, <a href="https://github.com/lambdaclass/ethrex/blob/main/docs/research/instant_sync_and_local_fork.md"><code>docs/research/instant_sync_and_local_fork.md</code></a></td></tr>
-<tr><td style="text-align: left"><strong>2. Speculative Parallel Execution, Pure-Rust LEVM &amp; Multi-Core Coordination</strong></td><td style="text-align: left"><strong>Live Labs (<code>42651668</code>):</strong> <strong><code>SIGMA</code> crushes Nethermind by <code>-1.31 ms</code></strong> (<code>21.79 vs 23.09 ms</code>, <code>p95 49 vs 52 ms</code>, <code>54.3%</code> W+T vs NM, <code>74.8%</code> W+T vs Reth); <strong><code>UTILITY</code> closed to <code>+0.67 ms</code></strong> (<code>p95 39 vs 40 ms</code> already beating NM even 15m cold!). <strong>Merged &amp; rolling:</strong> <code>#7987</code>/<code>#7988</code> (<code>MC-1</code> KZG fence + Two-Stage Warm Head), <code>#7990</code> (Tier-3 cold-tail collapse fix), <code>#7991</code> (SIMD <code>newPayload</code> + <code>OrderedTrie</code>), <code>#7993</code> (<code>MC-2</code> thread-pool consolidation <code>-17</code>/<code>-7</code> threads). <strong>In flight:</strong> <code>#7997</code> (<code>run_merkleization_v2</code> Core-0 yield + <code>R4</code> sender reuse), <code>not_ready</code> exec misses (<code>85–90%</code> of Core-0 <code>exec_ms</code>!), <code>R1</code> background <code>new_payload_active</code> fence → <strong>EIP-7928 BAL Whole-Block Planner</strong> (<code>~3–5 ms</code> / <code>5–10+ Ggas/s</code>).</td><td style="text-align: left"><a href="#5-phase-execution-plan">5-Phase Execution Plan</a></td></tr>
+<tr><td style="text-align: left"><strong>1. Storage &amp; EthrexDB v6 Rollout</strong></td><td style="text-align: left"><strong>LIVE on Eth PandaOps Labs</strong> (<code>SIGMA</code> 6c/32 GiB &amp; <code>UTILITY</code> 16c/64 GiB k3s pod running <code>ethrexdb v6 + .lidx + .sflt</code> at <strong><code>171–174 GiB</code></strong> total Mainnet datadir, <code>0</code> OOMs; <code>UTILITY</code> upgraded to <code>16 GiB</code> page cache + <code>4 GiB</code> <code>FlatStateCache</code> + <code>-40</code> RocksDB <code>io_uring</code> rings in <code>#7987</code>; <code>ethrexdb bc4ee89</code> warm anchor skips + 1 GiB bucket cache in <code>#7986</code>; <code>ethrexdb 4b852e2</code> <code>-25.5%</code> snapshot verify merged in <code>#8003</code>). <strong>Next:</strong> Close the remaining warm Merkle drain (<code>2.35 → &lt;1.3 ms</code> via <code>ethrexdb#8</code> early storage rows + generic dirty-slot large-subtree parallelism) + <strong>Wave A complete RocksDB removal</strong> (<code>ChainHistoryStore</code> Stage 1 merged in <code>#7998</code> → Stage 2 pure-Rust static files, <code>~130 GiB</code>, single-DB atomic <code>RootPage</code>).</td><td style="text-align: left"><code>lambdaclass/ethrexdb</code> <code>ROADMAP.md</code>, <a href="https://github.com/lambdaclass/ethrex/blob/main/docs/research/instant_sync_and_local_fork.md"><code>docs/research/instant_sync_and_local_fork.md</code></a></td></tr>
+<tr><td style="text-align: left"><strong>2. Speculative Parallel Execution, Pure-Rust LEVM &amp; Multi-Core Coordination</strong></td><td style="text-align: left"><strong>Live Labs (<code>0e0580fa</code> <code>MC-2</code>):</strong> <strong><code>SIGMA</code> dominates #1</strong> (<code>-2.0 to -6.5 ms</code> faster than Nethermind, <code>55–73%</code> W+T vs NM, <code>71–85%</code> W+T vs Reth); <strong><code>UTILITY</code> rolled onto <code>MC-2</code> at <code>01:01Z</code></strong> (already <code>+0.96 ms</code> &amp; #1 on <code>p95</code> on prior <code>42651668</code>), with <code>7656214b</code> (<code>#7997</code> Core-0 yield + <code>R4</code> + <code>#8001</code> <code>R1</code>) building right behind. <strong>In flight:</strong> <code>not_ready</code> exec misses (<code>16–21%</code> of txs eating <code>85–90%</code> of Core-0 <code>exec_ms</code>!) → <strong>EIP-7928 BAL Whole-Block Planner</strong> (<code>~3–5 ms</code> / <code>5–10+ Ggas/s</code>).</td><td style="text-align: left"><a href="#5-phase-execution-plan">5-Phase Execution Plan</a></td></tr>
 <tr><td style="text-align: left"><strong>3. Block Production &amp; Stateless Proving Parity (P0 Pillar)</strong></td><td style="text-align: left">Live Mainnet stateless proving workload (~20% Mainnet block-proving share reported operationally; auditable public telemetry tracked in <code>P4.4</code>). Maintain bit-identical <strong>P0 parity</strong> across <code>build_payload ≡ sequential import ≡ parallel BAL/Block-STM ≡ witness generation &amp; guest-program stateless validation</code>, including competing-payload isolation, invalid-tx mempool eviction, EIP-4844/EIP-7702/system calls/withdrawals, and reorgs.</td><td style="text-align: left"><a href="https://github.com/lambdaclass/ethrex/blob/main/soundness/ROADMAP.md"><code>soundness/ROADMAP.md</code></a> (<code>P0.A5</code>, <code>P0.A8</code>, <code>P3.2-vopr</code>)</td></tr>
 <tr><td style="text-align: left"><strong>4. Soundness, Formal Verification &amp; VOPR</strong></td><td style="text-align: left"><strong>100% of P0 (<code>P0.G1</code>–<code>P0.G6</code>) + <code>P1.G1</code> + <code>P1.G2</code> MERGED on <code>main</code></strong> (<code>#7966</code>, <code>#7976</code>, <code>#7980</code>, <code>#7982</code>, <code>#7985</code>, <code>#7989</code>, <code>#7996</code>: mandatory PR CI, cross-backend metamorphic, 6-dim optimization independence, real OS <code>SIGKILL</code> crash-recovery, 6-peer RLPx Snap Sync metamorphic, 6-way multi-tx &amp; mutated-invalid diff vs <code>revm</code>, bounded arithmetic + Alive2-style BB-IR/TCO translation validation, and 5-phase VOPR delta-shrinker + parallel seed-sweep corpus + <code>MC-1</code>/Snap fault-injection). <strong>Next:</strong> Live Mainnet shadow-diff canary + hardware power-loss chaos.</td><td style="text-align: left"><a href="https://github.com/lambdaclass/ethrex/blob/main/soundness/ROADMAP.md"><code>soundness/ROADMAP.md</code></a>, <a href="https://github.com/lambdaclass/ethrex/blob/main/soundness/CHANGELOG.md"><code>soundness/CHANGELOG.md</code></a></td></tr>
 <tr><td style="text-align: left"><strong>5. Sub-25m Snap Sync, <code>ethrex fork</code> &amp; Instant Witness Sync</strong></td><td style="text-align: left">Cold Mainnet Snap Sync driven from <strong><code>2h 35m</code> → <code>56m 49s</code> (<code>#7974</code>) → <code>49m 48s</code> (<code>47m 25s</code> activated, <code>4.08 GiB</code> <code>VmHWM</code>, <code>171 GiB</code> disk, <code>#7992</code> merged!)</strong> — <strong>3.1× faster!</strong> <strong>In flight:</strong> Phase 4.5 (<code>#4g</code> targeting <code>~40–42 min</code> via async <code>flush_all_cfs</code> <code>-1m 23s</code> + <code>T+0..5m</code> peer ramp) → <strong>Phase 5 (<code>~20–25 min</code>:</strong> <code>150–200</code> pipelined snap peers, overlapped bytecodes, pipelined per-shard EthrexDB v6 build + <code>ethrexdb#5</code> <code>-25.5%</code> verify). <strong>Post-Wave-A Flagships:</strong> <code>ethrex fork --attach</code> → <code>ethrex fork --instant</code> → <code>ethrex --syncmode witness</code> + Single-Binary Pi/Laptop Mainnet.</td><td style="text-align: left"><a href="#5-phase-execution-plan">5-Phase Execution Plan</a>, <a href="https://github.com/lambdaclass/ethrex/blob/main/docs/research/instant_sync_and_local_fork.md"><code>docs/research/instant_sync_and_local_fork.md</code></a></td></tr>
 </tbody>
 </table>
 </div>
-<h3 id="recently-shipped-milestones--in-flight-work-updated-at-0e0580fa-2026-12-16"><a class="header" href="#recently-shipped-milestones--in-flight-work-updated-at-0e0580fa-2026-12-16">Recently Shipped Milestones &amp; In-Flight Work (Updated at <code>0e0580fa</code>, 2026-12-16)</a></h3>
+<h3 id="recently-shipped-milestones--in-flight-work-updated-at-7656214b-2026-12-16"><a class="header" href="#recently-shipped-milestones--in-flight-work-updated-at-7656214b-2026-12-16">Recently Shipped Milestones &amp; In-Flight Work (Updated at <code>7656214b</code>, 2026-12-16)</a></h3>
 <ul>
 <li><input disabled="" type="checkbox" checked=""> <strong>Wave 1–1.5 Soundness &amp; Mega-Batch #3/#4 (<code>#7930</code>–<code>#7940</code>):</strong> Standalone <code>soundness/</code> workspace, TLC + Rust BFS (<code>52.2M</code> states), Miri torture + <code>RETURNDATACOPY</code> fix, Witness RPC hardening (<code>#7934</code>), TigerBeetle-style deterministic VOPR (<code>#7939</code>), LEVM Compiled BB-IR + TCO fusions + Block-STM speculative reuse + <code>-41</code> net <code>unsafe</code> (<code>#7940</code>).</li>
-<li><input disabled="" type="checkbox" checked=""> <strong>EthrexDB v6 + <code>.lidx</code> + <code>.sflt</code> Production Rollout &amp; Execution Sprint (<code>#7946</code>–<code>#7993</code>):</strong>
+<li><input disabled="" type="checkbox" checked=""> <strong>EthrexDB v6 + <code>.lidx</code> + <code>.sflt</code> Production Rollout &amp; Execution Sprint (<code>#7946</code>–<code>#8003</code>):</strong>
 <ul>
 <li>Default EthrexDB v6 backend live on <strong>both</strong> Eth PandaOps Labs tiers (<code>SIGMA</code> 6c/32 GiB &amp; <code>UTILITY</code> 16c/64 GiB pod, <code>171–174 GiB</code> total Mainnet DB, <code>0</code> OOMs).</li>
-<li>Pinned <strong><code>ethrexdb bc4ee89</code></strong> (<code>#7986</code>: <code>100/100</code> warm Merkle anchor skips + bounded 1 GiB <code>HotStorageBucketCache</code> + parallel <code>verify_inline_merkle_v2</code>, 5/5 profiles faster on <code>concrete-ci2</code>) and pruned <strong>29 experimental <code>ETHREXDB_*</code> env vars</strong> (<code>42 → 13</code>, <code>#7968</code>).</li>
-<li>Shipped <strong><code>IraReadArena</code></strong> + single-flight (<code>#7946</code>, <code>#7955</code>), Tier-3 SiteOracle (<code>#7960</code>), <code>OverlayDb</code> zero-atomic <code>same_store_as_weak</code> (<code>#7965</code>), doubled OOM-safe <code>FlatStateCache</code> (<code>#7967</code>), Wave-1 <code>always_active</code> pre-Merkle fix (<code>#7977</code>), pre-gate <code>prepare_finish</code> overlap + coalesced wave dispatch + archival RocksDB throttle (<code>#7978</code>, 16/16 wins), Seer-Lite + constrained-CPU <code>AutoUringBuffered</code> cold-feeder (<code>#7981</code>, <code>-12.21 ms</code> <code>SIGMA</code> <code>p99</code>), <strong><code>UTILITY</code> <code>16 GiB</code> page cache + <code>4 GiB</code> <code>FlatStateCache</code> + <code>-40</code> RocksDB <code>io_uring</code> rings + <code>MC-1</code> <code>newPayload</code> KZG priority fence (<code>#7987</code>)</strong>, <strong>Two-Stage Warm Head Window + low-core KZG cap (<code>#7988</code>)</strong>, <strong>Tier-3 cold-block discovery collapse fix (<code>#7990</code>, <code>0/12</code> collapses, <code>-8.09 ms</code> <code>SIGMA</code> <code>p99</code>)</strong>, <strong>SIMD <code>newPayload</code> <code>tx_hash</code> + <code>OrderedTrie</code> hashing (<code>#7991</code>, <code>-22%..-50%</code>)</strong>, and <strong><code>MC-2</code> thread-pool consolidation (<code>#7993</code>, <code>-17</code>/<code>-7</code> threads, <code>ccd16 11.67 ms</code> <code>4/4w</code>, <code>mask6t 17.36 ms</code>, <code>buf_cold_mask6t p99 -5.55 ms</code>)</strong>.</li>
-<li><strong>Live Labs impact (<code>42651668</code>, before <code>#7993</code> <code>MC-2</code> &amp; <code>#7997</code> roll out):</strong> <strong><code>SIGMA</code> beats Nethermind by <code>-1.31 ms</code> (<code>21.79 vs 23.09 ms</code>, <code>54.3%</code> W+T)</strong> and Reth (<code>74.8%</code> W+T); <strong><code>UTILITY</code> closed to <code>+0.67 ms</code> (<code>p95 39 vs 40 ms</code> beating NM at 15m cold)</strong>.</li>
+<li>Pinned <strong><code>ethrexdb bc4ee89</code></strong> (<code>#7986</code>: <code>100/100</code> warm Merkle anchor skips + bounded 1 GiB <code>HotStorageBucketCache</code> + parallel <code>verify_inline_merkle_v2</code>) &amp; <strong><code>ethrexdb 4b852e2</code></strong> (<code>#8003</code>: <code>-25.5%</code> snapshot verification <code>64.15 → 47.77s</code>), and pruned <strong>29 experimental <code>ETHREXDB_*</code> env vars</strong> (<code>42 → 13</code>, <code>#7968</code>).</li>
+<li>Shipped <strong><code>IraReadArena</code></strong> + single-flight (<code>#7946</code>, <code>#7955</code>), Tier-3 SiteOracle (<code>#7960</code>), <code>OverlayDb</code> zero-atomic <code>same_store_as_weak</code> (<code>#7965</code>), doubled OOM-safe <code>FlatStateCache</code> (<code>#7967</code>), Wave-1 <code>always_active</code> pre-Merkle fix (<code>#7977</code>), pre-gate <code>prepare_finish</code> overlap + coalesced wave dispatch + archival RocksDB throttle (<code>#7978</code>), Seer-Lite + constrained-CPU <code>AutoUringBuffered</code> cold-feeder (<code>#7981</code>), <strong><code>UTILITY</code> <code>16 GiB</code> page cache + <code>4 GiB</code> <code>FlatStateCache</code> + <code>-40</code> RocksDB <code>io_uring</code> rings + <code>MC-1</code> <code>newPayload</code> KZG priority fence (<code>#7987</code>)</strong>, <strong>Two-Stage Warm Head Window + low-core KZG cap (<code>#7988</code>)</strong>, <strong>Tier-3 cold-block discovery collapse fix (<code>#7990</code>)</strong>, <strong>SIMD <code>newPayload</code> <code>tx_hash</code> + <code>OrderedTrie</code> (<code>#7991</code>)</strong>, <strong><code>MC-2</code> thread-pool consolidation (<code>#7993</code>, <code>-17</code>/<code>-7</code> threads, <code>ccd16 11.67 ms</code>, <code>mask6t 17.36 ms</code>)</strong>, <strong><code>run_merkleization_v2</code> Core-0 preemption fix + <code>R4</code> protected-tier mempool sender reuse + parallel tail receipts (<code>#7997</code>, <code>mask6t 6/6w -0.74 ms</code>, <code>ccd16 5/6w -0.31 ms</code>)</strong>, <strong><code>R1</code> wait-free <code>NewPayloadPriorityFence</code> (<code>#8001</code>)</strong>, <strong>Wave A Stage 1 <code>ChainHistoryStore</code> (<code>#7998</code>)</strong>, <strong>EIP-8141 <code>RECEIPTS_V2</code> deferred-flush fix (<code>#7999</code>)</strong>, and <strong>Wave C Step 1 typed <code>ethrex.toml</code> <code>--config</code> (<code>#8002</code>)</strong>.</li>
 </ul>
 </li>
-<li><input disabled="" type="checkbox" checked=""> <strong>Sub-50-Minute Cold Mainnet Snap Sync (<code>#7969</code> → <code>#7974</code> → <code>#7992</code> Phase 4, merged):</strong> Disk-backed sliding-window flat staging + direct 16-shard parallel EthrexDB v6 bulk build (<code>2.23M slots/s</code>) + parallel <code>verify_inline_merkle_v2</code> + 4 pivot/publication reliability fixes → <strong><code>49m 48s</code> (<code>47m 25s</code> activated, <code>41m 29s</code> pure work, <code>3.1×</code> faster than <code>2h 35m</code> baseline) at <code>4.08 GiB</code> peak snap <code>VmHWM</code> and <code>171 GiB</code> disk</strong>.</li>
+<li><input disabled="" type="checkbox" checked=""> <strong>Sub-50-Minute Cold Mainnet Snap Sync (<code>#7969</code> → <code>#7974</code> → <code>#7992</code> Phase 4 + <code>#8003</code> verify, merged):</strong> Disk-backed sliding-window flat staging + direct 16-shard parallel EthrexDB v6 bulk build (<code>2.23M slots/s</code>) + batched parallel <code>verify_inline_merkle_v2</code> + 4 pivot/publication reliability fixes → <strong><code>49m 48s</code> (<code>47m 25s</code> activated, <code>41m 29s</code> pure work, <code>3.1×</code> faster than <code>2h 35m</code> baseline) at <code>4.08 GiB</code> peak snap <code>VmHWM</code> and <code>171 GiB</code> disk</strong>.</li>
 <li><input disabled="" type="checkbox" checked=""> <strong>Soundness P0 (<code>P0.G1</code>–<code>P0.G6</code>) + <code>P1.G1</code> + <code>P1.G2</code> (<code>#7966</code>, <code>#7976</code>, <code>#7980</code>, <code>#7982</code>, <code>#7985</code>, <code>#7989</code>, <code>#7996</code>, ALL MERGED):</strong>
 <ul>
 <li><code>P0.G1</code>–<code>P0.G5</code>: Mandatory PR CI, cross-backend EthrexDB metamorphic, 6-dim optimization-independence matrix, real OS <code>SIGKILL</code> crash-recovery + corrupt sidecar fail-closed, 6-peer RLPx Snap Sync metamorphic equivalence.</li>
@@ -15462,14 +16409,12 @@ docker buildx imagetools create \
 <li><code>P1.G2</code> (<code>#7996</code>): 5-phase delta-minimization VOPR auto-shrinker + 6 checked-in deterministic corpus fixtures + parallel multi-seed sweep runner + <code>MC-1</code> KZG priority fence &amp; Snap Sync Phase 4 fault-injection coverage.</li>
 </ul>
 </li>
-<li><input disabled="" type="checkbox"> <strong>In Flight (Open PRs &amp; Active Sprints):</strong>
+<li><input disabled="" type="checkbox"> <strong>In Flight (Active Sprints):</strong>
 <ul>
-<li><strong><a href="https://github.com/lambdaclass/ethrex/pull/7997">PR #7997</a>:</strong> <code>run_merkleization_v2</code> Core-0 preemption fix + <code>R4</code> protected-tier mempool verified-sender promotion + ascending <code>ecrecover</code> cursor + multi-chunk parallel tail receipts (<code>mask6t 6/6w -0.74 ms</code>, <code>ccd16 5/6w -0.31 ms</code>).</li>
-<li><strong><a href="https://github.com/lambdaclass/ethrex/pull/7998">PR #7998</a>:</strong> Wave A Stage 1 RocksDB removal — complete 22-table surface partition, zero-overhead static-dispatch <code>ChainHistoryStore</code> trait boundary, pure-Rust non-RocksDB hybrid end-to-end test.</li>
-<li><strong><a href="https://github.com/lambdaclass/ethrex/pull/7999">PR #7999</a>:</strong> Fixes pre-existing EIP-8141 <code>RECEIPTS_V2</code> deferred-flush <code>encode_storage()</code> codec bug in <code>store.rs:18913</code>.</li>
-<li><strong><a href="https://github.com/lambdaclass/ethrex/pull/8001">PR #8001</a>:</strong> <code>R1</code> wait-free <code>NewPayloadPriorityFence</code> coordinating <code>AutoSfltCoordinator</code>, FCU pool maintenance, datadir size sampler, and RocksDB metrics collector (<code>0</code> hot-path locks/syscalls).</li>
-<li><strong><a href="https://github.com/lambdaclass/ethrex/pull/8002">PR #8002</a>:</strong> <code>Wave C</code> Step 1 — typed <code>ethrex.toml</code> (<code>--config &lt;path&gt;</code>) with 9 <code>#[serde(deny_unknown_fields)]</code> sections, strict <code>CLI &gt; env &gt; TOML &gt; default</code> precedence, and full 42-var audit.</li>
-<li><strong>Active subagents:</strong> <code>not_ready</code> execution misses (<code>16–21%</code> of txs consuming <strong><code>85–90%</code> of ALL Core-0 <code>exec_ms</code></strong>), Snap Sync Phase 4.5 Stopwatch <code>#4g</code> (<code>~40–42 min</code> → Phase 5 <code>~20–25 min</code>), and pinning <code>ethrexdb 4b852e2</code> (<code>#5</code>, <code>-25.5%</code> snapshot verify).</li>
+<li><strong><code>not_ready</code> execution misses (<code>ba9aee4e</code>):</strong> Dissecting &amp; eliminating the <code>16–21%</code> <code>not_ready</code> txs responsible for <strong><code>85–90%</code> of ALL Core-0 <code>exec_ms</code></strong>.</li>
+<li><strong>Snap Sync Phase 4.5 Stopwatch <code>#4g</code> (<code>2bfa7183</code>):</strong> Async <code>flush_all_cfs()</code> (<code>-1m 23s</code>) + fast <code>T+0..5m</code> peer ramp targeting <strong><code>~40–42 min</code></strong>, followed by <strong>Phase 5 (<code>~20–25 min</code>)</strong>.</li>
+<li><strong>Wave C Step 2 + <code>ethrex doctor</code> (<code>6b029657</code>):</strong> Migrating the remaining 13 <code>ETHREXDB_*</code> + 4 self-heal vars into typed <code>[storage.ethrexdb]</code> &amp; <code>[storage.self_heal]</code> sections of <code>ethrex.toml</code> + non-destructive <code>ethrex doctor</code> CLI.</li>
+<li><strong>EthrexDB <code>&lt; 1.3 ms</code> warm 16-core drain (Astra Codex):</strong> <code>ethrexdb#8</code> early known-generation storage row build + generic dirty-slot-based large-subtree parallelism (zero contract-specific logic!).</li>
 </ul>
 </li>
 </ul>
@@ -15496,8 +16441,8 @@ docker buildx imagetools create \
 </ul>
 <h4 id="4-post-concurrency-research-queue-honest-empirical-verdicts--active-items"><a class="header" href="#4-post-concurrency-research-queue-honest-empirical-verdicts--active-items">4. Post-Concurrency Research Queue (Honest Empirical Verdicts + Active Items)</a></h4>
 <ol>
-<li><strong>[In Flight] <code>R1</code> — Caladan / Shenango Background Priority Fence &amp; <code>spawned</code> Coordination:</strong> Extend <code>MC-1</code>’s <code>new_payload_active</code> fence to <code>AutoSfltCoordinator</code>, archival maintenance, and P2P/RPC heavy background bursts (keeping hot <code>newPayload</code> actor-free) + fix pre-existing <code>RECEIPTS_V2</code> deferred-flush <code>encode_storage()</code> bug.</li>
-<li><strong>[In Flight] <code>R4</code> — Mempool Protected-Tier Verified-Sender Reuse + Ascending <code>ecrecover</code> (<code>#7997</code>):</strong> Shipped in <code>#7997</code> (<code>0 P0 / 0 P1 / 0 P2</code>); evaluate Montgomery batch <code>secp256k1</code> only if uncached builder-bundle <code>ecrecover</code> remains measurable after <code>#7997</code>.</li>
+<li><strong>[x] <code>R1</code> (<code>#8001</code>, merged) — Wait-Free <code>NewPayloadPriorityFence</code>:</strong> Extended <code>MC-1</code>’s <code>new_payload_active</code> fence (<code>fetch_add</code>/<code>fetch_sub</code>, <code>0</code> locks/syscalls on <code>newPayload</code>) to <code>AutoSfltCoordinator</code>, FCU pool maintenance, datadir size sampler, and RocksDB metrics collector (<code>200 ms</code> anti-starvation cap) + fixed pre-existing <code>RECEIPTS_V2</code> deferred-flush <code>encode_storage()</code> bug (<code>#7999</code>).</li>
+<li><strong>[x] <code>R4</code> (<code>#7997</code>, merged) — Mempool Protected-Tier Verified-Sender Reuse + Ascending <code>ecrecover</code>:</strong> Shipped in <code>#7997</code> (<code>0 P0 / 0 P1 / 0 P2</code>); evaluate Montgomery batch <code>secp256k1</code> only if uncached builder-bundle <code>ecrecover</code> remains measurable.</li>
 <li><strong>[Active] <code>not_ready</code> Execution Miss Elimination (<code>R2</code> successor):</strong> Attack the <code>16–21%</code> <code>not_ready</code> txs responsible for <code>85–90%</code> of Core-0 <code>exec_ms</code> (note: naive single-contract Wave-1 skipping was honestly ablated &amp; rejected because Wave-1 prefetches disjoint <code>balances[sender_i]</code> slots in parallel).</li>
 <li><strong>[Retired / Empirically Disproven] <code>R3</code> (<code>KECCAK256</code> Runahead Prefetch) &amp; <code>R5</code> (Commutative Delta Writes):</strong> Real 128-block Mainnet forensics proved <code>99.0–99.4%</code> of <code>KECCAK256 -&gt; SLOAD</code> pairs execute <code>&lt; 5 µs</code> apart (<code>0.03–0.08 ms/blk</code> lead time) and pure monotonic additive storage slots cap at <code>&lt; 0.15–0.20 ms/blk</code> (<code>coinbase</code>/ETH balances are already <code>0</code> conflicts). Both discarded cleanly with zero code bloat.</li>
 </ol>
@@ -15506,7 +16451,15 @@ docker buildx imagetools create \
 <li><strong>[Active] Hit #1 / 90% Winrate on BOTH Labs Tiers (<code>SIGMA</code> &amp; <code>UTILITY</code>):</strong> Roll out <code>42651668</code> (<code>#7990</code>–<code>#7992</code>), <code>0e0580fa</code> (<code>#7993</code> <code>MC-2</code>), <code>#7997</code> (<code>merkle-coord</code> Core-0 yield + <code>R4</code>), <code>not_ready</code> miss elimination, <code>R1</code> background fence, and Astra’s <code>ethrexdb#7</code> (<code>&lt; 1.5 ms</code> warm 16c drain).</li>
 <li><strong>[Active] Drive Cold Mainnet Snap Sync to <code>~20–25 min</code>:</strong> Finish Phase 4.5 (<code>#4g</code>, <code>~40–42 min</code>: async <code>flush_all_cfs</code> <code>-1m 23s</code> + <code>T+0..5m</code> peer ramp) + pin <code>ethrexdb 4b852e2</code> (<code>-25.5%</code> verify) → <strong>Phase 5 (<code>~20–25 min</code>, 2× faster:</strong> <code>150–200</code> pipelined snap peers, overlapped bytecodes during Storage, pipelined per-shard EthrexDB v6 build).</li>
 <li><strong>[Active] Wave C (<code>ethrex.toml</code> <code>--config</code>, Env-Var Cleanup &amp; <code>ethrex doctor</code>):</strong> Land Step 1 typed <code>ethrex.toml</code> (<code>#8002</code>) → Step 2 migrate remaining 13 <code>ETHREXDB_*</code> + 4 self-heal env vars into typed TOML sections → ship one-command <strong><code>ethrex doctor</code></strong> (checks NVMe IOPS, <code>io_uring</code>, cgroup RAM/CPU, FDs, DB integrity, and generates a tuned <code>ethrex.toml</code> + JWT).</li>
-<li><strong>[Active → Next] Wave A (Complete RocksDB Removal → Pure-Rust <code>~130 GiB</code> Single Binary) &amp; Public Live Scoreboard:</strong> Land Stage 1 <code>ChainHistoryStore</code> (<code>#7998</code>) → Stage 2 pure-Rust static history files + metadata KV → delete RocksDB C++ dependency completely → unlocks <strong>Single-Binary Mainnet on Mini-PC / Raspberry Pi 5 (<code>&lt; 4 GiB</code> RAM, <code>~130 GiB</code> NVMe, ~20m sync)</strong> + publish an automated <strong>Public Live Benchmarks &amp; Soundness Scoreboard</strong> (Labs latency/winrate, disk, RAM, Snap Sync time, nightly VOPR seeds run with 0 failures).</li>
+<li><strong>[Active → Next] Wave A (Complete RocksDB Removal → Pure-Rust <code>~130 GiB</code> Single Binary) &amp; Public Live Website Scoreboard:</strong> Land Stage 1 <code>ChainHistoryStore</code> (<code>#7998</code>) → Stage 2 pure-Rust static history files + metadata KV → delete RocksDB C++ dependency completely → unlocks <strong>Single-Binary Mainnet on Mini-PC / Raspberry Pi 5 (<code>&lt; 4 GiB</code> RAM, <code>~130 GiB</code> NVMe, ~20m sync)</strong> + launch the <strong>Public Live <code>ethrex</code> Website Scoreboard</strong> powered by real-time APIs:
+<ul>
+<li><strong>MPBC Builder Pipeline Showcase</strong> (<a href="https://docs.blockspace.forum/mpbc/live-metrics#overview">live metrics</a>): live 24h/30d Mainnet share (<code>~17–20%</code> of all Ethereum blocks validated <code>100%</code> by <code>ethrex</code>), cumulative blocks validated, and builder→MPBC→Mainnet pipeline diagram.</li>
+<li><strong>Real-Time Eth PandaOps Labs Graphs (<code>SIGMA</code> &amp; <code>UTILITY</code>):</strong> live rolling 24h <code>ethrex</code> vs Nethermind/Reth/Geth/Besu (<code>mean</code>, <code>p50</code>, <code>p95</code>, <code>getBlobs</code>, Gigagas/s, winrate %).</li>
+<li><strong>Real-Time ZK Proving (<code>ethrex-guest v2</code>):</strong> live ZisK/SP1/OpenVM proving latency &amp; cost (~90% Mainnet real-time on 1× RTX 5090, 100% on 2× RTX 5090s).</li>
+<li><strong>Footprint, RPC &amp; Snap Sync Card:</strong> <code>171 → 130 GiB</code> disk (<code>6–8×</code> smaller), <code>4–8 GiB</code> RAM, <code>49m → ~20m</code> cold Snap Sync, <code>v34.0.0</code> fast RPC.</li>
+<li><strong>Live Soundness &amp; Formal Verification Status:</strong> Lean 4 proofs, TLA+ <code>52.2M</code> states, nightly VOPR seeds run (<code>0</code> failures), 6-way <code>revm</code> diff, <code>unsafe</code> budget lock.</li>
+</ul>
+</li>
 <li><strong>[Post-Wave-A Flagship P1] <code>ethrex fork --attach</code>:</strong> <code>~50 ms</code> zero-copy local authenticated Mainnet fork off an in-process running (or offline) <code>ethrex</code> node via <code>EthrexDB</code>’s existing <code>StateBranch</code> + <code>SimulationOverlay</code> + <code>ChainHistoryStore</code>, with <code>anvil_*</code>/<code>evm_*</code> drop-in Foundry RPCs &amp; <code>ethrex profile &lt;tx&gt;</code> (see <a href="https://github.com/lambdaclass/ethrex/blob/main/docs/research/instant_sync_and_local_fork.md"><code>docs/research/instant_sync_and_local_fork.md</code></a>).</li>
 <li><strong>[Post-Wave-A Flagship P2] <code>ethrex fork --instant</code> &amp; <code>Ethrex Streams</code> (<code>--stream</code>):</strong> Zero-sync verified remote Mainnet forks (<code>eth_getProof</code> + <code>eth_getCode</code> → later P2P witnesses) + out-of-process, crash-isolated, reorg-aware binary block/receipt/log/state-diff streaming over Unix socket in any language (see <a href="https://github.com/lambdaclass/ethrex/blob/main/docs/research/ethrex_streams.md"><code>docs/research/ethrex_streams.md</code></a>).</li>
 <li><strong>[Post-Wave-A / BAL Flagship P3] <code>ethrex --syncmode witness</code>, EIP-7928 BAL Whole-Block Planner &amp; Gigagas Testnet:</strong> Witness-first stateless live execution + background Snap Sync → atomic EthrexDB v6 activation (shadow-verified on Mainnet first), paired with EIP-7928 BAL Whole-Block Planner (<code>~3–5 ms</code> / <code>5–10+ Ggas/s</code>), a public reproducible Gigagas BAL testnet, and Wave B pre-BAL heuristic deletion.</li>
