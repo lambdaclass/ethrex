@@ -737,6 +737,20 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Rehydrate the backend's page cache from persisted hot-page hints (EthrexDB only),
+    /// bounded by `max_bytes`, checking `cancel` and invoking `on_batch_yield()` before each
+    /// I/O wave (returning `false` to stop immediately when foreground traffic arrives).
+    /// Returns `Ok(Some((pages_admitted, pages_already_cached, stopped_early)))`, or `Ok(None)`
+    /// for backends that do not support hot-page cache rehydration.
+    fn warm_hot_pages_cancellable(
+        &self,
+        _max_bytes: usize,
+        _cancel: &std::sync::atomic::AtomicBool,
+        _on_batch_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<(usize, usize, bool)>, StoreError> {
+        Ok(None)
+    }
+
     /// Best-effort non-blocking, cancellable SST filter warmup batch on a live (non-snapshot)
     /// view. Returns `(hits, attempted, completed)`.
     fn warm_sst_probe_batch_until(

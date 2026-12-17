@@ -127,6 +127,14 @@ pub const SIGMA_VERIFIED_NODE_CACHE_BYTES: usize = 4 * 1024 * 1024;
 pub const FAST_VERIFIED_NODE_CACHE_ENTRIES: usize = 8_192;
 pub const FAST_VERIFIED_NODE_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Bounded post-restart EthrexDB `S3FifoPageCache` hot-page rehydration budgets:
+/// - `SIGMA` (<= 36 GiB or <= 6 CPUs): warm up to `2 GiB`, leaving `>= 2 GiB` of the `4 GiB` page
+///   cache free for live incoming blocks.
+/// - `UTILITY` (> 36 GiB and > 6 CPUs): warm up to `8 GiB`, leaving `>= 8 GiB` of the `16–24 GiB`
+///   page cache free for live incoming blocks.
+pub const SIGMA_MAX_HOT_PAGE_WARM_BYTES: usize = 2 * 1024 * 1024 * 1024;
+pub const FAST_MAX_HOT_PAGE_WARM_BYTES: usize = 8 * 1024 * 1024 * 1024;
+
 const CONSTRAINED_MEM_BYTES: u64 = 36 * 1024 * 1024 * 1024;
 const CONSTRAINED_THREADS: usize = 6;
 
@@ -380,6 +388,15 @@ impl WarmStartLimits {
             .unwrap_or(1);
         let (acct_cap, slot_cap) = flat_state.capacity_entries();
         Self::for_host(mem, cpus, acct_cap, slot_cap)
+    }
+
+    /// Maximum EthrexDB `S3FifoPageCache` bytes to rehydrate from persisted hot-page hints.
+    pub const fn max_hot_page_warm_bytes(&self) -> usize {
+        if self.is_constrained {
+            SIGMA_MAX_HOT_PAGE_WARM_BYTES
+        } else {
+            FAST_MAX_HOT_PAGE_WARM_BYTES
+        }
     }
 }
 
@@ -4505,6 +4522,9 @@ fn run_warm_start_worker(
     let mut session_disposed = !flat_state_enabled;
     let mut sst_warm = SstWarmState::new(host_limits);
     let mut sst_logged_done = false;
+    let mut hot_pages_done = false;
+    let mut hot_pages_admitted_total: usize = 0;
+    let mut hot_pages_zero_progress_retries: u8 = 0;
     let mut last_unavailable: Option<(u64, u64, u64)> = None;
     let mut last_phased_slot_idx: Option<u64> = None;
     let mut slot_ops_used: usize = 0;
@@ -4532,6 +4552,7 @@ fn run_warm_start_worker(
                     ..host_limits
                 });
             }
+            hot_pages_done = true;
         }
 
         // Read `(flat_gen, tip_seq)` strictly OUTSIDE `inbox` mutex (never upgrading or dropping
@@ -4576,6 +4597,8 @@ fn run_warm_start_worker(
                     && !in_backoff;
                 let has_sst_work =
                     guard.rpc_ready && !sst_warm.is_done() && !fg_busy && !in_backoff;
+                let has_hot_pages_work =
+                    guard.rpc_ready && !hot_pages_done && !fg_busy && !in_backoff;
                 let periodic_due = flat_state_enabled
                     && guard.rpc_ready
                     && !fg_busy
@@ -4584,7 +4607,12 @@ fn run_warm_start_worker(
                         .canonical_head_number
                         .is_some_and(|n| publisher.is_periodic_due(now, n));
 
-                if need_load || has_session_work || has_sst_work || periodic_due {
+                if need_load
+                    || has_session_work
+                    || has_sst_work
+                    || has_hot_pages_work
+                    || periodic_due
+                {
                     WorkerWake::Work {
                         rpc_ready: guard.rpc_ready,
                         head_seq: guard.head_seq,
@@ -4595,7 +4623,7 @@ fn run_warm_start_worker(
                     // Compute next wakeup deadline (earliest of startup TTL, backoff, or periodic
                     // checkpoint due time so checkpoints trigger on schedule without unrelated traffic).
                     let mut wait_until: Option<Instant> = None;
-                    if !session_disposed || !sst_warm.is_done() {
+                    if !session_disposed || !sst_warm.is_done() || !hot_pages_done {
                         wait_until = Some(startup_expires_at);
                     }
                     if let Some(until) = backoff_until
@@ -4819,7 +4847,7 @@ fn run_warm_start_worker(
         // `DbReadGuard` is entered BEFORE arming so shutdown cannot race with DB admission, and
         // each snapshot quantum is capped to `MAX_SNAPSHOT_QUANTUM` so RocksDB snapshots and
         // `PinnedTrieRoot` are released promptly.
-        if (session.is_some() || !sst_warm.is_done())
+        if (session.is_some() || !sst_warm.is_done() || !hot_pages_done)
             && let Some(head_header) = latest_head.as_ref()
         {
             let now = Instant::now();
@@ -4830,7 +4858,7 @@ fn run_warm_start_worker(
                 session = None;
                 session_disposed = true;
             }
-            if session.is_some() || !sst_warm.is_done() {
+            if session.is_some() || !sst_warm.is_done() || !hot_pages_done {
                 let now_ms = now_unix_ms();
                 let phased_slot = phased_slot_index(now_ms, head_header.timestamp);
                 if last_phased_slot_idx != Some(phased_slot) {
@@ -4904,7 +4932,125 @@ fn run_warm_start_worker(
                                     || pre_tip_seq != u_tip_seq
                             });
 
-                        if session_available && let Some(active_session) = session.as_mut() {
+                        // On EthrexDB, rehydrate S3FifoPageCache from persisted hot-page hints
+                        // first so both live traffic and subsequent warm-start reads hit RAM in
+                        // ~18 ns; on RocksDB/InMemory this returns `Ok(None)` immediately and
+                        // falls straight through to `session` / `sst_warm` in the same slice.
+                        const HOT_PAGE_WARM_BATCH: usize = 128;
+                        let mut ran_hot_pages = false;
+                        if !hot_pages_done && rem_ops >= HOT_PAGE_WARM_BATCH {
+                            let max_warm_bytes = limits.max_hot_page_warm_bytes();
+                            let rem_bytes = max_warm_bytes
+                                .saturating_sub(hot_pages_admitted_total.saturating_mul(4096));
+                            let max_batches = rem_ops / HOT_PAGE_WARM_BATCH;
+                            let req_bytes = rem_bytes
+                                .min(max_batches.saturating_mul(HOT_PAGE_WARM_BATCH * 4096));
+                            if rem_bytes < 4096 {
+                                hot_pages_done = true;
+                            } else if req_bytes >= 4096 {
+                                let mut batches_submitted: usize = 0;
+                                let hp_res =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        store.warm_hot_pages_cancellable(
+                                            req_bytes,
+                                            &cancel,
+                                            &mut || {
+                                                if cancel.load(Ordering::Acquire)
+                                                    || fg_coord.is_active()
+                                                    || Instant::now() >= slice_deadline
+                                                    || batches_submitted >= max_batches
+                                                {
+                                                    return false;
+                                                }
+                                                batches_submitted =
+                                                    batches_submitted.saturating_add(1);
+                                                true
+                                            },
+                                        )
+                                    }));
+                                match hp_res {
+                                    Ok(Ok(None)) => {
+                                        hot_pages_done = true;
+                                    }
+                                    Ok(Ok(Some((admitted, already_cached, stopped_early)))) => {
+                                        ran_hot_pages = true;
+                                        hot_pages_admitted_total =
+                                            hot_pages_admitted_total.saturating_add(admitted);
+                                        let attempted_ops = batches_submitted
+                                            .saturating_mul(HOT_PAGE_WARM_BATCH)
+                                            .max(admitted);
+                                        slot_ops_used = slot_ops_used.saturating_add(attempted_ops);
+                                        let hit_batch_cap = batches_submitted >= max_batches;
+                                        let finished_stream = !stopped_early
+                                            && !hit_batch_cap
+                                            && (admitted.saturating_mul(4096) < req_bytes
+                                                || req_bytes == rem_bytes);
+                                        if finished_stream
+                                            || hot_pages_admitted_total.saturating_mul(4096)
+                                                >= max_warm_bytes
+                                        {
+                                            hot_pages_done = true;
+                                            if hot_pages_admitted_total > 0 || already_cached > 0 {
+                                                info!(
+                                                    pages_admitted = hot_pages_admitted_total,
+                                                    pages_already_cached = already_cached,
+                                                    "Completed background EthrexDB hot-page cache rehydration"
+                                                );
+                                            }
+                                        } else if (!stopped_early || hit_batch_cap) && admitted > 0
+                                        {
+                                            // Filled this slot's `rem_ops` batch quota cleanly;
+                                            // park via `slot_ops_used >= max_slot_ops` until next slot.
+                                            hot_pages_zero_progress_retries = 0;
+                                            backoff_until = None;
+                                        } else if cancel.load(Ordering::Acquire)
+                                            || fg_coord.is_active()
+                                        {
+                                            if admitted > 0 {
+                                                hot_pages_zero_progress_retries = 0;
+                                            }
+                                            backoff_until =
+                                                Some(Instant::now() + Duration::from_millis(250));
+                                        } else if admitted > 0 {
+                                            hot_pages_zero_progress_retries = 0;
+                                            backoff_until = None;
+                                        } else {
+                                            hot_pages_zero_progress_retries =
+                                                hot_pages_zero_progress_retries.saturating_add(1);
+                                            if hot_pages_zero_progress_retries >= 4 {
+                                                hot_pages_done = true;
+                                            } else {
+                                                backoff_until = Some(
+                                                    Instant::now() + Duration::from_millis(250),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Ok(Err(err)) => {
+                                        ran_hot_pages = true;
+                                        hot_pages_done = true;
+                                        warn!(
+                                            error = %err,
+                                            "EthrexDB hot-page cache rehydration failed; continuing cold"
+                                        );
+                                    }
+                                    Err(_) => {
+                                        ran_hot_pages = true;
+                                        hot_pages_done = true;
+                                        warn!(
+                                            "EthrexDB hot-page cache rehydration panicked; disabling"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        if ran_hot_pages {
+                            drop(store);
+                            drop(_db_guard);
+                            fg_coord.disarm_slice(&cancel);
+                            slot_wall_used = slot_wall_used.saturating_add(slice_start.elapsed());
+                        } else if session_available && let Some(active_session) = session.as_mut() {
                             let run_res =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     active_session.run_window_with_sst(
