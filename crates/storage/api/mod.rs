@@ -674,6 +674,25 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(())
     }
 
+    /// Fsyncs the write-ahead log (WAL) without materializing memtables to SSTs.
+    /// Fast (`~1 ms`) durability barrier used after canonical pivot commits and post-publication
+    /// metadata updates so power loss can never lose committed RocksDB writes even when SST
+    /// materialization runs asynchronously. Defaults to a no-op for in-memory backends.
+    fn sync_wal(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Cooperative cancellable variant of [`Self::flush`] used by background post-snap
+    /// maintenance so graceful shutdown or `Store::drop` can interrupt multi-CF memtable flushes
+    /// between column families without delaying shutdown. Defaults to checking `cancel` before
+    /// delegating to [`Self::flush`].
+    fn flush_cancellable(&self, cancel: &std::sync::atomic::AtomicBool) -> Result<(), StoreError> {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        self.flush()
+    }
+
     /// Durably flushes buffered metadata/WAL and canonical state on graceful
     /// shutdown so restarts minimize recovery work. Defaults to [`Self::flush`].
     fn flush_for_shutdown(&self) -> Result<(), StoreError> {

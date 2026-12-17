@@ -352,3 +352,239 @@ pub const STORE_SCHEMA_VERSION: u64 = 4;
 /// This file contains version information and is used to detect
 /// incompatible database formats on startup.
 pub const STORE_METADATA_FILENAME: &str = "metadata.json";
+
+/// Cooperatively cancellable recursive directory removal using directory-handle-relative
+/// `O_NOFOLLOW | O_DIRECTORY` traversal (`openat` / `unlinkat`) on Unix so a directory replaced
+/// by a symlink mid-traversal can never be followed outside `root`.
+///
+/// Checks `is_cancelled()` before every directory read, subdirectory open, file unlink, and
+/// directory removal. Returns:
+/// - `Ok(true)` if `root` was completely removed,
+/// - `Ok(false)` if `root` was already absent OR removal yielded early on cancellation.
+pub fn remove_dir_all_cancellable_nofollow(
+    root: &std::path::Path,
+    is_cancelled: impl Fn() -> bool,
+) -> std::io::Result<bool> {
+    if is_cancelled() {
+        return Ok(false);
+    }
+
+    #[cfg(unix)]
+    {
+        use rustix::fd::OwnedFd;
+        use rustix::fs::{AtFlags, Dir, Mode, OFlags, open, openat, unlinkat};
+        use rustix::io::Errno;
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let Some(root_name) = root.file_name() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to recursively delete path without final component",
+            ));
+        };
+        let parent_path = root
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let root_name_cstr = CString::new(root_name.as_bytes()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "directory name contains interior NUL byte",
+            )
+        })?;
+
+        let parent_fd = match open(
+            parent_path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(false),
+            Err(err) => return Err(std::io::Error::from(err)),
+        };
+
+        if is_cancelled() {
+            return Ok(false);
+        }
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let root_fd = match openat(
+            &parent_fd,
+            root_name_cstr.as_c_str(),
+            dir_flags,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(false),
+            Err(Errno::NOTDIR | Errno::LOOP) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to recursively delete non-directory or symlink path",
+                ));
+            }
+            Err(err) => return Err(std::io::Error::from(err)),
+        };
+
+        struct Frame {
+            fd: OwnedFd,
+            name_in_parent: Option<CString>,
+            pending_names: Vec<CString>,
+            initialized: bool,
+        }
+
+        let mut stack = vec![Frame {
+            fd: root_fd,
+            name_in_parent: None,
+            pending_names: Vec::new(),
+            initialized: false,
+        }];
+
+        while !stack.is_empty() {
+            if is_cancelled() {
+                return Ok(false);
+            }
+            let Some(top) = stack.last_mut() else {
+                break;
+            };
+            if !top.initialized {
+                top.initialized = true;
+                let mut dir = Dir::read_from(&top.fd).map_err(std::io::Error::from)?;
+                loop {
+                    if is_cancelled() {
+                        return Ok(false);
+                    }
+                    let Some(entry_res) = dir.read() else {
+                        break;
+                    };
+                    let entry = entry_res.map_err(std::io::Error::from)?;
+                    let name_bytes = entry.file_name().to_bytes();
+                    if name_bytes == b"." || name_bytes == b".." {
+                        continue;
+                    }
+                    top.pending_names.push(entry.file_name().to_owned());
+                }
+            }
+
+            if let Some(name) = top.pending_names.pop() {
+                if is_cancelled() {
+                    return Ok(false);
+                }
+                match openat(&top.fd, name.as_c_str(), dir_flags, Mode::empty()) {
+                    Ok(child_fd) => {
+                        stack.push(Frame {
+                            fd: child_fd,
+                            name_in_parent: Some(name),
+                            pending_names: Vec::new(),
+                            initialized: false,
+                        });
+                    }
+                    Err(Errno::NOTDIR | Errno::LOOP) => {
+                        if is_cancelled() {
+                            return Ok(false);
+                        }
+                        match unlinkat(&top.fd, name.as_c_str(), AtFlags::empty()) {
+                            Ok(()) | Err(Errno::NOENT) => {}
+                            Err(err) => return Err(std::io::Error::from(err)),
+                        }
+                    }
+                    Err(Errno::NOENT) => {}
+                    Err(err) => return Err(std::io::Error::from(err)),
+                }
+            } else {
+                if is_cancelled() {
+                    return Ok(false);
+                }
+                let Some(finished) = stack.pop() else {
+                    break;
+                };
+                // Close directory handle before unlinking it from its parent.
+                drop(finished.fd);
+                match (finished.name_in_parent, stack.last()) {
+                    (Some(name), Some(parent_frame)) => {
+                        match unlinkat(&parent_frame.fd, name.as_c_str(), AtFlags::REMOVEDIR) {
+                            Ok(()) | Err(Errno::NOENT) => {}
+                            Err(err) => return Err(std::io::Error::from(err)),
+                        }
+                    }
+                    (None, _) => {
+                        match unlinkat(&parent_fd, root_name_cstr.as_c_str(), AtFlags::REMOVEDIR) {
+                            Ok(()) | Err(Errno::NOENT) => {}
+                            Err(err) => return Err(std::io::Error::from(err)),
+                        }
+                    }
+                    (Some(_), None) => {
+                        return Err(std::io::Error::other(
+                            "missing parent directory handle during recursive removal",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg(not(unix))]
+    {
+        match std::fs::symlink_metadata(root) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to recursively delete non-directory path",
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        }
+        let mut stack = vec![(root.to_path_buf(), false)];
+        while let Some((dir, visited)) = stack.pop() {
+            if is_cancelled() {
+                return Ok(false);
+            }
+            if visited {
+                match std::fs::remove_dir(&dir) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+                continue;
+            }
+            stack.push((dir.clone(), true));
+            let mut entries = match std::fs::read_dir(&dir) {
+                Ok(rd) => rd,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    stack.pop();
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            loop {
+                if is_cancelled() {
+                    return Ok(false);
+                }
+                let Some(entry) = entries.next() else {
+                    break;
+                };
+                if is_cancelled() {
+                    return Ok(false);
+                }
+                let entry = entry?;
+                let path = entry.path();
+                let ft = entry.file_type()?;
+                if is_cancelled() {
+                    return Ok(false);
+                }
+                if ft.is_dir() {
+                    stack.push((path, false));
+                } else {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+}

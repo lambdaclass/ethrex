@@ -21,6 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
     peer_handler::{MAX_BLOCK_BODIES_TO_REQUEST, PeerHandler},
+    peer_table::{PeerTableServerProtocol, SnapSlotReserveCheck},
     sync::{
         BackfillConfig, HistoryChain, SyncDiagnostics, SyncMode, Syncer,
         reconcile_history_bounds_when_synced, run_history_backfill, sync_head_executed_verified,
@@ -187,56 +188,82 @@ impl SyncManager {
         // For post-merge networks (terminal_total_difficulty_passed), any stored
         // block > 0 means the node has previously synced. For pre-merge networks,
         // use merge_netsplit_block as threshold to avoid false positives in hive tests.
-        if snap_enabled.load(Ordering::Relaxed) && !snap_recovery_in_progress {
-            let latest_block = store.get_latest_block_number().unwrap_or(0);
-            let chain_config = store.get_chain_config();
-            let is_synced = if chain_config.terminal_total_difficulty_passed {
-                latest_block > 0
-            } else if let Some(merge_block) = chain_config.merge_netsplit_block {
-                latest_block > merge_block
-            } else {
-                false
-            };
-            if is_synced {
-                // Clear any stale snap checkpoint BEFORE disabling snap mode; if cleanup fails,
-                // keep snap mode enabled so the sync loop never strands FullSync against a
-                // persisted snap checkpoint.
-                let cleanup_ok = if has_checkpoint {
-                    match store.clear_snap_state().await {
-                        Ok(()) => true,
-                        Err(e) => {
-                            warn!(
-                                "Failed to clear stale snap state on startup; keeping snap mode enabled until cleanup succeeds: {e}"
-                            );
-                            false
-                        }
-                    }
-                } else {
-                    true
-                };
-                if cleanup_ok {
-                    info!("Node has synced state (block {latest_block}), switching to full sync");
-                    snap_enabled.store(false, Ordering::Relaxed);
-                    blockchain.set_state_sync_active(false);
-                    blockchain.set_state_sync_needs_trie_nodes(false);
-                }
-                // P2-1: Startup GC of any superseded flat staging directory left behind by a
-                // crash right after canonical pivot activation completed.
-                if store.is_inline_merkle_v2() {
-                    let flat_staging_dir =
-                        datadir.join(crate::sync::flat_staging::FLAT_STAGING_DIR_NAME);
-                    if flat_staging_dir.exists()
-                        && let Err(e) =
-                            crate::snap::async_fs::remove_dir_all(&flat_staging_dir).await
-                    {
+        let latest_block = store.get_latest_block_number().unwrap_or(0);
+        let chain_config = store.get_chain_config();
+        let is_synced = if chain_config.terminal_total_difficulty_passed {
+            latest_block > 0
+        } else if let Some(merge_block) = chain_config.merge_netsplit_block {
+            latest_block > merge_block
+        } else {
+            false
+        };
+        let mut checkpoint_cleared_or_absent = !has_checkpoint;
+        if snap_enabled.load(Ordering::Relaxed) && !snap_recovery_in_progress && is_synced {
+            // Clear any stale snap checkpoint BEFORE disabling snap mode; if cleanup fails,
+            // keep snap mode enabled so the sync loop never strands FullSync against a
+            // persisted snap checkpoint.
+            let cleanup_ok = if has_checkpoint {
+                match store.clear_snap_state().await {
+                    Ok(()) => true,
+                    Err(e) => {
                         warn!(
-                            path = %flat_staging_dir.display(),
-                            error = %e,
-                            "Failed to remove superseded snap/1 flat staging directory on startup"
+                            "Failed to clear stale snap state on startup; keeping snap mode enabled until cleanup succeeds: {e}"
                         );
+                        false
                     }
                 }
+            } else {
+                true
+            };
+            if cleanup_ok {
+                checkpoint_cleared_or_absent = true;
+                info!("Node has synced state (block {latest_block}), switching to full sync");
+                snap_enabled.store(false, Ordering::Relaxed);
+                blockchain.set_state_sync_active(false);
+                blockchain.set_state_sync_needs_trie_nodes(false);
             }
+        }
+        // Bind the 25% snap-peer slot reserve directly to `blockchain.is_state_sync_active()` so
+        // it tracks the exact same live predicate as RLPx `Hello` snap capability advertisement
+        // with zero mode-transition drift on Full-mode EthrexDB nodes or Snap->Full handoffs.
+        let bc_for_reserve = blockchain.clone();
+        let _ = peer_handler
+            .peer_table
+            .bind_snap_slot_reserve_check(SnapSlotReserveCheck(Arc::new(move || {
+                bc_for_reserve.is_state_sync_active()
+            })));
+        // P1-2 + P2-1: Startup GC of any superseded live `snap1_flat_staging` directory left
+        // behind by a crash right after canonical pivot activation completed (before
+        // `destroy_async` renamed it), independent of whether the operator restarted in
+        // `--syncmode snap` or `--syncmode full`.
+        if store.is_inline_merkle_v2()
+            && !snap_recovery_in_progress
+            && is_synced
+            && checkpoint_cleared_or_absent
+        {
+            let flat_staging_dir = datadir.join(crate::sync::flat_staging::FLAT_STAGING_DIR_NAME);
+            if let Err(e) = crate::sync::flat_staging::retire_and_delete_staging_dir_async(
+                flat_staging_dir.clone(),
+                cancel_token.clone(),
+            )
+            .await
+            {
+                warn!(
+                    path = %flat_staging_dir.display(),
+                    error = %e,
+                    "Failed to retire superseded snap/1 flat staging directory on startup"
+                );
+            }
+        }
+        // Unconditionally sweep any crash-leftover `snap1_flat_staging.deleting.<pid>.<nanos>.<seq>`
+        // trash directories on startup for persistent datadirs in a bounded, shutdown-cancellable
+        // background task so a mid-delete crash can never leak disk space even when restarting in
+        // `--syncmode full`, while never sweeping in-memory test datadirs.
+        if !store.uses_cow_snapshots() && !datadir.as_os_str().is_empty() {
+            crate::sync::flat_staging::spawn_sweep_stale_deleting_staging_dirs(
+                datadir.clone(),
+                cancel_token.clone(),
+            );
         }
 
         let diagnostics = Arc::new(tokio::sync::RwLock::new(SyncDiagnostics::default()));
@@ -838,6 +865,83 @@ fn spawn_sync_loop(
                 {
                     return;
                 }
+                // P1 #1 + P1 #2: Finalize any pending canonical pivot WAL sync BEFORE checking
+                // sync-target eligibility (`sync_head.is_zero()` / `fcu_epoch` / `snap_enabled`)
+                // so a zeroed or cleared target can never strand `is_snap_sync_active()` gating
+                // fork-choice admission. Uses `Store::finalize_pending_canonical_wal` inside ONE
+                // serialized, cancellation-safe blocking closure.
+                if store.is_canonical_wal_sync_pending() {
+                    let store_for_wal = store.clone();
+                    let snap_recovery = syncer.snap_recovery_flag();
+                    let snap_enabled_cb = snap_enabled.clone();
+                    let blockchain_cb = blockchain.clone();
+                    let finalize_res = tokio::task::spawn_blocking(move || {
+                        store_for_wal.finalize_pending_canonical_wal(None, || {
+                            snap_recovery.store(false, Ordering::Release);
+                            snap_enabled_cb.store(false, Ordering::Release);
+                            store_for_wal.set_snap_sync_active(false);
+                            blockchain_cb.set_state_sync_active(false);
+                            blockchain_cb.set_state_sync_needs_trie_nodes(false);
+                        })
+                    })
+                    .await;
+                    match finalize_res {
+                        Ok(Ok(finalized)) => {
+                            committed_recovery_backoff = Duration::from_millis(500);
+                            if finalized {
+                                let datadir = syncer.datadir().to_path_buf();
+                                let cancel = syncer.cancel_token().clone();
+                                if store.is_inline_merkle_v2() {
+                                    let staging_dir = datadir.join(
+                                        crate::sync::flat_staging::FLAT_STAGING_DIR_NAME,
+                                    );
+                                    if let Err(err) =
+                                        crate::sync::flat_staging::retire_and_delete_staging_dir_async(
+                                            staging_dir,
+                                            cancel.clone(),
+                                        )
+                                        .await
+                                    {
+                                        warn!(
+                                            error = %err,
+                                            "Failed to retire flat staging after deferred canonical WAL confirmation"
+                                        );
+                                    }
+                                }
+                                let cleanup_guard =
+                                    crate::sync::snap_cycle_barrier(&datadir).read_owned().await;
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _guard = cleanup_guard;
+                                    crate::utils::delete_leaves_folder_cancellable(
+                                        &datadir, &cancel,
+                                    );
+                                })
+                                .await;
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            warn!(
+                                error = %err,
+                                "Deferred canonical WAL sync retry failed; backing off independently of sync target"
+                            );
+                            let delay = committed_recovery_backoff;
+                            committed_recovery_backoff =
+                                (committed_recovery_backoff * 2).min(Duration::from_secs(5));
+                            tokio::select! {
+                                _ = syncer.cancel_token().cancelled() => return,
+                                _ = tokio::time::sleep(delay) => {}
+                            }
+                            continue;
+                        }
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "Deferred canonical WAL sync task panicked/cancelled; retrying"
+                            );
+                            continue;
+                        }
+                    }
+                }
                 let SyncTargetState {
                     rev: target_rev,
                     epoch: target_epoch,
@@ -878,9 +982,10 @@ fn spawn_sync_loop(
                 // for a peer-download sync cycle — EXCEPT during committed Snap recovery
                 // (where FCU publication is gated on Snap completion, so returning early on
                 // a locally reachable target would leave recovery stalled).
-                let committed_recovery_active = store
-                    .is_snap_recovery_in_progress()
-                    .unwrap_or_else(|_| store.is_snap_sync_active());
+                let committed_recovery_active = store.is_canonical_wal_sync_pending()
+                    || store
+                        .is_snap_recovery_in_progress()
+                        .unwrap_or_else(|_| store.is_snap_sync_active());
                 if !heal_wait_done && !committed_recovery_active && was_recently_at_tip(&store).await
                 {
                     heal_wait_done = true;
@@ -930,9 +1035,10 @@ fn spawn_sync_loop(
                 // Fail closed on transient recovery-marker read errors by consulting the
                 // in-memory `snap_recovery_latched` latch (`store.is_snap_sync_active()`),
                 // so checkpointless committed recovery keeps retrying with bounded backoff.
-                let committed_recovery = store
-                    .is_snap_recovery_in_progress()
-                    .unwrap_or_else(|_| store.is_snap_sync_active());
+                let committed_recovery = store.is_canonical_wal_sync_pending()
+                    || store
+                        .is_snap_recovery_in_progress()
+                        .unwrap_or_else(|_| store.is_snap_sync_active());
                 let snap_mode_or_recovery =
                     snap_enabled.load(Ordering::Acquire) || committed_recovery;
                 // Only retry Snap checkpoints / committed recovery automatically when the active
@@ -957,17 +1063,21 @@ fn spawn_sync_loop(
                     && latest_is_explicit_fcu
                     && !latest_head.is_zero()
                     && store.fcu_epoch() == latest_epoch;
+                let retry_pending_wal = store.is_canonical_wal_sync_pending();
                 if !has_snap_checkpoint
                     && !has_replacement_target
                     && !retry_same_target
                     && !retry_committed_recovery
+                    && !retry_pending_wal
                 {
                     break;
                 }
                 let checkpoint_advanced = cur_checkpoint != prev_checkpoint;
                 if has_replacement_target || checkpoint_advanced {
                     committed_recovery_backoff = Duration::from_millis(500);
-                } else if (has_snap_checkpoint || retry_committed_recovery) && !retry_same_target {
+                } else if (has_snap_checkpoint || retry_committed_recovery || retry_pending_wal)
+                    && !retry_same_target
+                {
                     // Target revision and checkpoint are both unchanged (no progress made, e.g.
                     // missing ancestor with no peer available or checkpointless committed
                     // recovery after transient peer failure). Back off while waking immediately
@@ -998,16 +1108,18 @@ fn spawn_sync_loop(
                 let r = reorg_rejected_rev.load(Ordering::Acquire);
                 r != u64::MAX && r == post_rev
             };
-            let post_retry = retry_requested.load(Ordering::Acquire)
+            let post_retry = (retry_requested.load(Ordering::Acquire)
+                || store.is_canonical_wal_sync_pending())
                 && !post_rejected
                 && !post_head.is_zero()
                 && store.fcu_epoch() == post_epoch
                 && !crate::sync::sync_head_executed_verified(&store, post_head)
                     .unwrap_or(false);
-            if post_rejected
-                || (post_rev == last_seen_rev && !post_retry)
-                || post_head.is_zero()
-                || store.fcu_epoch() != post_epoch
+            if !store.is_canonical_wal_sync_pending()
+                && (post_rejected
+                    || (post_rev == last_seen_rev && !post_retry)
+                    || post_head.is_zero()
+                    || store.fcu_epoch() != post_epoch)
             {
                 return;
             }

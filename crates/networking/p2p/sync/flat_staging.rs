@@ -28,9 +28,9 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -59,6 +59,340 @@ pub const SHARD_COUNT: usize = 16;
 
 /// Subdirectory under `datadir` holding staged flat state for EthrexDB Snap/1.
 pub const FLAT_STAGING_DIR_NAME: &str = "snap1_flat_staging";
+
+/// Prefix for atomically retired staging directories queued for background deletion.
+pub const FLAT_STAGING_DELETING_PREFIX: &str = "snap1_flat_staging.deleting.";
+
+/// Returns `true` iff `name` matches the exact generated retired-staging trash directory grammar
+/// `snap1_flat_staging.deleting.<pid>.<nanos>.<seq>` (three non-empty ASCII-digit segments).
+/// Rejects arbitrary operator directories such as `snap1_flat_staging.deleting.backup`.
+pub fn is_retired_staging_trash_name(name: &str) -> bool {
+    let Some(suffix) = name.strip_prefix(FLAT_STAGING_DELETING_PREFIX) else {
+        return false;
+    };
+    let mut parts = suffix.split('.');
+    let Some(pid) = parts.next() else {
+        return false;
+    };
+    let Some(nanos) = parts.next() else {
+        return false;
+    };
+    let Some(seq) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    [pid, nanos, seq]
+        .iter()
+        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Limits concurrent background deletions of retired staging directories so live tip catchup
+/// disk I/O stays polite even across back-to-back retries.
+static ASYNC_STAGING_DELETE_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// Monotonic sequence counter ensuring retired staging trash paths never collide within a process.
+static ASYNC_STAGING_DELETE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Normalized paths of retired staging directories currently owned by an active deleter task or
+/// sweep so concurrent sweeps never race in-flight background deletions.
+static ACTIVE_TRASH_DELETIONS: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+struct ActiveTrashDeletionGuard {
+    key: PathBuf,
+}
+
+impl ActiveTrashDeletionGuard {
+    fn normalized_key(parent: &Path, name: &std::ffi::OsStr) -> PathBuf {
+        let canon_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        canon_parent.join(name)
+    }
+
+    fn try_claim(parent: &Path, name: &std::ffi::OsStr) -> Option<Self> {
+        let key = Self::normalized_key(parent, name);
+        let inserted = {
+            let mut guard = ACTIVE_TRASH_DELETIONS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.insert(key.clone())
+        };
+        if inserted { Some(Self { key }) } else { None }
+    }
+}
+
+impl Drop for ActiveTrashDeletionGuard {
+    fn drop(&mut self) {
+        let mut guard = ACTIVE_TRASH_DELETIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&self.key);
+    }
+}
+
+fn remove_dir_all_cancellable(
+    root: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> std::io::Result<bool> {
+    ethrex_storage::remove_dir_all_cancellable_nofollow(root, || cancel.is_cancelled())
+}
+
+fn remove_trash_dir_logged(trash_dir: &Path, cancel: &tokio_util::sync::CancellationToken) -> bool {
+    let t0 = Instant::now();
+    match remove_dir_all_cancellable(trash_dir, cancel) {
+        Ok(true) => {
+            info!(
+                path = %trash_dir.display(),
+                elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "Removed retired snap1_flat_staging directory in background"
+            );
+            true
+        }
+        Ok(false) => {
+            if cancel.is_cancelled() {
+                info!(
+                    path = %trash_dir.display(),
+                    elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "Interrupted background snap1_flat_staging removal on shutdown (startup sweep will reclaim remainder)"
+                );
+            }
+            false
+        }
+        Err(err) => {
+            warn!(
+                path = %trash_dir.display(),
+                error = %err,
+                "Failed to remove retired snap1_flat_staging directory"
+            );
+            false
+        }
+    }
+}
+
+/// Atomically renames `dir` (`snap1_flat_staging`) to a uniquely named sibling
+/// `snap1_flat_staging.deleting.<pid>.<nanos>.<seq>` directory and returns its path + active
+/// ownership guard for bounded background deletion. Falls back to synchronous `remove_dir_all`
+/// if `rename` fails, and propagates operational metadata errors instead of treating them as
+/// absence.
+fn retire_staging_dir_to_trash(
+    dir: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Option<(PathBuf, ActiveTrashDeletionGuard)>, SyncError> {
+    match fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(io_err(format!(
+                "stat flat staging dir {}: {err}",
+                dir.display()
+            )));
+        }
+    }
+    let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        if let Err(err) = remove_dir_all_cancellable(dir, cancel)
+            && err.kind() != ErrorKind::NotFound
+        {
+            return Err(io_err(format!("remove flat staging dir: {err}")));
+        }
+        return Ok(None);
+    };
+
+    let seq = ASYNC_STAGING_DELETE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let trash_name = format!("{FLAT_STAGING_DELETING_PREFIX}{pid}.{nanos}.{seq}");
+    let trash_dir = parent.join(&trash_name);
+    let Some(active_guard) =
+        ActiveTrashDeletionGuard::try_claim(parent, std::ffi::OsStr::new(&trash_name))
+    else {
+        if let Err(err) = remove_dir_all_cancellable(dir, cancel)
+            && err.kind() != ErrorKind::NotFound
+        {
+            return Err(io_err(format!("remove flat staging dir: {err}")));
+        }
+        return Ok(None);
+    };
+
+    match fs::rename(dir, &trash_dir) {
+        Ok(()) => {
+            if let Err(err) = sync_dir(parent) {
+                warn!(
+                    path = %parent.display(),
+                    error = %err,
+                    "Failed to fsync parent dir after retiring snap1_flat_staging"
+                );
+            }
+            Ok(Some((trash_dir, active_guard)))
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            drop(active_guard);
+            Ok(None)
+        }
+        Err(err) => {
+            drop(active_guard);
+            warn!(
+                src = %dir.display(),
+                dst = %trash_dir.display(),
+                error = %err,
+                "Failed to atomically rename snap1_flat_staging for async deletion; falling back to cancellable no-follow removal"
+            );
+            if let Err(rm_err) = remove_dir_all_cancellable(dir, cancel)
+                && rm_err.kind() != ErrorKind::NotFound
+            {
+                return Err(io_err(format!("remove flat staging dir: {rm_err}")));
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn spawn_delete_retired_staging_dir_on(
+    rt: &tokio::runtime::Handle,
+    trash_dir: PathBuf,
+    active_guard: ActiveTrashDeletionGuard,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    rt.spawn(async move {
+        let permit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            res = ASYNC_STAGING_DELETE_SEM.acquire() => {
+                match res {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                }
+            }
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _active = active_guard;
+            let _ = remove_trash_dir_logged(&trash_dir, &cancel);
+        })
+        .await;
+    });
+}
+
+/// Synchronously sweeps any stale `snap1_flat_staging.deleting.<pid>.<nanos>.<seq>` directories
+/// under `datadir` left behind by a prior crash, skipping directories currently owned by an
+/// in-process background deletion task, ignoring non-directory entries (including symlinks),
+/// and ignoring malformed names that do not match [`is_retired_staging_trash_name`].
+#[cfg(test)]
+pub fn sweep_stale_deleting_staging_dirs_sync(datadir: &Path) -> usize {
+    sweep_stale_deleting_staging_dirs_cancellable(
+        datadir,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+}
+
+fn sweep_stale_deleting_staging_dirs_cancellable(
+    datadir: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> usize {
+    if cancel.is_cancelled() {
+        return 0;
+    }
+    let mut entries = match fs::read_dir(datadir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return 0,
+        Err(err) => {
+            warn!(
+                path = %datadir.display(),
+                error = %err,
+                "Failed to read datadir while sweeping stale snap1_flat_staging.deleting.* dirs"
+            );
+            return 0;
+        }
+    };
+    let mut swept = 0usize;
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let Some(entry_res) = entries.next() else {
+            break;
+        };
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        if cancel.is_cancelled() {
+            break;
+        }
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if !is_retired_staging_trash_name(name_str) {
+            continue;
+        }
+        // `file_type()` does NOT follow symlinks, so a rogue symlink can never be recursively deleted.
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let Some(_claim) = ActiveTrashDeletionGuard::try_claim(datadir, &file_name) else {
+            continue;
+        };
+        if remove_trash_dir_logged(&entry.path(), cancel) {
+            swept = swept.saturating_add(1);
+        }
+    }
+    swept
+}
+
+/// Spawns a bounded, shutdown-cancellable background sweep of any crash-leftover
+/// `snap1_flat_staging.deleting.<pid>.<nanos>.<seq>` directories under `datadir` without
+/// blocking node startup or delaying graceful shutdown.
+pub fn spawn_sweep_stale_deleting_staging_dirs(
+    datadir: PathBuf,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    tokio::spawn(async move {
+        let permit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            res = ASYNC_STAGING_DELETE_SEM.acquire() => {
+                match res {
+                    Ok(permit) => permit,
+                    Err(_) => return,
+                }
+            }
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _ = sweep_stale_deleting_staging_dirs_cancellable(&datadir, &cancel);
+        })
+        .await;
+    });
+}
+
+/// Atomically retires a superseded `snap1_flat_staging` directory under the cycle barrier and
+/// schedules deletion on a bounded, shutdown-cancellable background task from inside the blocking
+/// retirement step so external future cancellation can never orphan a successfully renamed trash
+/// directory and SIGTERM never blocks Tokio runtime shutdown.
+pub async fn retire_and_delete_staging_dir_async(
+    staging_dir: PathBuf,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<(), SyncError> {
+    let barrier = crate::sync::snap_cycle_barrier(staging_dir.parent().unwrap_or(&staging_dir));
+    let destroy_guard = barrier.read_owned().await;
+    let rt = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
+        let _guard = destroy_guard;
+        if let Some((trash_dir, active_guard)) = retire_staging_dir_to_trash(&staging_dir, &cancel)?
+        {
+            spawn_delete_retired_staging_dir_on(&rt, trash_dir, active_guard, cancel);
+        }
+        Ok(())
+    })
+    .await??;
+    Ok(())
+}
 
 /// In-memory sparse index stride for account runs (smaller stride = faster range seeks).
 const ACCOUNT_SPARSE_INDEX_STRIDE: usize = 256;
@@ -1114,15 +1448,40 @@ impl SnapFlatStaging {
     ///   wipes corrupt staging, and starts fresh.
     /// - Transient/operational I/O error (`PermissionDenied`, `TooManyOpenFiles`, etc.):
     ///   returns `Err` WITHOUT deleting existing staging data (P1-4).
+    #[cfg(test)]
     pub fn open_or_resume(
         root_dir: PathBuf,
         genesis_hash: H256,
     ) -> Result<(Self, Option<StagingProgress>), SyncError> {
+        Self::open_or_resume_cancellable(
+            root_dir,
+            genesis_hash,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+    }
+
+    /// Shutdown-cancellable variant of [`Self::open_or_resume`] so open-time trash sweeps and
+    /// stale staging resets yield immediately on SIGTERM instead of delaying Tokio shutdown.
+    pub fn open_or_resume_cancellable(
+        root_dir: PathBuf,
+        genesis_hash: H256,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<(Self, Option<StagingProgress>), SyncError> {
+        // Restrict implicit open-time trash sweeps strictly to the designated staging directory
+        // name so tests passing a raw temporary root never sweep `/tmp`.
+        if root_dir.file_name() == Some(std::ffi::OsStr::new(FLAT_STAGING_DIR_NAME))
+            && let Some(parent) = root_dir.parent().filter(|p| !p.as_os_str().is_empty())
+        {
+            let _ = sweep_stale_deleting_staging_dirs_cancellable(parent, cancel);
+        }
+        if cancel.is_cancelled() {
+            return Err(SyncError::TargetSuperseded);
+        }
         let spill_dir = root_dir.join("verified_roots_spill");
         if spill_dir.exists() {
-            let _ = fs::remove_dir_all(&spill_dir);
+            let _ = remove_dir_all_cancellable(&spill_dir, cancel);
         }
-        let loaded = match load_manifest(&root_dir)? {
+        let loaded = match load_manifest_cancellable(&root_dir, cancel)? {
             ManifestLoadOutcome::Missing => None,
             ManifestLoadOutcome::Corrupt(reason) => {
                 warn!(
@@ -1146,7 +1505,7 @@ impl SnapFlatStaging {
         };
 
         if let Some(manifest) = loaded {
-            match Self::open_from_manifest(root_dir.clone(), &manifest)? {
+            match Self::open_from_manifest(root_dir.clone(), &manifest, cancel)? {
                 Some(staging) => {
                     info!(
                         accounts_complete = manifest.progress.accounts_complete,
@@ -1166,18 +1525,44 @@ impl SnapFlatStaging {
         }
 
         if root_dir.exists() {
-            fs::remove_dir_all(&root_dir)
+            let removed = remove_dir_all_cancellable(&root_dir, cancel)
                 .map_err(|e| io_err(format!("failed to clear stale flat staging: {e}")))?;
+            if !removed && cancel.is_cancelled() {
+                return Err(SyncError::TargetSuperseded);
+            }
         }
         let staging = Self::open_empty(root_dir)?;
         Ok((staging, None))
     }
 
-    /// Open a guaranteed-fresh staging directory (removing any prior contents).
+    /// Open a guaranteed-fresh staging directory (removing any prior contents and sweeping any
+    /// crash-leftover `snap1_flat_staging.deleting.*` sibling directories so disk space is
+    /// reclaimed before downloading new staging data).
+    #[cfg(test)]
     pub fn open_fresh(root_dir: PathBuf) -> Result<Self, SyncError> {
+        Self::open_fresh_cancellable(root_dir, &tokio_util::sync::CancellationToken::new())
+    }
+
+    /// Shutdown-cancellable variant of [`Self::open_fresh`] so open-time trash sweeps and stale
+    /// staging resets yield immediately on SIGTERM instead of delaying Tokio shutdown.
+    pub fn open_fresh_cancellable(
+        root_dir: PathBuf,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Self, SyncError> {
+        if root_dir.file_name() == Some(std::ffi::OsStr::new(FLAT_STAGING_DIR_NAME))
+            && let Some(parent) = root_dir.parent().filter(|p| !p.as_os_str().is_empty())
+        {
+            let _ = sweep_stale_deleting_staging_dirs_cancellable(parent, cancel);
+        }
+        if cancel.is_cancelled() {
+            return Err(SyncError::TargetSuperseded);
+        }
         if root_dir.exists() {
-            fs::remove_dir_all(&root_dir)
+            let removed = remove_dir_all_cancellable(&root_dir, cancel)
                 .map_err(|e| io_err(format!("failed to clear flat staging: {e}")))?;
+            if !removed && cancel.is_cancelled() {
+                return Err(SyncError::TargetSuperseded);
+            }
         }
         Self::open_empty(root_dir)
     }
@@ -1231,6 +1616,7 @@ impl SnapFlatStaging {
     fn open_from_manifest(
         root_dir: PathBuf,
         manifest: &LoadedManifest,
+        cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<Option<Self>, SyncError> {
         type LoadedShard = (
             AccountShard,
@@ -1246,9 +1632,15 @@ impl SnapFlatStaging {
             Vec::with_capacity(SHARD_COUNT);
         for wave_start in (0..SHARD_COUNT).step_by(wave_width) {
             let wave_end = wave_start.saturating_add(wave_width).min(SHARD_COUNT);
+            if cancel.is_cancelled() {
+                return Err(SyncError::TargetSuperseded);
+            }
             let wave: Vec<Result<Option<LoadedShard>, SyncError>> = (wave_start..wave_end)
                 .into_par_iter()
                 .map(|shard| {
+                    if cancel.is_cancelled() {
+                        return Err(SyncError::TargetSuperseded);
+                    }
                     let acct_dir = account_shard_dir(&root_dir, shard);
                     let stor_dir = storage_shard_dir(&root_dir, shard);
                     fs::create_dir_all(&acct_dir)
@@ -1264,8 +1656,11 @@ impl SnapFlatStaging {
                         .map(Vec::as_slice)
                         .unwrap_or_default()
                     {
+                        if cancel.is_cancelled() {
+                            return Err(SyncError::TargetSuperseded);
+                        }
                         let path = seg_path(&acct_dir, run_ref.file_id);
-                        match index_account_run_file(&path, run_ref.file_id, run_ref.seq)? {
+                        match index_account_run_file(&path, run_ref.file_id, run_ref.seq, cancel)? {
                             Some(meta) if meta.content_sha256 == run_ref.content_sha256 => {
                                 active_acct_files.insert(run_ref.file_id);
                                 acct_shard.next_file_id = acct_shard
@@ -1297,8 +1692,11 @@ impl SnapFlatStaging {
                         .map(Vec::as_slice)
                         .unwrap_or_default()
                     {
+                        if cancel.is_cancelled() {
+                            return Err(SyncError::TargetSuperseded);
+                        }
                         let path = seg_path(&stor_dir, run_ref.file_id);
-                        match index_storage_run_file(&path, run_ref.file_id, run_ref.seq)? {
+                        match index_storage_run_file(&path, run_ref.file_id, run_ref.seq, cancel)? {
                             Some(meta) if meta.content_sha256 == run_ref.content_sha256 => {
                                 active_stor_files.insert(run_ref.file_id);
                                 stor_shard.next_file_id = stor_shard
@@ -1350,8 +1748,8 @@ impl SnapFlatStaging {
         {
             // Garbage-collect any unreferenced `.seg` or `.tmp` files outside the committed manifest
             // (so failed unlinks from prior compactions or crashed writes can never resurrect keys).
-            cleanup_unreferenced_files(&acct_dir, &active_acct_files)?;
-            cleanup_unreferenced_files(&stor_dir, &active_stor_files)?;
+            cleanup_unreferenced_files(&acct_dir, &active_acct_files, cancel)?;
+            cleanup_unreferenced_files(&stor_dir, &active_stor_files, cancel)?;
 
             account_shards.push(RwLock::new(acct_shard));
             storage_shards.push(RwLock::new(stor_shard));
@@ -4739,18 +5137,54 @@ impl SnapFlatStaging {
             .map_err(SyncError::Store)
     }
 
-    /// Remove the entire staging directory from disk under the persistent cycle barrier so
-    /// external future cancellation can never detach directory deletion into the next cycle (P1-1).
-    pub async fn destroy(self) -> Result<(), SyncError> {
+    /// Remove the entire staging directory from disk under the persistent cycle barrier using
+    /// shutdown-cancellable, no-follow directory-handle traversal (P1-1 / P1-5).
+    pub async fn destroy_cancellable(
+        self,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<(), SyncError> {
         let dir = self.root_dir.clone();
         let barrier = crate::sync::snap_cycle_barrier(dir.parent().unwrap_or(&dir));
         let destroy_guard = barrier.read_owned().await;
         drop(self);
         tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
             let _guard = destroy_guard;
-            if dir.exists() {
-                fs::remove_dir_all(&dir)
-                    .map_err(|e| io_err(format!("remove flat staging dir: {e}")))?;
+            if let Err(e) = remove_dir_all_cancellable(&dir, &cancel)
+                && e.kind() != ErrorKind::NotFound
+            {
+                return Err(io_err(format!("remove flat staging dir: {e}")));
+            }
+            Ok(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    /// Remove the entire staging directory from disk under the persistent cycle barrier.
+    #[cfg(test)]
+    pub async fn destroy(self) -> Result<(), SyncError> {
+        self.destroy_cancellable(tokio_util::sync::CancellationToken::new())
+            .await
+    }
+
+    /// Atomically retires the staging directory to a unique sibling trash path under the
+    /// persistent cycle barrier (`< 1 ms`) and schedules deletion on a bounded background task
+    /// from inside the blocking retirement step so external future cancellation can never orphan
+    /// a successfully renamed directory and post-activation live FullSync catchup starts
+    /// immediately without waiting on multi-minute `remove_dir_all` of 130+ GiB of staging files.
+    pub async fn destroy_async(
+        self,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<(), SyncError> {
+        let dir = self.root_dir.clone();
+        let barrier = crate::sync::snap_cycle_barrier(dir.parent().unwrap_or(&dir));
+        let destroy_guard = barrier.read_owned().await;
+        let rt = tokio::runtime::Handle::current();
+        drop(self);
+        tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
+            let _guard = destroy_guard;
+            if let Some((trash_dir, active_guard)) = retire_staging_dir_to_trash(&dir, &cancel)? {
+                spawn_delete_retired_staging_dir_on(&rt, trash_dir, active_guard, cancel);
             }
             Ok(())
         })
@@ -7594,10 +8028,26 @@ fn parse_file_id(path: &Path) -> Option<u64> {
     stem.parse().ok()
 }
 
-fn cleanup_unreferenced_files(dir: &Path, active: &HashSet<u64>) -> Result<(), SyncError> {
-    let entries = fs::read_dir(dir).map_err(|e| io_err(format!("read shard dir: {e}")))?;
-    for entry_res in entries {
+fn cleanup_unreferenced_files(
+    dir: &Path,
+    active: &HashSet<u64>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(), SyncError> {
+    if cancel.is_cancelled() {
+        return Err(SyncError::TargetSuperseded);
+    }
+    let mut entries = fs::read_dir(dir).map_err(|e| io_err(format!("read shard dir: {e}")))?;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(SyncError::TargetSuperseded);
+        }
+        let Some(entry_res) = entries.next() else {
+            break;
+        };
         let entry = entry_res.map_err(|e| io_err(format!("read shard dir entry: {e}")))?;
+        if cancel.is_cancelled() {
+            return Err(SyncError::TargetSuperseded);
+        }
         let p = entry.path();
         if p.extension().is_some_and(|ext| ext == "tmp") {
             let _ = fs::remove_file(&p);
@@ -7612,7 +8062,18 @@ fn cleanup_unreferenced_files(dir: &Path, active: &HashSet<u64>) -> Result<(), S
     Ok(())
 }
 
+#[cfg(test)]
 fn load_manifest(root: &Path) -> Result<ManifestLoadOutcome, SyncError> {
+    load_manifest_cancellable(root, &tokio_util::sync::CancellationToken::new())
+}
+
+fn load_manifest_cancellable(
+    root: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<ManifestLoadOutcome, SyncError> {
+    if cancel.is_cancelled() {
+        return Err(SyncError::TargetSuperseded);
+    }
     let path = root.join("manifest.bin");
     let file = match File::open(&path) {
         Ok(f) => f,
@@ -7761,7 +8222,10 @@ fn load_manifest(root: &Path) -> Result<ManifestLoadOutcome, SyncError> {
         VerifiedStorageRoots::with_spill_dir(root.join("verified_roots_spill"));
     let mut last_key_per_shard: [Option<H256>; SHARD_COUNT] = [None; SHARD_COUNT];
     let mut pair64 = [0u8; 64];
-    for _ in 0..verified_count {
+    for i in 0..verified_count {
+        if i & 1023 == 0 && cancel.is_cancelled() {
+            return Err(SyncError::TargetSuperseded);
+        }
         if read_bytes(&mut pair64)?.is_none() {
             return Ok(ManifestLoadOutcome::Corrupt(
                 "truncated verified entry".into(),
@@ -8254,7 +8718,11 @@ fn index_account_run_file(
     path: &Path,
     file_id: u64,
     seq: u64,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Option<AccountRunMeta>, SyncError> {
+    if cancel.is_cancelled() {
+        return Err(SyncError::TargetSuperseded);
+    }
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -8290,6 +8758,9 @@ fn index_account_run_file(
     let mut sparse_index = Vec::new();
 
     while pos < data_end {
+        if count & 4095 == 0 && cancel.is_cancelled() {
+            return Err(SyncError::TargetSuperseded);
+        }
         let rec_offset = pos;
         let rec = match read_account_record_checked(&mut reader, &mut pos, data_end) {
             Ok(r) => r,
@@ -8793,7 +9264,11 @@ fn index_storage_run_file(
     path: &Path,
     file_id: u64,
     seq: u64,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Option<StorageRunMeta>, SyncError> {
+    if cancel.is_cancelled() {
+        return Err(SyncError::TargetSuperseded);
+    }
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -8834,6 +9309,9 @@ fn index_storage_run_file(
     let mut sparse_index = Vec::new();
 
     while pos < data_end {
+        if count & 4095 == 0 && cancel.is_cancelled() {
+            return Err(SyncError::TargetSuperseded);
+        }
         let rec_offset = pos;
         let is_sparse_boundary =
             count.is_multiple_of(u64::try_from(STORAGE_SPARSE_INDEX_STRIDE).unwrap_or(1));
@@ -10278,9 +10756,10 @@ mod tests {
             write_seg_footer(&mut w, 2).expect("ftr");
         }
 
-        let meta = index_storage_run_file(&v2_path, 1, 1)
-            .expect("index v2")
-            .expect("valid v2 meta");
+        let meta =
+            index_storage_run_file(&v2_path, 1, 1, &tokio_util::sync::CancellationToken::new())
+                .expect("index v2")
+                .expect("valid v2 meta");
         assert!(!meta.compact_v3);
         let mut iter =
             StorageMergeIter::from_runs_for_compaction(&[meta], false).expect("merge v2");
@@ -10442,7 +10921,12 @@ mod tests {
             w.write_all(payload).unwrap();
             write_seg_footer(&mut w, 1).expect("ftr");
             assert!(
-                index_storage_run_file(&p, file_id, 1)
+                index_storage_run_file(
+                    &p,
+                    file_id,
+                    1,
+                    &tokio_util::sync::CancellationToken::new(),
+                )
                     .expect("index")
                     .is_none(),
                 "non-canonical storage value {payload:?} must be rejected as corrupt"
@@ -12145,5 +12629,160 @@ mod tests {
                 .account_has_any_storage_cached(&mut cache, acct)
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn destroy_async_retires_immediately_and_startup_sweep_reclaims_crash_leftovers() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let datadir = tmp.path();
+        let staging_dir = datadir.join(FLAT_STAGING_DIR_NAME);
+
+        // 1. Hold `ASYNC_STAGING_DELETE_SEM` to prove `destroy_async` returns immediately after
+        //    atomic rename WITHOUT waiting for the background `remove_dir_all` to finish!
+        let staging = SnapFlatStaging::open_fresh(staging_dir.clone()).expect("open_fresh");
+        let acct = H256::from_low_u64_be(0x1234);
+        staging
+            .write_account_batch(
+                shard_for_account(acct),
+                vec![(acct, AccountState::default())],
+            )
+            .expect("write account");
+        assert!(staging_dir.exists());
+
+        let held_delete_permit = ASYNC_STAGING_DELETE_SEM
+            .acquire()
+            .await
+            .expect("hold delete sem");
+        staging
+            .destroy_async(tokio_util::sync::CancellationToken::new())
+            .await
+            .expect("destroy_async");
+        assert!(
+            !staging_dir.exists(),
+            "snap1_flat_staging must be atomically retired before destroy_async returns"
+        );
+        // Because we hold the deletion semaphore, the retired trash dir MUST still exist while
+        // `destroy_async` already returned, proving deletion is truly asynchronous, AND a
+        // concurrent sweep MUST skip it because it is claimed by the active background deleter!
+        assert!(
+            fs::read_dir(datadir).unwrap().flatten().any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(is_retired_staging_trash_name)
+            }),
+            "retired trash dir must still exist while background delete semaphore is held"
+        );
+        assert_eq!(
+            sweep_stale_deleting_staging_dirs_sync(datadir),
+            0,
+            "sweep must skip trash dir claimed by in-flight destroy_async"
+        );
+        drop(held_delete_permit);
+
+        // Poll briefly until the background deleter finishes removing the retired trash dir.
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let remaining_trash = fs::read_dir(datadir).unwrap().flatten().any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(is_retired_staging_trash_name)
+            });
+            if !remaining_trash {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            !fs::read_dir(datadir).unwrap().flatten().any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(is_retired_staging_trash_name)
+            }),
+            "background deleter must remove retired snap1_flat_staging.deleting.<pid>.<nanos>.<seq> directory"
+        );
+
+        // 2. Crash-leftover exact-grammar trash directories MUST be swept, while malformed names
+        //    (e.g. operator backup dirs), symlinks, unrelated dirs, and active claims MUST be preserved.
+        let crashed_dir = datadir.join(format!("{FLAT_STAGING_DELETING_PREFIX}99999.123.1"));
+        fs::create_dir_all(crashed_dir.join("storage/00")).expect("create crashed dir");
+        fs::write(crashed_dir.join("storage/00/run.dat"), b"stale").expect("write stale");
+
+        let operator_backup = datadir.join(format!("{FLAT_STAGING_DELETING_PREFIX}backup"));
+        fs::create_dir_all(&operator_backup).expect("create operator backup");
+        let malformed_two_part = datadir.join(format!("{FLAT_STAGING_DELETING_PREFIX}123.456"));
+        fs::create_dir_all(&malformed_two_part).expect("create malformed dir");
+
+        let active_name = format!("{FLAT_STAGING_DELETING_PREFIX}88888.456.2");
+        let active_dir = datadir.join(&active_name);
+        fs::create_dir_all(&active_dir).expect("create active dir");
+        let active_claim =
+            ActiveTrashDeletionGuard::try_claim(datadir, std::ffi::OsStr::new(&active_name))
+                .expect("claim active trash");
+
+        let unrelated_dir = datadir.join("keep_me");
+        fs::create_dir_all(&unrelated_dir).expect("create unrelated dir");
+        #[cfg(unix)]
+        let symlink_trash = {
+            let link = datadir.join(format!("{FLAT_STAGING_DELETING_PREFIX}77777.999.3"));
+            std::os::unix::fs::symlink(&unrelated_dir, &link).expect("create symlink");
+            link
+        };
+
+        let swept = sweep_stale_deleting_staging_dirs_sync(datadir);
+        assert_eq!(
+            swept, 1,
+            "must sweep exactly the unclaimed exact-grammar crash-leftover dir"
+        );
+        assert!(!crashed_dir.exists(), "crashed trash dir must be deleted");
+        assert!(
+            operator_backup.exists(),
+            "malformed operator backup dir must NEVER be deleted"
+        );
+        assert!(
+            malformed_two_part.exists(),
+            "malformed two-segment dir must NEVER be deleted"
+        );
+        assert!(
+            active_dir.exists(),
+            "in-flight active background deletion must not be raced by sweep"
+        );
+        assert!(unrelated_dir.exists(), "unrelated dir must be untouched");
+        #[cfg(unix)]
+        assert!(
+            fs::symlink_metadata(&symlink_trash).is_ok(),
+            "symlink with trash name must NEVER be followed or deleted"
+        );
+
+        // Once the active claim is released, `open_fresh` sweeps it cleanly before opening.
+        drop(active_claim);
+        let reopened = SnapFlatStaging::open_fresh(staging_dir.clone()).expect("open_fresh sweep");
+        assert!(
+            !active_dir.exists(),
+            "open_fresh must sweep unclaimed trash dir"
+        );
+        assert!(staging_dir.exists());
+        reopened.destroy().await.expect("cleanup");
+
+        // 3. Shutdown cancellation MUST interrupt background deletion immediately without hanging,
+        //    leaving the retired trash dir safely on disk for the next startup sweep to reclaim.
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let interrupted_dir = datadir.join(format!("{FLAT_STAGING_DELETING_PREFIX}55555.777.4"));
+        fs::create_dir_all(interrupted_dir.join("storage/00")).expect("create interrupted dir");
+        fs::write(interrupted_dir.join("storage/00/run.dat"), b"keep").expect("write keep");
+        assert!(
+            !remove_trash_dir_logged(&interrupted_dir, &cancel),
+            "pre-cancelled removal must return false immediately"
+        );
+        assert!(
+            interrupted_dir.join("storage/00/run.dat").exists(),
+            "cancelled removal must preserve remaining trash for startup sweep"
+        );
+        assert_eq!(
+            sweep_stale_deleting_staging_dirs_sync(datadir),
+            1,
+            "subsequent startup sweep must reclaim interrupted trash dir"
+        );
+        assert!(!interrupted_dir.exists());
     }
 }

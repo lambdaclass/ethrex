@@ -909,7 +909,7 @@ fn is_wipeable_db_dir(name: &str) -> bool {
             | "state_trie_leaves_snapshots"
             | "temp_acc_dir"
             | "temp_storage_dir"
-    )
+    ) || ethrex_p2p::sync::is_retired_staging_trash_name(name)
 }
 
 /// Removes ONLY database, EthrexDB, and snap-sync state artifacts inside `lock.datadir()`,

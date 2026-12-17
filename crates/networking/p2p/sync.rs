@@ -11,6 +11,7 @@ pub(crate) mod code_collector;
 mod ethrexdb_snap_tests;
 pub(crate) mod flat_healing;
 pub(crate) mod flat_staging;
+pub use flat_staging::is_retired_staging_trash_name;
 mod full;
 pub(crate) use full::SyncTargetGuard;
 mod healing;
@@ -36,7 +37,7 @@ pub(crate) use full::sync_head_executed_verified;
 use crate::metrics::METRICS;
 use crate::peer_handler::{BlockRequestOrder, HeaderFetchOutcome, PeerHandler, PeerHandlerError};
 use crate::snap::constants::{EXECUTE_BATCH_SIZE_DEFAULT, MIN_FULL_BLOCKS};
-use crate::utils::delete_leaves_folder;
+use crate::utils::delete_leaves_folder_cancellable;
 use ethrex_blockchain::{Blockchain, error::ChainError};
 use ethrex_common::{
     H256,
@@ -286,6 +287,14 @@ impl Syncer {
 
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancel_token.is_cancelled()
+    }
+
+    pub(crate) fn snap_recovery_flag(&self) -> Arc<AtomicBool> {
+        self.snap_recovery_in_progress.clone()
+    }
+
+    pub(crate) fn datadir(&self) -> &Path {
+        &self.datadir
     }
 
     pub(crate) fn cancel_token(&self) -> &CancellationToken {
@@ -643,15 +652,25 @@ impl Syncer {
             }
             active_guard.unwrap_or_else(|| SnapSyncActiveGuard::activate(store.clone()))
         };
-        // P1-2 / P1-3: Wait for any detached blocking builder or shard writer from a previously
-        // cancelled sync cycle on this `datadir` to exit BEFORE wiping snapshot directories!
+        // Guard against wiping Snap/2 or Snap/1 staging if a prior canonical WAL sync is still
+        // pending (normally finalized at the top of `spawn_sync_loop` independently of sync target).
+        if store.is_canonical_wal_sync_pending() {
+            return Err(SyncError::Store(StoreError::Custom(
+                "cannot start new snap cycle while canonical WAL sync is pending".to_string(),
+            )));
+        }
+        // P1-2 / P1-3 / P1-4: Hold the persistent per-datadir cycle barrier across recursive
+        // shutdown-cancellable directory cleanup so external future cancellation can never detach
+        // unguarded filesystem deletion into the next cycle's staging initialization.
         wait_for_snap_cycle_barrier(&self.datadir).await;
-        // Release `Store::lock_fcu` BEFORE recursive directory cleanup and offload it to
-        // `spawn_blocking` while retaining exclusive `Syncer` and `SnapSyncActiveGuard`
-        // ownership so FCU admission and Tokio workers are never blocked by filesystem I/O.
+        let cleanup_guard = snap_cycle_barrier(&self.datadir).read_owned().await;
         let datadir_for_cleanup = self.datadir.clone();
-        let _ =
-            tokio::task::spawn_blocking(move || delete_leaves_folder(&datadir_for_cleanup)).await;
+        let cleanup_cancel = self.cancel_token.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _guard = cleanup_guard;
+            delete_leaves_folder_cancellable(&datadir_for_cleanup, &cleanup_cancel);
+        })
+        .await;
         METRICS.enable().await;
         let sync_cycle_result = snap_sync::sync_cycle_snap_with_target(
             &mut self.peers,
@@ -751,6 +770,37 @@ pub(crate) fn snap_cycle_barrier(datadir: &Path) -> Arc<tokio::sync::RwLock<()>>
 pub(crate) async fn wait_for_snap_cycle_barrier(datadir: &Path) {
     let barrier = snap_cycle_barrier(datadir);
     let _guard = barrier.write_owned().await;
+}
+
+/// Removes `dir` under the persistent per-datadir cycle barrier using shutdown-cancellable,
+/// no-follow directory-handle traversal so external future cancellation can never detach
+/// unguarded deletion into the next cycle and SIGTERM never blocks Tokio shutdown.
+pub(crate) async fn remove_dir_under_cycle_barrier_cancellable(
+    dir: PathBuf,
+    cancel: CancellationToken,
+) -> Result<(), SyncError> {
+    let barrier = snap_cycle_barrier(dir.parent().unwrap_or(&dir));
+    let guard = barrier.read_owned().await;
+    tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
+        let _guard = guard;
+        if cancel.is_cancelled() {
+            return Err(SyncError::TargetSuperseded);
+        }
+        match ethrex_storage::remove_dir_all_cancellable_nofollow(&dir, || cancel.is_cancelled()) {
+            Ok(false) if cancel.is_cancelled() => return Err(SyncError::TargetSuperseded),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(SyncError::Store(StoreError::Custom(format!(
+                    "remove directory {}: {err}",
+                    dir.display()
+                ))));
+            }
+        }
+        Ok(())
+    })
+    .await??;
+    Ok(())
 }
 
 static SNAP_STORAGE_RESPONSE_BUDGETS: LazyLock<

@@ -6866,6 +6866,18 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         self.flush_or_checkpoint_canonical(None, true)
     }
 
+    fn sync_wal(&self) -> Result<(), StoreError> {
+        self.history.sync_wal()
+    }
+
+    fn flush_cancellable(&self, cancel: &std::sync::atomic::AtomicBool) -> Result<(), StoreError> {
+        // Post-snap background maintenance only needs to flush sidecar CF memtables to SSTs:
+        // `complete_pivot_installation` already fsynced EthrexDB + sidecar WAL at the pivot, so
+        // avoiding `ckpt_lock` / `pub_fence` / `checkpoint_through` keeps live catchup blocks and
+        // live checkpointing completely uncontended.
+        self.history.flush_cancellable(cancel)
+    }
+
     fn flush_for_shutdown(&self) -> Result<(), StoreError> {
         // 1. Non-blocking shutdown signal FIRST: permanently close future auto-sflt spawns and
         //    request cooperative cancellation of any active build WITHOUT delaying the
@@ -9462,6 +9474,14 @@ mod tests {
             self.flush_calls.fetch_add(1, Ordering::SeqCst);
             self.inner.flush()
         }
+
+        fn sync_wal(&self) -> Result<(), StoreError> {
+            self.sync_wal_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_next_sync_wal.swap(false, Ordering::SeqCst) {
+                return Err(StoreError::Custom("injected sync_wal failure".to_string()));
+            }
+            Ok(())
+        }
     }
 
     impl ChainHistoryStore for RecordingInMemoryChainHistory {
@@ -9470,14 +9490,6 @@ mod tests {
             _block_cache_size: usize,
         ) -> Result<Self, StoreError> {
             Ok(Self::new())
-        }
-
-        fn sync_wal(&self) -> Result<(), StoreError> {
-            self.sync_wal_calls.fetch_add(1, Ordering::SeqCst);
-            if self.fail_next_sync_wal.swap(false, Ordering::SeqCst) {
-                return Err(StoreError::Custom("injected sync_wal failure".to_string()));
-            }
-            Ok(())
         }
 
         fn drop_obsolete_cfs(&self, _dir: &Path) {

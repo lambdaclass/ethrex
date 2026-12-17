@@ -96,12 +96,6 @@ pub trait ChainHistoryStore: StorageBackend + 'static {
     where
         Self: Sized;
 
-    /// Synchronously fsyncs the sidecar's write-ahead log (canonical metadata + legacy code)
-    /// BEFORE EthrexDB advances its durable base or removes `ethrexdb.pivot_manifest` /
-    /// `ethrexdb.dat.prev` recovery files, preventing power loss from leaving EthrexDB ahead
-    /// of canonical metadata.
-    fn sync_wal(&self) -> Result<(), StoreError>;
-
     /// Drops obsolete legacy column families (such as pre-v2 `receipts`) on startup.
     /// Pure-Rust implementations with no legacy column families use this default no-op.
     fn drop_obsolete_cfs(&self, _dir: &Path) {}
@@ -143,11 +137,6 @@ pub type RocksDbChainHistory = RocksDBBackend;
 impl ChainHistoryStore for RocksDBBackend {
     fn open_archival_sidecar(dir: &Path, block_cache_size: usize) -> Result<Self, StoreError> {
         RocksDBBackend::open_archival_sidecar(dir, block_cache_size)
-    }
-
-    #[inline]
-    fn sync_wal(&self) -> Result<(), StoreError> {
-        RocksDBBackend::sync_wal(self)
     }
 
     fn drop_obsolete_cfs(&self, dir: &Path) {

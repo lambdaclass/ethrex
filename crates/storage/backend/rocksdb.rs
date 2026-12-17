@@ -4121,6 +4121,29 @@ impl StorageBackend for RocksDBBackend {
             .map_err(|e| StoreError::Custom(format!("RocksDB flush_wal failed: {e}")))
     }
 
+    fn sync_wal(&self) -> Result<(), StoreError> {
+        Self::sync_wal(self)
+    }
+
+    fn flush_cancellable(&self, cancel: &std::sync::atomic::AtomicBool) -> Result<(), StoreError> {
+        for table in TABLES {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(());
+            }
+            if let Some(cf) = self.db.cf_handle_fast(table) {
+                self.db.flush_cf(cf.as_cf()).map_err(|e| {
+                    StoreError::Custom(format!("RocksDB flush_cf({table}) failed: {e}"))
+                })?;
+            }
+        }
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        self.db
+            .flush_wal(true)
+            .map_err(|e| StoreError::Custom(format!("RocksDB flush_wal failed: {e}")))
+    }
+
     fn compact_all_cfs(&self) -> Result<(), StoreError> {
         self.flush()?;
         for table in TABLES {

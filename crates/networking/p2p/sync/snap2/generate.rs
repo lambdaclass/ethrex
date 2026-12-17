@@ -45,7 +45,7 @@ pub async fn reconstruct_and_verify(
     flat: &FlatState,
     pivot: &BlockHeader,
 ) -> Result<(), SyncError> {
-    reconstruct_and_verify_with_mode(store, flat, pivot, false, None).await
+    reconstruct_and_verify_with_mode(store, flat, pivot, false, None, None).await
 }
 
 /// Off-line stage and verify `flat` into an EthrexDB Format v6 staged pivot handle WITHOUT
@@ -56,13 +56,24 @@ pub(crate) async fn reconstruct_and_stage_ethrexdb_pivot(
     flat: &FlatState,
     pivot: &BlockHeader,
     datadir: &std::path::Path,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Box<dyn ethrex_storage::api::StagedInlineMerkleV2Pivot>, SyncError> {
+    if cancel.is_cancelled() {
+        return Err(SyncError::TargetSuperseded);
+    }
     let cycle_guard = super::super::snap_cycle_barrier(datadir).read_owned().await;
+    if cancel.is_cancelled() {
+        return Err(SyncError::TargetSuperseded);
+    }
     let store = store.clone();
     let flat = flat.clone();
     let pivot = pivot.clone();
+    let cancel_clone = cancel.clone();
     tokio::task::spawn_blocking(move || {
         let _guard = cycle_guard;
+        if cancel_clone.is_cancelled() {
+            return Err(SyncError::TargetSuperseded);
+        }
         struct FlatStateOpener<'a>(&'a FlatState);
 
         impl FlatStateSlotOpener for FlatStateOpener<'_> {
@@ -124,8 +135,9 @@ pub(crate) async fn reconstruct_and_verify_staged_pivot(
     flat: &FlatState,
     pivot: &BlockHeader,
     datadir: &std::path::Path,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<(), SyncError> {
-    reconstruct_and_verify_with_mode(store, flat, pivot, true, Some(datadir)).await
+    reconstruct_and_verify_with_mode(store, flat, pivot, true, Some(datadir), Some(cancel)).await
 }
 
 async fn reconstruct_and_verify_with_mode(
@@ -134,23 +146,43 @@ async fn reconstruct_and_verify_with_mode(
     pivot: &BlockHeader,
     staged_pivot: bool,
     datadir: Option<&std::path::Path>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<(), SyncError> {
+    if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+        return Err(SyncError::TargetSuperseded);
+    }
     if store.is_inline_merkle_v2() {
         let _cycle_guard = match datadir {
             Some(dir) => Some(super::super::snap_cycle_barrier(dir).read_owned().await),
             None => None,
         };
+        if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+            return Err(SyncError::TargetSuperseded);
+        }
         let store = store.clone();
         let flat = flat.clone();
         let pivot = pivot.clone();
+        let cancel_clone = cancel.cloned();
         return tokio::task::spawn_blocking(move || {
             let _guard = _cycle_guard;
+            if cancel_clone
+                .as_ref()
+                .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+            {
+                return Err(SyncError::TargetSuperseded);
+            }
             reconstruct_and_verify_inline_merkle_v2(&store, &flat, &pivot, staged_pivot)
         })
         .await?;
     }
 
+    if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+        return Err(SyncError::TargetSuperseded);
+    }
     let storage_roots = build_storage_tries(store, flat).await?;
+    if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+        return Err(SyncError::TargetSuperseded);
+    }
     let state_root = build_state_trie(store, flat, &storage_roots)?;
 
     if state_root != pivot.state_root {

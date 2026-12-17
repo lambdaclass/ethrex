@@ -1008,7 +1008,7 @@ fn should_fallback_to_full_sync(
     last_block_number: u64,
     is_state_recovery: bool,
 ) -> Result<bool, SyncError> {
-    if is_state_recovery || !sync_head_found {
+    if is_state_recovery || !sync_head_found || store.is_canonical_wal_sync_pending() {
         return Ok(false);
     }
     let head_found = store.get_latest_block_number()? > 0;
@@ -1340,10 +1340,22 @@ async fn anchored_history(
 /// snap sync. Consensus clients performing checkpoint sync commonly emit their initial
 /// `forkchoiceUpdated` at a finalized checkpoint block that is already 10–20 minutes old
 /// (still inside the 1536s Mainnet staleness window) while catching up the final ~64–128
-/// beacon slots over the next 5–15 seconds. Waiting briefly within our bounded 20s cold
-/// overlap probe window for a fresher live head avoids adopting an already-aging checkpoint
-/// that would expire mid-accounts and stall waiting on `anchored_history`.
+/// beacon slots over the next ~60–75 seconds. Waiting within a bounded 90s window for a
+/// fresher live head avoids adopting an already-aging checkpoint that would expire mid-accounts
+/// and stall waiting on `anchored_history` for 8+ minutes.
 const COLD_OVERLAP_PREFERRED_FRESH_AGE_SECS: u64 = 180;
+
+/// Maximum wall time to wait for an initially missing/unfetched overlap head header before
+/// falling back to sequential snap.
+const OVERLAP_REPROBE_MAX_WALL_TIME: Duration = Duration::from_secs(20);
+
+/// Maximum wall time (measured from probe entry) to wait for a consensus client performing
+/// checkpoint sync to advance an already-aging initial checkpoint head (`age > 180s`) to a
+/// fresh live head before falling back to the valid aging probe header.
+const OVERLAP_AGING_CHECKPOINT_WAIT_MAX_WALL_TIME: Duration = Duration::from_secs(90);
+
+/// Poll cadence inside the cold overlap probe loop.
+const OVERLAP_REPROBE_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
 fn header_is_fresh_for_cold_overlap(header: &BlockHeader, now_unix: u64) -> bool {
     let max_preferred_age = COLD_OVERLAP_PREFERRED_FRESH_AGE_SECS.min(staleness_window() / 2);
@@ -1354,6 +1366,243 @@ fn should_wait_for_fresher_cold_overlap_head(header: &BlockHeader, now_unix: u64
     header.number >= *MIN_FULL_BLOCKS
         && header.block_access_list_hash.is_none()
         && !header_is_fresh_for_cold_overlap(header, now_unix)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColdOverlapProbeOutcome {
+    Ready,
+    SupersededOrCancelled,
+}
+
+async fn wait_for_fcu_epoch_change(
+    store: &Store,
+    expected_epoch: u64,
+    rx: &mut ethrex_storage::store::FcuEpochSubscription,
+) {
+    loop {
+        if store.fcu_epoch() != expected_epoch {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Resolves the initial head header for cold overlapped EthrexDB snap sync in two strictly
+/// bounded, immediately cancellable phases:
+/// 1. Missing-header phase (`missing_timeout`, default 20s): fetches the current FCU head header
+///    if `probe` is missing or mismatched.
+/// 2. Aging-checkpoint phase (`aging_timeout`, default 90s from probe start): ONLY when we
+///    already hold a matching aging/stale header AND a live shared sync target is attached,
+///    waits for the consensus client to finish checkpoint catchup and emit a fresh live head,
+///    atomically rebinding `(target, sync_head, probe)` only after fetching the newer header.
+///
+/// Always checks hard supersession / cancellation across both fresh-probe and waited-probe
+/// entry paths so a superseded cycle never launches overlapped staging.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_cold_overlap_probe(
+    store: &Store,
+    peers: &mut PeerHandler,
+    cancel_token: &tokio_util::sync::CancellationToken,
+    target: &mut super::full::SyncTargetGuard,
+    sync_head: &mut H256,
+    probe: &mut Option<BlockHeader>,
+    missing_timeout: Duration,
+    aging_timeout: Duration,
+    retry_interval: Duration,
+) -> Result<ColdOverlapProbeOutcome, SyncError> {
+    let is_hard_superseded = |store: &Store, target: &super::full::SyncTargetGuard| -> bool {
+        cancel_token.is_cancelled()
+            || store.fcu_epoch() != target.target_fcu_epoch
+            || !store.is_snap_sync_active()
+            || target.current_rev_and_head().1.is_zero()
+    };
+
+    let target_epoch = target.target_fcu_epoch;
+    let mut epoch_rx = store.subscribe_fcu_epoch();
+    if is_hard_superseded(store, target) {
+        return Ok(ColdOverlapProbeOutcome::SupersededOrCancelled);
+    }
+
+    let probe_start = tokio::time::Instant::now();
+    let mut attempts = 0usize;
+
+    // Phase 1: Fetch missing/mismatched head header within `missing_timeout` (20s).
+    if probe.as_ref().is_none_or(|h| h.hash() != *sync_head) {
+        let missing_deadline = probe_start
+            .checked_add(missing_timeout)
+            .unwrap_or(probe_start);
+        let mut phase_err: Option<SyncError> = None;
+        let missing_loop = async {
+            loop {
+                if is_hard_superseded(store, target) {
+                    break;
+                }
+                {
+                    let auth_guard = store.lock_fcu().await;
+                    if store.fcu_epoch() == target.target_fcu_epoch
+                        && store.is_snap_sync_active()
+                        && target.is_explicit_fcu_under_fcu_lock(&auth_guard)
+                    {
+                        let (cur_rev, cur_head) = target.current_rev_and_head();
+                        if cur_rev != target.target_rev && !cur_head.is_zero() {
+                            target.rebind_target(cur_rev, cur_head);
+                            *sync_head = cur_head;
+                        }
+                    }
+                }
+                if let Some(hdr) =
+                    fetch_cold_overlap_header(store, peers, *sync_head, &mut attempts).await?
+                {
+                    *probe = Some(hdr);
+                    break;
+                }
+                tokio::time::sleep(retry_interval).await;
+            }
+            Ok::<(), SyncError>(())
+        };
+        tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                return Ok(ColdOverlapProbeOutcome::SupersededOrCancelled);
+            }
+            _ = wait_for_fcu_epoch_change(store, target_epoch, &mut epoch_rx) => {
+                return Ok(ColdOverlapProbeOutcome::SupersededOrCancelled);
+            }
+            _ = tokio::time::sleep_until(missing_deadline) => {}
+            res = missing_loop => {
+                if let Err(err) = res {
+                    phase_err = Some(err);
+                }
+            }
+        }
+        if is_hard_superseded(store, target) {
+            return Ok(ColdOverlapProbeOutcome::SupersededOrCancelled);
+        }
+        if let Some(err) = phase_err {
+            return Err(err);
+        }
+        if probe.as_ref().is_none_or(|h| h.hash() != *sync_head) {
+            info!(
+                %sync_head,
+                attempts,
+                timeout_secs = missing_timeout.as_secs(),
+                "Cold EthrexDB overlap probe did not obtain head header within timeout; falling back to sequential snap"
+            );
+            return Ok(ColdOverlapProbeOutcome::Ready);
+        }
+    }
+
+    // Phase 2: If we hold an aging/stale checkpoint header and a live shared target is attached,
+    // wait up to `aging_timeout` (90s from probe start) for the CL to finish checkpoint sync and
+    // deliver a fresh live tip.
+    if target.has_shared_target()
+        && let Some(ref aging) = *probe
+        && aging.hash() == *sync_head
+        && should_wait_for_fresher_cold_overlap_head(aging, current_unix_time())
+    {
+        let aging_deadline = probe_start
+            .checked_add(aging_timeout)
+            .unwrap_or(probe_start);
+        info!(
+            pivot_number = aging.number,
+            pivot_age_s = current_unix_time().saturating_sub(aging.timestamp),
+            max_wait_secs = aging_timeout.as_secs(),
+            "Cold EthrexDB overlap probe received aging head; waiting for live head"
+        );
+        let mut phase_err: Option<SyncError> = None;
+        let aging_loop = async {
+            loop {
+                if is_hard_superseded(store, target) {
+                    break;
+                }
+                let latest_rev_head = {
+                    let auth_guard = store.lock_fcu().await;
+                    if store.fcu_epoch() == target.target_fcu_epoch
+                        && store.is_snap_sync_active()
+                        && target.is_explicit_fcu_under_fcu_lock(&auth_guard)
+                    {
+                        let (cur_rev, cur_head) = target.current_rev_and_head();
+                        if cur_rev != target.target_rev && !cur_head.is_zero() {
+                            Some((cur_rev, cur_head))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((cur_rev, cur_head)) = latest_rev_head {
+                    if cur_head == *sync_head {
+                        target.rebind_target(cur_rev, cur_head);
+                    } else if let Some(hdr) =
+                        fetch_cold_overlap_header(store, peers, cur_head, &mut attempts).await?
+                    {
+                        let wait_more =
+                            should_wait_for_fresher_cold_overlap_head(&hdr, current_unix_time());
+                        let hdr_number = hdr.number;
+                        let hdr_age_s = current_unix_time().saturating_sub(hdr.timestamp);
+                        // Atomically advance `(target, sync_head, probe)` only after `cur_head`'s
+                        // header is in hand so hitting `aging_deadline` mid-fetch can never leave
+                        // `probe` mismatched with `sync_head`.
+                        target.rebind_target(cur_rev, cur_head);
+                        *sync_head = cur_head;
+                        *probe = Some(hdr);
+                        if !wait_more {
+                            info!(
+                                pivot_number = hdr_number,
+                                pivot_age_s = hdr_age_s,
+                                waited_ms = probe_start.elapsed().as_millis(),
+                                "Cold EthrexDB overlap probe adopted fresh live head"
+                            );
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                tokio::time::sleep(retry_interval).await;
+            }
+            Ok::<(), SyncError>(())
+        };
+        tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                return Ok(ColdOverlapProbeOutcome::SupersededOrCancelled);
+            }
+            _ = wait_for_fcu_epoch_change(store, target_epoch, &mut epoch_rx) => {
+                return Ok(ColdOverlapProbeOutcome::SupersededOrCancelled);
+            }
+            _ = tokio::time::sleep_until(aging_deadline) => {}
+            res = aging_loop => {
+                if let Err(err) = res {
+                    phase_err = Some(err);
+                }
+            }
+        }
+        if is_hard_superseded(store, target) {
+            return Ok(ColdOverlapProbeOutcome::SupersededOrCancelled);
+        }
+        if let Some(err) = phase_err {
+            return Err(err);
+        }
+        if let Some(ref hdr) = *probe
+            && should_wait_for_fresher_cold_overlap_head(hdr, current_unix_time())
+        {
+            info!(
+                pivot_number = hdr.number,
+                pivot_age_s = current_unix_time().saturating_sub(hdr.timestamp),
+                waited_secs = probe_start.elapsed().as_secs(),
+                attempts,
+                "Cold EthrexDB overlap probe did not receive a fresher head within timeout; proceeding with available probe header"
+            );
+        }
+    }
+
+    if is_hard_superseded(store, target) {
+        return Ok(ColdOverlapProbeOutcome::SupersededOrCancelled);
+    }
+    Ok(ColdOverlapProbeOutcome::Ready)
 }
 
 async fn fetch_cold_overlap_header(
@@ -1525,6 +1774,12 @@ pub(crate) async fn sync_cycle_snap_with_target(
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
     target: super::full::SyncTargetGuard,
 ) -> Result<(), SyncError> {
+    if store.is_canonical_wal_sync_pending() {
+        // A prior snap pivot publication committed to RocksDB memtables but failed WAL fsync;
+        // confirm canonical WAL durability before starting any new snap cycle or fallback path.
+        let store_for_wal = store.clone();
+        tokio::task::spawn_blocking(move || store_for_wal.confirm_canonical_wal_sync()).await??;
+    }
     // Require an explicit Engine API FCU matching THIS cycle's target before downloading or
     // checkpointing Snap headers: neither a non-explicit `newPayload` download hint nor a racing
     // explicit FCU for an unrelated competing branch is authorized to drive this cycle's writes.
@@ -1602,181 +1857,22 @@ pub(crate) async fn sync_cycle_snap_with_target(
             .try_exists()
             .map_err(|e| SyncError::FileSystem(format!("check flat staging manifest: {e}")))?;
         if !manifest_exists {
-            let can_receive_fresher_fcu = target.has_shared_target();
-            let needs_overlap_probe = probe.as_ref().is_none_or(|h| {
-                h.hash() != sync_head
-                    || (can_receive_fresher_fcu
-                        && should_wait_for_fresher_cold_overlap_head(h, current_unix_time()))
-            });
-            if needs_overlap_probe {
-                // Re-probe when `probe` was cleared by an advancing FCU revision at startup,
-                // missed while cold peers were still connecting, or holds an already-aging
-                // checkpoint block (e.g. a consensus client's initial finalized checkpoint FCU
-                // ~10–20m old before catching up to the live tip). Adopting normal same-epoch
-                // advancing FCUs along the way lets cold EthrexDB snap sync start on a fresh
-                // live pivot instead of expiring mid-accounts or falling back to sequential snap.
-                // The deadline is established BEFORE the very first DB/FCU lookup and the ENTIRE
-                // probe loop runs inside ONE `sleep_until(probe_deadline)` raced against
-                // `cancel_token` (returning immediately on cancellation, P1-2).
-                const OVERLAP_REPROBE_MAX_WALL_TIME: Duration = Duration::from_secs(20);
-                const OVERLAP_REPROBE_RETRY_INTERVAL: Duration = Duration::from_millis(500);
-                let probe_start = tokio::time::Instant::now();
-                let probe_deadline = probe_start
-                    .checked_add(OVERLAP_REPROBE_MAX_WALL_TIME)
-                    .unwrap_or(probe_start);
-                let mut attempts = 0usize;
-                let mut logged_waiting_for_fresh = false;
-                let probe_loop = async {
-                    loop {
-                        if cancel_token.is_cancelled()
-                            || store.fcu_epoch() != target.target_fcu_epoch
-                            || !store.is_snap_sync_active()
-                        {
-                            break;
-                        }
-                        let latest_rev_head = {
-                            let auth_guard = store.lock_fcu().await;
-                            if store.fcu_epoch() == target.target_fcu_epoch
-                                && store.is_snap_sync_active()
-                                && target.is_explicit_fcu_under_fcu_lock(&auth_guard)
-                            {
-                                let (cur_rev, cur_head) = target.current_rev_and_head();
-                                if cur_rev != target.target_rev && !cur_head.is_zero() {
-                                    Some((cur_rev, cur_head))
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        };
-
-                        let have_matching_probe =
-                            probe.as_ref().is_some_and(|h| h.hash() == sync_head);
-                        if !have_matching_probe {
-                            if let Some((cur_rev, cur_head)) = latest_rev_head {
-                                target.rebind_target(cur_rev, cur_head);
-                                sync_head = cur_head;
-                            }
-                            if let Some(hdr) =
-                                fetch_cold_overlap_header(&store, peers, sync_head, &mut attempts)
-                                    .await?
-                            {
-                                let wait_for_fresh = can_receive_fresher_fcu
-                                    && should_wait_for_fresher_cold_overlap_head(
-                                        &hdr,
-                                        current_unix_time(),
-                                    );
-                                probe = Some(hdr);
-                                if !wait_for_fresh {
-                                    break;
-                                }
-                                if !logged_waiting_for_fresh && let Some(ref aging) = probe {
-                                    logged_waiting_for_fresh = true;
-                                    info!(
-                                        pivot_number = aging.number,
-                                        pivot_age_s =
-                                            current_unix_time().saturating_sub(aging.timestamp),
-                                        max_wait_secs = OVERLAP_REPROBE_MAX_WALL_TIME.as_secs(),
-                                        "Cold EthrexDB overlap probe received aging head; waiting briefly for live head"
-                                    );
-                                }
-                            }
-                        } else {
-                            if !logged_waiting_for_fresh && let Some(ref aging) = probe {
-                                logged_waiting_for_fresh = true;
-                                info!(
-                                    pivot_number = aging.number,
-                                    pivot_age_s =
-                                        current_unix_time().saturating_sub(aging.timestamp),
-                                    max_wait_secs = OVERLAP_REPROBE_MAX_WALL_TIME.as_secs(),
-                                    "Cold EthrexDB overlap probe received aging head; waiting briefly for live head"
-                                );
-                            }
-                            if let Some((cur_rev, cur_head)) = latest_rev_head {
-                                if cur_head == sync_head {
-                                    target.rebind_target(cur_rev, cur_head);
-                                } else if let Some(hdr) = fetch_cold_overlap_header(
-                                    &store,
-                                    peers,
-                                    cur_head,
-                                    &mut attempts,
-                                )
-                                .await?
-                                {
-                                    let wait_for_fresh = can_receive_fresher_fcu
-                                        && should_wait_for_fresher_cold_overlap_head(
-                                            &hdr,
-                                            current_unix_time(),
-                                        );
-                                    let hdr_number = hdr.number;
-                                    let hdr_age_s =
-                                        current_unix_time().saturating_sub(hdr.timestamp);
-                                    // Atomically advance `(target, sync_head, probe)` only after
-                                    // `cur_head`'s header is in hand so hitting `probe_deadline`
-                                    // mid-fetch can never leave `probe` mismatched with `sync_head`.
-                                    target.rebind_target(cur_rev, cur_head);
-                                    sync_head = cur_head;
-                                    probe = Some(hdr);
-                                    if !wait_for_fresh {
-                                        info!(
-                                            pivot_number = hdr_number,
-                                            pivot_age_s = hdr_age_s,
-                                            waited_ms = probe_start.elapsed().as_millis(),
-                                            "Cold EthrexDB overlap probe adopted fresh live head"
-                                        );
-                                        break;
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
-                        tokio::time::sleep(OVERLAP_REPROBE_RETRY_INTERVAL).await;
-                    }
-                    Ok::<(), SyncError>(())
-                };
-                let mut cancelled_during_probe = false;
-                let mut probe_err: Option<SyncError> = None;
-                tokio::select! {
-                    biased;
-                    _ = cancel_token.cancelled() => {
-                        cancelled_during_probe = true;
-                    }
-                    _ = tokio::time::sleep_until(probe_deadline) => {}
-                    res = probe_loop => {
-                        if let Err(err) = res {
-                            probe_err = Some(err);
-                        }
-                    }
-                }
-                if cancelled_during_probe
-                    || cancel_token.is_cancelled()
-                    || store.fcu_epoch() != target.target_fcu_epoch
-                    || !store.is_snap_sync_active()
-                    || target.current_rev_and_head().1.is_zero()
-                {
-                    return Ok(());
-                }
-                if let Some(err) = probe_err {
-                    return Err(err);
-                }
-                if probe.as_ref().is_none_or(|h| h.hash() != sync_head) {
-                    info!(
-                        %sync_head,
-                        attempts,
-                        "Cold EthrexDB overlap probe did not obtain head header within 20s; falling back to sequential snap"
-                    );
-                } else if let Some(ref hdr) = probe
-                    && can_receive_fresher_fcu
-                    && should_wait_for_fresher_cold_overlap_head(hdr, current_unix_time())
-                {
-                    info!(
-                        pivot_number = hdr.number,
-                        pivot_age_s = current_unix_time().saturating_sub(hdr.timestamp),
-                        attempts,
-                        "Cold EthrexDB overlap probe did not receive a fresher head within 20s; proceeding with available probe header"
-                    );
-                }
+            if matches!(
+                resolve_cold_overlap_probe(
+                    &store,
+                    peers,
+                    &cancel_token,
+                    &mut target,
+                    &mut sync_head,
+                    &mut probe,
+                    OVERLAP_REPROBE_MAX_WALL_TIME,
+                    OVERLAP_AGING_CHECKPOINT_WAIT_MAX_WALL_TIME,
+                    OVERLAP_REPROBE_RETRY_INTERVAL,
+                )
+                .await?,
+                ColdOverlapProbeOutcome::SupersededOrCancelled
+            ) {
+                return Ok(());
             }
             if let Some(head) = probe.filter(|h| eligible_probe(h, sync_head)) {
                 let published = run_overlapped_snap_cycle_with_target(
@@ -1878,7 +1974,7 @@ pub(crate) fn can_fallback_to_full_sync(
     target_height: u64,
     force_snap_recovery: bool,
 ) -> Result<bool, SyncError> {
-    if force_snap_recovery {
+    if force_snap_recovery || store.is_canonical_wal_sync_pending() {
         return Ok(false);
     }
     if sync_head_has_available_state_base(store, anchor_hash)? {
@@ -2056,8 +2152,26 @@ async fn sequential_snap(
                         recovery_active,
                     )?);
         if can_fallback {
+            if store.is_canonical_wal_sync_pending() {
+                // A prior snap pivot publication committed to RocksDB memtables but failed WAL
+                // fsync; confirm WAL durability before discarding staging or reopening FullSync.
+                let store_for_wal = store.clone();
+                tokio::task::spawn_blocking(move || store_for_wal.confirm_canonical_wal_sync())
+                    .await??;
+            }
             if store.is_inline_merkle_v2() && store.get_latest_block_number()? > 0 {
-                cleanup_scratch_dir(&datadir.join(FLAT_STAGING_DIR_NAME)).await;
+                let staging_dir = datadir.join(FLAT_STAGING_DIR_NAME);
+                if let Err(err) = crate::sync::flat_staging::retire_and_delete_staging_dir_async(
+                    staging_dir,
+                    cancel_token.clone(),
+                )
+                .await
+                {
+                    warn!(
+                        error = %err,
+                        "Failed to retire snap1_flat_staging during local-head FullSync fallback"
+                    );
+                }
             }
             {
                 let _fcu_guard = store.lock_fcu().await;
@@ -3130,7 +3244,11 @@ async fn snap_sync_with_history(
     // P0 #2: On EthrexDB (`is_inline_merkle_v2()`), bypass `snap1_trie_scratch` RocksDB
     // completely and run direct 16-shard flat-state staging -> single-pass EthrexDB v6 bulk load!
     if store.is_inline_merkle_v2() {
-        cleanup_scratch_dir(&datadir.join("snap1_trie_scratch")).await;
+        cleanup_scratch_dir(
+            &datadir.join("snap1_trie_scratch"),
+            target.cancel_token().clone(),
+        )
+        .await;
         return snap1_ethrexdb_direct_sync(
             peers,
             store,
@@ -3218,9 +3336,9 @@ fn log_snap_sync_complete_telemetry(
     );
 }
 
-async fn cleanup_scratch_dir(dir: &Path) {
-    if dir.exists()
-        && let Err(e) = async_fs::remove_dir_all(dir).await
+async fn cleanup_scratch_dir(dir: &Path, cancel: tokio_util::sync::CancellationToken) {
+    if let Err(e) =
+        crate::sync::remove_dir_under_cycle_barrier_cancellable(dir.to_path_buf(), cancel).await
     {
         warn!(path = %dir.display(), error = %e, "Failed to remove snap/1 trie scratch directory");
     }
@@ -3455,12 +3573,23 @@ async fn snap1_ethrexdb_direct_sync(
     let has_pending_history = pending.is_some();
 
     let open_guard = snap_cycle_barrier(datadir).read_owned().await;
+    let open_cancel = target.cancel_token().clone();
     let (staging, resumed_progress) = tokio::task::spawn_blocking(move || {
         let _guard = open_guard;
         if has_pending_history {
-            Ok::<_, SyncError>((Arc::new(SnapFlatStaging::open_fresh(staging_dir)?), None))
+            Ok::<_, SyncError>((
+                Arc::new(SnapFlatStaging::open_fresh_cancellable(
+                    staging_dir,
+                    &open_cancel,
+                )?),
+                None,
+            ))
         } else {
-            let (st, prog) = SnapFlatStaging::open_or_resume(staging_dir, genesis_hash)?;
+            let (st, prog) = SnapFlatStaging::open_or_resume_cancellable(
+                staging_dir,
+                genesis_hash,
+                &open_cancel,
+            )?;
             Ok((Arc::new(st), prog))
         }
     })
@@ -5414,10 +5543,30 @@ async fn snap1_ethrexdb_direct_sync(
     // P2-3: Centralized staging lifecycle cleanup after all local writers, index builders, and
     // `bg_codes` have drained — destroys staging on publication, corruption, OR ANY error exit
     // before a resumable `manifest.bin` was committed, while preserving committed generations.
-    if destroy_staging_on_exit || (body_res.is_err() && !manifest_saved) {
+    // Also retire obsolete staging if canonical publication + WAL sync already succeeded and
+    // reopened Full execution, even when a subsequent post-publication metadata WAL sync failed.
+    let canonical_already_published = matches!(body_res, Ok(true))
+        || (!store.is_canonical_wal_sync_pending()
+            && !store.is_snap_sync_active()
+            && store.get_latest_block_number().unwrap_or(0) >= pivot_header.number);
+    if destroy_staging_on_exit
+        || canonical_already_published
+        || (body_res.is_err() && !manifest_saved)
+    {
+        let retire_async = canonical_already_published;
         match Arc::try_unwrap(staging) {
             Ok(st) => {
-                if let Err(err) = st.destroy().await {
+                // On successful publication, atomically rename `snap1_flat_staging` aside (< 1ms)
+                // and delete the 130+ GiB retired staging directory in a bounded, shutdown-
+                // cancellable background task so live FullSync catchup starts immediately. On
+                // error/corruption exits, destroy synchronously (still shutdown-cancellable) so
+                // disk space is reclaimed before retrying.
+                let res = if retire_async {
+                    st.destroy_async(target.cancel_token().clone()).await
+                } else {
+                    st.destroy_cancellable(target.cancel_token().clone()).await
+                };
+                if let Err(err) = res {
                     warn!(error = %err, "Failed to delete snap1_flat_staging during cleanup");
                 }
             }
@@ -6408,20 +6557,29 @@ async fn snap2_sync(
         &mut code_hash_collector,
         datadir,
         diagnostics,
+        target.cancel_token(),
     )
     .await
     {
         Ok(pivot_header) => pivot_header,
-        Err(err) => return Err(discard_partial_state(flat, datadir, err).await),
+        Err(err) => {
+            return Err(discard_partial_state(flat, datadir, target.cancel_token(), err).await);
+        }
     };
 
     // Derive mandatory missing bytecodes strictly from the final caught-up `flat` state so
     // obsolete or cleared code hashes (e.g. cleared EIP-7702 delegations from earlier pivots)
     // accumulated during download can never stall bytecode fetching indefinitely.
-    if let Err(err) =
-        populate_mandatory_flat_code_hashes(store, &flat, &mut code_hash_collector, datadir).await
+    if let Err(err) = populate_mandatory_flat_code_hashes(
+        store,
+        &flat,
+        &mut code_hash_collector,
+        datadir,
+        target.cancel_token(),
+    )
+    .await
     {
-        return Err(discard_partial_state(flat, datadir, err).await);
+        return Err(discard_partial_state(flat, datadir, target.cancel_token(), err).await);
     }
 
     if store.is_inline_merkle_v2() {
@@ -6440,10 +6598,12 @@ async fn snap2_sync(
         )
         .await
         {
-            return Err(discard_partial_state(flat, datadir, err).await);
+            return Err(discard_partial_state(flat, datadir, target.cancel_token(), err).await);
         }
-        if let Err(err) = verify_flat_bytecodes_present(store, &flat, datadir).await {
-            return Err(discard_partial_state(flat, datadir, err).await);
+        if let Err(err) =
+            verify_flat_bytecodes_present(store, &flat, datadir, target.cancel_token()).await
+        {
+            return Err(discard_partial_state(flat, datadir, target.cancel_token(), err).await);
         }
 
         let Some((validated, validate_ms)) = preauthorize_ethrexdb_snap_pivot(
@@ -6456,23 +6616,46 @@ async fn snap2_sync(
         )
         .await?
         else {
-            let _ = flat.destroy().await;
+            let _ = flat
+                .destroy_cancellable(target.cancel_token().clone())
+                .await;
             return Ok(false);
         };
 
         diagnostics.write().await.current_phase = "snap2_reconstruction".to_string();
         *METRICS.heal_start_time.lock().await = Some(SystemTime::now());
+        if target.cancel_token().is_cancelled() {
+            return Err(discard_partial_state(
+                flat,
+                datadir,
+                target.cancel_token(),
+                SyncError::TargetSuperseded,
+            )
+            .await);
+        }
         let staged_pivot = {
             let _rebuild_timer = SNAP_TELEMETRY.time_rebuild();
-            match reconstruct_and_stage_ethrexdb_pivot(store, &flat, &pivot_header, datadir).await {
+            match reconstruct_and_stage_ethrexdb_pivot(
+                store,
+                &flat,
+                &pivot_header,
+                datadir,
+                target.cancel_token(),
+            )
+            .await
+            {
                 Ok(staged) => staged,
-                Err(err) => return Err(discard_partial_state(flat, datadir, err).await),
+                Err(err) => {
+                    return Err(
+                        discard_partial_state(flat, datadir, target.cancel_token(), err).await,
+                    );
+                }
             }
         };
         *METRICS.heal_end_time.lock().await = Some(SystemTime::now());
         diagnostics.write().await.snap2_reconstructed_block = Some(pivot_header.number);
 
-        let published = publish_ethrexdb_snap_pivot_if_current(
+        let pub_res = publish_ethrexdb_snap_pivot_if_current(
             store,
             Some(peers),
             target,
@@ -6485,31 +6668,62 @@ async fn snap2_sync(
             true,
             Some(staged_pivot),
         )
-        .await?;
-        if published {
-            blockchain.clear_flat_state_cache();
-            flat.destroy().await?;
-            log_snap_sync_complete_telemetry("snap/2", &telemetry_start, sync_start.elapsed());
-        } else {
-            let _ = flat.destroy().await;
+        .await;
+        match pub_res {
+            Ok(true) => {
+                blockchain.clear_flat_state_cache();
+                flat.destroy_cancellable(target.cancel_token().clone())
+                    .await?;
+                log_snap_sync_complete_telemetry("snap/2", &telemetry_start, sync_start.elapsed());
+                return Ok(true);
+            }
+            Ok(false) => {
+                let _ = flat
+                    .destroy_cancellable(target.cancel_token().clone())
+                    .await;
+                return Ok(false);
+            }
+            Err(err) => {
+                if !store.is_canonical_wal_sync_pending() && !store.is_snap_sync_active() {
+                    let _ = flat
+                        .destroy_cancellable(target.cancel_token().clone())
+                        .await;
+                }
+                return Err(err);
+            }
         }
-        return Ok(published);
     }
 
     diagnostics.write().await.current_phase = "snap2_reconstruction".to_string();
     *METRICS.heal_start_time.lock().await = Some(SystemTime::now());
+    if target.cancel_token().is_cancelled() {
+        return Err(discard_partial_state(
+            flat,
+            datadir,
+            target.cancel_token(),
+            SyncError::TargetSuperseded,
+        )
+        .await);
+    }
     {
         let _rebuild_timer = SNAP_TELEMETRY.time_rebuild();
-        if let Err(err) =
-            reconstruct_and_verify_staged_pivot(store, &flat, &pivot_header, datadir).await
+        if let Err(err) = reconstruct_and_verify_staged_pivot(
+            store,
+            &flat,
+            &pivot_header,
+            datadir,
+            target.cancel_token(),
+        )
+        .await
         {
-            return Err(discard_partial_state(flat, datadir, err).await);
+            return Err(discard_partial_state(flat, datadir, target.cancel_token(), err).await);
         }
     }
     *METRICS.heal_end_time.lock().await = Some(SystemTime::now());
     diagnostics.write().await.snap2_reconstructed_block = Some(pivot_header.number);
 
-    flat.destroy().await?;
+    flat.destroy_cancellable(target.cancel_token().clone())
+        .await?;
     blockchain.clear_flat_state_cache();
 
     let published = finish_snap_sync(
@@ -6540,17 +6754,23 @@ async fn snap2_sync(
 /// leaves for accounts that no longer exist, which no later check would catch:
 /// the frontier would have moved past them, so the access lists that deleted
 /// them are never applied again.
-async fn discard_partial_state(flat: FlatState, datadir: &Path, err: SyncError) -> SyncError {
+async fn discard_partial_state(
+    flat: FlatState,
+    datadir: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
+    err: SyncError,
+) -> SyncError {
     warn!("snap/2 sync failed ({err}); discarding partial state and restarting");
-    if let Err(cleanup) = flat.destroy().await {
+    if let Err(cleanup) = flat.destroy_cancellable(cancel.clone()).await {
         error!("failed to discard the snap/2 flat state: {cleanup}");
     }
     for dir in [
         get_account_state_snapshots_dir(datadir),
         get_account_storages_snapshots_dir(datadir),
     ] {
-        if dir.exists()
-            && let Err(cleanup) = async_fs::remove_dir_all(&dir).await
+        if let Err(cleanup) =
+            crate::sync::remove_dir_under_cycle_barrier_cancellable(dir.clone(), cancel.clone())
+                .await
         {
             error!("failed to discard {dir:?}: {cleanup}");
         }
@@ -6623,9 +6843,11 @@ async fn finish_snap_sync_inner(
         *METRICS.bytecode_download_end_time.lock().await = Some(SystemTime::now());
     }
     store.flush_all_cfs()?;
-    if code_hashes_dir.exists() {
-        async_fs::remove_dir_all(&code_hashes_dir).await?;
-    }
+    crate::sync::remove_dir_under_cycle_barrier_cancellable(
+        code_hashes_dir,
+        target.cancel_token().clone(),
+    )
+    .await?;
 
     debug_assert!(validate_bytecodes(store.clone(), pivot_header.state_root));
 
@@ -7347,16 +7569,27 @@ async fn populate_mandatory_flat_code_hashes(
     flat: &FlatState,
     code_hash_collector: &mut CodeHashCollector,
     datadir: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<(), SyncError> {
+    if cancel.is_cancelled() {
+        return Err(SyncError::TargetSuperseded);
+    }
     code_hash_collector.clear_spilled().await?;
+    if cancel.is_cancelled() {
+        return Err(SyncError::TargetSuperseded);
+    }
     let cycle_guard = super::snap_cycle_barrier(datadir).read_owned().await;
     let store_clone = store.clone();
     let flat_clone = flat.clone();
+    let cancel_clone = cancel.clone();
     let missing_codes = tokio::task::spawn_blocking(move || -> Result<Vec<H256>, SyncError> {
         let _guard = cycle_guard;
         let mut missing = Vec::new();
         let mut seen = HashSet::new();
-        for entry in flat_clone.iter_accounts() {
+        for (idx, entry) in flat_clone.iter_accounts().enumerate() {
+            if idx & 4095 == 0 && cancel_clone.is_cancelled() {
+                return Err(SyncError::TargetSuperseded);
+            }
             let (_account_hash, encoded) = entry?;
             let account = AccountState::decode(&encoded)?;
             if account.code_hash != *EMPTY_KECCAK_HASH
@@ -7366,11 +7599,20 @@ async fn populate_mandatory_flat_code_hashes(
                 missing.push(account.code_hash);
             }
         }
+        if cancel_clone.is_cancelled() {
+            return Err(SyncError::TargetSuperseded);
+        }
         Ok(missing)
     })
     .await??;
-    for code_hash in missing_codes {
+    for (idx, code_hash) in missing_codes.into_iter().enumerate() {
+        if idx & 4095 == 0 && cancel.is_cancelled() {
+            return Err(SyncError::TargetSuperseded);
+        }
         code_hash_collector.add(code_hash);
+    }
+    if cancel.is_cancelled() {
+        return Err(SyncError::TargetSuperseded);
     }
     Ok(())
 }
@@ -7382,14 +7624,22 @@ async fn verify_flat_bytecodes_present(
     store: &Store,
     flat: &FlatState,
     datadir: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<(), SyncError> {
+    if cancel.is_cancelled() {
+        return Err(SyncError::TargetSuperseded);
+    }
     let cycle_guard = super::snap_cycle_barrier(datadir).read_owned().await;
     let store = store.clone();
     let flat = flat.clone();
+    let cancel_clone = cancel.clone();
     tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
         let _guard = cycle_guard;
         let verified = VerifiedCodeSet::new();
-        for entry in flat.iter_accounts() {
+        for (idx, entry) in flat.iter_accounts().enumerate() {
+            if idx & 4095 == 0 && cancel_clone.is_cancelled() {
+                return Err(SyncError::TargetSuperseded);
+            }
             let (account_hash, encoded) = entry?;
             let account = AccountState::decode(&encoded)?;
             if account.code_hash != *EMPTY_KECCAK_HASH && !verified.contains(&account.code_hash) {
@@ -7402,9 +7652,16 @@ async fn verify_flat_bytecodes_present(
                 verified.insert(account.code_hash);
             }
         }
+        if cancel_clone.is_cancelled() {
+            return Err(SyncError::TargetSuperseded);
+        }
         Ok(())
     })
-    .await?
+    .await??;
+    if cancel.is_cancelled() {
+        return Err(SyncError::TargetSuperseded);
+    }
+    Ok(())
 }
 
 fn exceeds_max_reorg_depth_contiguous(
@@ -7600,10 +7857,31 @@ pub(super) async fn publish_ethrexdb_snap_pivot_if_current(
     let pivot_hash = pivot_header.hash();
     let pivot_state_root = pivot_header.state_root;
     let cleanup_handles = block_sync_state.publication_cleanup.clone();
+    let cleanup_handles_retry = cleanup_handles.clone();
+    let canonical_wal_synced = Arc::new(AtomicBool::new(false));
+    let canonical_wal_synced_cb = Arc::clone(&canonical_wal_synced);
     let store_for_cb = store.clone();
     let on_commit_finished: Option<Box<dyn FnOnce(bool) + Send + 'static>> = Some(Box::new(
         move |succeeded| {
             if succeeded {
+                // Separate mandatory canonical WAL durability (~1 ms `fdatasync`) from
+                // best-effort manifest cleanup: confirm RocksDB's canonical pivot commit is
+                // power-loss durable BEFORE finalizing the manifest or reopening Full execution.
+                let deferred_manifest =
+                    complete_v2_manifest.then_some((pivot_num, pivot_hash, pivot_state_root));
+                match store_for_cb.confirm_canonical_wal_sync_with_manifest(deferred_manifest) {
+                    Ok(()) => {
+                        canonical_wal_synced_cb.store(true, Ordering::Release);
+                    }
+                    Err(err) => {
+                        error!(
+                            pivot = pivot_num,
+                            error = %err,
+                            "Post-commit RocksDB sync_wal failed under fcu_guard; deferring Full execution reopen until WAL durability is confirmed"
+                        );
+                        return;
+                    }
+                }
                 // Finalize the pivot-installation manifest INSIDE the cancellation-safe commit
                 // callback while `fcu_guard` is still held and BEFORE reopening Full execution so
                 // a concurrent head advancement can never race manifest finalization (P2-2).
@@ -7617,7 +7895,7 @@ pub(super) async fn publish_ethrexdb_snap_pivot_if_current(
                     warn!(
                         pivot = pivot_num,
                         error = %err,
-                        "Post-commit complete_pivot_installation failed under fcu_guard (pivot already published; startup/checkpoint reconciliation will clean up)"
+                        "Post-commit complete_pivot_installation failed under fcu_guard (canonical WAL already synced; startup/checkpoint reconciliation will clean up)"
                     );
                 }
                 if let Some((snap_enabled, snap_recovery, blockchain)) = cleanup_handles {
@@ -7644,6 +7922,28 @@ pub(super) async fn publish_ethrexdb_snap_pivot_if_current(
             on_commit_finished,
         )
         .await?;
+    if !canonical_wal_synced.load(Ordering::Acquire) {
+        // Retry mandatory WAL sync + deferred manifest reconciliation + recovery flag teardown
+        // inside ONE serialized, cancellation-safe blocking task (`finalize_pending_canonical_wal`)
+        // so concurrent retries never race and dropping this future mid-retry cannot clear the
+        // latch while leaving manifest/recovery state undone.
+        let store_for_wal = store.clone();
+        let deferred_manifest =
+            complete_v2_manifest.then_some((pivot_num, pivot_hash, pivot_state_root));
+        tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
+            let _ = store_for_wal.finalize_pending_canonical_wal(deferred_manifest, || {
+                if let Some((snap_enabled, snap_recovery, blockchain)) = cleanup_handles_retry {
+                    snap_recovery.store(false, Ordering::Release);
+                    snap_enabled.store(false, Ordering::Release);
+                    store_for_wal.set_snap_sync_active(false);
+                    blockchain.set_state_sync_active(false);
+                    blockchain.set_state_sync_needs_trie_nodes(false);
+                }
+            })?;
+            Ok(())
+        })
+        .await??;
+    }
     let fcu_ms = u64::try_from(fcu_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
     info!(
         pivot = pivot_header.number,
@@ -7654,7 +7954,8 @@ pub(super) async fn publish_ethrexdb_snap_pivot_if_current(
     );
 
     // Best-effort post-publication maintenance: clear any remaining ancestor stash markers,
-    // update earliest body frontier, flush RocksDB, and clean up code hash scratch dir.
+    // update earliest body frontier, sync RocksDB WAL, schedule async CF SST flush, and clean up
+    // code hash scratch dir.
     for hash in stashed_ancestors_to_clear {
         if let Err(err) = store.clear_stashed_accepted_block(hash) {
             warn!(%hash, "Post-snap ancestor stash clear failed (pivot already published): {err}");
@@ -7677,14 +7978,24 @@ pub(super) async fn publish_ethrexdb_snap_pivot_if_current(
             warn!("Post-snap frontier reconciliation failed (pivot already published): {err}");
         }
     }
-    if store.is_inline_merkle_v2()
-        && let Err(err) = store.flush_all_cfs()
+    // Fsync RocksDB WAL (~1 ms) after post-publication metadata updates so `earliest_block_number`
+    // and cleared ancestor stashes are guaranteed durable before reporting success or spawning
+    // asynchronous SST materialization.
     {
-        warn!("Post-snap RocksDB flush failed (pivot already published): {err}");
+        let store_for_wal = store.clone();
+        tokio::task::spawn_blocking(move || store_for_wal.sync_wal()).await??;
+    }
+    if store.is_inline_merkle_v2()
+        && let Err(err) = store.spawn_background_flush_all_cfs()
+    {
+        warn!("Post-snap background RocksDB flush spawn failed (pivot already WAL-durable): {err}");
     }
     let code_hashes_dir = get_code_hashes_snapshots_dir(datadir);
-    if code_hashes_dir.exists()
-        && let Err(err) = async_fs::remove_dir_all(&code_hashes_dir).await
+    if let Err(err) = crate::sync::remove_dir_under_cycle_barrier_cancellable(
+        code_hashes_dir,
+        target.cancel_token().clone(),
+    )
+    .await
     {
         warn!("Post-snap code_hashes_dir cleanup failed (pivot already published): {err}");
     }
@@ -8639,7 +8950,10 @@ async fn insert_accounts(
         tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
             let _cycle_guard = guard;
             if !cancel_inner.load(Ordering::Acquire) {
-                std::fs::remove_dir_all(&snap_dir).map_err(|e| {
+                ethrex_storage::remove_dir_all_cancellable_nofollow(&snap_dir, || {
+                    cancel_inner.load(Ordering::Acquire)
+                })
+                .map_err(|e| {
                     SyncError::Store(StoreError::Custom(format!(
                         "failed to remove account state snapshots dir: {e}"
                     )))
@@ -8721,12 +9035,18 @@ async fn insert_accounts(
             return Err(err);
         }
         if !cancel_inner.load(Ordering::Acquire) {
-            std::fs::remove_dir_all(&snap_dir).map_err(|e| {
+            ethrex_storage::remove_dir_all_cancellable_nofollow(&snap_dir, || {
+                cancel_inner.load(Ordering::Acquire)
+            })
+            .map_err(|e| {
                 SyncError::Store(StoreError::Custom(format!(
                     "failed to remove account state snapshots dir: {e}"
                 )))
             })?;
-            std::fs::remove_dir_all(&temp_dir).map_err(|e| {
+            ethrex_storage::remove_dir_all_cancellable_nofollow(&temp_dir, || {
+                cancel_inner.load(Ordering::Acquire)
+            })
+            .map_err(|e| {
                 SyncError::Store(StoreError::Custom(format!(
                     "failed to remove rocksdb temp accounts dir: {e}"
                 )))
@@ -10002,6 +10322,299 @@ mod block_sync_state_tests {
             resolve_pivot_fcu_head(&peers, H256::zero()),
             live_head,
             "shared_sync_target must never be clobbered by the zero legacy latest_fcu_head mutex"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_cold_overlap_probe_adopts_fresh_head_falls_back_on_timeout_and_honors_cancel_and_epoch()
+     {
+        use crate::network::P2PContext;
+        use crate::peer_table::PeerTableServer;
+        use crate::rlpx::initiator::RLPxInitiator;
+        use crate::sync::full::SyncTargetGuard;
+        use crate::sync_manager::SyncTargetState;
+        use crate::types::{NetworkConfig, Node};
+        use crate::utils::public_key_from_signing_key;
+        use bytes::Bytes;
+        use ethrex_common::types::Genesis;
+        use std::net::Ipv4Addr;
+        use tokio_util::sync::CancellationToken;
+        use tokio_util::task::TaskTracker;
+
+        let mut store = Store::new("", EngineType::InMemory).expect("store");
+        store
+            .add_initial_state(Genesis::default())
+            .await
+            .expect("genesis");
+        let genesis = store.get_block_header(0).unwrap().unwrap();
+        let now = current_unix_time();
+        let aging_ckpt = BlockHeader {
+            parent_hash: genesis.hash(),
+            number: (*MIN_FULL_BLOCKS).saturating_add(100),
+            state_root: genesis.state_root,
+            timestamp: now.saturating_sub(COLD_OVERLAP_PREFERRED_FRESH_AGE_SECS + 600),
+            extra_data: Bytes::from(vec![0xaa]),
+            ..Default::default()
+        };
+        let fresh_tip = BlockHeader {
+            parent_hash: aging_ckpt.hash(),
+            number: aging_ckpt.number + 1,
+            state_root: genesis.state_root,
+            timestamp: now.saturating_sub(12),
+            extra_data: Bytes::from(vec![0xbb]),
+            ..Default::default()
+        };
+        store
+            .add_block_headers(vec![aging_ckpt.clone(), fresh_tip.clone()])
+            .await
+            .expect("seed headers");
+        store.set_snap_sync_active(true);
+
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let node = Node::new(
+            Ipv4Addr::LOCALHOST.into(),
+            30303,
+            30303,
+            public_key_from_signing_key(&signer),
+        );
+        let table = PeerTableServer::spawn(node.node_id(), 10, store.clone());
+        let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
+        let ctx = P2PContext::new(
+            node.clone(),
+            NetworkConfig::from_node(&node),
+            TaskTracker::new(),
+            signer,
+            table.clone(),
+            store.clone(),
+            blockchain,
+            "ethrex/cold-overlap-probe-test".into(),
+            None,
+            1000,
+            100.0,
+        )
+        .expect("ctx");
+        let initiator = RLPxInitiator::spawn(ctx);
+        let mut peers = PeerHandler::new(table, initiator);
+
+        let epoch = store.fcu_epoch();
+
+        // 1. Aging checkpoint waits for fresh live head arriving mid-window and adopts it cleanly.
+        let shared = Arc::new(arc_swap::ArcSwap::from_pointee(SyncTargetState {
+            rev: 1,
+            epoch,
+            head: aging_ckpt.hash(),
+            is_explicit_fcu: true,
+        }));
+        let mut target =
+            SyncTargetGuard::with_shared_target(epoch, 1, aging_ckpt.hash(), true, shared.clone());
+        let mut sync_head = aging_ckpt.hash();
+        let mut probe = Some(aging_ckpt.clone());
+        let cancel = CancellationToken::new();
+        let shared_adv = shared.clone();
+        let fresh_hash = fresh_tip.hash();
+        let adv_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            shared_adv.store(Arc::new(SyncTargetState {
+                rev: 2,
+                epoch,
+                head: fresh_hash,
+                is_explicit_fcu: true,
+            }));
+        });
+        let t0 = Instant::now();
+        let out = resolve_cold_overlap_probe(
+            &store,
+            &mut peers,
+            &cancel,
+            &mut target,
+            &mut sync_head,
+            &mut probe,
+            Duration::from_millis(80),
+            Duration::from_secs(2),
+            Duration::from_millis(15),
+        )
+        .await
+        .expect("adopt fresh head");
+        adv_task.await.expect("adv task");
+        assert_eq!(out, ColdOverlapProbeOutcome::Ready);
+        assert_eq!(sync_head, fresh_tip.hash());
+        assert_eq!(
+            probe.as_ref().map(BlockHeader::hash),
+            Some(fresh_tip.hash())
+        );
+        assert_eq!(target.target_rev, 2);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "must return immediately once fresh live head arrives"
+        );
+
+        // 2. When no fetchable fresh head arrives before `aging_timeout`, keeps `(target, sync_head, probe)`
+        //    consistent and falls back cleanly to the valid aging probe header.
+        let shared_2 = Arc::new(arc_swap::ArcSwap::from_pointee(SyncTargetState {
+            rev: 10,
+            epoch,
+            head: aging_ckpt.hash(),
+            is_explicit_fcu: true,
+        }));
+        let mut target_2 = SyncTargetGuard::with_shared_target(
+            epoch,
+            10,
+            aging_ckpt.hash(),
+            true,
+            shared_2.clone(),
+        );
+        let mut sync_head_2 = aging_ckpt.hash();
+        let mut probe_2 = Some(aging_ckpt.clone());
+        // Simulate an unfetchable replacement FCU arriving right before deadline.
+        shared_2.store(Arc::new(SyncTargetState {
+            rev: 11,
+            epoch,
+            head: H256::from_low_u64_be(0xdead_0001),
+            is_explicit_fcu: true,
+        }));
+        let out_2 = resolve_cold_overlap_probe(
+            &store,
+            &mut peers,
+            &cancel,
+            &mut target_2,
+            &mut sync_head_2,
+            &mut probe_2,
+            Duration::from_millis(40),
+            Duration::from_millis(120),
+            Duration::from_millis(20),
+        )
+        .await
+        .expect("timeout fallback");
+        assert_eq!(out_2, ColdOverlapProbeOutcome::Ready);
+        assert_eq!(sync_head_2, aging_ckpt.hash());
+        assert_eq!(target_2.target_rev, 10);
+        assert_eq!(target_2.target_head, aging_ckpt.hash());
+        assert_eq!(
+            probe_2.as_ref().map(BlockHeader::hash),
+            Some(aging_ckpt.hash()),
+            "probe, sync_head, and target must stay consistent when unfetchable FCU times out"
+        );
+
+        // 3. Cancellation exits aging wait promptly (strictly under retry interval / timeout).
+        let cancel_3 = CancellationToken::new();
+        let cancel_fire = cancel_3.clone();
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cancel_fire.cancel();
+        });
+        let mut target_3 = SyncTargetGuard::with_shared_target(
+            epoch,
+            10,
+            aging_ckpt.hash(),
+            true,
+            Arc::new(arc_swap::ArcSwap::from_pointee(SyncTargetState {
+                rev: 10,
+                epoch,
+                head: aging_ckpt.hash(),
+                is_explicit_fcu: true,
+            })),
+        );
+        let mut sync_head_3 = aging_ckpt.hash();
+        let mut probe_3 = Some(aging_ckpt.clone());
+        let t_cancel = Instant::now();
+        let out_3 = resolve_cold_overlap_probe(
+            &store,
+            &mut peers,
+            &cancel_3,
+            &mut target_3,
+            &mut sync_head_3,
+            &mut probe_3,
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            Duration::from_millis(400),
+        )
+        .await
+        .expect("cancel during aging wait");
+        cancel_task.await.expect("cancel task");
+        assert_eq!(out_3, ColdOverlapProbeOutcome::SupersededOrCancelled);
+        assert!(
+            t_cancel.elapsed() < Duration::from_millis(200),
+            "cancellation must abort aging-checkpoint wait promptly (elapsed={:?})",
+            t_cancel.elapsed()
+        );
+
+        // 4. Authoritative `fcu_epoch` advance aborts aging wait promptly, AND even an already-fresh
+        //    probe returns `SupersededOrCancelled` after hard supersession.
+        let mut target_4 = SyncTargetGuard::with_shared_target(
+            epoch,
+            10,
+            aging_ckpt.hash(),
+            true,
+            Arc::new(arc_swap::ArcSwap::from_pointee(SyncTargetState {
+                rev: 10,
+                epoch,
+                head: aging_ckpt.hash(),
+                is_explicit_fcu: true,
+            })),
+        );
+        let mut sync_head_4 = aging_ckpt.hash();
+        let mut probe_4 = Some(aging_ckpt.clone());
+        let store_epoch = store.clone();
+        let h1_for_fcu = BlockHeader {
+            parent_hash: genesis.hash(),
+            number: 1,
+            state_root: genesis.state_root,
+            timestamp: genesis.timestamp + 12,
+            ..Default::default()
+        };
+        store
+            .add_block_headers(vec![h1_for_fcu.clone()])
+            .await
+            .expect("seed h1");
+        let h1_hash = h1_for_fcu.hash();
+        let epoch_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            store_epoch
+                .forkchoice_update(vec![(1, h1_hash)], 1, h1_hash, None, None)
+                .await
+                .expect("bump fcu_epoch");
+        });
+        let t_epoch = Instant::now();
+        let out_4 = resolve_cold_overlap_probe(
+            &store,
+            &mut peers,
+            &cancel,
+            &mut target_4,
+            &mut sync_head_4,
+            &mut probe_4,
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            Duration::from_millis(400),
+        )
+        .await
+        .expect("epoch bump during aging wait");
+        epoch_task.await.expect("epoch task");
+        assert_eq!(out_4, ColdOverlapProbeOutcome::SupersededOrCancelled);
+        assert!(
+            t_epoch.elapsed() < Duration::from_millis(200),
+            "fcu_epoch advance must abort aging-checkpoint wait promptly (elapsed={:?})",
+            t_epoch.elapsed()
+        );
+
+        // Fresh matching probe with stale epoch MUST also return SupersededOrCancelled immediately.
+        let mut fresh_head = fresh_tip.hash();
+        let mut fresh_probe = Some(fresh_tip);
+        let out_fresh_stale = resolve_cold_overlap_probe(
+            &store,
+            &mut peers,
+            &cancel,
+            &mut target_4,
+            &mut fresh_head,
+            &mut fresh_probe,
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            Duration::from_millis(400),
+        )
+        .await
+        .expect("fresh probe with stale epoch");
+        assert_eq!(
+            out_fresh_stale,
+            ColdOverlapProbeOutcome::SupersededOrCancelled
         );
     }
 }
