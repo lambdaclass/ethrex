@@ -2166,7 +2166,9 @@ pub enum V2StartupReconcileOutcome {
 ///   paired with the 4 GiB EthrexDB page cache, 512 MiB bytecode cache, `.lidx`, and `.sflt`.
 /// - `32 GiB < mem < 48 GiB`: `1.5 GiB` slots + `512 MiB` accounts (`2 GiB` total).
 /// - `>= 48 GiB` (64 GiB UTILITY k3s pods, 96 GiB hosts, and 128+ GiB bare-metal hosts):
-///   `3 GiB` slots + `1 GiB` accounts (`4 GiB` total, matching RocksDB).
+///   `6 GiB` slots + `2 GiB` accounts (`8 GiB` total), paired with the 16–24 GiB EthrexDB page
+///   cache (keeping total `ethrex` steady RSS `<= ~32 GiB` on 64 GiB pods with `24+ GiB` headroom
+///   for Prysm + OS page cache while doubling the 15 ns zero-syscall hot-slot working set!).
 pub fn ethrexdb_flat_state_cache_budget_for(memory_limit: Option<usize>) -> FlatStateCacheBudget {
     const MIB: usize = 1024 * 1024;
     match memory_limit {
@@ -2183,8 +2185,8 @@ pub fn ethrexdb_flat_state_cache_budget_for(memory_limit: Option<usize>) -> Flat
             account_bytes: 512 * MIB,
         },
         Some(_) => FlatStateCacheBudget {
-            slot_bytes: 3 * GIB,
-            account_bytes: GIB,
+            slot_bytes: 6 * GIB,
+            account_bytes: 2 * GIB,
         },
         None => FlatStateCacheBudget {
             slot_bytes: 384 * MIB,
@@ -6137,6 +6139,18 @@ impl Store {
     ) -> Result<(usize, usize, bool), StoreError> {
         self.backend
             .warm_sst_probe_batch_until(table, keys, should_stop)
+    }
+
+    /// Rehydrate the backend's page cache from persisted hot-page hints (EthrexDB only),
+    /// yielding/stopping promptly when `cancel` or `on_batch_yield` indicates foreground work.
+    pub fn warm_hot_pages_cancellable(
+        &self,
+        max_bytes: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_batch_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<(usize, usize, bool)>, StoreError> {
+        self.backend
+            .warm_hot_pages_cancellable(max_bytes, cancel, on_batch_yield)
     }
 
     /// Whether the flat key-value table has been generated in full.
@@ -27465,8 +27479,8 @@ mod account_code_tests {
             account_bytes: 512 * MIB,
         };
         let full = FlatStateCacheBudget {
-            slot_bytes: 3 * GIB,
-            account_bytes: GIB,
+            slot_bytes: 6 * GIB,
+            account_bytes: 2 * GIB,
         };
         let cases = [
             (None, small),

@@ -186,6 +186,13 @@ pub fn is_ethrexdb_pivot_temp_filename(name: &str) -> bool {
             .is_some_and(is_ascii_digits)
 }
 
+/// Returns `true` when `name` is an exact temporary EthrexDB hot-page hint write file
+/// (`.ethrexdb.dat.hotpages.tmp.<uuid>`).
+pub fn is_ethrexdb_hotpages_temp_filename(name: &str) -> bool {
+    name.strip_prefix(".ethrexdb.dat.hotpages.tmp.")
+        .is_some_and(is_uuid_str)
+}
+
 /// Returns `true` when `name` is an EthrexDB state, index, filter, staging, backup, manifest, or
 /// managed code-slab artifact inside a datadir. Shared between backend cleanup and operational
 /// datadir detection/reset so filenames never drift and unrelated operator backups (e.g.
@@ -197,6 +204,7 @@ pub fn is_ethrexdb_artifact_filename(name: &str) -> bool {
             | "ethrexdb.dat.lidx"
             | "ethrexdb.dat.sflt"
             | "ethrexdb.dat.sflt.tmp"
+            | "ethrexdb.dat.hotpages"
             | ETHREXDB_PREV_STATE_FILENAME
             | ETHREXDB_PIVOT_MANIFEST_FILENAME
             | ETHREXDB_CODE_FILENAME
@@ -207,6 +215,7 @@ pub fn is_ethrexdb_artifact_filename(name: &str) -> bool {
             | "code.slab.cidx.tmp"
     ) || is_ethrexdb_staging_or_sidecar_filename(name)
         || is_ethrexdb_pivot_temp_filename(name)
+        || is_ethrexdb_hotpages_temp_filename(name)
         || name
             .strip_prefix(".ethrexdb.dat.lidx.tmp.")
             .is_some_and(is_uuid_str)

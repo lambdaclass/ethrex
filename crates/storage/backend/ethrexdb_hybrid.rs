@@ -2506,6 +2506,7 @@ pub(crate) fn validate_ethrexdb_code_slab_config_readonly(
             ETHREXDB_STATE_FILENAME,
             "ethrexdb.dat.lidx",
             "ethrexdb.dat.sflt",
+            "ethrexdb.dat.hotpages",
             ETHREXDB_CODE_FILENAME,
             "ethrexdb.code.cidx",
             "ethrexdb.code.cidx.tmp",
@@ -2845,6 +2846,7 @@ pub(crate) fn probe_ethrexdb_io_capabilities_with_config(
         ETHREXDB_STATE_FILENAME,
         "ethrexdb.dat.lidx",
         "ethrexdb.dat.sflt",
+        "ethrexdb.dat.hotpages",
         ETHREXDB_CODE_FILENAME,
         "ethrexdb.code.cidx",
         "ethrexdb.code.cidx.tmp",
@@ -3996,7 +3998,9 @@ fn cleanup_stale_staging_files(dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         if let Some(s) = name.to_str()
-            && (crate::is_ethrexdb_staging_or_sidecar_filename(s) || s == "ethrexdb.dat.sflt.tmp")
+            && (crate::is_ethrexdb_staging_or_sidecar_filename(s)
+                || crate::is_ethrexdb_hotpages_temp_filename(s)
+                || s == "ethrexdb.dat.sflt.tmp")
         {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -8243,6 +8247,33 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             let live_sflt_path = default_sflt_path(&self.dir.join(ETHREXDB_STATE_FILENAME));
             save_sflt_best_effort(db, &live_sflt_path);
         }
+        // 5. Best-effort persistence of hot `S3FifoPageCache` page hints so restarts rehydrate
+        //    the hot working set at NVMe speed in seconds instead of a 1–2 hour cold ramp.
+        if res.is_ok() {
+            let cap_frames = db.cache_stats().capacity_frames;
+            let max_save_pages = (cap_frames / 2).min(2_097_152);
+            if max_save_pages > 0 {
+                let hints_path =
+                    ethrexdb::default_hot_pages_path(&self.dir.join(ETHREXDB_STATE_FILENAME));
+                match db.save_hot_page_hints(&hints_path, max_save_pages) {
+                    Ok(saved) if saved > 0 => {
+                        info!(
+                            saved_pages = saved,
+                            path = %hints_path.display(),
+                            "Saved EthrexDB hot-page cache hints on graceful shutdown"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            path = %hints_path.display(),
+                            "Failed to save EthrexDB hot-page cache hints on shutdown (non-fatal)"
+                        );
+                    }
+                }
+            }
+        }
         let head = db.head_block();
         let durable = db.durable_head().block;
         info!(
@@ -8286,6 +8317,39 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         }
         self.history
             .hot_sst_filter_probe_keys(&cold_tables, max_keys, should_stop)
+    }
+
+    fn warm_hot_pages_cancellable(
+        &self,
+        max_bytes: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_batch_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<(usize, usize, bool)>, StoreError> {
+        let store = self.state_store();
+        let db = store.database();
+        // Never allow background warming to fill more than half of the live page cache,
+        // preserving >= 50% headroom for incoming foreground blocks across every RAM tier.
+        let cache_stats = db.cache_stats();
+        let target_frames = cache_stats.capacity_frames / 2;
+        let remaining_frames = target_frames.saturating_sub(cache_stats.resident_frames);
+        let effective_max_bytes = max_bytes.min(remaining_frames.saturating_mul(4096));
+        if effective_max_bytes < 4096 {
+            return Ok(Some((0, 0, false)));
+        }
+        let hints_path = ethrexdb::default_hot_pages_path(&self.dir.join(ETHREXDB_STATE_FILENAME));
+        let stats = db
+            .warm_cache_from_hints_with_yield(
+                &hints_path,
+                effective_max_bytes,
+                cancel,
+                on_batch_yield,
+            )
+            .map_err(|e| StoreError::Custom(format!("ethrexdb warm_cache_from_hints: {e}")))?;
+        Ok(Some((
+            stats.pages_admitted,
+            stats.pages_already_cached,
+            stats.stopped_early,
+        )))
     }
 }
 
@@ -9216,26 +9280,26 @@ mod tests {
         assert_eq!(below_48g.slot_bytes, 1536 * MIB);
         assert_eq!(below_48g.account_bytes, 512 * MIB);
         let util_48g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(48 * GIB));
-        assert_eq!(util_48g.slot_bytes, 3 * GIB);
-        assert_eq!(util_48g.account_bytes, GIB);
+        assert_eq!(util_48g.slot_bytes, 6 * GIB);
+        assert_eq!(util_48g.account_bytes, 2 * GIB);
         let util_64g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(64 * GIB));
-        assert_eq!(util_64g.slot_bytes, 3 * GIB);
-        assert_eq!(util_64g.account_bytes, GIB);
+        assert_eq!(util_64g.slot_bytes, 6 * GIB);
+        assert_eq!(util_64g.account_bytes, 2 * GIB);
         let above_64g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(64 * GIB + 1));
-        assert_eq!(above_64g.slot_bytes, 3 * GIB);
-        assert_eq!(above_64g.account_bytes, GIB);
+        assert_eq!(above_64g.slot_bytes, 6 * GIB);
+        assert_eq!(above_64g.account_bytes, 2 * GIB);
         let mid_96g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(96 * GIB));
-        assert_eq!(mid_96g.slot_bytes, 3 * GIB);
-        assert_eq!(mid_96g.account_bytes, GIB);
+        assert_eq!(mid_96g.slot_bytes, 6 * GIB);
+        assert_eq!(mid_96g.account_bytes, 2 * GIB);
         let below_112g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(112 * GIB - 1));
-        assert_eq!(below_112g.slot_bytes, 3 * GIB);
-        assert_eq!(below_112g.account_bytes, GIB);
+        assert_eq!(below_112g.slot_bytes, 6 * GIB);
+        assert_eq!(below_112g.account_bytes, 2 * GIB);
         let util_112g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(112 * GIB));
-        assert_eq!(util_112g.slot_bytes, 3 * GIB);
-        assert_eq!(util_112g.account_bytes, GIB);
+        assert_eq!(util_112g.slot_bytes, 6 * GIB);
+        assert_eq!(util_112g.account_bytes, 2 * GIB);
         let util_128g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(128 * GIB));
-        assert_eq!(util_128g.slot_bytes, 3 * GIB);
-        assert_eq!(util_128g.account_bytes, GIB);
+        assert_eq!(util_128g.slot_bytes, 6 * GIB);
+        assert_eq!(util_128g.account_bytes, 2 * GIB);
         let unknown_flat = crate::store::ethrexdb_flat_state_cache_budget_for(None);
         assert_eq!(unknown_flat.slot_bytes, 384 * MIB);
         assert_eq!(unknown_flat.account_bytes, 128 * MIB);
@@ -11873,6 +11937,109 @@ mod tests {
                     .map(|m| m.length),
                 Some(expected_len)
             );
+        }
+    }
+
+    #[test]
+    fn shutdown_saves_hot_pages_and_reopen_rehydrates_and_cleans_stale_tmp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join(ETHREXDB_STATE_FILENAME);
+        let hints_path = ethrexdb::default_hot_pages_path(&state_path);
+        let stale_tmp = dir
+            .path()
+            .join(".ethrexdb.dat.hotpages.tmp.01234567-89ab-cdef-0123-456789abcdef");
+
+        assert!(crate::is_ethrexdb_hotpages_temp_filename(
+            ".ethrexdb.dat.hotpages.tmp.01234567-89ab-cdef-0123-456789abcdef"
+        ));
+        assert!(crate::is_ethrexdb_artifact_filename(
+            "ethrexdb.dat.hotpages"
+        ));
+        assert!(crate::is_ethrexdb_artifact_filename(
+            ".ethrexdb.dat.hotpages.tmp.01234567-89ab-cdef-0123-456789abcdef"
+        ));
+        assert!(!crate::is_ethrexdb_hotpages_temp_filename(
+            "ethrexdb.dat.hotpages"
+        ));
+
+        {
+            let backend =
+                EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid");
+            let (accts, slot_opener, samples) = sample_bulk_accounts();
+            backend
+                .bulk_load_inline_merkle_v2(
+                    100,
+                    ethrex_common::H256::from([0xBB; 32]),
+                    None,
+                    true,
+                    Box::new(accts.iter().cloned().map(Ok)),
+                    &slot_opener,
+                )
+                .expect("bulk load format v6");
+
+            // Read accounts & storage twice so S3-FIFO promotes hot pages into its main queue.
+            let snap = backend
+                .state_store()
+                .database()
+                .begin_read(At::Head)
+                .expect("begin_read");
+            for _ in 0..2 {
+                for &(_addr, acct_hash, raw_slot, expected_val) in &samples {
+                    let db_acct = AccountHash(H256(acct_hash.0));
+                    let db_slot = hash_slot(&raw_slot.0);
+                    let got = snap
+                        .get_storage_direct(db_acct, db_slot)
+                        .expect("get_storage_direct");
+                    assert_eq!(got, Some(convert_u256_to_db(expected_val).0));
+                }
+            }
+            drop(snap);
+
+            backend
+                .flush_for_shutdown()
+                .expect("flush_for_shutdown persists hot-page hints");
+            assert!(
+                hints_path.exists(),
+                "graceful shutdown must persist ethrexdb.dat.hotpages"
+            );
+        }
+
+        // Plant a crash-orphaned hotpages temp file; reopen must clean it up while keeping the
+        // committed `ethrexdb.dat.hotpages` file intact.
+        std::fs::write(&stale_tmp, b"orphaned").expect("write stale tmp");
+        assert!(stale_tmp.exists());
+
+        {
+            let reopened =
+                EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("reopen hybrid");
+            assert!(
+                !stale_tmp.exists(),
+                "startup cleanup must remove orphaned .ethrexdb.dat.hotpages.tmp.<uuid> files"
+            );
+            assert!(
+                hints_path.exists(),
+                "committed ethrexdb.dat.hotpages must survive reopen"
+            );
+
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let (admitted, _already, stopped_early) = reopened
+                .warm_hot_pages_cancellable(16 * 1024 * 1024, &cancel, &mut || true)
+                .expect("warm_hot_pages_cancellable")
+                .expect("EthrexDB backend returns Some");
+            assert!(!stopped_early);
+            assert!(
+                admitted > 0,
+                "reopen must rehydrate > 0 hot pages from ethrexdb.dat.hotpages"
+            );
+
+            // Second call immediately sees all hints already cached (0 new admissions).
+            let (admitted2, already2, stopped_early2) = reopened
+                .warm_hot_pages_cancellable(16 * 1024 * 1024, &cancel, &mut || true)
+                .expect("second warm_hot_pages_cancellable")
+                .expect("EthrexDB backend returns Some");
+            assert!(!stopped_early2);
+            assert_eq!(admitted2, 0);
+            assert!(already2 >= admitted);
         }
     }
 }
