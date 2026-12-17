@@ -2231,22 +2231,49 @@ impl Mempool {
         )
     }
 
-    /// Return a cell for a specific `(tx_hash, blob_idx, column)` triple, or `None`
-    /// if not available locally.
-    pub fn get_cell(
+    /// Invokes `f` under a single read lock with every position of the blob `versioned_hash` in
+    /// the cell-proof sidecar of a transaction that holds it, lowest transaction hash first and
+    /// then lowest index, each as the transaction hash, the index of the blob in its sidecar, the
+    /// sidecar, and the cells held for the transaction.
+    ///
+    /// Fails when the pool cannot be read, rather than answering as if it held nothing.
+    #[allow(clippy::type_complexity)]
+    pub fn with_cell_proof_holders<T>(
         &self,
-        tx_hash: H256,
-        blob_idx: usize,
-        col: usize,
-    ) -> Option<Box<[u8; BYTES_PER_CELL]>> {
-        let Ok(inner) = self.read() else {
-            return None;
-        };
-        inner
-            .cells
-            .get(&tx_hash)
-            .and_then(|tc| tc.cells.get(&(blob_idx * CELLS_PER_EXT_BLOB + col)))
-            .cloned()
+        versioned_hash: H256,
+        f: impl FnOnce(&[(H256, usize, &BlobsBundle, Option<&TxCells>)]) -> T,
+    ) -> Result<T, StoreError> {
+        let inner = self.read()?;
+        let mut holders = Vec::new();
+        for (tx_hash, &indexed) in inner
+            .blobs_bundle_by_versioned_hash
+            .get(&versioned_hash)
+            .into_iter()
+            .flatten()
+        {
+            let Some(bundle) = inner.blobs_bundle_pool.get(tx_hash) else {
+                continue;
+            };
+            let Some(commitment) = bundle.commitments.get(indexed) else {
+                continue;
+            };
+            if !BlobProofKind::Cell.carried_by(bundle) {
+                continue;
+            }
+            // The index keeps one position per transaction, but a sidecar can repeat a
+            // commitment, and cells are held by position: each occurrence is visited.
+            let cells = inner.cells.get(tx_hash);
+            for (blob_index, _) in bundle
+                .commitments
+                .iter()
+                .enumerate()
+                .filter(|(_, other)| *other == commitment)
+            {
+                holders.push((*tx_hash, blob_index, bundle, cells));
+            }
+        }
+        holders.sort_unstable_by_key(|&(tx_hash, blob_index, ..)| (tx_hash, blob_index));
+        Ok(f(&holders))
     }
 
     /// Look up the `(tx_hash, blob_index)` pair for a versioned blob hash.
